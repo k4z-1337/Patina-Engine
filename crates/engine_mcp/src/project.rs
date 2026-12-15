@@ -99,6 +99,24 @@ impl Host {
             registry: base,
         })
     }
+    /// A host for `session`, a map another program lends ([`Session::lent`]).
+    pub(crate) fn lent(session: Session, permissions: Permissions) -> Self {
+        Self {
+            tools: scene_tools(false),
+            state: Workspace::Scene(Box::new(session)),
+            permissions,
+            grant: permissions,
+            actor: engine_scene::actor::BATCH.into(),
+            registry: ComponentRegistry::new(),
+        }
+    }
+    /// The scene session, when a map is open.
+    pub(crate) fn session_mut(&mut self) -> Option<&mut Session> {
+        match &mut self.state {
+            Workspace::Scene(s) => Some(s),
+            Workspace::Cold { .. } | Workspace::Upgrade { .. } => None,
+        }
+    }
     pub fn writable(&self) -> bool {
         self.permissions.write && self.grant.write
     }
@@ -249,6 +267,21 @@ impl Host {
     /// its map from disk (its edits were saved first), and an upgrade-only workspace opens the
     /// map the upgraded manifest names.
     fn upgrade(&mut self, args: Value) -> ToolResult {
+        // Applying or restoring an upgrade ends the session and reopens the map from disk,
+        // which would take the map from under the program lending it. Reading the plan, the
+        // report or the history changes nothing and stays open.
+        if let Workspace::Scene(s) = &self.state
+            && s.is_lent()
+            && matches!(
+                args.get("operation").and_then(Value::as_str),
+                Some("apply" | "restore")
+            )
+        {
+            return Err(crate::session::hosted_by_studio(
+                "project_upgrade",
+                "Ask the person in Studio to upgrade the project there, or to stop sharing first.",
+            ));
+        }
         let writable = self.writable();
         let (root, unsaved) = match &self.state {
             Workspace::Scene(s) => (s.root().to_owned(), s.unsaved_summary()),

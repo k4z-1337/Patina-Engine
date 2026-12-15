@@ -1,0 +1,341 @@
+//! A program that holds the map itself hosts the shared session (ADR-0014 Phase 2), as Studio
+//! will: it lends its document, history, registries and disk tracker for each pump, and a real
+//! `patina-mcp --stdio` agent edits, saves and is refused through it.
+use super::{Client, command};
+use engine_mcp::{
+    Permissions,
+    embed::{EmbeddedHost, LentMap, PumpReport},
+};
+use engine_scene::{
+    ComponentRegistry, PaintTileCommand, PrefabRegistry, SceneDocument, UndoStack,
+    document::{KnownMapFiles, autosave_path_for},
+};
+use engine_session::SESSION_DIR_ENV;
+use glam::IVec2;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+const MAP: &str = "map.scene.json";
+
+/// What Studio holds for its map.
+struct Lender {
+    doc: SceneDocument,
+    history: UndoStack,
+    registry: ComponentRegistry,
+    prefabs: PrefabRegistry,
+    known: KnownMapFiles,
+    path: PathBuf,
+}
+
+impl Lender {
+    fn open(root: &Path) -> Self {
+        let path = root.join(MAP);
+        let mut known = KnownMapFiles::default();
+        let doc = known.load(&path).unwrap();
+        let (mut registry, mut prefabs) = (ComponentRegistry::new(), PrefabRegistry::new());
+        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+        let mut history = UndoStack::new();
+        history.set_actor(engine_scene::actor::STUDIO);
+        Self {
+            doc,
+            history,
+            registry,
+            prefabs,
+            known,
+            path,
+        }
+    }
+    fn lent(&mut self) -> LentMap<'_> {
+        LentMap {
+            doc: &mut self.doc,
+            history: &mut self.history,
+            registry: &mut self.registry,
+            prefabs: &mut self.prefabs,
+            known: &mut self.known,
+            scene_path: &self.path,
+        }
+    }
+    fn paint(&mut self, x: i32, tile: i32) {
+        self.history
+            .execute(
+                &mut self.doc,
+                &self.registry,
+                &self.prefabs,
+                PaintTileCommand::single("Ground", IVec2::new(x, 0), tile, None),
+            )
+            .unwrap();
+    }
+    fn tile(&self, x: i32) -> i32 {
+        self.doc.layer("Ground").unwrap().get_tile(IVec2::new(x, 0))
+    }
+}
+
+/// Runs `f` on a thread of its own while this thread pumps, as Studio's UI thread does;
+/// returns what `f` returned and the pumps that answered something.
+fn pump_while<R: Send>(
+    host: &mut EmbeddedHost,
+    lender: &mut Lender,
+    f: impl FnOnce() -> R + Send,
+) -> (R, Vec<PumpReport>) {
+    thread::scope(|s| {
+        let running = s.spawn(f);
+        let mut reports = Vec::new();
+        while !running.is_finished() {
+            let report = host.pump(lender.lent(), Duration::from_millis(4), 32);
+            if report.answered > 0 {
+                reports.push(report);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        (running.join().unwrap(), reports)
+    })
+}
+
+/// Runs the agent's `f` while this thread pumps.
+fn agent<R: Send>(
+    host: &mut EmbeddedHost,
+    lender: &mut Lender,
+    mut client: Client,
+    f: impl FnOnce(&mut Client) -> R + Send,
+) -> (Client, R, Vec<PumpReport>) {
+    let (r, reports) = pump_while(host, lender, || {
+        let r = f(&mut client);
+        (client, r)
+    });
+    (r.0, r.1, reports)
+}
+
+fn paint(x: i32, tile: i32, expected: &Value) -> Value {
+    json!({"expected_revision": expected, "label": "Paint", "dry_run": false,
+        "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [x, 0], "tile": tile}]})
+}
+
+fn save(c: &mut Client, ok: bool) -> Value {
+    let expected = revision(c);
+    c.call("scene_save", json!({"expected_revision": expected}), ok)
+}
+
+fn revision(c: &mut Client) -> Value {
+    c.call("history_list", json!({}), true)["revision"].clone()
+}
+
+#[test]
+fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
+    let project = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let sessions = sessions.path().join("s");
+    let root = project.path().canonicalize().unwrap();
+    SceneDocument::new_template("Lent", 16)
+        .save_to_path(&root.join(MAP))
+        .unwrap();
+    let mut lender = Lender::open(&root);
+    let writer = engine_scene::project::take_writer_lock(&root).unwrap();
+    let wakes = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&wakes);
+    let mut host = EmbeddedHost::start(
+        &root,
+        Path::new(MAP),
+        writer,
+        Permissions {
+            write: true,
+            execute: false,
+        },
+        Some(&sessions),
+        Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .map_err(|e| e.error)
+    .unwrap();
+
+    // The agent attaches to the program's session, not a copy of its own.
+    let mut cmd = command(&root, MAP, true);
+    cmd.env(SESSION_DIR_ENV, &sessions);
+    // Launching initializes, which the program answers: launched while it pumps.
+    let (c, _) = pump_while(&mut host, &mut lender, || Client::launch(cmd));
+    assert!(wakes.load(Ordering::SeqCst) > 0, "the program was woken");
+
+    // 1. The agent's edit lands in the lender's own document and history.
+    let before = lender.history.revision();
+    let (c, (tools, applied), reports) = agent(&mut host, &mut lender, c, |c| {
+        let tools = c.rpc("tools/list", json!({})).to_string().len();
+        let expected = revision(c);
+        (
+            tools,
+            c.call("transaction_apply", paint(2, 7, &expected), true),
+        )
+    });
+    assert!(tools < 32768, "tools/list stays within its budget: {tools}");
+    assert_eq!(lender.tile(2), 7);
+    assert_eq!(applied["revision"], lender.history.revision().to_string());
+    let entry = lender.history.entries().last().unwrap();
+    assert_eq!(entry.actor, Some("stdio:test-studio"));
+    let entry = entry.id;
+    let foreign: Vec<_> = reports.iter().flat_map(|r| r.foreign.clone()).collect();
+    assert_eq!(foreign.len(), 1, "{reports:?}");
+    assert_eq!(foreign[0].entry, entry);
+    assert_eq!(foreign[0].touched, ["/tile_layers/Ground/cells/2,0"]);
+    assert!(reports.iter().all(|r| r.revision_before >= before));
+
+    // 2. Handed back, the history is the program's again: its next edit is its own entry.
+    lender.paint(3, 5);
+    let mine = lender.history.entries().last().unwrap();
+    assert_eq!(mine.actor, Some(engine_scene::actor::STUDIO));
+    assert_ne!(mine.id, entry);
+
+    // A dry run changes nothing; the agent's undo of its own entry goes through the lent
+    // history and leaves the program's later edit, and the pump names what it touched.
+    let (c, (), reports) = agent(&mut host, &mut lender, c, |c| {
+        let expected = revision(c);
+        let mut dry = paint(8, 9, &expected);
+        dry["dry_run"] = json!(true);
+        c.call("transaction_apply", dry, true);
+        let expected = revision(c);
+        c.call(
+            "undo",
+            json!({"expected_revision": expected, "entry": entry.to_string()}),
+            true,
+        );
+    });
+    assert_eq!((lender.tile(8), lender.tile(2), lender.tile(3)), (0, 0, 5));
+    let foreign: Vec<_> = reports.iter().flat_map(|r| r.foreign.clone()).collect();
+    assert_eq!(foreign.len(), 1, "the dry run is no change: {foreign:?}");
+    assert_eq!(
+        (foreign[0].kind, foreign[0].entry),
+        (engine_scene::ChangeKind::Undo, entry)
+    );
+    let touched: Vec<_> = reports.iter().flat_map(|r| r.touched.clone()).collect();
+    assert_eq!(touched, ["/tile_layers/Ground/cells/2,0"]);
+
+    // 3. The agent's save goes through the lender's tracker, so the lender's next save is not
+    // refused, and the agent's save after that is not either.
+    let (c, saved, reports) = agent(&mut host, &mut lender, c, |c| save(c, true));
+    assert_eq!(saved["dirty"], false);
+    assert!(reports.iter().any(|r| r.saved), "the pump says it saved");
+    assert!(!lender.history.is_dirty());
+    assert_eq!(
+        SceneDocument::from_json(&std::fs::read_to_string(&lender.path).unwrap()).unwrap(),
+        lender.doc
+    );
+    lender.paint(4, 6);
+    lender.known.save(&lender.doc, &lender.path).unwrap();
+    lender.history.mark_saved();
+    let (c, (), _) = agent(&mut host, &mut lender, c, |c| {
+        let expected = revision(c);
+        c.call("transaction_apply", paint(5, 2, &expected), true);
+        save(c, true);
+    });
+    assert_eq!(lender.tile(5), 2);
+
+    // 4. A map another program saved since is refused, and the edits go to its recovery copy.
+    let other = SceneDocument::new_template("Someone else's", 16);
+    std::fs::write(&lender.path, other.to_json_pretty().unwrap()).unwrap();
+    let (c, refused, _) = agent(&mut host, &mut lender, c, |c| {
+        let expected = revision(c);
+        c.call("transaction_apply", paint(6, 4, &expected), true);
+        save(c, false)
+    });
+    assert_eq!(refused["code"], "external_change", "{refused}");
+    let copy = autosave_path_for(&lender.path);
+    let kept = SceneDocument::from_json(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+    assert_eq!(
+        kept, lender.doc,
+        "the unsaved edits are in the recovery copy"
+    );
+    assert_eq!(
+        SceneDocument::from_json(&std::fs::read_to_string(&lender.path).unwrap()).unwrap(),
+        other,
+        "the other map is not overwritten"
+    );
+    std::fs::remove_file(&copy).unwrap();
+
+    // 5. A map over 32 MiB is still refused, and nothing is written.
+    let on_disk = std::fs::read(&lender.path).unwrap();
+    lender
+        .doc
+        .extra
+        .insert("padding".into(), json!("x".repeat(33 * 1024 * 1024)));
+    let (c, too_large, _) = agent(&mut host, &mut lender, c, |c| save(c, false));
+    assert_eq!(too_large["code"], "scene_too_large");
+    assert_eq!(std::fs::read(&lender.path).unwrap(), on_disk);
+    lender.doc.extra.remove("padding");
+
+    // 6a. A file the person made in the project since hosting started is listed.
+    std::fs::create_dir(root.join("behaviors")).unwrap();
+    std::fs::write(root.join("behaviors/later.pscript"), "on start {}\n").unwrap();
+    let (c, listed, _) = agent(&mut host, &mut lender, c, |c| {
+        c.call("project_files", json!({}), true)
+    });
+    assert!(
+        listed["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["path"] == "behaviors/later.pscript"),
+        "{listed}"
+    );
+
+    // 6. Applying an upgrade, or a file action, would take the map from under the program:
+    // refused. Reading the upgrade's plan is not.
+    let doc = lender.doc.clone();
+    let (c, (plan, upgrade, file), _) = agent(&mut host, &mut lender, c, |c| {
+        let plan = c.call("project_upgrade", json!({"operation": "dry_run"}), true);
+        let upgrade = c.call(
+            "project_upgrade",
+            json!({"operation": "apply", "plan_id": plan["plan_id"]}),
+            false,
+        );
+        let file = c.call(
+            "project_file_edit",
+            json!({"operation": "create_script", "rel_path": "a.pscript", "dry_run": false}),
+            false,
+        );
+        (plan, upgrade, file)
+    });
+    assert_eq!(plan["plan"]["status"], "ready", "{plan}");
+    assert_eq!(upgrade["code"], "session_hosted_by_studio", "{upgrade}");
+    assert_eq!(file["code"], "session_hosted_by_studio", "{file}");
+    assert_eq!(lender.doc, doc, "nothing changed");
+
+    // 7. The program now holds another map: nothing is lent or answered, so the agent's save
+    // cannot write it over the hosted map's file, and the program is told to stop.
+    let other_path = root.join("other.scene.json");
+    SceneDocument::new_template("Other", 16)
+        .save_to_path(&other_path)
+        .unwrap();
+    let hosted_bytes = std::fs::read(&lender.path).unwrap();
+    lender.path = other_path;
+    lender.paint(9, 1);
+    let gone = thread::scope(|s| {
+        let mut c = c;
+        let asking = s.spawn(move || {
+            c.rpc(
+                "tools/call",
+                json!({"name": "scene_save", "arguments": {"expected_revision": "0"}}),
+            )
+        });
+        for _ in 0..20 {
+            let report = host.pump(lender.lent(), Duration::from_millis(4), 32);
+            assert!(report.closed && report.answered == 0, "{report:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // 8. Stopping hands the writer lock back and tells the agent the session has gone.
+        let writer = host.stop().expect("the writer lock comes back");
+        drop(writer);
+        asking.join().unwrap()
+    });
+    assert_eq!(gone["error"]["data"]["code"], "session_host_gone", "{gone}");
+    assert_eq!(
+        std::fs::read(root.join(MAP)).unwrap(),
+        hosted_bytes,
+        "the hosted map's file is untouched"
+    );
+}

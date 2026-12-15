@@ -295,10 +295,6 @@ impl Hub {
 
     /// The next event if one is waiting. Finding none re-arms the wake, so the next event to
     /// arrive wakes the owner again.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Studio's pump drains with it (ADR-0014 Phase 2)")
-    )]
     pub(crate) fn try_recv(&mut self) -> Option<Event> {
         if let Ok(event) = self.events.try_recv() {
             return Some(event);

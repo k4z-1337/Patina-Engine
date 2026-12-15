@@ -1483,6 +1483,17 @@ impl<D> UndoStack<D> {
         self.redone.iter().map(Entry::reference).collect()
     }
 
+    /// The paths entry `id` touched, live or undone, working out only that entry's; `None` when
+    /// no such entry is in the history.
+    pub fn touched_of(&self, id: u64) -> Option<Vec<String>> {
+        self.done
+            .iter()
+            .rev()
+            .chain(self.redone.iter().rev())
+            .find(|e| e.id == id)
+            .map(|e| e.command.touched())
+    }
+
     /// The changes made to the document, oldest first, at most [`LOG_LIMIT`].
     pub fn log(&self) -> impl DoubleEndedIterator<Item = &Change> + ExactSizeIterator {
         self.log.iter()

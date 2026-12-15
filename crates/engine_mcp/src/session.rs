@@ -150,6 +150,16 @@ fn changes(history: &UndoStack) -> Value {
     json!({"listed": listed, "dropped": history.log_dropped().to_string()})
 }
 
+/// The refusal for `tool` while Studio hosts the session (ADR-0014 Phase 2).
+pub(crate) fn hosted_by_studio(tool: &str, hint: &str) -> Value {
+    failure(
+        "session_hosted_by_studio",
+        format!("`{tool}` is not available to an agent while Patina Studio hosts this session"),
+        "session",
+        hint,
+    )
+}
+
 /// Why an undo or redo by entry changed nothing, for the agent.
 fn history_refusal(e: engine_scene::HistoryRefusal, name: &str) -> Value {
     use engine_scene::HistoryRefusal as R;
@@ -380,7 +390,7 @@ pub struct Session {
     /// checked to be in the project when the session opens. The recovery offer, `scene_recover`
     /// and `scene_save`'s clearing all use it.
     opened: PathBuf,
-    baseline: String,
+    disk: Disk,
     writer: Option<LockGuard>,
     audit: VecDeque<Value>,
     execute: bool,
@@ -398,6 +408,76 @@ pub struct Session {
     gesture: u64,
     file_warnings: Vec<Value>,
 }
+
+/// What a session checks the map on disk against before saving over it.
+enum Disk {
+    /// The text this session last read or wrote there.
+    Baseline(String),
+    /// Another program holds the map and lends it for each batch of requests
+    /// ([`crate::embed`]): its document, history, registries and disk tracker are swapped in
+    /// while `lent` is true. A save goes through its tracker, as its own saves do.
+    Lent {
+        known: engine_scene::document::KnownMapFiles,
+        lent: bool,
+        /// A save landed during the current lend.
+        saved: bool,
+    },
+}
+
+/// The map's paths as a session uses them, checked to be in the project.
+struct MapPaths {
+    root: PathBuf,
+    /// The project-relative spelling `project_files` lists.
+    relative: PathBuf,
+    /// The map file, resolved.
+    path: PathBuf,
+    /// `root` joined with `relative`, not resolved.
+    opened: PathBuf,
+}
+
+impl MapPaths {
+    fn check(root: &Path, relative: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        if relative.to_str().is_none()
+            || relative.is_absolute()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+            || !relative
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.ends_with(".scene.json"))
+        {
+            return Err("scene must be a relative *.scene.json inside the project".into());
+        }
+        // The map's one key, the spelling `project_files` lists: an empty or `.` segment names
+        // no folder. Every use of the map's path in the session (its key, the path it is opened
+        // and saved through, its recovery copy) starts from this spelling.
+        let plain = engine_scene::project_path::plain_rel(relative)
+            .ok_or("scene must be a relative *.scene.json inside the project")?;
+        let root = root.canonicalize()?;
+        // Checked as written, so a spelling the file system refuses (a separator after the file
+        // name) is refused as before.
+        let path = root.join(relative).canonicalize()?;
+        // The map's recovery copy sits beside the map as opened, so that folder must be in the
+        // project too, not only the map a link leads to.
+        let folder = root
+            .join(relative)
+            .parent()
+            .map(Path::canonicalize)
+            .transpose()?;
+        let relative = PathBuf::from(&plain);
+        if !path.starts_with(&root) || !folder.is_some_and(|f| f.starts_with(&root)) {
+            return Err("scene resolves outside the project".into());
+        }
+        Ok(Self {
+            opened: root.join(&relative),
+            root,
+            relative,
+            path,
+        })
+    }
+}
+
 impl Session {
     pub fn open(
         root: &Path,
@@ -429,38 +509,12 @@ impl Session {
         mut registry: ComponentRegistry,
         lock: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        if relative.to_str().is_none()
-            || relative.is_absolute()
-            || relative
-                .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
-            || !relative
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.ends_with(".scene.json"))
-        {
-            return Err("scene must be a relative *.scene.json inside the project".into());
-        }
-        // The map's one key, the spelling `project_files` lists: an empty or `.` segment names
-        // no folder. Every use of the map's path in the session (its key, the path it is opened
-        // and saved through, its recovery copy) starts from this spelling.
-        let plain = engine_scene::project_path::plain_rel(relative)
-            .ok_or("scene must be a relative *.scene.json inside the project")?;
-        let root = root.canonicalize()?;
-        // Checked as written, so a spelling the file system refuses (a separator after the file
-        // name) is refused as before.
-        let path = root.join(relative).canonicalize()?;
-        // The map's recovery copy sits beside the map as opened, so that folder must be in the
-        // project too, not only the map a link leads to.
-        let folder = root
-            .join(relative)
-            .parent()
-            .map(Path::canonicalize)
-            .transpose()?;
-        let relative = Path::new(&plain);
-        if !path.starts_with(&root) || !folder.is_some_and(|f| f.starts_with(&root)) {
-            return Err("scene resolves outside the project".into());
-        }
+        let MapPaths {
+            root,
+            relative,
+            path,
+            opened,
+        } = MapPaths::check(root, relative)?;
         let writer = if permissions.write && lock {
             Some(take_writer_lock(&root)?)
         } else {
@@ -475,11 +529,67 @@ impl Session {
         // Meadowbrook resolve here exactly as they do in Studio.
         engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
         registry.register(engine_script::patina_behavior_descriptor());
-        let files = project_files::scan(&root, &relative.to_string_lossy().replace('\\', "/"));
         for warning in prefabs.load_project_prefabs(&root) {
             eprintln!("{warning}");
         }
-        Ok(Self {
+        Ok(Self::assemble(
+            MapPaths {
+                root,
+                relative,
+                path,
+                opened,
+            },
+            doc,
+            registry,
+            prefabs,
+            Disk::Baseline(baseline),
+            writer,
+            permissions,
+        ))
+    }
+
+    /// A session for a map another program holds and lends for each batch of requests
+    /// ([`crate::embed`]). The map's paths are checked as [`Self::open`] checks them, but the
+    /// map is not read: until something is lent, the session holds a placeholder and refuses
+    /// every call. It holds no writer lock until [`Self::adopt_writer`] gives it the lender's.
+    pub(crate) fn lent(
+        root: &Path,
+        relative: &Path,
+        permissions: crate::Permissions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let paths = MapPaths::check(root, relative)?;
+        Ok(Self::assemble(
+            paths,
+            SceneDocument::new_template("Lent map", 32),
+            ComponentRegistry::new(),
+            PrefabRegistry::new(),
+            Disk::Lent {
+                known: engine_scene::document::KnownMapFiles::default(),
+                lent: false,
+                saved: false,
+            },
+            None,
+            permissions,
+        ))
+    }
+
+    fn assemble(
+        paths: MapPaths,
+        doc: SceneDocument,
+        registry: ComponentRegistry,
+        prefabs: PrefabRegistry,
+        disk: Disk,
+        writer: Option<LockGuard>,
+        permissions: crate::Permissions,
+    ) -> Self {
+        let MapPaths {
+            root,
+            relative,
+            path,
+            opened,
+        } = paths;
+        let files = project_files::scan(&root, &relative.to_string_lossy().replace('\\', "/"));
+        Self {
             archive: None,
             doc,
             history: {
@@ -491,11 +601,11 @@ impl Session {
             prefabs,
             // Until the host names its client ([`Self::set_actor`]): a batch run never does.
             actor: engine_scene::actor::BATCH.into(),
-            opened: root.join(relative),
+            opened,
             root,
-            relative: relative.to_owned(),
+            relative,
             path,
-            baseline,
+            disk,
             writer,
             audit: VecDeque::new(),
             execute: permissions.execute,
@@ -514,7 +624,51 @@ impl Session {
             files,
             gesture: 0,
             file_warnings: Vec::new(),
-        })
+        }
+    }
+
+    /// Swaps the lender's map in (or, called again, back out): its document, history,
+    /// registries and disk tracker trade places with this session's. Only a lent session lends.
+    pub(crate) fn swap_lent(
+        &mut self,
+        doc: &mut SceneDocument,
+        history: &mut UndoStack,
+        registry: &mut ComponentRegistry,
+        prefabs: &mut PrefabRegistry,
+        tracker: &mut engine_scene::document::KnownMapFiles,
+    ) {
+        let Disk::Lent { known, lent, .. } = &mut self.disk else {
+            return;
+        };
+        std::mem::swap(&mut self.doc, doc);
+        std::mem::swap(&mut self.history, history);
+        std::mem::swap(&mut self.registry, registry);
+        std::mem::swap(&mut self.prefabs, prefabs);
+        std::mem::swap(known, tracker);
+        *lent = !*lent;
+    }
+
+    /// The map's path as opened: the project root joined with its project-relative spelling.
+    pub(crate) fn opened(&self) -> &Path {
+        &self.opened
+    }
+
+    /// Whether another program holds this session's map ([`Self::lent`]).
+    pub(crate) fn is_lent(&self) -> bool {
+        matches!(self.disk, Disk::Lent { .. })
+    }
+
+    /// Whether a save landed since the last ask, in a lent session.
+    pub(crate) fn take_saved(&mut self) -> bool {
+        match &mut self.disk {
+            Disk::Lent { saved, .. } => std::mem::take(saved),
+            Disk::Baseline(_) => false,
+        }
+    }
+
+    /// Hands the writer lock back (a lent session, as its lender stops sharing).
+    pub(crate) fn take_writer(&mut self) -> Option<LockGuard> {
+        self.writer.take()
     }
     pub fn executable(&self) -> bool {
         self.execute && self.grant.execute
@@ -680,6 +834,30 @@ impl Session {
         self.audit = audit;
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
+        if let Disk::Lent { lent, .. } = self.disk {
+            if !lent {
+                return Err(failure(
+                    "session_map_not_lent",
+                    "The program hosting this session is not lending its map right now",
+                    "session",
+                    "Call again; requests are answered while the host lends its map.",
+                ));
+            }
+            if name == "project_file_edit" {
+                return Err(hosted_by_studio(
+                    "project_file_edit",
+                    "Ask the person in Studio to make this file change in its Files panel.",
+                ));
+            }
+            // Every file change comes from the program lending the map, so the list is read
+            // again for each listing rather than kept.
+            if name == "project_files" {
+                self.files = project_files::scan(
+                    &self.root,
+                    &self.relative.to_string_lossy().replace('\\', "/"),
+                );
+            }
+        }
         if matches!(access, Access::Execute) && !self.executable() {
             return Err(failure(
                 "permission_denied",
@@ -1443,6 +1621,11 @@ impl Session {
                 "Check the launched scene path and filesystem permissions.",
             )
         };
+        let changed = match &self.disk {
+            Disk::Baseline(baseline) => read_scene(&self.path).map_err(disk_error)? != *baseline,
+            // The lender's tracker judges it when saving (below).
+            Disk::Lent { .. } => false,
+        };
         if self
             .root
             .join(&self.relative)
@@ -1450,7 +1633,7 @@ impl Session {
             .map_err(disk_error)?
             != self.path
             || !self.opened_unchanged()
-            || read_scene(&self.path).map_err(disk_error)? != self.baseline
+            || changed
         {
             return Err(failure(
                 "external_change",
@@ -1470,12 +1653,43 @@ impl Session {
                 "Reduce scene size before saving.",
             ));
         }
-        engine_scene::document::write_replacement(&self.path, |f| f.write_all(text.as_bytes()))
-            .map_err(disk_error)?;
-        // Studio's save clears the map's recovery copy once the map is written; so does this,
-        // beside the map as opened, as Studio's does (a link's own copy, never its target's).
-        engine_scene::document::clear_map_recovery(&self.opened);
-        self.baseline = text;
+        match &mut self.disk {
+            Disk::Baseline(baseline) => {
+                engine_scene::document::write_replacement(&self.path, |f| {
+                    f.write_all(text.as_bytes())
+                })
+                .map_err(disk_error)?;
+                // Studio's save clears the map's recovery copy once the map is written; so does
+                // this, beside the map as opened, as Studio's does (a link's own copy, never its
+                // target's).
+                engine_scene::document::clear_map_recovery(&self.opened);
+                *baseline = text;
+            }
+            // Saved as the lender saves it, through its tracker, so the lender's next save
+            // knows this one: written over the map as opened and its recovery copy cleared. A
+            // map someone else saved since is refused, and the edits go to its recovery copy.
+            Disk::Lent { known, saved, .. } => {
+                known.save(&self.doc, &self.opened).map_err(|e| {
+                    let words = e.to_string();
+                    if words.contains(engine_scene::document::MAP_CHANGED_ON_DISK) {
+                        failure(
+                            "external_change",
+                            words,
+                            "scene",
+                            "Someone else saved the map since; the edits are kept in Studio and in its recovery copy. Ask the person in Studio to save them under another name.",
+                        )
+                    } else {
+                        failure(
+                            "save_failed",
+                            words,
+                            "scene",
+                            "Check the map's folder is writable and has space; the edits are kept in Studio.",
+                        )
+                    }
+                })?;
+                *saved = true;
+            }
+        }
         self.history.mark_saved();
         self.record("scene_save", "Save scene", Tier::Write);
         Ok(json!({"revision":self.history.revision().to_string(),"dirty":false}))

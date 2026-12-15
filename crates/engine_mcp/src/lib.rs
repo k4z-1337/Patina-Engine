@@ -8,6 +8,7 @@ mod ai;
 mod animator;
 mod debugger;
 mod destruction;
+pub mod embed;
 mod material;
 mod navigation;
 mod net;

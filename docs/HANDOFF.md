@@ -8949,6 +8949,25 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_session` and `engine_mcp` suites, 387 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features), wasm32 and `x86_64-pc-windows-msvc` (engine_mcp, engine_session); fmt. Windows behaviour remains unverified until CI's Windows job runs it.
     - README verified unaffected: `--host` behaves as before.
 
+217. **Goal 1, ADR-0014 Phase 2, slice S6: engine_mcp lend mode (`engine_mcp::embed`), no Studio yet.**
+    - **What it is.** A program that holds the map itself (Studio, in S7) hosts the shared session. `EmbeddedHost::start(root, scene, writer, permissions, session_dir, wake)` publishes the endpoint and takes the program's writer lock; a failed start hands the lock back (`StartError`). `pump(LentMap, budget, max)` lends the program's document, history, registries, map-file tracker and the map's current path, answers waiting agent requests in arrival order, and hands everything back. A drop guard does the hand-back and sets the history's actor to `studio` again, also on panic. `stop()` disconnects agents (`session_host_gone`), withdraws the endpoint and returns the writer lock.
+    - **`Session::lent`** checks the map's paths as `open` does (shared `MapPaths::check`) but reads nothing. Until a lend it holds a placeholder and refuses calls with `session_map_not_lent`. The baseline text becomes `Disk::{Baseline, Lent}`.
+    - **Saving in lend mode** goes through the lender's `KnownMapFiles::save` at the map as opened, as Studio's own save does. The program's next save knows the agent's, and the reverse. A map someone else saved since is refused (`external_change`) and the edits go to its recovery copy; a plain write failure is `save_failed`. The 32 MiB check stays. Headless behaviour is unchanged.
+    - **Refused** with `session_hosted_by_studio`, naming what to ask the person:
+      - `project_upgrade` apply and restore (ruling 8). Its dry run, status, report and history still read.
+      - `project_file_edit`, until S9 routes agents' file actions through Studio's own Files code.
+    - **`project_files`** rescans on each call in lend mode, since the program makes every file change.
+    - **`PumpReport`**: `answered`, `revision_before` and `revision_after`; `saved`; `foreign` (each agent change: revision, actor, entry, kind, the entry's own touched paths); `touched` (every path of the entries agents made, plus every entry an undo or redo moved, a cascade's included); `more` (stopped at the budget: pump again, as the wake is not re-armed); and `closed`.
+    - **`closed`**: the lent `scene_path` is not the hosted map (the program opened or saved another since), so nothing is lent or answered and the program should stop. This guards against an agent's save writing map B over map A's file.
+    - `UndoStack::touched_of(id)` works out one entry's touched paths only.
+    - **Review.** An adversarial review workflow (4 lenses, each finding verified to refute) confirmed five fixes, all made with tests: the map-identity guard (high), the `project_files` rescan, `save_failed` versus `external_change`, `touched` for cascades, and per-entry `touched_of`. It refuted fourteen others.
+    - **Tests**, each failing without its fix:
+      - `a_panic_while_lent_hands_the_map_back` (unit).
+      - `lend::an_agent_edits_saves_and_is_refused_through_a_lent_map`: a real `patina-mcp --stdio --write` agent against a test-owned map. It covers the edit landing in the lender's document; the actor reset; a dry run; the agent's undo, with `touched`; saves both ways; the external-change refusal with the recovery copy; the 32 MiB refusal; the plan read but apply refused; the file-action refusal; the rescanned listing; tools/list under 32 KiB; `closed` with the hosted file untouched; `stop` and `session_host_gone`.
+      - Mutations confirmed the failures: the actor reset, saving through the tracker, the upgrade refusal, the identity check, the moved entries and the rescan.
+    - Gates: `engine_mcp`, `engine_session` and `engine_scene` suites, 484 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features), wasm32 and `x86_64-pc-windows-msvc` (engine_mcp); fmt.
+    - README verified unaffected: a library API with no user-facing surface until S7.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
