@@ -621,3 +621,61 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
         .unwrap();
     assert!(!studio.prefab_drafts.get(CRATE).unwrap().dirty());
 }
+
+#[test]
+fn an_agent_reloads_studios_prefab_and_the_person_can_undo() {
+    use super::prefab_edit::{CRATE, write_crate};
+    use engine_scene::drafts::PrefabOp;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            write_crate(root);
+        });
+    studio.open_project_file(CRATE);
+    let registry = studio.registry.clone();
+    let edit = studio
+        .prefab_drafts
+        .apply(
+            CRATE,
+            None,
+            PrefabOp::Category("Person".into()),
+            &registry,
+            None,
+            false,
+        )
+        .unwrap();
+    let file = root.join(CRATE);
+    let mut disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    disk["category"] = json!("Disk");
+    std::fs::write(&file, serde_json::to_vec(&disk).unwrap()).unwrap();
+    let revision = edit.draft.revision().to_string();
+    let go = |c: &mut super::Client, dry| {
+        c.call(
+            "prefab_edit",
+            json!({"path": CRATE, "expected_revision":revision, "op":"reload","dry_run":dry}),
+            true,
+        )
+    };
+    let (c, preview) = agent(&mut studio, c, |c| go(c, true));
+    assert_eq!(preview["definition"], disk);
+    assert_eq!(studio.prefabs.get("prop.crate").unwrap().category, "Props");
+    let (_c, outcome) = agent(&mut studio, c, |c| go(c, false));
+    assert_eq!(outcome["saved"], true);
+    assert_eq!(studio.prefabs.get("prop.crate").unwrap().category, "Disk");
+    assert!(
+        studio
+            .console
+            .iter()
+            .any(|e| e.text.contains("An agent reloaded prefab"))
+    );
+    let undone = studio
+        .prefab_drafts
+        .apply(CRATE, None, PrefabOp::Undo, &registry, None, false)
+        .unwrap();
+    assert_eq!(undone.draft.value().category, "Person");
+    assert!(undone.draft.dirty());
+    studio.execute_command_action(engine_editor::CommandAction::SaveAll);
+    assert_eq!(studio.last_error_banner, None);
+    let written: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(written["category"], "Person");
+    assert_eq!(written["x_tool"], disk["x_tool"]);
+}

@@ -372,8 +372,8 @@ impl Session {
     }
 
     /// `prefab_edit`: one op on a prefab draft `prefab_read` opened, through the edit path
-    /// Studio's prefab tab uses; while Studio hosts the map, on Studio's own drafts. A save makes
-    /// the saved prefab the map's defaults, as Studio's does.
+    /// Studio's prefab tab uses; while Studio hosts the map, on Studio's own drafts. A save or reload makes
+    /// the file's prefab the map's defaults, as Studio's does.
     pub(super) fn prefab_edit(
         &mut self,
         args: Value,
@@ -387,7 +387,7 @@ impl Session {
             args,
             writable,
         )?;
-        if edited.saved
+        if edited.refresh_defaults
             && let Some(path) = edited.result["path"].as_str()
             && let Some(draft) = self.prefab_drafts.get(path)
         {

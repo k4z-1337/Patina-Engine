@@ -9391,4 +9391,21 @@ hosts now repair the file without losing plugin components or other
 unknown keys. Tests cover preview, revisions, audit, shared undo, redo,
 save, recovery cleanup and the tools/list budget. Local gates passed
 38 MCP stdio, six editor and eight scene tests, fmt and strict Clippy
-on all three crates. The byte baseline and Reload are next.
+on all three crates.
+
+Prefab saves now compare SHA-256 of the bytes read or written. On
+2f72fa2 replacing a space by a tab passed preview and was overwritten
+by save. Both hosts now refuse it. Studio Reload and `prefab_edit` op
+`reload` adopt the current file, update the map's defaults and clear
+the draft's own recovery copy. Undo restores prior edits against that
+baseline. Changes to formatting alone advance the revision without an
+empty undo entry. A different prefab ID is refused, matching the identity
+check on recovery. A failed or previewed reload keeps the draft and copy.
+This is a pre-write check, with no cross-process file lock.
+
+Local checks passed 40 selected stdio tests, seven Studio prefab tests,
+ten scene prefab tests, MCP library and registered-component acceptance,
+and a second selection of 29 script and shared-session tests. Workspace
+fmt and strict all-target Clippy on all three crates passed. No hosted
+CI or merge. Reconcile this section and the README branch label when
+integrating. Item 244's Trash/Undo and duplicate-ID opening issues remain.

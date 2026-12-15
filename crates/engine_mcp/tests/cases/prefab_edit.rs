@@ -100,6 +100,7 @@ fn an_agent_edits_a_prefab_as_studio_s_prefab_tab_does() {
         .as_array()
         .unwrap();
     assert!(ops.contains(&json!("unset_field")));
+    assert!(ops.contains(&json!("reload")));
     let doc = c.call("docs_search", json!({"query": "unset_field"}), true);
     assert!(doc.to_string().contains("prefab_edit"), "{doc}");
     let size = tools.to_string().len();
@@ -284,6 +285,16 @@ fn a_prefab_save_never_writes_over_a_file_changed_since_it_was_read() {
         true,
     );
     assert_eq!(dry["definition"]["category"], "Mine");
+    let refused = edit(&mut reader, &rev(&draft), "reload", json!({}), false);
+    assert_eq!(refused["code"], "permission_denied");
+    let peek = edit(
+        &mut reader,
+        &rev(&draft),
+        "reload",
+        json!({"dry_run": true}),
+        true,
+    );
+    assert_eq!(peek["changed"], false);
     drop(reader);
 
     let mut c = open(root, true);
@@ -435,4 +446,75 @@ fn unset_field_repairs_a_refused_save_without_losing_other_data() {
     assert_eq!(logged[0]["tool"], "prefab_edit");
     assert_eq!(logged[0]["tier"], "write");
     assert!(logged[0]["actor"].is_string());
+}
+
+#[test]
+fn formatting_only_conflict_requires_reload_then_undo_can_restore_edits() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let path = root.join(CRATE);
+    let original = write_crate(root);
+    let mut c = open(root, true);
+    let opened = read(&mut c, CRATE);
+    let draft = edit(
+        &mut c,
+        &rev(&opened),
+        "category",
+        json!({"text":"Mine"}),
+        true,
+    );
+    // An equal-length whitespace edit cannot be spotted by size or JSON equality.
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    let formatted = bytes.replacen(": ", ":\t", 1);
+    assert_ne!(bytes, formatted);
+    assert_eq!(bytes.len(), formatted.len());
+    std::fs::write(&path, &formatted).unwrap();
+    for dry in [false, true] {
+        let error = edit(&mut c, &rev(&draft), "save", json!({"dry_run":dry}), false);
+        assert_eq!(error["code"], "prefab_changed_on_disk");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), formatted);
+    }
+    let stale = edit(&mut c, &rev(&opened), "reload", json!({}), false);
+    assert_eq!(stale["code"], "revision_conflict");
+    let preview = edit(
+        &mut c,
+        &rev(&draft),
+        "reload",
+        json!({"dry_run":true}),
+        true,
+    );
+    assert_eq!(preview["definition"], original);
+    assert_eq!(preview["saved"], true);
+    assert_eq!(rev(&preview), rev(&draft));
+    assert_eq!(read(&mut c, CRATE)["definition"], draft["definition"]);
+    let conflict = edit(
+        &mut c,
+        &rev(&draft),
+        "save",
+        json!({"dry_run": true}),
+        false,
+    );
+    assert_eq!(conflict["code"], "prefab_changed_on_disk");
+    let reloaded = edit(&mut c, &rev(&draft), "reload", json!({}), true);
+    assert_eq!(reloaded["definition"], original);
+    assert_eq!(reloaded["saved"], true);
+    assert_ne!(rev(&reloaded), rev(&draft));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), formatted);
+    let again = edit(&mut c, &rev(&reloaded), "reload", json!({}), true);
+    assert_eq!(again["changed"], false);
+    assert_eq!(rev(&reloaded), rev(&again));
+    let undo = edit(&mut c, &rev(&reloaded), "undo", json!({}), true);
+    assert_eq!(undo["definition"], draft["definition"]);
+    assert_eq!(undo["saved"], false);
+    let saved = edit(&mut c, &rev(&undo), "save", json!({}), true);
+    assert_eq!(saved["saved_as"], "written");
+    assert_eq!(file(root), draft["definition"]);
+    let history = c.call("history_list", json!({}), true);
+    assert_eq!(
+        history["actions"]
+            .to_string()
+            .matches("prefab reload")
+            .count(),
+        1
+    );
 }
