@@ -9663,6 +9663,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Lints: fmt; Clippy `-D warnings` for the workspace, all targets with CI's features, and `engine_net` with `quic`, on 1.98.1 and 1.100.1; CI's wasm32-unknown-unknown workspace command; `engine_net` lib and tests on wasip1.
     - README updated: the reconnecting-avatars line is now main truth.
 
+287. **CI: every desktop test binary runs even when one fails, and the failure annotation names every failing test** (Peter, hub #3165; follows item 272).
+    - Workflow: the desktop-build matrix's "Run unit and integration tests" step (windows-latest and macos-latest) now passes `--no-fail-fast`. On macOS, cargo used to stop at `engine_gpu_2d`'s failing binary (item 222) before `engine_mcp` ran. That was the only workflow change. No test is weakened, ignored or gated, and nothing was renamed or added. The Windows leg is green, so the flag only matters there if a test fails.
+    - `.github/scripts/report-test-failure.py`: its 12-line deque mixes failing names with four detail lines per panic or `error:` line, so several failing binaries pushed earlier names out. Fed a cargo-style run with four failures across three binaries, the old annotation named only the last one; the known item-222 name and both `engine_mcp` names were gone. Each `... FAILED` line is now also kept in its own list (first 60, then "... and N more failing tests"), placed ahead of the unchanged detail block. Checked locally against the old script: the passed-through output is byte for byte the same; a pass prints no annotation; a compile error's annotation is identical; exit codes 0, 3 and 101 are preserved; outside Actions nothing is printed.
+    - Not yet proven: hosted macOS proof comes only when CI runs on a push that includes this change. Until then Scenario A on macOS stays unproven and item 222 stays a known red; this change does not hide it. When that run lands, Scenario A counts as proven only if `engine_mcp`'s binaries ran and the annotation lists only the known failures.
+    - README verified unaffected: it already says macOS is untested for the shared session.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

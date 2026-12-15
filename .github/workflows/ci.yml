@@ -157,7 +157,7 @@ jobs:
       - name: Build desktop binaries and examples
         run: cargo build --locked --workspace --bins --examples --features debug
       - name: Run unit and integration tests
-        run: python .github/scripts/report-test-failure.py cargo test --locked --workspace --exclude xtask
+        run: python .github/scripts/report-test-failure.py cargo test --locked --workspace --exclude xtask --no-fail-fast
 
   gpu-tests:
     # T-137 P1a-0: the GPU readback suites, which are `#[ignore]`d unless `ENGINE_GPU_TESTS=1`
