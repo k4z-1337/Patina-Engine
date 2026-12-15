@@ -71,8 +71,15 @@ impl ProjectDraft {
             Ok(())
         }
     }
-    fn record(&mut self, actor: &str, command: &str) {
-        self.revision += 1;
+    /// The revision the next change takes, checked before anything changes: the counter never
+    /// wraps (AGENTS.md pointer-width rule 5).
+    fn next_revision(&self) -> Result<u64, String> {
+        self.revision.checked_add(1).ok_or_else(|| {
+            "The project creation draft has used every revision; restart the session.".into()
+        })
+    }
+    fn record(&mut self, revision: u64, actor: &str, command: &str) {
+        self.revision = revision;
         if self.audit.len() == 64 {
             self.audit.remove(0);
         }
@@ -96,9 +103,10 @@ impl ProjectDraft {
                 json!({"revision":self.revision.to_string(),"project":project,"scene":FIRST_SCENE,"dry_run":true}),
             );
         }
+        let next = self.next_revision()?;
         self.active = Some(project);
         self.undone = None;
-        self.record(actor, "project_create");
+        self.record(next, actor, "project_create");
         Ok(self.inspect())
     }
     pub fn history(
@@ -108,6 +116,7 @@ impl ProjectDraft {
         actor: &str,
     ) -> Result<Value, String> {
         self.check(expected)?;
+        let next = self.next_revision()?;
         match op {
             ProjectHistory::Undo => {
                 self.undone = Some(self.active.take().ok_or("Nothing to undo.")?)
@@ -117,6 +126,7 @@ impl ProjectDraft {
             }
         }
         self.record(
+            next,
             actor,
             match op {
                 ProjectHistory::Undo => "project_undo",
@@ -276,4 +286,32 @@ pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 mod storage;
-pub use storage::{WRITER_LOCK, check_destination, take_writer_lock};
+pub use storage::{
+    LockGuard, UNSAVED_LOCK, WRITER_LOCK, check_destination, exclude_unsaved_work,
+    hold_unsaved_lock, take_writer_lock,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The creation draft's revision counter refuses its last step rather than wrap, and
+    /// changes nothing when it does.
+    #[test]
+    fn the_creation_revision_never_wraps() {
+        let mut draft = ProjectDraft {
+            revision: u64::MAX,
+            ..ProjectDraft::default()
+        };
+        let project: EmptyProject =
+            serde_json::from_value(json!({"name": "Wrap", "tile_size": 16})).unwrap();
+        let refused = draft.create(u64::MAX, project, false, "test").unwrap_err();
+        assert!(refused.contains("every revision"), "{refused}");
+        assert_eq!(draft.revision(), u64::MAX);
+        assert!(draft.active.is_none() && draft.audit.is_empty());
+        let refused = draft
+            .history(u64::MAX, ProjectHistory::Redo, "test")
+            .unwrap_err();
+        assert!(refused.contains("every revision"), "{refused}");
+    }
+}

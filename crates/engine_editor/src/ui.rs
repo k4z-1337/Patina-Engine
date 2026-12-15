@@ -276,6 +276,9 @@ fn draw_studio_ui_frame(
         ui_state.comments.stop();
         studio.tick_autosave(dt_secs);
     }
+    // During Play too: editors such as materials stay editable while the game runs.
+    #[cfg(not(target_family = "wasm"))]
+    studio.sync_unsaved_lock();
 
     draw_title_menu_bar(root_ui, studio, ui_state);
     let drop_world = ui_state

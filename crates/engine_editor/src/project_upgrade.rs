@@ -67,7 +67,10 @@ impl StudioState {
     pub fn apply_project_upgrade(&mut self, plan_id: &str) -> Result<ApplyReceipt, String> {
         let root = self.upgrade_root()?;
         self.refuse_upgrade_with_unsaved_work()?;
+        // This window is clean now; it lets its own lock go at once rather than next frame.
+        self.sync_unsaved_lock();
         let _writer = take_writer_lock(&root)?;
+        let _no_edits = exclude_unsaved_work(&root)?;
         let receipt = fs::apply(&root, &registry()?, plan_id, STUDIO_ACTOR).map_err(message)?;
         let done = format!(
             "Upgrade {} was applied ({} file(s); the originals are in {}),",
@@ -83,7 +86,10 @@ impl StudioState {
     pub fn restore_project_upgrade(&mut self, record: u64) -> Result<RestoreReceipt, String> {
         let root = self.upgrade_root()?;
         self.refuse_upgrade_with_unsaved_work()?;
+        // This window is clean now; it lets its own lock go at once rather than next frame.
+        self.sync_unsaved_lock();
         let _writer = take_writer_lock(&root)?;
+        let _no_edits = exclude_unsaved_work(&root)?;
         let receipt = fs::restore(&root, record, STUDIO_ACTOR).map_err(message)?;
         let done = format!("Upgrade {record} was {},", receipt.status);
         self.reopen_after_upgrade(&root, &done)?;
@@ -337,10 +343,28 @@ fn destructive(id: &str) -> String {
     )
 }
 
+/// Keeps every Studio window from holding unsaved work in the project for the upgrade's run:
+/// refused while another window has some, as the upgrade would rewrite files under it.
+/// (This window has none, and has just let its own lock go with `sync_unsaved_lock`.)
+fn exclude_unsaved_work(
+    root: &std::path::Path,
+) -> Result<engine_scene::project::LockGuard, String> {
+    match engine_scene::project::exclude_unsaved_work(root) {
+        Ok(Ok(lock)) => Ok(lock),
+        Ok(Err(why)) => Err(format!(
+            "Not upgrading: another {why}, and the upgrade would rewrite the files it holds. \
+             Save or discard those edits in that window, then upgrade again."
+        )),
+        Err(e) => Err(format!(
+            "Could not check for unsaved work in Patina Studio: {e}"
+        )),
+    }
+}
+
 /// Takes the project's writer lock for an upgrade's apply or restore and its reopen: refused
 /// while an agent's writable MCP session holds it, as the upgrade would rewrite the map that
 /// session holds, and held meanwhile so no writable session starts mid-upgrade.
-fn take_writer_lock(root: &std::path::Path) -> Result<std::fs::File, String> {
+fn take_writer_lock(root: &std::path::Path) -> Result<engine_scene::project::LockGuard, String> {
     engine_scene::project::take_writer_lock(root).map_err(|e| {
         format!(
             "Not upgrading: an agent's MCP session can write this project ({e}), and the \

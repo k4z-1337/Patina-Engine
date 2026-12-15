@@ -3,8 +3,10 @@
 /dist/
 /web-dist/
 
-# Project writer lock retained between headless authoring sessions
+# Project writer lock retained between headless authoring sessions, and the lock a Studio
+# window holds while it has unsaved work
 .patina-mcp.lock
+.patina-studio.lock
 
 # Local settings / temp files
 *.log

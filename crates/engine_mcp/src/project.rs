@@ -33,7 +33,7 @@ enum Workspace {
     /// holds the project's writer lock, as a writable scene session does.
     Upgrade {
         root: PathBuf,
-        writer: Option<std::fs::File>,
+        writer: Option<engine_scene::project::LockGuard>,
     },
     Scene(Box<Session>),
 }

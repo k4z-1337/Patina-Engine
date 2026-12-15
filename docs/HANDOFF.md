@@ -8728,6 +8728,30 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The template's script file is still Studio's own draft. Creating a script over MCP is `project_file_edit`.
     - README verified unaffected.
 
+205. **Goal 1, ADR-0014 Phase 0: an upgrade waits for Studio's unsaved work.**
+    - **Reproduced** with the new test and the fix removed. Studio painted a tile and held it unsaved. Then:
+      - an agent's `project_upgrade` apply rewrote the project under it;
+      - so did a second Studio window's upgrade.
+      Item 193 had named this direction as waiting for Phase 2.
+    - **Fix:** `engine_scene::project::UNSAVED_LOCK` (`.patina-studio.lock`, beside `.patina-mcp.lock`).
+      - Each Studio window holds it shared (`hold_unsaved_lock`) while `has_any_unsaved_changes()` is true. `StudioState::sync_unsaved_lock` runs every frame, Play included, since editors such as materials stay editable while the game runs. It lets the lock go once everything is saved or discarded. A window that starts its own upgrade lets its lock go first, so it does not refuse itself in the frame it went clean. The operating system releases it if Studio stops.
+      - Every upgrade apply or restore takes it exclusively for its run (`exclude_unsaved_work`), from MCP and from Studio alike.
+      - While a window holds unsaved work, MCP refuses with `studio_unsaved_changes` ("Not upgrading: Patina Studio has unsaved work in this project…"), and another Studio window refuses in words. Nothing is written in either case.
+      - A window that cannot take the lock (an upgrade holds it, or the folder is read-only) tries again the next frame.
+      - `.gitignore` lists `.patina-studio.lock` beside `.patina-mcp.lock`, so opening the in-repo templates or fixtures in Studio leaves nothing to commit.
+    - **Proof:** `project_upgrade.rs`, `an_upgrade_waits_for_studio_s_unsaved_work`:
+      - another Studio window's upgrade and an agent's are refused, with no manifest, record or backup written;
+      - once Studio's edit is undone back to as opened, the agent's upgrade applies;
+      - a window that edits and undoes with no frame between then restores the upgrade itself.
+      - Each half fails without its fix.
+    - **Lock release:** both project locks are now a `LockGuard` that unlocks explicitly when dropped, not just closed.
+      - A child process that another thread spawns meanwhile shares the open file until it starts its program, so closing alone left the lock held for that moment.
+      - That made the new test, and item 193's `studio_does_not_upgrade_while_an_agent_can_write_the_project`, fail about once in 45 runs of the whole `stdio` binary: an MCP server started just after Studio let go found the lock still held.
+      - After the change, 60 whole-binary runs passed.
+    - **Also fixed:** the ADR's last "Found while drafting" item. `ProjectDraft`'s revision counter now refuses its last step rather than wrap, with nothing changed (`project::tests::the_creation_revision_never_wraps`; the old `+= 1` panicked in debug).
+    - **Remain (named):** the lock covers upgrades only. Ordinary saves already refuse to overwrite a file changed since it was read (items 190–191).
+    - README verified unaffected. It describes the upgrade's report, backup and restore, not who may run it.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8750,7 +8774,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Brush footprint and stamp paste run `tile.paint` edits (item 202).
    - Prefab place, single drag and single Delete run the shared edits (item 203).
    - Behaviour attach and detach run the shared edits (item 204). Recover already shares `RecoverMapCommand` with MCP's `scene_recover`. Every Studio map edit now goes through `SceneEdit`, except the new-map template's player spawn on a fresh document.
-   - Phase 0 next: the rest of ADR-0014 Phases 0–2, in the ADR's order.
+   - An upgrade waits for Studio's unsaved work (item 205). With that, ADR-0014 Phase 0 is done.
+   - Next: Phase 1, the headless shared slice (one host serving several stdio bridges over local IPC for one map; one session log; document-level conflict rejection; undo by entry ID across clients; an in-memory audit; Scenario B).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

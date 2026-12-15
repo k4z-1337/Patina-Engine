@@ -1101,6 +1101,11 @@ pub struct StudioState {
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
     parked_maps: BTreeMap<String, MapTabState>,
+    /// The project folder and the lock that says this window has unsaved work there
+    /// (`engine_scene::project::UNSAVED_LOCK`), held while it has any, so an upgrade elsewhere
+    /// refuses rather than rewrite files under it.
+    #[cfg(not(target_family = "wasm"))]
+    unsaved_lock: Option<(PathBuf, engine_scene::project::LockGuard)>,
     /// The map files Studio read or wrote, with what it last read or wrote there, so a save never
     /// silently replaces a map another host saved since (`engine_scene::document::KnownMapFiles`).
     #[cfg(not(target_family = "wasm"))]
@@ -1244,6 +1249,8 @@ impl StudioState {
             scripts,
             files: ProjectExplorerState::new_with_sample(),
             parked_maps: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            unsaved_lock: None,
             #[cfg(not(target_family = "wasm"))]
             known_maps: Default::default(),
             prefab_drafts: BTreeMap::new(),
@@ -3808,6 +3815,23 @@ impl StudioState {
         for failure in failures {
             self.log(LogLevel::Warn, failure);
         }
+    }
+
+    /// Holds the project's unsaved-work lock while this window has unsaved work in it, and
+    /// lets it go once everything is saved or discarded. Called every frame; a lock it cannot
+    /// take now (an upgrade holds it, or the folder is read-only) is tried again next frame.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn sync_unsaved_lock(&mut self) {
+        let root = self.files.project_root.clone();
+        let wanted = root.filter(|_| self.has_any_unsaved_changes());
+        if self.unsaved_lock.as_ref().map(|(r, _)| r) == wanted.as_ref() {
+            return;
+        }
+        self.unsaved_lock = wanted.and_then(|root| {
+            engine_scene::project::hold_unsaved_lock(&root)
+                .ok()
+                .map(|lock| (root, lock))
+        });
     }
 
     /// Advances the 60-second background autosave timer while unsaved edits exist.

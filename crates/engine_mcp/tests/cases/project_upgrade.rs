@@ -688,6 +688,75 @@ fn studio_does_not_upgrade_while_an_agent_can_write_the_project() {
     assert!(!root.join("patina.project.json").exists(), "restored");
 }
 
+/// An upgrade does not rewrite files under a Studio window's unsaved work (ADR-0014 Phase 0):
+/// while Studio holds edits it has not saved, an agent's upgrade and another Studio window's
+/// are refused with nothing written. Once the edits are undone, the window lets the lock go and
+/// the agent's upgrade applies. A window that has just gone clean upgrades without waiting a
+/// frame for its own lock to go.
+#[test]
+fn an_upgrade_waits_for_studio_s_unsaved_work() {
+    let project = preview_meadowbrook();
+    let root = project.path();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let plan = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+    studio.active_layer = "Ground".into();
+    studio.selected_tile_id = 5;
+    studio
+        .paint_tile_at(glam::IVec2::new(900, 900), None)
+        .unwrap();
+    assert!(studio.has_any_unsaved_changes());
+    studio.sync_unsaved_lock();
+    let untouched = |why: &str| {
+        assert!(
+            !root.join("patina.project.json").exists(),
+            "{why}: nothing written"
+        );
+        assert!(
+            !root.join(".patina-upgrade").exists(),
+            "{why}: no record or backup"
+        );
+    };
+
+    let mut other = engine_editor::StudioState::new_with_sample();
+    other.open_project_directory(root).unwrap();
+    let refused = other.apply_project_upgrade(&plan).unwrap_err();
+    assert!(
+        refused.contains("Patina Studio has unsaved work"),
+        "{refused}"
+    );
+    untouched("another Studio window");
+    drop(other);
+
+    let mut c = on_folder(root, true, false, None);
+    let refused = upgrade(
+        &mut c,
+        json!({"operation": "apply", "plan_id": plan}),
+        false,
+    );
+    assert_eq!(refused["code"], "studio_unsaved_changes", "{refused}");
+    untouched("an agent");
+
+    // Undone to as opened, the window lets the lock go and the agent's upgrade runs.
+    studio.undo().unwrap();
+    assert!(!studio.has_any_unsaved_changes());
+    studio.sync_unsaved_lock();
+    let applied = upgrade(&mut c, json!({"operation": "apply", "plan_id": plan}), true);
+    assert!(root.join("patina.project.json").exists());
+    drop(c);
+
+    // The window edits and undoes again, with no frame between, and restores the upgrade
+    // itself: its own lock, still held, does not refuse it.
+    studio
+        .paint_tile_at(glam::IVec2::new(901, 900), None)
+        .unwrap();
+    studio.sync_unsaved_lock();
+    studio.undo().unwrap();
+    let record = applied["record"].as_str().unwrap().parse().unwrap();
+    studio.restore_project_upgrade(record).unwrap();
+    assert!(!root.join("patina.project.json").exists(), "restored");
+}
+
 /// Applying and restoring an upgrade are both destructive (ADR-0014 (e); restoring writes the
 /// backed-up originals over the project's files). The dry run says what applying would be, both
 /// results report their tier, and the session's audit names both with their tier: the audit is

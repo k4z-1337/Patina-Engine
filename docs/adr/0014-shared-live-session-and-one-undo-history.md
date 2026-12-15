@@ -10,7 +10,7 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–204.
+Progress is in HANDOFF items 190–205.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -492,10 +492,10 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 **0. Prerequisites.** Each one is useful alone.
 
 - Studio's map saves (`save_scene_to` and `save_map_document`) check the disk against a baseline, as MCP's does. This ends today's silent overwrite of a map an agent saved. It is a reproducible data-loss bug and could be a slice on its own (see "Found while drafting"). Done in HANDOFF item 190.
-- `project_upgrade` learns that another host holds unsaved work, or refuses while another host is attached.
+- `project_upgrade` learns that another host holds unsaved work, or refuses while another host is attached. (Done in HANDOFF items 193 and 205. Studio refuses while an agent's writable session holds the writer lock. Each Studio window holds `.patina-studio.lock` shared while it has unsaved work, and every upgrade's apply or restore, from MCP or from Studio, takes it exclusively for its run, so it refuses rather than rewrite files under those edits.)
 - The Cold `--write` path takes the lock. The release-and-retake window during an upgrade reopen closes. (The window is closed in HANDOFF item 192. The Cold path writes only through `publish`, which already takes the folder exclusively, and a lock file would break its empty-folder rule; one host per uncreated root moves to Phase 1's rendezvous.)
 - Add a `Destructive` tier. (Done in HANDOFF items 194 and 196: `engine_scene::tier` lists `entity.delete`, `file.trash`, `project.upgrade.apply` and `project.upgrade.restore`. `entities.delete`, which deletes a list of entities at once, carries `entity.delete`'s tier with no ID of its own (Peter, hub #3006). Restoring an upgrade is this ADR's "overwriting a file". No save is one: every save writes only its own document and refuses a file changed on disk. Other commands that rewrite files are not on the list: apply, a rename or move re-pointing references in other maps, and Undo File Action. Peter ruled (hub #3001) that rename, move and Undo File Action stay `write`. If a test shows either silently overwriting a file changed on disk since it was read, that is a data-loss bug to fix, not a tier to relabel. Until proposals exist, the tier is declared, reported and audited, and still runs under `--write`.)
-- Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms. (Tileset done in HANDOFF item 198 as `layer.tileset.set`; fill in item 199 as `tile.fill`; group move in item 200 as `entities.move`; group delete in item 201 as `entities.delete`.)
+- Move Studio's direct call sites onto the serializable path, and give the tileset, group and fill commands MCP-expressible forms. (Done. Tileset in HANDOFF item 198 as `layer.tileset.set`; fill in item 199 as `tile.fill`; group move in item 200 as `entities.move`; group delete in item 201 as `entities.delete`; the brush footprint and stamps, prefab placement, drag, Delete and behaviours in items 202–204. Recover already shared `RecoverMapCommand`. The one direct apply left is the player spawn a new-map template places on a fresh document before its history begins.)
 - Give history entries an actor, an entry ID and their touched paths. (Done in HANDOFF item 195, in the shared `UndoStack`; MCP lists them in `history_list`.)
 - Reconcile the actor spellings. (Done in HANDOFF item 197: `engine_scene::actor` spells `studio`, `batch` and `stdio:<client>`, and every MCP record uses the host's one spelling.)
 
@@ -570,30 +570,27 @@ README and HANDOFF change in each phase that changes what users see. The README'
 
 ## Found while drafting
 
-These are reported for Peter. Nothing was changed.
+These were reported for Peter when drafting; nothing was changed then. Each is now resolved, as noted.
 
 - **Silent overwrite.** A Studio map save overwrites a map an MCP session saved, with no check (`state.rs:3440`, `:5973-5980`). Reproduced and fixed since, in HANDOFF item 190.
-- **Upgrade blind spot.** `project_upgrade` cannot see a running Studio's unsaved work (`crates/engine_mcp/src/project.rs:228-231`).
-- **Unlocked writer.** A Cold `--write` MCP host writes project files without the writer lock (`project.rs:71-81`).
-- **Unchecked counter.** `ProjectDraft`'s revision counter increments unchecked (`crates/engine_scene/src/project/mod.rs:75`).
+- **Upgrade blind spot.** `project_upgrade` cannot see a running Studio's unsaved work (`crates/engine_mcp/src/project.rs:228-231`). Fixed since, in HANDOFF item 205.
+- **Unlocked writer.** A Cold `--write` MCP host writes project files without the writer lock (`project.rs:71-81`). Resolved in HANDOFF item 192: it writes only through `publish`, which takes the folder exclusively.
+- **Unchecked counter.** `ProjectDraft`'s revision counter increments unchecked (`crates/engine_scene/src/project/mod.rs:75`). Fixed since, in HANDOFF item 205: it refuses its last step rather than wrap.
 
 ## Not decided, not implemented
 
-Nothing in this ADR is implemented. None of these exist today:
+Phase 0 is implemented (HANDOFF items 190–205): the `Destructive` tier, actors, entry IDs and touched paths on history entries, and Studio's map edits on the serializable path. None of these exist yet:
 
 - a session host, local IPC or an attach mode;
 - an event cursor;
 - leases, presence, scopes, proposals or approvals;
-- a `Destructive` tier;
-- actors on edit-history entries, or undo by entry ID;
-- path-level change tracking;
+- undo by entry ID across clients;
+- path-level conflict detection;
 - a durable edit journal or audit;
 - host-crash replay.
 
-Every recommendation above is undecided, as are:
+Peter's acceptance at the top settles the Windows pipe (the default ACL plus the token) and the destructive-command list. Still undecided:
 
-- how the Windows pipe is secured;
 - the lease TTL;
 - the history cap;
-- the destructive-command list;
 - whether prefab and script editing join the command layer before or after Phase 2.

@@ -19,12 +19,13 @@ const RETRY_LIMIT: usize = 16;
 
 /// Domain errors are returned in a successful MCP tool response with `isError` set.
 pub type ToolResult = Result<Value, Value>;
+use engine_scene::project::LockGuard;
 pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
     json!({"code":code,"message":message.to_string(),"path":path,"hint":hint})
 }
 /// Takes the project's single-writer lock, `.patina-mcp.lock`, held by every writable host on
 /// the project for as long as it may write.
-pub(crate) fn take_writer_lock(root: &Path) -> Result<File, String> {
+pub(crate) fn take_writer_lock(root: &Path) -> Result<LockGuard, String> {
     #[cfg(test)]
     LOCKS_TAKEN.with(|n| n.set(n.get() + 1));
     engine_scene::project::take_writer_lock(root)
@@ -302,7 +303,7 @@ pub struct Session {
     /// and `scene_save`'s clearing all use it.
     opened: PathBuf,
     baseline: String,
-    writer: Option<File>,
+    writer: Option<LockGuard>,
     audit: VecDeque<Value>,
     execute: bool,
     playtest: crate::playtest::Captures,
@@ -338,7 +339,7 @@ impl Session {
         Self::open_locking(root, relative, permissions, registry, false)
     }
     /// Gives this session the writer lock `writer` (from the session it replaces).
-    pub(crate) fn adopt_writer(&mut self, writer: Option<File>) {
+    pub(crate) fn adopt_writer(&mut self, writer: Option<LockGuard>) {
         self.writer = writer;
     }
     fn open_locking(
@@ -492,7 +493,7 @@ impl Session {
     }
     /// Hands this session's writer lock to the session reopened in its place, so the lock is
     /// never free between them.
-    pub(crate) fn hand_over_writer(&mut self) -> Option<File> {
+    pub(crate) fn hand_over_writer(&mut self) -> Option<LockGuard> {
         self.writer.take()
     }
     /// Takes back what [`Self::release_for_reopen`] gave up when no fresh session opened. The

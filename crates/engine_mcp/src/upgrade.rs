@@ -140,6 +140,32 @@ pub(crate) fn call(
             ));
         }
     }
+    // Held for the apply or restore: no Studio window holds unsaved work meanwhile.
+    let _no_studio_edits = if mutating {
+        Some(match engine_scene::project::exclude_unsaved_work(root) {
+            Ok(Ok(lock)) => lock,
+            Ok(Err(why)) => {
+                return Err(failure(
+                    "studio_unsaved_changes",
+                    format!(
+                        "Not upgrading: {why}, and the upgrade would rewrite the files it holds."
+                    ),
+                    "project",
+                    "Ask the person using Patina Studio to save or discard their edits, then try again.",
+                ));
+            }
+            Err(e) => {
+                return Err(failure(
+                    "upgrade_lock_failed",
+                    format!("Could not check for unsaved work in Patina Studio: {e}"),
+                    "project",
+                    "Check the project folder is writable, then try again.",
+                ));
+            }
+        })
+    } else {
+        None
+    };
     let registry = registry()?;
     let value = match a.operation {
         Operation::Status => {
