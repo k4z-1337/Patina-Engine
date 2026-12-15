@@ -66,6 +66,7 @@ impl StudioState {
     /// Refused while anything is unsaved: the upgrade rewrites project files.
     pub fn apply_project_upgrade(&mut self, plan_id: &str) -> Result<ApplyReceipt, String> {
         let root = self.upgrade_root()?;
+        self.refuse_upgrade_while_sharing()?;
         self.refuse_upgrade_with_unsaved_work()?;
         // This window is clean now; it lets its own lock go at once rather than next frame.
         self.sync_unsaved_lock();
@@ -85,6 +86,7 @@ impl StudioState {
     /// Restores (undoes) upgrade `record`, then reopens the project from disk.
     pub fn restore_project_upgrade(&mut self, record: u64) -> Result<RestoreReceipt, String> {
         let root = self.upgrade_root()?;
+        self.refuse_upgrade_while_sharing()?;
         self.refuse_upgrade_with_unsaved_work()?;
         // This window is clean now; it lets its own lock go at once rather than next frame.
         self.sync_unsaved_lock();
@@ -94,6 +96,20 @@ impl StudioState {
         let done = format!("Upgrade {record} was {},", receipt.status);
         self.reopen_after_upgrade(&root, &done)?;
         Ok(receipt)
+    }
+
+    /// Refused while Studio shares its map with agents: the upgrade rewrites and reopens the
+    /// map they are editing, and Studio holds the project's writer lock for them.
+    fn refuse_upgrade_while_sharing(&self) -> Result<(), String> {
+        match self.sharing_status() {
+            Some(s) => Err(format!(
+                "Not upgrading: Studio shares `{}` with agents, and the upgrade would rewrite the \
+                 map they are editing. Stop sharing (Command Palette: Share Map with Agents / \
+                 Stop Sharing), then upgrade again.",
+                s.map
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The open project's upgrades, oldest first.

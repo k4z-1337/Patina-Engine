@@ -55,6 +55,9 @@ winit.workspace = true
 engine_net = { workspace = true, features = ["quic"] }
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
 engine_destruction_2d = { workspace = true, features = ["ecs", "art-files"] }
+# The editor-only host library: Studio hosts the shared session (ADR-0014 Phase 2). Never in
+# the web build or a game; CI's dependency-tree guards check both.
+engine_mcp.workspace = true
 
 [dev-dependencies]
 engine_scene = { workspace = true, features = ["save"] }

@@ -35,7 +35,7 @@ pub use runtime::{
     DroppedCameraCue, ExecutionLimits, HostActionValidatorFn, HostQueryFn, InstanceRuntimeState,
     InteractionIntent, MAX_CHECKPOINT_COUNTER, MAX_VM_NESTING, PatinaBehavior, PendingTimer,
     RuntimeCheckpoint, ScriptCameraCue, ScriptCameraKind, ScriptRuntime, StagedDomainCommand,
-    TickOutcome, UiActionIntent, patina_behavior_descriptor,
+    TickOutcome, UiActionIntent, patina_behavior_descriptor, register_authoring,
 };
 pub use types::{
     AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION,

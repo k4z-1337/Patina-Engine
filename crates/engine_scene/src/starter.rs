@@ -448,6 +448,22 @@ fn merge_json(dst: &mut Value, patch: &Value) {
 }
 
 /// Registers Patina Studio's starter game-agnostic components and prefabs.
+/// Whether `prefab` is one of the starter pack's own, exactly as [`register_starter_pack`]
+/// registers it: a project's prefab file with the same ID is not. Every authoring host resolves
+/// the starter prefabs, so a map that uses one opens alike everywhere; Studio offers them for
+/// placing only in projects that include the sample assets.
+pub fn is_starter_prefab(prefab: &PrefabDocument) -> bool {
+    static STARTER: std::sync::OnceLock<PrefabRegistry> = std::sync::OnceLock::new();
+    STARTER
+        .get_or_init(|| {
+            let mut prefabs = PrefabRegistry::new();
+            register_starter_pack(&mut ComponentRegistry::new(), &mut prefabs);
+            prefabs
+        })
+        .get(&prefab.prefab_id)
+        .is_some_and(|starter| starter == prefab)
+}
+
 pub fn register_starter_pack(registry: &mut ComponentRegistry, prefabs: &mut PrefabRegistry) {
     registry.register(sample_npc_descriptor());
     registry.register(player_spawn_descriptor());
@@ -773,8 +789,16 @@ impl SceneValidator for StarterSceneValidator {
             .filter(|l| l.name != "Collision")
             .map(|l| l.painted_tile_count())
             .sum();
-        // Painted terrain and a Player Spawn are conventions of the installed sample pack.
-        let uses_sample_pack = prefabs.get("player.spawn").is_some();
+        // Painted terrain and a Player Spawn are conventions of the starter pack, for maps that
+        // use it. Every authoring host registers the pack (ADR-0014 Phase 2), so whether it is
+        // registered says nothing about the map.
+        let uses_sample_pack = doc.entities.values().any(|rec| {
+            rec.prefab
+                .as_deref()
+                .and_then(|id| prefabs.get(id))
+                .is_some_and(is_starter_prefab)
+                || rec.components.keys().any(|c| c.starts_with("sample."))
+        });
         if uses_sample_pack && total_tiles == 0 {
             out.push(ValidationProblem {
                 code: None,

@@ -2,7 +2,7 @@
 
 Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. 2D is the current focus, with strong pixel-art support. Early 3D rendering is already in tree, and full 3D support comes after 2D and Studio are complete. The same scene, script and game code runs on desktop or in a browser, using WebGPU with a WebGL2 fallback.
 
-Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Several agents can share one live session, with one document and one undo history, through `patina-mcp --host` (below). Studio keeps its own undo history for now, and its Undo History panel can undo any map entry by its ID, as an agent can; Studio joining that shared session is still to come. Until then, neither Studio nor an agent saves over a map the other saved after it was opened, and Studio does not save over a script changed on disk since it read it; the save is refused and the unsaved edits are kept.
+Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Several agents can share one live session, with one document and one undo history, through `patina-mcp --host` (below). Studio can also share its open map with agents on the same computer (below). An agent's edit then appears in Studio at once, under the agent's name, in Studio's own Undo History. Ctrl+Z takes back Studio's own edits, and the Undo History panel can undo any entry by its ID, as an agent can. Otherwise, neither Studio nor an agent saves over a map the other saved after it was opened, and Studio does not save over a script changed on disk since it read it; the save is refused and the unsaved edits are kept.
 
 ![The Meadowbrook sample open in Patina Studio, with the Files panel, a tile brush on the map and the guide script open in a tab](docs/screenshots/patina-studio-files-map.png)
 
@@ -55,6 +55,12 @@ To let several agents work on one map together, start a host on the project and 
 
 ```sh
 target/debug/patina-mcp --host --project /absolute/path/to/my-patina-game --write
+```
+
+Studio can be the host instead. Start it with `--share`, or choose Share Map with Agents in the Command Palette (Ctrl+P), and each `--stdio` server started on the project joins the map open in Studio; the map's header then shows Shared. The agent's requests run on Studio's own map and history between frames, so its edits, undos and saves are Studio's too. An edit planned against a revision Studio's own edit replaced is refused, naming `studio`, and `session_info` reports `hosted_by: "studio"`. While Studio hosts, an agent cannot apply a project upgrade or rename, move or delete project files; it is told to ask the person. Studio's own upgrade waits until sharing stops. Only the person starts or stops sharing. Sharing stops when they choose that command again, close Studio, or no longer have the map open, and the agents are then told the session has gone. A project another program already holds for writing, such as a `patina-mcp --host`, cannot be shared. Like the host, Studio shares only through a local socket on Linux; Windows is not supported yet. A long export started by an agent holds Studio's window until it finishes.
+
+```sh
+cargo run --locked -p engine_editor --bin patina-studio -- --project /absolute/path/to/my-patina-game --share
 ```
 
 A few more examples show particular features:

@@ -524,11 +524,10 @@ impl Session {
         let doc = SceneDocument::from_json(&baseline)?;
         // The shared judgement Studio opens maps with; its words, as a plain message.
         engine_scene::document::check_tile_chunks(&doc).map_err(|e| e.to_string())?;
+        // Studio's starter components, prefabs and script behaviors, built as Studio builds them
+        // (`engine_script::register_authoring`), so maps resolve here exactly as in Studio.
         let mut prefabs = PrefabRegistry::new();
-        // Studio's starter components, prefabs and script behaviors, so starter scenes such as
-        // Meadowbrook resolve here exactly as they do in Studio.
-        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
-        registry.register(engine_script::patina_behavior_descriptor());
+        engine_script::register_authoring(&mut registry, &mut prefabs);
         for warning in prefabs.load_project_prefabs(&root) {
             eprintln!("{warning}");
         }
@@ -1102,7 +1101,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery()}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio")}),
                 )
             }
             "scene_properties" => {

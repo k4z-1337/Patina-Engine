@@ -339,6 +339,8 @@ mod actors;
 mod lend;
 #[path = "cases/shared_session.rs"]
 mod shared_session;
+#[path = "cases/studio_hosts.rs"]
+mod studio_hosts;
 #[path = "cases/tween_stdio.rs"]
 mod tween_stdio;
 

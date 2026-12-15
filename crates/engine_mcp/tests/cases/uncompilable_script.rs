@@ -3267,13 +3267,14 @@ fn a_project_opened_second_registers_only_its_own_prefabs() {
         // What a fresh open has, named.
         let sample = second_kind == "sample assets";
         assert_eq!(display(&s, "npc.a_only"), None, "{case}");
-        assert_eq!(
+        // The built-in pack resolves in every project; Place offers it as the project declares.
+        assert!(
             display(&s, "player.spawn").is_some(),
-            sample,
             "{case}: the built-in pack"
         );
+        assert_eq!(s.place_offers_starter, sample, "{case}: offered");
         let ranger = display(&s, "npc.ranger");
-        assert_eq!(ranger.is_some(), sample, "{case}: the built-in ranger");
+        assert!(ranger.is_some(), "{case}: the built-in ranger");
         assert_ne!(ranger.as_deref(), Some("A's Ranger"), "{case}");
         assert_eq!(
             display(&s, "npc.guide_kit").as_deref(),
@@ -3285,16 +3286,14 @@ fn a_project_opened_second_registers_only_its_own_prefabs() {
             !s.files.folders.iter().any(|f| f == "Scripts/a_sub"),
             "{case}: no row"
         );
-        // MCP always registers the built-in pack, so a project of its own differs there (as a
-        // fresh open does); for a sample-assets project its problems equal Studio's.
-        if sample {
-            let mut c = open(&b, false);
-            assert_eq!(
-                studio_problems(&s),
-                mcp_problems(&mut c),
-                "{case}: Problems equal MCP's"
-            );
-        }
+        // Both hosts register the built-in pack (ADR-0014 Phase 2): the problems are equal for
+        // either kind of project.
+        let mut c = open(&b, false);
+        assert_eq!(
+            studio_problems(&s),
+            mcp_problems(&mut c),
+            "{case}: Problems equal MCP's"
+        );
         // Placing the first project's prefab ends as it does in a fresh session.
         let place = |t: &mut StudioState| {
             let r = t

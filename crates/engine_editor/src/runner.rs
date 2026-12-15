@@ -101,6 +101,36 @@ pub struct StudioLaunchOptions {
     pub headless: bool,
     /// Optional logical window dimensions `(width, height)` (defaults to `1440×900`).
     pub window_logical_size: Option<(f64, f64)>,
+    /// Share the opened map with agents on this computer once Studio starts (`--share`,
+    /// ADR-0014): `patina-mcp --stdio` on the project then joins Studio's session.
+    pub share_with_agents: bool,
+}
+
+/// What wakes Studio's window besides the platform: AccessKit, and agent requests for the
+/// shared session Studio hosts.
+enum StudioEvent {
+    Access(accesskit_winit::Event),
+    SharedSession,
+}
+
+impl From<accesskit_winit::Event> for StudioEvent {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Self::Access(event)
+    }
+}
+
+/// Starts sharing when `--share` asked for it. Sharing that cannot start is an error, as a
+/// project that cannot open is.
+fn share_on_launch(
+    studio: &mut StudioState,
+    options: &StudioLaunchOptions,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), String> {
+    studio.set_session_wake(Arc::clone(&wake));
+    if options.share_with_agents {
+        studio.start_sharing(None, wake)?;
+    }
+    Ok(())
 }
 
 /// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
@@ -260,11 +290,19 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         return run_headless_patina_studio(studio, keyboard_baseline, files_keyboard_case, options);
     }
 
-    let event_loop = EventLoop::<accesskit_winit::Event>::with_user_event()
+    let event_loop = EventLoop::<StudioEvent>::with_user_event()
         .build()
         .map_err(|e| format!("EventLoop init failed: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
+    let waker = std::sync::Mutex::new(proxy.clone());
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(proxy) = waker.lock() {
+            // A closed event loop has no window left to wake.
+            let _ = proxy.send_event(StudioEvent::SharedSession);
+        }
+    });
+    share_on_launch(&mut studio, &options, wake)?;
 
     let mut app = PatinaStudioDesktopApp {
         keyboard_baseline,
@@ -326,7 +364,7 @@ struct PatinaStudioDesktopApp {
     studio: StudioState,
     ui_state: StudioUiInteraction,
     options: StudioLaunchOptions,
-    proxy: EventLoopProxy<accesskit_winit::Event>,
+    proxy: EventLoopProxy<StudioEvent>,
     gpu: Option<DesktopGpuState>,
     last_frame_instant: Instant,
     rendered_frames: u32,
@@ -335,7 +373,7 @@ struct PatinaStudioDesktopApp {
     repaint_at: Option<Instant>,
 }
 
-impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
+impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;
@@ -378,7 +416,23 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
         self.gpu = Some(gpu);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: accesskit_winit::Event) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: StudioEvent) {
+        let event = match event {
+            StudioEvent::Access(event) => event,
+            StudioEvent::SharedSession => {
+                // Agent requests: answered here, on the UI thread, a bounded batch at a time. A
+                // batch that left requests waiting is continued from `about_to_wait`, after the
+                // frame and the person's input: woken from here, the platform would deliver it
+                // in this same batch of events, and a steady stream of requests would starve both.
+                if let Some(report) = self.studio.pump_shared_session()
+                    && (report.answered > 0 || report.closed)
+                    && let Some(gpu) = self.gpu.as_ref()
+                {
+                    gpu.window.request_redraw();
+                }
+                return;
+            }
+        };
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -796,6 +850,10 @@ impl ApplicationHandler<accesskit_winit::Event> for PatinaStudioDesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Agent requests the last batch left waiting are answered in the loop's next turn.
+        if self.studio.shared_session_has_more() {
+            let _ = self.proxy.send_event(StudioEvent::SharedSession);
+        }
         let Some(gpu) = &self.gpu else {
             return;
         };
@@ -1048,7 +1106,7 @@ fn verify_keyboard_acceptance(before: &SceneDocument, studio: &StudioState) -> R
 async fn init_desktop_gpu(
     event_loop: &ActiveEventLoop,
     window: Arc<Window>,
-    proxy: EventLoopProxy<accesskit_winit::Event>,
+    proxy: EventLoopProxy<StudioEvent>,
     ui_zoom_factor: Option<f32>,
 ) -> Result<DesktopGpuState, String> {
     let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
@@ -1416,8 +1474,11 @@ fn run_headless_patina_studio(
     let mut ui_state = StudioUiInteraction::new();
     let mut last_accesskit_tree: Option<egui::accesskit::TreeUpdate> = None;
     let mut keyboard_step = 0u32;
+    // Headless frames are drawn back to back, so each one answers waiting agent requests.
+    share_on_launch(&mut studio, &options, Arc::new(|| {}))?;
 
     for frame_idx in 0..=capture_frame {
+        studio.pump_shared_session();
         let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

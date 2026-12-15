@@ -20,7 +20,6 @@ use engine_scene::{
 };
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
-    patina_behavior_descriptor,
 };
 use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
@@ -28,9 +27,7 @@ use serde_json::{Value, json};
 use crate::project_files::{
     LeftRailMode, OpenTabKind, ProjectExplorerState, ProjectItemKind, VisibleTreeRow,
 };
-use crate::sample::{
-    PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene, register_studio_sample_pack,
-};
+use crate::sample::{PlayerSpawn, SampleNpc, SampleProp, build_meadowbrook_sample_scene};
 use crate::script_workspace::{
     BehaviorTemplateKind, ScriptDocument, ScriptViewMode, ScriptWorkspaceState, WorkspaceSurface,
 };
@@ -684,6 +681,8 @@ pub enum CommandAction {
     FindProjectFile,
     ToggleProjectFiles,
     DeleteSelectedEntity,
+    /// Share the open map with agents on this computer, or stop sharing it (ADR-0014).
+    ToggleSharingWithAgents,
 }
 
 /// Metadata row displayed in the `Ctrl+P` Command Palette.
@@ -717,6 +716,12 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
         action: CommandAction::ToggleProjectFiles,
         label: "Show / Focus Project Files Tree",
         category: "View",
+        shortcut: "",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ToggleSharingWithAgents,
+        label: "Share Map with Agents / Stop Sharing",
+        category: "File",
         shortcut: "",
     },
     CommandPaletteEntry {
@@ -917,11 +922,11 @@ pub(crate) fn studio_history(saved: bool) -> UndoStack {
 }
 
 /// Editor-owned state of one open map while a different map occupies the viewport.
-struct MapTabState {
-    doc: SceneDocument,
+pub(crate) struct MapTabState {
+    pub(crate) doc: SceneDocument,
     #[cfg(not(target_family = "wasm"))]
-    scene_path: PathBuf,
-    undo: UndoStack,
+    pub(crate) scene_path: PathBuf,
+    pub(crate) undo: UndoStack,
     camera: ViewportCamera,
     selected_entity: Option<SceneEntityId>,
     secondary_selection: BTreeSet<SceneEntityId>,
@@ -1073,6 +1078,9 @@ pub struct StudioState {
     pub selected_prefab_id: String,
     /// Category the Place browser lists (`"All"`, `"Characters"`, etc.).
     pub place_category_filter: String,
+    /// Whether Place offers the starter prefabs: in projects that include the sample assets, and
+    /// once the person picks a sample or template map. They resolve in every project either way.
+    pub place_offers_starter: bool,
     /// Snap entity placement and dragging to `doc.tile_size`.
     pub snap_to_grid: bool,
     /// Simple (3-tab) or Advanced (docked panels) UI layout.
@@ -1138,7 +1146,7 @@ pub struct StudioState {
     pub scripts: ScriptWorkspaceState,
     /// Project `Files` explorer, filter, and persistent Document Tabs (`T-35`).
     pub files: ProjectExplorerState,
-    parked_maps: BTreeMap<String, MapTabState>,
+    pub(crate) parked_maps: BTreeMap<String, MapTabState>,
     /// The project folder and the lock that says this window has unsaved work there
     /// (`engine_scene::project::UNSAVED_LOCK`), held while it has any, so an upgrade elsewhere
     /// refuses rather than rewrite files under it.
@@ -1147,7 +1155,14 @@ pub struct StudioState {
     /// The map files Studio read or wrote, with what it last read or wrote there, so a save never
     /// silently replaces a map another host saved since (`engine_scene::document::KnownMapFiles`).
     #[cfg(not(target_family = "wasm"))]
-    known_maps: engine_scene::document::KnownMapFiles,
+    pub(crate) known_maps: engine_scene::document::KnownMapFiles,
+    /// The shared live session Studio hosts for one of its maps, while it shares
+    /// ([`crate::live_session`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) sharing: Option<crate::live_session::Sharing>,
+    /// Wakes Studio's window when agent requests arrive; set by the window that runs Studio.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) session_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
     /// An undo or redo from the Undo History panel waiting for the user to confirm that the
     /// entries it needs go too (ADR-0014 (g): a cascade is never silent).
@@ -1211,8 +1226,8 @@ impl StudioState {
     pub fn new_with_sample() -> Self {
         let mut registry = ComponentRegistry::with_engine_defaults();
         let mut prefabs = PrefabRegistry::new();
-        register_studio_sample_pack(&mut registry, &mut prefabs);
-        registry.register(patina_behavior_descriptor());
+        // As the MCP host builds its own, so a map validates the same in both.
+        engine_script::register_authoring(&mut registry, &mut prefabs);
 
         let doc = build_meadowbrook_sample_scene(&registry, &prefabs);
         let first_npc = doc
@@ -1252,6 +1267,7 @@ impl StudioState {
             selected_tile_id: 3, // Dirt Path ready to paint out of the box
             selected_prefab_id: FRESH_PLACE_PREFAB.to_owned(),
             place_category_filter: FRESH_PLACE_CATEGORY.to_owned(),
+            place_offers_starter: true,
             snap_to_grid: true,
             ui_mode: UiMode::Simple, // Simple Mode by default; Advanced Dock opt-in (`#190`/`#195`)
             simple_tab: SimpleTab::Tiles,
@@ -1294,6 +1310,10 @@ impl StudioState {
             unsaved_lock: None,
             #[cfg(not(target_family = "wasm"))]
             known_maps: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            sharing: None,
+            #[cfg(not(target_family = "wasm"))]
+            session_wake: None,
             prefab_drafts: BTreeMap::new(),
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]
@@ -2631,8 +2651,9 @@ impl StudioState {
             return false;
         }
         // Choosing a sample template explicitly makes its authoring prefabs available.
+        self.place_offers_starter = true;
         if self.prefabs.get("player.spawn").is_none() {
-            register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
+            crate::sample::register_studio_sample_pack(&mut self.registry, &mut self.prefabs);
         }
         // A map another host makes there before this one is saved is not overwritten.
         #[cfg(not(target_family = "wasm"))]
@@ -3039,6 +3060,7 @@ impl StudioState {
             .filter(|pr| {
                 self.place_category_filter == "All" || pr.category == self.place_category_filter
             })
+            .filter(|pr| self.place_offers_starter || !engine_scene::starter::is_starter_prefab(pr))
             .map(|pr| {
                 (
                     pr.prefab_id.clone(),
@@ -3803,9 +3825,13 @@ impl StudioState {
             // The other project's prefabs start from the built-in pack alone, and Place from its
             // first selection and category, as a fresh session's do; none of this project's
             // stay registered, selected or filtered by.
+            // Built as the MCP host builds them (`engine_script::register_authoring`).
             let mut prefabs = PrefabRegistry::new();
-            register_studio_sample_pack(&mut self.registry, &mut prefabs);
+            engine_script::register_authoring(&mut self.registry, &mut prefabs);
             self.prefabs = prefabs;
+            self.place_offers_starter = engine_scene::project::include_sample_assets(
+                &ScriptWorkspaceState::project_root_for_scene(path),
+            );
             FRESH_PLACE_PREFAB.clone_into(&mut self.selected_prefab_id);
             FRESH_PLACE_CATEGORY.clone_into(&mut self.place_category_filter);
             self.files = ProjectExplorerState::new_with_sample();
@@ -3996,7 +4022,7 @@ impl StudioState {
     #[cfg(not(target_family = "wasm"))]
     /// Fits Studio's view state to a map replaced whole (recovered, or its recovery undone or
     /// redone): every layer shown and unlocked as on opening, and a selection that exists.
-    fn adopt_replaced_map(&mut self) {
+    pub(crate) fn adopt_replaced_map(&mut self) {
         self.sync_layer_visibility();
         self.secondary_selection.clear();
         self.selected_entity = self
@@ -5543,7 +5569,10 @@ end
             pie.client_transport.close("stop_play");
             self.camera.center_world = pie.saved_camera_center;
             self.secondary_selection.clear();
-            self.selected_entity = pie.saved_selection;
+            // An agent sharing the map may have deleted it during Play.
+            self.selected_entity = pie
+                .saved_selection
+                .filter(|id| self.doc.entities.contains_key(id));
             self.active_tool = pie.saved_tool;
             self.simple_tab = pie.saved_simple_tab;
             self.scripts.surface = pie.saved_surface;
@@ -5678,6 +5707,17 @@ end
             }
             CommandAction::DeleteSelectedEntity => {
                 let _ = self.delete_selected_entity();
+            }
+            CommandAction::ToggleSharingWithAgents => {
+                #[cfg(not(target_family = "wasm"))]
+                self.toggle_sharing();
+                #[cfg(target_family = "wasm")]
+                {
+                    self.last_error_banner = Some(
+                        "Sharing a map with agents needs desktop Studio; the browser cannot host it."
+                            .to_owned(),
+                    );
+                }
             }
         }
     }
@@ -5964,6 +6004,14 @@ end
             });
         }
         next.swap_with_active(self);
+        // An agent sharing the map may have changed it while it waited in its tab: nothing it
+        // deleted stays selected or owns the script pane.
+        let exists = |id: &SceneEntityId| self.doc.entities.contains_key(id);
+        self.selected_entity = self.selected_entity.filter(exists);
+        self.secondary_selection.retain(exists);
+        if self.scripts.owner_entity.is_some_and(|id| !exists(&id)) {
+            self.scripts.owner_entity = None;
+        }
         if self
             .files
             .open_tabs
@@ -6729,15 +6777,17 @@ end
         self.files.pending_file_dialog = None;
         FRESH_PLACE_PREFAB.clone_into(&mut self.selected_prefab_id);
         FRESH_PLACE_CATEGORY.clone_into(&mut self.place_category_filter);
-        if !engine_scene::project::include_sample_assets(project_dir) {
-            self.files.entries.clear();
-            self.prefabs = PrefabRegistry::new();
-        } else {
+        if engine_scene::project::include_sample_assets(project_dir) {
             self.files.entries = built_in.entries;
-            let mut prefabs = PrefabRegistry::new();
-            register_studio_sample_pack(&mut self.registry, &mut prefabs);
-            self.prefabs = prefabs;
+        } else {
+            self.files.entries.clear();
         }
+        // Built as the MCP host builds them (ADR-0014 Phase 2): the starter prefabs resolve in
+        // every project, and Place offers them only where the project includes the samples.
+        let mut prefabs = PrefabRegistry::new();
+        engine_script::register_authoring(&mut self.registry, &mut prefabs);
+        self.prefabs = prefabs;
+        self.place_offers_starter = engine_scene::project::include_sample_assets(project_dir);
         self.files.scan_project_directory(project_dir, &rel_scene);
         for note in self.files.scan_notes.clone() {
             self.log(

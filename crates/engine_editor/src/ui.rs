@@ -278,7 +278,12 @@ fn draw_studio_ui_frame(
     }
     // During Play too: editors such as materials stay editable while the game runs.
     #[cfg(not(target_family = "wasm"))]
-    studio.sync_unsaved_lock();
+    {
+        studio.sync_unsaved_lock();
+        // Sharing ends as soon as Studio no longer holds the shared map, not at the next
+        // agent request.
+        studio.end_sharing_if_map_gone();
+    }
 
     draw_title_menu_bar(root_ui, studio, ui_state);
     let drop_world = ui_state
@@ -1156,7 +1161,13 @@ fn draw_document_identity(ui: &mut Ui, studio: &StudioState, compact_width: bool
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.spacing_mut().interact_size.y = 20.0;
         ui.horizontal(|ui| {
-            let title_width = (ui.available_width() - 88.0).max(1.0);
+            // While Studio shares the map with agents, a second chip says so (ADR-0014).
+            #[cfg(not(target_family = "wasm"))]
+            let sharing = studio.sharing_status();
+            #[cfg(target_family = "wasm")]
+            let sharing: Option<()> = None;
+            let chips = if sharing.is_some() { 176.0 } else { 88.0 };
+            let title_width = (ui.available_width() - chips).max(1.0);
             ui.scope(|ui| {
                 ui.set_max_width(title_width);
                 ui.add(
@@ -1172,6 +1183,12 @@ fn draw_document_identity(ui: &mut Ui, studio: &StudioState, compact_width: bool
             } else {
                 draw_status_chip(ui, "Saved", p.text_tertiary, p.bg_raised);
             }
+            if sharing.is_some() {
+                draw_status_chip(ui, "Shared", p.info, p.bg_raised).on_hover_text(
+                    "Agents on this computer are editing this map with you. Stop from the \
+                     Command Palette: Share Map with Agents / Stop Sharing.",
+                );
+            }
         });
         ui.add(
             egui::Label::new(
@@ -1185,7 +1202,7 @@ fn draw_document_identity(ui: &mut Ui, studio: &StudioState, compact_width: bool
     });
 }
 
-fn draw_status_chip(ui: &mut Ui, text: &str, dot_col: Color32, bg_col: Color32) {
+fn draw_status_chip(ui: &mut Ui, text: &str, dot_col: Color32, bg_col: Color32) -> egui::Response {
     let p = ui.visuals().widgets.noninteractive.bg_stroke.color;
     Frame::NONE
         .fill(bg_col)
@@ -1199,7 +1216,8 @@ fn draw_status_chip(ui: &mut Ui, text: &str, dot_col: Color32, bg_col: Color32) 
                 ui.painter().circle_filled(dot_r.center(), 3.2, dot_col);
                 ui.label(RichText::new(text).size(12.0).strong().color(dot_col));
             });
-        });
+        })
+        .response
 }
 
 fn draw_primary_play_stop_button(
@@ -10654,6 +10672,57 @@ mod map_history_panel_tests {
     /// Ctrl+Shift+Z puts it back. When the agent's edit builds on Studio's, Ctrl+Z asks first,
     /// as the panel does, and "Undo all 2" undoes both as one change. With nothing of Studio's
     /// left, Ctrl+Z says so and changes nothing. Checked after every press.
+    #[test]
+    fn the_header_says_while_studio_shares_the_map_with_agents() {
+        let project = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        // The document header's labels, as AccessKit reads them.
+        let header = |studio: &StudioState| -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw_document_identity(ui, studio, false);
+            });
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .map(|u| {
+                    u.nodes
+                        .iter()
+                        .map(|(_, n)| {
+                            format!(
+                                "{}{}",
+                                n.label().unwrap_or_default(),
+                                n.value().unwrap_or_default()
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let shared = |labels: &[String]| labels.iter().any(|l| l == "Shared");
+        let before = header(&studio);
+        assert!(before.iter().any(|l| l == "Saved"), "{before:?}");
+        assert!(!shared(&before));
+        studio
+            .start_sharing(Some(&sessions.path().join("s")), std::sync::Arc::new(|| {}))
+            .unwrap();
+        assert!(shared(&header(&studio)));
+        studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
+        assert!(!shared(&header(&studio)));
+    }
+
     #[test]
     fn ctrl_z_takes_back_studios_own_edit_and_asks_before_an_agents() {
         let mut studio = StudioState::new_with_sample();

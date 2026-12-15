@@ -118,7 +118,10 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
         studio.files.entries.keys().collect::<Vec<_>>(),
         ["scenes/main.scene.json"]
     );
-    assert_eq!(studio.prefabs.iter().count(), 0);
+    // The starter prefabs resolve, as in every project, but Place offers none of them here.
+    assert!(!studio.place_offers_starter);
+    studio.place_category_filter = "All".into();
+    assert!(studio.place_listed_prefabs().is_empty());
     assert!(studio.problems.is_empty());
     assert_eq!(studio.doc.next_entity_id, 1);
     assert!(studio.doc.tile_layers.iter().all(|l| l.chunks.is_empty()));
@@ -133,6 +136,7 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     assert_eq!(studio.files.entries.len(), 1);
     studio.open_sample_scene();
     assert!(studio.prefabs.get("npc.ranger").is_some());
+    assert!(studio.place_offers_starter, "the person picked the sample");
     assert!(!studio.doc.entities.is_empty());
 }
 

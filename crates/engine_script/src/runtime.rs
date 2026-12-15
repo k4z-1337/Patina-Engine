@@ -2054,6 +2054,19 @@ fn json_kind(value: &Value) -> &'static str {
     }
 }
 
+/// What every authoring host adds to its registries, Studio and the MCP host alike, so a map
+/// validates the same in both (ADR-0014 Phase 2): the starter components and prefabs, and
+/// script behaviours. A project's own prefabs are loaded on top, from the project. Whether
+/// Studio offers the starter prefabs for placing is the project's choice
+/// ([`engine_scene::starter::is_starter_prefab`]); they resolve either way.
+pub fn register_authoring(
+    registry: &mut engine_scene::ComponentRegistry,
+    prefabs: &mut engine_scene::PrefabRegistry,
+) {
+    engine_scene::starter::register_starter_pack(registry, prefabs);
+    registry.register(patina_behavior_descriptor());
+}
+
 pub fn patina_behavior_descriptor() -> ComponentDescriptor {
     ComponentDescriptor {
         stable_id: "patina.behavior",

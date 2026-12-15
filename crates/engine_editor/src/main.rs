@@ -104,6 +104,7 @@ fn main() -> std::process::ExitCode {
             }
             "--keep-open" => opts.keep_open_after_screenshot = true,
             "--headless" => opts.headless = true,
+            "--share" => opts.share_with_agents = true,
             "--size" => {
                 if let Some(spec) = args.next()
                     && let Some((w_str, h_str)) = spec.split_once('x')
@@ -122,6 +123,7 @@ fn main() -> std::process::ExitCode {
                        --json                      Emit structured JSON output for --verify-replay\n  \
                        --scene <path.scene.json>   Open a scene file on startup\n  \
                        --project <dir>             Bootstrap or open a project directory on startup\n  \
+                       --share                     Share the opened map with agents (patina-mcp --stdio joins Studio)\n  \
                        --start-screen              Open Welcome / Start Screen modal\n  \
                        --simple | --advanced       Choose Simple (default) or Advanced Dock layout\n  \
                        --tab <tiles|place|inspector> Initial contextual tab in Simple Mode\n  \

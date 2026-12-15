@@ -57,6 +57,9 @@ jobs:
       - name: Clippy (wasm32-unknown-unknown)
         run: cargo clippy --workspace --lib --examples --exclude xtask --exclude engine_steam --target wasm32-unknown-unknown -- -D warnings
 
+      - name: Editor tooling stays out of the web build and of games (ADR-0014)
+        run: .github/scripts/check-tooling-boundary.sh
+
       - name: Clippy & unit tests (Phase 2 3D mesh3d, native & wasm32-unknown-unknown)
         run: |
           cargo clippy --locked -p engine_mesh -p engine_render -p engine --features "engine/mesh3d,engine_render/mesh3d" --all-targets -- -D warnings
