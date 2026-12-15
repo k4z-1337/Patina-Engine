@@ -532,9 +532,374 @@ fn a_backlog_of_agent_requests_drains_over_several_frames() {
     );
     assert!(pumps.len() >= 4, "several frames: {pumps:?}");
     assert_eq!(pumps[0], (32, true, true), "more is waiting: {pumps:?}");
-    // No further wake for the backlog: the window pumps again because more is waiting.
-    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    // Requests past a client's in-flight share reach Studio as answers are written, and wake it
+    // again only if it had found nothing waiting; the window pumps again while more is waiting.
     let (_c, ids) = reader.join().unwrap();
     let expected: Vec<Value> = (first..first + SENT).map(Value::from).collect();
     assert_eq!(ids, expected, "every request answered, in order");
+}
+
+const GUIDE: &str = "behaviors/guide.pscript";
+const MENTOR: &str = "behaviors/mentor.pscript";
+const MAIN: &str = "scenes/meadowbrook.scene.json";
+const NORTH: &str = "scenes/north.scene.json";
+const DRAFT: &str = "-- Rowan's lines, being rewritten in Studio\n";
+
+/// Meadowbrook, with North a copy of its map: Rowan (entity 2) uses `guide.pscript` in both.
+/// Studio holds North in another tab and Meadowbrook active, shares Meadowbrook, and an agent
+/// has joined.
+fn studio_sharing_meadowbrook() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    StudioState,
+    Client,
+) {
+    let project = super::meadowbrook::meadowbrook_copy();
+    let root = project.path().canonicalize().unwrap();
+    std::fs::copy(root.join(MAIN), root.join(NORTH)).unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().join("s");
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&root).unwrap();
+    studio.open_project_file(NORTH);
+    studio.open_project_file(MAIN);
+    studio.start_sharing(Some(&dir), Arc::new(|| {})).unwrap();
+    let mut cmd = command(&root, MAIN, true);
+    cmd.env(SESSION_DIR_ENV, &dir);
+    let c = pump_while(&mut studio, || Client::launch(cmd));
+    (project, sessions, root, studio, c)
+}
+
+fn file_edit(c: &mut Client, op: Value, ok: bool) -> Value {
+    let mut args = op;
+    args["expected_revision"] = revision(c);
+    args["dry_run"] = json!(false);
+    c.call("project_file_edit", args, ok)
+}
+
+/// Rowan's script in `map` as Studio holds it, and who made the map's newest entry; switches
+/// tabs to read a map in another tab, and back.
+fn rowan(studio: &mut StudioState, map: &str) -> (String, Option<String>) {
+    studio.open_project_file(map);
+    let asset = studio.doc.entities[&engine_scene::SceneEntityId(2)].components["patina.behavior"]
+        ["asset"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let actor = studio
+        .undo
+        .entries()
+        .last()
+        .and_then(|e| e.actor.map(str::to_owned));
+    studio.open_project_file(MAIN);
+    (asset, actor)
+}
+
+/// An agent's rename runs against Studio's own project, as its Files panel runs it: the map in
+/// another tab and the unsaved script draft follow, under the agent's name, the person's view
+/// and selection stay, and Studio's next saves find nothing changed behind its back.
+#[test]
+fn an_agents_rename_moves_what_studio_holds_as_its_files_panel_would() {
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    let scripts = &mut studio.scripts;
+    let draft = scripts
+        .documents
+        .get_mut(GUIDE)
+        .expect("the map's script is held");
+    draft.set_source(DRAFT.to_owned(), &scripts.behavior_registry);
+    studio.files.selected_row_key = Some(format!("file:{NORTH}"));
+    let on_disk = std::fs::read(root.join(GUIDE)).unwrap();
+
+    let (c, out) = agent(&mut studio, c, |c| {
+        file_edit(
+            c,
+            json!({"op": "rename", "path": GUIDE, "new_name": "mentor"}),
+            true,
+        )
+    });
+    assert_eq!(out["new_path"], MENTOR, "{out}");
+    assert_eq!(out["references"], json!(["2"]), "Rowan in the shared map");
+    let maps: Vec<(String, bool)> = out["maps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["map"].as_str().unwrap().to_owned(), m["on_disk"] == true))
+        .collect();
+    assert!(
+        maps.contains(&(NORTH.to_owned(), false)),
+        "North is held: {out}"
+    );
+    assert!(maps.contains(&(MAIN.to_owned(), false)), "{out}");
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(out["scene"], MAIN);
+
+    // The draft moved with its script, unsaved; the file moved on disk.
+    assert!(!studio.scripts.documents.contains_key(GUIDE));
+    assert_eq!(studio.scripts.documents[MENTOR].source, DRAFT);
+    assert!(studio.scripts.documents[MENTOR].is_dirty());
+    assert_eq!(std::fs::read(root.join(MENTOR)).unwrap(), on_disk);
+    assert!(!root.join(GUIDE).exists());
+    // The person's view and selection are theirs.
+    assert!(studio.scene_path.ends_with(MAIN));
+    assert_eq!(
+        studio.files.selected_row_key.as_deref(),
+        Some(format!("file:{NORTH}").as_str())
+    );
+    // Both maps point at the new path, each an entry under the agent's name.
+    let agent_actor = Some("stdio:test-studio".to_owned());
+    assert_eq!(
+        rowan(&mut studio, MAIN),
+        (MENTOR.to_owned(), agent_actor.clone())
+    );
+    assert_eq!(rowan(&mut studio, NORTH), (MENTOR.to_owned(), agent_actor));
+    // Studio's own next edits are Studio's again.
+    studio.open_project_file(NORTH);
+    let held = studio.undo.entries().count();
+    studio.execute_command_action(engine_editor::state::CommandAction::Undo);
+    assert_eq!(
+        studio.undo.entries().count(),
+        held,
+        "Ctrl+Z does not take the agent's entry"
+    );
+    studio.open_project_file(MAIN);
+
+    // Studio saves both maps and the draft: nothing changed behind its back.
+    for map in [NORTH, MAIN] {
+        studio.open_project_file(map);
+        studio.save_scene().unwrap();
+    }
+    studio.open_project_file(MAIN);
+    studio.execute_command_action(engine_editor::state::CommandAction::SaveAll);
+    assert_eq!(studio.last_error_banner, None);
+    assert_eq!(std::fs::read_to_string(root.join(MENTOR)).unwrap(), DRAFT);
+    for map in [NORTH, MAIN] {
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join(map)).unwrap()).unwrap();
+        assert_eq!(
+            saved["entities"]["2"]["components"]["patina.behavior"]["asset"], MENTOR,
+            "{map}"
+        );
+    }
+
+    // The agent's Undo File Action takes it back in Studio too.
+    let (_c, undone) = agent(&mut studio, c, |c| {
+        file_edit(c, json!({"op": "undo"}), true)
+    });
+    assert!(undone["summary"].is_string(), "{undone}");
+    assert!(root.join(GUIDE).exists());
+    assert!(studio.scripts.documents.contains_key(GUIDE));
+    assert_eq!(rowan(&mut studio, MAIN).0, GUIDE);
+}
+
+/// An agent renames the shared map: Studio's tab and the session follow it, the agent keeps
+/// editing and saving it at its new path, Studio saves it there too, and a new agent joins it
+/// by its new name. The shared map cannot be trashed by an agent; a script it creates is not
+/// opened in front of the person.
+#[test]
+fn an_agent_renames_the_shared_map_and_the_session_follows() {
+    let (_project, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    const TOWN: &str = "scenes/town.scene.json";
+    let (c, out) = agent(&mut studio, c, |c| {
+        let out = file_edit(
+            c,
+            json!({"op": "rename", "path": MAIN, "new_name": "town"}),
+            true,
+        );
+        let info = c.call("session_info", json!({}), true);
+        let expected = revision(c);
+        paint(c, [40, 40], 3, &expected, true);
+        let expected = revision(c);
+        c.call("scene_save", json!({"expected_revision": expected}), true);
+        (out, info)
+    });
+    let (out, info) = out;
+    assert_eq!(out["new_path"], TOWN, "{out}");
+    assert_eq!(out["scene"], TOWN, "{out}");
+    assert_eq!(info["scene"], TOWN, "{info}");
+    assert!(studio.scene_path.ends_with(TOWN));
+    assert_eq!(studio.sharing_status().unwrap().map, TOWN);
+    assert!(!root.join(MAIN).exists());
+    let saved =
+        engine_scene::SceneDocument::from_json(&std::fs::read_to_string(root.join(TOWN)).unwrap())
+            .unwrap();
+    assert_eq!(
+        saved.layer("Ground").unwrap().get_tile(IVec2::new(40, 40)),
+        3,
+        "the agent saved at the new path"
+    );
+    assert_eq!(tile(&studio, [40, 40]), 3);
+    // Studio's own save of it finds its own (and the agent's) save, nothing else.
+    studio.save_scene().unwrap();
+    // A new agent joins it by its new name.
+    let mut cmd = command(&root, TOWN, false);
+    cmd.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    let (_reader, joined) = pump_while(&mut studio, || {
+        let mut reader = Client::launch(cmd);
+        let info = reader.call("session_info", json!({}), true);
+        (reader, info)
+    });
+    assert_eq!(joined["hosted_by"], "studio", "{joined}");
+    assert_eq!(joined["scene"], TOWN);
+
+    // With the shared map in another tab, an agent cannot trash it.
+    studio.open_project_file(NORTH);
+    let (c, trash) = agent(&mut studio, c, |c| {
+        file_edit(c, json!({"op": "trash", "path": TOWN}), false)
+    });
+    assert_eq!(trash["code"], "file_is_shared_map", "{trash}");
+    assert!(root.join(TOWN).exists());
+    assert_eq!(studio.sharing_status().unwrap().map, TOWN);
+
+    // A script an agent creates is on disk, not opened in front of the person, and the
+    // person's selection in the Files panel stays theirs.
+    let tabs = studio.files.open_tabs.len();
+    studio.files.selected_row_key = Some(format!("file:{NORTH}"));
+    let (_c, made) = agent(&mut studio, c, |c| {
+        file_edit(
+            c,
+            json!({"op": "create", "path": "behaviors/lantern"}),
+            true,
+        )
+    });
+    assert!(root.join(made["path"].as_str().unwrap()).exists(), "{made}");
+    assert_eq!(studio.files.open_tabs.len(), tabs);
+    assert!(studio.scene_path.ends_with(NORTH));
+    assert_eq!(
+        studio.files.selected_row_key.as_deref(),
+        Some(format!("file:{NORTH}").as_str())
+    );
+}
+
+/// Undoing a rename of the shared map, the agent's or the person's, and the person's own
+/// rename of it, all take the session with the map: sharing goes on, and agents keep editing
+/// and saving it where it is.
+#[test]
+fn the_session_follows_the_shared_map_through_every_rename_and_undo() {
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    const TOWN: &str = "scenes/town.scene.json";
+    const VILLAGE: &str = "scenes/village.scene.json";
+    let scene = |c: &mut Client| c.call("session_info", json!({}), true)["scene"].clone();
+
+    // The agent renames it, then undoes that.
+    let (c, scenes) = agent(&mut studio, c, |c| {
+        file_edit(
+            c,
+            json!({"op": "rename", "path": MAIN, "new_name": "town"}),
+            true,
+        );
+        let renamed = scene(c);
+        file_edit(c, json!({"op": "undo"}), true);
+        (renamed, scene(c))
+    });
+    assert_eq!(scenes, (json!(TOWN), json!(MAIN)));
+    studio.end_sharing_if_map_gone();
+    assert_eq!(studio.sharing_status().unwrap().map, MAIN);
+    assert!(root.join(MAIN).exists());
+
+    // The person renames it in the Files panel, then undoes that.
+    studio.rename_project_file(MAIN, "village").unwrap();
+    studio.end_sharing_if_map_gone();
+    assert_eq!(studio.sharing_status().unwrap().map, VILLAGE);
+    let (c, renamed) = agent(&mut studio, c, |c| {
+        let renamed = scene(c);
+        let expected = revision(c);
+        paint(c, [41, 41], 5, &expected, true);
+        let expected = revision(c);
+        c.call("scene_save", json!({"expected_revision": expected}), true);
+        renamed
+    });
+    assert_eq!(renamed, VILLAGE);
+    let saved = engine_scene::SceneDocument::from_json(
+        &std::fs::read_to_string(root.join(VILLAGE)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved.layer("Ground").unwrap().get_tile(IVec2::new(41, 41)),
+        5
+    );
+    studio.undo_file_operation().unwrap();
+    studio.end_sharing_if_map_gone();
+    assert_eq!(studio.sharing_status().unwrap().map, MAIN);
+    let (_c, back) = agent(&mut studio, c, scene);
+    assert_eq!(back, MAIN);
+}
+
+/// An agent cannot take out of the project what Studio holds open: a map in another tab, a
+/// folder holding the shared map, or (by undoing its creation) a script open in a tab. The
+/// person's unsaved work there stays.
+#[test]
+fn an_agent_cannot_remove_what_studio_holds_open() {
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    let (c, refused) = agent(&mut studio, c, |c| {
+        let north = file_edit(c, json!({"op": "trash", "path": NORTH}), false);
+        let folder = file_edit(c, json!({"op": "trash", "path": "scenes"}), false);
+        (north, folder)
+    });
+    assert_eq!(refused.0["code"], "file_open_in_studio", "{}", refused.0);
+    assert_eq!(refused.1["code"], "file_is_shared_map", "{}", refused.1);
+    assert!(root.join(NORTH).exists());
+
+    // The agent creates a script; the person opens it and edits it; the agent's undo of the
+    // creation is refused rather than closing the person's tab.
+    let (c, made) = agent(&mut studio, c, |c| {
+        file_edit(
+            c,
+            json!({"op": "create", "path": "behaviors/lantern"}),
+            true,
+        )
+    });
+    let made = made["path"].as_str().unwrap().to_owned();
+    studio.open_project_file(&made);
+    let scripts = &mut studio.scripts;
+    let doc = scripts.documents.get_mut(&made).expect("opened");
+    doc.set_source(DRAFT.to_owned(), &scripts.behavior_registry);
+    let (_c, undo) = agent(&mut studio, c, |c| {
+        file_edit(c, json!({"op": "undo"}), false)
+    });
+    assert_eq!(undo["code"], "file_open_in_studio", "{undo}");
+    assert_eq!(studio.scripts.documents[&made].source, DRAFT);
+    assert!(root.join(&made).exists());
+}
+
+/// Undoing an agent's rename after the person closed a map it re-pointed: that map is put
+/// back on disk, and the agent is not warned about entities Studio no longer holds.
+#[test]
+fn an_undo_warns_only_about_maps_studio_still_holds() {
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    let (c, _) = agent(&mut studio, c, |c| {
+        file_edit(
+            c,
+            json!({"op": "rename", "path": GUIDE, "new_name": "mentor"}),
+            true,
+        )
+    });
+    studio.open_project_file(NORTH);
+    studio.save_scene().unwrap();
+    studio.open_project_file(MAIN);
+    let north = studio
+        .files
+        .open_tabs
+        .iter()
+        .position(|t| t.canonical_path() == NORTH)
+        .unwrap();
+    studio.request_close_tab(north);
+    assert!(
+        !studio
+            .files
+            .open_tabs
+            .iter()
+            .any(|t| t.canonical_path() == NORTH)
+    );
+    let (_c, undone) = agent(&mut studio, c, |c| {
+        file_edit(c, json!({"op": "undo"}), true)
+    });
+    assert_eq!(undone["warnings"], json!([]), "{undone}");
+    let north: Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join(NORTH)).unwrap()).unwrap();
+    assert_eq!(
+        north["entities"]["2"]["components"]["patina.behavior"]["asset"],
+        GUIDE
+    );
+    assert_eq!(rowan(&mut studio, MAIN).0, GUIDE);
 }

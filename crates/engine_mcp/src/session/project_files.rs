@@ -2,6 +2,7 @@
 //! rename, move, Trash and Undo File Action run [`engine_scene::file_ops`], the code Studio's
 //! Files panel runs; this session is the host, holding the open map and its undo stack.
 use super::{Session, ToolResult, arguments, failure};
+use crate::embed::LentFiles;
 use engine_scene::SceneSdkError;
 use engine_scene::file_ops::{self, ProjectFileHost};
 use engine_scene::project_files::{
@@ -403,97 +404,318 @@ impl Session {
         }
         self.require_revision(&a.expected_revision)?;
         self.file_warnings.clear();
-        let (label, result) = match a.op {
-            Op::Create => {
-                let path = required(a.path.as_ref(), "path")?;
-                let norm = file_ops::new_script_path(path).map_err(|e| refusal(&e, "path"))?;
-                if a.dry_run {
-                    file_ops::check_create_script(self, &norm).map_err(|e| refusal(&e, "path"))?;
-                    ("Create script", json!({"path": norm}))
-                } else {
-                    let source = engine_script::TALKING_CHARACTER_TEMPLATE;
-                    let norm = file_ops::create_script(self, path, source)
-                        .map_err(|e| refusal(&e, "path"))?;
-                    ("Create script", json!({"path": norm}))
+        let open_map = self.active_map();
+        let (label, mut out) = file_action(self, &a, &open_map)?;
+        let warnings = std::mem::take(&mut self.file_warnings);
+        let revision = self.history.revision();
+        Ok(self.finish_file_action(&a, label, &mut out, warnings, revision))
+    }
+
+    /// `project_file_edit` while another program lends this session its map, between lends:
+    /// the action runs against that program's project ([`LentFiles`]), as its own Files panel
+    /// runs it, so the maps, scripts and prefabs it holds open follow. Changes to the maps it
+    /// holds are recorded under this client's name.
+    pub(crate) fn project_file_edit_lent(
+        &mut self,
+        args: Value,
+        files: &mut dyn LentFiles,
+    ) -> ToolResult {
+        let a: Edit = arguments(args)?;
+        if !a.dry_run {
+            self.require_writer()?;
+        }
+        self.require_revision_in(files.history(), &a.expected_revision)?;
+        let open_map = self.active_map();
+        // What the action would take out of the project: a trashed file or folder, or the
+        // script an Undo File Action of its creation deletes.
+        let removes = match a.op {
+            Op::Trash => a.path.as_deref().map(|p| p.trim().replace('\\', "/")),
+            Op::Undo => match files.files().files().file_undo_stack.last() {
+                Some(engine_scene::project_files::FileUndoRecord::Created { rel_path, .. }) => {
+                    Some(rel_path.clone())
                 }
-            }
-            Op::Rename | Op::Move => {
-                let path = required(a.path.as_ref(), "path")?;
-                let (target, arg) = if matches!(a.op, Op::Rename) {
-                    let name = required(a.new_name.as_ref(), "new_name")?;
-                    (file_ops::rename_target(path, name), "new_name")
-                } else {
-                    let folder = required(a.folder.as_ref(), "folder")?;
-                    (file_ops::move_target(path, folder), "folder")
-                };
-                let new = target.map_err(|e| refusal(&e, arg))?;
-                let old = path.trim().replace('\\', "/");
-                let open_map = self.active_map();
-                let found = if old == new {
-                    ScriptReferences::default()
-                } else if a.dry_run {
-                    file_ops::check_relocate(self, &old, &new).map_err(|e| refusal(&e, arg))?;
-                    file_ops::preview_references(self, &old, &new).map_err(|e| refusal(&e, arg))?
-                } else {
-                    file_ops::rename_or_move(self, &old, &new).map_err(|e| refusal(&e, arg))?;
-                    match self.files.file_undo_stack.last() {
-                        Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
-                            references,
-                            prefabs,
-                            recovery,
-                            ..
-                        }) => ScriptReferences {
-                            maps: references.clone(),
-                            prefabs: prefabs.clone(),
-                            recovery: recovery.clone(),
-                        },
-                        _ => ScriptReferences::default(),
-                    }
-                };
-                let (refs, maps, prefabs, recovery) = listed(&open_map, &found);
-                (
-                    "Move or rename file",
-                    json!({"path": old, "new_path": new, "references": refs, "maps": maps,
-                        "prefabs": prefabs, "recovery": recovery}),
-                )
-            }
-            Op::Trash => {
-                let path = required(a.path.as_ref(), "path")?;
-                let norm = path.trim().replace('\\', "/");
-                if a.dry_run {
-                    file_ops::check_trash(self, &norm).map_err(|e| refusal(&e, "path"))?;
-                } else {
-                    file_ops::trash(self, &norm).map_err(|e| refusal(&e, "path"))?;
-                }
-                let kept = self.has_dependents(&norm);
-                (
-                    "Move file to Trash",
-                    json!({"path": norm, "kept_as_missing": kept}),
-                )
-            }
-            Op::Undo => {
-                let summary = if a.dry_run {
-                    file_ops::describe_undo(&self.files)
-                } else {
-                    file_ops::undo(self).map_err(|e| refusal(&e, "op"))?
-                };
-                ("Undo file action", json!({"summary": summary}))
-            }
+                _ => None,
+            },
+            _ => None,
         };
+        if let Some(removed) = removes {
+            let within = |p: &str| {
+                p == removed
+                    || p.strip_prefix(removed.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            };
+            if within(&open_map) {
+                return Err(failure(
+                    "file_is_shared_map",
+                    format!("`{open_map}` is the map this session shares; it cannot be trashed"),
+                    "path",
+                    "Ask the person to stop sharing it first, or trash another file.",
+                ));
+            }
+            // Studio would close the tab, and with it anything unsaved there; the person's own
+            // Trash asks first, an agent cannot.
+            let open = files
+                .files()
+                .files()
+                .open_tabs
+                .iter()
+                .map(|t| t.canonical_path().to_owned())
+                .find(|t| within(t));
+            if let Some(open) = open {
+                return Err(failure(
+                    "file_open_in_studio",
+                    format!(
+                        "`{open}` is open in a Studio tab; removing it would close the tab and anything unsaved in it"
+                    ),
+                    "path",
+                    "Ask the person to save and close that tab first, or choose another file.",
+                ));
+            }
+        }
+        let guard = ActorGuard(files);
+        guard.0.set_actor(&self.actor);
+        let host = guard.0.files();
+        let selected = host.files().selected_row_key.clone();
+        let mut agent = AgentFiles {
+            inner: host,
+            warnings: Vec::new(),
+        };
+        let done = file_action(&mut agent, &a, &open_map);
+        let AgentFiles { inner, warnings } = agent;
+        // The person's selection in the Files panel stays theirs.
+        inner.files_mut().selected_row_key = selected;
+        drop(guard);
+        let (label, mut out) = done?;
+        // A rename or move of the shared map, or an undo of one, moved the map in the program:
+        // the session follows it there.
+        if let Some(held) = files.shared_map()
+            && held != open_map
+        {
+            self.hosted_map_moved(&held);
+        }
+        let revision = files.history().revision();
+        Ok(self.finish_file_action(&a, label, &mut out, warnings, revision))
+    }
+
+    /// The fields every `project_file_edit` answer has, and its audit record.
+    fn finish_file_action(
+        &mut self,
+        a: &Edit,
+        label: &str,
+        out: &mut Value,
+        warnings: Vec<Value>,
+        revision: u64,
+    ) -> Value {
         let tier = if matches!(a.op, Op::Trash) {
             engine_scene::tier::of_change("file.trash")
         } else {
             engine_scene::tier::Tier::Write
         };
-        let mut out = result;
         out["dry_run"] = json!(a.dry_run);
         out["tier"] = json!(tier.as_str());
-        out["warnings"] = json!(std::mem::take(&mut self.file_warnings));
+        out["warnings"] = json!(warnings);
         out["scene"] = json!(self.active_map());
-        out["revision"] = json!(self.history.revision().to_string());
+        out["revision"] = json!(revision.to_string());
         if !a.dry_run {
-            self.record("project_file_edit", label, tier);
+            self.record_at(revision, "project_file_edit", label, tier);
         }
-        Ok(out)
+        out.take()
+    }
+}
+
+/// Runs file action `a` against `host`, `open_map` being the map the answer lists references
+/// in first. Returns the audit label and the answer's own fields.
+fn file_action<H: ProjectFileHost + ?Sized>(
+    host: &mut H,
+    a: &Edit,
+    open_map: &str,
+) -> Result<(&'static str, Value), Value> {
+    Ok(match a.op {
+        Op::Create => {
+            let path = required(a.path.as_ref(), "path")?;
+            let norm = file_ops::new_script_path(path).map_err(|e| refusal(&e, "path"))?;
+            if a.dry_run {
+                file_ops::check_create_script(host, &norm).map_err(|e| refusal(&e, "path"))?;
+                ("Create script", json!({"path": norm}))
+            } else {
+                let source = engine_script::TALKING_CHARACTER_TEMPLATE;
+                let norm =
+                    file_ops::create_script(host, path, source).map_err(|e| refusal(&e, "path"))?;
+                ("Create script", json!({"path": norm}))
+            }
+        }
+        Op::Rename | Op::Move => {
+            let path = required(a.path.as_ref(), "path")?;
+            let (target, arg) = if matches!(a.op, Op::Rename) {
+                let name = required(a.new_name.as_ref(), "new_name")?;
+                (file_ops::rename_target(path, name), "new_name")
+            } else {
+                let folder = required(a.folder.as_ref(), "folder")?;
+                (file_ops::move_target(path, folder), "folder")
+            };
+            let new = target.map_err(|e| refusal(&e, arg))?;
+            let old = path.trim().replace('\\', "/");
+            let found = if old == new {
+                ScriptReferences::default()
+            } else if a.dry_run {
+                file_ops::check_relocate(host, &old, &new).map_err(|e| refusal(&e, arg))?;
+                file_ops::preview_references(host, &old, &new).map_err(|e| refusal(&e, arg))?
+            } else {
+                file_ops::rename_or_move(host, &old, &new).map_err(|e| refusal(&e, arg))?;
+                match host.files().file_undo_stack.last() {
+                    Some(engine_scene::project_files::FileUndoRecord::RenamedOrMoved {
+                        references,
+                        prefabs,
+                        recovery,
+                        ..
+                    }) => ScriptReferences {
+                        maps: references.clone(),
+                        prefabs: prefabs.clone(),
+                        recovery: recovery.clone(),
+                    },
+                    _ => ScriptReferences::default(),
+                }
+            };
+            let (refs, maps, prefabs, recovery) = listed(open_map, &found);
+            (
+                "Move or rename file",
+                json!({"path": old, "new_path": new, "references": refs, "maps": maps,
+                    "prefabs": prefabs, "recovery": recovery}),
+            )
+        }
+        Op::Trash => {
+            let path = required(a.path.as_ref(), "path")?;
+            let norm = path.trim().replace('\\', "/");
+            if a.dry_run {
+                file_ops::check_trash(host, &norm).map_err(|e| refusal(&e, "path"))?;
+            } else {
+                file_ops::trash(host, &norm).map_err(|e| refusal(&e, "path"))?;
+            }
+            let kept = host.has_dependents(&norm);
+            (
+                "Move file to Trash",
+                json!({"path": norm, "kept_as_missing": kept}),
+            )
+        }
+        Op::Undo => {
+            let summary = if a.dry_run {
+                file_ops::describe_undo(host.files())
+            } else {
+                file_ops::undo(host).map_err(|e| refusal(&e, "op"))?
+            };
+            ("Undo file action", json!({"summary": summary}))
+        }
+    })
+}
+
+/// Sets the lending program's histories back to its own actor however the action ends.
+struct ActorGuard<'a>(&'a mut dyn LentFiles);
+
+impl Drop for ActorGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set_actor(engine_scene::actor::STUDIO);
+    }
+}
+
+/// The lending program's project, as an agent's file action uses it: a refusal is the agent's
+/// structured error rather than the program's banner, a created script is not opened in the
+/// program's window, and an entity whose reference could not be re-pointed is a warning in the
+/// agent's answer.
+struct AgentFiles<'a> {
+    inner: &'a mut dyn ProjectFileHost,
+    warnings: Vec<Value>,
+}
+
+impl ProjectFileHost for AgentFiles<'_> {
+    fn files(&self) -> &ProjectExplorerState {
+        self.inner.files()
+    }
+    fn files_mut(&mut self) -> &mut ProjectExplorerState {
+        self.inner.files_mut()
+    }
+    fn active_map(&self) -> String {
+        self.inner.active_map()
+    }
+    fn script_source(&self, rel: &str) -> Option<String> {
+        self.inner.script_source(rel)
+    }
+    fn has_dependents(&self, rel: &str) -> bool {
+        self.inner.has_dependents(rel)
+    }
+    fn held_maps(&self, script: &str) -> Vec<MapReferences> {
+        self.inner.held_maps(script)
+    }
+    fn held_prefabs(&self, script: &str) -> Vec<(String, bool)> {
+        self.inner.held_prefabs(script)
+    }
+    fn relocated_prefabs(
+        &mut self,
+        old: &str,
+        new: &str,
+        restrict: Option<&[engine_scene::project_files::PrefabReferences]>,
+    ) -> Vec<String> {
+        self.inner.relocated_prefabs(old, new, restrict)
+    }
+    fn reload_prefabs(&mut self) {
+        self.inner.reload_prefabs();
+    }
+    // The agent gets the refusal as a structured error.
+    fn refused(&mut self, _banner: String) {}
+    fn created_script(&mut self, rel: &str, source: &str, wrote_disk: bool) {
+        // On disk, the program loads it when the person opens it; otherwise it only exists in
+        // the program, which keeps it as its own Files panel's would.
+        if !wrote_disk {
+            self.inner.created_script(rel, source, wrote_disk);
+        }
+    }
+    fn relocated(
+        &mut self,
+        old: &str,
+        new: &str,
+        kind: ProjectItemKind,
+        restrict: Option<&[MapReferences]>,
+    ) -> Vec<MapReferences> {
+        // The entities the program holds now that the action re-points: every held reference,
+        // or (undoing a rename) those the rename re-pointed in a map still held.
+        let wanted: Vec<MapReferences> = self
+            .inner
+            .held_maps(old)
+            .into_iter()
+            .filter_map(|m| match restrict {
+                None => Some(m),
+                Some(only) => only
+                    .iter()
+                    .find(|r| r.map == m.map && r.disk.is_none())
+                    .map(|r| MapReferences {
+                        entities: m
+                            .entities
+                            .iter()
+                            .copied()
+                            .filter(|e| r.entities.contains(e))
+                            .collect(),
+                        ..m
+                    }),
+            })
+            .collect();
+        let done = self.inner.relocated(old, new, kind, restrict);
+        for want in &wanted {
+            let pointed = done.iter().find(|m| m.map == want.map);
+            for entity in &want.entities {
+                if !pointed.is_some_and(|m| m.entities.contains(entity)) {
+                    self.warnings.push(json!({
+                        "entity": entity.to_string(),
+                        "map": want.map,
+                        "message": format!("Entity {entity} still points at `{old}`. Set its script by hand."),
+                    }));
+                }
+            }
+        }
+        done
+    }
+    fn removed(&mut self, rel: &str) {
+        self.inner.removed(rel);
+    }
+    fn restored(&mut self, rel: &str, script_source: Option<String>) {
+        self.inner.restored(rel, script_source);
     }
 }

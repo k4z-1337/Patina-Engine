@@ -8,9 +8,14 @@
 //! naming the program (`studio`) again, also if answering panics. Agents attach with
 //! `patina-mcp --stdio` as they attach to any shared session.
 //!
+//! An agent's `project_file_edit` runs between lends against the program's own project
+//! ([`LentFiles`], with [`EmbeddedHost::pump_with`]), as the program's own Files panel runs it,
+//! so the maps, scripts and prefabs it holds open follow a rename. A program that lends only its
+//! map ([`EmbeddedHost::pump`]) refuses file actions.
+//!
 //! An agent cannot stop the program's hosting: that is the person's decision, a security
-//! boundary rather than a missing tool. `project_upgrade` and `project_file_edit` are refused
-//! with `session_hosted_by_studio`, naming what to ask the person to do.
+//! boundary rather than a missing tool. `project_upgrade` is refused with
+//! `session_hosted_by_studio`, naming what to ask the person to do.
 use crate::{
     Permissions,
     project::Host,
@@ -19,7 +24,7 @@ use crate::{
 };
 use engine_scene::{
     ChangeKind, ComponentRegistry, PrefabRegistry, SceneDocument, UndoStack,
-    document::KnownMapFiles, project::LockGuard,
+    document::KnownMapFiles, file_ops::ProjectFileHost, project::LockGuard,
 };
 use engine_session::{Endpoint, SessionError};
 use std::{
@@ -43,6 +48,28 @@ pub struct LentMap<'a> {
     /// hosting started on (the program opened or saved another map since): see
     /// [`PumpReport::closed`].
     pub scene_path: &'a Path,
+}
+
+/// What a program lends, between lends of its map, for an agent's file action.
+pub trait LentFiles {
+    /// The program's project, as its own Files panel changes it: its file list, and the maps,
+    /// scripts and prefabs it holds open.
+    fn files(&mut self) -> &mut dyn ProjectFileHost;
+    /// The hosted map's history.
+    fn history(&self) -> &UndoStack;
+    /// Where the program holds the hosted map now, project-relative and `/`-separated; `None`
+    /// when it no longer holds it. A file action that renamed or moved it (or undid that) moves
+    /// the session there.
+    fn shared_map(&self) -> Option<String>;
+    /// Names who makes the entries recorded from now on, in the history of every map the
+    /// program holds.
+    fn set_actor(&mut self, actor: &str);
+}
+
+/// A program that lends its map, and its project's files, for [`EmbeddedHost::pump_with`].
+pub trait Lender: LentFiles {
+    /// The map to lend now: the one hosting started on, wherever the program holds it.
+    fn lend(&mut self) -> LentMap<'_>;
 }
 
 /// One change an agent made to the lent map during a pump.
@@ -78,6 +105,9 @@ pub struct PumpReport {
     /// The pump stopped at its budget with work still waiting: pump again soon. The wake is not
     /// called again for that work.
     pub more: bool,
+    /// An agent renamed or moved the hosted map; it is now here (project-relative), and the
+    /// session follows it.
+    pub moved_to: Option<String>,
 }
 
 /// Why [`EmbeddedHost::start`] could not host. The writer lock is handed back.
@@ -131,7 +161,7 @@ impl EmbeddedHost {
             Err(why) => return Err(fail(why, writer)),
         };
         let admission = Admission {
-            scene: session.scene_path(),
+            scene: std::sync::Mutex::new(session.scene_path()),
             grant: permissions,
         };
         session.adopt_writer(Some(writer));
@@ -143,49 +173,125 @@ impl EmbeddedHost {
 
     /// Answers waiting agent requests against `lent`, in arrival order, until none is waiting,
     /// `max` are answered, or `budget` has passed. Everything lent is handed back before this
-    /// returns, also if answering panics, with the history's actor `studio` again.
+    /// returns, also if answering panics, with the history's actor `studio` again. A file
+    /// action is refused: this program lends only its map ([`Self::pump_with`] lends files too).
     pub fn pump(&mut self, mut lent: LentMap<'_>, budget: Duration, max: u32) -> PumpReport {
         let start = Instant::now();
-        let before = lent.history.revision();
-        let mut report = PumpReport {
-            revision_before: before,
-            revision_after: before,
-            ..PumpReport::default()
+        let Some((mut report, sides)) = self.begin(&lent) else {
+            return PumpReport {
+                closed: true,
+                ..PumpReport::default()
+            };
         };
-        // Lending another map would answer agents about it as the hosted one, and their save
-        // would write it over the hosted map's file.
+        let before = report.revision_before;
+        let _ = self.drain(&mut lent, &mut report, start, budget, max, false);
+        report.revision_after = lent.history.revision();
+        report.foreign = foreign_changes(lent.history, before);
+        report.touched = touched(lent.history, &report.foreign, &sides);
+        report
+    }
+
+    /// [`Self::pump`], with the program's project lent too: an agent's `project_file_edit` is
+    /// answered between lends of the map, against `lender`'s project ([`LentFiles`]), and counts
+    /// as one request.
+    pub fn pump_with(&mut self, lender: &mut dyn Lender, budget: Duration, max: u32) -> PumpReport {
+        let start = Instant::now();
+        let Some((mut report, sides)) = self.begin(&lender.lend()) else {
+            return PumpReport {
+                closed: true,
+                ..PumpReport::default()
+            };
+        };
+        let before = report.revision_before;
+        loop {
+            let file_call = {
+                let mut lent = lender.lend();
+                self.drain(&mut lent, &mut report, start, budget, max, true)
+            };
+            let Some(event) = file_call else {
+                break;
+            };
+            let files: &mut dyn LentFiles = lender;
+            self.hub.handle_with(event, &mut self.host, Some(files));
+            report.answered = report.answered.saturating_add(1);
+            if let Some(moved) = self.host.session_mut().and_then(Session::take_moved) {
+                self.hub.hosted_map_moved(&moved);
+                report.moved_to = Some(moved);
+            }
+        }
+        let lent = lender.lend();
+        report.revision_after = lent.history.revision();
+        report.foreign = foreign_changes(lent.history, before);
+        report.touched = touched(lent.history, &report.foreign, &sides);
+        report
+    }
+
+    /// The report a pump starts with, and its history's sides; `None` when `lent` is not the
+    /// map hosting started on. Lending another map would answer agents about it as the hosted
+    /// one, and their save would write it over the hosted map's file.
+    fn begin(&mut self, lent: &LentMap<'_>) -> Option<(PumpReport, Sides)> {
         let hosted = self
             .host
             .session_mut()
             .is_some_and(|s| same_file(s.opened(), lent.scene_path));
         if !hosted {
-            report.closed = true;
-            return report;
+            return None;
         }
-        let sides = Sides::of(lent.history);
+        let before = lent.history.revision();
+        Some((
+            PumpReport {
+                revision_before: before,
+                revision_after: before,
+                ..PumpReport::default()
+            },
+            Sides::of(lent.history),
+        ))
+    }
+
+    /// Answers waiting requests against `lent` until none is waiting or the budget is spent;
+    /// with `files`, stops at a file action and returns it unanswered, with the map handed back.
+    fn drain(
+        &mut self,
+        lent: &mut LentMap<'_>,
+        report: &mut PumpReport,
+        start: Instant,
+        budget: Duration,
+        max: u32,
+        files: bool,
+    ) -> Option<Event> {
         let hub = &mut self.hub;
-        with_lent(&mut self.host, &mut lent, |host| {
-            loop {
+        with_lent(&mut self.host, lent, |host| {
+            let file_call = loop {
                 if report.answered >= max || start.elapsed() >= budget {
                     report.more = true;
-                    break;
+                    break None;
                 }
                 let Some(event) = hub.try_recv() else {
-                    break;
+                    break None;
                 };
+                if files && is_file_call(&event) {
+                    break Some(event);
+                }
                 let frame = matches!(event, Event::Frame(..));
                 // A stop never comes here: only the program stops its hosting.
                 hub.handle(event, host);
                 if frame {
                     report.answered = report.answered.saturating_add(1);
                 }
-            }
-            report.saved = host.session_mut().is_some_and(Session::take_saved);
-        });
-        report.revision_after = lent.history.revision();
-        report.foreign = foreign_changes(lent.history, before);
-        report.touched = touched(lent.history, &report.foreign, &sides);
-        report
+            };
+            report.saved |= host.session_mut().is_some_and(Session::take_saved);
+            file_call
+        })
+    }
+
+    /// The program renamed or moved the hosted map itself (its own Files panel, or an undo of
+    /// a rename): the session and the endpoint follow it to `relative` (project-relative).
+    pub fn follow_map(&mut self, relative: &str) {
+        if let Some(s) = self.host.session_mut() {
+            s.hosted_map_moved(relative);
+            s.take_moved();
+        }
+        self.hub.hosted_map_moved(relative);
     }
 
     /// Stops hosting: agents are disconnected (each request still waiting is answered
@@ -228,6 +334,15 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
     let mut lend = Lend { host, lent };
     lend.swap();
     f(lend.host)
+}
+
+/// Whether `event` is a `project_file_edit` call, answered against the lender's project.
+fn is_file_call(event: &Event) -> bool {
+    let Event::Frame(_, frame) = event else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(frame)
+        .is_ok_and(|v| v["method"] == "tools/call" && v["params"]["name"] == "project_file_edit")
 }
 
 /// Whether `a` and `b` name the same file: the same spelling, or the same file resolved.
@@ -362,10 +477,11 @@ mod tests {
         );
         let s = host.session_mut().unwrap();
         assert_eq!(
-            s.call(
+            s.call_with(
                 "session_info",
                 crate::schema::Access::Read,
-                serde_json::json!({})
+                serde_json::json!({}),
+                None,
             )
             .unwrap_err()["code"],
             "session_map_not_lent",

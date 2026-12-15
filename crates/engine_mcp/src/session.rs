@@ -421,6 +421,8 @@ enum Disk {
         lent: bool,
         /// A save landed during the current lend.
         saved: bool,
+        /// An agent's file action moved the map here (project-relative).
+        moved: Option<String>,
     },
 }
 
@@ -566,6 +568,7 @@ impl Session {
                 known: engine_scene::document::KnownMapFiles::default(),
                 lent: false,
                 saved: false,
+                moved: None,
             },
             None,
             permissions,
@@ -650,6 +653,25 @@ impl Session {
     /// The map's path as opened: the project root joined with its project-relative spelling.
     pub(crate) fn opened(&self) -> &Path {
         &self.opened
+    }
+
+    /// An agent renamed or moved the lent map to `relative` through the lending program: this
+    /// session follows it, and the next pump reports it ([`Self::take_moved`]).
+    pub(crate) fn hosted_map_moved(&mut self, relative: &str) {
+        self.relative = PathBuf::from(relative);
+        self.opened = self.root.join(relative);
+        self.path = self.opened.clone();
+        if let Disk::Lent { moved, .. } = &mut self.disk {
+            *moved = Some(relative.to_owned());
+        }
+    }
+
+    /// Where the lent map moved since the last ask, project-relative.
+    pub(crate) fn take_moved(&mut self) -> Option<String> {
+        match &mut self.disk {
+            Disk::Lent { moved, .. } => moved.take(),
+            Disk::Baseline(_) => None,
+        }
     }
 
     /// Whether another program holds this session's map ([`Self::lent`]).
@@ -768,26 +790,29 @@ impl Session {
         }
     }
     fn require_revision(&self, rev: &str) -> Result<u64, Value> {
+        self.require_revision_in(&self.history, rev)
+    }
+    /// [`Self::require_revision`] against `history`: this session's, or the lending program's
+    /// between lends.
+    pub(crate) fn require_revision_in(&self, history: &UndoStack, rev: &str) -> Result<u64, Value> {
         let expected = decimal(rev, "expected_revision")?;
-        let actual = self.history.revision();
+        let actual = history.revision();
         if actual == expected {
             Ok(actual)
         } else {
-            Err(self.scene_conflict(expected, actual))
+            Err(self.scene_conflict_in(history, expected, actual))
         }
     }
     /// A revision conflict on the map, naming the map and the newest change since `expected`:
     /// who made it and the entry it made, undid or redid (ADR-0014 (d)). Additive to
     /// [`conflict`]'s fields.
     fn scene_conflict(&self, expected: u64, actual: u64) -> Value {
+        self.scene_conflict_in(&self.history, expected, actual)
+    }
+    fn scene_conflict_in(&self, history: &UndoStack, expected: u64, actual: u64) -> Value {
         let mut v = conflict(expected, actual);
         v["document"] = json!(self.scene_path());
-        if let Some(c) = self
-            .history
-            .log()
-            .next_back()
-            .filter(|c| c.revision > expected)
-        {
+        if let Some(c) = history.log().next_back().filter(|c| c.revision > expected) {
             v["by"] = json!({"actor": c.actor.as_deref(), "entry": c.entry.to_string(),
                 "change": c.kind.as_str()});
         }
@@ -808,12 +833,16 @@ impl Session {
                 .is_some_and(|f| f.starts_with(&self.root))
     }
     fn record(&mut self, tool: &str, label: &str, tier: Tier) {
+        self.record_at(self.history.revision(), tool, label, tier);
+    }
+    /// [`Self::record`], at the map revision `revision` (the lending program's, between lends).
+    pub(crate) fn record_at(&mut self, revision: u64, tool: &str, label: &str, tier: Tier) {
         if self.audit.len() == AUDIT_LIMIT {
             self.audit.pop_front();
         }
         self.audit
             .push_back(json!({"actor":self.actor,"tool":tool,"label":label,
-            "tier":tier.as_str(),"revision":self.history.revision().to_string()}));
+            "tier":tier.as_str(),"revision":revision.to_string()}));
     }
     /// Audits a project upgrade's apply or restore (destructive command `command`) in this
     /// session, the one that ran it or the one reopened after it.
@@ -832,7 +861,26 @@ impl Session {
     pub(crate) fn continue_audit(&mut self, audit: VecDeque<Value>) {
         self.audit = audit;
     }
-    pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
+    /// Answers tool `name`. `files` is the project of the program lending the map, between
+    /// lends, for an agent's file action ([`crate::embed::LentFiles`]).
+    pub(crate) fn call_with(
+        &mut self,
+        name: &str,
+        access: Access,
+        args: Value,
+        files: Option<&mut dyn crate::embed::LentFiles>,
+    ) -> ToolResult {
+        if let Some(files) = files {
+            if name != "project_file_edit" || !matches!(self.disk, Disk::Lent { lent: false, .. }) {
+                return Err(failure(
+                    "internal_error",
+                    "Only a file action is answered against the lending program's project",
+                    "session",
+                    "Call again.",
+                ));
+            }
+            return self.project_file_edit_lent(args, files);
+        }
         if let Disk::Lent { lent, .. } = self.disk {
             if !lent {
                 return Err(failure(
@@ -845,7 +893,7 @@ impl Session {
             if name == "project_file_edit" {
                 return Err(hosted_by_studio(
                     "project_file_edit",
-                    "Ask the person in Studio to make this file change in its Files panel.",
+                    "This program does not lend its project's files; ask the person to make this file change.",
                 ));
             }
             // Every file change comes from the program lending the map, so the list is read

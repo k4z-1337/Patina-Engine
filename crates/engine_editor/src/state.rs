@@ -7380,6 +7380,9 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             };
             let (from, to) = (full(old_norm), full(new_norm));
             self.known_maps.moved(&from, &to);
+            // While Studio shares this map, the session follows it. (An agent's own file action
+            // runs while the sharing is lent out, and the pump follows it.)
+            self.shared_map_relocated(old_norm, new_norm);
             if self.current_map_path() == old_norm {
                 if let Some(ref root) = self.files.project_root {
                     self.scene_path = root.join(new_norm);

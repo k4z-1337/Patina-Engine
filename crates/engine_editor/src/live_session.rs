@@ -5,7 +5,10 @@
 //! thread against the map Studio holds, through the same commands and the same history Studio's
 //! own edits use ([`engine_mcp::embed`]): an agent's edit is in Studio's map at once and in its
 //! Undo History under the agent's name, and an `expected_revision` that Studio's own edit made
-//! stale is refused, naming `studio`.
+//! stale is refused, naming `studio`. An agent's file action (create, rename, move, Trash, Undo
+//! File Action) runs against Studio's own project, as its Files panel runs it, so the maps,
+//! scripts and prefabs Studio holds open follow, and a rename of the shared map takes the
+//! session with it.
 //!
 //! Sharing is the person's decision. An agent cannot start or stop it; that is a security
 //! boundary, not a missing tool. Sharing ends when the person stops it, closes the window, or
@@ -13,9 +16,9 @@
 use crate::state::{LogLevel, StudioState};
 use engine_mcp::{
     Permissions,
-    embed::{EmbeddedHost, LentMap, PumpReport},
+    embed::{EmbeddedHost, Lender, LentFiles, LentMap, PumpReport},
 };
-use engine_scene::ChangeKind;
+use engine_scene::{ChangeKind, UndoStack, file_ops::ProjectFileHost};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -237,53 +240,28 @@ impl StudioState {
     pub fn pump_shared_session(&mut self) -> Option<PumpReport> {
         // A map reloaded at the same path must not be lent as the one agents were editing.
         self.end_sharing_if_map_gone();
+        // Taken out for the pump, so Studio itself can be lent: its map, and its project for an
+        // agent's file action.
+        let mut sharing = self.sharing.take()?;
+        let origin = sharing.origin;
+        let active = self.undo.origin() == origin;
+        let report = sharing.host.pump_with(
+            &mut SharedMap {
+                studio: self,
+                origin,
+            },
+            PUMP_BUDGET,
+            PUMP_MAX,
+        );
+        if let Some(moved) = &report.moved_to {
+            // An agent renamed or moved the shared map: Studio's tab and the session moved with it.
+            sharing.relative = moved.clone();
+            if let Some(path) = self.held_path_of(origin) {
+                sharing.map = path;
+            }
+        }
+        self.sharing = Some(sharing);
         let sharing = self.sharing.as_mut()?;
-        let active = same_file(&self.scene_path, &sharing.map);
-        let report = if active {
-            sharing.host.pump(
-                LentMap {
-                    doc: &mut self.doc,
-                    history: &mut self.undo,
-                    registry: &mut self.registry,
-                    prefabs: &mut self.prefabs,
-                    known: &mut self.known_maps,
-                    scene_path: &self.scene_path,
-                },
-                PUMP_BUDGET,
-                PUMP_MAX,
-            )
-        } else if let Some(tab) = self
-            .parked_maps
-            .values_mut()
-            .find(|t| same_file(&t.scene_path, &sharing.map))
-        {
-            sharing.host.pump(
-                LentMap {
-                    doc: &mut tab.doc,
-                    history: &mut tab.undo,
-                    registry: &mut self.registry,
-                    prefabs: &mut self.prefabs,
-                    known: &mut self.known_maps,
-                    scene_path: &tab.scene_path,
-                },
-                PUMP_BUDGET,
-                PUMP_MAX,
-            )
-        } else {
-            // Not held any more: the pump lends nothing and says so.
-            sharing.host.pump(
-                LentMap {
-                    doc: &mut self.doc,
-                    history: &mut self.undo,
-                    registry: &mut self.registry,
-                    prefabs: &mut self.prefabs,
-                    known: &mut self.known_maps,
-                    scene_path: &self.scene_path,
-                },
-                PUMP_BUDGET,
-                PUMP_MAX,
-            )
-        };
         sharing.more = report.more;
         if report.closed {
             self.end_sharing_of_map_gone();
@@ -291,6 +269,52 @@ impl StudioState {
         }
         self.after_foreign_change(&report, active);
         Some(report)
+    }
+
+    /// `path` relative to the open project, `/`-separated; `None` outside it.
+    fn project_relative(&self, path: &Path) -> Option<String> {
+        let root = self.files.project_root.as_ref()?;
+        let rel = path
+            .strip_prefix(root)
+            .ok()
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let (p, r) = (path.canonicalize().ok()?, root.canonicalize().ok()?);
+                p.strip_prefix(&r).ok().map(Path::to_path_buf)
+            })?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// The person renamed or moved project file `old` to `new` (its Files panel, or an undo of
+    /// a rename): when it is the shared map, sharing and the session follow it.
+    pub(crate) fn shared_map_relocated(&mut self, old: &str, new: &str) {
+        let root = self.files.project_root.clone();
+        let Some(sharing) = self.sharing.as_mut() else {
+            return;
+        };
+        if sharing.relative != old {
+            return;
+        }
+        sharing.relative = new.to_owned();
+        if let Some(root) = root {
+            sharing.map = root.join(new);
+        }
+        sharing.host.follow_map(new);
+        self.log(
+            LogLevel::Info,
+            format!("Sharing follows the map to `{new}`."),
+        );
+    }
+
+    /// Where Studio holds the map whose history began at `origin`.
+    fn held_path_of(&self, origin: u64) -> Option<PathBuf> {
+        if self.undo.origin() == origin {
+            return Some(self.scene_path.clone());
+        }
+        self.parked_maps
+            .values()
+            .find(|t| t.undo.origin() == origin)
+            .map(|t| t.scene_path.clone())
     }
 
     /// Brings Studio up to date with what agents changed in a pump: a recovered map is adopted,
@@ -355,6 +379,72 @@ impl StudioState {
         }
         for line in lines {
             self.log(LogLevel::Info, line);
+        }
+    }
+}
+
+/// Studio, lent for one pump: the shared map wherever Studio holds it (found by its history's
+/// origin, which a rename does not change), and Studio's project for an agent's file action.
+struct SharedMap<'a> {
+    studio: &'a mut StudioState,
+    origin: u64,
+}
+
+impl LentFiles for SharedMap<'_> {
+    fn files(&mut self) -> &mut dyn ProjectFileHost {
+        self.studio
+    }
+
+    fn history(&self) -> &UndoStack {
+        let s = &*self.studio;
+        if s.undo.origin() == self.origin {
+            return &s.undo;
+        }
+        s.parked_maps
+            .values()
+            .find(|t| t.undo.origin() == self.origin)
+            .map_or(&s.undo, |t| &t.undo)
+    }
+
+    fn shared_map(&self) -> Option<String> {
+        let path = self.studio.held_path_of(self.origin)?;
+        self.studio.project_relative(&path)
+    }
+
+    fn set_actor(&mut self, actor: &str) {
+        self.studio.undo.set_actor(actor);
+        for tab in self.studio.parked_maps.values_mut() {
+            tab.undo.set_actor(actor);
+        }
+    }
+}
+
+impl Lender for SharedMap<'_> {
+    fn lend(&mut self) -> LentMap<'_> {
+        let s = &mut *self.studio;
+        if s.undo.origin() != self.origin
+            && let Some(tab) = s
+                .parked_maps
+                .values_mut()
+                .find(|t| t.undo.origin() == self.origin)
+        {
+            return LentMap {
+                doc: &mut tab.doc,
+                history: &mut tab.undo,
+                registry: &mut s.registry,
+                prefabs: &mut s.prefabs,
+                known: &mut s.known_maps,
+                scene_path: &tab.scene_path,
+            };
+        }
+        // The active map; when it is not the shared one, the pump lends nothing and says so.
+        LentMap {
+            doc: &mut s.doc,
+            history: &mut s.undo,
+            registry: &mut s.registry,
+            prefabs: &mut s.prefabs,
+            known: &mut s.known_maps,
+            scene_path: &s.scene_path,
         }
     }
 }

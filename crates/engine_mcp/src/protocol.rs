@@ -1,4 +1,4 @@
-use crate::{Permissions, project::Host, schema::Access};
+use crate::{Permissions, embed::LentFiles, project::Host, schema::Access};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
@@ -44,7 +44,13 @@ impl Server {
     }
     /// Answers one request from this client, calling `session` as this client: its name and
     /// grant are applied first.
-    fn dispatch(&mut self, session: &mut Host, request: Value) -> Option<Value> {
+    /// `files` is the project of a program lending its map, for a file action ([`crate::embed`]).
+    fn dispatch(
+        &mut self,
+        session: &mut Host,
+        request: Value,
+        files: Option<&mut dyn LentFiles>,
+    ) -> Option<Value> {
         session.set_grant(self.grant);
         if let Some(client) = &self.client {
             session.set_actor(client);
@@ -137,7 +143,7 @@ impl Server {
                 if !args.is_object() {
                     return Some(error(id, -32602, "Tool arguments must be an object"));
                 }
-                let (is_error, mut data) = match session.call(name, access, args) {
+                let (is_error, mut data) = match session.call_with(name, access, args, files) {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
@@ -159,8 +165,18 @@ impl Server {
 /// Answers one frame from `server`'s client: a parse error, or the request's answer (none for
 /// a notification).
 pub(crate) fn respond(server: &mut Server, session: &mut Host, frame: &[u8]) -> Option<Value> {
+    respond_with(server, session, frame, None)
+}
+
+/// [`respond`], with the project of the program lending the map for a file action.
+pub(crate) fn respond_with(
+    server: &mut Server,
+    session: &mut Host,
+    frame: &[u8],
+    files: Option<&mut dyn LentFiles>,
+) -> Option<Value> {
     match serde_json::from_slice(frame) {
-        Ok(request) => server.dispatch(session, request),
+        Ok(request) => server.dispatch(session, request, files),
         Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
     }
 }

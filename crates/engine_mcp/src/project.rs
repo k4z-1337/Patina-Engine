@@ -159,6 +159,17 @@ impl Host {
         &self.tools
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
+        self.call_with(name, access, args, None)
+    }
+    /// [`Self::call`], with the project of the program lending the map for a file action
+    /// ([`crate::embed`]).
+    pub(crate) fn call_with(
+        &mut self,
+        name: &str,
+        access: Access,
+        args: Value,
+        files: Option<&mut dyn crate::embed::LentFiles>,
+    ) -> ToolResult {
         if name == "project_upgrade" {
             return self.upgrade(args);
         }
@@ -170,7 +181,7 @@ impl Host {
                 draft,
             } => (root, registry, draft),
             Workspace::Upgrade { .. } => return upgrade_workspace_call(name, args),
-            Workspace::Scene(s) => return s.call(name, access, args),
+            Workspace::Scene(s) => return s.call_with(name, access, args, files),
         };
         let fail = |e: String| {
             failure(

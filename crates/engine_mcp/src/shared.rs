@@ -27,7 +27,7 @@ use std::{
     net::Shutdown,
     path::Path,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Condvar, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -37,9 +37,53 @@ use std::{
 /// The most events waiting for the host: a connection that sends faster than the host answers
 /// waits to send more.
 const EVENT_QUEUE: usize = 1024;
-/// The most answers waiting for one client. A client that stops reading its answers for this
-/// many is disconnected, so it cannot stall the session for everyone else.
+/// The most answers waiting for one client's writer.
 const ANSWER_QUEUE: usize = 64;
+/// The most frames one client may have with the host unanswered: its connection reads no more
+/// until its writer has written answers. Its answers then always fit its queue (with room for
+/// the end of input), so a burst of pipelined requests waits in the client's own socket instead
+/// of overflowing the queue, and a client that stops reading stalls only itself.
+const IN_FLIGHT: u32 = 63;
+const _: () = assert!((IN_FLIGHT as usize) < ANSWER_QUEUE);
+
+/// One connection's frames with the host and not yet answered ([`IN_FLIGHT`]).
+#[derive(Default)]
+pub(crate) struct Credits {
+    /// Frames in flight, and whether the connection's writer has ended.
+    state: Mutex<(u32, bool)>,
+    freed: Condvar,
+}
+
+impl Credits {
+    /// Waits for room for one more frame; `false` once the writer has ended.
+    fn acquire(&self) -> bool {
+        let mut state = lock(&self.state);
+        while state.0 >= IN_FLIGHT && !state.1 {
+            state = self
+                .freed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if state.1 {
+            return false;
+        }
+        state.0 += 1;
+        true
+    }
+
+    /// A frame was answered (its answer written) or needs no answer.
+    fn release(&self) {
+        let mut state = lock(&self.state);
+        state.0 = state.0.saturating_sub(1);
+        self.freed.notify_one();
+    }
+
+    /// The writer ended: the connection stops waiting.
+    fn close(&self) {
+        lock(&self.state).1 = true;
+        self.freed.notify_all();
+    }
+}
 
 pub(crate) enum Event {
     Open {
@@ -49,6 +93,7 @@ pub(crate) enum Event {
         /// Ends the connection when the client stops reading.
         control: Stream,
         grant: Permissions,
+        credits: Arc<Credits>,
     },
     Frame(u64, Vec<u8>),
     /// The client sent its last frame: once everything before is answered, its connection
@@ -60,11 +105,20 @@ pub(crate) enum Event {
 
 /// What every connection is checked against before it is welcomed.
 pub(crate) struct Admission {
-    pub(crate) scene: String,
+    /// The hosted map, project-relative; it follows the map when an agent renames or moves
+    /// it ([`Hub::hosted_map_moved`]).
+    pub(crate) scene: Mutex<String>,
     pub(crate) grant: Permissions,
 }
 
 impl Admission {
+    fn scene(&self) -> String {
+        self.scene
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn admit(&self, hello: &Hello) -> Result<Permissions, SessionError> {
         if hello.write && !self.grant.write || hello.execute && !self.grant.execute {
             return Err(SessionError::new(
@@ -80,15 +134,13 @@ impl Admission {
                 "Start the host with that flag too, or launch the client without it.",
             ));
         }
+        let hosted = self.scene();
         if let Some(scene) = &hello.scene
-            && normalize(scene) != self.scene
+            && normalize(scene) != hosted
         {
             return Err(SessionError::new(
                 "session_scene_mismatch",
-                format!(
-                    "This project's shared session holds {}, not {scene}",
-                    self.scene
-                ),
+                format!("This project's shared session holds {hosted}, not {scene}"),
                 "Launch the client without --scene, or with the map the host holds.",
             ));
         }
@@ -148,7 +200,7 @@ pub fn host_session(
     let hub = Hub::start(
         endpoint,
         Admission {
-            scene,
+            scene: Mutex::new(scene),
             grant: permissions,
         },
         Arc::new(|| {}),
@@ -186,6 +238,7 @@ pub(crate) struct Hub {
     clients: BTreeMap<u64, Client>,
     accepting: Option<thread::JoinHandle<()>>,
     connections: Arc<Mutex<Connections>>,
+    admission: Arc<Admission>,
 }
 
 /// Every welcomed connection still open, by ID, so closing the hub ends them all, including
@@ -257,6 +310,7 @@ impl Hub {
             wake,
         };
         let admission = Arc::new(admission);
+        let admitting = Arc::clone(&admission);
         let connections = Arc::new(Mutex::new(Connections::default()));
         let accepting = {
             let (endpoint, to_host) = (Arc::clone(&endpoint), to_host.clone());
@@ -266,7 +320,8 @@ impl Hub {
                 while let Ok(incoming) = endpoint.accept() {
                     // Connection IDs only name connections inside this process.
                     next = next.wrapping_add(1);
-                    let (id, to_host, admission) = (next, to_host.clone(), Arc::clone(&admission));
+                    let (id, to_host) = (next, to_host.clone());
+                    let admission = Arc::clone(&admitting);
                     let connections = Arc::clone(&connections);
                     thread::spawn(move || {
                         connection(incoming, id, &to_host, &admission, &connections);
@@ -281,7 +336,18 @@ impl Hub {
             clients: BTreeMap::new(),
             accepting: Some(accepting),
             connections,
+            admission,
         }
+    }
+
+    /// The hosted map is now `scene` (project-relative): clients that join from now on are
+    /// checked against it and told it.
+    pub(crate) fn hosted_map_moved(&self, scene: &str) {
+        *self
+            .admission
+            .scene
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = scene.to_owned();
     }
 
     pub(crate) fn stopper(&self) -> Stopper {
@@ -306,6 +372,17 @@ impl Hub {
 
     /// Answers `event` against `host`. `false`: the hub was told to stop.
     pub(crate) fn handle(&mut self, event: Event, host: &mut Host) -> bool {
+        self.handle_with(event, host, None)
+    }
+
+    /// [`Self::handle`], with the project of the program lending the map for a file action
+    /// ([`crate::embed`]).
+    pub(crate) fn handle_with(
+        &mut self,
+        event: Event,
+        host: &mut Host,
+        files: Option<&mut dyn crate::embed::LentFiles>,
+    ) -> bool {
         let clients = &mut self.clients;
         match event {
             Event::Open {
@@ -313,8 +390,10 @@ impl Hub {
                 writer,
                 control,
                 grant,
+                credits,
             } => {
                 let (answers, queue) = mpsc::sync_channel::<Option<Value>>(ANSWER_QUEUE);
+                let written = Arc::clone(&credits);
                 thread::spawn(move || {
                     let mut writer = writer;
                     for answer in queue {
@@ -326,7 +405,9 @@ impl Hub {
                         if write_line(&mut writer, &answer).is_err() {
                             break;
                         }
+                        written.release();
                     }
+                    written.close();
                 });
                 let server = Server::new(grant);
                 clients.insert(
@@ -335,6 +416,7 @@ impl Hub {
                         server,
                         answers,
                         control,
+                        credits,
                     },
                 );
             }
@@ -343,12 +425,15 @@ impl Hub {
                     return true;
                 };
                 let named = client.server.client().is_some();
-                let response = protocol::respond(&mut client.server, host, &frame);
+                let response = protocol::respond_with(&mut client.server, host, &frame, files);
                 if !named {
                     unique_name(clients, id);
                 }
                 if let Some(response) = response {
                     answer(clients, id, Some(response));
+                } else if let Some(client) = clients.get(&id) {
+                    // A notification: nothing will be written for it.
+                    client.credits.release();
                 }
             }
             Event::End(id) => answer(clients, id, None),
@@ -382,8 +467,9 @@ impl Drop for Hub {
     }
 }
 
-/// Queues `answer` for client `id` (`None`: close once the answers before it are written). A
-/// client whose queue is full has stopped reading and is disconnected.
+/// Queues `answer` for client `id` (`None`: close once the answers before it are written). The
+/// queue cannot fill: a client has at most [`IN_FLIGHT`] frames unanswered. Were it full, the
+/// owner would rather disconnect the client than wait on it.
 fn answer(clients: &mut BTreeMap<u64, Client>, id: u64, answer: Option<Value>) {
     let Some(client) = clients.get_mut(&id) else {
         return;
@@ -391,7 +477,7 @@ fn answer(clients: &mut BTreeMap<u64, Client>, id: u64, answer: Option<Value>) {
     match client.answers.try_send(answer) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(_)) => {
-            eprintln!("patina-mcp: a client stopped reading its answers; disconnecting it");
+            eprintln!("patina-mcp: a client's answer queue is full; disconnecting it");
             let _ = client.control.shutdown(Shutdown::Both);
             clients.remove(&id);
         }
@@ -443,6 +529,7 @@ struct Client {
     server: Server,
     answers: mpsc::SyncSender<Option<Value>>,
     control: Stream,
+    credits: Arc<Credits>,
 }
 
 /// Welcomes one client after checking its hello, then hands its frames to the host until it
@@ -459,7 +546,7 @@ fn connection(
         Err(why) => return incoming.refuse(&why),
     };
     let welcome = Welcome {
-        scene: admission.scene.clone(),
+        scene: admission.scene(),
     };
     let Ok(stream) = incoming.welcome(&welcome) else {
         return;
@@ -474,11 +561,13 @@ fn connection(
     }
     // However the connection ends, the hub no longer needs to end it.
     let _registered = Registered(connections, id);
+    let credits = Arc::new(Credits::default());
     let open = Event::Open {
         id,
         writer,
         control,
         grant,
+        credits: Arc::clone(&credits),
     };
     if tx.send(open).is_err() {
         return;
@@ -490,6 +579,10 @@ fn connection(
         let event = if frame == END_OF_INPUT {
             Event::End(id)
         } else {
+            // Waits while this client has its share of frames unanswered.
+            if !credits.acquire() {
+                break;
+            }
             Event::Frame(id, std::mem::take(&mut frame))
         };
         if tx.send(event).is_err() {
@@ -697,7 +790,7 @@ mod tests {
         let hub = Hub::start(
             Endpoint::bind_in(sessions, root).unwrap(),
             Admission {
-                scene: "scenes/a.scene.json".into(),
+                scene: Mutex::new("scenes/a.scene.json".into()),
                 grant: Permissions {
                     write: true,
                     execute: false,
@@ -749,6 +842,90 @@ mod tests {
         stream.write_all(b"{\"n\":20}\n").unwrap();
         until("the next wake", || wakes.load(Ordering::SeqCst) == 2);
         assert!(matches!(hub.try_recv(), Some(Event::Frame(..))));
+        hub.close();
+    }
+
+    /// A client that pipelines many requests with large answers and does not read them for a
+    /// while is not disconnected: its connection waits while it has its share unanswered, and
+    /// once it reads, every answer arrives, in order. (Before, its answer queue filled while
+    /// its writer waited on the socket, and the client was cut off.)
+    #[test]
+    fn a_client_that_reads_its_answers_late_gets_every_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("scenes")).unwrap();
+        let doc = engine_scene::SceneDocument::new_template("A", 32);
+        std::fs::write(
+            dir.path().join("scenes/a.scene.json"),
+            doc.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let (mut hub, _) = hub(&sessions, &root);
+        let session = crate::session::Session::lent(
+            &root,
+            Path::new("scenes/a.scene.json"),
+            Permissions {
+                write: true,
+                execute: false,
+            },
+        )
+        .unwrap();
+        let mut host = Host::lent(
+            session,
+            Permissions {
+                write: true,
+                execute: false,
+            },
+        );
+        let (stream, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        // Each `tools/list` answer is tens of KiB: 100 of them fill any socket buffer.
+        const SENT: u64 = 100;
+        let mut sending = stream.try_clone().unwrap();
+        let sender = thread::spawn(move || {
+            let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"late","version":"1"}}}"#;
+            let mut frames = format!(
+                "{init}\n{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n"
+            );
+            for id in 1..=SENT {
+                frames.push_str(&format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\"}}\n"
+                ));
+            }
+            sending.write_all(frames.as_bytes()).unwrap();
+        });
+        // The client reads nothing for a while, then everything.
+        let reading = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(800));
+            let mut reader = BufReader::new(stream);
+            (0..=SENT)
+                .map(|_| {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    serde_json::from_str::<Value>(&line).unwrap()
+                })
+                .collect::<Vec<Value>>()
+        });
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !reading.is_finished() {
+            assert!(Instant::now() < deadline, "the answers never all arrived");
+            while let Some(event) = hub.try_recv() {
+                hub.handle(event, &mut host);
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let answers = reading.join().unwrap();
+        for answer in &answers {
+            assert!(answer.get("error").is_none(), "{answer}");
+        }
+        let ids: Vec<u64> = answers.iter().map(|a| a["id"].as_u64().unwrap()).collect();
+        assert_eq!(
+            ids,
+            (0..=SENT).collect::<Vec<_>>(),
+            "every answer, in order"
+        );
+        sender.join().unwrap();
         hub.close();
     }
 
