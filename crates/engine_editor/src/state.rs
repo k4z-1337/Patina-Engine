@@ -14,9 +14,9 @@ use engine_ecs::Name;
 use engine_net::{LoopbackTransport, NetEvent, Transport};
 use engine_scene::command_bus::SceneEdit;
 use engine_scene::{
-    ComponentRegistry, DeleteEntityCommand, LdtkEntityMeta, PlaceEntityCommand, PrefabRegistry,
-    PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError,
-    SceneValidator, SetPropertyCommand, UndoStack, ValidationProblem,
+    ComponentRegistry, LdtkEntityMeta, PlaceEntityCommand, PrefabRegistry, PreviewSession,
+    ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError, SceneValidator,
+    UndoStack, ValidationProblem,
 };
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
@@ -3010,15 +3010,22 @@ impl StudioState {
     ) -> Result<SceneEntityId, SceneSdkError> {
         self.guard_not_playing("Place Prefab")?;
         let snapped = self.snap_world_pos(world_pos);
-        let mut cmd = PlaceEntityCommand::from_prefab(prefab_id, [snapped.x, snapped.y]);
-        // Probe apply + undo once to obtain the deterministic SceneEntityId before handing ownership to UndoStack.
-        engine_scene::EditorCommand::apply(&mut cmd, &mut self.doc, &self.registry, &self.prefabs)?;
-        let id = cmd
-            .entity_id()
-            .expect("PlaceEntityCommand assigns entity_id");
-        engine_scene::EditorCommand::undo(&mut cmd, &mut self.doc, &self.registry, &self.prefabs)?;
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        // The ID the placement takes, read from the map without changing it.
+        let id = self.doc.next_placement_id()?;
+        // The serializable edit MCP's `transaction_apply` runs as `entity.spawn`.
+        SceneEdit::SpawnEntity {
+            position: [snapped.x, snapped.y],
+            name: None,
+            prefab: Some(prefab_id.to_owned()),
+            components: BTreeMap::new(),
+        }
+        .execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            None,
+        )?;
 
         self.secondary_selection.clear();
 
@@ -3049,15 +3056,20 @@ impl StudioState {
             let current = extract_xy(&self.resolve_effective_components(entity_id)?);
             return self.edit_selection(Some(snapped - current), drag_group);
         }
-        let cmd = SetPropertyCommand::new(
-            entity_id,
-            "engine.transform",
-            "xy",
-            json!([snapped.x, snapped.y]),
+        // The serializable edit MCP's `transaction_apply` runs as `component.set`.
+        SceneEdit::Set {
+            entity: entity_id,
+            component: "engine.transform".into(),
+            field: "xy".into(),
+            value: json!([snapped.x, snapped.y]),
+        }
+        .execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
             drag_group,
-        );
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        )?;
         self.e1_progress.placed_or_moved_entity = true;
         self.last_error_banner = None;
         self.refresh_validation();
@@ -3300,9 +3312,14 @@ impl StudioState {
             self.select_entity(None, false);
             return Ok(Some(id));
         }
-        let cmd = DeleteEntityCommand::new(id);
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        // The serializable edit MCP's `transaction_apply` runs as `entity.delete`.
+        SceneEdit::DeleteEntity { entity: id }.execute(
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            None,
+        )?;
         self.secondary_selection.clear();
         self.selected_entity = None;
         self.refresh_validation();

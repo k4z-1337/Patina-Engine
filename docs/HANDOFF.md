@@ -8706,6 +8706,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The parity test would also pass on the old private path: it proves the result, not the routing.
     - README verified unaffected.
 
+203. **Goal 1 Phase 0: Studio's prefab placement, single-entity drag and Delete run the shared edits.**
+    - Placing a prefab is `entity.spawn` with the prefab. The probe apply and undo outside the history is gone: the new entity's ID is read first with `SceneDocument::next_placement_id`, the same rule the spawn uses.
+    - Dragging one entity is `component.set` of `engine.transform/xy`, with the drag's gesture, so its frames still merge into one entry.
+    - Deleting one entity is `entity.delete`.
+    - Each builds the same command as before, so labels and merging are unchanged.
+    - Proof: in `studio_entity_edits.rs`, Studio places, drags (two frames) and deletes, giving three entries. The placed entity takes the ID an agent's spawn took, the drag's touched path is the shared `component.set`'s, the map saves byte-identical text to the same agent edits, and undo walks all three back to the map as opened. The one exception is `next_entity_id`: an undone placement keeps its ID taken, as before, so a redo restores it and nothing reuses it.
+    - Still direct: the new-map template's player spawn (applied to a fresh document before its history begins), and behaviour attach and detach (next).
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8726,7 +8735,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Group move is `entities.move` for both (item 200).
    - Group delete is `entities.delete` for both (item 201).
    - Brush footprint and stamp paste run `tile.paint` edits (item 202).
-   - Phase 0 next: Studio's remaining direct sites onto `SceneEdit` (single delete, single drag, prefab place, behaviour attach and detach; recover already shares `RecoverMapCommand` with MCP's `scene_recover`).
+   - Prefab place, single drag and single Delete run the shared edits (item 203).
+   - Phase 0 next: behaviour attach and detach onto `component.set`/`component.remove` of `patina.behavior` (recover already shares `RecoverMapCommand` with MCP's `scene_recover`).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
