@@ -9404,7 +9404,7 @@ Goal 5, 2026-12-15. Ports only, no lean removal.
    compositing, with median CPU submit 1,620 to 697 µs and 104 to 83 heap
    allocations. GL stayed bounded. Chromium WebGPU recovered after a forced
    loss and both browser backends passed the mask checks.
-3. [Review packet](renderer-head-to-head.md#renderer-ports-on-codex-renderer-ports)
+3. [Review packet](renderer-head-to-head.md#renderer-ports)
    for c3b8d12 and 41ce0ac on e930d63. Mesa Vulkan and GL each passed
    358 renderer/UI/text/tilemap tests, 26 benchmark tests including
    Meadowbrook, and five area-streaming tests. The standalone post cost
@@ -9413,3 +9413,12 @@ Goal 5, 2026-12-15. Ports only, no lean removal.
    both commits together and reconcile the README branch label at merge.
    Hardware, macOS, Windows and full CI remain unverified. Item 222's
    engine_gpu_2d Metal precision failure is still open. No merge or cut.
+
+4. Follow-up after Claude merged through a312847 in 918f51a. Only the
+   [independent recovery test](renderer-head-to-head.md#repeated-recovery-with-only-the-current-renderer)
+   and documentation are new. Keep main's 3e5431b stale binding fix.
+   The same test passed on this branch and linked against ff69270 on Mesa
+   Vulkan and GL. At ff69270 the registered post shader survived on both,
+   Chromium WebGPU replaced the device with identical pixels and working
+   input, and both browser backends passed masks on SwiftShader. README
+   and the review packet now reflect the merged ports. No renderer change.
