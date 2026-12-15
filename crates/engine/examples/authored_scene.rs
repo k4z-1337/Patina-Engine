@@ -1183,7 +1183,9 @@ pub(crate) fn main() {
             limit: u64::from(limit),
             at_limit: None,
         });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // A liveness guard, not a speed gate: the hosted macOS runner ran the destruction wall at
+        // about 28 ms a frame, 539 of 600 ticks in 15 s, so the deadline leaves room for that.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         if let Some(direction) = smoke_move_arg() {
             app.resources.insert(SmokeMove(direction));
         }

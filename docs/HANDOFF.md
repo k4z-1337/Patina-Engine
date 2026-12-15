@@ -9182,6 +9182,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `script_object_unterminated` cannot be reached by a script that parses (an object `end` sharing its line does not parse), so it stays an untested guard, as it was in Studio.
     - README verified unaffected: it already says agents edit a script's text and Cards as Studio's Script view does.
 
+246. **CI fix: the macOS wall smoke gets a 60-second deadline.** With item 233's diagnostic, Patina download run 49546315200 (`f03e732`) says the exported destruction wall on macOS was not stuck. It ran 530 frames and 539 of 600 scene and destruction ticks before the 15-second smoke deadline. Each frame runs one 17 ms tick and sleeps 5 ms, so that runner spent about 23 ms of work per tick. Linux and Windows pass.
+    - The deadline in `crates/engine/examples/authored_scene.rs` is a liveness guard for every smoke, not a speed gate, so it is now 60 seconds.
+    - Remains for Goal 6: why a destruction tick costs about 23 ms on the hosted macOS arm64 runner. A measured budget belongs in the frame-budget workflow, not in this guard.
+    - The same CI run's macOS Native job still fails `repro_s45_bug6_..._at_100km` on Metal (item 222), left for the renderer goal. Its Windows and Linux jobs passed, so item 234's fix holds on Windows.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
