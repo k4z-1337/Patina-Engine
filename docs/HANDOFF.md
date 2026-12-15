@@ -9907,6 +9907,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Gates: strict Clippy on 1.98.1 and 1.100.1, plus the Windows target.
       - Proof on macOS comes only from the next pushed CI run.
 
+    - **Not fixed, `engine_net` `ws_adapter`: the cause is unproven, and the panic messages are missing.** The CI annotation kept only the last 12 detail lines, so neither test's panic message survived.
+      - Plausible for the slow-server test, but timing-sensitive. On non-Linux targets, `bound_unsent_bytes` caps the client's `SO_SNDBUF` at 16 KiB. That counts bytes in flight too, and macOS loopback's MTU is 16384. With the worker's 2 ms sleep while backlogged, about 15 MiB may not arrive within the 10 s deadline.
+      - The stalled-server test's cause is unknown. The proposed delayed-ACK mechanism does not follow from XNU's ACK rules.
+      - Neither test is changed until its message is known.
+      - The failure annotation now adds one entry per failing test with that test's own output, up to nine. The next macOS run should carry both messages.
+      - Product limit found on the way: on every non-Linux target, the 16 KiB send buffer caps a WebSocket connection at about 16 KiB per round trip. `TCP_NOTSENT_LOWAT` is used only on Linux and Android, because socket2 offers it only there and the crate forbids unsafe code. Changing that changes the shedding bound and needs a decision.
+
     Until item 287, cargo stopped at the item 222 binary on macOS. This run is therefore the first time those four binaries ran on macOS since item 209. Whether they failed before is not proven. Linux and Windows pass them. Fixes come one per proven cause. The pushed CI run is the only macOS proof available, because no Mac is available here.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
