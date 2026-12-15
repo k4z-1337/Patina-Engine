@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|scripthit|cues|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|scripthit|cues|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -31,6 +31,10 @@ cues:    a player spawn at (64, 96) beside a signpost bell (scene entity 2) at (
          the bell's script commits every built-in effect (CUES_SCRIPT); its tween clip
          "swing" moves it to (32, 32) over 20 script ticks, and what the game cannot play is
          reported (tools/export_verify/cues.mjs).
+yard:    testdata's crate yard (testdata/dynamics/yard), exported unchanged: a fixed floor, two
+         crates and a ball that fall onto it, and a bob hung by a hinge from a fixed pin. It
+         exports with the dynamics player, and its PATINA_DYNAMICS lines must match the digests
+         testdata pins (tools/export_verify/yard.mjs).
 meadowbrook: the bundled template, exported unchanged (tools/export_verify/meadowbrook.mjs).
 """
 import json
@@ -103,12 +107,16 @@ def wall_art():
 
 mcp, work, kind, target = sys.argv[1:5]
 root = os.path.join(work, kind)
-if kind == "meadowbrook":
-    template = os.path.join(os.path.dirname(__file__), "../distribution/templates/Meadowbrook")
-    shutil.copytree(template, root)
+if kind in ("meadowbrook", "yard"):
+    if kind == "meadowbrook":
+        template = os.path.join(os.path.dirname(__file__), "../distribution/templates/Meadowbrook")
+        scene = "scenes/meadowbrook.scene.json"
+    else:
+        template = os.path.join(os.path.dirname(__file__), "../../testdata/dynamics/yard")
+        scene = "yard.scene.json"
+    shutil.copytree(template, root, ignore=shutil.ignore_patterns("digests.json"))
     calls = [{"name": "scene_export", "arguments": {"target": target, "expected_revision": "0"}}]
-    run = subprocess.run([mcp, "--batch", "--project", root, "--scene",
-                          "scenes/meadowbrook.scene.json", "--write"],
+    run = subprocess.run([mcp, "--batch", "--project", root, "--scene", scene, "--write"],
                          input=json.dumps(calls), text=True, capture_output=True, check=False)
     if run.returncode != 0:
         sys.exit(run.stderr)

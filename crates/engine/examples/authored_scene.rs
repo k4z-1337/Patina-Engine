@@ -140,6 +140,10 @@ fn load(world: &mut World, res: &mut Resources) {
             // Destructibles are structures the runtime moves, never driven actors.
             #[cfg(feature = "destruction-2d")]
             actor_ids.retain(|e| !destructibles.values().any(|d| d == e));
+            // Dynamic and fixed bodies are moved by the solver, as in Studio's Play, never
+            // driven actors.
+            #[cfg(feature = "dynamic-physics")]
+            actor_ids.retain(|&e| dynamics::drivable(world, e));
             let origin_id = actor_ids
                 .first()
                 .copied()
@@ -214,6 +218,10 @@ fn load(world: &mut World, res: &mut Resources) {
                 Ok(_) => {}
                 Err(e) => eprintln!("Could not read the scene's scripts: {e}"),
             }
+            // The scene stands in a fresh solver, before destructibles stand in it; authored
+            // bodies and hinges stand at its first step.
+            #[cfg(feature = "dynamic-physics")]
+            dynamics::start(world, res);
             // Destructibles stand now, before the scene's first fixed tick, as in Studio's Play
             // and MCP's debug_session; only their art may arrive later.
             #[cfg(feature = "destruction-2d")]
@@ -826,9 +834,9 @@ mod destruction {
             .collect()
     }
 
+    /// Destruction's plugins, after the solver's ([`super::dynamics::plugins`]).
     pub fn plugins(app: &mut App) {
-        app.add_plugin(engine::dynamics::DynamicsPlugin::default())
-            .add_plugin(destruction2d::Destruction2dPlugin)
+        app.add_plugin(destruction2d::Destruction2dPlugin)
             .add_plugin(destruction2d::DestructionSpritesPlugin)
             .add_system(Stage::Update, take_art);
     }
@@ -998,6 +1006,117 @@ mod destruction {
     }
 }
 
+/// Authored dynamic physics, in the players built with the solver: `authored_scene_dynamics`,
+/// which Studio and MCP export use for scenes with `engine.rigid_body_2d` or `engine.joint_2d`
+/// and no destructibles, and `authored_scene_destruction`. The solver is the one Studio's Play
+/// and MCP's `debug_session` step (`DynamicsPlugin`), at the same fixed 60 Hz step, and the
+/// transforms it writes back are what the player draws. Scripts reach bodies only as Play's do.
+#[cfg(feature = "dynamic-physics")]
+mod dynamics {
+    use engine::dynamics::{
+        BodyKind, DynamicsPlugin, DynamicsWorld, Joint2d, RigidBody2d, Settings,
+    };
+    use engine::prelude::*;
+
+    /// The scene has authored bodies or hinges, which the player reports on.
+    struct Start;
+
+    /// The smoke run's step count, and the report at exactly that many steps.
+    #[cfg(not(target_family = "wasm"))]
+    pub struct Smoke {
+        pub limit: u64,
+        /// The bodies and digest at exactly `limit` steps.
+        pub at_limit: Option<(u32, u64)>,
+    }
+
+    /// The solver, before any plugin that stands bodies in it (destruction's).
+    pub fn plugins(app: &mut App) {
+        app.add_plugin(DynamicsPlugin::default());
+    }
+
+    /// Whether `e` is an actor the player may drive: not a dynamic or fixed body, which the
+    /// solver moves (or holds).
+    pub fn drivable(world: &World, e: Entity) -> bool {
+        world
+            .get::<&RigidBody2d>(e)
+            .map_or(true, |b| b.kind == BodyKind::Kinematic)
+    }
+
+    /// Stand the scene in a fresh solver, as Studio's Play and MCP's `debug_session` do. The
+    /// plugin's solver has stepped empty since the first frame, and its broad phase counts those
+    /// steps, so keeping it could step the scene unlike Play. Then count the solver's steps from
+    /// here, if the scene has authored bodies or hinges.
+    pub fn start(world: &mut World, res: &mut Resources) {
+        match DynamicsWorld::new(Settings::default()) {
+            Ok(sim) => {
+                res.insert(sim);
+            }
+            Err(e) => eprintln!("Could not start the physics solver: {e}"),
+        }
+        let authored = world.query::<&RigidBody2d>().iter().next().is_some()
+            || world.query::<&Joint2d>().iter().next().is_some();
+        if authored {
+            res.insert(Start);
+            // A smoke run of no ticks reports the scene as it stands.
+            #[cfg(not(target_family = "wasm"))]
+            if let (Some(sim), Some(0)) = (
+                res.get::<DynamicsWorld>()
+                    .map(|s| (s.body_count(), s.digest())),
+                res.get::<Smoke>().map(|s| s.limit),
+            ) && let Some(smoke) = res.get_mut::<Smoke>()
+            {
+                smoke.at_limit = Some(sim);
+            }
+        }
+    }
+
+    /// After every fixed step's solver step (and destruction's): one line each second of
+    /// simulated time for the first ten, `PATINA_DYNAMICS steps=N bodies=B digest=0x…`, on the
+    /// web as natively, which a check compares with Studio's Play and MCP's `debug_session`
+    /// after as many steps (`DynamicsWorld::digest`).
+    pub fn report(_: &mut World, res: &mut Resources) {
+        let (true, Some(sim)) = (res.contains::<Start>(), res.get::<DynamicsWorld>()) else {
+            return;
+        };
+        let steps = sim.tick;
+        let (bodies, digest) = (sim.body_count(), sim.digest());
+        if steps > 0 && steps % 60 == 0 && steps <= 600 {
+            let line = format!("steps={steps} bodies={bodies} digest={digest:#018x}");
+            #[cfg(not(target_family = "wasm"))]
+            println!("PATINA_DYNAMICS {line}");
+            #[cfg(target_family = "wasm")]
+            engine::log::info!("PATINA_DYNAMICS {line}");
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(smoke) = res.get_mut::<Smoke>()
+            && steps == smoke.limit
+        {
+            smoke.at_limit = Some((bodies, digest));
+        }
+    }
+
+    /// Whether the smoke run's steps are done, for a scene with authored bodies or hinges.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn ready(res: &Resources) -> Option<bool> {
+        res.contains::<Start>()
+            .then(|| res.get::<Smoke>().is_some_and(|s| s.at_limit.is_some()))
+    }
+
+    /// The smoke report's dynamics fields, for a scene with authored bodies or hinges.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn report_fields(res: &Resources) -> String {
+        match res.get::<Smoke>() {
+            Some(Smoke {
+                limit,
+                at_limit: Some((bodies, digest)),
+            }) if res.contains::<Start>() => {
+                format!(" dynamics={digest:#018x} dynamics_steps={limit} bodies={bodies}")
+            }
+            _ => String::new(),
+        }
+    }
+}
+
 pub(crate) fn main() {
     const SIZE: UVec2 = UVec2::new(320, 180);
     let mut app = App::new(AppConfig {
@@ -1051,10 +1170,19 @@ pub(crate) fn main() {
         .add_system(Stage::FixedUpdate, run_scripts)
         .add_system(Stage::FixedUpdate, interact)
         .add_system(Stage::FixedUpdate, patrol);
+    #[cfg(feature = "dynamic-physics")]
+    dynamics::plugins(&mut app);
     #[cfg(feature = "destruction-2d")]
     destruction::plugins(&mut app);
+    #[cfg(feature = "dynamic-physics")]
+    app.add_system(Stage::FixedUpdate, dynamics::report);
     #[cfg(not(target_family = "wasm"))]
     if let Some(limit) = smoke_ticks {
+        #[cfg(feature = "dynamic-physics")]
+        app.resources.insert(dynamics::Smoke {
+            limit: u64::from(limit),
+            at_limit: None,
+        });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         if let Some(direction) = smoke_move_arg() {
             app.resources.insert(SmokeMove(direction));
@@ -1073,8 +1201,11 @@ pub(crate) fn main() {
                 .resources
                 .get::<Cast>()
                 .is_some_and(|c| c.ticks >= limit);
-            // A destructible scene reports after `limit` of destruction's own ticks, so the
+            // A scene with authored bodies reports after `limit` of the solver's steps since it
+            // stood, and a destructible scene after `limit` of destruction's own ticks, so the
             // report does not depend on how long its art took to load.
+            #[cfg(feature = "dynamic-physics")]
+            let ready = dynamics::ready(&app.resources).unwrap_or(ready);
             #[cfg(feature = "destruction-2d")]
             let ready = destruction::ready(&app.resources, limit).unwrap_or(ready);
             if ready {
@@ -1103,7 +1234,12 @@ pub(crate) fn main() {
                 let destruction_done = destruction::ready(&app.resources, limit).is_some();
                 #[cfg(not(feature = "destruction-2d"))]
                 let destruction_done = false;
+                #[cfg(feature = "dynamic-physics")]
+                let dynamics_done = dynamics::ready(&app.resources).is_some();
+                #[cfg(not(feature = "dynamic-physics"))]
+                let dynamics_done = false;
                 if destruction_done
+                    || dynamics_done
                     || (hitboxes > 0 && tilemaps > 0)
                     || app
                         .resources
@@ -1125,8 +1261,12 @@ pub(crate) fn main() {
                     let destruction = "";
                     #[cfg(feature = "destruction-2d")]
                     let destruction = destruction::report(&app.resources);
+                    #[cfg(not(feature = "dynamic-physics"))]
+                    let dynamics = "";
+                    #[cfg(feature = "dynamic-physics")]
+                    let dynamics = dynamics::report_fields(&app.resources);
                     println!(
-                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles} sprites={sprites} player={player}{destruction}"
+                        "PATINA_AUTHORED_SCENE_READY actors={actors} hitboxes={hitboxes} tilemaps={tilemaps} tile_colliders={tile_colliders} particles={particles} sprites={sprites} player={player}{destruction}{dynamics}"
                     );
                     return;
                 }

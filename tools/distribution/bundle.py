@@ -40,9 +40,14 @@ PLAYER_FILES = ("index.html", "authored_scene.js", "authored_scene_bg.wasm", "ic
 # keeps the plain player, which carries no destruction code.
 DESTRUCTION_PLAYER_FILES = ("index.html", "authored_scene_destruction.js", "authored_scene_destruction_bg.wasm",
                             "icon-192.png", "icon-512.png", "manifest.webmanifest")
+# Scenes with authored rigid bodies or hinge joints and no destructibles export with the player
+# built with the 2D dynamics solver; the plain player carries no solver.
+DYNAMICS_PLAYER_FILES = ("index.html", "authored_scene_dynamics.js", "authored_scene_dynamics_bg.wasm",
+                         "icon-192.png", "icon-512.png", "manifest.webmanifest")
 SDK_FILES = {
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
+    "docs/renderer-head-to-head.md",
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
     "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
     "CONTRIBUTING.md", "AGENTS.md", "docs/HANDOFF.md", "docs/LOCALIZATION.md", "docs/save-slots.md",
@@ -179,12 +184,14 @@ def build(tag, binary_dir, out):
         suffix = ".exe" if os.name == "nt" else ""
         for source, dest in TOOLS.items():
             shutil.copy2(binary_dir / (source + suffix), stage / (dest + suffix))
-        for web, files in (("player", PLAYER_FILES), ("player-destruction", DESTRUCTION_PLAYER_FILES)):
+        for web, files in (("player", PLAYER_FILES), ("player-dynamics", DYNAMICS_PLAYER_FILES),
+                           ("player-destruction", DESTRUCTION_PLAYER_FILES)):
             built = binary_dir.parent / "web-dist" / files[1].removesuffix(".js")
             (stage / web).mkdir()
             for name in files:
                 shutil.copy2(built / name, stage / web / name)
         for example, installed in (("authored_scene", "patina-player"),
+                                   ("authored_scene_dynamics", "patina-player-dynamics"),
                                    ("authored_scene_destruction", "patina-player-destruction")):
             shutil.copy2(
                 binary_dir / ("examples/" + example + suffix),
@@ -280,6 +287,38 @@ def verify_destruction_export(bundle, where, suffix):
         print(f"Exported and broke the {kind} destructible at {desktop}: {smoke.strip()}")
 
 
+def verify_dynamics_export(bundle, where, suffix):
+    """Export testdata's crate yard through the installed patina-mcp, which must find the bundled
+    dynamics players on its own, and step it in the exported desktop game to the digest Studio's
+    Play and MCP's debug_session reach (testdata/dynamics/yard/digests.json)."""
+    mcp = bundle / ("patina-mcp" + suffix)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
+    build = HERE.parent / "export_verify" / "build_scenes.py"
+    pinned = json.loads((ROOT / "testdata" / "dynamics" / "yard" / "digests.json").read_text(encoding="utf-8"))
+    settled = f"dynamics={pinned['digests']['600']} dynamics_steps=600 bodies=6"
+    player = checksum(bundle / "player" / ("patina-player-dynamics" + suffix))
+    wasm = "authored_scene_dynamics_bg.wasm"
+
+    def export(target):
+        out = subprocess.check_output([sys.executable, build, mcp, where / f"yard-{target}", "yard", target],
+                                      cwd=where, env=env, text=True, timeout=300)
+        return Path(out.strip())
+
+    web = export("web")
+    if checksum(web / wasm) != checksum(bundle / "player-dynamics" / wasm):
+        raise ValueError("installed authoring tool used a different dynamics web player")
+    if (web / "authored_scene_bg.wasm").exists() or (web / "authored_scene_destruction_bg.wasm").exists():
+        raise ValueError("a scene with rigid bodies exported with another web player")
+    desktop = export(HOST_DESKTOP_TARGETS[platform.system()])
+    binaries = [p for p in desktop.rglob("*") if p.is_file() and checksum(p) == player]
+    if len(binaries) != 1:
+        raise ValueError(f"the desktop yard export does not carry the bundled dynamics player: {binaries}")
+    smoke = subprocess.check_output([binaries[0], "--smoke-ticks", "600"], cwd=where, text=True, timeout=120)
+    if settled not in smoke:
+        raise ValueError(f"the exported yard did not step as pinned: {smoke}")
+    print(f"Exported and stepped the crate yard at {desktop}: {smoke.strip().splitlines()[-1]}")
+
+
 def verify(tag, archives, scratch, render):
     archive = archives / archive_name(tag)
     check_archive(archive)
@@ -318,6 +357,7 @@ def verify(tag, archives, scratch, render):
             raise ValueError(f"standalone exported desktop game failed smoke check: {smoke}")
         print(f"Packaged and reloaded authored scenes at {game} and {desktop}: {smoke.strip()}")
         verify_destruction_export(bundle, where, suffix)
+        verify_dynamics_export(bundle, where, suffix)
         report = subprocess.check_output([studio, "--project", project, "--verify-replay",
                                           bundle / "examples" / "starter-replay"], cwd=where, text=True)
         if "Verified 1 checkpoints across 60 fixed ticks." not in report:

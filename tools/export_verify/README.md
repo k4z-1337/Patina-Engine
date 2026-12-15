@@ -39,6 +39,15 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
   out and its lower part standing. Natively, `--smoke-ticks 600 --smoke-interact` prints
   `PATINA_DESTRUCTION_DAMAGE landed entity=1 at=160,168 kind=explosive amount=60000 tick=2 broke=402`
   and `destruction=0x9c1fe4eb35ddb243 destruction_tick=600 intact=126 falling=0 rubble=124`.
+- `yard` / `yard.mjs`: testdata's crate yard (`testdata/dynamics/yard`), exported unchanged:
+  a fixed floor, two crates and a ball that fall onto it, and a bob on a hinge from a fixed pin.
+  It exports with the dynamics player (`web-build --example authored_scene_dynamics`,
+  `PATINA_WEB_PLAYER_DYNAMICS`). The game prints `PATINA_DYNAMICS steps=N bodies=6 digest=…`
+  after each second of 60 Hz solver steps for ten seconds (on the web, to the console); every
+  digest must equal `testdata/dynamics/yard/digests.json`, which Studio's Play and MCP's
+  `debug_session` reach too. In the browser the check also sees the floor, the fallen crates
+  and ball, and the swinging bob drawn. Natively (`PATINA_NATIVE_PLAYER_DYNAMICS`),
+  `--smoke-ticks 600` ends with `dynamics=0x5fe996d29dd0f508 dynamics_steps=600 bodies=6`.
 - `cues` / `cues.mjs`: a signpost bell whose script commits every built-in effect on interact.
   In the browser the check presses E and sees the bell's tween clip (`engine.tweens`) move it
   64 px up through the shared tween host. It also sees exactly four reports

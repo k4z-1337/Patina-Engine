@@ -166,6 +166,10 @@ name = "authored_scene"
 required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap", "animator", "script", "text", "materials"]
 
 [[example]]
+name = "authored_scene_dynamics"
+required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap", "animator", "script", "text", "materials", "dynamic-physics"]
+
+[[example]]
 name = "authored_scene_destruction"
 required-features = ["scene", "aseprite-native", "sprite-import", "input", "tilemap", "animator", "script", "text", "materials", "destruction-2d"]
 

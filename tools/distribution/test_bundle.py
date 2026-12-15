@@ -84,11 +84,12 @@ class ReleaseTests(unittest.TestCase):
                 file = binaries / (source + suffix)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(source)
-            for example in ("authored_scene", "authored_scene_destruction"):
+            for example in ("authored_scene", "authored_scene_dynamics", "authored_scene_destruction"):
                 native_player = binaries / ("examples/" + example + suffix)
                 native_player.parent.mkdir(parents=True, exist_ok=True)
                 native_player.write_text(example)
             for example, files in (("authored_scene", bundle.PLAYER_FILES),
+                                   ("authored_scene_dynamics", bundle.DYNAMICS_PLAYER_FILES),
                                    ("authored_scene_destruction", bundle.DESTRUCTION_PLAYER_FILES)):
                 player = binaries.parent / "web-dist" / example
                 player.mkdir(parents=True)
@@ -117,6 +118,8 @@ class ReleaseTests(unittest.TestCase):
                     *(name + suffix for name in bundle.TOOLS.values()),
                     *("player/" + name for name in bundle.PLAYER_FILES),
                     "player/patina-player" + suffix,
+                    *("player-dynamics/" + name for name in bundle.DYNAMICS_PLAYER_FILES),
+                    "player/patina-player-dynamics" + suffix,
                     *("player-destruction/" + name for name in bundle.DESTRUCTION_PLAYER_FILES),
                     "player/patina-player-destruction" + suffix,
                 }
