@@ -100,6 +100,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "script_read",
+        "triggers",
+        "Every registered trigger, by id, as Studio's Add event trigger menu lists them: alias, label, help, params (names, in order) and handled (the script has a handler for it already, so add_event refuses it).",
+    ),
+    (
+        "script_read",
         "file_problem",
         "When the session holds a draft whose file cannot be opened now: the refusal opening it gives (code, message, hint). text, bytes and sha256 are then null.",
     ),
@@ -192,7 +197,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "script_edit",
-        "One op on a script draft script_read opened, at the draft's revision (expected_revision), through the edit path Studio's Script view uses; undoable there and here, and checked with dry_run. Ops: text (the whole text, or bytes start..end replaced by text), card_say (a Say card's line: start..end of its literal_span, new text), card_bool (a true/false card: start..end of its value_span, value), card_append (a Say line, text, added to the event group at start..end), quick_fix (the fix of the diagnostic at start..end), undo, redo, save (writes the file unless it changed since the draft read it; saved_as is written, kept or kept_newer), reload (holds the file's current text as saved; undo brings the draft's back). Spans are byte offsets from the draft's diagnostics and cards. Refusals: script_not_held, revision_conflict, script_span_invalid, script_card_not_found, script_cards_stale, script_no_quick_fix, script_nothing_to_undo, script_nothing_to_redo, script_too_large (256 KiB), script_changed_on_disk, script_unchecked_baseline, script_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one record of the file.",
+        "One op on a script draft script_read opened, at the draft's revision (expected_revision), through the edit path Studio's Script view uses; undoable there and here, and checked with dry_run. Ops: text (the whole text, or bytes start..end replaced by text), card_say (a Say card's line: start..end of its literal_span, new text), card_bool (a true/false card: start..end of its value_span, value), card_append (a Say line, text, added to the event group at start..end), quick_fix (the fix of the diagnostic at start..end), add_event (text: a trigger ID or alias from script_read's triggers; an empty handler is added before the object's end, as Studio's Add event trigger menu does), snippet (text: say, if_else or after_ticks, Studio's starter snippets, inserted before the last handler's end), undo, redo, save (writes the file unless it changed since the draft read it; saved_as is written, kept or kept_newer), reload (holds the file's current text as saved; undo brings the draft's back). Spans are byte offsets from the draft's diagnostics and cards. Refusals: script_not_held, revision_conflict, script_span_invalid, script_card_not_found, script_cards_stale, script_no_quick_fix, script_trigger_unknown, script_event_exists, script_object_unterminated, script_snippet_unknown, script_nothing_to_undo, script_nothing_to_redo, script_too_large (256 KiB), script_changed_on_disk, script_unchecked_baseline, script_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one record of the file.",
     ),
     (
         "script_read",

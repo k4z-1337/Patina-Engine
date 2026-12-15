@@ -15,53 +15,14 @@ impl StudioState {
     /// Append a registered trigger to the active behavior as one source edit. Existing handlers,
     /// comments, indentation and the source's newline style are retained.
     pub fn add_script_event(&mut self, id: &str) -> Result<(), String> {
-        let registry = &self.scripts.drafts.behavior_registry;
-        let trigger = registry.resolve_trigger(id).ok_or("Unknown trigger")?;
-        let d = self.scripts.active_doc().ok_or("Select a script first")?;
-        let ast = d
-            .compile
-            .ast
-            .as_ref()
-            .ok_or("Fix the script syntax before adding an event")?;
-        if d.cards_stale {
-            return Err("Fix the script syntax before adding an event".into());
+        if self.scripts.active_doc().is_none() {
+            return Err("Select a script first".into());
         }
-        if d.cards.iter().any(|g| {
-            registry
-                .resolve_trigger(&g.trigger)
-                .is_some_and(|t| t.id == trigger.id)
-        }) {
-            return Err("This event already has a handler".into());
-        }
-        let end = ast.object.span.range().end;
-        let close = end.checked_sub(3).ok_or("Missing object terminator")?;
-        if d.source.get(close..end) != Some("end") {
-            return Err("Missing object terminator".into());
-        }
-        let line = d.source[..close].rfind('\n').map_or(0, |n| n + 1);
-        let indent = &d.source[line..close];
-        if !indent.trim().is_empty() {
-            return Err("Put the object terminator on its own line".into());
-        }
-        let nl = if d.source[..line].ends_with("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let params = trigger
-            .params
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let name = trigger.alias.as_deref().unwrap_or(&trigger.id);
-        let mut source = d.source.clone();
-        source.insert_str(
-            line,
-            &format!("{indent}  on {name}({params}){nl}{indent}  end{nl}"),
-        );
-        self.update_active_script_source(source);
-        Ok(())
+        self.try_edit_active_script(engine_script::drafts::ScriptOp::AddEvent {
+            trigger: id.to_owned(),
+        })
+        .map(|_| ())
+        .map_err(|refused| refused.message)
     }
 }
 

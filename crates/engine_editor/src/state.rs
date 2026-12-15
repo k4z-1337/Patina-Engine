@@ -5355,25 +5355,33 @@ impl StudioState {
     /// running). A refused edit changes nothing and says why in the error banner. Returns
     /// whether the script changed.
     fn edit_active_script(&mut self, op: engine_script::drafts::ScriptOp) -> bool {
-        let Some(active_path) = self.scripts.active_script.clone() else {
-            return false;
-        };
-        if !self.scripts.drafts.documents.contains_key(&active_path) {
-            return false;
-        }
-        match self.scripts.drafts.apply(&active_path, None, op, false) {
-            Ok(applied) => {
-                if applied.changed {
-                    self.sync_active_script_after_edit(&active_path);
-                }
-                applied.changed
-            }
+        match self.try_edit_active_script(op) {
+            Ok(changed) => changed,
             Err(refused) => {
                 log::warn!("{refused}");
                 self.last_error_banner = Some(refused.message);
                 false
             }
         }
+    }
+
+    /// [`Self::edit_active_script`], handing a refusal back instead of showing it. `Ok(false)`
+    /// when no script is open or nothing changed.
+    pub(crate) fn try_edit_active_script(
+        &mut self,
+        op: engine_script::drafts::ScriptOp,
+    ) -> Result<bool, engine_script::drafts::ScriptDraftError> {
+        let Some(active_path) = self.scripts.active_script.clone() else {
+            return Ok(false);
+        };
+        if !self.scripts.drafts.documents.contains_key(&active_path) {
+            return Ok(false);
+        }
+        let applied = self.scripts.drafts.apply(&active_path, None, op, false)?;
+        if applied.changed {
+            self.sync_active_script_after_edit(&active_path);
+        }
+        Ok(applied.changed)
     }
 
     /// Replaces the active `.pscript` source with `new_source` ([`Self::edit_active_script`]).
@@ -5409,22 +5417,8 @@ impl StudioState {
     }
 
     /// Inserts a starter snippet into the first handler (or before final `end`) of the active `.pscript`.
-    pub fn insert_snippet_into_active_script(&mut self, snippet: &str) {
-        let Some(src) = self.scripts.active_doc().map(|d| d.source.clone()) else {
-            return;
-        };
-        let next = if let Some(idx) = src.rfind("  end") {
-            let mut out = String::with_capacity(src.len() + snippet.len() + 8);
-            out.push_str(&src[..idx]);
-            out.push_str("    ");
-            out.push_str(snippet);
-            out.push('\n');
-            out.push_str(&src[idx..]);
-            out
-        } else {
-            format!("{src}\n{snippet}\n")
-        };
-        self.update_active_script_source(next);
+    pub fn insert_snippet_into_active_script(&mut self, snippet: engine_script::drafts::Snippet) {
+        self.edit_active_script(engine_script::drafts::ScriptOp::Snippet(snippet));
     }
 
     /// Applies the `QuickFix` on the currently selected (or first) script diagnostic!

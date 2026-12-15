@@ -9169,6 +9169,19 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Studio's open still registers the file's prefab, even when another file shares its `prefab_id`.
     - README updated: agents can edit a prefab's name, category, thumbnail and component defaults as Studio's prefab tab does, and unsaved prefab edits are shared while Studio hosts. TODO.md MCP-4, ADR-0014's as-built note and the project-files design doc say so.
 
+245. **Goal 2, MCP parity, Cards authoring, slice C1: add an event and the starter snippets over MCP.** Studio's Cards view had three edits only it could make: "Add event trigger", the starter snippets ("+ say", "+ if ... else", "+ after ... ticks"), and choosing from the trigger list it shows. Editing a card's text, flipping a bool card, appending a Say card and quick fixes were already shared (items 237–238).
+    - **Shared:** two new `ScriptOp`s in `engine_script::drafts`, run by `ScriptDrafts::apply` like every other script edit, so they get revisions, dry runs, undo and the size cap.
+      - `AddEvent { trigger }` adds an empty handler before the object's closing `end`, as Studio's menu did. Its checks are Studio's, moved unchanged and now with codes: `script_trigger_unknown` (with the registered IDs as `expected`), `script_event_exists`, `script_cards_stale` (the script does not parse) and `script_object_unterminated`.
+      - `Snippet(Snippet)` inserts one of the three starter snippets, whose text moved from Studio's buttons to `Snippet::text`.
+    - **Studio:** the Add event menu and the snippet buttons now run these ops. Studio's own copies of the checks and the insertion are gone. A refusal still shows in the banner, with the same message.
+    - **MCP:** `script_edit` takes `op: add_event` (`text` is a trigger ID or alias) and `op: snippet` (`text` is `say`, `if_else` or `after_ticks`; anything else is `script_snippet_unknown`). `script_read` returns `triggers`: every registered trigger with its alias, label, help, parameter names and `handled` (whether the script has a handler for it already), as Studio's menu shows them. The docs rows say so.
+    - **Proof:**
+      - `script_edit::add_event_and_snippets_give_the_text_studio_s_cards_view_gives`: on twin Meadowbrook projects, the agent's add_event and each snippet give the same text as Studio's menu and buttons. `handled` flips once the handler exists. Refusals come with their codes, and a missing `text` is `invalid_arguments`. A script that does not parse refuses a new event and keeps its revision.
+      - Unit test `add_event_and_snippets_are_checked_edits`: a refused op changes neither the text nor the revision.
+      - Three wires were removed one at a time (`handled`, the duplicate-handler check, the parse check), and each failed a test.
+      - `script_object_unterminated` cannot be reached by a script that parses (an object `end` sharing its line does not parse), so it stays an untested guard, as it was in Studio.
+    - README verified unaffected: it already says agents edit a script's text and Cards as Studio's Script view does.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9199,7 +9212,9 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Phase 2's planned slices are done: Scenario A passed in Linux CI and MCP-4 is "Partly implemented" (235). Remains: Scenario A on macOS and Windows CI (items 222 and 234), lending loop-point drafts, and telling an agent that its change stopped the person's gesture. Phase 3 (leases, scopes, approvals, activity presence) is not started.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only. **In progress.**
    - Script writing is done (items 236–242): `script_edit` edits text and Cards through Studio's own edit path, with dry run, undo, save and reload, and while Studio hosts, on Studio's own drafts.
-   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action. Next: set-tileset.
+   - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action.
+   - Set tileset, fill, group move and group delete were done under Goal 1 (items 198–201), and the destructive tier too (item 194).
+   - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.

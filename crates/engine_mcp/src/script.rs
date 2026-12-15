@@ -4,7 +4,7 @@ use crate::{
     schema::{Access, Tool},
     session::{arguments, decimal, failure},
 };
-use engine_script::drafts::{ScriptDocument, ScriptDraftError, ScriptDrafts, ScriptOp};
+use engine_script::drafts::{ScriptDocument, ScriptDraftError, ScriptDrafts, ScriptOp, Snippet};
 use engine_script::{BehaviorRegistry, Span};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -82,6 +82,32 @@ pub(crate) fn draft_json(doc: &ScriptDocument, file: Option<&str>) -> Result<Val
     }))
 }
 
+/// The triggers held script `doc` can handle, as Studio's "Add event trigger" menu lists them,
+/// by ID: whether the script handles each already, its alias, label, help and parameters.
+pub(crate) fn triggers_json(scripts: &ScriptDrafts, doc: &ScriptDocument) -> Value {
+    let registry = &scripts.behavior_registry;
+    let mut triggers: Vec<_> = registry.triggers().collect();
+    triggers.sort_by(|a, b| a.id.cmp(&b.id));
+    triggers
+        .into_iter()
+        .map(|t| {
+            let handled = doc.cards.iter().any(|g| {
+                registry
+                    .resolve_trigger(&g.trigger)
+                    .is_some_and(|r| r.id == t.id)
+            });
+            json!({
+                "id": t.id,
+                "alias": t.alias,
+                "label": t.label,
+                "help": t.help,
+                "params": t.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                "handled": handled,
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum Op {
@@ -90,6 +116,8 @@ enum Op {
     CardBool,
     CardAppend,
     QuickFix,
+    AddEvent,
+    Snippet,
     Undo,
     Redo,
     Reload,
@@ -184,6 +212,8 @@ pub(crate) fn edit(
                 Op::CardBool => "card_bool",
                 Op::CardAppend => "card_append",
                 Op::QuickFix => "quick_fix",
+                Op::AddEvent => "add_event",
+                Op::Snippet => "snippet",
                 Op::Undo => "undo",
                 _ => "redo",
             };
@@ -213,6 +243,23 @@ pub(crate) fn edit(
                 Op::QuickFix => ScriptOp::QuickFix {
                     span: span(&a, name)?,
                 },
+                Op::AddEvent => ScriptOp::AddEvent {
+                    trigger: a.text.clone().ok_or_else(|| missing("text", name))?,
+                },
+                Op::Snippet => {
+                    let named = a.text.clone().ok_or_else(|| missing("text", name))?;
+                    ScriptOp::Snippet(Snippet::named(&named).ok_or_else(|| {
+                        let mut v = failure(
+                            "script_snippet_unknown",
+                            format!("No snippet `{named}`."),
+                            "text",
+                            "Name a snippet: say, if_else or after_ticks.",
+                        );
+                        v["expected"] = json!(Snippet::ALL.map(Snippet::name).join(", "));
+                        v["actual"] = json!(named);
+                        v
+                    })?)
+                }
                 Op::Undo => ScriptOp::Undo,
                 _ => ScriptOp::Redo,
             };
@@ -248,7 +295,7 @@ pub fn tools() -> Vec<Tool> {
             "path":{"type":"string"},
             "expected_revision":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
             "dry_run":{"type":"boolean"},
-            "op":{"enum":["text","card_say","card_bool","card_append","quick_fix","undo","redo","reload","save"]},
+            "op":{"enum":["text","card_say","card_bool","card_append","quick_fix","add_event","snippet","undo","redo","reload","save"]},
             "text":{"type":"string"},
             "start":n,
             "end":n,

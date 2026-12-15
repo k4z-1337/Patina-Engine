@@ -766,10 +766,62 @@ pub enum ScriptOp {
         /// The diagnostic's span.
         span: Span,
     },
+    /// Adds an empty event handler for a registered trigger before the object's `end`, as
+    /// Studio's "Add event trigger" menu does: `trigger` is its ID or alias.
+    AddEvent {
+        /// The trigger's ID or alias.
+        trigger: String,
+    },
+    /// Inserts one of Studio's starter snippets before the last handler's `end`.
+    Snippet(Snippet),
     /// Takes back the newest edit.
     Undo,
     /// Puts back the newest undone edit.
     Redo,
+}
+
+/// Studio's starter snippets ("+ say", "+ if ... else", "+ after ... ticks"); each is also a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Snippet {
+    /// A Say line.
+    Say,
+    /// An `if ... else` that greets once.
+    IfElse,
+    /// An `after ... ticks` that emits a signal.
+    AfterTicks,
+}
+
+impl Snippet {
+    /// Every snippet, in Studio's order.
+    pub const ALL: [Self; 3] = [Self::Say, Self::IfElse, Self::AfterTicks];
+
+    /// The snippet's name over MCP.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Say => "say",
+            Self::IfElse => "if_else",
+            Self::AfterTicks => "after_ticks",
+        }
+    }
+
+    /// The snippet named `name` ([`Self::name`]).
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.name() == name)
+    }
+
+    /// The text inserted.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Say => "say \"Hello there!\" to player",
+            Self::IfElse => {
+                "if not greeted\n      say \"Welcome!\" to player\n      set greeted = true\n    end"
+            }
+            Self::AfterTicks => "after 5 ticks emit chime()",
+        }
+    }
 }
 
 /// Why a script edit was refused, for Studio's banner and MCP's structured error: a stable
@@ -876,7 +928,11 @@ impl ScriptDocument {
     /// The text `op` makes of this draft, checked against its current revision's cards and
     /// diagnostics: a span that names no card, handler or fix, or falls outside the text or
     /// inside a character, is refused rather than ignored. `Undo` and `Redo` are not edits.
-    fn edited(&self, op: &ScriptOp) -> Result<String, ScriptDraftError> {
+    fn edited(
+        &self,
+        op: &ScriptOp,
+        registry: &BehaviorRegistry,
+    ) -> Result<String, ScriptDraftError> {
         let stale = || {
             ScriptDraftError::new(
                 "script_cards_stale",
@@ -1039,8 +1095,105 @@ impl ScriptDocument {
                     ))
                 }
             }
+            ScriptOp::AddEvent { trigger } => self.with_event(trigger, registry),
+            ScriptOp::Snippet(snippet) => {
+                let src = &self.source;
+                let text = snippet.text();
+                Ok(if let Some(idx) = src.rfind("  end") {
+                    let mut out = String::with_capacity(src.len() + text.len() + 8);
+                    out.push_str(&src[..idx]);
+                    out.push_str("    ");
+                    out.push_str(text);
+                    out.push('\n');
+                    out.push_str(&src[idx..]);
+                    out
+                } else {
+                    format!("{src}\n{text}\n")
+                })
+            }
             ScriptOp::Undo | ScriptOp::Redo => Ok(self.source.clone()),
         }
+    }
+
+    /// This draft with an empty handler for `trigger` added on its own lines before the object's
+    /// closing `end`, indented one step past it, with the script's line endings.
+    fn with_event(
+        &self,
+        trigger: &str,
+        registry: &BehaviorRegistry,
+    ) -> Result<String, ScriptDraftError> {
+        let Some(found) = registry.resolve_trigger(trigger) else {
+            let mut known: Vec<&str> = registry.triggers().map(|t| t.id.as_str()).collect();
+            known.sort_unstable();
+            return Err(ScriptDraftError::new(
+                "script_trigger_unknown",
+                format!("No trigger `{trigger}` is registered."),
+                "trigger",
+                "Name a trigger from script_read's `triggers`.",
+            )
+            .comparing(known.join(", "), trigger));
+        };
+        let ast = match &self.compile.ast {
+            Some(ast) if !self.cards_stale => ast,
+            _ => {
+                return Err(ScriptDraftError::new(
+                    "script_cards_stale",
+                    "Fix the script syntax before adding an event",
+                    "op",
+                    "Fix the parse error with a `text` edit first, or undo to a version that parses.",
+                ));
+            }
+        };
+        if self.cards.iter().any(|g| {
+            registry
+                .resolve_trigger(&g.trigger)
+                .is_some_and(|t| t.id == found.id)
+        }) {
+            return Err(ScriptDraftError::new(
+                "script_event_exists",
+                "This event already has a handler",
+                "trigger",
+                "Add cards to the existing handler instead.",
+            ));
+        }
+        let unterminated = |message: &str| {
+            ScriptDraftError::new(
+                "script_object_unterminated",
+                message,
+                "op",
+                "Put the object's closing `end` on its own line with a `text` edit.",
+            )
+        };
+        let end = ast.object.span.range().end;
+        let close = end
+            .checked_sub(3)
+            .ok_or_else(|| unterminated("Missing object terminator"))?;
+        if self.source.get(close..end) != Some("end") {
+            return Err(unterminated("Missing object terminator"));
+        }
+        let line = self.source[..close].rfind('\n').map_or(0, |n| n + 1);
+        let indent = &self.source[line..close];
+        if !indent.trim().is_empty() {
+            return Err(unterminated("Put the object terminator on its own line"));
+        }
+        let nl = if self.source[..line].ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let params = found
+            .params
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let name = found.alias.as_deref().unwrap_or(&found.id);
+        let mut source = self.source.clone();
+        source.insert_str(
+            line,
+            &format!("{indent}  on {name}({params}){nl}{indent}  end{nl}"),
+        );
+        Ok(source)
     }
 }
 
@@ -1091,7 +1244,7 @@ impl ScriptDrafts {
             }
             _ => {}
         }
-        let next = doc.edited(&op)?;
+        let next = doc.edited(&op, &self.behavior_registry)?;
         let cap = crate::scene_play::MAX_SCRIPT_BYTES;
         let bytes = u64::try_from(next.len()).unwrap_or(u64::MAX);
         if bytes > cap {
@@ -1729,6 +1882,70 @@ mod apply_tests {
             .apply(REL, Some(edited), ScriptOp::Undo, false)
             .unwrap_err();
         assert_eq!(refused.code, "revision_conflict");
+    }
+
+    /// An event and the starter snippets go in as Studio's Cards view puts them; a trigger the
+    /// registry lacks, one handled already and a script that does not parse are refused with their
+    /// codes, changing nothing. (An object `end` sharing its line does not parse either, so
+    /// `script_object_unterminated` stays a guard on the text Studio's menu writes.)
+    #[test]
+    fn add_event_and_snippets_are_checked_edits() {
+        let mut d = store();
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: None,
+                text: "object Npc\n  on interact(player)\n  end\nend\n".into(),
+            },
+            false,
+        )
+        .unwrap();
+        d.apply(
+            REL,
+            None,
+            ScriptOp::AddEvent {
+                trigger: "patina.enter_zone".into(),
+            },
+            false,
+        )
+        .unwrap();
+        let src = d.documents[REL].source.clone();
+        assert!(
+            src.ends_with("  end\n  on enter_zone(player)\n  end\nend\n"),
+            "{src}"
+        );
+        let code = |d: &mut ScriptDrafts, op: ScriptOp| {
+            let before = d.documents[REL].clone();
+            let code = d.apply(REL, None, op, false).unwrap_err().code;
+            assert_eq!(d.documents[REL].source, before.source, "{code}");
+            assert_eq!(d.documents[REL].draft_rev, before.draft_rev, "{code}");
+            code
+        };
+        let event = |t: &str| ScriptOp::AddEvent { trigger: t.into() };
+        assert_eq!(code(&mut d, event("enter_zone")), "script_event_exists");
+        assert_eq!(code(&mut d, event("nope")), "script_trigger_unknown");
+        d.apply(REL, None, ScriptOp::Snippet(Snippet::Say), false)
+            .unwrap();
+        assert!(
+            d.documents[REL]
+                .source
+                .contains("    say \"Hello there!\" to player\n  end\nend")
+        );
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: None,
+                text: "object Npc\n  on".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            code(&mut d, event("patina.ui_action")),
+            "script_cards_stale"
+        );
     }
 }
 

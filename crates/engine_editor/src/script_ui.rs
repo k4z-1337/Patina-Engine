@@ -1348,17 +1348,17 @@ fn draw_script_outline_tab(ui: &mut Ui, studio: &mut StudioState, atlas_tex_id: 
             .color(p.text_primary),
     );
     ui.add_space(4.0);
-    let mut snippet_to_insert: Option<&'static str> = None;
+    let mut snippet_to_insert = None;
     ui.horizontal_wrapped(|ui| {
-        if ui.button("+ say").clicked() {
-            snippet_to_insert = Some("say \"Hello there!\" to player");
-        }
-        if ui.button("+ if ... else").clicked() {
-            snippet_to_insert =
-                Some("if not greeted\n      say \"Welcome!\" to player\n      set greeted = true\n    end");
-        }
-        if ui.button("+ after ... ticks").clicked() {
-            snippet_to_insert = Some("after 5 ticks emit chime()");
+        use engine_script::drafts::Snippet;
+        for (label, snippet) in [
+            ("+ say", Snippet::Say),
+            ("+ if ... else", Snippet::IfElse),
+            ("+ after ... ticks", Snippet::AfterTicks),
+        ] {
+            if ui.button(label).clicked() {
+                snippet_to_insert = Some(snippet);
+            }
         }
     });
     if let Some(snippet) = snippet_to_insert {

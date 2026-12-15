@@ -365,7 +365,9 @@ impl Session {
             );
         }
         let file = opened.as_ref().ok().map(|o| o.text.as_str());
-        out["draft"] = crate::script::draft_json(&self.scripts.drafts().documents[&path], file)?;
+        let doc = &self.scripts.drafts().documents[&path];
+        out["draft"] = crate::script::draft_json(doc, file)?;
+        out["triggers"] = crate::script::triggers_json(self.scripts.drafts(), doc);
         Ok(out)
     }
 

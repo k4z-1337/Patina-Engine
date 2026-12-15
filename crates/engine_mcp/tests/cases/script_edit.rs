@@ -522,3 +522,101 @@ fn files_actions_carry_the_draft() {
     );
     assert_eq!(restored["saved"], false);
 }
+
+/// Cards authoring: `script_read` lists the triggers Studio's "Add event trigger" menu offers,
+/// marking those the script handles; `add_event` and `snippet` give the text Studio's menu and
+/// starter-snippet buttons give on a twin project, and refuse what Studio refuses, with codes.
+#[test]
+fn add_event_and_snippets_give_the_text_studio_s_cards_view_gives() {
+    let (agent_project, person_project) = (meadowbrook_copy(), meadowbrook_copy());
+    let mut c = open(agent_project.path(), true);
+    let mut s = studio(person_project.path());
+    let first = read(&mut c, GUIDE);
+    let triggers = first["triggers"].as_array().unwrap();
+    let interact = triggers
+        .iter()
+        .find(|t| t["id"] == "patina.interact")
+        .unwrap();
+    assert_eq!(interact["handled"], true, "{interact}");
+    assert_eq!(interact["params"], json!(["player"]));
+    let zone = triggers
+        .iter()
+        .find(|t| t["id"] == "patina.enter_zone")
+        .unwrap();
+    assert_eq!(zone["handled"], false);
+    assert!(zone["label"].as_str().is_some_and(|l| !l.is_empty()));
+
+    let mut draft = first["draft"].clone();
+    let added = edit(
+        &mut c,
+        &rev(&draft),
+        "add_event",
+        json!({"text": "enter_zone"}),
+        true,
+    );
+    s.add_script_event("enter_zone").unwrap();
+    assert_eq!(
+        added["text"],
+        held(&s).source.as_str(),
+        "as Studio's Add event"
+    );
+    assert!(held(&s).source.contains("  on enter_zone("));
+    draft = added;
+    for snippet in ["say", "if_else", "after_ticks"] {
+        let out = edit(
+            &mut c,
+            &rev(&draft),
+            "snippet",
+            json!({"text": snippet}),
+            true,
+        );
+        s.insert_snippet_into_active_script(
+            engine_script::drafts::Snippet::named(snippet).unwrap(),
+        );
+        assert_eq!(out["text"], held(&s).source.as_str(), "{snippet}");
+        assert_eq!(out["cards_stale"], false, "{snippet} parses");
+        draft = out;
+    }
+    let now = read(&mut c, GUIDE);
+    let zone = now["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "patina.enter_zone")
+        .unwrap()
+        .clone();
+    assert_eq!(zone["handled"], true);
+
+    for (op, text, code) in [
+        ("add_event", "patina.enter_zone", "script_event_exists"),
+        ("add_event", "no_such_trigger", "script_trigger_unknown"),
+        ("snippet", "loop", "script_snippet_unknown"),
+    ] {
+        let refused = edit(&mut c, &rev(&draft), op, json!({"text": text}), false);
+        assert_eq!(refused["code"], code, "{refused}");
+        if code != "script_event_exists" {
+            assert_eq!(refused["actual"], text, "{refused}");
+        }
+    }
+    assert!(s.add_script_event("patina.enter_zone").is_err());
+    let missing = edit(&mut c, &rev(&draft), "add_event", json!({}), false);
+    assert_eq!(missing["code"], "invalid_arguments");
+
+    // A script that does not parse refuses a new event, as Studio's menu does.
+    let broken = edit(
+        &mut c,
+        &rev(&draft),
+        "text",
+        json!({"text": "object Guide\n  on"}),
+        true,
+    );
+    let refused = edit(
+        &mut c,
+        &rev(&broken),
+        "add_event",
+        json!({"text": "enter_zone"}),
+        false,
+    );
+    assert_eq!(refused["code"], "script_cards_stale", "{refused}");
+    assert_eq!(read(&mut c, GUIDE)["draft"]["revision"], broken["revision"]);
+}
