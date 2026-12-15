@@ -523,7 +523,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 
 - Studio hosts or attaches, and gains the History panel and the new Ctrl+Z.
 - The ADR-0012 SDK re-evaluation happens here.
-- Scenario A passes, and only then does MCP-4 change status.
+- Scenario A passes, and only then does MCP-4 change status. (Done in HANDOFF item 235: Scenario A passed headless in Linux CI, and MCP-4 is now "Partly implemented".)
 
 **3. Leases, presence, scopes and approvals.** MCP document-open comes first.
 
@@ -596,12 +596,12 @@ These were reported for Peter when drafting; nothing was changed then. Each is n
 What exists, by phase:
 - **Phase 0** (HANDOFF items 190–205): the `Destructive` tier, actors, entry IDs and touched paths on history entries, and Studio's map edits on the serializable path.
 - **Phase 1** (items 206–210): `patina-mcp --host` with local IPC (a Unix socket, and on Windows a named pipe not yet run on Windows), the attach mode, the handshake in which both sides prove the token, and undo by entry ID across clients.
-- **Phase 2, in progress** (items 212–230): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; the `engine_mcp::embed` lend mode; and Studio hosts the session for its open map (`--share` and a Command Palette command), with one registry construction for both hosts; and the Undo History panel shows the sharing, names the agents, filters to Studio's own entries and shares or stops (item 223); and agents' file actions run against Studio's own project, the session following the shared map through renames (item 224); and Studio's own gestures carry a base: a drag, stroke or Inspector typing stops when it reaches a path an agent changed after it began (item 227); and `session_info.session` names who shares the map, and a revision conflict names where the refused edits met the newer change (`conflict_path`) (item 228); Scenario A passes locally (item 229); Studio lends its unsaved material and sprite drafts, and loop drafts stay separate (item 230).
+- **Phase 2, in progress** (items 212–235): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; the `engine_mcp::embed` lend mode; and Studio hosts the session for its open map (`--share` and a Command Palette command), with one registry construction for both hosts; and the Undo History panel shows the sharing, names the agents, filters to Studio's own entries and shares or stops (item 223); and agents' file actions run against Studio's own project, the session following the shared map through renames (item 224); and Studio's own gestures carry a base: a drag, stroke or Inspector typing stops when it reaches a path an agent changed after it began (item 227); and `session_info.session` names who shares the map, and a revision conflict names where the refused edits met the newer change (`conflict_path`) (item 228); Scenario A passes locally (item 229); Studio lends its unsaved material and sprite drafts, and loop drafts stay separate (item 230); Scenario A passes headless in Linux CI, so MCP-4 is "Partly implemented" (item 235). macOS and Windows CI have not reached Scenario A yet: macOS stops at item 222's Metal test first, and Windows stopped at a named-pipe test fixed in item 234.
 
 None of these exist yet:
 - an event cursor;
-- leases, presence, scopes, proposals or approvals;
-- path-level conflict detection;
+- leases, selection or activity presence, scopes, proposals or approvals (output-only `session_info.session.actors` exists);
+- path-level conflict detection (`conflict_path` only reports where a refused edit met the newer change);
 - a durable edit journal or audit;
 - host-crash replay.
 
