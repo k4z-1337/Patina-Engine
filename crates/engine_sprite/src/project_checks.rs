@@ -311,12 +311,15 @@ fn project_scripts<'a>(
 /// export reads it, or export's reason when it cannot ([`crate::project::export::read_script`]:
 /// unreadable, over its size cap, or not UTF-8 text; export puts the entity before the first
 /// two). Studio's Play judges a script it does not hold with this too, so it never calls a file
-/// validation reads "missing".
+/// validation reads "missing". The file is judged in the root's real folder, as [`open_script`]
+/// judges it, so a root given through a link, a relative spelling or (on Windows) without the
+/// `\\?\` prefix its real path has is not taken for a path outside the project.
 pub fn project_script(root: Option<&Path>, rel: &str) -> Result<Option<String>, String> {
     let Some(root) = root.filter(|root| script_present(Some(root), rel)) else {
         return Ok(None);
     };
-    crate::project::export::read_script(root, rel).map(Some)
+    let real = root.canonicalize();
+    crate::project::export::read_script(real.as_deref().unwrap_or(root), rel).map(Some)
 }
 
 /// A script opened for its text ([`open_script`]): what Studio's Script view shows when it
@@ -913,6 +916,23 @@ mod project_script_tests {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         assert!(project_script(Some(here), "Cargo.toml").unwrap().is_some());
         assert_eq!(project_script(Some(here), "no-such.pscript"), Ok(None));
+    }
+
+    /// A project root given through a link is judged as the folder it is: its script is read,
+    /// not refused as outside the project (`resolve` compares the script's real folder with the
+    /// root). On Windows every root that is not in its `\\?\` form failed alike.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_through_a_link_has_its_scripts() {
+        let project = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("guide.pscript"), "object Guide\nend\n").unwrap();
+        let link = links.path().join("project");
+        std::os::unix::fs::symlink(project.path(), &link).unwrap();
+        assert_eq!(
+            project_script(Some(&link), "guide.pscript"),
+            Ok(Some("object Guide\nend\n".to_owned()))
+        );
     }
 
     /// A script swapped for a link to a file outside the project while it is opened is never
