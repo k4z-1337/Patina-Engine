@@ -79,7 +79,7 @@ jobs:
         run: cargo build --locked --workspace --bins --examples --features debug
 
       - name: Run unit & integration tests
-        run: cargo test --locked --workspace
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked --workspace
 
       - name: Clippy & tests (native encrypted QUIC TLS 1.3, dedicated server, shard handoff)
         run: |

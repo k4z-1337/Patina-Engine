@@ -8891,6 +8891,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Not verified here:** nothing runs on Windows on this machine, and the Windows VM is off-limits. The CI run on this push is the check, and the README says nothing new about Windows until it passes.
     - **README verified unaffected** for now: it still says Windows is not supported yet, until CI confirms.
 
+211. **CI: the Linux test step names its failing test.**
+    - Since 07148cd, CI's Format and Clippy pass on Rust 1.100. Its Linux "Run unit & integration tests" step still exits 101, while the whole workspace passes here on 1.100.1 with `-D warnings` (2,397 tests).
+    - The failure therefore depends on the hosted runner, and its log needs GitHub auth this machine lacks. The step now runs through `.github/scripts/report-test-failure.py`, as the macOS and Windows steps already do, so the failing test and its panic appear in the public check annotations.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
