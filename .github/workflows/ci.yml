@@ -317,3 +317,5 @@ jobs:
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib spline_terrain
           cargo test --locked -p engine_sprite_import --target wasm32-wasip1 --lib
           cargo test --locked -p engine_net --target wasm32-wasip1 --lib
+          cargo test --locked -p engine_net --target wasm32-wasip1 --test resume_adverse
+          cargo test --locked -p engine_editor --target wasm32-wasip1 --lib --tests

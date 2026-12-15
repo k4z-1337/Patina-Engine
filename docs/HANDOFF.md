@@ -9561,7 +9561,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Native `cargo test -p engine_editor`: 226 passed, 1 ignored, identical per binary before and after.
       - Native Clippy `--all-targets --all-features` `-D warnings` on 1.98.1 and 1.100.1; fmt.
       - Not run: the browser tests of these files (wasm-bindgen-test in a browser).
-    - Remains: none of the 37. CI's Wasmtime job still runs only its listed crates and tests; adding `engine_editor` there would be a CI workflow change, not made here.
+    - Remains: none of the 37. CI's Wasmtime job ran only its listed crates and tests; item 284 adds `engine_editor` there.
     - README verified unaffected.
 
 282. **Networking: a second resume test covers two outages, a rotated secret and a renewed window, reviewed and merged** (Codex's `codex-net-repeat-resume` at `58e4ecd`, hub #3107; review in Peter's #3152). Codex's record from the branch:
@@ -9576,7 +9576,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The test already removes the last health patch, checks that replay first diverges at that tick, and checks the ticks verified before it.
       - fmt; `engine_net` Clippy `-D warnings` for all targets with `quic` on 1.98.1 and 1.100.1, and for tests on wasip1.
       - No production bug found.
-      - CI runs this test natively. Its Wasmtime job runs only `engine_net`'s lib, so the wasip1 result above is local.
+      - CI ran this test only natively, and its Wasmtime job only `engine_net`'s lib; item 284 adds this test to that job.
     - README verified unaffected (test-only).
 
 283. **Networking: one world edit that shifts many sorted entities keeps replay history, reviewed and merged** (Codex's `codex-net-shifted-edits` at `5947ba5`, hub #3105; review in Peter's #3152). Codex's record from the branch:
@@ -9602,6 +9602,18 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - fmt; `engine_net` Clippy `-D warnings` for all targets with `quic` and with `test-hooks` on 1.98.1 and 1.100.1, for the lib and tests on wasip1, and for `engine_net`/`engine` on wasm32-unknown-unknown. `engine_net` tests: 163 with `quic`, 164 with `test-hooks`.
       - Reconciled: README and `docs/networking.md` lose the branch labels.
     - README updated: the shifted-edit line is now main truth, next to the hybrid key exchange line.
+
+284. **CI's Wasmtime job runs `engine_editor`'s lib and integration tests and `engine_net`'s `resume_adverse`** (hub #3155). These close the two gaps named in items 281 and 282. The only workflow change is two lines added to the existing test step of the `wasi-camera` job, after `engine_net --lib`:
+    - `cargo test --locked -p engine_net --target wasm32-wasip1 --test resume_adverse`
+    - `cargo test --locked -p engine_editor --target wasm32-wasip1 --lib --tests`
+    - Local proof, on the stack being pushed: both exact commands under Wasmtime 51.0.1, the version the self-hosted runner pins, as the bare `wasmtime` runner the job sets, with no `--dir` (no host filesystem), no network and no environment passed in.
+      - `resume_adverse`: 2 passed.
+      - `engine_editor`: 26 binaries, 36 passed, 0 failed.
+      - The wasip1 graph of `engine_editor` needs no C compiler (no `cc`; the only `-sys` crates are `js-sys`/`web-sys`).
+      - The shifted-edit and avatar tests of item 283 are in `engine_net`'s lib, which the job already ran: 86 passed there, these four included.
+      - The YAML parses.
+    - Hosted proof comes only from the first CI run of the pushed stack; it is not claimed here.
+    - README verified unaffected.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
