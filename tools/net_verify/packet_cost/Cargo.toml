@@ -1,0 +1,20 @@
+# Keep both providers in this isolated measurement tool only. Enabling both
+# features in the engine workspace would change Quinn's provider selection.
+[workspace]
+
+[package]
+name = "patina-quic-packet-cost"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "aws_lc_rs", "ring"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

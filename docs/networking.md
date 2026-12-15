@@ -206,6 +206,34 @@ python3 tools/net_verify/quic_cost.py target/before target/after --case connect 
 python3 tools/net_verify/quic_cost.py target/before target/after --case inputs --blocks 40 --cores 3 4 5
 ```
 
+### Packet encryption CPU cost
+
+The standalone `tools/net_verify/packet_cost` package enables both providers in its
+own Cargo workspace. The engine graph still selects AWS-LC alone for TLS.
+Run from the repository root with the shared build directory.
+
+```sh
+mkdir -p target
+CARGO_TARGET_DIR="$PWD/target" cargo run --locked --release --manifest-path tools/net_verify/packet_cost/Cargo.toml >target/packet-cost.csv
+```
+
+A single thread uses the rustls QUIC packet API to seal and open a 54-byte
+application-shaped packet with AES-256-GCM. It uses 10 bytes of associated header
+data, 28 bytes of payload and a 16-byte tag. Each provider gets disposable
+synthetic keys before timing. The measurement excludes key exchange, header
+masking, sockets and I/O threads. Both providers run twice per block, alternating
+the order between blocks. After 32 warmup blocks, each provider runs 2,000
+batches of 512 pairs. The CSV records mean nanoseconds per seal plus open within
+each batch. The percentiles below describe those batch averages.
+
+| Ryzen 7 9700X, Linux, Rust 1.98.1 release | Median ns | p95 ns | p99 ns |
+|---|---:|---:|---:|
+| Ring 0.17.14 | 156.307 | 198.789 | 211.781 |
+| AWS-LC via aws-lc-rs 1.20.0 | 153.567 | 246.123 | 256.318 |
+
+AWS-LC had a slightly lower median and higher p95 and p99. Packet CPU cost
+remains under review. End-to-end tail latency still needs isolated hardware.
+
 ## Dedicated host sessions
 
 `DedicatedServerHost` admits players only through the session handshake in `session.rs`:
