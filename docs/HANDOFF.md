@@ -9403,5 +9403,13 @@ Goal 5, 2026-12-15. Ports only, no lean removal.
    For 256 textures, software Vulkan went from 4,046 draws to two including
    compositing, with median CPU submit 1,620 to 697 µs and 104 to 83 heap
    allocations. GL stayed bounded. Chromium WebGPU recovered after a forced
-   loss and both browser backends passed the mask checks. Combined gates
-   and the measurement table follow in the proof packet.
+   loss and both browser backends passed the mask checks.
+3. [Review packet](renderer-head-to-head.md#renderer-ports-on-codex-renderer-ports)
+   for c3b8d12 and 41ce0ac on e930d63. Mesa Vulkan and GL each passed
+   358 renderer/UI/text/tilemap tests, 26 benchmark tests including
+   Meadowbrook, and five area-streaming tests. The standalone post cost
+   benchmark is ignored by default. Workspace fmt and scoped strict Clippy
+   passed native and wasm32. No editor or project format change. Review
+   both commits together and reconcile the README branch label at merge.
+   Hardware, macOS, Windows and full CI remain unverified. Item 222's
+   engine_gpu_2d Metal precision failure is still open. No merge or cut.

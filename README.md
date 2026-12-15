@@ -95,7 +95,7 @@ The [renderer comparison](docs/renderer-head-to-head.md) covers the same scenes 
 
 **On the unmerged `codex-renderer-ports` branch**, the current 2D renderer can rebuild after device loss. Chromium WebGPU recovered the same frame and responded to input after forced loss. WebGL2 remains the browser fallback and requires a reload after context loss. Embedders must replace external targets and overlays on the new device.
 
-On the same branch, native adapters with non-uniform texture indexing and room for 256 bindings can combine plain sprite runs into one draw per uninterrupted range. Larger sets, incompatible sprites, WebGPU and WebGL2 keep using ordered texture runs. The table size does not limit the number of images in a scene.
+On the same branch, native adapters with non-uniform texture indexing and room for 256 bindings can combine plain sprite runs into one draw per uninterrupted range. Larger sets, incompatible sprites, WebGPU and WebGL2 keep using ordered texture runs. The table size does not limit the number of images in a scene. See the [branch measurements and recovery checks](docs/renderer-head-to-head.md#renderer-ports-on-codex-renderer-ports).
 
 ## Project guides
 

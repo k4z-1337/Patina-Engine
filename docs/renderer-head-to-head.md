@@ -4,6 +4,8 @@ Matthew asked for this head-to-head before any lean GPU work goes further (hub #
 
 **This host has no real GPU.** Every frame here was drawn by a software rasterizer: Mesa lavapipe for Vulkan and llvmpipe for GL. GPU-side times are CPU times of that rasterizer. Nothing below is a real-hardware speed claim, a performance threshold, or a case for replacing a renderer.
 
+**Scope of the original results.** The comparison through the cut plan predates the two [renderer ports on codex-renderer-ports](#renderer-ports-on-codex-renderer-ports). See that section for new draw counts and device recovery tests.
+
 ## Verdict
 
 **Inconclusive on speed, and lean loses on correctness and capability.** By #2970's terms lean has not earned a replacement discussion.
@@ -172,7 +174,7 @@ The zip also holds every raw report, capture, diff, log, the machine description
 
   On its first run (`7e6edd9`) all of these passed, including the quick run on WARP. The HANDOFF records the artifact digests.
 
-**Not proven:** any real-GPU number. No result from the RTX 5080 or any other hardware GPU exists until Matthew runs the package and sends the zip back. Nothing here claims what it will show.
+The later RTX 5080 run informed the Goal 5 decision in [HANDOFF](HANDOFF.md). This comparison reports only the software measurements made here.
 
 **Not included:**
 
@@ -359,7 +361,7 @@ On real GPUs, the balance between per-draw CPU cost and rasterizing changes comp
 - Each draws the frame it drew before the resize.
 - The test covers sprite scenes. In this harness the light and UI passes keep the size they were built for, so the harness refuses to resize those scenes.
 
-**Device loss.** Lean recovers a lost device to the same pixels; the current renderer cannot recover from one at all (details under the lean findings below).
+**Device loss in the original comparison.** Only lean recovered the same pixels. See the [branch results](#renderer-ports-on-codex-renderer-ports) for the subsequent port.
 
 ## Findings in the lean renderer
 
@@ -381,9 +383,9 @@ These are recorded, not fixed. The #2970 freeze allows no lean changes beyond wh
    - All 629 pass here on both.
 5. **No frame timer.** Lean's `Renderer2d` exposes no GPU time for a frame. The current renderer's timestamps cover its main encoder only.
 
-What lean does that the current renderer does not:
+**Advantages recorded before the ports**
 
-- **Device-loss recovery.** After `simulate_device_loss` and `recreate_device_blocking`, lean draws the same pixels again (*smoke test:* `lean_recovers_a_lost_device_to_the_same_pixels`). The current renderer recovers a lost surface, never a lost device. This comparison is one-sided.
+- **Device-loss recovery.** After `simulate_device_loss` and `recreate_device_blocking`, lean draws the same pixels again (*smoke test:* `lean_recovers_a_lost_device_to_the_same_pixels`). At that revision the current renderer recovered only a lost surface.
 - **One draw for every texture.** On adapters with binding arrays, lean batches all textures into one draw.
 
 ## The cut and simplify plan
@@ -403,7 +405,7 @@ The first two can be carried into the renderer that games already use. Its losse
 1. **The binding-array batching path**, with the bounded path as the fallback that WebGPU and WebGL2 builds use today. Keep the current tie-break (image, then id), so pixels stay the same.
 2. **Device-loss recovery** for `GpuContext`, following `engine_gpu`'s `recreate_device`.
 
-**Remove once those ports land, if Matthew agrees:**
+**Removal scope after port review, integration and green CI**
 
 - **The duplicated 2D passes** in `engine_gpu_2d`: sprites, look passes, post lights, UI, composite, text, lit and shadow passes. Its unique features carry no measured benefit here.
 - **Whatever of `engine_gpu` only `engine_gpu_2d` uses.** Today `engine_gpu_3d` depends on it too.
@@ -423,3 +425,177 @@ The first two can be carried into the renderer that games already use. Its losse
 **3D is out of scope for this verdict.** `engine_gpu_3d` is not judged here (no like-for-like run, see above). Its native-resolution, HDR and MSAA route covers ground the current 3D lacks, so it and the parts of `engine_gpu` it needs stay until a 3D gate decides. That gate should follow the current renderer's M7 native route.
 
 Nothing is deleted on this verdict.
+
+## Renderer ports on codex-renderer-ports
+
+**Branch evidence, 2026-12-15.** Review `c3b8d12` (device recovery) then
+`41ce0ac` (binding arrays) on base `e930d63`. These changes leave the lean
+crates intact. The original comparison above describes the earlier renderers.
+The RTX 5080 run recorded under Goal 5 in [HANDOFF](HANDOFF.md) predates both
+ports. The measurements below cover software rendering on Homebase only.
+
+### Device recovery
+
+The device callback sets a flag. The renderer rejects further frames on the
+lost device. At a frame boundary the window render system requests a compatible
+adapter, device and queue from the same instance. It rebuilds the passes,
+restores registered post shaders and the flash limiter, and rebinds the
+surface. The next frame repopulates the texture cache from the asset server.
+Surface reconfiguration remains a separate path.
+
+- Mesa Vulkan and EGL GL passed forced `Device::destroy` with a rejected
+  frame, a different replacement device and byte-identical readbacks of
+  `textures-256`, `lights-64` and `ui-hud`. The programmable post test also
+  checks the last valid shader survives a rejected edit and device replacement.
+- Chromium WebGPU passed destruction of the actual presentation device, a
+  different configured device, an identical canvas screenshot and movement
+  after keyboard input. Both browser backends passed the normal mask checks.
+- WebGL2 context loss requires reloading. External renderers own their targets
+  and must replace them after `Renderer::recreate_device`. Detach overlays
+  first and rebuild them on the new device. A failed window rebuild records
+  `RenderInitError` and stops drawing. Physical device resets, driver hangs
+  and all possible game-specific GPU resources remain untested.
+
+### Texture batching
+
+The original sort still breaks equal layer and foot ties by image, palette
+and stable ID. A native Vulkan, Metal or DX12 device must grant texture
+binding arrays, non-uniform indexing and at least 256 array elements per
+shader stage. A rejected optional device request retries with bounded
+settings. WebGPU and WebGL2 always take the bounded path.
+
+At 16 or more runs the renderer can combine plain nearest-filtered RGBA
+sprites, keeping separate draws across pass boundaries such as a shadow
+split. Slots follow first use in the sorted runs. The renderer checks the
+whole set before writing slots. A 257th image, indexed or masked sprites,
+glyphs, material targets, lit and oblique paths retain ordered runs.
+`SpritePrepareStats::batches` reports logical runs. The counts below are
+actual draws including the final composite.
+
+### Release measurements
+
+Homebase Linux x86-64, Ryzen 7 9700X, Mesa 26.2.4 and LLVM 22.1.2.
+Each triple is **c3b8d12 / 41ce0ac forced bounded / 41ce0ac native**.
+The Vulkan native run selected the array on the first four scenes.
+The tilemap and all GL runs stayed bounded. Each run drew every sprite.
+The final RGBA hash matched across all six runs of each scene.
+
+| Backend | Scene | Draws | CPU submit p50 (µs) | CPU submit p95 (µs) | FNV-1a 64 |
+|---|---|---:|---:|---:|---|
+| vulkan | textures-31 | 3733 / 3733 / 2 | 1389 / 1945 / 660 | 2161 / 3308 / 1798 | `2b043715a53299ee` |
+| vulkan | textures-256 | 4046 / 4046 / 2 | 1620 / 1915 / 697 | 2177 / 2791 / 1276 | `c9b44895d0fd3ae3` |
+| vulkan | sprites-10k | 4717 / 4717 / 2 | 2213 / 2617 / 1426 | 2430 / 3689 / 1772 | `3dcbbde2c1e3efc5` |
+| vulkan | sprites-100k | 5697 / 5697 / 2 | 20193 / 30983 / 19455 | 24807 / 36436 / 25663 | `0eb481906d107cee` |
+| vulkan | tilemap | 2 / 2 / 2 | 393 / 587 / 574 | 493 / 1676 / 2107 | `f646d24b6ac3e9e5` |
+| gl | textures-31 | 3733 / 3733 / 3733 | 20186 / 19704 / 12587 | 22288 / 30091 / 26791 | `2b043715a53299ee` |
+| gl | textures-256 | 4046 / 4046 / 4046 | 19446 / 22502 / 16080 | 20965 / 26635 / 21417 | `c9b44895d0fd3ae3` |
+| gl | sprites-10k | 4717 / 4717 / 4717 | 28531 / 28038 / 27795 | 31816 / 42300 / 32537 | `3dcbbde2c1e3efc5` |
+| gl | sprites-100k | 5697 / 5697 / 5697 | 171094 / 80916 / 92239 | 213554 / 103751 / 109896 | `0eb481906d107cee` |
+| gl | tilemap | 2 / 2 / 2 | 13561 / 2340 / 2961 | 27012 / 4038 / 4793 | `f646d24b6ac3e9e5` |
+
+For `textures-256`, Vulkan median heap allocations per frame were
+104 / 104 / 83 and requested heap bytes were 1,935,369 / 1,935,369 / 35,785.
+wgpu reported 12,241,928 allocated GPU bytes for all three runs. RSS was
+164.6 / 184.6 / 123.1 MiB. GL reported 121 allocations and 6,395,950 heap
+bytes in all three runs, RSS of 149.8 / 149.6 / 181.0 MiB and no GPU
+allocation figure.
+
+This is one sample per configuration on a shared software host. Even the
+two bounded GL runs varied widely. Vulkan p95 at 100k sprites exceeded
+the baseline despite fewer draws. RSS includes the software driver.
+These runs establish draw counts and image parity. They cannot predict
+hardware frame time or establish a general speedup.
+
+### Reproduce the measurements
+
+Build at each revision. Run generated input at 1280×720 with no presort,
+12 warmup frames and 60 measured frames (20 for `sprites-100k`). Each
+process waits for idle between frames. Use only native mode at c3b8d12.
+Check `environment.backend` and `environment.renderer_mode` in each report.
+
+```sh
+export CARGO_INCREMENTAL=0 EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1
+cargo build --locked --release -p render_bench --features current --bin render-bench-current
+rev=$(git rev-parse --short HEAD)
+modes="native bounded"
+if [ "$(git rev-parse HEAD)" = "$(git rev-parse c3b8d12)" ]; then modes=native; fi
+for backend in vulkan gl; do
+  for scene in textures-31 textures-256 sprites-10k sprites-100k tilemap; do
+    frames=60
+    if [ "$scene" = sprites-100k ]; then frames=20; fi
+    for mode in $modes; do
+      WGPU_BACKEND="$backend" target/release/render-bench-current \
+        --scene "$scene" --table-mode "$mode" --warmup 12 --frames "$frames" \
+        --pipelined-frames 0 --out "target/$rev-$backend-$scene-$mode.json"
+    done
+  done
+done
+```
+
+### Review gates
+
+Run the native tests with `ENGINE_GPU_TESTS=1` and one test thread. Set
+both `WGPU_BACKEND` and `PATINA_EXPECT_GPU_BACKEND` to the backend being
+checked. On this host GL used surfaceless EGL. The counts include CPU
+unit tests run in both configurations.
+
+| Local gate | Vulkan | GL |
+|---|---:|---:|
+| Renderer, UI, text and tilemap with materials | 358 | 358 |
+| Benchmark including Meadowbrook | 26 | 26 |
+| Area streaming | 5 | 5 |
+
+The renderer suite leaves the standalone `post_stack_cost` benchmark
+ignored by default. The benchmark smoke tests compare full pixel buffers
+at 31, 256 and 257 images and 10k overlapping sprites. Shrinking and
+expanding the 257-image view exercises both paths on lavapipe.
+Workspace formatting and strict native and wasm32 Clippy passed for the
+configurations below.
+
+```sh
+export ENGINE_GPU_TESTS=1 CARGO_INCREMENTAL=0
+export EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1
+for backend in vulkan gl; do
+  export WGPU_BACKEND="$backend" PATINA_EXPECT_GPU_BACKEND="$backend"
+  cargo test --locked -p engine_render -p engine_ui -p engine_text -p engine_tilemap \
+    --features engine_render/materials -- --test-threads=1
+  cargo test --locked -p render_bench --features current,lean,meadowbrook -- --test-threads=1
+  cargo test --locked -p engine --test area_streaming -- --test-threads=1
+done
+cargo fmt --all --check
+cargo clippy --locked -p engine_render -p render_bench --all-targets \
+  --features engine_render/materials,engine_render/glyph-atlas,render_bench/timestamps,render_bench/lean,render_bench/meadowbrook -- -D warnings
+cargo clippy --locked -p engine_render --lib --target wasm32-unknown-unknown \
+  --features materials,glyph-atlas,profiling -- -D warnings
+```
+
+For Chromium use the pinned Playwright setup and environment in
+[`browser-2d.yml`](../.github/workflows/browser-2d.yml). These checks
+used software adapters and asserted the backend selected by wgpu.
+Run the loss check separately so the normal checks still reject any
+unexpected device loss.
+
+```sh
+cargo run --locked -p xtask -- web-build --example sprite_masks
+export PATINA_HEADED_GPU=1 PATINA_SOFTWARE_GPU=1
+bundle=target/web-dist/sprite_masks
+xvfb-run -a node tools/render_bench/device_loss.mjs "$bundle"
+xvfb-run -a node tools/sprite_mask_verify/masks.mjs "$bundle" webgpu
+node tools/sprite_mask_verify/masks.mjs "$bundle" webgl2
+```
+
+### Integration limits
+
+Review both commits together. The runtime change is shared by offscreen
+and window rendering. It adds no editor command or project format.
+Before merging, reconcile the branch label in README and the branch
+section at the end of HANDOFF. Full repository CI, physical GPUs,
+Windows DX12, macOS Metal and browsers beyond Chromium remain unverified
+for these commits.
+
+**Item 222 remains open.** macOS Metal run 49497138215 at `eb20dd3`
+failed in `engine_gpu_2d` at
+`hardening_regressions::repro_s45_bug6_fow_weather_water_and_distortion_2d_preserve_subpixel_precision_at_100km`.
+Fog of war and Water2d at +100 km diverged from the origin by up to 168
+channel values. That code and its acceptance criteria are unchanged.
+The ports leave removal for a separate decision after review and green CI.
