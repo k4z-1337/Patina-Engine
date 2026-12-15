@@ -433,6 +433,82 @@ impl SceneEdit {
         .map_err(|(_, e)| e)?;
         history.execute_boxed(doc, registry, prefabs, self.command(gesture))
     }
+
+    /// Several interactive edits as one atomic undo entry, labelled `label`: Studio's brush
+    /// footprint and stamp paste. All apply or none does. Within one `gesture`, consecutive
+    /// calls merge into one entry, as a drag's frames do.
+    ///
+    /// Consecutive `tile.paint` edits of one layer run as one paint of all their cells, as a
+    /// single command: one terrain rebuild, and touched paths that collapse past
+    /// [`crate::history_path::MAX_LISTED_CELLS`]. A single command is applied in place (it is
+    /// atomic on its own); several are applied to a copy first.
+    ///
+    /// # Errors
+    /// The first edit refused, with nothing changed; or an empty `edits`.
+    pub fn execute_all(
+        edits: &[Self],
+        label: &str,
+        history: &mut UndoStack,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        gesture: Option<u64>,
+    ) -> Result<(), SceneSdkError> {
+        if edits.is_empty() {
+            return Err(SceneSdkError::NothingToChange(format!(
+                "`{label}` has no edits"
+            )));
+        }
+        #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
+        crate::material::project::validate_bindings(doc, edits, registry, prefabs)
+            .map_err(|(_, e)| e)?;
+        let revision = history.next_revision()?;
+        let mut commands: Vec<Box<dyn EditorCommand>> = Vec::new();
+        let mut i = 0;
+        while let Some(edit) = edits.get(i) {
+            if let Self::Paint { layer, .. } = edit {
+                let mut cells = Vec::new();
+                while let Some(Self::Paint {
+                    layer: l,
+                    cell,
+                    tile,
+                }) = edits.get(i)
+                    && l == layer
+                {
+                    cells.push((glam::IVec2::from(*cell), *tile));
+                    i += 1;
+                }
+                commands.push(Box::new(PaintTileCommand::batch(
+                    layer.clone(),
+                    cells,
+                    gesture,
+                )));
+            } else {
+                commands.push(edit.command(gesture));
+                i += 1;
+            }
+        }
+        if let [only] = commands.as_mut_slice() {
+            only.apply(doc, registry, prefabs)?;
+        } else {
+            let mut staged = doc.clone();
+            for cmd in &mut commands {
+                cmd.apply(&mut staged, registry, prefabs)?;
+            }
+            *doc = staged;
+        }
+        let id = UndoStack::<SceneDocument>::take_entry_id()?;
+        let mut batch = AppliedBatch {
+            label: label.into(),
+            commands: Vec::with_capacity(commands.len()),
+            gesture,
+        };
+        for cmd in commands {
+            batch.push(cmd);
+        }
+        history.record_applied(Box::new(batch), revision, id);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]
@@ -462,6 +538,21 @@ pub struct PlannedChange<'a> {
 struct AppliedBatch {
     label: String,
     commands: Vec<Box<dyn EditorCommand>>,
+    /// Studio's brush or drag gesture ([`SceneEdit::execute_all`]); `None` for a transaction,
+    /// which never merges.
+    gesture: Option<u64>,
+}
+impl AppliedBatch {
+    /// Adds an applied command, coalescing it into the last one when they merge.
+    fn push(&mut self, mut cmd: Box<dyn EditorCommand>) {
+        let merged = self
+            .commands
+            .last_mut()
+            .is_some_and(|last| last.merge_with(cmd.as_any_mut()));
+        if !merged {
+            self.commands.push(cmd);
+        }
+    }
 }
 impl EditorCommand for AppliedBatch {
     fn label(&self) -> &str {
@@ -475,6 +566,19 @@ impl EditorCommand for AppliedBatch {
             .flat_map(|c| c.touched())
             .filter(|p| seen.insert(p.clone()))
             .collect()
+    }
+    /// The next batch of the same gesture joins this entry, already applied.
+    fn merge_with(&mut self, next: &mut dyn Any) -> bool {
+        let Some(next) = next.downcast_mut::<Self>() else {
+            return false;
+        };
+        if self.gesture.is_none() || self.gesture != next.gesture {
+            return false;
+        }
+        for cmd in std::mem::take(&mut next.commands) {
+            self.push(cmd);
+        }
+        true
     }
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
@@ -592,6 +696,7 @@ impl SceneTransaction<'_> {
                 Box::new(AppliedBatch {
                     label: self.label.into(),
                     commands,
+                    gesture: None,
                 }),
                 revision,
                 id,
@@ -616,6 +721,120 @@ mod tests {
             );
         }
     }
+    /// Studio's brush footprint: several edits as one atomic entry, merged within a gesture.
+    #[test]
+    fn edits_run_together_are_atomic_and_merge_within_a_gesture() {
+        let original = SceneDocument::new_template("garden", 16);
+        let mut doc = original.clone();
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut history = UndoStack::new();
+        let paint = |layer: &str, x, tile| SceneEdit::Paint {
+            layer: layer.into(),
+            cell: [x, 0],
+            tile,
+        };
+        let mut run = |doc: &mut SceneDocument, edits: &[SceneEdit], gesture| {
+            SceneEdit::execute_all(
+                edits,
+                "Paint",
+                &mut history,
+                doc,
+                &registry,
+                &prefabs,
+                gesture,
+            )
+        };
+        // A refused edit anywhere leaves the whole footprint unpainted.
+        assert!(
+            run(
+                &mut doc,
+                &[paint("Ground", 0, 3), paint("Nowhere", 1, 3)],
+                Some(1)
+            )
+            .is_err()
+        );
+        assert!(run(&mut doc, &[], Some(1)).is_err());
+        assert_eq!(doc, original);
+        // Two frames of one stroke are one entry; another stroke is another.
+        run(
+            &mut doc,
+            &[paint("Ground", 0, 3), paint("Ground", 1, 3)],
+            Some(1),
+        )
+        .unwrap();
+        run(
+            &mut doc,
+            &[paint("Ground", 1, 4), paint("Ground", 2, 4)],
+            Some(1),
+        )
+        .unwrap();
+        run(&mut doc, &[paint("Ground", 5, 5)], Some(2)).unwrap();
+        assert_eq!(history.entries().len(), 2);
+        assert_eq!(history.revision(), 3, "every frame advances the revision");
+        let touched = history.entries().next().unwrap().touched;
+        assert_eq!(touched.len(), 3, "{touched:?}");
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(
+            doc, original,
+            "the merged stroke undoes to before its first frame"
+        );
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        let ground = doc.layer("Ground").unwrap();
+        assert_eq!(
+            [0, 1, 2].map(|x| ground.get_tile(glam::IVec2::new(x, 0))),
+            [3, 4, 4]
+        );
+        // A stroke's paints are one command: two frames of 3,000 cells each collapse to the
+        // layer's cells, which separate commands per frame or per cell would list one by one.
+        let mut history = UndoStack::new();
+        let mut doc = original.clone();
+        for row in [10, 20] {
+            let frame: Vec<_> = (0..3000)
+                .map(|x| SceneEdit::Paint {
+                    layer: "Ground".into(),
+                    cell: [x, row],
+                    tile: 2,
+                })
+                .collect();
+            SceneEdit::execute_all(
+                &frame,
+                "Paint",
+                &mut history,
+                &mut doc,
+                &registry,
+                &prefabs,
+                Some(9),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            history.entries().next().unwrap().touched,
+            [crate::history_path::path(&[
+                "tile_layers",
+                "Ground",
+                "cells"
+            ])]
+        );
+        // Without a gesture, nothing merges.
+        let mut history = UndoStack::new();
+        let mut doc = original.clone();
+        for x in [0, 1] {
+            SceneEdit::execute_all(
+                &[paint("Ground", x, 3)],
+                "Paint",
+                &mut history,
+                &mut doc,
+                &registry,
+                &prefabs,
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(history.entries().len(), 2);
+    }
+
     #[test]
     fn preview_reads_its_writes_and_a_batch_is_one_native_undo_entry() {
         let original = SceneDocument::new_template("garden", 16);

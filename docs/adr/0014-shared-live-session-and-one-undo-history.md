@@ -10,7 +10,7 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–201.
+Progress is in HANDOFF items 190–202.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -47,7 +47,7 @@ Some have the same effect available over MCP:
 - **Recover Crash Autosave** (`state.rs:3717`). MCP's `scene_recover` commits the same `RecoverMapCommand` (`session.rs:1042`).
 - **Attaching an existing behavior and detaching one** (`state.rs:4915`, `:4931`). Over MCP these are `component.set` and `component.remove` on `patina.behavior`, a descriptor MCP registers (`session.rs:254`).
 - **Entity drag** (`move_entity_to`, `state.rs:3037-3045`) and **prefab placement** (`place_prefab_at`, `state.rs:2998-3006`). Prefab placement first probes with an apply and undo on `self.doc` outside the stack (`state.rs:3000-3004`).
-- **Brush footprints and stamps** (`PaintTileCommand::batch`, `state.rs:2838`; `paste_tile_stamp`, `crates/engine_editor/src/selection.rs:192-228`). Over MCP these are up to 256 `tile.paint` edits in one transaction, without gesture coalescing.
+- **Brush footprints and stamps** (`PaintTileCommand::batch`, `state.rs:2838`; `paste_tile_stamp`, `crates/engine_editor/src/selection.rs:192-228`). Over MCP these are up to 256 `tile.paint` edits in one transaction, without gesture coalescing. (Since HANDOFF item 202, Studio runs them as those same `tile.paint` edits through `SceneEdit::execute_all`, one entry per stroke.)
 
 Some have no MCP equivalent:
 

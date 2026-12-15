@@ -8686,6 +8686,26 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - The review found a gap: the material-binding pre-check skipped entities removed by `entity.delete`, but not those removed by `entities.delete`. A batch that set a binding on an entity and then deleted it with `entities.delete` was refused. Fixed in `material/project.rs`, and pinned in `group_delete.rs` for both ops. The test fails without the fix.
     - README verified unaffected.
 
+202. **Goal 1 Phase 0: Studio's brush footprint and stamp paste run `tile.paint` edits.**
+    - **Shared:** `SceneEdit::execute_all(edits, label, ..., gesture)` runs several edits as one atomic undo entry, an `AppliedBatch` that now carries a gesture.
+      - All apply or none does. Validation runs over the batch first.
+      - Consecutive `tile.paint` edits of one layer run as one `PaintTileCommand::batch`, as the old private path did. That gives one terrain rebuild, and touched paths that collapse to the layer's cells past 4,096.
+      - A single command is applied in place; several are applied to a copy of the document first.
+      - Within one gesture, consecutive calls merge into one entry, as a drag's frames do, and a stroke's paints stay one command.
+      - Without a gesture nothing merges. A transaction's batch has no gesture and never merges.
+    - **Studio:** the 2 × 2 and 3 × 3 brush footprints and stamp paste build the `tile.paint` edits MCP sends and run them together. The undo label is unchanged ("Paint Tiles (layer)"). No Studio call site builds `PaintTileCommand::batch` any more.
+    - **Proof:**
+      - Unit test `edits_run_together_are_atomic_and_merge_within_a_gesture` covers:
+        - a refused edit or an empty batch changing nothing;
+        - two frames of one stroke as one entry, and another stroke as another;
+        - undo to before the first frame, and redo;
+        - two 3,000-cell frames whose touched paths collapse to the layer's cells, which only one merged command gives;
+        - no merging without a gesture.
+      - The review of the first draft found it painted each cell as its own command (a terrain rebuild per cell, one command per cell without a gesture, uncapped touched paths, a document copy every frame). It was fixed before the commit.
+      - `brush_footprint.rs`: a two-frame 3 × 3 stroke is one entry touching 12 cells, a stamp paste is another, and Studio's map saves byte-identical text to an agent's batch of the same `tile.paint` edits.
+      - The parity test would also pass on the old private path: it proves the result, not the routing.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8705,7 +8725,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Fill is `tile.fill` for both (item 199).
    - Group move is `entities.move` for both (item 200).
    - Group delete is `entities.delete` for both (item 201).
-   - Phase 0 next: Studio's remaining direct sites onto `SceneEdit` (single delete, drag, prefab place, brush footprint, recover, behaviour attach and detach).
+   - Brush footprint and stamp paste run `tile.paint` edits (item 202).
+   - Phase 0 next: Studio's remaining direct sites onto `SceneEdit` (single delete, single drag, prefab place, behaviour attach and detach; recover already shares `RecoverMapCommand` with MCP's `scene_recover`).
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

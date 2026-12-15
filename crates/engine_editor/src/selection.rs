@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use crate::state::StudioState;
 use engine_scene::command_bus::SceneEdit;
-use engine_scene::{PaintTileCommand, SceneEntityId, SceneLayerKind, SceneSdkError};
+use engine_scene::{SceneEntityId, SceneLayerKind, SceneSdkError};
 use glam::{IVec2, Vec2};
 
 /// Copied row-major cells, including empty cells. The upper-left cell is the paste anchor.
@@ -145,11 +145,24 @@ impl StudioState {
             }
         }
         if !edits.is_empty() {
-            self.undo.execute(
+            // The `tile.paint` edits MCP's `transaction_apply` runs, as one stroke entry.
+            let label = format!("Paint Tiles ({name})");
+            let edits: Vec<_> = edits
+                .into_iter()
+                .map(|(c, tile)| SceneEdit::Paint {
+                    layer: name.clone(),
+                    cell: c.into(),
+                    tile,
+                })
+                .collect();
+            SceneEdit::execute_all(
+                &edits,
+                &label,
+                &mut self.undo,
                 &mut self.doc,
                 &self.registry,
                 &self.prefabs,
-                PaintTileCommand::batch(name, edits, group),
+                group,
             )?;
             self.refresh_validation();
         }

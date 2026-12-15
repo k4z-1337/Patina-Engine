@@ -14,9 +14,9 @@ use engine_ecs::Name;
 use engine_net::{LoopbackTransport, NetEvent, Transport};
 use engine_scene::command_bus::SceneEdit;
 use engine_scene::{
-    ComponentRegistry, DeleteEntityCommand, LdtkEntityMeta, PaintTileCommand, PlaceEntityCommand,
-    PrefabRegistry, PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind,
-    SceneSdkError, SceneValidator, SetPropertyCommand, UndoStack, ValidationProblem,
+    ComponentRegistry, DeleteEntityCommand, LdtkEntityMeta, PlaceEntityCommand, PrefabRegistry,
+    PreviewSession, ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError,
+    SceneValidator, SetPropertyCommand, UndoStack, ValidationProblem,
 };
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
@@ -2863,9 +2863,25 @@ impl StudioState {
             return Ok(());
         }
         let n = edits.len();
-        let cmd = PaintTileCommand::batch(layer_name, edits, stroke_group);
-        self.undo
-            .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
+        // The `tile.paint` edits MCP's `transaction_apply` runs, as one stroke entry.
+        let label = format!("Paint Tiles ({layer_name})");
+        let edits: Vec<_> = edits
+            .into_iter()
+            .map(|(c, tile)| SceneEdit::Paint {
+                layer: layer_name.clone(),
+                cell: c.into(),
+                tile,
+            })
+            .collect();
+        SceneEdit::execute_all(
+            &edits,
+            &label,
+            &mut self.undo,
+            &mut self.doc,
+            &self.registry,
+            &self.prefabs,
+            stroke_group,
+        )?;
         if self.selected_tile_id != 0 {
             self.e1_progress.tiles_painted += n;
         }
