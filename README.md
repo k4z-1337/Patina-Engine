@@ -26,10 +26,10 @@ Much of what follows landed on `main` after Preview 1, so the download does not 
 
 ## Run from source
 
-Install Rust 1.95 or later. On Ubuntu or Debian, install the desktop build libraries first.
+Install Rust 1.95 or later. Building native Studio, `patina-mcp` or the desktop download from source also requires a C toolchain for AWS-LC. This applies even when your game uses offline play. On Ubuntu or Debian, install the desktop build libraries first.
 
 ```sh
-sudo apt-get install pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
+sudo apt-get install build-essential pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
 ```
 
 Run the overworld example, or open Studio on its Meadowbrook sample.
@@ -108,6 +108,7 @@ Native adapters that grant non-uniform texture indexing and 256 bindings draw pl
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
 - Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)
 - Build co-op, rollback, lockstep, or dedicated-server multiplayer with Patina's built-in QUIC TLS 1.3, WebTransport, and WebSocket fallback — or plug in your own transport, authentication and server simulation through public hooks, no fork required. [Networking](docs/networking.md). Dedicated servers keep replay history across small edits to large worlds; journals with such edits are version 4. A [Linux loopback check](docs/networking.md#checking-quic-resume-on-linux-loopback) measures reconnects, player identity and replay after a 15-second outage.
+  Native QUIC prefers hybrid X25519 + ML-KEM-768 key exchange and accepts X25519-only peers. Development certificates still use classical ECDSA signatures. Browsers choose their own TLS groups.
 - Play [Beacon Pair](docs/networking.md#beacon-pair) in two browser windows against a local dedicated server. Move both robots onto their pads to light the beacon.
 - Make structures that break, crumble and settle. [Destruction](docs/destruction.md)
 - Connect an agent to the local MCP server: tools, permissions, transactions and undo. [Command interface](docs/adr/0012-local-scene-command-transport.md)

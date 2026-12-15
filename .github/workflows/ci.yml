@@ -97,6 +97,8 @@ jobs:
         run: |
           cargo clippy --locked -p engine_net --features quic --all-targets -- -D warnings
           cargo test --locked -p engine_net --features quic
+          # Check the actual default negotiation and classical fallback on both endpoints.
+          cargo test --locked -p engine_net --features test-hooks --lib pinned_
 
       - name: Destruction stays out of the default build; its core passes on its own
         run: |

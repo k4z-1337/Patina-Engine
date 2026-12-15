@@ -449,7 +449,17 @@ enum IoCmd {
     Shutdown,
 }
 
-/// Constant-time SHA-256 leaf certificate pin verifier backed by `rustls` / `ring` TLS 1.3 signatures.
+/// Both native endpoints use the same explicit TLS 1.3 policy. Rustls can
+/// send the classical component alongside the hybrid share, so peers that
+/// support only X25519 need no additional negotiation round trip.
+pub(crate) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519];
+    Arc::new(provider)
+}
+
+/// Constant-time SHA-256 leaf certificate pin verifier using the configured TLS 1.3 signature verifier.
 #[derive(Debug)]
 struct PinnedCertVerifier {
     expected_sha256_hex: String,
@@ -867,11 +877,11 @@ async fn accept_connection(
     webtransport: Option<&crate::webtransport_server::WebTransportServerConfig>,
 ) -> Option<AcceptedConnection> {
     let conn = incoming.await.ok()?;
-    let alpn = conn
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|data| data.protocol)
-        .unwrap_or_default();
+    let handshake = conn
+        .handshake_data()?
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?;
+    let alpn = handshake.protocol.unwrap_or_default();
     let remote = conn.remote_address();
     if alpn != crate::webtransport_server::ALPN_H3 {
         return Some(AcceptedConnection {
@@ -889,6 +899,12 @@ async fn accept_connection(
                 "{remote} webtransport {} origin {}",
                 session.path,
                 session.origin.as_deref().unwrap_or("none")
+            );
+            // Only the interop test server reports the actual rustls negotiation.
+            #[cfg(feature = "test-hooks")]
+            let remote_label = format!(
+                "{remote_label} kx={:?}",
+                handshake.negotiated_key_exchange_group
             );
             let wire = Wire::WebTransport {
                 session: session.session_id,
@@ -988,7 +1004,7 @@ impl QuicServerAdapter {
         let bind_addr: SocketAddr = config.bind_addr.parse().map_err(|e| NetError::Malformed {
             reason: format!("invalid QUIC bind address `{}`: {e}", config.bind_addr),
         })?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = tls_provider();
         let cert = rustls::pki_types::CertificateDer::from(config.cert_der);
         let key = rustls::pki_types::PrivateKeyDer::try_from(config.key_der).map_err(|e| {
             NetError::Malformed {
@@ -1299,7 +1315,14 @@ pub(crate) fn pinned_client_config_for(
     pin: CertSha256Pin,
     alpn: &[u8],
 ) -> Result<quinn::ClientConfig, NetError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    pinned_client_with_provider(pin, alpn, tls_provider())
+}
+
+fn pinned_client_with_provider(
+    pin: CertSha256Pin,
+    alpn: &[u8],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<quinn::ClientConfig, NetError> {
     let verifier = Arc::new(PinnedCertVerifier::new(pin, Arc::clone(&provider)));
     let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -1838,6 +1861,7 @@ pub fn run_quic_loopback_check() -> Result<QuicBenchReport, NetError> {
 
 #[cfg(test)]
 mod tests {
+    mod transport_cost;
     use super::*;
 
     #[test]
@@ -1936,6 +1960,99 @@ mod tests {
         endpoint.set_default_client_config(pinned_client_config(pin).unwrap());
         let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
         (endpoint, conn)
+    }
+
+    #[test]
+    fn pinned_client_can_join_a_classical_only_server() {
+        let (cert, key, pin) = loopback_test_credentials();
+        let mut provider = tls_provider();
+        Arc::make_mut(&mut provider)
+            .kx_groups
+            .retain(|kx| kx.name() == rustls::NamedGroup::X25519);
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.into()], key.try_into().unwrap())
+            .unwrap();
+        tls.alpn_protocols = vec![PATINA_QUIC_ALPN.to_vec()];
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = server.local_addr().unwrap();
+            let accept = tokio::spawn(async move {
+                let conn = server.accept().await.unwrap().await.unwrap();
+                (server, conn)
+            });
+            let (_client, conn) = raw_connection(addr, pin).await;
+            let (_server, _peer) = accept.await.unwrap();
+            #[cfg(feature = "test-hooks")]
+            assert_eq!(
+                conn.handshake_data()
+                    .unwrap()
+                    .downcast::<quinn::crypto::rustls::HandshakeData>()
+                    .unwrap()
+                    .negotiated_key_exchange_group,
+                rustls::NamedGroup::X25519
+            );
+            conn.close(0_u32.into(), b"done");
+        });
+    }
+
+    #[test]
+    fn pinned_quic_prefers_hybrid_and_accepts_classical_peers() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        let groups: Vec<_> = tls_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(groups, [X25519MLKEM768, X25519]);
+        let (server, pin) = loopback_server();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // The single-group connections prove interoperability without
+            // Quinn's optional test instrumentation. The first uses the
+            // production client config, including both key shares.
+            for (only, expected) in [
+                (None, X25519MLKEM768),
+                (Some(X25519MLKEM768), X25519MLKEM768),
+                (Some(X25519), X25519),
+            ] {
+                let cfg = if let Some(group) = only {
+                    let mut provider = tls_provider();
+                    Arc::make_mut(&mut provider)
+                        .kx_groups
+                        .retain(|kx| kx.name() == group);
+                    pinned_client_with_provider(pin, PATINA_QUIC_ALPN, provider).unwrap()
+                } else {
+                    pinned_client_config(pin).unwrap()
+                };
+                let endpoint =
+                    quinn::Endpoint::client(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
+                        .unwrap();
+                let conn = endpoint
+                    .connect_with(cfg, server.local_addr(), "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let handshake = conn
+                    .handshake_data()
+                    .unwrap()
+                    .downcast::<quinn::crypto::rustls::HandshakeData>()
+                    .unwrap();
+                assert_eq!(handshake.protocol.as_deref(), Some(PATINA_QUIC_ALPN));
+                #[cfg(feature = "test-hooks")]
+                assert_eq!(handshake.negotiated_key_exchange_group, expected);
+                #[cfg(not(feature = "test-hooks"))]
+                let _ = expected;
+                conn.close(0u32.into(), b"done");
+            }
+        });
     }
 
     /// A peer flooding datagrams between polls cannot evict another peer's connection events or

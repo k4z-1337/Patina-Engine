@@ -129,6 +129,112 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
     browser demo, which runs its server and both clients in one page over `SimulatedLink`, verified
     on real Chromium WebGPU and WebGL2.
 
+## Native QUIC key exchange
+
+The native client and server pass the same explicit AWS-LC provider to rustls.
+They prefer [X25519MLKEM768](https://docs.rs/rustls/0.23.46/rustls/crypto/aws_lc_rs/kx_group/static.X25519MLKEM768.html)
+and also accept X25519. The negotiated group depends on what both peers offer.
+The hybrid protects key exchange only. Patina still signs development certificates
+with classical ECDSA P-256, verifies the TLS 1.3 handshake signature and requires
+the native client's SHA-256 certificate pin. A failed pin check still fails the connection.
+Browser WebTransport uses browser TLS. The WebSocket fallback has separate security
+requirements. Native builds with `quic` need a C toolchain for AWS-LC.
+Studio and `patina-mcp` enable it on desktop, including when building the
+download bundle from source. The current native client requires a certificate
+pin. Web PKI validation for production clients is planned.
+
+The native CI job runs `cargo test --locked -p engine_net --features test-hooks --lib pinned_` to verify
+the actual negotiated groups through Quinn's test instrumentation. This checks
+the default pair, clients restricted to either group and a classical-only server.
+Keep `test-hooks` out of production builds. In the [browser checks](#measured-foundation-numbers-homebase-linux-x86_64),
+set `PATINA_EXPECT_WEBTRANSPORT_KX=X25519MLKEM768` to require that group on each
+of the three echo sessions. Without that setting the test accepts either supported
+group and records what the server observed.
+
+### Loopback cost
+
+Linux x86-64, Ryzen 7 9700X, Rust 1.98.1 release builds on a shared host. Both
+builds include main at `723a9a6`. The control adds just the measurement tests from
+`c39a75a` to that revision. Each column gives the median, p95 and p99 pooled across
+the runs. Times are in microseconds. These are local measurements on the `codex-quic-hybrid` branch before it merged.
+
+| Measurement | Ring | AWS-LC with hybrid |
+|---|---:|---:|
+| Fresh client ready (µs) | 661 / 1,994 / 3,535 | 764 / 2,585 / 3,373 |
+| Setup traffic, both directions (bytes) | 15,587 / 15,617 / 15,623 | 17,987 / 18,017 / 18,023 |
+| One unreliable input (µs) | 7.805 / 13.936 / 35.717 | 7.884 / 15.409 / 38.602 |
+| One input, sent UDP payload (bytes) | 54 / 54 / 64 | 54 / 54 / 64 |
+| Burst of 64, average µs per input | 0.422 / 0.770 / 1.271 | 0.424 / 0.884 / 5.818 |
+
+Each build opened 200 fresh connections. Ready time includes adapter and thread
+startup. The client counted UDP payload through 50 ms of quiet after connection,
+including QUIC acknowledgements, tickets and MTU probes. This measures setup
+traffic beyond the TLS handshake. Median setup grew by 2,400 bytes and two UDP
+datagrams. The steady-state test timed send through validated server receipt
+of 40,000 individual 25-byte movement frames and 40,000 bursts per build.
+Burst timings divide total delivery time by 64. Both builds sent a median 54 bytes per individual input
+and 28.81 bytes per input in a burst. The hybrid run had higher pooled p95 and p99
+delivery times, particularly for bursts. Median delivery times differed by less than
+0.1 µs. The tail varied widely across blocks. These measurements leave steady-state
+latency non-regression unproven, especially under load.
+
+A repeat with the two executables in reverse order measured 10.530 µs (Ring)
+and 11.802 µs (hybrid) median single delivery. Burst p99 rose to 30.670 and
+30.669 µs per input respectively. A control passing the identical hybrid
+executable as both arguments measured 30.357 and 24.641 µs at burst p99.
+Each repeat also used 40 blocks. The shared host produced substantial timing
+variation even with identical code. Repeat on isolated hardware before drawing
+a conclusion about the provider's effect on tail latency.
+
+In a separate 150 s FPS game on the loopback relay, all 12 bots resumed their
+original player after a 15 s outage. First state arrived 2,186–2,419 ms after
+restoration. Across 94,311 consecutive state intervals within sessions, p95
+and p99 were both 34 ms, the same as in the earlier Ring run on the resume
+branch. The relay adds seeded loss and jitter. Real packet arrival order varies
+and the two runs used different revisions, so this is a gameplay check only.
+
+For the control, apply just the two Rust files from the diff of `c39a75a`
+to `723a9a6`. Build each revision with
+`cargo test --locked --release -p engine_net --features quic --lib --no-run`
+and keep the printed test executables as `target/before` and `target/after`.
+Run the following from the newer checkout with no competing builds. Select
+three separate physical cores for the poller, server and client on Linux.
+The script alternates both test orders and prints every run and the aggregate.
+
+```sh
+python3 tools/net_verify/quic_cost.py target/before target/after --case connect --blocks 2
+python3 tools/net_verify/quic_cost.py target/before target/after --case inputs --blocks 40 --cores 3 4 5
+```
+
+### Packet encryption CPU cost
+
+The standalone `tools/net_verify/packet_cost` package enables both providers in its
+own Cargo workspace. The engine graph still selects AWS-LC alone for TLS.
+Run from the repository root with the shared build directory.
+
+```sh
+mkdir -p target
+CARGO_TARGET_DIR="$PWD/target" cargo run --locked --release --manifest-path tools/net_verify/packet_cost/Cargo.toml >target/packet-cost.csv
+```
+
+A single thread uses the rustls QUIC packet API to seal and open a 54-byte
+application-shaped packet with AES-256-GCM. It uses 10 bytes of associated header
+data, 28 bytes of payload and a 16-byte tag. Each provider gets disposable
+synthetic keys before timing. The measurement excludes key exchange, header
+masking, sockets and I/O threads. Both providers run twice per block, alternating
+the order between blocks. After 32 warmup blocks, each provider runs 2,000
+batches of 512 pairs. The CSV records mean nanoseconds per seal plus open within
+each batch. The percentiles below describe those batch averages.
+
+| Ryzen 7 9700X, Linux, Rust 1.98.1 release | Median ns | p95 ns | p99 ns |
+|---|---:|---:|---:|
+| Ring 0.17.14 | 156.307 | 198.789 | 211.781 |
+| AWS-LC via aws-lc-rs 1.20.0 | 153.567 | 246.123 | 256.318 |
+
+AWS-LC had a slightly lower median and higher p95 and p99. The project accepted
+that measured CPU cost for hybrid key exchange. These figures do not establish
+latency parity. End-to-end tail latency still needs isolated hardware.
+
 ## Dedicated host sessions
 
 `DedicatedServerHost` admits players only through the session handshake in `session.rs`:

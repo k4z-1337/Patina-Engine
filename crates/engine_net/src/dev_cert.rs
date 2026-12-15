@@ -274,13 +274,11 @@ mod tests {
             ring::digest::digest(&ring::digest::SHA256, &cert.cert_der).as_ref()
         );
         let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pkcs8_der.clone()).unwrap();
-        rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der.into()], key)
-        .expect("rustls accepts the generated pair");
+        rustls::ServerConfig::builder_with_provider(crate::quic_adapter::tls_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert_der.into()], key)
+            .expect("rustls accepts the generated pair");
     }
 }
