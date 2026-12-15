@@ -1,0 +1,20 @@
+[package]
+name = "engine_session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Editor-only rendezvous and local transport for Patina's shared live session (ADR-0014)"
+
+[lints]
+workspace = true
+
+# Editor tooling only: never a dependency of a runtime crate, a shipped game or the Wasm build.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+engine_core.workspace = true
+getrandom = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+tempfile = "3"

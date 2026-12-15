@@ -38,7 +38,11 @@ impl Client {
         }
         Self::launch(command)
     }
-    fn launch(mut command: Command) -> Self {
+    fn launch(command: Command) -> Self {
+        Self::launch_as(command, "test-studio")
+    }
+    /// Launches and initializes a client that names itself `name`.
+    fn launch_as(mut command: Command, name: &str) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -50,7 +54,7 @@ impl Client {
             child,
             id: 0,
         };
-        let r=c.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-studio","version":"1"}}));
+        let r=c.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":name,"version":"1"}}));
         assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
         c.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         c
@@ -304,6 +308,8 @@ fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
 
 #[path = "cases/actors.rs"]
 mod actors;
+#[path = "cases/shared_session.rs"]
+mod shared_session;
 #[path = "cases/tween_stdio.rs"]
 mod tween_stdio;
 

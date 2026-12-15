@@ -10,7 +10,7 @@ Accepted by Peter (hub #2995, 2026-12-15), under Matthew's goal order (hub #2992
 - The dependency is tokio 1.54.1 `net`, already in the lock. It is editor-only, and CI's `cargo tree` guard is extended to it.
 - (b) leases, (c) presence and (f) scopes are confirmed as direction but are Phase 3. Nothing from Phases 3–4 is built in this gate beyond the seams Phases 0–2 need.
 
-Progress is in HANDOFF items 190–205.
+Progress is in HANDOFF items 190–206.
 
 This ADR is design only. Every statement about today's code cites a file and line at `4dd4951`. The evidence came from reading the source; three independent reviews then checked each claim against the code. No build or test was run for it. The number 0014 is used because 0013 belonged to the parked graphics-API draft that was removed in `2e590b3`.
 
@@ -501,7 +501,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 
 **1. Headless shared slice.**
 
-- A headless host serves several stdio bridges over local IPC, for one map.
+- A headless host serves several stdio bridges over local IPC, for one map. (Done in HANDOFF item 206 as `patina-mcp --host` and the `engine_session` crate, on Unix; Windows named pipes remain.)
 - One session log with actors; document-level conflict detection with rejection; undo by entry ID across clients; an in-memory audit.
 - Scenario B passes. This does not count toward MCP-4.
 
@@ -519,7 +519,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 - The durable journal and audit, with host-crash replay.
 - The other document kinds: prefabs, scripts, loops, file actions and save archives.
 
-README and HANDOFF change in each phase that changes what users see. The README's "each session keeps its own undo history" stays true until Phase 2 ships.
+README and HANDOFF change in each phase that changes what users see. The README's "Studio keeps its own undo history" stays true until Phase 2 ships.
 
 ## Risks
 
@@ -562,7 +562,7 @@ README and HANDOFF change in each phase that changes what users see. The README'
 
 ## Consequences
 
-- **Studio and agents share documents and one history.** The README's "Each Studio or agent session keeps its own undo history" stops being true only when Phase 2 ships. It changes then, not before.
+- **Studio and agents share documents and one history.** The README's "Studio keeps its own undo history" stops being true only when Phase 2 ships. It changes then, not before.
 - **Commands.** Every mutating command becomes serializable, tiered and path-declaring, which closes several parity gaps along the way.
 - **Revisions.** The revision becomes a per-document value the host owns.
 - **Saving.** Saving moves to the host, which removes the cross-process overwrite and recovery-copy races for attached clients.

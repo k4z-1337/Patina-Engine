@@ -8752,6 +8752,48 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - **Remain (named):** the lock covers upgrades only. Ordinary saves already refuse to overwrite a file changed since it was read (items 190–191).
     - README verified unaffected. It describes the upgrade's report, backup and restore, not who may run it.
 
+206. **Goal 1, ADR-0014 Phase 1: a headless host serves several agents on one map.**
+    - **`patina-mcp --host --project DIR [--scene MAP] --write`** opens the map once and holds the writer lock. It publishes a local endpoint and serves until its stdin closes. A later `patina-mcp --stdio` on the same project attaches to it instead of opening its own copy. Every client then edits the same document through the same history, under its own name (`stdio:<client>`, set per call) and its own grant.
+    - **New crate `engine_session`** (editor-only; only `engine_mcp` depends on it):
+      - The per-user record (`patina.session_record` v1) is named by the first 24 hex digits of the SHA-256 of the canonical root. It holds the endpoint and a random 256-bit token, in a folder created mode 0700. An existing folder others can read is refused.
+      - Folder lookup: `PATINA_SESSION_DIR`, else `$XDG_RUNTIME_DIR/patina`, else `~/.patina/sessions`.
+      - Transport is a Unix socket (mode 0600, at most 100 bytes of path, never TCP or loopback).
+      - Handshake: one `Hello` line carrying the token, the grant and the map, answered by one line.
+      - A host that is gone (record and socket left behind) is not attached to, and the next host replaces its record. A host that never answers times out after 5 s with `session_handshake_failed`.
+      - A client trusts nothing another user could have written. It refuses a folder others can read (`session_dir_unsafe`). It also refuses a record others can read, or one naming an endpoint other than the folder's own for that root (`session_record_unsafe`).
+      - Windows: hosting is refused with `session_host_unsupported`, and clients there never find a host.
+    - **Refusals:**
+      - at launch: a host without `--write` (`session_host_needs_write`); a client asking for a grant the host lacks (`session_grant_refused`, not quietly narrowed); a client naming another map (`session_scene_mismatch`); a second host (writer lock).
+      - once the host stops: clients answer every waiting and later request with `session_host_gone`.
+    - **In `engine_mcp`:**
+      - `protocol::Server` no longer owns the host. Each connection keeps its own handshake, name and grant, and `Host::set_grant` narrows `writable`/`executable` per call.
+      - The host answers one request at a time, in arrival order, on the thread that owns the session. Each client's answers are written on a thread of its own, so a client that stops reading cannot stall the others; after 64 unread answers it is disconnected.
+      - The bridge does not cap the host's answers (a large script is answered whole, as over plain stdio). It waits only for requests the host answers by ID, and answers each at most once.
+      - A client may name the map in any spelling (`./scenes/./a.scene.json`).
+      - The CI plain-player `cargo tree` guard now also fails on `engine_mcp` or `engine_session`.
+    - **Proof:**
+      - `shared_session.rs`, `two_agents_share_one_map_and_one_history`:
+        - B sees A's edit at once, and B's stale `expected_revision` is refused with nothing changed;
+        - B's `history_list` names `stdio:agent-a`, and B undoes A's edit;
+        - a read-only client launched after A's unsaved edit sees it (so it joined), but is denied writes;
+        - B saves, and once the host stops a standalone client reads A's edit from the file;
+        - closing the host's stdin removes the record, and A then gets `session_host_gone`.
+      - `the_host_answers_large_reads_and_is_not_stalled_by_a_client`:
+        - a script whose answer is over 1 MiB is read whole through the bridge (it fails with the old capped relay);
+        - a client naming the map as `./scenes/./…` attaches;
+        - A is still answered while another client floods 400 `tools/list` requests and reads none.
+      - `clients_asking_for_more_than_the_host_holds_are_refused_at_launch` covers the four launch refusals.
+      - Six `engine_session` unit tests cover attach, token, stale records, folder mode, untrusted records, timeout and keys.
+      - Without the host, a second writable agent cannot start at all (writer lock), so these tests prove the bridge.
+    - **Remain (named):**
+      - the rest of Phase 1: the conflict error's `document` and `by` (actor and entry); `undo`/`redo` by entry ID with per-actor defaults and per-actor redo; Scenario B. Today `undo` takes the newest entry from anyone.
+      - Windows named pipes (accepted design: first-instance and reject-remote flags, default ACL plus token).
+      - `engine_mcp` itself was not built for Windows here (`ring` needs an MSVC toolchain); `engine_session` passes clippy for `x86_64-pc-windows-msvc`.
+      - macOS is untested.
+      - Save archives and upgrade-only or empty folders are not hosted. A client given `--save-archive` opens its own session, as the README says.
+      - The host runs until its stdin closes, so it cannot be started with a bare `&` from a script (stdin would be closed at once). It does not save on stop: unsaved shared edits go, as with a stdio session.
+    - **README updated:** the agents paragraph now says several agents can share one live session while Studio keeps its own history. A new paragraph and command show `--host`.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -8775,7 +8817,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Prefab place, single drag and single Delete run the shared edits (item 203).
    - Behaviour attach and detach run the shared edits (item 204). Recover already shares `RecoverMapCommand` with MCP's `scene_recover`. Every Studio map edit now goes through `SceneEdit`, except the new-map template's player spawn on a fresh document.
    - An upgrade waits for Studio's unsaved work (item 205). With that, ADR-0014 Phase 0 is done.
-   - Next: Phase 1, the headless shared slice (one host serving several stdio bridges over local IPC for one map; one session log; document-level conflict rejection; undo by entry ID across clients; an in-memory audit; Scenario B).
+   - Phase 1: a headless host serves several agents on one map (item 206).
+   - Next in Phase 1: the conflict error's `document` and `by`; undo/redo by entry ID with per-actor defaults; Scenario B.
 2. **MCP parity.** Script-text writing as an undoable tool, prefab editing, set-tileset, group move/delete, flood fill (including fills over the transaction cap), Cards authoring, and the destructive permission tier. Nothing GUI-only.
 3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.

@@ -159,6 +159,8 @@ jobs:
           cargo tree --locked -p engine -e normal --features "$plain" --target wasm32-unknown-unknown > target/plain-tree-wasm.txt
           test -s target/plain-tree-native.txt && test -s target/plain-tree-wasm.txt
           if grep -q rapier target/plain-tree-native.txt target/plain-tree-wasm.txt; then exit 1; fi
+          # Editor tooling never links into a game: no MCP host or shared-session code (ADR-0014).
+          if grep -qE "engine_mcp|engine_session" target/plain-tree-native.txt target/plain-tree-wasm.txt; then exit 1; fi
       - name: Verify primary WebGPU presentation and input
         id: webgpu
         env:

@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Host {
     state: Workspace,
     permissions: Permissions,
+    /// The calling client's grant, within `permissions` (a shared host serves clients
+    /// launched with different grants).
+    grant: Permissions,
     actor: String,
     tools: Vec<Tool>,
     /// The registry the host was started with, before a scene session adds the starter pack:
@@ -89,6 +92,7 @@ impl Host {
         Ok(Self {
             state,
             permissions,
+            grant: permissions,
             // Until a stdio client names itself ([`Self::set_actor`]); a batch run never does.
             actor: engine_scene::actor::BATCH.into(),
             tools,
@@ -96,12 +100,27 @@ impl Host {
         })
     }
     pub fn writable(&self) -> bool {
-        self.permissions.write
+        self.permissions.write && self.grant.write
     }
     pub fn executable(&self) -> bool {
         match &self.state {
             Workspace::Cold { .. } | Workspace::Upgrade { .. } => false,
             Workspace::Scene(s) => s.executable(),
+        }
+    }
+    /// Narrows what the next calls may do to the calling client's grant (never past the
+    /// host's own).
+    pub fn set_grant(&mut self, grant: Permissions) {
+        self.grant = grant;
+        if let Workspace::Scene(s) = &mut self.state {
+            s.set_grant(grant);
+        }
+    }
+    /// The canonical project root and the open map, `/`-separated, when a map is open.
+    pub fn open_map(&self) -> Option<(PathBuf, String)> {
+        match &self.state {
+            Workspace::Scene(s) => Some((s.root().to_owned(), s.scene_path())),
+            Workspace::Cold { .. } | Workspace::Upgrade { .. } => None,
         }
     }
     /// Names the stdio client by the name it reported: `stdio:<name>` everywhere this host
@@ -125,6 +144,7 @@ impl Host {
         if name == "project_upgrade" {
             return self.upgrade(args);
         }
+        let writable = self.writable();
         let (root, registry, draft) = match &mut self.state {
             Workspace::Cold {
                 root,
@@ -173,7 +193,7 @@ impl Host {
                     project,
                     dry_run,
                 } = arguments(args)?;
-                if !dry_run && !self.permissions.write {
+                if !dry_run && !writable {
                     return Err(denied());
                 }
                 project::check_destination(root).map_err(|e| fail(e.to_string()))?;
@@ -182,7 +202,7 @@ impl Host {
                     .map_err(fail)
             }
             "project_history" => {
-                if !self.permissions.write {
+                if !writable {
                     return Err(denied());
                 }
                 let History {
@@ -229,7 +249,7 @@ impl Host {
     /// its map from disk (its edits were saved first), and an upgrade-only workspace opens the
     /// map the upgraded manifest names.
     fn upgrade(&mut self, args: Value) -> ToolResult {
-        let writable = self.permissions.write;
+        let writable = self.writable();
         let (root, unsaved) = match &self.state {
             Workspace::Scene(s) => (s.root().to_owned(), s.unsaved_summary()),
             Workspace::Upgrade { root, .. } => (root.clone(), None),

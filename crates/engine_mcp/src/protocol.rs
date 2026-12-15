@@ -1,4 +1,4 @@
-use crate::{project::Host, schema::Access};
+use crate::{Permissions, project::Host, schema::Access};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
@@ -10,9 +10,14 @@ enum Phase {
     Negotiated,
     Ready,
 }
-struct Server {
-    session: Host,
+/// One client's protocol state. The host it calls is passed to [`Server::dispatch`], so a
+/// shared host can serve several clients, each with its own handshake, name and grant.
+pub(crate) struct Server {
     phase: Phase,
+    /// The name the client gave in `initialize`.
+    client: Option<String>,
+    /// What this client was launched to do; the host's own grant still applies.
+    grant: Permissions,
 }
 fn error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -22,7 +27,20 @@ fn reply(id: &Value, result: Value) -> Value {
 }
 
 impl Server {
-    fn dispatch(&mut self, request: Value) -> Option<Value> {
+    pub(crate) fn new(grant: Permissions) -> Self {
+        Self {
+            phase: Phase::New,
+            client: None,
+            grant,
+        }
+    }
+    /// Answers one request from this client, calling `session` as this client: its name and
+    /// grant are applied first.
+    fn dispatch(&mut self, session: &mut Host, request: Value) -> Option<Value> {
+        session.set_grant(self.grant);
+        if let Some(client) = &self.client {
+            session.set_actor(client);
+        }
         let id = request.get("id");
         let method = request.get("method").and_then(Value::as_str);
         if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
@@ -57,7 +75,8 @@ impl Server {
                         "Expected protocolVersion, capabilities, and clientInfo.version",
                     ));
                 }
-                self.session.set_actor(client);
+                session.set_actor(client);
+                self.client = Some(client.to_owned());
                 self.phase = Phase::Negotiated;
                 json!({"protocolVersion":VERSION,"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
             }
@@ -67,15 +86,14 @@ impl Server {
             }
             "tools/list" => {
                 let mut entries = Vec::new();
-                for tool in self.session.tools() {
-                    if (!self.session.writable() && matches!(tool.access, Access::Write))
-                        || (!self.session.executable() && matches!(tool.access, Access::Execute))
+                for tool in session.tools() {
+                    if (!session.writable() && matches!(tool.access, Access::Write))
+                        || (!session.executable() && matches!(tool.access, Access::Execute))
                     {
                         continue;
                     }
                     let read = matches!(tool.access, Access::Read)
-                        || (matches!(tool.access, Access::PreviewOrWrite)
-                            && !self.session.writable());
+                        || (matches!(tool.access, Access::PreviewOrWrite) && !session.writable());
                     // Only what differs from MCP's defaults (readOnlyHint false, openWorldHint
                     // true), and destructiveHint only where it applies (not read-only): the same
                     // meaning in fewer bytes of the 32 KiB tools/list budget.
@@ -96,8 +114,7 @@ impl Server {
                 let Some(params) = params else {
                     return Some(error(id, -32602, "Expected tool name and arguments"));
                 };
-                let Some((name, access)) = self
-                    .session
+                let Some((name, access)) = session
                     .tools()
                     .iter()
                     .find(|t| Some(t.name) == params["name"].as_str())
@@ -112,7 +129,7 @@ impl Server {
                 if !args.is_object() {
                     return Some(error(id, -32602, "Tool arguments must be an object"));
                 }
-                let (is_error, mut data) = match self.session.call(name, access, args) {
+                let (is_error, mut data) = match session.call(name, access, args) {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
@@ -131,33 +148,45 @@ impl Server {
     }
 }
 
-pub fn serve(session: Host, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-    let mut server = Server {
-        session,
-        phase: Phase::New,
-    };
+/// Answers one frame from `server`'s client: a parse error, or the request's answer (none for
+/// a notification).
+pub(crate) fn respond(server: &mut Server, session: &mut Host, frame: &[u8]) -> Option<Value> {
+    match serde_json::from_slice(frame) {
+        Ok(request) => server.dispatch(session, request),
+        Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+    }
+}
+
+/// Reads one frame of at most 1 MiB, ending at a newline. `Ok(false)` is the end of input.
+pub(crate) fn read_frame(input: &mut impl BufRead, frame: &mut Vec<u8>) -> io::Result<bool> {
+    frame.clear();
+    let n = input
+        .by_ref()
+        .take(MAX_FRAME + 1)
+        .read_until(b'\n', frame)?;
+    if n == 0 {
+        return Ok(false);
+    }
+    if u64::try_from(n).unwrap_or(u64::MAX) > MAX_FRAME {
+        return Err(io::Error::other("MCP frame exceeds 1 MiB"));
+    }
+    Ok(true)
+}
+
+pub fn serve(mut session: Host, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    // One client, launched with the host's own grant: nothing narrows it.
+    let mut server = Server::new(Permissions {
+        write: true,
+        execute: true,
+    });
     let mut frame = Vec::new();
-    loop {
-        frame.clear();
-        let n = input
-            .by_ref()
-            .take(MAX_FRAME + 1)
-            .read_until(b'\n', &mut frame)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if u64::try_from(n).unwrap_or(u64::MAX) > MAX_FRAME {
-            return Err(io::Error::other("MCP frame exceeds 1 MiB"));
-        }
-        let was_cold = server.session.is_cold();
-        let response = match serde_json::from_slice(&frame) {
-            Ok(request) => server.dispatch(request),
-            Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
-        };
+    while read_frame(&mut input, &mut frame)? {
+        let was_cold = session.is_cold();
+        let response = respond(&mut server, &mut session, &frame);
         if let Some(response) = response {
             serde_json::to_writer(&mut output, &response)?;
             output.write_all(b"\n")?;
-            if was_cold && !server.session.is_cold() {
+            if was_cold && !session.is_cold() {
                 serde_json::to_writer(
                     &mut output,
                     &json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
@@ -167,4 +196,5 @@ pub fn serve(session: Host, mut input: impl BufRead, mut output: impl Write) -> 
             output.flush()?;
         }
     }
+    Ok(())
 }

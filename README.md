@@ -2,7 +2,7 @@
 
 Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. 2D is the current focus, with strong pixel-art support. Early 3D rendering is already in tree, and full 3D support comes after 2D and Studio are complete. The same scene, script and game code runs on desktop or in a browser, using WebGPU with a WebGL2 fallback.
 
-Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Each Studio or agent session keeps its own undo history for now; a shared live session is still to come. Until then, neither Studio nor an agent saves over a map the other saved after it was opened, and Studio does not save over a script changed on disk since it read it; the save is refused and the unsaved edits are kept.
+Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Several agents can share one live session, with one document and one undo history, through `patina-mcp --host` (below). Studio keeps its own undo history for now; Studio joining that shared session is still to come. Until then, neither Studio nor an agent saves over a map the other saved after it was opened, and Studio does not save over a script changed on disk since it read it; the save is refused and the unsaved edits are kept.
 
 ![The Meadowbrook sample open in Patina Studio, with the Files panel, a tile brush on the map and the guide script open in a tab](docs/screenshots/patina-studio-files-map.png)
 
@@ -49,6 +49,12 @@ To let an agent start a project in a new, empty directory, build the MCP server 
 ```sh
 cargo build --locked -p engine_mcp
 target/debug/patina-mcp --stdio --project /absolute/path/to/my-patina-game --write
+```
+
+To let several agents work on one map together, start a host on the project and keep its standard input open. Each `--stdio` server started on the same project then joins the host instead of opening its own copy (a server started with `--save-archive` still opens its own). They edit the same document with one undo history, any of them can undo another's edit, and an edit planned against an older revision is refused. The host needs `--write`; a client started without `--write` can only read. Closing the host's input stops it, and its clients are told the session has gone. The host listens only on a local socket that only you can reach, never a network port. It works on Linux. Other Unix systems are untested, and Windows is not supported yet.
+
+```sh
+target/debug/patina-mcp --host --project /absolute/path/to/my-patina-game --write
 ```
 
 A few more examples show particular features:

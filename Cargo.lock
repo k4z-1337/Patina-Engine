@@ -1490,6 +1490,7 @@ dependencies = [
  "engine_save",
  "engine_scene",
  "engine_script",
+ "engine_session",
  "engine_sprite",
  "engine_sprite_import",
  "engine_ui",
@@ -1676,6 +1677,17 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "engine_session"
+version = "0.1.0"
+dependencies = [
+ "engine_core",
+ "getrandom 0.2.17",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

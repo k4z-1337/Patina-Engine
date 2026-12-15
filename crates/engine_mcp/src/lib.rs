@@ -17,11 +17,14 @@ mod project;
 mod protocol;
 mod schema;
 mod session;
+mod shared;
 mod sound_loop;
 mod sprite;
 mod timeline;
 mod upgrade;
 mod validate;
+
+pub use shared::{attach as attach_shared, bridge, host_session};
 
 use engine_scene::ComponentRegistry;
 use std::{

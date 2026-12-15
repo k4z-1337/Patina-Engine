@@ -306,6 +306,8 @@ pub struct Session {
     writer: Option<LockGuard>,
     audit: VecDeque<Value>,
     execute: bool,
+    /// The calling client's grant, within the session's own (see `Host::set_grant`).
+    grant: crate::Permissions,
     playtest: crate::playtest::Captures,
     ai: crate::ai::Captures,
     debugger: crate::debugger::DebuggerState,
@@ -419,6 +421,10 @@ impl Session {
             writer,
             audit: VecDeque::new(),
             execute: permissions.execute,
+            grant: crate::Permissions {
+                write: true,
+                execute: true,
+            },
             playtest: Default::default(),
             ai: Default::default(),
             debugger: Default::default(),
@@ -433,10 +439,17 @@ impl Session {
         })
     }
     pub fn executable(&self) -> bool {
-        self.execute
+        self.execute && self.grant.execute
     }
     pub fn writable(&self) -> bool {
-        self.writer.is_some()
+        self.writer.is_some() && self.grant.write
+    }
+    pub(crate) fn set_grant(&mut self, grant: crate::Permissions) {
+        self.grant = grant;
+    }
+    /// The open map, project-relative and `/`-separated.
+    pub(crate) fn scene_path(&self) -> String {
+        self.relative.to_string_lossy().replace('\\', "/")
     }
     /// The open map's crash-recovery copy as `scene_recover` would judge it: `null` when there is
     /// none, else its project path, whether it is offered and, when it is not, the refusal
@@ -572,7 +585,7 @@ impl Session {
         self.audit = audit;
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
-        if matches!(access, Access::Execute) && !self.execute {
+        if matches!(access, Access::Execute) && !self.executable() {
             return Err(failure(
                 "permission_denied",
                 "Test execution is disabled",
@@ -816,7 +829,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.execute,"actor":self.actor,"recovery":self.recovery()}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery()}),
                 )
             }
             "scene_properties" => {
