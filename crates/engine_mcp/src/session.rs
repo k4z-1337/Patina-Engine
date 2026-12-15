@@ -1099,6 +1099,7 @@ impl Session {
                 );
                 let plan = engine_sprite::project::export::preflight_export(
                     &self.root,
+                    Some(&self.scene_folder()),
                     &self.doc,
                     &self.registry,
                     &self.prefabs,
@@ -1127,6 +1128,7 @@ impl Session {
             })?;
             let receipt = engine_sprite::project::export::export_scene(
                 &self.root,
+                Some(&self.scene_folder()),
                 &self.doc,
                 &self.registry,
                 &self.prefabs,

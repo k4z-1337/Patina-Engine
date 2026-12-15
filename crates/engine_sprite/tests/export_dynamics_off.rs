@@ -53,6 +53,7 @@ fn a_rigid_body_or_hinge_is_refused_by_export_built_without_the_dynamics_check()
         );
         let e = preflight_export(
             root.path(),
+            Some(""),
             &doc,
             &registry,
             &prefabs,

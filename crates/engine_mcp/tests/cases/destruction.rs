@@ -1355,6 +1355,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     );
     let receipt = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1365,6 +1366,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     assert_eq!(receipt, mcp, "Studio and MCP export the same game");
     let studio_plan = preflight_export(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1381,6 +1383,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     // A destructible scene in the plain player would stand unrun.
     let e = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1396,6 +1399,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     }
     let e = export_scene(
         root.path(),
+        Some(""),
         &plain,
         &studio.registry,
         &studio.prefabs,
@@ -1447,6 +1451,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
         for e in [
             export_scene(
                 root.path(),
+                Some(""),
                 &scene,
                 &studio.registry,
                 &studio.prefabs,
@@ -1456,6 +1461,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
             .unwrap_err(),
             preflight_export(
                 root.path(),
+                Some(""),
                 &scene,
                 &studio.registry,
                 &studio.prefabs,
@@ -1470,6 +1476,7 @@ fn a_destructible_scene_exports_with_the_destruction_player_from_studio_and_mcp_
     if let Some(desktop) = ExportTarget::host_desktop() {
         let e = export_scene(
             root.path(),
+            Some(""),
             &doc,
             &studio.registry,
             &studio.prefabs,
@@ -1589,6 +1596,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
     let studio = StudioState::new_with_sample();
     let receipt = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1599,6 +1607,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
     assert_eq!(receipt, mcp, "Studio and MCP export the same game");
     let studio_plan = preflight_export(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1689,6 +1698,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
         for e in [
             export_scene(
                 root.path(),
+                Some(""),
                 &scene,
                 &studio.registry,
                 &studio.prefabs,
@@ -1698,6 +1708,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
             .unwrap_err(),
             preflight_export(
                 root.path(),
+                Some(""),
                 &scene,
                 &studio.registry,
                 &studio.prefabs,
@@ -1712,6 +1723,7 @@ fn a_cooked_structure_file_travels_with_the_export_from_studio_and_mcp_alike() {
     // The plain player would stand it unrun.
     let e = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1832,6 +1844,7 @@ fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike(
     let studio = StudioState::new_with_sample();
     let receipt = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1842,6 +1855,7 @@ fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike(
     assert_eq!(receipt, mcp, "Studio and MCP export the same game");
     let studio_plan = preflight_export(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -1865,6 +1879,7 @@ fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike(
         for e in [
             export_scene(
                 root.path(),
+                Some(""),
                 &doc,
                 &studio.registry,
                 &studio.prefabs,
@@ -1874,6 +1889,7 @@ fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike(
             .unwrap_err(),
             preflight_export(
                 root.path(),
+                Some(""),
                 &doc,
                 &studio.registry,
                 &studio.prefabs,

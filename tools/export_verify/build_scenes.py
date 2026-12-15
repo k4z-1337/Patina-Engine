@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|starter|lit|material|wall|cooked|scripthit|cues|yard|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|material|wall|cooked|scripthit|cues|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
          wall down column 9 (tools/export_verify/painted.mjs).
+tileset: a 26 x 16 Ground from (-2, -2) drawn from its own 64 x 32 tileset tiles/props.png
+         (cell 1 red, cell 2 blue): red, with blue at (0, 0). Decor paints starter meadow grass
+         (tile 1) at (1, 0), which Studio draws above Ground (tools/export_verify/tileset.mjs).
 starter: 26 x 16 meadow from (-2, -2) with a dirt path on row 6, a Collision wall down column 8,
          a player spawn at (64, 96), an oak at (64, 224), a villager and the guide
          (tools/export_verify/starter.mjs).
@@ -50,6 +53,8 @@ MORTAR = (214, 204, 180)
 ROCK = (92, 88, 84)
 PLASTER = (214, 186, 120)
 TIMBER = (96, 58, 34)
+TILE_RED = (200, 40, 40)
+TILE_BLUE = (40, 60, 200)
 
 
 def write_png(path, rows):
@@ -166,6 +171,14 @@ if kind == "painted":
     edits += [paint("Ground", x, y, 3 if y == 3 else 1) for y in range(6) for x in range(10)]
     edits += [paint("Collision", 9, y, 8) for y in range(6)]
     edits += [paint("Decor", x, 1, 2) for x in range(2, 5)]
+elif kind == "tileset":
+    os.makedirs(os.path.join(root, "tiles"), exist_ok=True)
+    write_png(os.path.join(root, "tiles/props.png"),
+              [[TILE_RED] * 32 + [TILE_BLUE] * 32 for _ in range(32)])
+    edits += [{"op": "layer.tileset.set", "layer": "Ground", "path": "tiles/props.png"}]
+    edits += [paint("Ground", x, y, 2 if (x, y) == (0, 0) else 1)
+              for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [paint("Decor", 1, 0, 1)]
 elif kind == "lit":
     edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
     edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),

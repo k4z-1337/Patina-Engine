@@ -9188,6 +9188,27 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The same CI run's macOS Native job still fails `repro_s45_bug6_..._at_100km` on Metal (item 222), left for the renderer goal. Its Windows and Linux jobs passed, so item 234's fix holds on Windows.
     - README verified unaffected.
 
+247. **Goal 3, export/Studio parity, slice X1: a painted layer with its own tileset exports.** Export refused any painted layer with a `tileset_rel_path` ("export does not carry yet"), though Studio draws one and Set tileset (`layer.tileset.set`) makes one from either host.
+    - **How Studio draws it** (`viewport_gpu.rs`): one image pixel per grid pixel; tile `n` is cell `n - 1` along the image's rows of `tile_size` cells; a tile outside the image is skipped. Layers are drawn Ground, then Decor, then the rest in document order, whichever art they use.
+    - **Shared, `engine_tilemap::starter`:**
+      - `draws_with_own_tileset` picks the layers, as `draws_with_starter_art` picks the others.
+      - `own_tileset_project` builds them as one LDtk project for a map with atlas scale 1. The starter map has its own scale, and `TilemapConfig::atlas_scale` is per map, so this is a second map. A tile outside its image, an image smaller than one tile, or an unknown size is an error naming the layer, the cell and the image's size in tiles, not a skipped tile.
+      - `in_studio_order` sets each layer's `z_bias` so both maps stack in Studio's order: key `4 × rank + sublayer`, with the map's draw index taken back off. Without it, the two maps' layers tie, and the tie-break drew a custom Ground over starter Decor.
+      - `starter_config` and `own_tileset_tilemap` wrap them for players.
+      - `engine::streaming`'s painted path was not reused: it builds one map with one atlas scale and no Studio order, which is the problem above.
+    - **Export** (`engine_sprite::project::export`): `preflight_export`, `export_scene` and `export_web` take `scene_folder: Option<&str>`, the project-relative folder of the map's file, because tileset paths are relative to it. Each drawn tileset is resolved inside the project (`resolve_rel`), read under the asset cap, checked as a PNG, verified and carried like other assets. The game's scene names it by its project path, and a tileset the game does not draw is not named. `None` (a map outside the project) refuses a scene that draws one.
+    - **Hosts:** MCP passes its `scene_folder()`. Studio's Export window passes the new `StudioState::scene_folder()`, which Set tileset's own check now shares.
+    - **Player** (`authored_scene`): loads each tileset image, then, once all have loaded, builds the map in a render-only Update system (`spawn_own_tilesets`). The starter map is built with `starter_config`, so both stack in Studio's order. Nothing is fed back into simulation.
+    - **Proof:**
+      - Unit tests (3) in `engine_tilemap::starter`: cells and positions as Studio draws them; refusals; both maps in Studio's order with a layer the document lists first.
+      - `tileset_export` (3, stdio): MCP's export carries `tiles/props.png` for Decor's `../tiles/props.png`, and its scene names it so. Studio's export from the map's folder gives the same directory. A tile outside the image, and a missing image, are refused by preflight and export in both hosts, with nothing written.
+      - Studio's own Export window test (`the_window_exports_a_layer_drawn_from_its_own_tileset`).
+      - `meadowbrook.rs`'s old refusal check now expects the missing image to be named.
+      - Browser: new `build_scenes.py tileset` scene and `tools/export_verify/tileset.mjs`. Ground is drawn from its own two-colour tileset and Decor paints starter grass over it. Locally, on WebGPU (SwiftShader, `PATINA_SOFTWARE_GPU=1`; xvfb Chromium here has no hardware adapter) and fallback WebGL2 (ANGLE SwiftShader), all 1,024 pixels of the blue cell, a red cell and the grass-over-Ground cell match. Natively the exported game reports `tilemaps=2`. Both run in Browser 2D CI's `authored_scene` job, WebGPU headed.
+      - Mutations: the game's ordering removed made the browser check fail (`tileset-grass-over-ground`); the export's path rewrite removed, and the Export window's folder removed, each failed a Rust test.
+    - Remains: Studio skips a tile outside its image, and export refuses it; validation does not report it yet.
+    - README updated: export carries painted layers drawn from the starter art or their own tileset image. `docs/sprite-import.md` and `tools/export_verify/README.md` say so.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9221,7 +9242,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Remains, named in item 244: a byte-baseline save check with Reload, unsetting a field, and keeping a trashed dirty prefab's edits in Undo File Action.
    - Set tileset, fill, group move and group delete were done under Goal 1 (items 198–201), and the destructive tier too (item 194).
    - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
-3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason.
+3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **In progress.**
+   - Custom tileset layers export (item 247), drawn and stacked as Studio draws them. Next: script camera cues.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.

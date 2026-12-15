@@ -149,6 +149,7 @@ fn a_scene_with_tween_clips_exports_from_studio_and_mcp_alike() {
     );
     let receipt = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -171,6 +172,7 @@ fn a_scene_with_tween_clips_exports_from_studio_and_mcp_alike() {
     for e in [
         export_scene(
             root.path(),
+            Some(""),
             &doc,
             &studio.registry,
             &studio.prefabs,
@@ -180,6 +182,7 @@ fn a_scene_with_tween_clips_exports_from_studio_and_mcp_alike() {
         .unwrap_err(),
         preflight_export(
             root.path(),
+            Some(""),
             &doc,
             &studio.registry,
             &studio.prefabs,

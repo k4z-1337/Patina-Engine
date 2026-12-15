@@ -479,12 +479,21 @@ fn check_player(target: ExportTarget, template: &Path, needs: Needs) -> Result<(
 /// Publish an immutable web export. Delegates to [`export_scene`] with [`ExportTarget::Web`].
 pub fn export_web(
     root: &Path,
+    scene_folder: Option<&str>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     template: &Path,
 ) -> Result<Value, String> {
-    export_scene(root, doc, registry, prefabs, ExportTarget::Web, template)
+    export_scene(
+        root,
+        scene_folder,
+        doc,
+        registry,
+        prefabs,
+        ExportTarget::Web,
+        template,
+    )
 }
 
 fn project_title(root: &Path, fallback: &str) -> String {
@@ -612,26 +621,65 @@ struct Prepared {
 }
 
 /// Validate `doc` for export and collect its files: every check [`export_scene`] makes before
-/// it writes, shared with [`preflight_export`].
+/// it writes, shared with [`preflight_export`]. `scene_folder` is the project-relative folder of
+/// the scene's file (`""` at the project root), which its layers' tileset paths are relative to,
+/// or `None` when the file is not in the project.
 fn prepare(
     root: &Path,
+    scene_folder: Option<&str>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<Prepared, String> {
     let root = root.to_owned();
     let mut artwork: u64 = 0;
-    // Painted tile layers draw with Studio's starter art, which the export carries.
-    if let Some(layer) = doc
+    let mut source_paths = BTreeSet::new();
+    let mut verified = BTreeMap::new();
+    // A layer with its own tileset is drawn from that image, as Studio draws it: the export
+    // carries the image under its project path, and the game's scene names it so.
+    let mut tilesets = BTreeMap::new();
+    let mut image_px = BTreeMap::new();
+    for layer in doc
         .tile_layers
         .iter()
-        .find(|l| l.tileset_rel_path.is_some() && l.chunks.values().flatten().any(|v| *v != 0))
+        .filter(|l| engine_tilemap::starter::draws_with_own_tileset(l))
     {
-        return Err(format!(
-            "Layer {} paints tiles from its own tileset image, which export does not carry yet. Paint it with the starter palette, or import the tileset as an Aseprite tilemap.",
-            layer.name
-        ));
+        let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
+        let folder = scene_folder.ok_or_else(|| {
+            format!(
+                "Layer {}: tileset {rel} is relative to the map's folder, which is not in the project. Save the map inside the project folder.",
+                layer.name
+            )
+        })?;
+        let path = engine_scene::project_path::resolve_rel(folder, rel)
+            .map_err(|e| format!("Layer {}: tileset {rel}: {e}", layer.name))?;
+        let max = usize::try_from(MAX_ASSET_FILE_BYTES)
+            .map_err(|_| "asset size cap exceeds platform address space".to_owned())?;
+        let bytes = files::read(&root, &path, max)
+            .map_err(|e| format!("Layer {}: tileset {path}: {e}", layer.name))?;
+        let png = engine_assets::validate_png_chunk_framing(&bytes).map_err(|e| {
+            format!(
+                "Layer {}: tileset {path} is not a PNG image: {e}",
+                layer.name
+            )
+        })?;
+        image_px.insert(layer.name.clone(), glam::UVec2::new(png.width, png.height));
+        let digest = sha256_hex(&bytes);
+        if verified
+            .insert(path.clone(), digest.clone())
+            .is_some_and(|old| old != digest)
+        {
+            return Err(format!("{path} changed during export; retry"));
+        }
+        if source_paths.insert(path.clone()) {
+            artwork += 1;
+        }
+        tilesets.insert(layer.name.clone(), path);
     }
+    // Every painted tile must be a cell of its image, or the game would draw what Studio skips.
+    engine_tilemap::starter::own_tileset_project(doc, &image_px)?;
+    // Painted tile layers without their own tileset draw with Studio's starter art, which the
+    // export carries.
     let starter_tiles = engine_tilemap::starter::starter_project(doc)?;
     let mut uses_starter_art = starter_tiles.is_some();
     if starter_tiles.is_some() {
@@ -643,9 +691,9 @@ fn prepare(
     flattened.extra.clear();
     for layer in &mut flattened.tile_layers {
         layer.extra.clear();
+        // A tileset the game does not draw is not carried, so the game's scene does not name it.
+        layer.tileset_rel_path = tilesets.get(&layer.name).cloned();
     }
-    let mut source_paths = BTreeSet::new();
-    let mut verified = BTreeMap::new();
     let mut checked = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     let mut materials = BTreeSet::new();
@@ -1281,9 +1329,13 @@ pub fn read_script(root: &Path, asset: &str) -> Result<String, String> {
 /// Check that `doc` exports for `target` and report what the export would hold, without
 /// writing anything. Runs every check [`export_scene`] runs on the scene and its files.
 /// `template` is the player [`template_for`] found, or why it found none; a missing player
-/// is reported in the plan instead of failing it.
+/// is reported in the plan instead of failing it. `scene_folder` is the project-relative folder of
+/// the scene's file (`""` at the project root), which its layers' tileset paths are relative to,
+/// or `None` when the file is not in the project; a scene drawing a layer from its own tileset
+/// then does not export.
 pub fn preflight_export(
     root: &Path,
+    scene_folder: Option<&str>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -1294,7 +1346,7 @@ pub fn preflight_export(
         return Err(reason.into());
     }
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    let prepared = prepare(&root, doc, registry, prefabs)?;
+    let prepared = prepare(&root, scene_folder, doc, registry, prefabs)?;
     let too_big = || "export exceeds 768 MiB".to_owned();
     let mut bytes = u64::try_from(prepared.payload.len()).map_err(|_| too_big())?;
     // Judged as the export's copy reads each one (`files::read` at `MAX_ASSET_FILE_BYTES`), so
@@ -1363,9 +1415,11 @@ pub fn preflight_export(
 
 /// Publish an immutable standalone game export for `target`.
 /// A repeat with the same player and scene reuses the verified directory, while changed
-/// or user-added files in previous exports are never overwritten.
+/// or user-added files in previous exports are never overwritten. `scene_folder` is as for
+/// [`preflight_export`].
 pub fn export_scene(
     root: &Path,
+    scene_folder: Option<&str>,
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
@@ -1386,7 +1440,7 @@ pub fn export_scene(
         payload,
         needs,
         ..
-    } = prepare(&root, doc, registry, prefabs)?;
+    } = prepare(&root, scene_folder, doc, registry, prefabs)?;
     check_player(target, &template, needs)?;
     let path = root.join("exports");
     if path.try_exists().map_err(|e| e.to_string())? {

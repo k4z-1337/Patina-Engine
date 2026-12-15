@@ -4,7 +4,8 @@
 //! draws plain tiles on the grid and blends dirt paths and tall grass with 4-corner Wang tiles
 //! on a second grid offset by half a tile. [`starter_project`] builds the same layers as an
 //! LDtk project over the starter atlas ([`engine_scene::starter`]), so a game draws what Studio
-//! shows. Layers with their own tileset image are not drawn here.
+//! shows. Layers with their own tileset image are drawn by [`own_tileset_project`] instead, and
+//! [`in_studio_order`] stacks both maps' layers as Studio's viewport does.
 #![forbid(unsafe_code)]
 
 use crate::{
@@ -19,6 +20,7 @@ use engine_scene::starter::{
 };
 use engine_scene::{SceneDocument, SceneLayerKind, TileLayerDoc};
 use glam::{IVec2, UVec2};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Tileset uid of the starter atlas in a [`starter_project`].
@@ -280,6 +282,280 @@ fn wang(
     }
 }
 
+/// Whether `layer` is drawn from its own tileset image (`tileset_rel_path`), as Studio's viewport
+/// draws it: a visible, painted tile layer. IntGrid layers and `Collision` are gameplay data.
+#[must_use]
+pub fn draws_with_own_tileset(layer: &TileLayerDoc) -> bool {
+    layer.visible
+        && layer.kind != SceneLayerKind::IntGrid
+        && layer.name != "Collision"
+        && layer.tileset_rel_path.is_some()
+        && layer.chunks.values().flatten().any(|&v| v != 0)
+}
+
+/// The tileset uid of the `i`th layer (in document order) of an [`own_tileset_project`].
+///
+/// # Errors
+/// More layers than a uid can count.
+pub fn own_tileset_uid(i: usize) -> Result<i64, String> {
+    i64::try_from(i)
+        .ok()
+        .and_then(|i| i.checked_add(1))
+        .ok_or_else(|| "too many tile layers".to_owned())
+}
+
+/// The layers [`draws_with_own_tileset`] picks, drawn as Studio's viewport draws them, as one LDtk
+/// project for a map with an atlas scale of 1. The `i`th of them (in document order) uses tileset
+/// [`own_tileset_uid`]`(i)`, whose image is the layer's `tileset_rel_path` and
+/// `image_px[layer name]` pixels in size. Tile `n` is cell `n - 1` of that image, counted along
+/// rows of `tile_size` px cells, one image pixel to a grid pixel. `None` when no layer has its
+/// own tileset.
+///
+/// # Errors
+/// A layer without its image size, an image smaller than one tile, a tile outside its image, or a
+/// layer over [`MAX_STARTER_CELLS`].
+pub fn own_tileset_project(
+    doc: &SceneDocument,
+    image_px: &BTreeMap<String, UVec2>,
+) -> Result<Option<LdtkProject>, String> {
+    let grid = doc.tile_size;
+    let tile_size = i32::try_from(grid).map_err(|_| "tile size out of range")?;
+    if grid == 0 {
+        return Err("tile size out of range".into());
+    }
+    let mut layers = Vec::new();
+    let mut layer_defs = Vec::new();
+    let mut tilesets = Vec::new();
+    let (mut map_min, mut map_max) = (IVec2::MAX, IVec2::MIN);
+    for (i, layer) in doc
+        .tile_layers
+        .iter()
+        .filter(|l| draws_with_own_tileset(l))
+        .enumerate()
+    {
+        let uid = own_tileset_uid(i)?;
+        let path = layer.tileset_rel_path.clone().unwrap_or_default();
+        let size = *image_px.get(&layer.name).ok_or_else(|| {
+            format!(
+                "Layer {}: the size of tileset {path} is not known.",
+                layer.name
+            )
+        })?;
+        let cells = size / grid;
+        if cells.min_element() == 0 {
+            return Err(format!(
+                "Layer {}: tileset {path} ({} x {} px) is smaller than one {grid} px tile.",
+                layer.name, size.x, size.y
+            ));
+        }
+        let Some((min, max)) = layer.painted_tile_bounds() else {
+            continue;
+        };
+        let span = (max - min + IVec2::ONE).max(IVec2::ZERO).as_i64vec2();
+        if u64::try_from(span.x.saturating_mul(span.y)).unwrap_or(u64::MAX) > MAX_STARTER_CELLS {
+            return Err(format!(
+                "Layer {} spans more than {MAX_STARTER_CELLS} cells; paint a smaller map.",
+                layer.name
+            ));
+        }
+        map_min = map_min.min(min);
+        map_max = map_max.max(max);
+        let count = u64::from(cells.x) * u64::from(cells.y);
+        let mut tiles = Vec::new();
+        for y in min.y..=max.y {
+            for x in min.x..=max.x {
+                let value = layer.get_tile(IVec2::new(x, y));
+                if value <= 0 {
+                    continue;
+                }
+                let id = u32::try_from(value - 1).map_err(|_| "tile id out of range")?;
+                if u64::from(id) >= count {
+                    return Err(format!(
+                        "Layer {} paints tile {value} at ({x}, {y}), outside its tileset {path} of {} x {} tiles. Paint a tile from 1 to {count}.",
+                        layer.name, cells.x, cells.y
+                    ));
+                }
+                let Some(px) = IVec2::new(x, y).checked_mul(IVec2::splat(tile_size)) else {
+                    return Err(format!(
+                        "Layer {} paints outside world coordinates.",
+                        layer.name
+                    ));
+                };
+                tiles.push(TileInstance {
+                    px,
+                    src: UVec2::new(id % cells.x, id / cells.x) * grid,
+                    flip_x: false,
+                    flip_y: false,
+                    tile_id: value - 1,
+                    alpha: 1.0,
+                });
+            }
+        }
+        let offset = IVec2::from(layer.px_offset);
+        layer_defs.push(LayerDef {
+            uid,
+            identifier: layer.name.clone(),
+            grid_size: grid,
+            int_grid_values: vec![],
+        });
+        layers.push(Layer {
+            identifier: layer.name.clone(),
+            iid: format!("own-tileset-{uid}"),
+            layer_def_uid: uid,
+            kind: LayerKind::Tiles,
+            grid_size: grid,
+            size_cells: (max - min + IVec2::ONE).max(IVec2::ONE).as_uvec2(),
+            px_total_offset: offset,
+            opacity: 1.0,
+            visible: true,
+            tileset_uid: Some(uid),
+            tileset_rel_path: Some(path.clone()),
+            tiles,
+            int_grid: vec![],
+            entities: vec![],
+            origin: offset.as_vec2(),
+        });
+        tilesets.push(Tileset {
+            uid,
+            identifier: layer.name.clone(),
+            rel_path: Some(path),
+            tile_grid_size: grid,
+            spacing: 0,
+            padding: 0,
+            px_size: size,
+            columns: cells.x,
+            custom_data: Default::default(),
+            enum_tags: Default::default(),
+            tags: vec![],
+        });
+    }
+    if layers.is_empty() {
+        return Ok(None);
+    }
+    // LDtk lists the top layer first.
+    layers.reverse();
+    let size_cells = (map_max - map_min + IVec2::ONE).max(IVec2::ONE).as_uvec2();
+    Ok(Some(LdtkProject {
+        json_version: "Patina own tilesets".into(),
+        base_dir: String::new(),
+        worlds: vec![LdtkWorld {
+            identifier: doc.name.clone(),
+            iid: "own-tilesets".into(),
+            levels: vec![Level {
+                identifier: doc.name.clone(),
+                iid: "own-tilesets".into(),
+                uid: 0,
+                world_position: IVec2::ZERO,
+                world_depth: 0,
+                size: size_cells * grid,
+                bg_color: None,
+                layers,
+                fields: vec![],
+                external_rel_path: None,
+            }],
+        }],
+        tilesets,
+        layer_defs,
+    }))
+}
+
+/// Where Studio's viewport draws tile layer `name` of `doc`: `Ground`, then `Decor`, then the
+/// other layers in document order.
+fn studio_rank(doc: &SceneDocument, name: &str) -> Option<usize> {
+    match name {
+        "Ground" => Some(0),
+        "Decor" => Some(1),
+        _ => doc
+            .tile_layers
+            .iter()
+            .position(|l| l.name == name)
+            .and_then(|i| i.checked_add(2)),
+    }
+}
+
+/// `config` with the layers of `project` (a [`starter_project`] or an [`own_tileset_project`] of
+/// `doc`) drawn in the order Studio's viewport draws `doc`'s layers, whichever of the two maps a
+/// layer is in. A starter layer's blended sublayer (`Ground paths`, `Decor grass`) keeps its place
+/// within its layer.
+///
+/// # Errors
+/// A layer `doc` does not name, or more layers than a sort key can order.
+pub fn in_studio_order(
+    doc: &SceneDocument,
+    project: &LdtkProject,
+    mut config: TilemapConfig,
+) -> Result<TilemapConfig, String> {
+    for level in project.levels() {
+        let count = level.layers.len();
+        for (i, layer) in level.layers.iter().enumerate() {
+            let draw_index = count - 1 - i;
+            let id = layer.identifier.as_str();
+            let (name, sub) = if doc.layer(id).is_some() {
+                (id, usize::from(id == "Decor"))
+            } else if let Some(name) = id.strip_suffix(" paths") {
+                (name, 1)
+            } else if let Some(name) = id.strip_suffix(" grass") {
+                (name, 0)
+            } else {
+                (id, 0)
+            };
+            let rank = studio_rank(doc, name)
+                .filter(|_| doc.layer(name).is_some())
+                .ok_or_else(|| format!("Tile layer {id} is not a layer of scene {}.", doc.name))?;
+            // Flat layers add their draw index to the bias, so take it back off.
+            let key = rank
+                .checked_mul(4)
+                .and_then(|k| k.checked_add(sub))
+                .and_then(|k| i16::try_from(k).ok())
+                .and_then(|k| k.checked_sub(i16::try_from(draw_index).ok()?))
+                .ok_or_else(|| format!("Scene {} has too many tile layers to order.", doc.name))?;
+            let settings = config.layer_settings(id).clone().with_z_bias(key);
+            config.layers.insert(id.to_owned(), settings);
+        }
+    }
+    Ok(config)
+}
+
+/// The settings a [`starter_project`] of `doc` is drawn with: the starter atlas scale for its grid,
+/// and its layers in Studio's order ([`in_studio_order`]).
+///
+/// # Errors
+/// As [`starter_atlas_scale`] and [`in_studio_order`].
+pub fn starter_config(doc: &SceneDocument, project: &LdtkProject) -> Result<TilemapConfig, String> {
+    let scale = starter_atlas_scale(doc.tile_size)?;
+    in_studio_order(
+        doc,
+        project,
+        TilemapConfig::default().with_atlas_scale(scale),
+    )
+}
+
+/// An [`own_tileset_project`] of `doc` as a map, its layers in Studio's order, each bound to
+/// `images[layer name]`.
+///
+/// # Errors
+/// As [`in_studio_order`], or a layer without its image.
+pub fn own_tileset_tilemap(
+    doc: &SceneDocument,
+    project: LdtkProject,
+    images: &BTreeMap<String, Handle<ImageAsset>>,
+) -> Result<Tilemap, String> {
+    let config = in_studio_order(doc, &project, TilemapConfig::default())?;
+    let mut map = Tilemap::new(Arc::new(project), config);
+    for (i, layer) in doc
+        .tile_layers
+        .iter()
+        .filter(|l| draws_with_own_tileset(l))
+        .enumerate()
+    {
+        let image = images
+            .get(&layer.name)
+            .ok_or_else(|| format!("Layer {}: its tileset image is not loaded.", layer.name))?;
+        map.set_tileset_image(own_tileset_uid(i)?, image.clone());
+    }
+    Ok(map)
+}
+
 /// Bind a [`starter_project`] to the starter atlas image.
 #[must_use]
 pub fn starter_tilemap(project: LdtkProject, atlas: Handle<ImageAsset>, tile_size: u32) -> Tilemap {
@@ -383,6 +659,113 @@ mod tests {
         assert_eq!(layer(&project, "Ground").tiles.len(), painted("Ground"));
         assert!(!layer(&project, "Ground paths").tiles.is_empty());
         assert!(names.contains(&"Decor grass") || names.contains(&"Decor"));
+    }
+
+    /// A scene painting starter Ground, an own-tileset Decor and a starter `Flowers` layer that
+    /// the document lists before Ground.
+    fn mixed() -> SceneDocument {
+        let mut doc = SceneDocument::new_template("Mixed", 16);
+        let mut flowers = TileLayerDoc::new("Flowers", 0.0);
+        flowers.set_tile(IVec2::new(0, 0), 4).unwrap();
+        doc.tile_layers.insert(0, flowers);
+        let ground = doc.layer_mut("Ground").unwrap();
+        for x in 0..3 {
+            ground.set_tile(IVec2::new(x, 0), 3).unwrap();
+            ground.set_tile(IVec2::new(x, 1), 1).unwrap();
+        }
+        let decor = doc.layer_mut("Decor").unwrap();
+        decor.tileset_rel_path = Some("../tiles/props.png".into());
+        decor.set_tile(IVec2::new(1, 0), 1).unwrap();
+        decor.set_tile(IVec2::new(2, 1), 6).unwrap();
+        doc
+    }
+
+    fn sizes(px: UVec2) -> BTreeMap<String, UVec2> {
+        BTreeMap::from([("Decor".to_owned(), px)])
+    }
+
+    #[test]
+    fn an_own_tileset_layer_draws_cells_of_its_image_as_studio_does() {
+        let doc = mixed();
+        assert!(!draws_with_starter_art(doc.layer("Decor").unwrap()));
+        assert!(draws_with_own_tileset(doc.layer("Decor").unwrap()));
+        // 48 x 32 px: 3 x 2 cells of 16 px; tile 6 is the last cell.
+        let project = own_tileset_project(&doc, &sizes(UVec2::new(48, 32)))
+            .unwrap()
+            .unwrap();
+        let decor = layer(&project, "Decor");
+        assert_eq!(decor.tileset_uid, Some(own_tileset_uid(0).unwrap()));
+        let tiles: Vec<_> = decor.tiles.iter().map(|t| (t.px, t.src)).collect();
+        assert_eq!(
+            tiles,
+            [
+                (IVec2::new(16, 0), UVec2::new(0, 0)),
+                (IVec2::new(32, 16), UVec2::new(32, 16)),
+            ]
+        );
+        assert_eq!(
+            project.tilesets[0].rel_path.as_deref(),
+            Some("../tiles/props.png")
+        );
+        assert_eq!(project.tilesets[0].columns, 3);
+        // The starter map leaves Decor out and keeps its other layers.
+        let starter = starter_project(&doc).unwrap().unwrap();
+        let names: Vec<_> = starter.worlds[0].levels[0]
+            .layers
+            .iter()
+            .map(|l| l.identifier.as_str())
+            .collect();
+        assert!(!names.iter().any(|n| n.starts_with("Decor")), "{names:?}");
+        assert!(names.contains(&"Flowers") && names.contains(&"Ground"));
+    }
+
+    #[test]
+    fn a_tile_outside_its_tileset_and_a_missing_size_are_refused() {
+        let doc = mixed();
+        let small = own_tileset_project(&doc, &sizes(UVec2::new(32, 32))).unwrap_err();
+        assert!(
+            small.contains("tile 6 at (2, 1)") && small.contains("2 x 2 tiles"),
+            "{small}"
+        );
+        let tiny = own_tileset_project(&doc, &sizes(UVec2::new(8, 64))).unwrap_err();
+        assert!(tiny.contains("smaller than one 16 px tile"), "{tiny}");
+        let unknown = own_tileset_project(&doc, &BTreeMap::new()).unwrap_err();
+        assert!(unknown.contains("not known"), "{unknown}");
+        let plain = SceneDocument::new_template("Plain", 16);
+        assert!(
+            own_tileset_project(&plain, &BTreeMap::new())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn both_maps_stack_their_layers_in_studio_s_order() {
+        let doc = mixed();
+        let starter = starter_project(&doc).unwrap().unwrap();
+        let own = own_tileset_project(&doc, &sizes(UVec2::new(48, 32)))
+            .unwrap()
+            .unwrap();
+        let mut keys = Vec::new();
+        for project in [&starter, &own] {
+            let config = in_studio_order(&doc, project, TilemapConfig::default()).unwrap();
+            let level = &project.worlds[0].levels[0];
+            let count = level.layers.len();
+            for (i, l) in level.layers.iter().enumerate() {
+                let draw_index = u32::try_from(count - 1 - i).unwrap();
+                let key = config
+                    .layer_settings(&l.identifier)
+                    .sort_key(0.0, draw_index);
+                keys.push((key, l.identifier.clone()));
+            }
+        }
+        keys.sort();
+        let order: Vec<_> = keys.iter().map(|(_, n)| n.as_str()).collect();
+        // Studio draws Ground (plain, then paths), Decor, then the other layers in document
+        // order, though the document lists Flowers first.
+        assert_eq!(order, ["Ground", "Ground paths", "Decor", "Flowers"]);
+        let unknown = SceneDocument::new_template("Other", 16);
+        assert!(in_studio_order(&unknown, &starter, TilemapConfig::default()).is_err());
     }
 
     #[test]

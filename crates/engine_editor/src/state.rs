@@ -2852,6 +2852,15 @@ impl StudioState {
         )
     }
 
+    /// The project-relative folder of the open map's file (`""` at the project root), which its
+    /// layers' tileset paths are relative to; `None` without a project or for a map outside it.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn scene_folder(&self) -> Option<String> {
+        let root = self.files.project_root.as_ref()?;
+        let rel = self.scene_path.parent()?.strip_prefix(root).ok()?;
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+
     /// Bind the active visual layer to an atlas relative to the saved scene.
     pub fn set_layer_tileset(&mut self, path: &str) -> Result<(), SceneSdkError> {
         self.guard_not_playing("Set tileset")?;
@@ -2872,15 +2881,8 @@ impl StudioState {
         // Relative to the scene's folder; it may climb to the project folder, not past it.
         #[cfg(not(target_family = "wasm"))]
         if !path.is_empty()
-            && let Some(root) = self.files.project_root.clone()
-            && let Some(base) = self
-                .scene_path
-                .parent()
-                .and_then(|dir| dir.strip_prefix(&root).ok())
-            && let Err(reason) = engine_scene::project_path::resolve_rel(
-                &base.to_string_lossy().replace('\\', "/"),
-                &path,
-            )
+            && let Some(base) = self.scene_folder()
+            && let Err(reason) = engine_scene::project_path::resolve_rel(&base, &path)
         {
             return Err(SceneSdkError::ValidationFailed {
                 component: name,

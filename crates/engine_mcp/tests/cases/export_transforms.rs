@@ -49,6 +49,29 @@ pub(super) fn studio_export(root: &Path) -> Result<Value, String> {
     let s = studio(root);
     export_scene(
         root,
+        Some(""),
+        &s.doc,
+        &s.registry,
+        &s.prefabs,
+        ExportTarget::Web,
+        web,
+    )
+}
+
+/// Studio's real export of its open scene from the map's own folder, as its Export window runs
+/// it (`StudioState::scene_folder`), with a stand-in player.
+pub(super) fn studio_export_in_folder(root: &Path) -> Result<Value, String> {
+    let players = tempfile::tempdir().unwrap();
+    let env = stub_players(players.path());
+    let web = &env
+        .iter()
+        .find(|(k, _)| *k == "PATINA_WEB_PLAYER")
+        .unwrap()
+        .1;
+    let s = studio(root);
+    export_scene(
+        root,
+        s.scene_folder().as_deref(),
         &s.doc,
         &s.registry,
         &s.prefabs,

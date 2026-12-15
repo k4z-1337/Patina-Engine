@@ -514,6 +514,8 @@ mod sound_loop;
 mod sound_sidecars;
 #[path = "cases/structure_files.rs"]
 mod structure_files;
+#[path = "cases/tileset_export.rs"]
+mod tileset_export;
 #[path = "cases/uncompilable_script.rs"]
 mod uncompilable_script;
 #[path = "cases/unreadable_files.rs"]

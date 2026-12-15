@@ -15,6 +15,9 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
 
 - `painted` / `painted.mjs`: the painted meadow tile matches the starter atlas pixel for pixel,
   and tall grass is blended on the half-tile grid.
+- `tileset` / `tileset.mjs`: Decor drawn from its own tileset image (`tiles/props.png`, set with
+  `layer.tileset.set`) over the starter meadow. The export carries the image, its tiles are
+  that image's cells pixel for pixel, and Decor draws above Ground, as in Studio.
 - `starter` / `starter.mjs`: the player is drawn from the starter art at its spawn, walks with
   the arrow keys, stops at the Collision layer's wall, and the camera follows it.
 - `lit` / `lit.mjs`: the meadow next to an authored point light is brighter than the meadow

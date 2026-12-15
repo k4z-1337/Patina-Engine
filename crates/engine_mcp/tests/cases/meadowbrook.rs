@@ -164,7 +164,8 @@ fn painted_starter_tiles_export_with_the_starter_art() {
             .any(|l| l["name"] == "Collision" && !l["chunks"].as_object().unwrap().is_empty())
     );
 
-    // A layer painted from its own tileset image is refused with a way forward.
+    // A layer painted from its own tileset image exports that image; a missing one is refused,
+    // naming the layer and the file.
     drop(c);
     let mut doc = engine_scene::SceneDocument::new_template("Own tiles", 32);
     let ground = doc.layer_mut("Ground").unwrap();
@@ -181,7 +182,9 @@ fn painted_starter_tiles_export_with_the_starter_art() {
         false,
     );
     assert!(
-        refused.to_string().contains("own tileset image"),
+        refused["message"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("Layer Ground: tileset tiles/own.png: ")),
         "{refused}"
     );
 }

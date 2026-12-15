@@ -120,6 +120,11 @@ jobs:
             test "$(grep -c "PATINA_SCRIPT_NOT_PLAYED .* code=script.$code:" target/cues-native.txt)" = 1
           done
           ! grep -q "code=script.tween_failed" target/cues-native.txt
+          # A layer drawn from its own tileset: the starter map and the own-tileset map both stand.
+          PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-web tileset web > target/tileset-export-path.txt
+          native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-linux tileset linux)
+          "$native/tileset" --smoke-ticks 6 | tee target/tileset-native.txt
+          grep -q "PATINA_AUTHORED_SCENE_READY .*tilemaps=2" target/tileset-native.txt
       - name: Export the destructible wall, and break it natively
         if: matrix.example == 'authored_scene_destruction'
         run: |
@@ -187,6 +192,15 @@ jobs:
       - name: Verify an exported game playing and reporting script effects on fallback WebGL2
         if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.cuesgpu.outcome == 'success' || steps.cuesgpu.outcome == 'failure') }}
         run: node tools/export_verify/cues.mjs target/web-dist/authored_scene webgl2
+      - name: Verify an exported layer drawn from its own tileset on WebGPU
+        id: tilesetgpu
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/tileset.mjs "$(cat target/tileset-export-path.txt)" webgpu
+      - name: Verify an exported layer drawn from its own tileset on fallback WebGL2
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.tilesetgpu.outcome == 'success' || steps.tilesetgpu.outcome == 'failure') }}
+        run: node tools/export_verify/tileset.mjs "$(cat target/tileset-export-path.txt)" webgl2
       - name: Verify a script breaking the exported wall on WebGPU
         id: scripthitgpu
         if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' }}

@@ -157,6 +157,7 @@ fn load(world: &mut World, res: &mut Resources) {
                 })
                 .unwrap_or_default();
             let painted = PaintedTiles::from_doc(doc);
+            let own_tilesets = OwnTilesets::from_doc(doc);
             let scene_order: Vec<_> = doc
                 .entities
                 .keys()
@@ -175,6 +176,7 @@ fn load(world: &mut World, res: &mut Resources) {
             let uses_starter_art = manifest.files.contains_key(starter::STARTER_ATLAS_ASSET);
             assets.set_manifest(manifest);
             let atlas = uses_starter_art.then(|| assets.load_image(starter::STARTER_ATLAS_ASSET));
+            let own_tilesets = own_tilesets.map(|o| o.load(assets));
             let mut starter_player = None;
             let mut center = center;
             if let Some(atlas) = &atlas {
@@ -186,6 +188,9 @@ fn load(world: &mut World, res: &mut Resources) {
                     res.insert(StarterCamera { tile_size, bounds });
                     center = starter_camera_target(world, player, tile_size, bounds);
                 }
+            }
+            if let Some(own) = own_tilesets {
+                res.insert(own);
             }
             world.spawn((Camera2d::new(center),));
             // Point lights glow through the additive PostLights pass, on WebGPU and WebGL2 alike.
@@ -238,33 +243,111 @@ fn load(world: &mut World, res: &mut Resources) {
     }
     res.remove::<Loading>();
 }
+/// Painted tile layers drawn from their own tileset images, as Studio draws them, once those
+/// images have loaded: their size says where each tile is. Drawing only; never simulation.
+struct OwnTilesets {
+    /// The scene's tile layers (its entities left out).
+    layers: SceneDocument,
+    images: std::collections::BTreeMap<String, Handle<engine::assets::ImageAsset>>,
+}
+
+impl OwnTilesets {
+    fn from_doc(doc: &SceneDocument) -> Option<Self> {
+        if !doc
+            .tile_layers
+            .iter()
+            .any(tilemap::starter::draws_with_own_tileset)
+        {
+            return None;
+        }
+        let mut layers = doc.clone();
+        layers.entities.clear();
+        Some(Self {
+            layers,
+            images: std::collections::BTreeMap::new(),
+        })
+    }
+
+    fn load(mut self, assets: &mut AssetServer) -> Self {
+        for layer in &self.layers.tile_layers {
+            if tilemap::starter::draws_with_own_tileset(layer)
+                && let Some(path) = &layer.tileset_rel_path
+            {
+                self.images
+                    .insert(layer.name.clone(), assets.load_image(path));
+            }
+        }
+        self
+    }
+}
+
+/// Draws the [`OwnTilesets`] once every image has loaded, or says why it cannot.
+fn spawn_own_tilesets(world: &mut World, res: &mut Resources) {
+    let Some(own) = res.get::<OwnTilesets>() else {
+        return;
+    };
+    let Some(assets) = res.get::<AssetServer>() else {
+        return;
+    };
+    let mut sizes = std::collections::BTreeMap::new();
+    for (name, image) in &own.images {
+        match assets.state(image) {
+            engine::assets::AssetLoadState::Loading => return,
+            engine::assets::AssetLoadState::Loaded => {
+                if let Some(art) = assets.get(image) {
+                    sizes.insert(name.clone(), UVec2::new(art.width, art.height));
+                }
+            }
+            state => {
+                eprintln!("Could not load the tileset of layer {name}: {state:?}");
+            }
+        }
+    }
+    let drawn = tilemap::starter::own_tileset_project(&own.layers, &sizes).and_then(|project| {
+        project
+            .map(|p| tilemap::starter::own_tileset_tilemap(&own.layers, p, &own.images))
+            .transpose()
+    });
+    match drawn {
+        Ok(Some(map)) => {
+            world.spawn((map, Transform::default()));
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("Could not draw the painted tiles: {e}"),
+    }
+    res.remove::<OwnTilesets>();
+}
+
 /// Painted tile layers drawn with the starter art, and the Collision layer's solid cells.
 struct PaintedTiles {
-    project: Option<tilemap::LdtkProject>,
-    tile_size: u32,
+    project: Option<(tilemap::LdtkProject, tilemap::TilemapConfig)>,
     collision: Option<engine::physics2d::CollisionTiles>,
 }
 
 impl PaintedTiles {
     fn from_doc(doc: &SceneDocument) -> Self {
-        let project = tilemap::starter::starter_project(doc).unwrap_or_else(|e| {
-            eprintln!("Could not draw the painted tiles: {e}");
-            None
-        });
+        let project = tilemap::starter::starter_project(doc)
+            .and_then(|project| {
+                project
+                    .map(|p| tilemap::starter::starter_config(doc, &p).map(|config| (p, config)))
+                    .transpose()
+            })
+            .unwrap_or_else(|e| {
+                eprintln!("Could not draw the painted tiles: {e}");
+                None
+            });
         let collision = doc.layer("Collision").and_then(|layer| {
             doc.collision_tiles("Collision", |v| starter::collision_kind(layer, v))
                 .filter(|tiles| tiles.occupied_cells().next().is_some())
         });
-        Self {
-            project,
-            tile_size: doc.tile_size,
-            collision,
-        }
+        Self { project, collision }
     }
 
     fn spawn(self, world: &mut World, atlas: &Handle<engine::assets::ImageAsset>) {
-        if let Some(project) = self.project {
-            let map = tilemap::starter::starter_tilemap(project, atlas.clone(), self.tile_size);
+        if let Some((project, config)) = self.project {
+            // Layers in Studio's order, so an own-tileset map stacks between them as in Studio.
+            let mut map = tilemap::Tilemap::new(std::sync::Arc::new(project), config);
+            map.set_tileset_image(tilemap::starter::STARTER_TILESET_UID, atlas.clone());
             world.spawn((map, Transform::default()));
         }
         if let Some(tiles) = self.collision {
@@ -1163,6 +1246,7 @@ pub(crate) fn main() {
         .add_plugin(Physics2dPlugin)
         .add_system(Stage::Startup, begin)
         .add_system(Stage::Update, load)
+        .add_system(Stage::Update, spawn_own_tilesets)
         .add_system(Stage::Update, select_actor)
         .add_system(Stage::Update, follow_camera)
         .add_system(Stage::Update, talk)

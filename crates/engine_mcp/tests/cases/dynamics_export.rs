@@ -193,6 +193,7 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
     );
     let receipt = export_scene(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -203,6 +204,7 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
     assert_eq!(receipt, mcp, "Studio and MCP export the same game");
     let studio_plan = preflight_export(
         root.path(),
+        Some(""),
         &doc,
         &studio.registry,
         &studio.prefabs,
@@ -228,6 +230,7 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
         assert_eq!(native["ready"], true, "{native}");
         let studio_native = preflight_export(
             root.path(),
+            Some(""),
             &doc,
             &studio.registry,
             &studio.prefabs,
@@ -245,6 +248,7 @@ fn a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_m
     let refuse = |doc: &SceneDocument, target: ExportTarget, with: &str| {
         export_scene(
             root.path(),
+            Some(""),
             doc,
             &studio.registry,
             &studio.prefabs,
@@ -502,6 +506,7 @@ fn a_body_or_hinge_the_solver_would_drop_is_refused_in_its_words_everywhere() {
         assert_eq!(
             preflight_export(
                 root.path(),
+                Some(""),
                 &doc,
                 &studio.registry,
                 &studio.prefabs,
@@ -515,6 +520,7 @@ fn a_body_or_hinge_the_solver_would_drop_is_refused_in_its_words_everywhere() {
         assert_eq!(
             export_scene(
                 root.path(),
+                Some(""),
                 &doc,
                 &studio.registry,
                 &studio.prefabs,

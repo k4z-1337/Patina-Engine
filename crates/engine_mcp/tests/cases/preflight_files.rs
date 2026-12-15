@@ -26,6 +26,7 @@ pub(super) fn studio_preflight(root: &Path) -> Option<String> {
     let s = studio(root);
     preflight_export(
         root,
+        Some(""),
         &s.doc,
         &s.registry,
         &s.prefabs,

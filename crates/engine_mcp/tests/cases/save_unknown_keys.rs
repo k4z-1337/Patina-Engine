@@ -173,6 +173,7 @@ fn unknown_keys_stay_in_the_project_and_out_of_the_export() {
         }
         let receipt = export_scene(
             root.path(),
+            Some(""),
             doc,
             &studio.registry,
             prefabs,

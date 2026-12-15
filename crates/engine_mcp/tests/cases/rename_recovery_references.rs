@@ -230,6 +230,7 @@ fn a_script_rename_repoints_recovery_copies_alike_and_keeps_them_recoverable() {
             .1;
         engine_sprite::project::export::preflight_export(
             root,
+            Some(""),
             &next.doc,
             &next.registry,
             &next.prefabs,

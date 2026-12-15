@@ -81,6 +81,8 @@ impl Panel {
             studio.registry.clone(),
             studio.prefabs.clone(),
         );
+        // The map's tileset paths are relative to its folder; `None` outside the project.
+        let folder = studio.scene_folder();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("patina-export".into())
@@ -88,6 +90,7 @@ impl Panel {
                 let out = match kind {
                     Kind::Check => preflight_export(
                         &root,
+                        folder.as_deref(),
                         &doc,
                         &registry,
                         &prefabs,
@@ -96,7 +99,15 @@ impl Panel {
                     )
                     .and_then(|plan| serde_json::to_value(plan).map_err(|e| e.to_string())),
                     Kind::Export => template.and_then(|template| {
-                        export_scene(&root, &doc, &registry, &prefabs, target, &template)
+                        export_scene(
+                            &root,
+                            folder.as_deref(),
+                            &doc,
+                            &registry,
+                            &prefabs,
+                            target,
+                            &template,
+                        )
                     }),
                 };
                 // The window may have been closed; nobody is waiting then.
@@ -404,6 +415,7 @@ mod tests {
         .unwrap();
         let web_receipt = export_scene(
             project.path(),
+            Some(""),
             &studio.doc,
             &studio.registry,
             &studio.prefabs,
@@ -430,6 +442,7 @@ mod tests {
             std::fs::write(&bin, magic).unwrap();
             let desk_receipt = export_scene(
                 project.path(),
+                Some(""),
                 &studio.doc,
                 &studio.registry,
                 &studio.prefabs,
@@ -453,22 +466,100 @@ mod tests {
         }
     }
 
+    fn copy(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A stand-in web player in a new folder.
+    fn web_player() -> tempfile::TempDir {
+        let web = tempfile::tempdir().unwrap();
+        for name in [
+            "index.html",
+            "authored_scene.js",
+            "icon-192.png",
+            "icon-512.png",
+            "manifest.webmanifest",
+        ] {
+            std::fs::write(web.path().join(name), name).unwrap();
+        }
+        std::fs::write(
+            web.path().join("authored_scene_bg.wasm"),
+            b"\0asm\x01\0\0\0test",
+        )
+        .unwrap();
+        web
+    }
+
+    /// The Export window reads a layer's tileset from the map's own folder (`scenes/`), so the
+    /// game carries `tiles/props.png` for Decor's `../tiles/props.png` and its scene names it so.
+    #[test]
+    fn the_window_exports_a_layer_drawn_from_its_own_tileset() {
+        let project = tempfile::tempdir().unwrap();
+        copy(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tools/distribution/templates/Meadowbrook"),
+            project.path(),
+        );
+        std::fs::create_dir_all(project.path().join("tiles")).unwrap();
+        let mut bytes = Vec::new();
+        // 3 x 2 cells: Meadowbrook's Decor already paints tiles up to 6.
+        let mut enc = png::Encoder::new(&mut bytes, 96, 64);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&[200; 96 * 64 * 4])
+            .unwrap();
+        std::fs::write(project.path().join("tiles/props.png"), bytes).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        studio.active_layer = "Decor".into();
+        studio.set_layer_tileset("../tiles/props.png").unwrap();
+        studio
+            .paint_specific_tile_at("Decor", glam::IVec2::new(0, 0), 2, None)
+            .unwrap();
+        let web = web_player();
+        let mut panel = Panel {
+            target: ExportTarget::Web,
+            ..Panel::default()
+        };
+        panel
+            .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
+            .unwrap();
+        let start = std::time::Instant::now();
+        while panel.busy() {
+            assert!(start.elapsed().as_secs() < 120, "export did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            panel.poll();
+        }
+        assert_eq!(panel.error, None);
+        let receipt = panel.receipt.clone().unwrap();
+        let dir = project.path().join(receipt["directory"].as_str().unwrap());
+        assert!(dir.join("assets/tiles/props.png").is_file());
+        let game: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+        let decor = game["scene"]["tile_layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == "Decor")
+            .unwrap();
+        assert_eq!(decor["tileset_rel_path"], "tiles/props.png");
+    }
+
     /// Studio's Export game window exports the bundled Meadowbrook starter with the same
     /// shared `export_scene` MCP uses, carrying its starter art and the guide's script.
     #[test]
     fn studio_exports_the_meadowbrook_starter_with_its_script() {
-        fn copy(from: &std::path::Path, to: &std::path::Path) {
-            std::fs::create_dir_all(to).unwrap();
-            for entry in std::fs::read_dir(from).unwrap() {
-                let entry = entry.unwrap();
-                let target = to.join(entry.file_name());
-                if entry.file_type().unwrap().is_dir() {
-                    copy(&entry.path(), &target);
-                } else {
-                    std::fs::copy(entry.path(), target).unwrap();
-                }
-            }
-        }
         let project = tempfile::tempdir().unwrap();
         copy(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -537,6 +628,7 @@ mod tests {
         // The same shared export MCP runs: a repeat gives the same digest.
         let again = export_scene(
             project.path(),
+            studio.scene_folder().as_deref(),
             &studio.doc,
             &studio.registry,
             &studio.prefabs,
