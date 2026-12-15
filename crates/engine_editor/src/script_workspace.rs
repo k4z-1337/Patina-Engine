@@ -279,6 +279,38 @@ impl EditorCommand for SetEntityBehaviorCommand {
 /// only reuse an id, which is compared for equality alone.
 static NEXT_COPY_ID: AtomicU64 = AtomicU64::new(1);
 
+/// What Studio last found or left in a script's file, so a save does not write over a script
+/// another program or an agent changed there since. In memory only: never saved, sent or hashed
+/// into simulation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum ScriptOnDisk {
+    /// Never looked at (a sample or starter draft made without reading the file): its saves are
+    /// not checked.
+    #[default]
+    Unknown,
+    /// No file was there when Studio made the draft (native only: browser Studio has no
+    /// project files to look at).
+    #[cfg(not(target_family = "wasm"))]
+    Absent,
+    /// The file held text of this many bytes with this SHA-256.
+    Text {
+        /// Length in bytes, fixed-width.
+        len: u64,
+        /// SHA-256 of the bytes, hex.
+        sha256: String,
+    },
+}
+
+impl ScriptOnDisk {
+    fn text(text: &str) -> Self {
+        Self::Text {
+            // A `usize` length always fits `u64` on the targets Patina builds for.
+            len: u64::try_from(text.len()).unwrap_or(u64::MAX),
+            sha256: engine_core::digest::sha256_hex(text.as_bytes()),
+        }
+    }
+}
+
 /// Authoring buffer, revision counters, undo history, and live AST/Cards/IR cache for one `.pscript` asset.
 #[derive(Debug, Clone)]
 pub struct ScriptDocument {
@@ -305,6 +337,9 @@ pub struct ScriptDocument {
     /// Which copy of the script this is, unique among the documents created or loaded in this
     /// session (a clone keeps it; a Discard starts a new one). In memory only.
     copy_id: u64,
+    /// What Studio last read or wrote in this script's file. A rename or move carries it with
+    /// the document, as the file goes with it.
+    pub(crate) on_disk: ScriptOnDisk,
 }
 
 impl ScriptDocument {
@@ -338,7 +373,91 @@ impl ScriptDocument {
             cards,
             cards_stale,
             copy_id: NEXT_COPY_ID.fetch_add(1, Ordering::Relaxed),
+            on_disk: ScriptOnDisk::Unknown,
         }
+    }
+
+    /// Records `text` as what this script's file holds: Studio just read it there or wrote it.
+    pub(crate) fn found_on_disk(&mut self, text: &str) {
+        self.on_disk = ScriptOnDisk::text(text);
+    }
+
+    /// For a draft Studio made without reading its file (a starter template, Files' editable
+    /// copy): records what is at its path under `root` now, so a script another host makes or
+    /// changes there before this draft is saved is not written over. A draft whose file Studio
+    /// already read or wrote keeps that record.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn expect_file_under(&mut self, root: &Path) {
+        if self.on_disk != ScriptOnDisk::Unknown {
+            return;
+        }
+        let Ok(path) = engine_scene::project_path::confined_join(root, &self.asset_path) else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                self.on_disk = ScriptOnDisk::Text {
+                    len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                    sha256: engine_core::digest::sha256_hex(&bytes),
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.on_disk = ScriptOnDisk::Absent;
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Whether the file at `path` (this script's own) holds something other than what Studio
+    /// last read or wrote there: another program or an agent saved it, or made it where there
+    /// was none. A file that is gone is not a change here (saving puts it back). Only the length
+    /// is read when it differs, so a large file is never held to compare it.
+    ///
+    /// # Errors
+    /// The file is there but cannot be read to compare it.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn changed_on_disk(&self, path: &Path) -> Result<bool, String> {
+        let cannot_check = |err: std::io::Error| {
+            format!(
+                "Not saving script `{}`: nothing was written: the script could not be read to \
+                 check it is unchanged: {err}",
+                self.asset_path
+            )
+        };
+        let (len, sha256) = match &self.on_disk {
+            ScriptOnDisk::Unknown => return Ok(false),
+            ScriptOnDisk::Absent => {
+                return match std::fs::symlink_metadata(path) {
+                    Ok(_) => Ok(true),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(err) => Err(cannot_check(err)),
+                };
+            }
+            ScriptOnDisk::Text { len, sha256 } => (*len, sha256),
+        };
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() != len => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(cannot_check(err)),
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(engine_core::digest::sha256_hex(&bytes) != *sha256),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(cannot_check(err)),
+        }
+    }
+
+    /// Writes this draft's crash-recovery copy beside its file at `path`.
+    #[cfg(not(target_family = "wasm"))]
+    fn write_recovery(&self, path: &Path) -> Result<(), String> {
+        let body = ScriptRecovery {
+            asset: self.asset_path.clone(),
+            source: self.source.clone(),
+        };
+        serde_json::to_vec(&body)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| crate::draft_recovery::write(path, &bytes))
     }
 
     /// Which copy of the script this is: a script text box starts afresh when the copy it shows
@@ -500,20 +619,79 @@ impl ScriptDocument {
     /// nothing of the user's to save, and the file's bytes are kept (an empty draft never saved
     /// counts as clean too). A copy with unsaved edits is written, and so is a clean copy whose
     /// file is gone, unreadable (which fails as before) or other text.
+    ///
+    /// With `own_file`, a file another program or an agent changed since Studio read or wrote
+    /// it ([`Self::changed_on_disk`]) is not written over either: a clean copy is skipped, as it
+    /// is older than the file, and a copy with unsaved edits is refused, with nothing written,
+    /// its edits kept unsaved and in its crash-recovery copy, and the refusal saying so and what
+    /// to do.
+    ///
+    /// With `adopt` (Studio holds no project, so its scripts follow the map to the folder it is
+    /// saved in), a copy written to another folder records what it wrote there as its own file's.
     #[cfg(not(target_family = "wasm"))]
-    fn save_under(&mut self, root: &Path, own_file: bool) -> Result<(), String> {
+    fn save_under(&mut self, root: &Path, own_file: bool, adopt: bool) -> Result<Saved, String> {
+        use engine_scene::document::MAP_CHANGED_ON_DISK;
         use std::io::Write;
         let path = engine_scene::project_path::confined_join(root, &self.asset_path)
             .map_err(|reason| format!("Not saving script `{}`: {reason}.", self.asset_path))?;
         if own_file && !self.is_dirty() && is_present_non_text(&path) {
-            return Ok(());
+            return Ok(Saved::Kept);
+        }
+        if own_file && self.changed_on_disk(&path)? {
+            if !self.is_dirty() {
+                return Ok(Saved::KeptNewer);
+            }
+            let how = if self.on_disk == ScriptOnDisk::Absent {
+                "made it where Studio's new draft had no file"
+            } else {
+                "saved it"
+            };
+            let kept = match self.write_recovery(&path) {
+                Ok(()) => "Your edits are kept unsaved and in its recovery copy.".to_owned(),
+                Err(err) => format!(
+                    "Your edits are kept unsaved, but its recovery copy could not be written: \
+                     {err}."
+                ),
+            };
+            return Err(format!(
+                "Not saving script `{}`: the script on disk {MAP_CHANGED_ON_DISK}; another \
+                 program or an agent {how}, so it was not written. {kept} To load the newer \
+                 script instead, copy out what you need, close the script's tab choosing Discard \
+                 (open it from Files first if it has no tab), and open it again.",
+                self.asset_path
+            ));
         }
         engine_scene::document::write_replacement(&path, |f| f.write_all(self.source.as_bytes()))
             .map_err(|err| format!("Failed saving script `{}`: {err}", path.display()))?;
         self.mark_saved();
+        if own_file || adopt {
+            self.on_disk = ScriptOnDisk::text(&self.source);
+        }
         // The draft is on disk now; its crash-recovery copy is obsolete.
         crate::draft_recovery::remove(&path);
+        Ok(Saved::Written)
+    }
+}
+
+/// What [`ScriptDocument::save_under`] did with a copy it was not refused for.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Saved {
+    /// Written to its file.
+    Written,
+    /// Not written: a clean copy whose file stopped being text.
+    Kept,
+    /// Not written: a clean copy whose file another host changed since Studio read it.
+    KeptNewer,
+}
+
+/// The refusals of a save that went on past them, as one message; `Ok` when there were none.
+#[cfg(not(target_family = "wasm"))]
+fn joined(failed: Vec<String>) -> Result<(), String> {
+    if failed.is_empty() {
         Ok(())
+    } else {
+        Err(failed.join(" "))
     }
 }
 
@@ -689,6 +867,10 @@ pub struct ScriptWorkspaceState {
     /// Scripts whose unsaved draft was restored from a crash-recovery file on load, for Studio
     /// to report. Drained by the caller.
     pub recovered_drafts: Vec<String>,
+    /// Scripts a save left alone because another host changed their file since Studio read it
+    /// and Studio's copy had no unsaved edits, for Studio to log.
+    #[cfg(not(target_family = "wasm"))]
+    kept_newer: Vec<String>,
 }
 
 // A script's crash-recovery file is shared with MCP's `script_read`, which reads it as
@@ -745,6 +927,8 @@ impl ScriptWorkspaceState {
             #[cfg(not(target_family = "wasm"))]
             recovery_root: None,
             recovered_drafts: Vec::new(),
+            #[cfg(not(target_family = "wasm"))]
+            kept_newer: Vec::new(),
         }
     }
 
@@ -761,18 +945,30 @@ impl ScriptWorkspaceState {
             let Ok(path) = engine_scene::project_path::confined_join(root, rel) else {
                 continue;
             };
-            let body = ScriptRecovery {
-                asset: rel.clone(),
-                source: doc.source.clone(),
-            };
-            let written = serde_json::to_vec(&body)
-                .map_err(|e| e.to_string())
-                .and_then(|bytes| crate::draft_recovery::write(&path, &bytes));
-            if let Err(e) = written {
+            if let Err(e) = doc.write_recovery(&path) {
                 failures.push(format!("Autosave of script `{rel}` skipped: {e}"));
             }
         }
         failures
+    }
+
+    /// Holds `doc`, a draft Studio made without reading its file, recording what is at its path
+    /// in the project the held scripts belong to ([`ScriptDocument::expect_file_under`]).
+    fn hold_new_draft(&mut self, doc: ScriptDocument) {
+        #[cfg(not(target_family = "wasm"))]
+        let mut doc = doc;
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(root) = &self.recovery_root {
+            doc.expect_file_under(root);
+        }
+        self.documents.insert(doc.asset_path.clone(), doc);
+    }
+
+    /// Scripts a save left alone because their file changed on disk since Studio read it and
+    /// Studio's copy had no unsaved edits; Studio logs them.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn take_kept_newer(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.kept_newer)
     }
 
     /// Remove `rel`'s crash-recovery file: its draft was saved or discarded.
@@ -890,7 +1086,7 @@ impl ScriptWorkspaceState {
                 false,
                 &self.behavior_registry,
             );
-            self.documents.insert(base_path.clone(), doc);
+            self.hold_new_draft(doc);
             self.recompile_all_package();
         }
         base_path
@@ -910,7 +1106,7 @@ impl ScriptWorkspaceState {
                 false,
                 &self.behavior_registry,
             );
-            self.documents.insert(asset_path.to_owned(), doc);
+            self.hold_new_draft(doc);
             self.recompile_all_package();
         }
         self.active_script = Some(asset_path.to_owned());
@@ -997,7 +1193,7 @@ impl ScriptWorkspaceState {
     pub fn confirm_copy_manual_example(&mut self) -> Option<String> {
         let (dest, src) = self.pending_copy_snippet.take()?;
         let doc = ScriptDocument::new(dest.clone(), src, false, &self.behavior_registry);
-        self.documents.insert(dest.clone(), doc);
+        self.hold_new_draft(doc);
         self.recompile_all_package();
         Some(dest)
     }
@@ -1053,35 +1249,49 @@ impl ScriptWorkspaceState {
             &Self::project_root_for_scene(scene_path),
             referenced_assets,
             true,
+            false,
         )
     }
 
     /// Saves a named script without changing sibling drafts.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_draft_under(&mut self, root: &Path, rel: &str) -> Result<(), String> {
-        self.documents
+        let saved = self
+            .documents
             .get_mut(rel)
             .ok_or_else(|| format!("No open script `{rel}`."))?
-            .save_under(root, true)
+            .save_under(root, true, false)?;
+        if saved == Saved::KeptNewer {
+            self.kept_newer.push(rel.to_owned());
+        }
+        Ok(())
     }
 
     /// Writes every dirty, scene-referenced or already-present draft under `root`. `own_files`
-    /// says `root` is the project the drafts are held from ([`ScriptDocument::save_under`]).
+    /// says `root` is the project the drafts are held from, and `adopt` that it becomes it
+    /// ([`ScriptDocument::save_under`]). A draft refused or failed does not stop the others:
+    /// every one that can be saved is, and the refusals are returned together.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_all_drafts_under(
         &mut self,
         root: &Path,
         referenced_assets: &[String],
         own_files: bool,
+        adopt: bool,
     ) -> Result<(), String> {
+        let mut failed = Vec::new();
         for (rel_path, doc) in &mut self.documents {
             let is_referenced = referenced_assets.iter().any(|r| r == rel_path);
             if !doc.is_dirty() && !is_referenced && !root.join(rel_path).exists() {
                 continue;
             }
-            doc.save_under(root, own_files)?;
+            match doc.save_under(root, own_files, adopt) {
+                Ok(Saved::KeptNewer) => self.kept_newer.push(rel_path.clone()),
+                Ok(_) => {}
+                Err(err) => failed.push(err),
+            }
         }
-        Ok(())
+        joined(failed)
     }
 
     /// Writes only changed scripts and new files needed by the saved project.
@@ -1091,18 +1301,26 @@ impl ScriptWorkspaceState {
         root: &Path,
         required: &[String],
     ) -> Result<(), String> {
+        let mut failed = Vec::new();
         for (rel, doc) in &mut self.documents {
             let new_or_required = doc.saved_rev.is_none() || required.contains(rel);
-            let missing = new_or_required
-                && !root
-                    .join(rel)
-                    .try_exists()
-                    .map_err(|err| format!("Cannot inspect script `{rel}`: {err}"))?;
+            let missing = match root.join(rel).try_exists() {
+                _ if !new_or_required => false,
+                Ok(exists) => !exists,
+                Err(err) => {
+                    failed.push(format!("Cannot inspect script `{rel}`: {err}"));
+                    continue;
+                }
+            };
             if doc.is_dirty() || missing {
-                doc.save_under(root, true)?;
+                match doc.save_under(root, true, false) {
+                    Ok(Saved::KeptNewer) => self.kept_newer.push(rel.clone()),
+                    Ok(_) => {}
+                    Err(err) => failed.push(err),
+                }
             }
         }
-        Ok(())
+        joined(failed)
     }
 
     /// Loads any `.pscript` files referenced by `referenced_assets` from `project_root_for_scene(scene_path)`,
@@ -1144,7 +1362,8 @@ impl ScriptWorkspaceState {
             }) = engine_sprite::project_checks::open_script(root, rel)
             {
                 let mut doc =
-                    ScriptDocument::new(rel.to_owned(), text, true, &self.behavior_registry);
+                    ScriptDocument::new(rel.to_owned(), &text, true, &self.behavior_registry);
+                doc.found_on_disk(&text);
                 // A draft that was unsaved when Studio stopped comes back unsaved; the file on
                 // disk is untouched until it is saved, and Discard returns to it.
                 if let Some(source) = recovered {
@@ -1173,6 +1392,53 @@ mod recovery_tests {
         std::fs::create_dir_all(dir.path().join("behaviors")).unwrap();
         std::fs::write(dir.path().join(REL), ON_DISK).unwrap();
         dir
+    }
+
+    /// What a script's file is compared with: what Studio read or wrote there, or no file. A
+    /// same-length rewrite is a change, a gone file is not, and a draft never looked at is never
+    /// judged.
+    #[test]
+    fn a_script_record_finds_only_another_host_s_file() {
+        let dir = project();
+        let path = dir.path().join(REL);
+        let registry = BehaviorRegistry::with_patina_defaults();
+        let mut doc = ScriptDocument::new(REL, ON_DISK, true, &registry);
+        assert_eq!(doc.changed_on_disk(&path), Ok(false), "never looked at");
+        doc.found_on_disk(ON_DISK);
+        assert_eq!(doc.changed_on_disk(&path), Ok(false));
+        std::fs::write(&path, ON_DISK.replace("end", "END")).unwrap();
+        assert_eq!(
+            doc.changed_on_disk(&path),
+            Ok(true),
+            "same length, other bytes"
+        );
+        std::fs::write(&path, EDITED).unwrap();
+        assert_eq!(doc.changed_on_disk(&path), Ok(true), "other length");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.changed_on_disk(&path), Ok(false), "gone");
+
+        let mut draft = ScriptDocument::new(REL, EDITED, false, &registry);
+        draft.expect_file_under(dir.path());
+        assert_eq!(draft.on_disk, ScriptOnDisk::Absent);
+        assert_eq!(draft.changed_on_disk(&path), Ok(false));
+        std::fs::write(&path, ON_DISK).unwrap();
+        assert_eq!(
+            draft.changed_on_disk(&path),
+            Ok(true),
+            "made by another host"
+        );
+        draft.expect_file_under(dir.path());
+        assert_eq!(draft.on_disk, ScriptOnDisk::Absent, "a record is kept");
+        draft.save_under(dir.path(), true, false).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ON_DISK);
+        draft.on_disk = ScriptOnDisk::Unknown;
+        draft.save_under(dir.path(), true, false).unwrap();
+        assert_eq!(
+            draft.on_disk,
+            ScriptOnDisk::text(EDITED),
+            "its own save is known"
+        );
+        assert_eq!(draft.changed_on_disk(&path), Ok(false));
     }
 
     fn loaded(root: &Path) -> ScriptWorkspaceState {

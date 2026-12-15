@@ -167,7 +167,7 @@ They cross only through files.
 - **Studio's map saves do not check the disk.** `save_scene_to` writes at `state.rs:3440`, and `save_map_document` (`state.rs:5973-5980`) serves per-tab save (`:6022`) and Save All (`:6082`).
   - Their only pre-save check is another dirty tab of the same map (`state.rs:5467-5478`).
   - A Studio save after an MCP save therefore silently overwrites the MCP edits, while an MCP save after a Studio save is refused. (Since fixed: Studio's map saves now check the disk, HANDOFF item 190.)
-  - A Studio map save also saves every referenced script draft (`save_all_drafts_under`, `state.rs:3440-3462`). Script saves check nothing on disk (`script_workspace.rs:500-516`). Prefab saves check for "changed on disk" (`prefab_editor.rs:177`).
+  - A Studio map save also saves every referenced script draft (`save_all_drafts_under`, `state.rs:3440-3462`). Script saves check nothing on disk (`script_workspace.rs:500-516`; since fixed for scripts Studio read or made, HANDOFF item 191). Prefab saves check for "changed on disk" (`prefab_editor.rs:177`).
 - **Recovery copies are shared by design.** Every host's save clears the saved map's recovery copy (`SceneDocument::save_to_path` → `clear_map_recovery`, `document.rs:642-644`, `:916-922`). MCP offers and recovers it too (`scene_recover`). ADR-0012 accepted this "as Studio's save does" (`0012:22`, `:24`, `:38`).
   - Studio rewrites map, script, prefab and loop recovery copies every 60 s (`state.rs:3804`, `:3822-3840`, `:3846`).
   - So a Studio autosave can race an MCP save that is clearing the same copy.

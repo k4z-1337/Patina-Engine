@@ -418,6 +418,8 @@ mod rename_references;
 mod script_params;
 #[path = "cases/script_read.rs"]
 mod script_read;
+#[path = "cases/script_save_conflict.rs"]
+mod script_save_conflict;
 #[path = "cases/sound_loop.rs"]
 mod sound_loop;
 #[path = "cases/sound_sidecars.rs"]

@@ -1685,12 +1685,14 @@ fn a_refused_open_beside_map_leaves_the_layout_as_it_was() {
 /// its active script and selection stay), and no banner is shown, as before. MCP, which has no
 /// held-draft or Save verb, judges the file and reports it uncompilable; Studio, judging again,
 /// judges its clean copy and reports nothing uncompilable, as before (a held-copy difference).
-/// The neighbours keep their results: a copy with unsaved edits is written over the file; a
-/// clean copy is written by Save on the tab over a file that is gone, other text, UTF-8 text over
-/// the size cap or text with a character across two pieces read; Save All writes the gone one and
-/// keeps the other text; an unreadable file fails Save on the tab and Save Scene with the same
-/// error as before; Save Scene As into another folder writes the held text over a non-text file
-/// already there, as before, since that file is not the copy's own.
+/// The neighbours: a file that is gone is written again by Save on the tab and Save All, as
+/// before. A file another program changed since Studio read it (HANDOFF item 191) is never
+/// written over: a copy with unsaved edits is refused, kept unsaved, in the words of
+/// `script_save_conflict.rs`; a clean copy is skipped by Save on the tab over other text, UTF-8
+/// text over the size cap, text with a character across two pieces read or an unreadable file
+/// (which used to write the held text, or fail), and Save All keeps other text, as before. Save
+/// Scene As into another folder writes the held text over a non-text file already there, as
+/// before, since that file is not the copy's own.
 #[test]
 fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
     let mut over_cap = vec![0xffu8];
@@ -1797,15 +1799,15 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
     straddle.extend_from_slice("é\n".as_bytes());
     let other = b"object Guide\nend\n".to_vec();
     for (case, save, expect) in [
-        ("unsaved edits", "tab", "the edits"),
-        ("unsaved edits", "all", "the edits"),
-        ("unsaved edits", "scene", "the edits"),
+        ("unsaved edits", "tab", "refused"),
+        ("unsaved edits", "all", "refused"),
+        ("unsaved edits", "scene", "refused"),
         ("gone", "tab", "held"),
         ("gone", "all", "held"),
-        ("other text", "tab", "held"),
+        ("other text", "tab", "the file"),
         ("other text", "all", "the file"),
-        ("text over the cap", "tab", "held"),
-        ("a character across two pieces", "tab", "held"),
+        ("text over the cap", "tab", "the file"),
+        ("a character across two pieces", "tab", "the file"),
         ("unreadable", "tab", "the file"),
         ("unreadable", "scene", "the file"),
         ("not text in another folder", "save as there", "held"),
@@ -1859,32 +1861,32 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
             root.join(GUIDE)
         };
         if case == "unreadable" {
-            let denied = format!(
-                "Failed saving script `{}`: Permission denied (os error 13)",
-                root.join(GUIDE).display()
-            );
-            let want = format!("I/O error: {denied}");
-            if save == "scene" {
-                assert_eq!(s.last_error_banner, Some(denied), "{label}: as before");
-                assert_eq!(result.unwrap_err().to_string(), want, "{label}: as before");
-            } else {
-                assert_eq!(s.last_error_banner, Some(want), "{label}: as before");
-            }
             restore_permissions(&written);
+        }
+        if expect == "refused" {
+            let banner = s.last_error_banner.clone().unwrap_or_default();
+            assert!(
+                banner.contains("so it was not written")
+                    && banner.contains(engine_scene::document::MAP_CHANGED_ON_DISK),
+                "{label}: {banner}"
+            );
+            if save == "scene" {
+                assert!(result.is_err(), "{label}");
+            }
         } else {
             result.unwrap();
             assert_eq!(s.last_error_banner, None, "{label}");
         }
         let want = match expect {
-            "the edits" => edited.as_bytes(),
             "held" => held.as_bytes(),
             _ => file.as_deref().unwrap(),
         };
-        assert!(
-            std::fs::read(&written).unwrap() == want,
-            "{label}: as before"
+        assert!(std::fs::read(&written).unwrap() == want, "{label}");
+        assert_eq!(
+            s.scripts.documents[GUIDE].is_dirty(),
+            expect == "refused",
+            "{label}"
         );
-        assert!(!s.scripts.documents[GUIDE].is_dirty(), "{label}");
     }
 }
 
@@ -1921,10 +1923,12 @@ fn root_spellings(root: &Path, holder: &Path) -> Vec<(&'static str, std::path::P
 /// clean with its text, no banner is shown, the active script and selection stay, and the map is
 /// saved under the path as typed, as before. MCP, with no held-draft or Save verb, reports the
 /// script uncompilable; Studio, judging again, reports nothing uncompilable, as before.
-/// The neighbours keep their results under each spelling: a copy with unsaved edits, a gone
-/// file, other text and UTF-8 text over the cap are written; an unreadable file fails in the
-/// same words as before. A non-text file in another folder, reached through a symlink (run
-/// once), is written over, as before. Unix only (see [`root_spellings`]).
+/// The neighbours under each spelling: a gone file is written, as before. A file another program
+/// changed since Studio read it (HANDOFF item 191) is never written over: a copy with unsaved
+/// edits is refused and kept unsaved; a clean copy over other text, UTF-8 text over the cap or an
+/// unreadable file is skipped (it used to be written, or fail). A non-text file in another
+/// folder, reached through a symlink (run once), is written over, as before, since it is not the
+/// copy's own. Unix only (see [`root_spellings`]).
 #[cfg(unix)]
 #[test]
 fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
@@ -2053,32 +2057,28 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
             s.last_error_banner = None;
             let result = s.save_scene_to(&spelled.join("scenes/copy.scene.json"));
             if case == "unreadable" {
-                let banner = format!(
-                    "Failed saving script `{}`: Permission denied (os error 13)",
-                    spelled.join(GUIDE).display()
-                );
-                let err = result.unwrap_err().to_string();
-                assert_eq!(
-                    s.last_error_banner,
-                    Some(banner.clone()),
-                    "{label}: as before"
-                );
-                assert_eq!(err, format!("I/O error: {banner}"), "{label}: as before");
                 restore_permissions(&written);
+            }
+            let refused = case == "unsaved edits";
+            if refused {
+                let banner = s.last_error_banner.clone().unwrap_or_default();
+                assert!(result.is_err(), "{label}");
+                assert!(
+                    banner.contains("so it was not written")
+                        && banner.contains(engine_scene::document::MAP_CHANGED_ON_DISK),
+                    "{label}: {banner}"
+                );
+                assert_eq!(s.scripts.documents[GUIDE].source, edited, "{label}");
             } else {
                 result.unwrap();
                 assert_eq!(s.last_error_banner, None, "{label}");
             }
             let want = match case {
-                "unsaved edits" => edited.as_bytes(),
-                "unreadable" => other.as_slice(),
-                _ => held.as_bytes(),
+                "gone" | "another folder" => held.as_bytes(),
+                _ => file.as_deref().unwrap(),
             };
-            assert!(
-                std::fs::read(&written).unwrap() == want,
-                "{label}: as before"
-            );
-            assert!(!s.scripts.documents[GUIDE].is_dirty(), "{label}");
+            assert!(std::fs::read(&written).unwrap() == want, "{label}");
+            assert_eq!(s.scripts.documents[GUIDE].is_dirty(), refused, "{label}");
         }
     }
 }

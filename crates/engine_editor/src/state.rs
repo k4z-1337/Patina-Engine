@@ -2057,6 +2057,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&steward_script, false);
@@ -2124,6 +2126,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&anchor_script, false);
@@ -2191,6 +2195,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&clerk_script, false);
@@ -2259,6 +2265,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&gate_script, false);
@@ -2326,6 +2334,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&digest_script, false);
@@ -2402,6 +2412,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&errand_script, false);
@@ -2469,6 +2481,8 @@ impl StudioState {
                 &self.scripts.behavior_registry,
             );
             self.scripts.documents.insert(path.clone(), sdoc);
+            #[cfg(not(target_family = "wasm"))]
+            self.expect_script_file(path);
         }
         self.scripts.recompile_all_package();
         self.files.register_script_entry(&trial_script, false);
@@ -3466,19 +3480,27 @@ impl StudioState {
             .filter(|root| path.starts_with(root))
             .cloned()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(path));
-        if let Err(script_err) = self.scripts.save_all_drafts_under(
+        // With no project open, the scripts follow the map to the folder it is saved in.
+        let scripts = self.scripts.save_all_drafts_under(
             &project_root,
             &referenced_scripts,
             same_folder(&project_root, &held_root),
-        ) {
-            self.last_error_banner = Some(script_err.clone());
-            self.log(LogLevel::Error, script_err.clone());
-            return Err(SceneSdkError::Io(script_err));
-        }
+            self.files.project_root.is_none(),
+        );
+        // The map is on disk whatever its scripts' saves did.
         self.scene_path = spelled;
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        if let Err(script_err) = scripts {
+            self.log(
+                LogLevel::Info,
+                format!("Saved scene to `{}`.", path.display()),
+            );
+            self.last_error_banner = Some(script_err.clone());
+            self.log(LogLevel::Error, script_err.clone());
+            return Err(SceneSdkError::Io(script_err));
+        }
         self.modal = None;
         self.last_error_banner = None;
         self.e1_progress.saved_scene = true;
@@ -3789,6 +3811,17 @@ impl StudioState {
     /// Advances the 60-second background autosave timer while unsaved edits exist.
     #[cfg(not(target_family = "wasm"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
+        for rel in self.scripts.take_kept_newer() {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "Script `{rel}` was not saved: another program or an agent changed it on \
+                     disk since Studio read it, and Studio's copy had no unsaved edits, so the \
+                     newer file is kept. To load it, close the script's tab (open it from Files \
+                     first if it has no tab) and open it again."
+                ),
+            );
+        }
         for rel in std::mem::take(&mut self.scripts.recovered_drafts) {
             self.log(
                 LogLevel::Warn,
@@ -4863,8 +4896,24 @@ impl StudioState {
             self.scripts.documents.insert(rel.to_owned(), doc);
             self.scripts.recompile_all_package();
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.expect_script_file(rel);
         self.files.register_script_entry(rel, false);
         self.open_project_file(rel);
+    }
+
+    /// Records what is at script `rel`'s path now for a draft Studio made there without reading
+    /// it ([`ScriptDocument::expect_file_under`]).
+    #[cfg(not(target_family = "wasm"))]
+    fn expect_script_file(&mut self, rel: &str) {
+        let root = self
+            .files
+            .project_root
+            .clone()
+            .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
+        if let Some(doc) = self.scripts.documents.get_mut(rel) {
+            doc.expect_file_under(&root);
+        }
     }
 
     /// Attaches a starter `.pscript` template (`Talking character`, `Toggle a marker`, or `Empty script`)
@@ -4901,6 +4950,8 @@ impl StudioState {
         let path = self
             .scripts
             .ensure_template_script(template, slug_opt.as_deref());
+        #[cfg(not(target_family = "wasm"))]
+        self.expect_script_file(&path);
         let cmd = SetEntityBehaviorCommand::attach(entity_id, path.clone());
         self.undo
             .execute(&mut self.doc, &self.registry, &self.prefabs, cmd)?;
@@ -5970,7 +6021,37 @@ end
             self.last_error_banner = None;
             self.files.pending_close_dirty_tab = Some(tab_index);
         } else {
+            // A script copy with no unsaved edits whose file another host changed since Studio
+            // read it is older than the file: closing its tab lets it go, so opening the script
+            // again loads the file, as Discard does for a copy with edits.
+            if matches!(self.files.open_tabs[tab_index], OpenTabKind::Script { .. })
+                && self.script_changed_on_disk(&rel)
+            {
+                self.scripts.documents.remove(&rel);
+                self.scripts.recompile_all_package();
+            }
             self.remove_tab_unchecked(tab_index);
+        }
+    }
+
+    /// Whether another program or an agent changed held script `rel`'s file since Studio read
+    /// or wrote it ([`ScriptDocument::changed_on_disk`]); `false` when it cannot tell.
+    fn script_changed_on_disk(&self, rel: &str) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let root =
+                self.files.project_root.clone().unwrap_or_else(|| {
+                    ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
+                });
+            self.scripts.documents.get(rel).is_some_and(|doc| {
+                engine_scene::project_path::confined_join(&root, rel)
+                    .is_ok_and(|path| doc.changed_on_disk(&path) == Ok(true))
+            })
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = rel;
+            false
         }
     }
 
@@ -6143,8 +6224,12 @@ end
         match self.files.open_tabs.get(tab_index).cloned() {
             Some(OpenTabKind::Script { rel_path }) => {
                 self.scripts.forget_recovery(&rel_path);
+                // Discard returns to the file on disk: a copy whose file another host changed
+                // since Studio read it is let go, so opening the script again loads that file
+                // rather than Studio's older copy.
+                let newer_on_disk = self.script_changed_on_disk(&rel_path);
                 if let Some(doc) = self.scripts.documents.get_mut(&rel_path) {
-                    if doc.saved_rev.is_some() {
+                    if doc.saved_rev.is_some() && !newer_on_disk {
                         doc.discard_changes();
                     } else {
                         self.scripts.documents.remove(&rel_path);
@@ -6892,12 +6977,15 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn created_script(&mut self, rel: &str, source: &str, wrote_disk: bool) {
-        let doc = ScriptDocument::new(
+        let mut doc = ScriptDocument::new(
             rel.to_owned(),
             source,
             !wrote_disk,
             &self.scripts.behavior_registry,
         );
+        if wrote_disk {
+            doc.found_on_disk(source);
+        }
         self.scripts.documents.insert(rel.to_owned(), doc);
         self.scripts.recompile_all_package();
         self.open_project_file(rel);
