@@ -175,6 +175,14 @@ delivery times, particularly for bursts. Median delivery times differed by less 
 0.1 µs. The tail varied widely across blocks. These measurements leave steady-state
 latency non-regression unproven, especially under load.
 
+A repeat with the two executables in reverse order measured 10.530 µs (Ring)
+and 11.802 µs (hybrid) median single delivery. Burst p99 rose to 30.670 and
+30.669 µs per input respectively. A control passing the identical hybrid
+executable as both arguments measured 30.357 and 24.641 µs at burst p99.
+Each repeat also used 40 blocks. The shared host produced substantial timing
+variation even with identical code. Repeat on isolated hardware before drawing
+a conclusion about the provider's effect on tail latency.
+
 In a separate 150 s FPS game on the loopback relay, all 12 bots resumed their
 original player after a 15 s outage. First state arrived 2,186–2,419 ms after
 restoration. Across 94,311 consecutive state intervals within sessions, p95

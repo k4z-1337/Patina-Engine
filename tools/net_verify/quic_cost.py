@@ -18,10 +18,11 @@ import time
 
 def run(binary, case, cores):
     command = [binary, f"measure_quic_{case}", "--ignored", "--nocapture", "--test-threads=1"]
+    deadline = time.monotonic() + 0.08
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
         try:
             if cores and case == "inputs":
-                pin_workers(child, cores)
+                pin_workers(child, cores, deadline)
             stdout, _ = child.communicate(timeout=60)
         except BaseException:
             child.kill()
@@ -31,16 +32,16 @@ def run(binary, case, cores):
     return parse(stdout, case)
 
 
-def pin_workers(child, cores):
+def pin_workers(child, cores, deadline):
     # Only touch the spawned benchmark process. The input test pauses for
     # 100 ms after connect, before warmup. Never measure a partial assignment.
-    deadline = time.monotonic() + 0.08
     assigned = {}
     while time.monotonic() < deadline:
+        # Linux initially reports a new thread under its parent's name.
+        # Wait for both worker names before setting any affinities.
+        assigned = {}
         for task in Path(f"/proc/{child.pid}/task").iterdir():
             tid = int(task.name)
-            if tid in assigned:
-                continue
             name = (task / "comm").read_text()
             if name.startswith("patina-quic-ser"):
                 cpu = cores[1]
@@ -48,10 +49,13 @@ def pin_workers(child, cores):
                 cpu = cores[2]
             else:
                 cpu = cores[0]
-            os.sched_setaffinity(tid, {cpu})
             assigned[tid] = cpu
         if sorted(assigned.values()) == sorted([cores[0], *cores]):
-            return
+            for tid, cpu in assigned.items():
+                os.sched_setaffinity(tid, {cpu})
+            if time.monotonic() < deadline:
+                return
+            break
         time.sleep(0.0005)
     raise RuntimeError(f"Could not pin poller/server/client before warmup: {assigned}")
 
