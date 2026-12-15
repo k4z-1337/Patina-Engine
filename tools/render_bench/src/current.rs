@@ -274,3 +274,31 @@ impl Bench for Current {
         Ok(())
     }
 }
+
+impl Current {
+    /// Destroy the actual device, wait for the callback, and replace the
+    /// harness-owned output before allowing another frame.
+    pub fn lose_and_recover_device(&mut self) -> Result<(), String> {
+        let old = self.renderer.gpu().device.clone();
+        old.destroy();
+        self.wait_idle()?;
+        if !self.renderer.is_device_lost() || self.frame().is_ok() {
+            return Err("lost device was not detected or accepted a frame".into());
+        }
+        let viewport = &self
+            .render_world
+            .get::<ExtractedView>()
+            .ok_or("no view")?
+            .viewport;
+        pollster::block_on(
+            self.renderer
+                .recreate_device(&RenderSettings::default(), viewport),
+        )
+        .map_err(|e| e.to_string())?;
+        if self.renderer.is_device_lost() || old == self.renderer.gpu().device {
+            return Err("replacement device unavailable".into());
+        }
+        (self.texture, self.target) = output(&self.renderer, self.target.size);
+        Ok(())
+    }
+}

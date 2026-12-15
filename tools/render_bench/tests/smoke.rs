@@ -186,9 +186,26 @@ fn both_renderers_agree_through_a_resize_and_back() {
     );
 }
 
-/// Lean loses its device on purpose and recovers it with its resources, then draws the same
-/// frame as before and as the current renderer. One-sided: the current renderer has no
-/// device-loss recovery to compare (it recovers a lost surface only).
+/// Exercise a forced wgpu device loss with real textures, UI and lighting.
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn current_recovers_a_lost_device_to_the_same_pixels() {
+    for name in ["textures-256", "ui-hud", "lights-64"] {
+        let scene = render_bench::scene::build(name).expect("known scene");
+        let mut current = Current::new(
+            Current::device(false).expect("device"),
+            &scene,
+            &options(name, "native", false),
+        )
+        .expect("current");
+        let before = draw(&mut current);
+        current.lose_and_recover_device().expect("recovery");
+        let after = draw(&mut current);
+        assert!(before == after, "{name} changed after device recovery");
+        assert_eq!(current.drawn(), u64::try_from(scene.sprites.len()).unwrap());
+    }
+}
+
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn lean_recovers_a_lost_device_to_the_same_pixels() {

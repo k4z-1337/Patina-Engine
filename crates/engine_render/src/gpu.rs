@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine_platform::WinitWindow;
 use glam::UVec2;
@@ -45,6 +46,12 @@ pub enum RenderInitError {
     RequestDevice(String),
     /// The adapter cannot present to the surface.
     SurfaceUnsupported,
+    /// A browser GL context cannot be restored by requesting another WebGPU device.
+    WebGlContextLost,
+    /// The application owns the overlay's GPU objects.
+    OverlayNeedsRebuild,
+    /// A registered post shader failed validation on the replacement device.
+    RestoreShader(String),
 }
 
 impl fmt::Display for RenderInitError {
@@ -53,6 +60,14 @@ impl fmt::Display for RenderInitError {
             Self::CreateSurface(e) => write!(f, "failed to create the window surface: {e}"),
             Self::NoAdapter(e) => write!(f, "no suitable GPU adapter: {e}"),
             Self::RequestDevice(e) => write!(f, "GPU device request failed: {e}"),
+            Self::WebGlContextLost => {
+                write!(f, "WebGL2 context lost: reload the canvas and renderer")
+            }
+            Self::OverlayNeedsRebuild => write!(
+                f,
+                "remove the overlay before recovery and recreate it on the new device"
+            ),
+            Self::RestoreShader(e) => write!(f, "cannot restore post shader: {e}"),
             Self::SurfaceUnsupported => write!(f, "the adapter cannot present to this surface"),
         }
     }
@@ -120,6 +135,42 @@ impl GpuContext {
         };
         let state = SurfaceState::new(&gpu, window, surface, size, vsync, settings)?;
         Ok((gpu, state))
+    }
+
+    /// The renderer owns the device's loss callback. The callback may run on
+    /// a driver thread, so leave all rebuilding to the next frame boundary.
+    pub(crate) fn watch_loss(&self) -> Arc<AtomicBool> {
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&lost);
+        self.device
+            .set_device_lost_callback(move |reason, message| {
+                flag.store(true, Ordering::Release);
+                log::warn!("engine_render: device lost ({reason:?}): {message}");
+            });
+        lost
+    }
+
+    /// Request a fresh adapter, device and queue on the original instance.
+    /// This keeps a browser canvas on its original backend. External resources
+    /// must be rebuilt on the returned device. See [`crate::Renderer::recreate_device`].
+    pub async fn recreate_device(
+        &self,
+        surface: Option<&SurfaceState>,
+        settings: &RenderSettings,
+    ) -> Result<Self, RenderInitError> {
+        #[cfg(target_family = "wasm")]
+        if self.backend() == wgpu::Backend::Gl {
+            return Err(RenderInitError::WebGlContextLost);
+        }
+        let instance = self.instance.clone();
+        let adapter = request_adapter(&instance, surface.map(|s| &s.surface), settings).await?;
+        let (device, queue) = request_device(&adapter).await?;
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+        })
     }
 
     /// Backend in use (`Dx12`, `Vulkan`, `Metal`, `Gl`, `BrowserWebGpu`).
@@ -296,6 +347,21 @@ impl SurfaceState {
             config,
             needs_reconfigure: false,
         })
+    }
+
+    /// Reuse the existing window/canvas, checking the replacement adapter
+    /// before configuring it. Never present with a stale format or alpha mode.
+    pub(crate) fn rebind(&mut self, gpu: &GpuContext) -> Result<(), RenderInitError> {
+        let caps = self.surface.get_capabilities(&gpu.adapter);
+        if !caps.formats.contains(&self.config.format)
+            || !caps.alpha_modes.contains(&self.config.alpha_mode)
+            || self.size().max_element() > gpu.max_texture_dimension()
+        {
+            return Err(RenderInitError::SurfaceUnsupported);
+        }
+        self.surface.configure(&gpu.device, &self.config);
+        self.needs_reconfigure = false;
+        Ok(())
     }
 
     /// Swapchain format.

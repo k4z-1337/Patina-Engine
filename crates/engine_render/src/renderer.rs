@@ -1,5 +1,6 @@
 //! The per-frame renderer stored in `RenderResources`, its output targets and the render system.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine_assets::{AssetEvent, AssetServer, ImageAsset, PaletteAsset};
@@ -207,6 +208,7 @@ pub struct Renderer {
     #[cfg(feature = "profiling")]
     timer: Option<crate::gpu_timing::FrameTimer>,
     gpu: GpuContext,
+    device_lost: Arc<AtomicBool>,
     surface: Option<SurfaceState>,
     /// One scene target per cached scene size (the unzoomed size and up to three zoom steps).
     scene: SceneCache,
@@ -265,6 +267,7 @@ impl Renderer {
         Self {
             #[cfg(feature = "profiling")]
             timer: crate::gpu_timing::FrameTimer::new(&gpu.device),
+            device_lost: gpu.watch_loss(),
             gpu,
             surface,
             scene,
@@ -313,6 +316,41 @@ impl Renderer {
     /// Device context (create external targets on `gpu().device`).
     pub fn gpu(&self) -> &GpuContext {
         &self.gpu
+    }
+
+    /// The device loss callback has fired. Frames are skipped until recovery.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Rebuild device-owned caches and passes. The next frame uploads assets
+    /// again from the asset server. Recreate external targets on `gpu().device`
+    /// before drawing. Windowed games using `render_system` recover automatically.
+    pub async fn recreate_device(
+        &mut self,
+        settings: &RenderSettings,
+        viewport: &ViewportConfig,
+    ) -> Result<(), RenderInitError> {
+        if self.has_overlay_pass() {
+            return Err(RenderInitError::OverlayNeedsRebuild);
+        }
+        let gpu = self
+            .gpu
+            .recreate_device(self.surface.as_ref(), settings)
+            .await?;
+        let mut next = Self::new(gpu, None, viewport);
+        next.post_registry
+            .restore(&next.gpu.device, &self.post_registry)
+            .await?;
+        if let Some(surface) = &mut self.surface {
+            surface.rebind(&next.gpu)?;
+        }
+        next.surface = self.surface.take();
+        next.pending_size = self.pending_size;
+        next.post_registry
+            .inherit_flash_limit(&mut self.post_registry);
+        *self = next;
+        Ok(())
     }
 
     /// Install or replace a programmable screen pass for a transition or a native post stage. Supply a WGSL fragment entry
@@ -499,6 +537,9 @@ impl Renderer {
         res: &Resources,
         target: &RenderTarget,
     ) -> RenderFrameStats {
+        if self.is_device_lost() {
+            return RenderFrameStats::default();
+        }
         self.handle_events(res);
         match target {
             RenderTarget::External(external) => self.draw(
@@ -521,6 +562,9 @@ impl Renderer {
         res: &Resources,
         target: &ExternalTarget,
     ) -> RenderFrameStats {
+        if self.is_device_lost() {
+            return RenderFrameStats::default();
+        }
         self.handle_events(res);
         self.draw(
             render_world,
@@ -540,6 +584,9 @@ impl Renderer {
         res: &Resources,
         target: &ExternalTarget,
     ) -> RenderFrameStats {
+        if self.is_device_lost() {
+            return RenderFrameStats::default();
+        }
         self.handle_events(res);
         self.draw(
             render_world,
@@ -576,7 +623,9 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let stats = self.draw(render_world, res, &view, size, format, true);
-        self.gpu.queue.present(frame);
+        if stats.rendered {
+            self.gpu.queue.present(frame);
+        }
         stats
     }
 
@@ -1168,7 +1217,13 @@ impl Renderer {
         if measure && let Some(t) = &self.timer {
             t.end(&mut encoder);
         }
+        if self.is_device_lost() {
+            return RenderFrameStats::default();
+        }
         self.gpu.queue.submit(std::iter::once(encoder.finish()));
+        if self.is_device_lost() {
+            return RenderFrameStats::default();
+        }
         #[cfg(feature = "profiling")]
         if measure && let Some(t) = &mut self.timer {
             t.submitted();
@@ -1203,7 +1258,7 @@ fn invalidate_image(
     look.invalidate_image(image);
 }
 
-type InitResult = Result<(GpuContext, Option<SurfaceState>), RenderInitError>;
+type InitResult = Result<Renderer, RenderInitError>;
 type InitSlot = Arc<Mutex<Option<InitResult>>>;
 
 /// Asynchronous initialisation state kept in `RenderResources` until the [`Renderer`] exists.
@@ -1228,17 +1283,42 @@ fn poll_renderer_init(
     res: &Resources,
     render_res: &mut Resources,
 ) -> bool {
-    if render_res.contains::<Renderer>() {
-        return true;
+    if let Some(renderer) = render_res.get::<Renderer>() {
+        if !renderer.is_device_lost() {
+            return true;
+        }
+        // An embedder owns its external target and must replace it in the
+        // same operation as the device. Never draw into a stale view.
+        if renderer.surface().is_none()
+            || matches!(
+                render_res.get::<RenderTarget>(),
+                Some(RenderTarget::External(_))
+            )
+        {
+            return false;
+        }
     }
     if render_res.get::<RendererInit>().is_none() {
+        let viewport = render_world
+            .get::<ExtractedView>()
+            .map(|v| v.viewport.clone())
+            .or_else(|| res.get::<ViewportConfig>().cloned())
+            .unwrap_or_default();
         let settings = render_res
             .get::<RenderSettings>()
             .cloned()
             .unwrap_or_default();
         let slot: InitSlot = Arc::default();
         let out = Arc::clone(&slot);
-        if settings.present_to_window {
+        if let Some(mut renderer) = render_res.remove::<Renderer>() {
+            spawn_init(async move {
+                let result = renderer
+                    .recreate_device(&settings, &viewport)
+                    .await
+                    .map(|()| renderer);
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            });
+        } else if settings.present_to_window {
             let Some(window) = res.get::<WindowResource>() else {
                 return false; // The platform has not created the window yet.
             };
@@ -1247,14 +1327,14 @@ fn poll_renderer_init(
             spawn_init(async move {
                 let result = GpuContext::new_for_window(handle, size, vsync, &settings)
                     .await
-                    .map(|(gpu, surface)| (gpu, Some(surface)));
+                    .map(|(gpu, surface)| Renderer::new(gpu, Some(surface), &viewport));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             });
         } else {
             spawn_init(async move {
                 let result = GpuContext::new_headless(&settings)
                     .await
-                    .map(|gpu| (gpu, None));
+                    .map(|gpu| Renderer::new(gpu, None, &viewport));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             });
         }
@@ -1266,18 +1346,14 @@ fn poll_renderer_init(
         _ => None,
     };
     match result {
-        Some(Ok((gpu, surface))) => {
-            let viewport = render_world
-                .get::<ExtractedView>()
-                .map(|v| v.viewport.clone())
-                .or_else(|| res.get::<ViewportConfig>().cloned())
-                .unwrap_or_default();
-            render_res.insert(Renderer::new(gpu, surface, &viewport));
+        Some(Ok(renderer)) => {
+            render_res.insert(renderer);
             render_res.remove::<RendererInit>();
             true
         }
         Some(Err(error)) => {
             log::error!("engine_render: GPU initialisation failed: {error}");
+            render_res.insert(error);
             render_res.insert(RendererInit::Failed);
             false
         }
@@ -1289,6 +1365,7 @@ fn poll_renderer_init(
 /// the extracted frame to the current [`RenderTarget`] and stores [`RenderFrameStats`].
 pub fn render_system(render_world: &Resources, res: &Resources, render_res: &mut Resources) {
     if !poll_renderer_init(render_world, res, render_res) {
+        render_res.insert(RenderFrameStats::default());
         return;
     }
     let pending_overlay = render_res.remove::<OverlayPassHook>();

@@ -224,12 +224,30 @@ impl Scratch {
 #[derive(Default)]
 pub(crate) struct PostPassRegistry {
     programs: Option<Programs>,
+    registered: std::collections::BTreeMap<String, String>,
     surfaces: HashMap<(RenderPhase, bool), Scratch>,
     flash: FlashLimiter,
     #[cfg(feature = "materials")]
     materials: crate::material::PipelineUpdates,
 }
 impl PostPassRegistry {
+    pub(crate) async fn restore(
+        &mut self,
+        device: &wgpu::Device,
+        previous: &Self,
+    ) -> Result<(), crate::RenderInitError> {
+        for (name, source) in &previous.registered {
+            self.register(device, name.clone(), source)
+                .await
+                .map_err(|e| crate::RenderInitError::RestoreShader(format!("{name}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn inherit_flash_limit(&mut self, previous: &mut Self) {
+        self.flash = std::mem::take(&mut previous.flash);
+    }
+
     #[cfg(feature = "materials")]
     pub(crate) fn warm_materials(
         &mut self,
@@ -273,6 +291,7 @@ impl PostPassRegistry {
         if let Some(e) = scope.pop().await {
             return Err(e);
         }
+        self.registered.insert(name.clone(), shader.to_owned());
         programs.custom.insert(
             name,
             CustomProgram {

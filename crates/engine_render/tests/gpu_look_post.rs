@@ -1191,6 +1191,18 @@ fn programmable_post_stack_and_screen_transitions_preserve_aperture() {
     res.insert(set(TransitionKind::Custom("swap".into()), Color::WHITE));
     let out = frame(&mut r, &res);
     assert_eq!(sample(&out, 30, 50), [140, 120, 128, 255]);
+    // Recover the last validated registration, never the rejected edit.
+    r.gpu().device.destroy();
+    r.gpu()
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert!(r.is_device_lost());
+    pollster::block_on(r.recreate_device(&engine_render::RenderSettings::default(), &vp)).unwrap();
+    assert!(
+        frame(&mut r, &res) == out,
+        "lost the registered post shader"
+    );
     res.insert(engine_core::EffectPreferences {
         flash: false,
         ..Default::default()
