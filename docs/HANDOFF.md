@@ -9878,6 +9878,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gate: the full `tools/distribution` unittest, 10 tests, passes on a clean tree.
     - README verified unaffected: the link stays and now resolves in the download.
 
+299. **CI: four macOS test failures are newly visible since item 287; their causes are not yet proven** (hub #3226; Peter, #3227). On `550805c`, the macOS Native job (run 49670122371) failed five test binaries:
+    - `engine_gpu_2d --test hardening_regressions`: `repro_s45_bug6_..._at_100km`. This is the known item 222.
+    - `engine_mcp --test stdio`: `scene_spelling::other_scene_paths_open_as_before`.
+    - `engine_net --lib`: `ws_adapter::tests::fallback_client_pushes_back_on_a_slow_server_without_disconnecting` and `ws_adapter::tests::a_native_client_sheds_states_while_its_server_is_stalled`.
+    - `engine_session` lib: `tests::a_client_attaches_with_the_token_and_the_record_goes_with_the_host`.
+    - `engine_upgrade --test core`: `the_scan_reads_art_folders_and_notes_what_it_cannot_read`. It panics at `core.rs:754` with "Illegal byte sequence" (os error 92) while creating a file whose name is not UTF-8, which APFS refuses.
+
+    Until item 287, cargo stopped at the item 222 binary on macOS. This run is therefore the first time those four binaries ran on macOS since item 209. Whether they failed before is not proven. Linux and Windows pass them. Fixes come one per proven cause. The pushed CI run is the only macOS proof available, because no Mac is available here.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
