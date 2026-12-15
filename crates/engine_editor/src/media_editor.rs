@@ -1,12 +1,12 @@
 //! Asset tabs use the runtime image/clip and audio decoders. Sound loops are authored as
 //! half-open source frame intervals, independent of device sample rate and channel count.
-use crate::loop_draft::LoopDraft;
 use crate::sprite_import::{ImportedSprite, draw_preview};
 use crate::{ProjectItemKind, StudioState};
 use egui::{TextureHandle, Ui};
 use engine_assets::{AssetEvent, AssetServer, AudioAsset, AudioFormat, AudioLoopMeta};
 use engine_audio::{Audio, AudioSettings, AudioStatus, Fade, Sound, encode_wav};
 use engine_core::{EventReader, Resources};
+use engine_sprite::project::sound_loop::LoopDraft;
 
 use std::path::{Path, PathBuf};
 
@@ -44,13 +44,7 @@ impl LoopPanel {
     /// export's limits and refused where export refuses them, in export's words.
     fn load(root: &Path, sound: &str) -> Result<(Self, LoopDraft), String> {
         let track = engine_sprite::project::sound_loop::read(root, sound)?;
-        let draft = LoopDraft::new(
-            track.range(),
-            track.sound.frames(),
-            track.metadata,
-            root,
-            sound,
-        );
+        let draft = LoopDraft::from_track(&track, root, sound);
         Ok((
             Self {
                 sound: track.sound,
@@ -62,19 +56,28 @@ impl LoopPanel {
     }
     fn preview_asset(&self, draft: &LoopDraft) -> Result<AudioAsset, String> {
         draft.validate()?;
-        if draft.range[1] > self.sound.frames() {
+        if draft.range()[1] > self.sound.frames() {
             return Err("The source track length changed. Reopen the tab.".into());
         }
         let c = usize::from(self.sound.channels);
-        let samples =
-            &self.sound.samples[(draft.range[0] as usize) * c..(draft.range[1] as usize) * c];
+        let offset = |frame: u64| {
+            usize::try_from(frame)
+                .ok()
+                .and_then(|f| f.checked_mul(c))
+                .ok_or("Loop exceeds the sample buffer")
+        };
+        let [start, end] = draft.range();
+        let samples = self
+            .sound
+            .samples
+            .get(offset(start)?..offset(end)?)
+            .ok_or("Loop exceeds the sample buffer")?;
         Ok(AudioAsset {
             path: "preview.wav".into(),
             format: AudioFormat::Wav,
             bytes: encode_wav(samples, self.sound.channels, self.sound.sample_rate),
             loop_meta: draft
-                .original
-                .as_deref()
+                .original()
                 .and_then(|s| serde_json::from_str::<AudioLoopMeta>(s).ok())
                 .map(|m| AudioLoopMeta {
                     volume_db: m.volume_db,
@@ -94,7 +97,7 @@ impl LoopPanel {
         });
         audio.set_music(handle, Fade::NONE);
         self.playback = Some(LoopPlayback {
-            range: draft.range,
+            range: draft.range(),
             audio,
             res,
             reader: Default::default(),
@@ -115,7 +118,7 @@ impl LoopPanel {
                 .enumerate()
             {
                 ui.label(label);
-                let mut value = draft.range[i];
+                let mut value = draft.range()[i];
                 let response =
                     ui.add(egui::DragValue::new(&mut value).range(0..=self.sound.frames()));
                 if response.changed() {
@@ -140,7 +143,7 @@ impl LoopPanel {
         if self
             .playback
             .as_ref()
-            .is_some_and(|p| p.range != draft.range)
+            .is_some_and(|p| p.range != draft.range())
         {
             self.playback = None;
         }
@@ -260,7 +263,7 @@ mod tests {
         // Reopened after a crash: the loop comes back unsaved; Discard forgets it.
         let (_, mut again) = LoopPanel::load(root, rel).unwrap();
         assert!(again.recover());
-        assert_eq!(again.range, [2, 4]);
+        assert_eq!(again.range(), [2, 4]);
         assert!(again.dirty());
         again.discard();
         assert!(!sidecar.exists());
@@ -307,11 +310,11 @@ mod tests {
         assert_eq!(studio.document_history_counts(), (1, 0));
         assert_eq!(studio.document_history_labels(), ["Edit loop points"]);
         studio.undo().unwrap();
-        assert_eq!(studio.loop_drafts[original].range, [0, 4]);
+        assert_eq!(studio.loop_drafts[original].range(), [0, 4]);
         assert_eq!(studio.undo().unwrap(), None);
         assert_eq!(studio.doc, map_before);
         studio.redo().unwrap();
-        assert_eq!(studio.loop_drafts[original].range, [2, 4]);
+        assert_eq!(studio.loop_drafts[original].range(), [2, 4]);
 
         fs::write(&new_meta, "occupied").unwrap();
         assert!(studio.rename_project_file(original, "creek").is_err());
@@ -369,7 +372,7 @@ mod tests {
         )
         .unwrap();
         let (panel, mut draft) = LoopPanel::load(&dir, &name).unwrap();
-        draft.range = [1, 3];
+        draft.set([1, 3]).unwrap();
         let asset = panel.preview_asset(&draft).unwrap();
         let decoded = decode_audio(&asset.bytes, asset.format, asset.loop_meta.as_ref()).unwrap();
         assert_eq!((decoded.channels, decoded.frames()), (2, 2));
@@ -386,9 +389,9 @@ mod tests {
             LoopPanel::load(&dir, &name).unwrap().0.sound.loop_frames,
             Some((1, 3))
         );
-        draft.range = [3, 3];
+        draft.edit(0, 3, false);
         assert!(draft.save().is_err());
-        draft.range = [1, 2];
+        draft.set([1, 2]).unwrap();
         fs::write(&side, "{}").unwrap();
         assert!(draft.save().is_err());
         assert_eq!(fs::read_to_string(&side).unwrap(), "{}");
@@ -547,7 +550,7 @@ mod tests {
         );
         let len = u64::try_from(engine_sprite_import::MAX_RECIPE_BYTES).unwrap() + 1;
         assert_eq!(fs::metadata(&side).unwrap().len(), len, "nothing written");
-        assert!(draft.dirty() && draft.range == [1, 4], "the edit stays");
+        assert!(draft.dirty() && draft.range() == [1, 4], "the edit stays");
         fs::write(&side, good).unwrap();
         draft.save().unwrap();
         assert!(!draft.dirty());
@@ -559,7 +562,7 @@ mod tests {
         assert!(LoopPanel::load(dir.path(), rel).is_err());
         fs::remove_file(&side).unwrap();
         let (panel, draft) = LoopPanel::load(dir.path(), rel).unwrap();
-        assert_eq!((panel.sound.loop_frames, draft.original), (None, None));
+        assert_eq!((panel.sound.loop_frames, draft.original()), (None, None));
     }
 
     /// The most export reads of a sound, and so of a track the loop tab opens.
@@ -586,7 +589,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rel = track(dir.path(), None);
         let (panel, draft) = LoopPanel::load(dir.path(), rel).unwrap();
-        assert_eq!((panel.sound.frames(), draft.range), (4, [0, 4]));
+        assert_eq!((panel.sound.frames(), draft.range()), (4, [0, 4]));
         assert_eq!(unreadable(dir.path(), rel), None);
 
         sparse_track(dir.path(), rel, TRACK_LIMIT);
@@ -710,7 +713,7 @@ mod tests {
         );
         let held = &studio.loop_drafts[rel];
         assert!(
-            held.dirty() && held.range == [1, 4],
+            held.dirty() && held.range() == [1, 4],
             "the unsaved loop stays"
         );
         assert_eq!(fs::metadata(root.join(rel)).unwrap().len(), TRACK_LIMIT + 1);
@@ -721,7 +724,7 @@ mod tests {
         show(&mut preview, &mut studio);
         assert!(matches!(preview.loaded, Some(Ok(Media::Sound(_)))));
         let held = studio.loop_drafts.get_mut(rel).unwrap();
-        assert_eq!(held.range, [1, 4], "reopened with the held loop");
+        assert_eq!(held.range(), [1, 4], "reopened with the held loop");
         held.save().unwrap();
         let saved: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&side).unwrap()).unwrap();

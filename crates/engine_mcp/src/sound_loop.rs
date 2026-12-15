@@ -1,6 +1,6 @@
 //! `sound_loop`: Studio's loop tab over MCP. It reads, checks and saves a track's loop points
 //! with the code the loop tab runs ([`engine_sprite::project::sound_loop`]): the same sidecar,
-//! limits, refusals and words. Each save this session made can be undone, newest first.
+//! limits, refusals and words. Studio lends its loop drafts. Standalone saves keep their own undo.
 use crate::schema::{Access, Tool};
 use crate::session::failure;
 use engine_sprite::project::sound_loop;
@@ -30,6 +30,8 @@ enum Op {
     Read,
     Set,
     Undo,
+    Redo,
+    Save,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +75,7 @@ impl Loops {
         root: &Path,
         args: Value,
         writable: bool,
+        hosted: Option<&mut sound_loop::LoopDrafts>,
     ) -> Result<(Value, Option<String>), Value> {
         let a: Args = crate::session::arguments(args)?;
         if !a.dry_run && !matches!(a.op, Op::Read) && !writable {
@@ -83,7 +86,16 @@ impl Loops {
                 "The project owner can launch with --write to grant edits; dry_run previews need none.",
             ));
         }
+        if let Some(drafts) = hosted {
+            return lent(drafts, root, a);
+        }
         match a.op {
+            Op::Save | Op::Redo => Err(failure(
+                "sound_loop_not_hosted",
+                "This session saves each set immediately",
+                "op",
+                "Use read, set or undo. Separate save and redo require a host lending loop drafts.",
+            )),
             Op::Read => {
                 let path = required(a.path.as_ref(), "path")?;
                 let track = sound_loop::read(root, path).map_err(|e| refused(e, "path"))?;
@@ -161,12 +173,131 @@ impl Loops {
     }
 }
 
+/// Hosted edits live in the tab. Only an explicit save writes the sidecar.
+fn lent(
+    drafts: &mut sound_loop::LoopDrafts,
+    root: &Path,
+    a: Args,
+) -> Result<(Value, Option<String>), Value> {
+    let path = required(a.path.as_ref(), "path")?;
+    if matches!(a.op, Op::Read) {
+        let track = sound_loop::read(root, path).map_err(|e| refused(e, "path"))?;
+        let mut recovered = false;
+        let d = drafts.entry(path.clone()).or_insert_with(|| {
+            let mut d = sound_loop::LoopDraft::from_track(&track, root, path);
+            recovered = d.recover();
+            d
+        });
+        let sound = &track.sound;
+        let mut result = view(path, d);
+        result["sample_rate"] = json!(sound.sample_rate);
+        result["channels"] = json!(sound.channels);
+        result["frames"] = json!(sound.frames());
+        result["duration_secs"] = json!(sound.duration_secs());
+        result["recovered"] = json!(recovered);
+        return Ok((result, None));
+    }
+    let expected = required(a.expected_revision.as_ref(), "expected_revision")?;
+    let held = drafts.get_mut(path).ok_or_else(|| {
+        failure(
+            "sound_loop_not_open",
+            format!("Loop points for `{path}` are not open"),
+            "path",
+            "Use sound_loop read first.",
+        )
+    })?;
+    let revision = held.revision().to_string();
+    if held.revision() == u64::MAX {
+        return Err(failure(
+            "sound_loop_revision_exhausted",
+            format!("No revisions left for `{path}`"),
+            "expected_revision",
+            "Save drafts in Studio and restart the host.",
+        ));
+    }
+    if *expected != revision {
+        let mut v = failure(
+            "revision_conflict",
+            format!("Loop points for `{path}` changed"),
+            "expected_revision",
+            "Read the shared loop draft again before editing.",
+        );
+        v["expected"] = json!(expected);
+        v["actual"] = json!(revision);
+        return Err(v);
+    }
+    let before = held.range();
+    let old_revision = held.revision();
+    let mut preview;
+    let draft = if a.dry_run {
+        preview = held.preview();
+        &mut preview
+    } else {
+        held
+    };
+    let action = match a.op {
+        Op::Set => {
+            let range = *required(a.range.as_ref(), "loop")?;
+            let track = sound_loop::read(root, path).map_err(|e| refused(e, "path"))?;
+            sound_loop::check(range, track.sound.frames()).map_err(|e| refused(e, "loop"))?;
+            draft.set(range).map_err(|e| refused(e, "loop"))?;
+            "Edit"
+        }
+        Op::Undo | Op::Redo => {
+            let undo = matches!(a.op, Op::Undo);
+            let step = if undo { draft.undo() } else { draft.redo() };
+            if step.is_none() {
+                return Err(failure(
+                    if undo {
+                        "nothing_to_undo"
+                    } else {
+                        "nothing_to_redo"
+                    },
+                    format!("No such history step for `{path}`"),
+                    "op",
+                    "Read the loop draft and check the undo and redo counts.",
+                ));
+            }
+            if undo { "Undo" } else { "Redo" }
+        }
+        Op::Save => {
+            if a.dry_run {
+                draft.check_save()
+            } else {
+                draft.save()
+            }
+            .map_err(|e| refused(e, "path"))?;
+            "Save"
+        }
+        Op::Read => return Ok((view(path, draft), None)),
+    };
+    let changed = old_revision != draft.revision() || matches!(a.op, Op::Save);
+    let mut result = view(path, draft);
+    result["before"] = json!(before);
+    result["dry_run"] = json!(a.dry_run);
+    result["changed"] = json!(changed);
+    if a.dry_run {
+        result["revision"] = json!(revision);
+    }
+    Ok((
+        result,
+        (!a.dry_run && changed).then(|| format!("{action} loop points · {path}")),
+    ))
+}
+
+fn view(path: &str, d: &sound_loop::LoopDraft) -> Value {
+    let (undo, redo) = d.history();
+    // The tab retains at most 128 steps in either direction.
+    json!({"path":path,"draft":true,"loop":d.range(),"saved":!d.dirty(),"revision":d.revision().to_string(),
+        "undo":u64::try_from(undo).unwrap_or(u64::MAX).to_string(),"redo":u64::try_from(redo).unwrap_or(u64::MAX).to_string()})
+}
+
 pub(crate) fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "sound_loop",
-        description: "Studio's loop tab: read, set or undo a track's loop.",
+        description: "Read or edit loops. Studio drafts require save.",
         access: Access::PreviewOrWrite,
-        input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo"]},"path":{"type":"string"},
+        input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo","redo","save"]},"path":{"type":"string"},
             "loop":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
             "expected_revision":{"type":"string"},"dry_run":{"type":"boolean"}},
             "required":["op"],"additionalProperties":false}),

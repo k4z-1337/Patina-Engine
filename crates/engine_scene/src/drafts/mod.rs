@@ -59,6 +59,14 @@ pub enum UnsavedDraft {
         #[serde(serialize_with = "decimal")]
         revision: u64,
     },
+    /// Unsaved sound loop endpoints in sample frames, end exclusive.
+    SoundLoop {
+        path: String,
+        #[serde(rename = "loop")]
+        range: [u64; 2],
+        #[serde(serialize_with = "decimal")]
+        revision: u64,
+    },
     /// A prefab with edits not yet written.
     Prefab {
         /// Project-relative path of the prefab file.

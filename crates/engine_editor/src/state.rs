@@ -1186,7 +1186,9 @@ pub struct StudioState {
     /// Command Palette or the History panel; `None` is the user's own.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) session_dir: Option<std::path::PathBuf>,
-    pub(crate) loop_drafts: BTreeMap<String, crate::loop_draft::LoopDraft>,
+    /// Shared loop-point drafts keyed by track path.
+    #[cfg(not(target_family = "wasm"))]
+    pub loop_drafts: engine_sprite::project::sound_loop::LoopDrafts,
     /// An undo or redo from the Undo History panel waiting for the user to confirm that the
     /// entries it needs go too (ADR-0014 (g): a cascade is never silent).
     pub history_prompt: Option<HistoryPrompt>,
@@ -1345,6 +1347,7 @@ impl StudioState {
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]
             import_checks: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
             loop_drafts: BTreeMap::new(),
             recent_projects: vec![
                 RecentProjectEntry {
@@ -1965,6 +1968,7 @@ impl StudioState {
         if let PendingDestructiveAction::ImportLdtk { path, level } = &pending {
             self.import_ldtk_from(Path::new(path.trim()), level.as_deref())?;
             self.scripts.discard_dirty_drafts();
+            #[cfg(not(target_family = "wasm"))]
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
@@ -1985,6 +1989,7 @@ impl StudioState {
         );
         if replacing {
             self.scripts.discard_dirty_drafts();
+            #[cfg(not(target_family = "wasm"))]
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
@@ -3521,7 +3526,13 @@ impl StudioState {
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
             self.files.open_tabs.get(self.files.active_tab)
         {
+            #[cfg(not(target_family = "wasm"))]
             return Ok(self.loop_drafts.get_mut(rel_path).and_then(|d| d.undo()));
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = rel_path;
+                return Ok(None);
+            }
         }
         let Some(id) = self.undo.newest_undo_by(engine_scene::actor::STUDIO) else {
             self.nothing_of_yours(self.undo.undo_len(), "undo");
@@ -3720,7 +3731,13 @@ impl StudioState {
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
             self.files.open_tabs.get(self.files.active_tab)
         {
+            #[cfg(not(target_family = "wasm"))]
             return Ok(self.loop_drafts.get_mut(rel_path).and_then(|d| d.redo()));
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = rel_path;
+                return Ok(None);
+            }
         }
         let Some(id) = self.undo.newest_redo_by(engine_scene::actor::STUDIO) else {
             self.nothing_of_yours(self.undo.redo_len(), "redo");
@@ -3840,6 +3857,7 @@ impl StudioState {
         if discard_edits {
             // The confirmed whole-project discard differs from switching editor tabs.
             self.scripts.discard_dirty_drafts();
+            #[cfg(not(target_family = "wasm"))]
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
@@ -3858,7 +3876,7 @@ impl StudioState {
         };
         if !in_current_project {
             if self.scripts.has_dirty_scripts()
-                || self.loop_drafts.values().any(|d| d.dirty())
+                || self.has_dirty_loops()
                 || self.prefab_drafts.any_dirty()
                 || self.parked_maps.values().any(|map| map.undo.is_dirty())
             {
@@ -4174,7 +4192,7 @@ impl StudioState {
         {
             let dirty = self.scripts.has_dirty_scripts()
                 || self.prefab_drafts.any_dirty()
-                || self.loop_drafts.values().any(|d| d.dirty());
+                || self.has_dirty_loops();
             if paused || !dirty {
                 self.draft_autosave_timer_secs = 0.0;
             } else {
@@ -6160,7 +6178,7 @@ end
     /// True if any open map or script has unsaved edits.
     pub fn has_any_unsaved_changes(&self) -> bool {
         self.undo.is_dirty()
-            || self.loop_drafts.values().any(|d| d.dirty())
+            || self.has_dirty_loops()
             || self.prefab_drafts.any_dirty()
             || self.parked_maps.values().any(|map| map.undo.is_dirty())
             || self.scripts.has_dirty_scripts()
@@ -6188,6 +6206,9 @@ end
         drafts.extend(self.animator_drafts.read_unsaved());
         drafts.extend(self.scripts.drafts.read_unsaved());
         drafts.extend(self.prefab_drafts.read_unsaved());
+        drafts.extend(engine_sprite::project::sound_loop::unsaved(
+            &self.loop_drafts,
+        ));
         drafts
     }
 
@@ -6240,6 +6261,17 @@ end
         }
     }
 
+    fn has_dirty_loops(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.loop_drafts.values().any(|d| d.dirty())
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
+    }
+
     /// Checks whether a specific project-relative path has unsaved edits.
     pub fn is_project_path_dirty(&self, rel_path: &str) -> bool {
         let norm = rel_path.replace('\\', "/");
@@ -6252,6 +6284,7 @@ end
                 .get(&norm)
                 .is_some_and(|map| map.undo.is_dirty());
         }
+        #[cfg(not(target_family = "wasm"))]
         if let Some(draft) = self.loop_drafts.get(&norm) {
             return draft.dirty();
         }
@@ -6719,6 +6752,16 @@ end
                 kind: ProjectItemKind::Prefab,
                 ..
             }) => self.prefab_drafts.discard(&rel_path),
+            #[cfg(not(target_family = "wasm"))]
+            Some(OpenTabKind::AssetPreview {
+                rel_path,
+                kind: ProjectItemKind::Sound,
+                ..
+            }) => {
+                if let Some(draft) = self.loop_drafts.get_mut(&rel_path) {
+                    draft.discard();
+                }
+            }
             _ => {}
         }
         self.last_error_banner = None;
@@ -6744,6 +6787,7 @@ end
         let removed = self.files.open_tabs.remove(tab_index);
         self.keep_close_prompt_after_removing(tab_index);
         self.prefab_drafts.close(removed.canonical_path());
+        #[cfg(not(target_family = "wasm"))]
         self.loop_drafts.remove(removed.canonical_path());
         if let OpenTabKind::MapScene { rel_path } = removed {
             self.parked_maps.remove(&rel_path);
@@ -6807,6 +6851,7 @@ end
         // File undo records name paths in the old project; never replay them in a new one.
         self.files.file_undo_stack.clear();
         self.prefab_drafts.clear();
+        #[cfg(not(target_family = "wasm"))]
         self.loop_drafts.clear();
         self.parked_maps.clear();
         self.scripts.drafts.documents.clear();
@@ -7458,10 +7503,8 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             self.scripts.active_script = Some(new_norm.to_owned());
         }
         self.prefab_drafts.relocated(old_norm, new_norm);
-        if let Some(draft) = self.loop_drafts.remove(old_norm) {
-            #[cfg(not(target_family = "wasm"))]
-            let mut draft = draft;
-            #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(mut draft) = self.loop_drafts.remove(old_norm) {
             if let Some(root) = &self.files.project_root {
                 draft.relocate(root, new_norm);
             }
