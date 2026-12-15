@@ -136,6 +136,29 @@ impl BuiltInMoveSim {
         Self::new(0.0, 256)
     }
 
+    /// Make the checkpoint between removal and replacement of one world entity.
+    /// Only called for edits which would otherwise restart the journal. Round-trip
+    /// through the built-in simulation so the midpoint is itself replayable.
+    pub(crate) fn removal_checkpoint(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+        let mut old = Self::for_replay();
+        let mut new = Self::for_replay();
+        old.restore_checkpoint(before).ok()?;
+        new.restore_checkpoint(after).ok()?;
+        let removed = {
+            let mut missing = old
+                .server
+                .entity_ids()
+                .filter(|id| new.server.entity(*id).is_none());
+            let id = missing.next()?;
+            if missing.next().is_some() || old.players.values().any(|(_, avatar)| *avatar == id) {
+                return None;
+            }
+            id
+        };
+        old.server.despawn_entity(removed);
+        old.capture_checkpoint().ok()
+    }
+
     /// The replication server holding the simulation's entities.
     #[must_use]
     pub fn replication(&self) -> &ReplicationServer {

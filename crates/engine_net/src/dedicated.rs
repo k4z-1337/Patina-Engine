@@ -386,12 +386,20 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
         // A missing base still permits a complete restore, as in version 3.
         let before = self.sim.capture_checkpoint().ok();
         edit(&mut self.sim);
-        match self
-            .sim
-            .capture_checkpoint()
-            .and_then(|after| ReplayEvent::world_edit(before.as_deref(), &after))
-        {
-            Ok(event) => self.record_event(event),
+        match self.sim.capture_checkpoint().and_then(|after| {
+            ReplayEvent::world_edit(
+                &self.journal.sim_id,
+                before.as_deref(),
+                &after,
+                MAX_REPLAY_FRAME_EVENT_BYTES - self.pending_event_bytes,
+            )
+        }) {
+            Ok((first, second)) => {
+                self.record_event(first);
+                if let Some(event) = second {
+                    self.record_event(event);
+                }
+            }
             Err(e) => self.stop_journal(&e),
         }
     }
@@ -2084,8 +2092,12 @@ mod tests {
     }
 
     fn large_world() -> BuiltInMoveSim {
+        world_until(1900)
+    }
+
+    fn world_until(end: u32) -> BuiltInMoveSim {
         let mut sim = BuiltInMoveSim::new(128.0, 64);
-        for id in 100..1900 {
+        for id in 100..end {
             sim.replication_mut()
                 .upsert_entity(ReplicatedState2d::from_pixels(
                     ReplicatedId(id),
@@ -2167,6 +2179,114 @@ mod tests {
         assert!(NetReplayJournal::from_json_str(&changed.to_json_string().unwrap()).is_err());
     }
 
+    fn replace_entity(sim: &mut BuiltInMoveSim, remove: u32, add: u32) {
+        let mut state = *sim.replication().entity(ReplicatedId(remove)).unwrap();
+        sim.replication_mut().despawn_entity(state.id);
+        state.id = ReplicatedId(add);
+        sim.replication_mut().upsert_entity(state);
+    }
+
+    #[test]
+    fn shifted_entities_in_one_edit_retain_history_and_player_inputs() {
+        let mut host =
+            DedicatedServerHost::with_sim("shift", Net::coop().dedicated(), world_until(3300));
+        let mut t = Scripted::default();
+        let mut p = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut p]);
+        for tick in 1..=5 {
+            if tick == 2 {
+                host.edit_sim(|sim| replace_entity(sim, 100, 3300));
+            } else if tick == 4 {
+                host.edit_sim(|sim| replace_entity(sim, 3300, 100));
+            }
+            t.inbound = vec![p.input(tick, 50)];
+            host.step(&mut t, tick * 16);
+            assert_eq!(host.journal_error(), None);
+            assert_eq!(
+                host.journal_restarts(),
+                0,
+                "unexpected restart at tick {tick}"
+            );
+        }
+        let json = host.journal.to_json_string().unwrap();
+        let loaded = NetReplayJournal::from_json_str(&json).unwrap();
+        assert_eq!(loaded.format_version, 4);
+        assert_eq!(loaded.frames.len(), 5);
+        for frame in [&loaded.frames[1], &loaded.frames[3]] {
+            assert!(matches!(
+                frame.events.as_slice(),
+                [
+                    ReplayEvent::Patch { .. },
+                    ReplayEvent::Patch { .. },
+                    ReplayEvent::Input { .. }
+                ]
+            ));
+        }
+        let result = verify_and_bisect_replay(&loaded);
+        assert!(result.verified && result.ticks_verified == 5, "{result:?}");
+        assert_eq!(
+            engine_core::digest::sha256_hex(json.as_bytes()),
+            "80688a11060265189e5755e8e342efe832b93597c292fa691e2ed5d602e1b23d"
+        );
+        assert_eq!(
+            loaded.canonical_bundle_digest(),
+            "85f1cadc099f3146bbbeb8df2d277d0d2f1fd2cd26a97ce619c211955932bdda"
+        );
+        let mut changed = loaded;
+        let ReplayEvent::Patch { delta } = &mut changed.frames[1].events[1] else {
+            panic!("expected the insertion patch")
+        };
+        let mut bytes = crate::sim_hook::decode_b64(delta).unwrap();
+        bytes[0] ^= 1;
+        *delta = encode_b64(&bytes);
+        assert!(verify_and_bisect_replay(&changed).unverifiable.is_some());
+    }
+
+    #[test]
+    fn shifted_edit_needs_both_patches_to_fit_and_the_builtin_format() {
+        let mut sim = world_until(3300);
+        let before = sim.capture_checkpoint().unwrap();
+        replace_entity(&mut sim, 100, 3300);
+        let after = sim.capture_checkpoint().unwrap();
+        assert_eq!(before.len(), after.len());
+        let encode =
+            |id, remaining| ReplayEvent::world_edit(id, Some(&before), &after, remaining).unwrap();
+        let (first, second) = encode(sim.sim_id(), MAX_REPLAY_FRAME_EVENT_BYTES);
+        let required = first.cost().checked_add(second.unwrap().cost()).unwrap();
+        assert!(encode(sim.sim_id(), required).1.is_some());
+        for (id, room) in [
+            (sim.sim_id(), required - 1),
+            ("game.custom.v1", MAX_REPLAY_FRAME_EVENT_BYTES),
+        ] {
+            let (event, next) = encode(id, room);
+            assert!(matches!(event, ReplayEvent::Restore { .. }));
+            assert!(event.cost() > room && next.is_none());
+        }
+    }
+
+    #[test]
+    fn shifted_edits_still_verify_after_checkpoint_eviction() {
+        let mut host =
+            DedicatedServerHost::with_sim("shift", Net::coop().dedicated(), world_until(3300));
+        host.journal.max_frames = 4;
+        let mut t = Scripted::default();
+        for tick in 1..=10 {
+            let (remove, add) = if tick % 2 == 1 {
+                (100, 3300)
+            } else {
+                (3300, 100)
+            };
+            host.edit_sim(|sim| replace_entity(sim, remove, add));
+            host.step(&mut t, tick * 16);
+        }
+        assert_eq!(host.journal_restarts(), 0);
+        let loaded =
+            NetReplayJournal::from_json_str(&host.journal.to_json_string().unwrap()).unwrap();
+        assert_eq!(loaded.frames.front().unwrap().tick, 7);
+        let result = verify_and_bisect_replay(&loaded);
+        assert!(result.verified && result.ticks_verified == 4, "{result:?}");
+    }
+
     #[test]
     fn two_edits_in_a_frame_replay_in_order_after_checkpoint_eviction() {
         let mut host =
@@ -2205,18 +2325,34 @@ mod tests {
     #[test]
     #[ignore = "measurement: cargo test --release -p engine_net --lib large_world_edit_cost -- --ignored --nocapture"]
     fn large_world_edit_cost() {
-        let mut host =
-            DedicatedServerHost::with_sim("cost", Net::coop().dedicated(), large_world());
+        measure_edit_cost("sparse", large_world(), |sim, _| {
+            sim.replication_mut()
+                .entity_mut(ReplicatedId(1020))
+                .unwrap()
+                .pos_x_q64 += 1;
+        });
+        measure_edit_cost("shift", world_until(3300), |sim, tick| {
+            let (remove, add) = if tick % 2 == 1 {
+                (100, 3300)
+            } else {
+                (3300, 100)
+            };
+            replace_entity(sim, remove, add);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn measure_edit_cost(
+        label: &str,
+        sim: BuiltInMoveSim,
+        edit: impl Fn(&mut BuiltInMoveSim, u64),
+    ) {
+        let mut host = DedicatedServerHost::with_sim("cost", Net::coop().dedicated(), sim);
         let mut t = Scripted::default();
         let mut samples = Vec::new();
         for tick in 1..=544 {
             let start = std::time::Instant::now();
-            host.edit_sim(|sim| {
-                sim.replication_mut()
-                    .entity_mut(ReplicatedId(1020))
-                    .unwrap()
-                    .pos_x_q64 += 1
-            });
+            host.edit_sim(|sim| edit(sim, tick));
             let elapsed = start.elapsed().as_micros();
             if tick > 32 {
                 samples.push(elapsed);
@@ -2225,10 +2361,10 @@ mod tests {
         }
         samples.sort_unstable();
         let pct = [50, 95, 99].map(|q| samples[(samples.len() - 1) * q / 100]);
-        let event = &host.journal.frames[0].events[0];
+        let events = &host.journal.frames[0].events;
         eprintln!(
-            "edit_sim us p50/p95/p99={pct:?} event cost={} frames={} restarts={}",
-            event.cost(),
+            "{label} edit_sim us p50/p95/p99={pct:?} event cost={} frames={} restarts={}",
+            events.iter().map(ReplayEvent::cost).sum::<usize>(),
             host.journal.frames.len(),
             host.journal_restarts()
         );

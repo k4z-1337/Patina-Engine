@@ -9579,6 +9579,30 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - CI runs this test natively. Its Wasmtime job runs only `engine_net`'s lib, so the wasip1 result above is local.
     - README verified unaffected (test-only).
 
+283. **Networking: one world edit that shifts many sorted entities keeps replay history, reviewed and merged** (Codex's `codex-net-shifted-edits` at `5947ba5`, hub #3105; review in Peter's #3152). Codex's record from the branch:
+    - On 723a9a6 a single replacement across 3,200 sorted entities restarted recording at tick 2. If the direct edit would overflow the frame, the built-in simulation now tries two existing v4 patches through a temporary checkpoint with the departing world entity removed. Both must fit the remaining budget. Custom simulations and the 64 KiB restart policy are unchanged.
+    - The five-tick input replay and its reverse replacement verified on native and Wasmtime with identical JSON hash `80688a1106026518…` and canonical digest `85f1cadc099f3146…`. Tests cover a damaged second patch, exact budget and one byte short, custom hooks and checkpoint eviction. 160 native QUIC and 85 Wasmtime tests passed, plus strict Clippy and formatting. The [release test](networking.md#measured-foundation-numbers-homebase-linux-x86_64) kept 544 ticks with zero restarts, 400 bytes for the first shifted edit and 1,163 µs median recording time on the Ryzen 7 9700X.
+    - My merge review on local main (PQ and item 282 included):
+      - Merge: one README conflict. Both of its lines were new on their sides, and I kept both without the branch label. The code merged cleanly, and the replay journal stays version 4: the split writes two of v4's existing patch events, so no format or migration changes.
+      - Failing before: making `world_edit` never split fails all three new tests. The 3,200-entity replacement restarts the journal, as Codex saw on 723a9a6.
+      - Each guard was checked by mutation:
+        - one byte of slack on the pair budget fails the exact-boundary test;
+        - recording only the first patch fails the history and eviction tests;
+        - allowing custom simulations fails the custom-fallback check.
+      - The tests cover:
+        - both orders (100 → 3300 at tick 2, back at tick 4) with a live player's inputs in the same frames;
+        - a flipped bit in the second patch (replay reports it unverifiable);
+        - eviction down to 4 frames;
+        - the exact budget and 1 byte short;
+        - zero restarts and no dropped edit.
+      - Native and wasip1 under Wasmtime: the hard-coded JSON hash and canonical digest pass on both. `engine_net` lib on wasip1: 85 passed.
+      - The unchecked `MAX_REPLAY_FRAME_EVENT_BYTES - pending_event_bytes` is safe: `edit_sim` returns early when pending exceeds the cap.
+      - Untested guard: the check that refuses to remove a player's avatar for the midpoint. Removing it fails no test. A probe replacing the avatar (`ReplicatedId(1)`) restarts the journal with the guard; without it, it records the patch pair and verifies all 5 ticks. So the guard is conservative, not needed for correctness. The follow-up commit below tests it.
+      - Perf: my two release runs on this Ryzen 7 9700X (not isolated) gave shift p50/p95/p99 1,198/1,364/1,567 and 1,211/1,546/1,650 µs, and sparse 250/418/430 and 253/421/433 µs. Event cost was 400 bytes, with 544 frames and 0 restarts. The medians are close to Codex's figures in `docs/networking.md`; the tails ran higher here.
+      - fmt; `engine_net` Clippy `-D warnings` for all targets with `quic` and with `test-hooks` on 1.98.1 and 1.100.1, for the lib and tests on wasip1, and for `engine_net`/`engine` on wasm32-unknown-unknown. `engine_net` tests: 163 with `quic`, 164 with `test-hooks`.
+      - Reconciled: README and `docs/networking.md` lose the branch labels.
+    - README updated: the shifted-edit line is now main truth, next to the hybrid key exchange line.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

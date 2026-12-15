@@ -399,6 +399,14 @@ capture at that point and checks the resulting SHA-256 before restoring it. A ma
 or a mismatched result stops verification. Capturing and comparing large checkpoints still takes
 time even for a one-byte edit.
 
+Replacing one entity in the built-in simulation can shift thousands of sorted records
+without changing checkpoint size. If the direct edit would overflow the frame, the host tries two version 4 patches. The first removes
+the departing entity in a temporary simulation. The second restores the final state.
+Both patches must fit in the remaining frame budget, including their event overhead.
+There is no simulation tick between them. The host keeps the normal restart rule
+when the pair cannot fit. It never synthesizes this intermediate state for a custom
+game or removes a player-controlled avatar to construct it.
+
 Use `verify_and_bisect_replay_with(&journal, &mut sim)` with a fresh simulation to locate the
 first tick whose checksum differs. `verify_and_bisect_replay` supports the built-in simulation
 and legacy formats 1 and 2. It reports a custom game's journal as `unverifiable` without that
@@ -560,6 +568,12 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     on a 68,422-byte starting checkpoint. The patched journal kept all 24 frames with
     zero restarts. Native and wasm32-wasip1 produced identical 101,437-byte JSON and
     canonical digest `76f533cc2ca6ebad…`.
+  - The same release test also replaces an entity
+    from alternating ends of a 3,200-entity world. On the Ryzen 7 9700X, the edit
+    took 1,163/1,306/1,385 µs (p50/p95/p99 over 512 samples after 32 warmups).
+    The first pair of patches cost 400 bytes including overhead. The original
+    sparse edit took 242/299/358 µs in that run. Both 544-tick journals verified
+    without a restart. This measures recording the edit, excluding the host step.
   - Recording cost (Homebase, Ryzen 7 9700X, release, `v3_journal_cost`): with 64 players each
     sending an input every tick and 1,024 entities, a host step takes about 2.0 ms at p50 with
     recording on or off, before and after the 2,048-frame cap; the difference is within
