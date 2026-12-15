@@ -2,6 +2,9 @@
 //! every scan, whatever the registry loaded before (Peter, hub #3097). A registry that stays
 //! open across changes (Studio, an agent's session) and one built now (a new session, export)
 //! therefore always agree, and each scan names every shadowed file and the one used.
+//!
+//! Native only: project prefab scans read the project's files on disk, which wasm builds lack.
+#![cfg(not(target_family = "wasm"))]
 use engine_scene::{PrefabDocument, PrefabRegistry};
 use std::{fs, path::Path};
 
