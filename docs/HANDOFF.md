@@ -9425,6 +9425,11 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Not run: native Windows or macOS (Codex's Windows cross-check stopped in ring for want of `lib.exe`).
     - README updated: unsaved sound loops are shared while Studio hosts, replacing "Loop-point edits are not shared yet"; the ADR-0014 note and TODO MCP-4 drop their branch labels.
 
+265. **Goal 2: the exported wall's sprite sync walks pieces in order, reviewed and merged** (Peter, hub #3076, item 246). Codex's `codex-wall-tick` (`6c061d3`) merged cleanly. `sync_destruction_sprites` now updates live piece sprites in (structure, piece) order when the keys and entities are unchanged, querying sprite and transform together, and falls back to the old reconciliation otherwise. No simulation, command or format change. [Method and Codex's measurements](destruction.md#profiling-the-exported-wall) (median paired reduction in sprite-sync time 15–16% on Linux; whole-frame medians mixed).
+    - My runs: six `destruction2d` tests with `destruction-2d`; Clippy `-D warnings` all targets on 1.100.1 and 1.98.1; the native wall and script-hit exports with CI's feature list reach their pinned digests (`0xf3a52dd6e81add87`, 180/0/70; `0x9c1fe4eb35ddb243`, 126/0/124).
+    - Mutations caught: a fast path that skips the update, and one that skips the live-entity check.
+    - Not run: the hosted macOS arm64 profile behind item 246's timeout. README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
