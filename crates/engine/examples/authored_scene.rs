@@ -1283,7 +1283,7 @@ pub(crate) fn main() {
                 #[cfg(feature = "destruction-2d")]
                 let destruction = app
                     .resources
-                    .get::<Destruction2d>()
+                    .get::<engine::destruction2d::Destruction2d>()
                     .map_or_else(|| "not started".to_owned(), |d| d.tick().to_string());
                 #[cfg(not(feature = "destruction-2d"))]
                 let destruction = "not built in";
