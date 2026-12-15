@@ -70,6 +70,8 @@ pub enum Access {
     Read,
     Write,
     PreviewOrWrite,
+    /// Always discoverable. A call can read, edit a document or run a preview.
+    ReadWriteExecute,
     Execute,
 }
 pub struct Tool {
@@ -93,6 +95,11 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
 /// Output fields a tool's input schema cannot show, for `docs_search`: what they mean, without
 /// growing `tools/list`. `(tool, field, description)`.
 pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
+    (
+        "net_preset",
+        "pair_status",
+        "The two-player preview is shared with Studio when it hosts the map. Read revision (decimal string), running, tick, axes, views (positions in 1/64 pixels by observer, avatar and x/y), digest, can_undo, can_redo and a recent actor audit. The schema describes one command. The preview has its own history and leaves the map unchanged.",
+    ),
     (
         "script_read",
         "draft",
@@ -234,7 +241,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "net_preset",
-        "Network presets: list, or set one undoably on scene.properties.network_session; or run checks (conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, WebSocket fallback, origin guards, fuzz/soak, preflight, replay bisection, Play x2, listen server, schema manifest, dedicated metrics). set_preset: --write unless dry_run; sockets: --execute.",
+        "List network presets or use set_preset on scene.properties.network_session with --write unless dry_run. Read pair_status for the interactive two-player preview and its command schema. With --execute, call pair with its expected_revision and an atomic commands array. Use op start, input (client 1 or 2 and axis [x,y]), step (ticks) or stop. Send undo or redo alone. dry_run previews the result. Separate checks cover conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, WebSocket fallback, origin guards, fuzz/soak, preflight, replay bisection, Play x2, listen server, schema manifest and dedicated metrics. Socket checks require --execute.",
     ),
     (
         "playtest_bot_run",

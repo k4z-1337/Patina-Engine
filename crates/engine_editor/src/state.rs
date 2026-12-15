@@ -944,6 +944,7 @@ pub(crate) struct MapTabState {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) scene_path: PathBuf,
     pub(crate) undo: UndoStack,
+    pub(crate) play_pair: engine_scene::net::pair::PlayPair,
     camera: ViewportCamera,
     selected_entity: Option<SceneEntityId>,
     secondary_selection: BTreeSet<SceneEntityId>,
@@ -980,6 +981,7 @@ impl MapTabState {
                 .collect(),
             doc,
             undo: studio_history(true),
+            play_pair: Default::default(),
             camera: ViewportCamera::default(),
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
@@ -995,6 +997,7 @@ impl MapTabState {
         #[cfg(not(target_family = "wasm"))]
         swap(&mut self.scene_path, &mut active.scene_path);
         swap(&mut self.undo, &mut active.undo);
+        swap(&mut self.play_pair, &mut active.play_pair);
         swap(&mut self.camera, &mut active.camera);
         swap(&mut self.selected_entity, &mut active.selected_entity);
         swap(
@@ -1069,6 +1072,8 @@ pub struct StudioState {
     pub prefabs: PrefabRegistry,
     /// Reversible command stack (`Ctrl+Z` / `Ctrl+Y`).
     pub undo: UndoStack,
+    /// In-memory two-player preview, scoped to this map and independent of scene edits.
+    pub play_pair: engine_scene::net::pair::PlayPair,
     /// Registered custom `SceneValidator`s (`StudioSceneValidator` + plugin validators).
     validators: Vec<Box<dyn SceneValidator>>,
     /// Cached `ValidationProblem` diagnostics for the Problems badge & panel.
@@ -1278,6 +1283,7 @@ impl StudioState {
             registry,
             prefabs,
             undo: studio_history(true),
+            play_pair: Default::default(),
             validators: vec![Box::new(StudioSceneValidator)],
             problems: Vec::new(),
             selected_entity: first_npc,
@@ -1716,6 +1722,7 @@ impl StudioState {
             .tile_layers
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
+        self.play_pair = Default::default();
         self.undo = studio_history(false); // Imported scene starts unsaved until written to `*.scene.json`.
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
@@ -1778,6 +1785,7 @@ impl StudioState {
             .tile_layers
             .first()
             .map_or_else(|| "Ground".to_owned(), |l| l.name.clone());
+        self.play_pair = Default::default();
         self.undo = studio_history(false);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
@@ -2125,6 +2133,7 @@ impl StudioState {
         }
         self.doc = build_meadowbrook_sample_scene(&self.registry, &self.prefabs);
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
@@ -2180,6 +2189,7 @@ impl StudioState {
         self.scripts.active_script = Some(steward_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(steward_id);
@@ -2249,6 +2259,7 @@ impl StudioState {
         self.scripts.active_script = Some(anchor_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(anchor_id);
@@ -2318,6 +2329,7 @@ impl StudioState {
         self.scripts.active_script = Some(clerk_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(clerk_id);
@@ -2388,6 +2400,7 @@ impl StudioState {
         self.scripts.active_script = Some(gate_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(gate_id);
@@ -2457,6 +2470,7 @@ impl StudioState {
         self.scripts.active_script = Some(digest_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
@@ -2535,6 +2549,7 @@ impl StudioState {
         self.scripts.active_script = Some(errand_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
@@ -2604,6 +2619,7 @@ impl StudioState {
         self.scripts.active_script = Some(trial_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(ring_id);
@@ -2671,6 +2687,7 @@ impl StudioState {
             &self.prefabs,
         );
         self.sync_layer_visibility();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
@@ -3975,6 +3992,7 @@ impl StudioState {
         self.scripts.owner_entity = None;
         self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
@@ -6618,6 +6636,7 @@ end
             }
         }
         self.doc = saved;
+        self.play_pair = Default::default();
         self.undo = studio_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self

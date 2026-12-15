@@ -345,9 +345,65 @@ let mmo  = Net::mmo().view_radius(120.0).visible_entities(150);
   live structured `NetWarning`s, undo/redo changes, or run the adverse-network conformance check.
   Checks that open sockets or simulate run on a background thread, one at a time, with a
   spinner; Studio keeps drawing until the result appears.
-- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "webtransport_check" | "fallback_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "schema_manifest" | "dedicated_metrics"`) or edit
+- **MCP:** Call `net_preset` (`op: "list" | "set_preset" | "conformance" | "replication_check" | "modes_check" | "quic_check" | "webtransport_check" | "fallback_check" | "hardening_check" | "preflight" | "replay_evidence_check" | "play_x2" | "pair_status" | "pair" | "listen_check" | "schema_manifest" | "dedicated_metrics"`) or edit
   `scene.properties.network_session` directly via `transaction_apply` (`scene.property.set`),
   `docs_search`, `scene_properties`, `undo`, and `redo`.
+
+## Two-player movement sandbox
+
+With no object selected in the desktop Inspector, expand **Play x2 · movement sandbox**
+and choose **Open two clients**. Focus a window and hold WASD or an arrow key to move
+its numbered avatar. The ring marks the local player. The other window sees the same
+movement. Release the key to pause, or focus the other client to drive it. **Step one tick**
+advances both. Esc or closing either client stops the pair. **Undo preview** can reopen it.
+
+This uses two replication clients and the built-in movement simulation in memory.
+It opens no game sockets, reads no authored actors and needs no saved network preset.
+The separate **Run Play x2 QUIC smoke check** (`play_x2`) still exercises encrypted
+loopback with scripted inputs. Use `listen_check` for the scripted listen-server check.
+
+### Drive the same pair over MCP
+
+Read `net_preset` with `{"op":"pair_status"}` for the command schema and the current
+decimal-string preview revision. When Studio shares a map, the agent controls that
+map's pair even if the person has switched tabs. Only the active map displays windows.
+A standalone MCP session runs the same commands headlessly. The scene revision,
+scene undo history and project files stay unchanged.
+
+For example, pass these arguments to `net_preset` in a fresh session with `--execute`.
+
+```json
+{
+  "op": "pair",
+  "expected_revision": "0",
+  "dry_run": true,
+  "commands": [
+    {"op": "start"},
+    {"op": "input", "client": 1, "axis": [-127, 0]},
+    {"op": "input", "client": 2, "axis": [0, 127]},
+    {"op": "step", "ticks": 3}
+  ]
+}
+```
+
+At tick 4 both observers see `[[-576,0],[1536,576]]` in units of 1/64 pixel.
+The outer index of `views` selects the observer. The next index selects the avatar.
+Set `dry_run` to false to commit. Send the returned revision with the next batch.
+Start publishes tick 1. Each input axis ranges from −127 to 127, with positive x
+to the right and positive y down. Input persists until changed. Use `[0,0]` to
+release it. Only stepping advances the clock after start. Studio steps at 60 Hz
+while moving. One step command accepts 1–120 ticks.
+
+A batch of 1–16 commands commits atomically. Send `{"op":"stop"}` to end the pair
+or send `{"op":"undo"}` or `{"op":"redo"}` alone in the commands array. Consecutive
+step-only batches from one actor share an undo entry. The last 16 accepted batches
+appear in `audit`. At 4,096 live undo entries the preview still accepts releases,
+stop and history operations. Undo to make room. Closing the map discards this session.
+
+On Linux, build `patina-studio` and `patina-mcp` in the debug profile and run
+`python3 tools/net_verify/play_pair.py` from the repository root. The gate uses Xvfb,
+XTest, Vulkan and FFmpeg to check both windows, keyboard control, rendered positions,
+shared status, stop and undo on a disposable copy of Meadowbrook.
 
 ## Bring Your Own Networking (`NET_API_VERSION = 1`)
 

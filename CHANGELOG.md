@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Networking
 
+- Studio's Play x2 movement sandbox and MCP `net_preset` share a transient two-client session per map. Hosts constructing `engine_mcp::embed::LentMap` must now keep an `engine_scene::net::pair::PlayPair::default()` per map and lend it through `play_pair: &mut map.play_pair` on each pump. No project file changes are required.
+
 - Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.
 
 ### Editor and MCP

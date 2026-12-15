@@ -56,6 +56,8 @@ pub struct LentMap<'a> {
     pub prefab_drafts: &'a mut engine_scene::drafts::PrefabDrafts,
     /// The host's loop tabs. Hosted sound_loop edits stay here until an explicit save.
     pub loop_drafts: &'a mut engine_sprite::project::sound_loop::LoopDrafts,
+    /// This map's two-player preview, including its separate, transient undo history.
+    pub play_pair: &'a mut engine_scene::net::pair::PlayPair,
     /// The file the program holds `doc` as now. A pump lends nothing when it is not the map
     /// hosting started on (the program opened or saved another map since): see
     /// [`PumpReport::closed`].
@@ -484,6 +486,7 @@ mod tests {
             ),
             prefab_drafts: &mut Default::default(),
             loop_drafts: &mut Default::default(),
+            play_pair: &mut Default::default(),
             scene_path: &path,
         };
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

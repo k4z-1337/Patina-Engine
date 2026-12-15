@@ -360,3 +360,144 @@ fn net_preset_runs_the_listen_server_check_without_execute() {
     assert!(report["host_moved_px"][0].as_f64().unwrap() > 0.0);
     assert!(report["remote_moved_px"][1].as_f64().unwrap() > 0.0);
 }
+
+#[test]
+fn play_pair_is_discoverable_atomic_reversible_and_execute_only() {
+    let root = tempfile::tempdir().unwrap();
+    let scene = root.path().join("map.scene.json");
+    SceneDocument::new_template("Sandbox", 16)
+        .save_to_path(&scene)
+        .unwrap();
+    let original = fs::read(&scene).unwrap();
+    let read = json!({"op":"pair_status"});
+    let mut batch = json!({"op":"pair", "expected_revision":"0", "dry_run":true,
+        "commands":[{"op":"start"},{"op":"input","client":1,"axis":[-127,0]},
+            {"op":"input","client":2,"axis":[0,127]},{"op":"step","ticks":3}]});
+    for write in [false, true] {
+        let mut client = Client::new(root.path(), write);
+        let status = client.call("net_preset", read.clone(), true);
+        assert_eq!(status["running"], false);
+        assert_eq!(status["schema"]["oneOf"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            client.call("net_preset", batch.clone(), false)["code"],
+            "permission_denied"
+        );
+    }
+    let mut c = Client::with_permissions(root.path(), false, true);
+    let list = c.rpc("tools/list", json!({}));
+    let net = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "net_preset")
+        .unwrap();
+    let schema = &net["inputSchema"]["properties"]["commands"];
+    assert_eq!(schema["maxItems"], 16);
+    let initial = c.call("net_preset", read.clone(), true);
+    let properties = c.call("scene_properties", json!({}), true);
+    let network = properties["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "network_session")
+        .unwrap();
+    let registered = &network["schema"]["x-patina-preview"];
+    assert_eq!(registered["tier"], "execute");
+    assert_eq!(registered["commands"]["items"], initial["schema"]);
+    for cmd in initial["schema"]["oneOf"].as_array().unwrap() {
+        assert!(
+            schema["items"]["properties"]["op"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&cmd["properties"]["op"]["const"])
+        );
+    }
+    let docs = c.call("docs_search", json!({"query":"pair_status"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "net_preset")
+    );
+    let history = c.call("history_list", json!({}), true);
+    let preview = c.call("net_preset", batch.clone(), true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["tick"], 4);
+    assert_eq!(preview["views"][0], json!([[-576, 0], [1536, 576]]));
+    assert_eq!(preview["views"][1], preview["views"][0]);
+    batch["dry_run"] = json!(false);
+    let mut bad = batch.clone();
+    bad["commands"][0]["unrecognized"] = json!(1);
+    assert_eq!(
+        c.call("net_preset", bad, false)["code"],
+        "invalid_arguments"
+    );
+    for (command, code, field) in [
+        (
+            json!({"op":"input","client":0,"axis":[0,0]}),
+            "invalid_pair_client",
+            "client",
+        ),
+        (
+            json!({"op":"input","client":1,"axis":[-128,0]}),
+            "invalid_pair_axis",
+            "axis",
+        ),
+        (
+            json!({"op":"step","ticks":121}),
+            "invalid_pair_ticks",
+            "ticks",
+        ),
+    ] {
+        let mut bad = batch.clone();
+        bad["commands"][3] = command;
+        let error = c.call("net_preset", bad, false);
+        assert_eq!(error["code"], code);
+        assert_eq!(error["path"], format!("commands[3].{field}"));
+        for key in ["expected", "got", "hint"] {
+            assert!(!error[key].as_str().unwrap().is_empty());
+        }
+    }
+    assert_eq!(c.call("net_preset", read.clone(), true), initial);
+    assert_eq!(c.call("history_list", json!({}), true), history);
+    let live = c.call("net_preset", batch.clone(), true);
+    assert_eq!(live["digest"], preview["digest"]);
+    assert_eq!(live["tier"], "execute");
+    assert_eq!(live["revision"], "1");
+    assert_eq!(
+        c.call("net_preset", batch, false)["code"],
+        "pair_revision_conflict"
+    );
+    let history_after = c.call("history_list", json!({}), true);
+    assert_eq!(history_after["revision"], history["revision"]);
+    assert_eq!(history_after["undo_count"], history["undo_count"]);
+    let action = history_after["actions"].as_array().unwrap().last().unwrap();
+    assert_eq!(action["tier"], "execute");
+    assert_eq!(live["audit"][0]["actor"], action["actor"]);
+    assert_eq!(live["audit"][0]["ops"][3]["ticks"], 3);
+    for (revision, op, running) in [
+        ("1", "stop", false),
+        ("2", "undo", true),
+        ("3", "redo", false),
+    ] {
+        let result = c.call(
+            "net_preset",
+            json!({"op":"pair","expected_revision":revision,
+            "commands":[{"op":op}]}),
+            true,
+        );
+        assert_eq!(result["running"], running);
+        let status = c.call("net_preset", read.clone(), true);
+        assert_eq!(
+            status["digest"],
+            if running {
+                &live["digest"]
+            } else {
+                &initial["digest"]
+            }
+            .clone()
+        );
+    }
+    assert_eq!(fs::read(&scene).unwrap(), original);
+}

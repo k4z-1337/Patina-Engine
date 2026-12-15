@@ -1,8 +1,8 @@
 //! MCP networking preset discovery, shared undoable preset switching, and adverse-network
 //! conformance reporting (parity with Studio's `net_panel` and Rust `Net::*()` builders).
 use crate::{
-    schema::{Access, Tool},
-    session::{arguments, failure},
+    schema::{Access, Tool, named_values},
+    session::{arguments, decimal, failure},
 };
 use engine_net::{
     Net, NetPresetConfig, NetProfile, PRESET_CARDS, SchemaManifest, check_deployment_preflight,
@@ -10,7 +10,10 @@ use engine_net::{
     run_hardening_check, run_modes_check, run_play_x2_session, run_quic_loopback_check,
     run_replay_evidence_check, run_replication_check, run_webtransport_loopback_check,
 };
-use engine_scene::SceneDocument;
+use engine_scene::{
+    SceneDocument,
+    net::pair::{MAX_PAIR_COMMANDS, PairOp, op_schema},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -27,8 +30,28 @@ struct Request {
     endpoint_url: Option<String>,
 }
 
+// Keep the preview's fields separate so a command sent to a check or a
+// preset operation cannot be silently ignored, and vice versa.
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum PairRequest {
+    PairStatus {},
+    Pair {
+        commands: Vec<PairOp>,
+        expected_revision: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+}
+
 pub enum Action {
     Respond(Value),
+    PairStatus,
+    Pair {
+        commands: Vec<PairOp>,
+        expected_revision: u64,
+        dry_run: bool,
+    },
     ApplyPreset {
         preset: String,
         expected_revision: String,
@@ -52,6 +75,47 @@ pub fn prepare(
     writable: bool,
     executable: bool,
 ) -> Result<Action, Value> {
+    if let Some(op @ ("pair_status" | "pair")) = args["op"].as_str() {
+        if op == "pair" && !executable {
+            let mut denied = failure(
+                "permission_denied",
+                "Two-player preview commands require execute permission, including dry runs.",
+                "op",
+                "Launch patina-mcp with --execute or read the preview with pair_status.",
+            );
+            denied["expected"] = json!("execute permission");
+            denied["got"] = json!("execute disabled");
+            return Err(denied);
+        }
+        let request = arguments(args).map_err(|mut error| {
+            error["expected"] =
+                json!("pair_status alone, or pair with commands and expected_revision");
+            error["got"] = error["message"].clone();
+            error["hint"] = json!("Call pair_status for the command schema and preview revision.");
+            error
+        })?;
+        return match request {
+            PairRequest::PairStatus {} => Ok(Action::PairStatus),
+            PairRequest::Pair {
+                commands,
+                expected_revision,
+                dry_run,
+            } => {
+                let expected_revision =
+                    decimal(&expected_revision, "expected_revision").map_err(|mut error| {
+                        error["expected"] = json!("a canonical unsigned decimal string");
+                        error["got"] = json!(expected_revision);
+                        error["hint"] = json!("Use the revision returned by pair_status.");
+                        error
+                    })?;
+                Ok(Action::Pair {
+                    commands,
+                    expected_revision,
+                    dry_run,
+                })
+            }
+        };
+    }
     let a: Request = arguments(args)?;
     if !executable && LIVE_SOCKET_OPS.contains(&a.op.as_str()) {
         return Err(failure(
@@ -262,22 +326,28 @@ pub fn prepare(
             "invalid_arguments",
             format!("Unknown net_preset op `{other}`"),
             "op",
-            "Use op: \"list\", \"set_preset\", \"conformance\", \"replication_check\", \"modes_check\", \"quic_check\", \"webtransport_check\", \"fallback_check\", \"hardening_check\", \"preflight\", \"replay_evidence_check\", \"play_x2\", \"listen_check\", \"schema_manifest\", or \"dedicated_metrics\".",
+            "Use an op listed by tools/list for net_preset. For the two-player preview, read pair_status first.",
         )),
     }
 }
 
 pub fn tool() -> Tool {
+    // Keep tools/list compact. pair_status returns the full schema with field bounds.
+    let command = op_schema();
     Tool {
         name: "net_preset",
-        description: "Network presets: list, set one undoably, or run a check.",
-        access: Access::PreviewOrWrite,
+        description: "Network presets, checks and two-player preview. Read pair_status for command schemas.",
+        access: Access::ReadWriteExecute,
         input: json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["op"],
             "properties": {
-                "op": { "enum": ["list", "set_preset", "conformance", "replication_check", "modes_check", "quic_check", "webtransport_check", "fallback_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "listen_check", "schema_manifest", "dedicated_metrics"] },
+                "op": { "enum": ["list", "set_preset", "pair_status", "pair", "conformance", "replication_check", "modes_check", "quic_check", "webtransport_check", "fallback_check", "hardening_check", "preflight", "replay_evidence_check", "play_x2", "listen_check", "schema_manifest", "dedicated_metrics"] },
+                "commands": {
+                    "type": "array", "minItems": 1, "maxItems": MAX_PAIR_COMMANDS,
+                    "items": {"type":"object","required":["op"],"properties":{"op":{"enum":named_values(&command)}}}
+                },
                 "preset": { "enum": ["single", "coop", "fps", "rollback", "rts", "turn_based", "mmo", "custom"] },
                 "expected_revision": { "type": "string" },
                 "dry_run": { "type": "boolean" },

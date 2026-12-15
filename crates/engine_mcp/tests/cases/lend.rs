@@ -37,6 +37,7 @@ struct Lender {
     scripts: engine_script::drafts::ScriptDrafts,
     prefab_drafts: engine_scene::drafts::PrefabDrafts,
     loop_drafts: engine_sprite::project::sound_loop::LoopDrafts,
+    play_pair: engine_scene::net::pair::PlayPair,
     path: PathBuf,
 }
 
@@ -62,6 +63,7 @@ impl Lender {
             ),
             prefab_drafts: Default::default(),
             loop_drafts: Default::default(),
+            play_pair: Default::default(),
             path,
         }
     }
@@ -77,6 +79,7 @@ impl Lender {
             scripts: &mut self.scripts,
             prefab_drafts: &mut self.prefab_drafts,
             loop_drafts: &mut self.loop_drafts,
+            play_pair: &mut self.play_pair,
             scene_path: &self.path,
         }
     }
