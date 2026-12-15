@@ -527,6 +527,8 @@ mod uncompilable_script;
 mod unreadable_files;
 #[path = "cases/validate_apply.rs"]
 mod validate_apply;
+#[path = "cases/viewport_material.rs"]
+mod viewport_material;
 
 #[path = "cases/behavior_attach.rs"]
 mod behavior_attach;

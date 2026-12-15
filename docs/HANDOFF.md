@@ -9328,6 +9328,23 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - No lean code removed. Goal 5 (c) waits for green CI and a separate review. Item 222 (macOS Metal FoW at 100 km, in `engine_gpu_2d`) stays open.
     - README updated: the branch-labelled paragraphs now state device recovery and native sprite arrays as main, with the software-only limit.
 
+257. **Goal 3: Studio's viewport draws sprite surface materials as the game does** (Peter, hub #3076, within item 254's limits). Before this, the exported game showed an `engine.material2d` surface material and Studio's map did not.
+    - One shared entry point: `engine_render::material::SurfaceShader` (new `material/shade.rs`) compiles a surface material and paints a sprite frame through it on any wgpu device. The game's `SurfaceCache` now paints through the same `paint`, bind-group layout and page format, and `material::gpu::compile` serves both. Uniform packing, blend codes and the page texture moved there unchanged.
+    - Studio (`viewport_gpu/surfaces.rs`): a visible entity with a surface material has each drawn quad of the built-in atlas or of a project or imported texture shaded. The quad's frame rectangle is painted into a page the size of its source image, and the quad draws from the page with its own coordinates, in edit and in Play.
+      - Studio keeps its art as `Rgba8UnormSrgb` and the game shades stored bytes (`Rgba8Unorm`). The art is copied into a `Rgba8Unorm` source, and the painted rectangle into a `Rgba8UnormSrgb` page; each copy keeps the bytes.
+      - Materials are read from their saved files, so unsaved Material Editor drafts are not drawn. Files are rechecked every half second, and an edit repaints. Pages not drawn for three frames are dropped, and everything is dropped on a project change.
+      - A material that is missing, invalid or fails to compile draws the art unshaded, with one log warning.
+    - Not drawn, as ruled: post-stage materials and any painted-map tile-filter binding. Also not drawn yet: a tile surface filter on its own Aseprite tilemap. Studio's tile pieces carry no tile IDs, so a filtered tilemap is drawn unshaded, while one without a filter is shaded on every tile, as the game does. Indexed art is shaded from the colours Studio draws, not from a palette row.
+    - Proof:
+      - `viewport_material` (MCP stdio tests): two starter signposts placed over MCP as `build_scenes.py material` places them, one dyed teal by testdata's ink material. In Studio's game frame, in edit and in Play, the plain one is the starter art and the dyed one is that art times the dye on all 426 opaque texels, within two levels. That is what `material.mjs` checks of the exported game in a browser. After an edit to the shader on disk, the next frame is redrawn from it.
+      - Mutations caught: no shading, overrides ignored, no reload, and no copy of the painted page.
+      - `gpu_look_post` (the game's surface material tests) passes on Vulkan and GL after the refactor, and the editor's viewport GPU tests pass on Vulkan.
+      - Studio's viewport cannot run on wgpu's GL backend at all: its viewport texture needs view formats. That is not new, and Studio is not run on GL.
+      - Clippy `-D warnings` on 1.100.1 is clean for the workspace (native, wasm, Windows) and for CI's materials-off `engine_render` build (the editor now turns `materials` on in native workspace builds; the wasm build is unchanged). On 1.98.1 the editor, renderer and MCP crates are clean, including the editor test's `needless_range_loop` that Codex reported, now fixed.
+      - Tests without a GPU flag: `engine_render`, `engine_tilemap`, `engine_sprite`, `engine_ui`, `engine_text` and `engine_editor` (591), and all of `engine_mcp` (416 stdio).
+    - Read parity: agents see the material through `material_read`, export and `material.mjs`, and can render Studio's own game frame headless with `patina-studio --screenshot-game-frame`. MCP's `debug_session` capture is a CPU schematic that draws no art, as before.
+    - README updated: the Studio bullet says the map shades sprites with a 2D surface material, with the tile-filter limit.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9369,7 +9386,8 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Spot lights export as additive glows bounded by their cones (item 251; Peter's decision 1a, hub #3046).
    - Studio's viewport draws the point- and spot-light glow the game draws, in edit and in Play, from one glow shader and the shared light constructors (item 252; Peter's decision 2a, hub #3046).
    - An authored tile surface filter that binds nothing is refused in export and validation; one on its own Aseprite tilemap exports and draws (item 254; Peter, #3065).
-   - Remains: 2D materials in Studio's viewport. Sprite surface materials wait for Codex's renderer files (`post_registry.rs`, `sprite_batch.rs`) to be free on main (#3059). Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
+   - Studio's viewport draws sprite surface materials as the game does, in edit and in Play, through one shared surface shader (item 257).
+   - Remains: a tile surface filter on its own Aseprite tilemap is drawn unshaded in the viewport, because Studio's tile pieces carry no tile IDs. Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.

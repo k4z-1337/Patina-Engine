@@ -132,14 +132,7 @@ impl Programs {
             entries: &entries,
         });
         #[cfg(feature = "materials")]
-        let surface_layout = {
-            let mut palette = entries[0];
-            palette.binding = 2;
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("sprite/tile surface"),
-                entries: &[entries[0], entries[1], palette],
-            })
-        };
+        let surface_layout = crate::material::surface_layout(device);
         let builtin = Self::compile(device, &layout, "", "fs_effect");
         Self {
             layout,
