@@ -139,16 +139,32 @@ fn a_tile_outside_its_image_or_a_missing_image_is_refused_in_both_hosts() {
         assert_eq!(validated.len(), 1, "{case}: {validated:?}");
         assert_eq!(validated[0]["message"], json!(message), "{case}");
         assert_eq!(validated[0]["severity"], "error", "{case}");
-        let mut studio = super::uncompilable_script::studio(root);
-        studio.refresh_validation();
-        let in_studio: Vec<Value> = super::uncompilable_script::studio_problems(&studio)
-            .into_iter()
-            .filter(|p| p["code"] == "scene.tileset_unusable")
-            .collect();
+        let in_studio = |root: &Path| -> Vec<Value> {
+            let mut studio = super::uncompilable_script::studio(root);
+            studio.refresh_validation();
+            super::uncompilable_script::studio_problems(&studio)
+                .into_iter()
+                .filter(|p| p["code"] == "scene.tileset_unusable")
+                .collect()
+        };
         assert_eq!(
-            in_studio, validated,
+            in_studio(root),
+            validated,
             "{case}: Studio's Problems list says the same"
         );
+        // A project opened by a path that is not its canonical one (on Windows, a short or
+        // unprefixed path; here, a link to it) is judged the same.
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let link = elsewhere.path().join("project");
+            std::os::unix::fs::symlink(root, &link).unwrap();
+            assert_eq!(
+                in_studio(&link),
+                validated,
+                "{case}: through a link, Studio's Problems list says the same"
+            );
+        }
         assert_eq!(studio_export_in_folder(root), Err(message), "{case}");
         assert!(!root.join("exports").exists(), "{case}: nothing is written");
     }

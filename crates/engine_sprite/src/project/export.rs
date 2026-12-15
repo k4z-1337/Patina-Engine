@@ -621,6 +621,8 @@ pub struct OwnTileset {
 /// (`engine_tilemap::starter::draws_with_own_tileset`), in layer order, as export reads them:
 /// each path resolved from `scene_folder` (the map's project-relative folder; `None` when the
 /// map is not in the project) inside `root`, read under the asset cap and checked as a PNG.
+/// `root` may be any path to the project (a host's own spelling, a link, on Windows a short or
+/// unprefixed path): it is judged by its canonical path, as export's own reads are.
 /// Every painted tile must be a cell of its image, or the game would draw what Studio skips.
 /// Validation reports the same refusal ([`engine_scene::preview::TILESET_UNUSABLE`]).
 ///
@@ -633,11 +635,25 @@ pub fn own_tilesets(
 ) -> Result<Vec<OwnTileset>, String> {
     let mut out = Vec::new();
     let mut image_px = BTreeMap::new();
-    for layer in doc
+    let layers: Vec<_> = doc
         .tile_layers
         .iter()
         .filter(|l| engine_tilemap::starter::draws_with_own_tileset(l))
-    {
+        .collect();
+    let canonical;
+    let root = match layers.first() {
+        None => root,
+        Some(layer) => {
+            canonical = root.canonicalize().map_err(|e| {
+                format!(
+                    "Layer {}: the project folder cannot be read: {e}",
+                    layer.name
+                )
+            })?;
+            canonical.as_path()
+        }
+    };
+    for layer in layers {
         let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
         let folder = scene_folder.ok_or_else(|| {
             format!(

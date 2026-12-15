@@ -9285,6 +9285,13 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Remains: 2D materials in the viewport (next, as its own slice); glow in the isometric view.
     - README updated: the Studio line says the map shows point and spot lights glowing as in exported games, in edit and in Play. `docs/sprite-import.md` says so.
 
+253. **CI on 5d0a229: Studio's tileset check judged the project by the path it was opened with.** CI failed `tileset_export::a_tile_outside_its_image_or_a_missing_image_is_refused_in_both_hosts` on Windows. MCP said the layer paints outside its tileset; Studio said "sprite asset outside the project". The cause: `export::own_tilesets` read through `files::read`, which compares the canonical image folder with `root`. Export canonicalizes `root` first, but Studio's validation passed its project path as opened. On Windows that path is not canonical (`\\?\` prefix, short names), so every own-tileset layer was refused there.
+    - Fix: `own_tilesets` canonicalizes `root` itself, once, when any layer draws from its own tileset. The other validation readers (`unreadable`, `over_cap`, sound and material reads) already did.
+    - Proof: the test now also opens the project in Studio through a symlink and expects the same problem. It reproduced the Windows message on Linux before the fix and passes after.
+    - Also on that run: the cues browser check (`tools/export_verify/cues.mjs`) failed on both backends in CI but passes locally, 6 of 6 and under 6× CPU throttle or one core. CI logs need repository rights this checkout lacks. A failed browser read now also prints a GitHub error annotation with its last pixel counts and log lines, so the next failure is readable. Remains: the cues failure itself, until those annotations say why.
+    - Also on that run, known and unrelated: the Mesa Vulkan `gpu_3d_m6` sky timing (4.2 ms against a 4.0 ms budget) and the frame-budget workflow.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
