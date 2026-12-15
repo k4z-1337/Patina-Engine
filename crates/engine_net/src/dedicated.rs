@@ -22,9 +22,7 @@ use crate::session::{
     AssignRefusal, RejectCode, ServerPolicy, ServerSessionManager, SessionMessage, SessionState,
 };
 use crate::session_client::{SessionClient, SessionEvent, SessionTarget};
-use crate::sim_hook::{
-    BuiltInMoveSim, DedicatedSimHook, MAX_CHECKPOINT_BYTES, SimInputOutcome, encode_b64,
-};
+use crate::sim_hook::{BuiltInMoveSim, DedicatedSimHook, SimInputOutcome, encode_b64};
 use crate::sim_transport::NetProfile;
 use crate::traits::{
     AllowAllLocalAuth, Authenticator, Lane, NetError, PeerId, PlayerId, TransportAdapter,
@@ -48,6 +46,38 @@ pub struct PeerMetricsRow {
     pub anomalies: u32,
 }
 
+/// Coverage of completed server ticks. These counters stay outside replay
+/// files and checksums. Normal rolling retention never counts as a gap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalStatus {
+    /// No events will be recorded until a complete checkpoint succeeds.
+    pub paused: bool,
+    pub event_overflows: u64,
+    pub checkpoint_failures: u64,
+    pub missed_ticks: u64,
+    pub gaps: u64,
+    pub last_gap_start: Option<u64>,
+    pub last_gap_end: Option<u64>,
+    /// Inclusive bounds of the current segment, if it has any frames.
+    pub first_tick: Option<u64>,
+    pub last_tick: Option<u64>,
+    /// At most one earlier nonempty segment is retained for collection.
+    pub previous_first_tick: Option<u64>,
+    pub previous_last_tick: Option<u64>,
+    pub displaced_segments: u64,
+}
+
+impl JournalStatus {
+    fn miss(&mut self, tick: u64) {
+        if self.last_gap_end.and_then(|n| n.checked_add(1)) != Some(tick) {
+            self.gaps = self.gaps.saturating_add(1);
+            self.last_gap_start = Some(tick);
+        }
+        self.last_gap_end = Some(tick);
+        self.missed_ticks = self.missed_ticks.saturating_add(1);
+    }
+}
+
 /// Scrapeable read-only server operational metrics snapshot (JSON + OpenMetrics/Prometheus text).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerMetricsSnapshot {
@@ -69,6 +99,8 @@ pub struct ServerMetricsSnapshot {
     /// Disconnects denied a pending resume slot after pruning expired records.
     #[serde(default)]
     pub resume_capacity_drops: u64,
+    #[serde(default)]
+    pub journal: JournalStatus,
     pub shedding_state: ShardLoadState,
     pub per_peer: Vec<PeerMetricsRow>,
 }
@@ -153,6 +185,31 @@ impl ServerMetricsSnapshot {
             "patina_net_resume_capacity_drops_total {}",
             self.resume_capacity_drops
         );
+        for (name, kind, value) in [
+            ("paused", "gauge", u64::from(self.journal.paused)),
+            ("missed_ticks_total", "counter", self.journal.missed_ticks),
+            ("gaps_total", "counter", self.journal.gaps),
+            (
+                "event_overflows_total",
+                "counter",
+                self.journal.event_overflows,
+            ),
+            (
+                "checkpoint_failures_total",
+                "counter",
+                self.journal.checkpoint_failures,
+            ),
+            (
+                "displaced_segments_total",
+                "counter",
+                self.journal.displaced_segments,
+            ),
+            ("first_tick", "gauge", self.journal.first_tick.unwrap_or(0)),
+            ("last_tick", "gauge", self.journal.last_tick.unwrap_or(0)),
+        ] {
+            let _ = writeln!(out, "# TYPE patina_net_journal_{name} {kind}");
+            let _ = writeln!(out, "patina_net_journal_{name} {value}");
+        }
         out
     }
 }
@@ -202,8 +259,9 @@ pub fn dedicated_session_policy(preset: &NetPresetConfig) -> ServerPolicy {
 /// it controls, and inputs are accepted only in sequence after that. Snapshots go out as
 /// `StateDelta` messages stamped with the session's replication epoch.
 ///
-/// Every tick is recorded in a version 3 or 4 [`NetReplayJournal`]: what the simulation was given,
-/// in order, and its checksum after. [`crate::verify_and_bisect_replay_with`] replays it.
+/// A version 3 or 4 [`NetReplayJournal`] records a contiguous window of ticks.
+/// Consult [`Self::journal_status`] for any gaps and [`Self::journal_for_export`]
+/// before exporting a current replay.
 pub struct DedicatedServerHost<S: DedicatedSimHook = BuiltInMoveSim> {
     pub name: String,
     pub preset: NetPresetConfig,
@@ -230,7 +288,10 @@ pub struct DedicatedServerHost<S: DedicatedSimHook = BuiltInMoveSim> {
     recording_tick: u64,
     anomalies_total: u64,
     journal_restarts: u64,
-    /// Set when the simulation could not give a checkpoint; recording then stops.
+    previous_journal: Option<NetReplayJournal>,
+    coverage: JournalStatus,
+    retry_after_edit: bool,
+    /// A failed capture pauses recording until the next successful checkpoint.
     journal_error: Option<String>,
     /// Set when the host has no safe session key: every connection is then refused with this.
     refusing: Option<String>,
@@ -311,8 +372,8 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
         {
             Ok(journal) => (journal, None),
             Err(e) => {
-                let why = format!("replay journal disabled: {e}");
-                log::error!("{why}");
+                let why = format!("replay journal paused at startup: {e}");
+                log::warn!("Initial replay checkpoint failed");
                 (
                     NetReplayJournal::new(header, Vec::new(), Vec::new()),
                     Some(why),
@@ -341,6 +402,12 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
             recording_tick: 1,
             anomalies_total: 0,
             journal_restarts: 0,
+            previous_journal: None,
+            coverage: JournalStatus {
+                checkpoint_failures: u64::from(journal_error.is_some()),
+                ..JournalStatus::default()
+            },
+            retry_after_edit: false,
             journal_error,
             refusing,
         }
@@ -381,6 +448,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
     pub fn edit_sim(&mut self, edit: impl FnOnce(&mut S)) {
         if self.journal_error.is_some() || self.pending_event_bytes > MAX_REPLAY_FRAME_EVENT_BYTES {
             edit(&mut self.sim);
+            self.retry_after_edit = self.journal_error.is_some();
             return;
         }
         // A missing base still permits a complete restore, as in version 3.
@@ -400,30 +468,99 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
                     self.record_event(event);
                 }
             }
-            Err(e) => self.stop_journal(&e),
+            Err(e) => self.pause_journal(&e),
         }
     }
 
-    /// Why the replay journal stopped recording, if it did: the simulation could not give a
-    /// checkpoint.
+    /// The current checkpoint failure, cleared on recovery. Keep custom
+    /// simulation errors local. Operational metrics contain only counts and ticks.
     #[must_use]
     pub fn journal_error(&self) -> Option<&str> {
         self.journal_error.as_deref()
     }
 
-    /// How often a tick recorded more than [`MAX_REPLAY_FRAME_EVENT_BYTES`], so the journal
-    /// started again from the state after it.
+    /// Successful restarts following an oversized tick or a capture failure.
     #[must_use]
     pub fn journal_restarts(&self) -> u64 {
         self.journal_restarts
     }
 
-    fn stop_journal(&mut self, error: &NetError) {
+    /// Coverage of the active window and any uncollected previous segment.
+    #[must_use]
+    pub fn journal_status(&self) -> JournalStatus {
+        let old = self.previous_journal.as_ref();
+        JournalStatus {
+            paused: self.journal_error.is_some(),
+            first_tick: self.journal.frames.front().map(|f| f.tick),
+            last_tick: self.journal.frames.back().map(|f| f.tick),
+            previous_first_tick: old.and_then(|j| j.frames.front()).map(|f| f.tick),
+            previous_last_tick: old.and_then(|j| j.frames.back()).map(|f| f.tick),
+            ..self.coverage
+        }
+    }
+
+    /// Collect the last nonempty window closed by a gap. This is independently
+    /// replayable. It cannot be concatenated with the current journal.
+    pub fn take_previous_journal(&mut self) -> Option<NetReplayJournal> {
+        self.previous_journal.take()
+    }
+
+    /// Latest contiguous window, which must include the last completed tick.
+    ///
+    /// # Errors
+    /// Refuses an empty, paused or stale recording before a caller overwrites a replay.
+    pub fn journal_for_export(&self) -> Result<&NetReplayJournal, NetError> {
+        if self.journal_error.is_some()
+            || self.journal.frames.back().map(|f| f.tick) != Some(self.tick)
+        {
+            return Err(NetError::Rejected {
+                code: "replay_not_current",
+                detail: format!(
+                    "No current replay at tick {}. Check journal coverage and retry after a checkpoint and a recorded tick.",
+                    self.tick
+                ),
+            });
+        }
+        Ok(&self.journal)
+    }
+
+    fn pause_journal(&mut self, error: &NetError) {
+        self.coverage.checkpoint_failures = self.coverage.checkpoint_failures.saturating_add(1);
         if self.journal_error.is_none() {
-            let why = format!("replay journal stopped at tick {}: {error}", self.tick);
-            log::error!("{why}");
+            let why = format!(
+                "replay journal paused at tick {}: {error}",
+                self.recording_tick
+            );
+            log::warn!("Replay checkpoint failed at tick {}", self.recording_tick);
             self.journal_error = Some(why);
         }
+    }
+
+    fn resume_journal(&mut self) -> Result<(), NetError> {
+        let bytes = self.sim.capture_checkpoint()?;
+        let next = NetReplayJournal::for_sim(
+            ReplayJournalHeader {
+                protocol_version: self.journal.protocol_version,
+                schema_hash: self.journal.schema_hash,
+                content_hash: self.journal.content_hash,
+                seed: self.journal.seed,
+                impairment_profile: self.journal.impairment_profile,
+                max_frames: self.journal.max_frames,
+            },
+            self.sim.sim_id(),
+            &bytes,
+        )?;
+        let mut old = std::mem::replace(&mut self.journal, next);
+        if !old.frames.is_empty() {
+            old.finish_recording();
+            if self.previous_journal.replace(old).is_some() {
+                self.coverage.displaced_segments =
+                    self.coverage.displaced_segments.saturating_add(1);
+            }
+        }
+        self.journal_error = None;
+        self.journal_restarts = self.journal_restarts.saturating_add(1);
+        Ok(())
     }
 
     fn record_event(&mut self, event: ReplayEvent) {
@@ -795,37 +932,35 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
     fn record_frame(&mut self, checksum: String, telemetry: TickNetTelemetry) {
         let events = std::mem::take(&mut self.pending_events);
         let cost = std::mem::take(&mut self.pending_event_bytes);
-        if self.journal_error.is_some() {
-            return;
-        }
-        if cost > MAX_REPLAY_FRAME_EVENT_BYTES {
-            match self.sim.capture_checkpoint().and_then(|bytes| {
-                crate::replay_evidence::check_checkpoint_len(bytes.len())?;
-                Ok(bytes)
-            }) {
-                Ok(bytes) => {
-                    self.journal.restart_from(&bytes);
-                    self.journal_restarts = self.journal_restarts.saturating_add(1);
-                }
-                Err(e) => self.stop_journal(&e),
+        let edited = std::mem::take(&mut self.retry_after_edit);
+        let overflow = cost > MAX_REPLAY_FRAME_EVENT_BYTES;
+        if overflow || self.journal_error.is_some() {
+            self.coverage.miss(self.tick);
+            if overflow {
+                self.coverage.event_overflows = self.coverage.event_overflows.saturating_add(1);
+                log::warn!("Replay frame over budget at tick {}", self.tick);
+            }
+            // One attempt at a tick boundary. A successful capture describes
+            // the state AFTER this tick, so the next frame starts at tick + 1.
+            if (overflow
+                || edited
+                || (self.coverage.checkpoint_failures != 0
+                    && self.tick.is_multiple_of(self.journal.checkpoint_stride())))
+                && let Err(error) = self.resume_journal()
+            {
+                self.pause_journal(&error);
             }
             return;
         }
         let checkpoint = if self.journal.wants_checkpoint(self.tick) {
-            match self.sim.capture_checkpoint() {
-                Ok(bytes) if bytes.len() <= MAX_CHECKPOINT_BYTES => Some(bytes),
-                Ok(bytes) => {
-                    self.stop_journal(&NetError::Rejected {
-                        code: "invalid_checkpoint",
-                        detail: format!(
-                            "{}-byte checkpoint exceeds the {MAX_CHECKPOINT_BYTES}-byte cap",
-                            bytes.len()
-                        ),
-                    });
-                    return;
-                }
-                Err(e) => {
-                    self.stop_journal(&e);
+            match self.sim.capture_checkpoint().and_then(|bytes| {
+                crate::replay_evidence::check_checkpoint_len(bytes.len())?;
+                Ok(bytes)
+            }) {
+                Ok(bytes) => Some(bytes),
+                Err(error) => {
+                    self.coverage.miss(self.tick);
+                    self.pause_journal(&error);
                     return;
                 }
             }
@@ -918,6 +1053,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
             rate_limited_packets: self.rate_limited_packets,
             anomalies_recorded: self.anomalies_total,
             resume_capacity_drops: self.sessions.resume_capacity_drops,
+            journal: self.journal_status(),
             shedding_state,
             per_peer,
         }
@@ -1015,14 +1151,18 @@ fn run_dedicated_quic_smoke(preset: &NetPresetConfig) -> Result<DedicatedServerR
     let metrics = host.metrics_snapshot(&transport);
     let prometheus_text = metrics.to_prometheus_text();
     let replay_res = verify_and_bisect_replay(&host.journal);
+    let replay_verified = replay_res.verified
+        && host.journal_for_export().is_ok()
+        && metrics.journal.missed_ticks == 0
+        && replay_res.ticks_verified == host.tick;
     let passed = metrics.active_peers >= 1
         && client_snaps >= 1
-        && replay_res.verified
+        && replay_verified
         && prometheus_text.contains("patina_net_tick_us{quantile=\"0.99\"}");
     Ok(DedicatedServerReport {
         metrics,
         prometheus_text,
-        replay_verified: replay_res.verified,
+        replay_verified,
         client_snapshots_received: client_snaps,
         passed,
     })
@@ -1070,14 +1210,18 @@ fn run_dedicated_sim_smoke(preset: &NetPresetConfig) -> Result<DedicatedServerRe
     let metrics = host.metrics_snapshot(&link.server);
     let prometheus_text = metrics.to_prometheus_text();
     let replay_res = verify_and_bisect_replay(&host.journal);
+    let replay_verified = replay_res.verified
+        && host.journal_for_export().is_ok()
+        && metrics.journal.missed_ticks == 0
+        && replay_res.ticks_verified == host.tick;
     let passed = metrics.active_peers >= 1
         && client_snaps >= 1
-        && replay_res.verified
+        && replay_verified
         && prometheus_text.contains("patina_net_tick_us{quantile=\"0.99\"}");
     Ok(DedicatedServerReport {
         metrics,
         prometheus_text,
-        replay_verified: replay_res.verified,
+        replay_verified,
         client_snapshots_received: client_snaps,
         passed,
     })
@@ -2472,7 +2616,7 @@ mod tests {
         assert_eq!(host.replication().entity_ids().count(), 1801);
     }
 
-    /// What recording a version 3 journal costs a busy host: 128 players each sending an input
+    /// What recording a simulation journal costs a busy host: 128 players each sending an input
     /// every tick, 1,024 entities, past the 2,048-frame cap so eviction and checkpoints run,
     /// against the same host with recording off.
     #[test]
@@ -2506,6 +2650,10 @@ mod tests {
                 }
             });
             if !record {
+                // Disable recording without simulating a failed checkpoint or
+                // an oversized first frame that would trigger recovery.
+                host.pending_events.clear();
+                host.pending_event_bytes = 0;
                 host.journal_error = Some("measuring without a journal".into());
             }
             let mut ns = [Vec::new(), Vec::new()];
@@ -2515,6 +2663,27 @@ mod tests {
                 let started = std::time::Instant::now();
                 host.step(&mut t, tick * 16);
                 ns[usize::from(tick > 2048)].push(started.elapsed().as_nanos());
+                if record && tick == 1 {
+                    let first = host.journal.frames.front().expect("opening frame retained");
+                    let cost = first.events.iter().map(ReplayEvent::cost).sum::<usize>();
+                    eprintln!(
+                        "opening event cost {cost} bytes, {} events",
+                        first.events.len()
+                    );
+                    assert!(cost <= MAX_REPLAY_FRAME_EVENT_BYTES);
+                    assert_eq!(first.tick, 1);
+                    assert_eq!(
+                        first
+                            .events
+                            .iter()
+                            .filter(|e| matches!(e, ReplayEvent::Join { .. }))
+                            .count(),
+                        128
+                    );
+                    assert_eq!(recorded_inputs(first), 128);
+                    assert!(matches!(first.events[128], ReplayEvent::Patch { .. }));
+                    assert!(verify_and_bisect_replay(&host.journal).verified);
+                }
             }
             let pct = ns.map(|mut v| {
                 v.sort_unstable();
@@ -2522,8 +2691,9 @@ mod tests {
             });
             if record {
                 assert!(verify_and_bisect_replay(&host.journal).verified);
-                // Only tick 1, which holds 128 joins, the world edit and 128 inputs.
-                assert_eq!(host.journal_restarts(), 1);
+                // The opening v4 patch now fits beside all joins and inputs.
+                assert_eq!(host.journal_restarts(), 0);
+                assert_eq!(host.journal_status().missed_ticks, 0);
                 assert_eq!(host.journal.frames.back().map(|f| f.tick), Some(4096));
                 eprintln!(
                     "128 players, {} entities, checkpoint {} B, journal JSON {} B, {} frames",
@@ -2532,6 +2702,10 @@ mod tests {
                     host.journal.to_json_string().unwrap().len(),
                     host.journal.frames.len()
                 );
+            }
+            if !record {
+                assert_eq!(host.journal_restarts(), 0);
+                assert!(host.journal.frames.is_empty());
             }
             eprintln!(
                 "record {record}: step p50/p95/p99 us before cap {:?}, after {:?}",

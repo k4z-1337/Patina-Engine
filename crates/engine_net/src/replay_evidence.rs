@@ -421,6 +421,12 @@ impl NetReplayJournal {
         }
     }
 
+    // A completed segment needs no more eviction checkpoints. Keep the
+    // serialized evidence untouched and release the in-memory checkpoint ring.
+    pub(crate) fn finish_recording(&mut self) {
+        self.recorder.checkpoints.clear();
+    }
+
     /// Drop every frame and start again from `checkpoint`, the state after the last tick. Used
     /// when a tick records more than [`MAX_REPLAY_FRAME_EVENT_BYTES`].
     pub fn restart_from(&mut self, checkpoint: &[u8]) {

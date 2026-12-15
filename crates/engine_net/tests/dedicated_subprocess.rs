@@ -140,10 +140,26 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
     assert!(prom.starts_with("HTTP/1.1 200 OK"), "prom response: {prom}");
     assert!(prom.contains("patina_net_active_peers 1"));
     assert!(prom.contains("patina_net_tick_us{quantile=\"0.99\"}"));
+    assert!(prom.lines().any(|s| s == "patina_net_journal_paused 0"));
+    assert!(
+        prom.lines()
+            .any(|s| s == "patina_net_journal_missed_ticks_total 0")
+    );
 
     let json_resp = http_get(&metrics_addr, "/metrics.json");
     assert!(json_resp.starts_with("HTTP/1.1 200 OK"));
-    assert!(json_resp.contains("\"active_peers\":1"));
+    let metrics: serde_json::Value =
+        serde_json::from_str(json_resp.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(metrics["active_peers"], 1);
+    let completed = metrics["ticks_completed"].as_u64().unwrap();
+    assert!((1..=300).contains(&completed));
+    let coverage = &metrics["journal"];
+    assert_eq!(coverage["paused"], false);
+    assert_eq!(coverage["missed_ticks"], 0);
+    assert_eq!(coverage["checkpoint_failures"], 0);
+    assert_eq!(coverage["event_overflows"], 0);
+    assert_eq!(coverage["first_tick"], 1);
+    assert_eq!(coverage["last_tick"], completed);
 
     let not_found = http_get(&metrics_addr, "/admin");
     assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
@@ -158,6 +174,7 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "dedicated_server exited with {status}");
+    assert_eq!(reader.read_line(&mut ready_line).unwrap(), 0);
     assert!(
         snaps_rx >= 1,
         "expected >= 1 encrypted SnapshotDelta from subprocess"
@@ -167,6 +184,8 @@ fn dedicated_server_subprocess_serves_encrypted_quic_prometheus_metrics_and_veri
     let _ = std::fs::remove_file(&replay_path);
     let journal = NetReplayJournal::from_json_str(&raw_journal).expect("parse replay journal");
     assert_eq!(journal.frames.len(), 300);
+    assert_eq!(journal.frames.front().unwrap().tick, 1);
+    assert_eq!(journal.frames.back().unwrap().tick, 300);
     let bisect = verify_and_bisect_replay(&journal);
     assert!(
         bisect.verified,

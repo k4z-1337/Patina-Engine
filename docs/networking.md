@@ -438,14 +438,56 @@ first tick whose checksum differs. `verify_and_bisect_replay` supports the built
 and legacy formats 1 and 2. It reports a custom game's journal as `unverifiable` without that
 game's simulation. Never put private data in inputs or checkpoints.
 
-The journal keeps the newest `max_frames` ticks (2,048 by default) and at most 16 MiB of
-recorded events, whichever is less. It takes a checkpoint every `max_frames / 32` ticks (1 to
-64) and drops old ticks up to one. A tick that records more than 64 KiB, such as an edit that
-replaces most of a large world, starts the journal again from the state after it
-(`journal_restarts()`). If the simulation cannot give a checkpoint after an edit, recording
-stops and `journal_error()` says why. Play continues. Loading refuses bundles over 32 MiB,
-legacy rosters mixed with simulation events, patches before version 4, an invalid `sim_id`,
-and inputs, checkpoints or ticks over their caps.
+### Replay coverage and recovery
+
+Each replay segment keeps up to `max_frames` ticks (2,048 by default) and up to 16 MiB of
+event costs. Normal eviction drops the oldest ticks through a checkpoint every
+`max_frames / 32` ticks (clamped to 1–64) as needed. It does not increment the gap count.
+The active checkpoint ring has a 4 MiB budget. The server holds at most one earlier
+nonempty segment without its eviction checkpoints. That segment has its own frame and
+event limits. A second replacement before collection increments `displaced_segments`.
+
+- If events exceed 64 KiB in one tick, the host omits that tick and starts a new segment
+  at the checkpoint **after** it. The next tick is the first replayable one. Earlier
+  frames stay available through `take_previous_journal()`. Verify each segment on its
+  own. Never splice across a gap.
+- If a checkpoint fails, including when it exceeds 256 KiB, recording pauses. Play
+  continues and the last good window stays intact. The host retries on a checkpoint
+  boundary or at the end of a tick with a new edit while paused. A successful capture
+  clears `journal_error()` and starts a fresh window on the following tick. A world
+  that never fits again cannot resume. The built-in simulation checks the size before
+  constructing checkpoint bytes. Custom simulations must also bound their own captures.
+- Read `journal_status()` or the `journal` object in `/metrics.json` for active and
+  previous tick bounds, pause state, missed tick count, number of gaps, latest gap
+  bounds, event overflows, checkpoint failures and displaced segments.
+  `journal_restarts()` counts successful new starts after a gap. Prometheus exposes
+  `patina_net_journal_paused`, `patina_net_journal_missed_ticks_total` and related
+  counters. MCP's `net_preset` operation `dedicated_metrics` reports coverage for
+  the dedicated-server smoke run.
+
+`patina-net-server --export-replay` writes only the current segment at shutdown.
+If recording is paused, empty or missing the last completed tick, `journal_for_export()`
+returns `replay_not_current`. The binary exits with `ExitCode::FAILURE` before opening
+the destination, preserving any existing replay. Only an embedding host can collect
+the previous segment with `take_previous_journal()`.
+
+At shutdown, a pause, missed tick, checkpoint failure or event overflow produces a
+`patina_replay_coverage_warning` JSON line on stderr, even without an export request.
+An export request also triggers this warning if either the first or final tick is
+missing, including after normal eviction. Check `ticks_completed` and
+`journal` in the warning. If writing the warning fails, shutdown returns an error
+before opening the destination. A current suffix can export successfully once the
+warning is written. Verification covers only the retained ticks.
+
+The binary runs the built-in movement simulation and exposes no world-edit command.
+The [shutdown tests](../crates/engine_net/src/bin/native/shutdown_tests.rs) call the
+binary's export function directly with hosts edited through `edit_sim` to force
+overflow and recovery. They do not induce those failures in a running CLI process.
+
+Coverage counters stay outside the journal and its digest. Metrics omit game error text
+and payloads. Loading still refuses bundles over 32 MiB, legacy rosters mixed with simulation
+events, patches before version 4, an invalid `sim_id`, and inputs, checkpoints or ticks over
+their caps.
 
 ### Falling back when UDP is blocked
 
@@ -663,6 +705,11 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     recording on or off, before and after the 2,048-frame cap; the difference is within
     run-to-run noise. With 128 players, about 3.6 ms either way, and the 16 MiB event budget
     keeps the newest 1,600 ticks (15.6 MB of JSON). The checkpoint is 41,942 B and 44,950 B.
+    A repeat with gap reporting enabled on the Ryzen 7 9700X (128 players, 4,096 ticks,
+    two trials) recorded all 257 opening events in 64,016 bytes with no gaps. After tick
+    2,048 the two p50/p95/p99 measurements were 3,625/3,794/3,975 and 3,689/3,895/4,134 µs
+    with recording, and 3,561/3,634/3,690 and 3,570/3,909/4,604 µs without. These are
+    shared-machine measurements of steady recording and eviction. They do not time an outage.
 - **Zero-config local `Play ×2` & versioned `SchemaManifest` (`run_play_x2_session`):**
   - Mints `patina-invite://1/<addr>/localhost/<sha256>` (`pin 2ec5-5a5c`), connects Host Client 1 +
     Guest Client 2 over real encrypted **Native QUIC (TLS 1.3 / ALPN `patina-1`)**, replicates
@@ -675,7 +722,7 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     `replay_verified = true`, clean scrapeable Prometheus text (`patina_net_active_peers`,
     `patina_net_tick_us`, `patina_net_bytes_*`, `patina_net_rate_limited_packets_total`,
     `patina_net_anomalies_total`) with zero phone-home.
-  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or SIGTERM stops the server and still writes the replay. The host writes journal format 3, which records what the simulation was given (see [Running your game's simulation](#running-your-games-simulation-dedicatedsimhook)). Formats 1 and 2 still load and verify.
+  - Standalone headless binary `patina-net-server` (`cargo run --locked -p engine_net --features quic --bin patina-net-server -- --bind 127.0.0.1:0 --metrics-bind 127.0.0.1:0 --preset coop --dev-loopback-cert --max-ticks 120 --export-replay /tmp/match.replay.json`) verified end-to-end as a live separate OS process (`tests/dedicated_subprocess.rs`): real encrypted QUIC client connection via pinned invite URI, live HTTP `GET /metrics` & `GET /metrics.json` scrape (`404` on unknown routes, loopback-only guard by default), and exported `NetReplayJournal` passing `verify_and_bisect_replay`. On an unbounded run (`--max-ticks 0`), SIGINT or Unix SIGTERM stops the server and applies the same [export checks](#replay-coverage-and-recovery). The host writes journal format 3, which records what the simulation was given (see [Running your game's simulation](#running-your-games-simulation-dedicatedsimhook)). Formats 1 and 2 still load and verify.
 - **WebTransport loopback check (`run_webtransport_loopback_check`, Studio **Run WebTransport
   check**, MCP `net_preset` `op: "webtransport_check"` with `--execute`):** opens a real HTTP/3
   WebTransport session with a fresh 14-day certificate, round-trips a datagram and a reliable
@@ -759,6 +806,6 @@ Recorded 2026-12-11. These are the remaining parts of the browser and real-netwo
 - Messages on different reliable lanes are not ordered relative to each other; each lane is.
 - `cargo deny` reports one new duplicate, `base64` 0.23, pulled in by `web-transport-proto`.
 - Version 2's canonical digest omits the starting roster and entities. Version 3 covers the simulation checkpoint and events but omits the impairment profile and frame retention limit. Version 4 includes those header fields too. Older digests stay unchanged.
-- A tick over the 64 KiB event limit still restarts recording. Checkpoints over 256 KiB stop recording (about 6,800 built-in entities).
+- [Replay coverage](#replay-coverage-and-recovery) excludes oversized ticks and the interval until a valid checkpoint fits. Continuous evidence through those gaps is unavailable.
 - `patina-net-server` has no game authenticator: it admits every ticket. Games embedding `DedicatedServerHost` pass their own.
 - Real-network acceptance still requires physical Safari 26.4+ on macOS or iOS, two machines on different networks, and a public HTTPS + HTTP/3 endpoint. Playwright's Linux WebKit build is not Safari.

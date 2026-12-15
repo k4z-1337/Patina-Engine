@@ -51,8 +51,8 @@ pub mod ws_adapter;
 pub use bitstream::{BitReader, BitWriter, bits_required};
 pub use conformance::{ConformanceReport, run_conformance_profile};
 pub use dedicated::{
-    DedicatedServerHost, DedicatedServerReport, PeerMetricsRow, ServerMetricsSnapshot,
-    run_dedicated_server_smoke,
+    DedicatedServerHost, DedicatedServerReport, JournalStatus, PeerMetricsRow,
+    ServerMetricsSnapshot, run_dedicated_server_smoke,
 };
 pub use ecs_bridge::{
     NetReplicationPlugin, NetReplicationResource, NetReplicationTransport, RemoteSession,

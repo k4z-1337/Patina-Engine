@@ -333,13 +333,15 @@ impl DedicatedSimHook for BuiltInMoveSim {
     }
 
     fn capture_checkpoint(&self) -> Result<Vec<u8>, NetError> {
-        let peers = self.server.peer_checkpoints();
-        let mut w = Vec::with_capacity(32 + peers.len() * PEER_BYTES + 64 * ENTITY_BYTES);
+        let peer_count = count_u32(self.server.peer_count())?;
+        let entity_count = count_u32(self.server.entity_ids().count())?;
+        let capacity = checkpoint_size(u64::from(peer_count), u64::from(entity_count))?;
+        let mut w = Vec::with_capacity(capacity);
         w.extend_from_slice(CHECKPOINT_MAGIC);
         w.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
         w.extend_from_slice(&self.next_entity_id.to_le_bytes());
-        w.extend_from_slice(&count_u32(peers.len())?.to_le_bytes());
-        for p in &peers {
+        w.extend_from_slice(&peer_count.to_le_bytes());
+        for p in self.server.peer_checkpoints() {
             w.extend_from_slice(&p.peer.0.to_le_bytes());
             w.extend_from_slice(&p.player.0.to_le_bytes());
             w.extend_from_slice(&p.team_id.to_le_bytes());
@@ -351,9 +353,12 @@ impl DedicatedSimHook for BuiltInMoveSim {
             w.push(u8::from(entity.is_some()));
             w.extend_from_slice(&entity.map_or(0, |e| e.0).to_le_bytes());
         }
-        let ids: Vec<ReplicatedId> = self.server.entity_ids().collect();
-        w.extend_from_slice(&count_u32(ids.len())?.to_le_bytes());
-        for state in ids.iter().filter_map(|id| self.server.entity(*id)) {
+        w.extend_from_slice(&entity_count.to_le_bytes());
+        for state in self
+            .server
+            .entity_ids()
+            .filter_map(|id| self.server.entity(id))
+        {
             w.extend_from_slice(&state.id.0.to_le_bytes());
             w.extend_from_slice(&state.pos_x_q64.to_le_bytes());
             w.extend_from_slice(&state.pos_y_q64.to_le_bytes());
@@ -372,11 +377,10 @@ impl DedicatedSimHook for BuiltInMoveSim {
             w.push(tag);
             w.extend_from_slice(&value.to_le_bytes());
         }
-        if w.len() > MAX_CHECKPOINT_BYTES {
-            return Err(checkpoint_error(format!(
-                "{} bytes exceed the {MAX_CHECKPOINT_BYTES}-byte checkpoint cap",
-                w.len()
-            )));
+        if w.len() != capacity {
+            return Err(checkpoint_error(
+                "checkpoint size disagrees with its counts".into(),
+            ));
         }
         Ok(w)
     }
@@ -396,7 +400,7 @@ impl DedicatedSimHook for BuiltInMoveSim {
             )));
         }
         let next_entity_id = r.u64()?;
-        let peer_count = r.count(PEER_BYTES)?;
+        let peer_count = r.count(usize::from(PEER_BYTES))?;
         let mut peers = Vec::with_capacity(peer_count);
         let mut players = BTreeMap::new();
         for _ in 0..peer_count {
@@ -415,7 +419,7 @@ impl DedicatedSimHook for BuiltInMoveSim {
             }
             peers.push(checkpoint);
         }
-        let entity_count = r.count(ENTITY_BYTES)?;
+        let entity_count = r.count(usize::from(ENTITY_BYTES))?;
         let mut entities = Vec::with_capacity(entity_count);
         for _ in 0..entity_count {
             let id = ReplicatedId(r.u32()?);
@@ -467,9 +471,27 @@ impl DedicatedSimHook for BuiltInMoveSim {
 
 const CHECKPOINT_MAGIC: &[u8; 4] = b"PTCK";
 const CHECKPOINT_VERSION: u16 = 1;
-/// Encoded size of one peer and one entity in a built-in checkpoint.
-const PEER_BYTES: usize = 8 + 8 + 2 + 4 + 4 + 8 + 8 + 1 + 4;
-const ENTITY_BYTES: usize = 4 + 4 + 4 + 2 + 2 + 2 + 2 + 1 + 8 + 1 + 8;
+/// Magic, version, next entity ID and the two record counts.
+const HEADER_BYTES: u64 = 4 + 2 + 8 + 4 + 4;
+const PEER_BYTES: u16 = 8 + 8 + 2 + 4 + 4 + 8 + 8 + 1 + 4;
+const ENTITY_BYTES: u16 = 4 + 4 + 4 + 2 + 2 + 2 + 2 + 1 + 8 + 1 + 8;
+
+/// Check the encoded size before allocating either the peer list or the checkpoint.
+fn checkpoint_size(peers: u64, entities: u64) -> Result<usize, NetError> {
+    let bytes = peers
+        .checked_mul(u64::from(PEER_BYTES))
+        .and_then(|n| n.checked_add(HEADER_BYTES))
+        .and_then(|n| n.checked_add(entities.checked_mul(u64::from(ENTITY_BYTES))?))
+        .ok_or_else(|| checkpoint_error("size overflow checking checkpoint cap".into()))?;
+    let cap = u64::try_from(MAX_CHECKPOINT_BYTES)
+        .map_err(|_| checkpoint_error("checkpoint cap exceeds u64".into()))?;
+    if bytes > cap {
+        return Err(checkpoint_error(format!(
+            "{bytes} bytes exceed the {cap}-byte checkpoint cap"
+        )));
+    }
+    usize::try_from(bytes).map_err(|_| checkpoint_error("checkpoint does not fit in memory".into()))
+}
 
 fn checkpoint_error(detail: String) -> NetError {
     NetError::Rejected {
@@ -479,7 +501,7 @@ fn checkpoint_error(detail: String) -> NetError {
 }
 
 fn count_u32(len: usize) -> Result<u32, NetError> {
-    u32::try_from(len).map_err(|_| checkpoint_error(format!("{len} items do not fit a u32 count")))
+    u32::try_from(len).map_err(|_| checkpoint_error("record count exceeds checkpoint cap".into()))
 }
 
 /// Bounds-checked little-endian reader over untrusted checkpoint bytes.
@@ -764,6 +786,35 @@ mod tests {
         "e7116931d05c5508e4201dd160bc8dd6e1ed707657bdd9d375c30ac5ba9bf708";
 
     #[test]
+    fn checkpoint_size_checks_the_exact_byte_boundary() {
+        // Different mixtures of 47-byte peers and 38-byte entities straddle the cap.
+        assert_eq!(checkpoint_size(25, 6867).unwrap(), MAX_CHECKPOINT_BYTES - 1);
+        assert_eq!(checkpoint_size(4, 6893).unwrap(), MAX_CHECKPOINT_BYTES);
+        let error = checkpoint_size(21, 6872).unwrap_err().to_string();
+        assert!(error.contains("checkpoint cap"), "{error}");
+    }
+
+    #[test]
+    fn checkpoint_size_rejects_large_counts_before_allocating() {
+        let boundary = 1_u64 << 32;
+        for count in [boundary - 1, boundary, boundary + 1] {
+            for (peers, entities) in [(count, 0), (0, count)] {
+                let error = checkpoint_size(peers, entities).unwrap_err().to_string();
+                assert!(error.contains("checkpoint cap"), "{error}");
+            }
+        }
+        for (peers, entities) in [
+            (u64::MAX, 0),
+            (0, u64::MAX),
+            // Each product fits. Adding the peer and the header overflows.
+            (1, u64::MAX / u64::from(ENTITY_BYTES)),
+        ] {
+            let error = checkpoint_size(peers, entities).unwrap_err().to_string();
+            assert!(error.contains("overflow"), "{error}");
+        }
+    }
+
+    #[test]
     fn forged_checkpoints_fail_without_panicking_or_reserving_memory() {
         let good = populated().capture_checkpoint().unwrap();
         let mut sim = BuiltInMoveSim::for_replay();
@@ -778,7 +829,7 @@ mod tests {
         trailing.push(0);
         assert!(sim.restore_checkpoint(&trailing).is_err());
         let mut bad_flag = good;
-        let first_flag = 18 + PEER_BYTES - 5;
+        let first_flag = 18 + usize::from(PEER_BYTES) - 5;
         bad_flag[first_flag] = 2;
         assert!(sim.restore_checkpoint(&bad_flag).is_err());
         assert!(
