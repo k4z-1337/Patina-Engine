@@ -11,7 +11,7 @@ use crate::traits::{
     Authenticator, ConnectionFacts, Lane, MAX_AUTH_TICKET_BYTES, MAX_DATAGRAM_BYTES,
     MAX_RELIABLE_MESSAGE_BYTES, NET_API_VERSION, NetError, PeerId, PlayerId, TransportSecurity,
 };
-use engine_core::digest::sha256_hex;
+use engine_core::digest::sha256_bytes;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -488,6 +488,7 @@ pub struct ServerPolicy {
     pub snapshot_rate_hz: u16,
     pub max_players: u32,
     pub allow_unencrypted: bool,
+    /// Time to resume after the server observes a disconnect. Zero disables resume.
     pub resume_ttl_ms: u64,
     pub rate_policy: PeerRatePolicy,
     /// How long a connected peer may take to finish the handshake before
@@ -518,6 +519,9 @@ impl Default for ServerPolicy {
     }
 }
 
+/// Bound disconnected sessions independently of the active player limit.
+const MAX_PENDING_RESUMES: usize = 4096;
+
 #[derive(Clone, Debug)]
 struct ResumeRecord {
     session_id: u64,
@@ -533,6 +537,8 @@ struct ServerPeerSlot {
     player_id: Option<PlayerId>,
     session_id: Option<u64>,
     replication_epoch: u32,
+    resume_hash: Option<[u8; 32]>,
+    last_message_ms: u64,
     input_replay: ReplayWindow,
     /// When the peer connected; `None` until the first handshake sweep sees it, for peers
     /// added without a time ([`ServerSessionManager::on_connected`]).
@@ -551,7 +557,7 @@ pub struct AssignRefusal {
 pub struct ServerSessionManager {
     policy: ServerPolicy,
     peers: BTreeMap<PeerId, ServerPeerSlot>,
-    resume_hashes: BTreeMap<String, ResumeRecord>,
+    resume_hashes: BTreeMap<[u8; 32], ResumeRecord>,
     limiter: PeerRateLimiter,
     next_session_id: u64,
     nonce_counter: u64,
@@ -563,6 +569,8 @@ pub struct ServerSessionManager {
     pub dropped_replays: u64,
     pub dropped_rate_limited: u64,
     pub dropped_malformed: u64,
+    /// Disconnects denied a resume record because all pending slots were live.
+    pub resume_capacity_drops: u64,
     /// Peers returned by [`Self::expire_stalled_handshakes`].
     pub handshake_timeouts: u64,
 }
@@ -612,6 +620,7 @@ impl ServerSessionManager {
             dropped_replays: 0,
             dropped_rate_limited: 0,
             dropped_malformed: 0,
+            resume_capacity_drops: 0,
             handshake_timeouts: 0,
         }
     }
@@ -674,6 +683,8 @@ impl ServerSessionManager {
                 player_id: None,
                 session_id: None,
                 replication_epoch: 0,
+                resume_hash: None,
+                last_message_ms: 0,
                 input_replay: ReplayWindow::new(),
                 connected_at_ms,
             },
@@ -695,7 +706,48 @@ impl ServerSessionManager {
             .map(|p| p.replication_epoch)
     }
 
+    /// Without a disconnect timestamp, count the window from the peer's last message.
+    /// Prefer [`Self::on_disconnected_at`] when the transport supplies a clock.
     pub fn on_disconnected(&mut self, peer: PeerId) {
+        let now_ms = self.peers.get(&peer).map_or(0, |slot| slot.last_message_ms);
+        self.on_disconnected_at(peer, now_ms);
+    }
+
+    /// Only a disconnected player can resume. Keep the digest on the active peer
+    /// until now so a long match cannot consume the player's reconnect window.
+    pub fn on_disconnected_at(&mut self, peer: PeerId, now_ms: u64) {
+        self.limiter.remove_peer(peer);
+        let Some(slot) = self.peers.remove(&peer) else {
+            return;
+        };
+        let (Some(digest), Some(session_id), Some(player_id)) =
+            (slot.resume_hash, slot.session_id, slot.player_id)
+        else {
+            return;
+        };
+        if self.resume_hashes.len() >= MAX_PENDING_RESUMES {
+            self.resume_hashes.retain(|_, rec| rec.expires_ms > now_ms);
+        }
+        if self.policy.resume_ttl_ms == 0 {
+            return;
+        }
+        if self.resume_hashes.len() >= MAX_PENDING_RESUMES {
+            self.resume_capacity_drops = self.resume_capacity_drops.saturating_add(1);
+            return;
+        }
+        self.resume_hashes.insert(
+            digest,
+            ResumeRecord {
+                session_id,
+                player_id,
+                replication_epoch: slot.replication_epoch,
+                expires_ms: now_ms.saturating_add(self.policy.resume_ttl_ms),
+            },
+        );
+    }
+
+    /// A server refusal must not grant a reconnect window.
+    pub(crate) fn forget_peer(&mut self, peer: PeerId) {
         self.peers.remove(&peer);
         self.limiter.remove_peer(peer);
     }
@@ -769,10 +821,11 @@ impl ServerSessionManager {
             }
         };
 
-        let Some(slot) = self.peers.get(&peer).cloned() else {
+        let Some(slot) = self.peers.get_mut(&peer) else {
             return Ok((Vec::new(), None));
         };
 
+        slot.last_message_ms = now_ms;
         let mut replies = Vec::new();
         let mut accepted_input = None;
 
@@ -885,7 +938,7 @@ impl ServerSessionManager {
                 self.resume_hashes.retain(|_, rec| rec.expires_ms > now_ms);
                 let mut consumed_resume = None;
                 let (session_id, player_id, epoch) = if is_resume {
-                    let digest = sha256_hex(&payload);
+                    let digest = sha256_bytes(&payload);
                     let Some(rec) = self.resume_hashes.remove(&digest) else {
                         self.set_state(peer, SessionState::Failed);
                         replies.push((
@@ -951,17 +1004,6 @@ impl ServerSessionManager {
                 };
                 // Issue a fresh single-use 128-bit resume secret and store only its SHA-256 hash.
                 let new_secret = self.next_secret(session_id, now_ms);
-                if self.resume_hashes.len() < 4096 {
-                    self.resume_hashes.insert(
-                        sha256_hex(&new_secret),
-                        ResumeRecord {
-                            session_id,
-                            player_id,
-                            replication_epoch: epoch,
-                            expires_ms: now_ms.saturating_add(self.policy.resume_ttl_ms),
-                        },
-                    );
-                }
                 // `slot` came from this map above, so the peer is present; stay fallible anyway.
                 let Some(entry) = self.peers.get_mut(&peer) else {
                     return Ok((Vec::new(), None));
@@ -969,6 +1011,7 @@ impl ServerSessionManager {
                 entry.state = SessionState::Active;
                 entry.player_id = Some(player_id);
                 entry.session_id = Some(session_id);
+                entry.resume_hash = Some(sha256_bytes(&new_secret));
                 entry.replication_epoch = epoch;
                 replies.push((
                     Lane::ControlReliable,
@@ -1500,9 +1543,10 @@ mod tests {
             handshake(&mut server, &mut client, PeerId(4), &mut |_, _| Ok(None));
             assert_eq!(client.state, SessionState::Active);
             issued.push(client.resume_secret.unwrap());
+            server.on_disconnected(PeerId(4));
             servers.push(server);
         }
-        assert_ne!(issued[0], issued[1]);
+        assert!(issued[0] != issued[1]);
 
         // Present the first server's secret to the second.
         let mut thief = client();

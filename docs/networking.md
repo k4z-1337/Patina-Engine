@@ -161,6 +161,24 @@ transport's slots and lock players out.
 A refused peer gets a `Reject` and is disconnected with the reason
 `rejected: <code>: <detail>`, because some transports drop unsent data when they close.
 
+To rejoin as the same player, use `SessionClient::resuming` with the secret from the latest
+`Welcome`. The dedicated host starts `ServerPolicy::resume_ttl_ms` (120 s by default) when
+it observes the transport disconnect. Time spent playing does not count against that window.
+Custom hosts should pass the disconnect time to `ServerSessionManager::on_disconnected_at`.
+The untimed `on_disconnected` uses the last message time for that peer.
+
+The server keeps up to 4,096 pending resumes. If all records are still live after expiry
+cleanup, the next disconnected player gets no resume slot. The server keeps the existing
+windows and increments `resume_capacity_drops` in its JSON metrics
+(`patina_net_resume_capacity_drops_total` in Prometheus). This counter has no player or
+token labels. Duplicate disconnects and disabled resume windows do not increment it.
+
+A successful resume keeps the player and
+session IDs, increments the replication epoch and issues a new single-use secret. The game
+admits the player again and decides what happens to their avatar. A secret for a still-active
+peer, a peer removed by the host's integrity hook, or an expired or consumed resume returns
+`ResumeInvalid`. A refused placement leaves the original deadline in force.
+
 Clients use `SessionClient` over any transport: it sends `ClientHello` when the transport
 connects, finishes the handshake, and reports `Welcomed`, `Rejected`, `State` and
 `Disconnected` events. `patina-net-server` prints what clients need in its ready line: `session`

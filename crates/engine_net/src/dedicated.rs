@@ -66,6 +66,9 @@ pub struct ServerMetricsSnapshot {
     pub total_bytes_out: u64,
     pub rate_limited_packets: u64,
     pub anomalies_recorded: u64,
+    /// Disconnects denied a pending resume slot after pruning expired records.
+    #[serde(default)]
+    pub resume_capacity_drops: u64,
     pub shedding_state: ShardLoadState,
     pub per_peer: Vec<PeerMetricsRow>,
 }
@@ -139,6 +142,16 @@ impl ServerMetricsSnapshot {
             out,
             "patina_net_anomalies_total {}",
             self.anomalies_recorded
+        );
+        let _ = writeln!(
+            out,
+            "# HELP patina_net_resume_capacity_drops_total Disconnects without a resume slot because all pending records were live"
+        );
+        let _ = writeln!(out, "# TYPE patina_net_resume_capacity_drops_total counter");
+        let _ = writeln!(
+            out,
+            "patina_net_resume_capacity_drops_total {}",
+            self.resume_capacity_drops
         );
         out
     }
@@ -448,8 +461,9 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
         );
     }
 
-    /// Remove every trace of a peer. Idempotent: a refused peer's later `Disconnected` is a no-op.
-    fn cleanup_peer(&mut self, peer: PeerId) {
+    /// Supply a timestamp only for a transport disconnect. A refusal revokes
+    /// the peer first, so the later `Disconnected` cannot grant a resume.
+    fn cleanup_peer(&mut self, peer: PeerId, disconnected_at_ms: Option<u64>) {
         if let Some(slot) = self.peers.remove(&peer) {
             self.sim.remove(peer, self.recording_tick);
             self.record_event(ReplayEvent::Leave { peer });
@@ -461,7 +475,11 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
                 });
         }
         self.limiter.remove_peer(peer);
-        self.sessions.on_disconnected(peer);
+        if let Some(now_ms) = disconnected_at_ms {
+            self.sessions.on_disconnected_at(peer, now_ms);
+        } else {
+            self.sessions.forget_peer(peer);
+        }
     }
 
     /// Number of players that completed the handshake.
@@ -511,7 +529,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
                     }
                     self.sessions.on_connected_at(peer, remote_label, now_ms);
                 }
-                TransportEvent::Disconnected { peer, .. } => self.cleanup_peer(peer),
+                TransportEvent::Disconnected { peer, .. } => self.cleanup_peer(peer, Some(now_ms)),
                 TransportEvent::Message {
                     peer,
                     lane,
@@ -551,7 +569,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
         // A connection that never finishes the handshake would hold a transport slot forever.
         for peer in self.sessions.expire_stalled_handshakes(now_ms) {
             transport.disconnect(peer, "session handshake timed out");
-            self.cleanup_peer(peer);
+            self.cleanup_peer(peer, None);
         }
         bytes_in
     }
@@ -611,7 +629,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
             // Some transports drop unsent data on close, so the reason repeats the Reject.
             let reason = refusal.unwrap_or_else(|| "rejected".into());
             transport.disconnect(peer, &reason);
-            self.cleanup_peer(peer);
+            self.cleanup_peer(peer, None);
             return None;
         }
         let (_player, input_tick, input) = accepted?;
@@ -659,7 +677,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
         let mut new_anomalies = u32::try_from(anomalies.len()).unwrap_or(u32::MAX);
         for (peer, reason) in self.judge(std::mem::take(&mut anomalies)) {
             transport.disconnect(peer, &reason);
-            self.cleanup_peer(peer);
+            self.cleanup_peer(peer, None);
         }
         self.sim.step_tick(self.tick, &mut anomalies);
         let checksum = self.sim.state_checksum(self.tick);
@@ -716,7 +734,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
         self.recording_tick = self.tick.saturating_add(1);
         for (peer, reason) in refuse_peers {
             transport.disconnect(peer, &reason);
-            self.cleanup_peer(peer);
+            self.cleanup_peer(peer, None);
         }
 
         let us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -876,6 +894,7 @@ impl<S: DedicatedSimHook> DedicatedServerHost<S> {
             total_bytes_out,
             rate_limited_packets: self.rate_limited_packets,
             anomalies_recorded: self.anomalies_total,
+            resume_capacity_drops: self.sessions.resume_capacity_drops,
             shedding_state,
             per_peer,
         }
@@ -1222,12 +1241,193 @@ mod tests {
         t: &mut Scripted,
         players: &mut [&mut Player],
     ) {
+        join_at(host, t, players, 0);
+    }
+
+    fn join_at<S: DedicatedSimHook>(
+        host: &mut DedicatedServerHost<S>,
+        t: &mut Scripted,
+        players: &mut [&mut Player],
+        now_ms: u64,
+    ) {
         let mut events: Vec<_> = players.iter_mut().flat_map(|p| p.hello()).collect();
         for _ in 0..4 {
             t.inbound = events;
-            host.accept_pending_connections(t, 0);
+            host.accept_pending_connections(t, now_ms);
             events = players.iter_mut().flat_map(|p| p.read(t)).collect();
         }
+    }
+
+    #[test]
+    fn live_resume_cap_counts_only_dropped_disconnects() {
+        let mut host = DedicatedServerHost::new("cap", Net::fps().dedicated());
+        let mut t = Scripted::default();
+        let mut first = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut first]);
+        host.cleanup_peer(first.peer, Some(0));
+        for id in 2..=4096 {
+            t.sent.clear();
+            let mut player = Player::new(&host, id);
+            join_before_start(&mut host, &mut t, &mut [&mut player]);
+            assert!(player.active());
+            host.cleanup_peer(player.peer, Some(0));
+        }
+        let zero = host.metrics_snapshot(&t).to_prometheus_text();
+        let mut legacy = serde_json::to_value(host.metrics_snapshot(&t)).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("resume_capacity_drops");
+        let legacy: ServerMetricsSnapshot = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy, host.metrics_snapshot(&t));
+        let mut extra = Player::new(&host, 4097);
+        join_before_start(&mut host, &mut t, &mut [&mut extra]);
+        assert!(extra.active());
+        host.cleanup_peer(extra.peer, Some(1));
+        host.cleanup_peer(extra.peer, Some(2)); // duplicate notification
+        let snapshot = host.metrics_snapshot(&t);
+        assert!(
+            snapshot
+                .to_prometheus_text()
+                .lines()
+                .any(|line| line == "patina_net_resume_capacity_drops_total 1")
+        );
+        assert!(
+            zero.lines()
+                .any(|line| line == "patina_net_resume_capacity_drops_total 0")
+        );
+        assert_eq!(
+            serde_json::to_value(&snapshot).unwrap()["resume_capacity_drops"],
+            1
+        );
+
+        // The newcomer is refused, while the oldest live record still works.
+        let mut refused = Player::new(&host, 4098);
+        refused
+            .session
+            .prepare_resume(extra.session.resume_secret.unwrap());
+        join_at(&mut host, &mut t, &mut [&mut refused], 3);
+        assert!(matches!(
+            refused.session.last_reject,
+            Some((RejectCode::ResumeInvalid, _))
+        ));
+        let mut resumed = Player::new(&host, 4099);
+        resumed
+            .session
+            .prepare_resume(first.session.resume_secret.unwrap());
+        join_at(&mut host, &mut t, &mut [&mut resumed], 4);
+        assert!(resumed.active());
+        assert_eq!(resumed.session.player_id, first.session.player_id);
+        host.cleanup_peer(resumed.peer, Some(5));
+
+        // Full at join time, but slots expire before this disconnect.
+        let mut later = Player::new(&host, 4100);
+        join_at(&mut host, &mut t, &mut [&mut later], 6);
+        assert!(later.active());
+        let deadline = host.policy.resume_ttl_ms;
+        host.cleanup_peer(later.peer, Some(deadline));
+        let mut retry = Player::new(&host, 4101);
+        retry
+            .session
+            .prepare_resume(later.session.resume_secret.unwrap());
+        join_at(&mut host, &mut t, &mut [&mut retry], deadline + 1);
+        assert!(retry.active());
+        assert_eq!(retry.session.player_id, later.session.player_id);
+        assert_eq!(
+            serde_json::to_value(host.metrics_snapshot(&t)).unwrap()["resume_capacity_drops"],
+            1
+        );
+    }
+
+    #[test]
+    fn a_15s_outage_resumes_the_same_player_even_after_a_long_match() {
+        // The soak's first outage came after five 10-minute profiles. Also
+        // retry just before expiry to distinguish disconnect from last input.
+        for (outage_ms, offline_ms) in [(5_000, 10_000), (3_000_000, 10_000), (3_000_000, 119_999)]
+        {
+            let mut host = DedicatedServerHost::new("resume", Net::fps().dedicated());
+            let mut t = Scripted::default();
+            let mut first = Player::new(&host, 1);
+            join_before_start(&mut host, &mut t, &mut [&mut first]);
+            let secret = first.session.resume_secret.unwrap();
+            t.inbound = vec![first.input(1, 1)];
+            host.step(&mut t, outage_ms);
+
+            // QUIC's idle timeout fires 10 s into the 15 s outage. A bot
+            // back 5 s after recovery has been disconnected for 10 s.
+            t.inbound = vec![TransportEvent::Disconnected {
+                peer: first.peer,
+                reason: "idle".into(),
+            }];
+            let disconnected_ms = outage_ms + 10_000;
+            host.step(&mut t, disconnected_ms);
+            let mut resumed = Player::new(&host, 2);
+            resumed.session.prepare_resume(secret);
+            join_at(
+                &mut host,
+                &mut t,
+                &mut [&mut resumed],
+                disconnected_ms + offline_ms,
+            );
+            assert_eq!(
+                resumed.session.last_reject, None,
+                "outage at {outage_ms} ms"
+            );
+            assert!(resumed.active());
+            assert_eq!(resumed.session.player_id, first.session.player_id);
+            assert_eq!(resumed.session.session_id, first.session.session_id);
+            assert_eq!(resumed.session.replication_epoch, 2);
+            assert!(
+                resumed
+                    .session
+                    .resume_secret
+                    .is_some_and(|next| next != secret)
+            );
+        }
+    }
+
+    #[test]
+    fn a_resume_requires_disconnect_and_expires_at_the_original_deadline() {
+        let mut host = DedicatedServerHost::new("expiry", Net::fps().dedicated());
+        let mut t = Scripted::default();
+        let mut first = Player::new(&host, 1);
+        join_before_start(&mut host, &mut t, &mut [&mut first]);
+        let secret = first.session.resume_secret.unwrap();
+        let mut duplicate = Player::new(&host, 2);
+        duplicate.session.prepare_resume(secret);
+        join_at(&mut host, &mut t, &mut [&mut duplicate], 300_000);
+        assert!(matches!(
+            duplicate.session.last_reject,
+            Some((RejectCode::ResumeInvalid, _))
+        ));
+        assert_eq!(host.peer_count(), 1);
+
+        let disconnect = || TransportEvent::Disconnected {
+            peer: first.peer,
+            reason: "idle".into(),
+        };
+        t.inbound.push(disconnect());
+        host.step(&mut t, 310_000);
+        let deadline = 310_000 + host.policy.resume_ttl_ms;
+        // Duplicate notifications and unsuccessful handshakes cannot refresh the window.
+        t.inbound.push(disconnect());
+        host.step(&mut t, deadline - 2);
+        let mut mismatch =
+            Player::with_schema(3, host.policy.schema_hash ^ 1, host.session_target());
+        mismatch.session.prepare_resume(secret);
+        join_at(&mut host, &mut t, &mut [&mut mismatch], deadline - 1);
+        assert!(matches!(
+            mismatch.session.last_reject,
+            Some((RejectCode::SchemaMismatch, _))
+        ));
+        let mut expired = Player::new(&host, 4);
+        expired.session.prepare_resume(secret);
+        join_at(&mut host, &mut t, &mut [&mut expired], deadline);
+        assert!(matches!(
+            expired.session.last_reject,
+            Some((RejectCode::ResumeInvalid, _))
+        ));
+        assert_eq!(host.peer_count(), 0);
     }
 
     fn last_snapshot_for(t: &Scripted, peer: PeerId) -> SnapshotDelta {
@@ -1334,6 +1534,16 @@ mod tests {
         }];
         host.step(&mut t, 1000);
         assert_eq!(host.peer_count(), 1);
+
+        let mut kicked = Player::new(&host, 3);
+        kicked
+            .session
+            .prepare_resume(p2.session.resume_secret.unwrap());
+        join_at(&mut host, &mut t, &mut [&mut kicked], 1001);
+        assert!(matches!(
+            kicked.session.last_reject,
+            Some((RejectCode::ResumeInvalid, _))
+        ));
 
         t.inbound = vec![TransportEvent::Disconnected {
             peer: PeerId(1),

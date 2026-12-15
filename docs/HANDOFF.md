@@ -9345,6 +9345,25 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Read parity: agents see the material through `material_read`, export and `material.mjs`, and can render Studio's own game frame headless with `patina-studio --screenshot-game-frame`. MCP's `debug_session` capture is a CPU schematic that draws no art, as before.
     - README updated: the Studio bullet says the map shades sprites with a 2D surface material, with the tile-filter limit.
 
+258. **Goal 4: same-player resume after long matches, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-resume-cap` (`06a2f2f` the fix, `b04e007` the capacity metric) merged onto main with only a HANDOFF conflict (his two branch sections, folded into this item).
+    - The bug (item 27's soak): the 120 s resume deadline ran from `Welcome`, so a player who had played longer than that could never resume. The next handshake's expiry sweep pruned the record, so after five 10-minute profiles all 12 bots were refused with `ResumeInvalid`.
+    - The fix: the session keeps the new secret's digest on the live peer, and `ServerSessionManager::on_disconnected_at` turns it into a resume record when the transport disconnects, expiring `resume_ttl_ms` later. The dedicated host passes its clock. The untimed `on_disconnected` uses the peer's last message time. A host refusal (`forget_peer`) grants no window, and the handshake and wire format are unchanged.
+    - Pending resumes stay capped at 4,096. A disconnect that finds every record still live gets none, existing deadlines stand, and `resume_capacity_drops` counts it (JSON, and `patina_net_resume_capacity_drops_total` in Prometheus; older JSON reads it as zero).
+    - Review, by reading the whole diff:
+      - A live player's secret no longer resumes a second connection, since there is no record until the disconnect. That closes a session-takeover path the old order allowed.
+      - Duplicate disconnects cannot extend a window (the peer is already gone).
+      - A refused placement puts the consumed record back with its original deadline.
+      - The internal caller (`expire_stalled_handshakes`) only removes peers that never finished the handshake, which hold no digest.
+      - Counters are `u64`; the cap is an in-memory count.
+    - My runs: `engine_net` with `quic`, 151 native tests (one benchmark ignored); 78 library tests on `wasm32-wasip1` under Wasmtime; fmt; Clippy `-D warnings` with all targets and features on 1.100.1 and 1.98.1.
+    - Mutations caught, one test each:
+      - starting the window at time 0;
+      - a refusal granting a window;
+      - no capacity count;
+      - a duplicate disconnect refreshing a deadline.
+    - Codex's evidence, not rerun by me: a Linux loopback soak with `patina-net-server` and 12 QUIC `net_soak` bots through a userspace UDP relay (1% loss, 10–30 ms each way, 15 s outages at 5 s and 155 s). Before the fix, all 12 resumed after the first outage and none after the second; with it, all 12 resumed as the same player after each outage. There was no netem rerun.
+    - README updated: the branch-labelled metric line is removed. The README never described resume, and the CHANGELOG carries both entries.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9389,6 +9408,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Studio's viewport draws sprite surface materials as the game does, in edit and in Play, through one shared surface shader (item 257).
    - Remains: a tile surface filter on its own Aseprite tilemap is drawn unshaded in the viewport, because Studio's tile pieces carry no tile IDs. Post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
+   - The resume bug is fixed on main (item 258): the window starts at disconnect, proven by unit tests and Codex's loopback soak. A netem rerun is not done.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.
    - (a) Port the binding-array many-texture batching path into `engine_render` as a small measured slice. The bounded path stays the fallback that WebGPU and WebGL2 use today. 256 textures must still work (no 31-texture cap), and the tie-break stays image, then ID, so pixels stay the same. Prove it with the benchmark harness.
    - (b) Port device-loss recovery for `GpuContext`, following `engine_gpu`'s `recreate_device`, as a small tested slice.
@@ -9505,4 +9525,3 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
-
