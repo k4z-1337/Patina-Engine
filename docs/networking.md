@@ -213,8 +213,8 @@ outside of inputs, such as spawning a pickup or taking over a player from anothe
 
 The host starts a version 3 `NetReplayJournal` with a simulation ID and an initial checkpoint.
 Each frame holds the joins, inputs, leaves and edits in order, followed by the tick checksum.
-On the `codex-net-journal-edits` branch, recording the first `Patch` event advances the recording
-to version 4. The reader still accepts versions 1, 2 and 3. Recordings are evidence of one run
+Recording the first `Patch` event advances the recording to version 4. The reader accepts
+versions 1 to 4 and refuses newer ones. Recordings are evidence of one run
 and are never rewritten by project upgrades.
 
 For `edit_sim` the host captures the checkpoint before and after the edit. A patch stores changed
@@ -377,9 +377,9 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     **`b427a5805858d687…`** on native and `wasm32-wasip1` (`sim_*` fields of the report), clean
     replay 30/30, tampered tick 18 bisected to `Some(18)`. Studio shows it as a second line under
     **Replay Evidence**.
-  - Version 4 branch check on Homebase (AMD Ryzen 7 9700X, release). One position edit
+  - Version 4 on Homebase (AMD Ryzen 7 9700X, release). One position edit
     per tick on 1,800 entities cost **220/384/394 µs p50/p95/p99** in `edit_sim` across
-    512 samples after 32 warm-up ticks. The edit cost 164 bytes against the event budget.
+    512 samples after 32 warm-up ticks (2026-12-15; a rerun at merge measured 212/240/259 µs). The edit cost 164 bytes against the event budget.
     All 544 frames replayed. This measures recording the edit, excluding the server step
     and network I/O. Reproduce with `cargo test --release -p engine_net --lib large_world_edit_cost -- --ignored --nocapture`.
   - In the 24-tick regression with a player sending input, version 3 restarted every tick

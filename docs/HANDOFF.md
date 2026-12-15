@@ -9379,6 +9379,23 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Mutations: dropping the record, and letting any actor read another's notices, are both caught by the hosted-drag test. Ignoring the join-time check is not caught: the guard against a reused name in the same pump is untested. It is correct by reading, and the gap is named here.
     - README updated: the branch label became main truth in the Studio-hosting paragraph.
 
+260. **Goal 4: replay history survives sparse edits to large worlds, reviewed and merged** (Peter, hub #3076). Codex's `codex-net-journal-edits` (`8594c3b`) merged cleanly.
+    - The bug: `edit_sim` recorded the whole checkpoint, so on a world above about 48,000 checkpoint bytes, every edit was over the 64 KiB frame budget and restarted the journal. A host editing a large world every tick kept no history (a 68,422-byte world gave 24 restarts in 24 ticks).
+    - The fix, a format change: an edit records a `Patch` against the checkpoint at that point (`replay_evidence/patch.rs`), unless a full restore is no larger. The journal moves from version 3 to 4 at its first patch.
+      - A patch holds the result's SHA-256, the old, new and unchanged-suffix lengths, and increasing runs of (offset, length, bytes). All of them are little-endian `u64`, checked against the 256 KiB checkpoint cap before narrowing.
+      - Replay applies a patch only to a same-sized base and verifies the digest before the simulation sees any bytes.
+      - Version 4's digest also covers the impairment profile and frame limit, which version 3's omitted. Version 3's golden digest is unchanged.
+    - Format rule: versions 1 to 4 are read and newer ones are refused. Recordings are never converted (the exception class in `docs/project-upgrades.md`, which now lists network replay journals). The version 2 golden JSON and the version 3 reference digest stay as tests. No project, scene or wire format changed.
+    - Review, by reading the whole diff: the encoder's suffix shift and the decoder's move, zero-fill and truncate agree for growth and shrinkage. Runs cannot overlap or pass the result. Tests cover offsets of 2^32 and beyond without allocating.
+    - My runs:
+      - `engine_net` with `quic`: 155 native tests (two measurements ignored by default).
+      - 82 library tests on `wasm32-wasip1` under Wasmtime, including the version 4 golden digest `76f533cc…`. That is the same bytes on 64-bit native and 32-bit wasm.
+      - Clippy `-D warnings` on 1.100.1 and 1.98.1 (all targets and features) and on wasm32.
+      - The release measurement: 212/240/259 µs p50/p95/p99 per edit on 1,800 entities, 164 bytes, all 544 frames kept.
+    - Mutations caught: no digest check, no suffix shift, overlapping runs accepted, and staying at version 3 after a patch.
+    - Limits: an edit that rewrites most of a large world still restarts the journal, and both captures cost CPU even for a one-byte edit. Not run: netem.
+    - README updated: the branch label became one main sentence; `networking.md` now states version 4 as main.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -9540,32 +9557,3 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
-
-### Codex branch: large-world replay edits (codex-net-journal-edits)
-
-Goal 4 from c40d16e. A 68,422-byte starting world, one player and one
-position edit per tick reproduced 24 restarts in 24 ticks, with zero
-frames left. The same case now retains and verifies all 24, with no
-restarts. The 101,437-byte JSON and its canonical digest match on native
-and wasm32-wasip1. See docs/networking.md for the release measurement.
-
-A simulation journal advances from version 3 to 4 at its first Patch.
-Each patch is based on the checkpoint at that point in the event stream.
-Games need byte-stable checkpoint captures there. The decoder checks
-sizes and ordered runs, then verifies the reconstructed SHA-256 before
-restore. Full restores remain available. An edit that still exceeds the
-64 KiB frame budget can restart the journal. Both captures still cost CPU.
-
-The version 3 reference digest is unchanged. Inspection showed that it
-omits the impairment profile and frame limit. Version 4 covers them as
-well as all simulation evidence. The reader retains versions 1–3. As for
-other recordings in docs/project-upgrades.md, project upgrade steps do
-not rewrite evidence. No change to game projects or network messages.
-
-Local checks passed 152 native tests with QUIC and 79 WASI tests, plus
-workspace fmt and strict Clippy for native all targets with QUIC and the
-wasm32 library. Two native measurements (one on WASI) are normally
-ignored. The new release measurement ran separately and verified all
-544 frames. Tests cover old formats, patch corruption and oversized
-offsets, full replacements, and multiple edits after checkpoint eviction.
-No hosted CI, netem or merge. Reconcile the branch labels on integration.
