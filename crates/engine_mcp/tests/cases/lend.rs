@@ -32,6 +32,8 @@ struct Lender {
     registry: ComponentRegistry,
     prefabs: PrefabRegistry,
     known: KnownMapFiles,
+    materials: engine_scene::drafts::MaterialDrafts,
+    sprites: engine_sprite::project::SpriteDrafts,
     path: PathBuf,
 }
 
@@ -50,6 +52,8 @@ impl Lender {
             registry,
             prefabs,
             known,
+            materials: Default::default(),
+            sprites: Default::default(),
             path,
         }
     }
@@ -60,6 +64,8 @@ impl Lender {
             registry: &mut self.registry,
             prefabs: &mut self.prefabs,
             known: &mut self.known,
+            materials: &mut self.materials,
+            sprites: &mut self.sprites,
             scene_path: &self.path,
         }
     }

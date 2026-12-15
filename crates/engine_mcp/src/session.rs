@@ -283,6 +283,19 @@ fn scene_error(e: SceneSdkError) -> Value {
         "Inspect the current scene and component schema.",
     )
 }
+/// The refusal for an edit, undo or redo of `path` (a material or sprite source) while the
+/// person holds unapplied changes to it in Studio's `editor`: applying would drop them.
+pub(crate) fn unapplied_in_studio(path: &str, editor: &str) -> Value {
+    failure(
+        "unapplied_edits",
+        format!(
+            "The person has changes to {path} in Studio's {editor} that are not applied yet; applying this would drop them."
+        ),
+        path,
+        "Ask the person to apply or reset their changes in Studio, then read the file again and retry. A dry run is still answered.",
+    )
+}
+
 pub(crate) fn conflict(expected: u64, actual: u64) -> Value {
     let mut v = failure(
         "revision_conflict",
@@ -642,22 +655,17 @@ impl Session {
 
     /// Swaps the lender's map in (or, called again, back out): its document, history,
     /// registries and disk tracker trade places with this session's. Only a lent session lends.
-    pub(crate) fn swap_lent(
-        &mut self,
-        doc: &mut SceneDocument,
-        history: &mut UndoStack,
-        registry: &mut ComponentRegistry,
-        prefabs: &mut PrefabRegistry,
-        tracker: &mut engine_scene::document::KnownMapFiles,
-    ) {
+    pub(crate) fn swap_lent(&mut self, map: &mut crate::embed::LentMap<'_>) {
         let Disk::Lent { known, lent, .. } = &mut self.disk else {
             return;
         };
-        std::mem::swap(&mut self.doc, doc);
-        std::mem::swap(&mut self.history, history);
-        std::mem::swap(&mut self.registry, registry);
-        std::mem::swap(&mut self.prefabs, prefabs);
-        std::mem::swap(known, tracker);
+        std::mem::swap(&mut self.doc, map.doc);
+        std::mem::swap(&mut self.history, map.history);
+        std::mem::swap(&mut self.registry, map.registry);
+        std::mem::swap(&mut self.prefabs, map.prefabs);
+        std::mem::swap(known, map.known);
+        std::mem::swap(self.materials.drafts_mut(), map.materials);
+        std::mem::swap(self.sprites.drafts_mut(), map.sprites);
         *lent = !*lent;
     }
 

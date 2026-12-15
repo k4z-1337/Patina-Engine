@@ -44,6 +44,10 @@ pub struct LentMap<'a> {
     /// The program's map-file tracker: an agent's save goes through it, so the program's next
     /// save knows it, and the reverse.
     pub known: &'a mut KnownMapFiles,
+    /// The program's unsaved material and sprite-source edits: an agent's material and sprite
+    /// tools edit these, so each side sees the other's unsaved edits and saves them alike.
+    pub materials: &'a mut engine_scene::drafts::MaterialDrafts,
+    pub sprites: &'a mut engine_sprite::project::SpriteDrafts,
     /// The file the program holds `doc` as now. A pump lends nothing when it is not the map
     /// hosting started on (the program opened or saved another map since): see
     /// [`PumpReport::closed`].
@@ -313,13 +317,7 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
     impl Lend<'_, '_, '_> {
         fn swap(&mut self) {
             if let Some(s) = self.host.session_mut() {
-                s.swap_lent(
-                    self.lent.doc,
-                    self.lent.history,
-                    self.lent.registry,
-                    self.lent.prefabs,
-                    self.lent.known,
-                );
+                s.swap_lent(self.lent);
             }
         }
     }
@@ -451,6 +449,8 @@ mod tests {
             registry: &mut registry,
             prefabs: &mut prefabs,
             known: &mut known,
+            materials: &mut Default::default(),
+            sprites: &mut Default::default(),
             scene_path: &path,
         };
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

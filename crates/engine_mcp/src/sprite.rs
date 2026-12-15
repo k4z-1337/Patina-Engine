@@ -44,6 +44,10 @@ fn issue(path: &str, e: impl ToString) -> Value {
     )
 }
 impl Sprites {
+    /// The drafts themselves, for a lending program to swap its own in ([`crate::embed`]).
+    pub(crate) fn drafts_mut(&mut self) -> &mut SpriteDrafts {
+        &mut self.0
+    }
     fn doc(&mut self, root: &Path, source: &str) -> Result<&mut SpriteDraft, Value> {
         self.0.open(root, source).map_err(|e| issue(source, e))
     }
@@ -135,6 +139,13 @@ impl Sprites {
                 if version != d.document().revision() {
                     return Err(conflict(version, d.document().revision()));
                 }
+                // Only Studio's sprite editors hold unapplied settings: an applied edit drops them.
+                if !a.dry_run && d.unapplied() {
+                    return Err(crate::session::unapplied_in_studio(
+                        &a.source,
+                        "sprite editor",
+                    ));
+                }
                 let preview = d
                     .edit_at(
                         version,
@@ -154,6 +165,12 @@ impl Sprites {
                 let v = decimal(&a.expected_revision, "expected_revision")?;
                 if v != d.document().revision() {
                     return Err(conflict(v, d.document().revision()));
+                }
+                if a.operation != "persist" && d.unapplied() {
+                    return Err(crate::session::unapplied_in_studio(
+                        &a.source,
+                        "sprite editor",
+                    ));
                 }
                 match a.operation.as_str() {
                     "persist" => d.persist(v),

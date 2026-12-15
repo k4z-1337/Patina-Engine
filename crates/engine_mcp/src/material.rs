@@ -42,6 +42,10 @@ fn issue(path: &str, message: impl ToString) -> Value {
     )
 }
 impl Materials {
+    /// The drafts themselves, for a lending program to swap its own in ([`crate::embed`]).
+    pub(crate) fn drafts_mut(&mut self) -> &mut MaterialDrafts {
+        &mut self.0
+    }
     fn open(&mut self, root: &Path, path: &str) -> Result<&mut MaterialDraft, Value> {
         self.0.open(root, path).map_err(|e| issue(path, e))
     }
@@ -86,6 +90,13 @@ impl Materials {
                 if revision != d.document().revision() {
                     return Err(conflict(revision, d.document().revision()));
                 }
+                // Only Studio's Material Editor holds unapplied text: an applied edit drops it.
+                if !a.dry_run && d.edited() {
+                    return Err(crate::session::unapplied_in_studio(
+                        &a.path,
+                        "Material Editor",
+                    ));
+                }
                 let changes = d
                     .edit_at(revision, a.edit, a.dry_run)
                     .map_err(|e| issue(&a.path, e))?;
@@ -100,6 +111,12 @@ impl Materials {
                 let revision = decimal(&a.expected_revision, "expected_revision")?;
                 if revision != doc.document().revision() {
                     return Err(conflict(revision, doc.document().revision()));
+                }
+                if name != "material_persist" && doc.edited() {
+                    return Err(crate::session::unapplied_in_studio(
+                        &a.path,
+                        "Material Editor",
+                    ));
                 }
                 if name == "material_persist" {
                     doc.persist(revision)

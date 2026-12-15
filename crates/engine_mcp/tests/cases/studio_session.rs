@@ -258,3 +258,107 @@ fn scenario_a_a_person_and_an_agent_share_one_map() {
     );
     assert_eq!(gone["error"]["data"]["code"], "session_host_gone", "{gone}");
 }
+
+const WATER: &str = include_str!("../../../../testdata/materials/water.material.json");
+const SHADER: &str = include_str!("../../../../testdata/materials/water.wgsl");
+const PNG: &[u8] =
+    include_bytes!("../../../engine_aseprite/tests/fixtures/current/indexed-opacity-rgba.png");
+
+/// While Studio hosts, the agent's material and sprite edits are Studio's unsaved drafts, and
+/// the person's are the agent's: each sees the other's, and either saves them. An applying
+/// edit, undo or redo is refused while the person holds unapplied changes to that file, which
+/// it would drop; a dry run is still answered, and the agent reads what the person typed.
+#[test]
+fn the_person_and_an_agent_share_unsaved_material_and_sprite_drafts() {
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    std::fs::write(root.join("water.wgsl"), SHADER).unwrap();
+    std::fs::create_dir_all(root.join("Materials")).unwrap();
+    std::fs::write(root.join("idle.png"), PNG).unwrap();
+    let path = "Materials/fountain.material.json";
+    let water: Value = serde_json::from_str(WATER).unwrap();
+    let edit = |revision: &str, dry_run: bool| {
+        json!({"path": path, "expected_revision": revision, "dry_run": dry_run,
+            "edit": {"op": "material.replace", "definition": water}})
+    };
+
+    // The agent's edit is a draft in Studio, unsaved, under the key Studio's editor uses.
+    let (c, _) = agent(&mut studio, c, |c| {
+        c.call("material_edit", edit("0", false), true)
+    });
+    assert_eq!(studio.material_drafts.unsaved(), [path]);
+    let draft = studio.material_drafts.get_mut(&root, path).unwrap();
+    assert_eq!(draft.document().revision(), 1);
+
+    // The person types without applying: the agent reads it, and cannot drop it.
+    let typed = draft.text().replace("\"water\"", "\"fountain\"");
+    draft.set_text(typed.clone());
+    let (c, (drafts, refused, undo, dry)) = agent(&mut studio, c, |c| {
+        (
+            c.call("unsaved_drafts", json!({}), true),
+            c.call("material_edit", edit("1", false), false),
+            c.call(
+                "material_undo",
+                json!({"path": path, "expected_revision": "1"}),
+                false,
+            ),
+            c.call("material_edit", edit("1", true), true),
+        )
+    });
+    assert!(drafts.to_string().contains("fountain"), "{drafts}");
+    for r in [&refused, &undo] {
+        assert_eq!(r["code"], "unapplied_edits", "{r}");
+        assert_eq!(r["path"], path);
+    }
+    assert_eq!(dry["dry_run"], true);
+    let draft = studio.material_drafts.get_mut(&root, path).unwrap();
+    assert_eq!(draft.text(), typed, "the person's text is kept");
+    assert_eq!(draft.document().revision(), 1);
+
+    // The person applies; the agent saves it, and Studio has nothing left unsaved.
+    draft.apply(false).unwrap();
+    let (c, _) = agent(&mut studio, c, |c| {
+        c.call(
+            "material_persist",
+            json!({"path": path, "expected_revision": "2"}),
+            true,
+        )
+    });
+    assert!(studio.material_drafts.unsaved().is_empty());
+    let saved = std::fs::read_to_string(root.join(path)).unwrap();
+    assert!(saved.contains("\"fountain\""), "{saved}");
+
+    // A sprite source the agent stages is Studio's draft too, and the person's unapplied
+    // settings stop the agent's applying edit.
+    let (c, staged) = agent(&mut studio, c, |c| {
+        c.call(
+            "sprite_import_stage",
+            json!({"name": "sailor", "paths": ["idle.png"]}),
+            true,
+        )
+    });
+    let source = staged["source"].as_str().unwrap().to_owned();
+    assert_eq!(
+        studio.sprite_drafts.unsaved(),
+        std::slice::from_ref(&source)
+    );
+    let definition = staged["definition"].clone();
+    let sprite = studio.sprite_drafts.get_mut(&root, &source).unwrap();
+    sprite.definition_mut()["clips"] = json!([{"id": "persons", "name": "Theirs", "frames": []}]);
+    assert!(sprite.unapplied());
+    let (_c, refused) = agent(&mut studio, c, |c| {
+        c.call(
+            "sprite_import_edit",
+            json!({"source": source, "expected_revision": "0", "dry_run": false,
+                "edit": {"op": "replace", "definition": definition}}),
+            false,
+        )
+    });
+    assert_eq!(refused["code"], "unapplied_edits", "{refused}");
+    assert!(
+        studio
+            .sprite_drafts
+            .get_mut(&root, &source)
+            .unwrap()
+            .unapplied()
+    );
+}

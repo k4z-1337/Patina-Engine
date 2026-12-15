@@ -75,6 +75,11 @@ impl SpriteDraft {
     pub fn playback_epoch(&self) -> u64 {
         self.playback
     }
+    /// Whether an editor holds settings not yet applied.
+    #[must_use]
+    pub fn unapplied(&self) -> bool {
+        self.definition != self.synchronized
+    }
     /// Unapplied settings or applied revisions not yet saved.
     #[must_use]
     pub fn unsaved(&self) -> bool {

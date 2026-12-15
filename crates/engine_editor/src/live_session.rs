@@ -451,6 +451,8 @@ impl Lender for SharedMap<'_> {
                 registry: &mut s.registry,
                 prefabs: &mut s.prefabs,
                 known: &mut s.known_maps,
+                materials: &mut s.material_drafts,
+                sprites: &mut s.sprite_drafts,
                 scene_path: &tab.scene_path,
             };
         }
@@ -461,6 +463,8 @@ impl Lender for SharedMap<'_> {
             registry: &mut s.registry,
             prefabs: &mut s.prefabs,
             known: &mut s.known_maps,
+            materials: &mut s.material_drafts,
+            sprites: &mut s.sprite_drafts,
             scene_path: &s.scene_path,
         }
     }
