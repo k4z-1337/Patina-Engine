@@ -136,12 +136,14 @@ fn doc_layer_is_intgrid(doc: &SceneDocument, layer: &str) -> bool {
 const ENTRY_LIMIT: usize = AUDIT_LIMIT;
 const TOUCHED_LIMIT: usize = 64;
 /// The map's change log, newest last: each revision with who made it and the entry it
-/// made, undid or redid.
+/// made, undid or redid. A drag's merged frames are one change from `first_revision` to
+/// `revision`.
 fn changes(history: &UndoStack) -> Value {
     let listed: Vec<Value> = history
         .log()
         .map(|c| {
-            json!({"revision": c.revision.to_string(), "actor": c.actor.as_deref(),
+            json!({"first_revision": c.first_revision.to_string(),
+            "revision": c.revision.to_string(), "actor": c.actor.as_deref(),
             "entry": c.entry.to_string(), "change": c.kind.as_str()})
         })
         .collect();

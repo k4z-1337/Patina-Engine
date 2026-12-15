@@ -8920,6 +8920,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_editor` and `engine_mcp` suites, 590 passed; clippy `-D warnings`.
     - README verified unaffected: Studio does not share yet, and alone its Ctrl+Z behaves as before.
 
+214. **Goal 1, ADR-0014 Phase 2, slice S1: a drag is one change in the map's change log.**
+    - Before, every frame of a drag that merged into one undo entry was a change of its own in `UndoStack::log` (at most 256). One long drag pushed every earlier change out, including what a conflict's `by` and `history_list`'s `changes` name.
+    - Now a merged frame extends the newest change when that change is the same entry's edit by the same actor. `Change` gains `first_revision`, the first revision the change made, and `history_list`'s `changes.listed` carries it as a decimal string.
+    - An undo, a redo, another actor's change or a new entry ends the span. Every frame still makes a revision, so `expected_revision` checks are unchanged.
+    - Test: `a_drag_is_one_change_in_the_log_however_long` makes a drag of 260 frames, then an undo and another actor's frame. It fails without the fix (256 changes, the first pushed out).
+    - Gates: `engine_scene`, `engine_editor` and `engine_mcp` suites, 685 passed; clippy `-D warnings` on 1.100.1 for the workspace (CI features) and wasm32; fmt.
+    - README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

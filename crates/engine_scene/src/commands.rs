@@ -986,9 +986,13 @@ impl ChangeKind {
 
 /// One change to the document, in the order they happened: the revision it made, who made it,
 /// and the entry it made, undid or redid. An undo or redo of several entries at once (a
-/// cascade) is one change, naming the entry asked for.
+/// cascade) is one change, naming the entry asked for. The frames of one drag that merge into
+/// one entry are one change too, spanning `first_revision` to `revision`, so a long drag does
+/// not push every other change out of the log.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
+    /// The first revision the change made; `revision` unless frames merged into it.
+    pub first_revision: u64,
     pub revision: u64,
     pub actor: Option<Arc<str>>,
     pub entry: u64,
@@ -1143,11 +1147,25 @@ impl<D> UndoStack<D> {
             self.log_dropped = self.log_dropped.saturating_add(1);
         }
         self.log.push_back(Change {
+            first_revision: revision,
             revision,
             actor: self.actor.clone(),
             entry,
             kind,
         });
+    }
+
+    /// Records a drag frame merged into entry `entry` at `revision`: it extends the newest
+    /// change when that is this entry's edit by this actor, otherwise it is a change of its own.
+    fn note_merged(&mut self, revision: u64, entry: u64) {
+        match self.log.back_mut() {
+            Some(c) if c.kind == ChangeKind::Edit && c.entry == entry && c.actor == self.actor => {
+                c.revision = revision;
+                self.revision = revision;
+                REVISION_HIGH_WATER.fetch_max(revision, Ordering::Relaxed);
+            }
+            _ => self.note(revision, entry, ChangeKind::Edit),
+        }
     }
 
     /// Records an applied `command` as entry `id`, or merges it into the newest entry (a drag),
@@ -1168,7 +1186,7 @@ impl<D> UndoStack<D> {
             _ => false,
         };
 
-        let entry = if merged {
+        if merged {
             let top = self.done.last().map_or(id, |e| e.id);
             // Merging changed an entry the saved state holds: that state is gone.
             if self
@@ -1178,16 +1196,15 @@ impl<D> UndoStack<D> {
             {
                 self.saved = None;
             }
-            top
+            self.note_merged(revision, top);
         } else {
             self.done.push(Entry {
                 id,
                 actor: self.actor.clone(),
                 command,
             });
-            id
-        };
-        self.note(revision, entry, ChangeKind::Edit);
+            self.note(revision, id, ChangeKind::Edit);
+        }
     }
 
     /// Drops the redo entries a new edit makes unreachable: this actor's own, any that touch
@@ -1572,6 +1589,71 @@ mod tests {
         history.redo(&mut doc, &registry, &prefabs).unwrap();
         assert_eq!(history.entries().last().unwrap().id, second);
         assert_eq!(read(history.entries().next().unwrap()), first);
+    }
+
+    /// A drag's frames merged into one entry are one change in the log, spanning the
+    /// revisions they made, so a drag longer than the log does not push the changes before it
+    /// out. Another actor's change, or an undo, ends the span.
+    #[test]
+    fn a_drag_is_one_change_in_the_log_however_long() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Log", 32);
+        let mut history = UndoStack::new();
+        history.set_actor("studio");
+        let paint = |x, stroke| PaintTileCommand::single("Ground", IVec2::new(x, 0), 3, stroke);
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(0, None))
+            .unwrap();
+        let before = history.revision();
+        let frames = i32::try_from(LOG_LIMIT).unwrap() + 4;
+        for x in 1..=frames {
+            history
+                .execute(&mut doc, &registry, &prefabs, paint(x, Some(7)))
+                .unwrap();
+        }
+        assert_eq!(history.entries().len(), 2, "the drag is one entry");
+        let log: Vec<Change> = history.log().cloned().collect();
+        assert_eq!(log.len(), 2, "one change for the drag");
+        assert_eq!(history.log_dropped(), 0, "nothing pushed out");
+        let drag = &log[1];
+        assert_eq!(
+            (drag.first_revision, drag.revision, drag.kind),
+            (before + 1, history.revision(), ChangeKind::Edit)
+        );
+        assert_eq!(
+            history.revision() - before,
+            u64::try_from(frames).unwrap(),
+            "every frame still made a revision"
+        );
+        assert_eq!(log[0].first_revision, log[0].revision);
+
+        // Undo ends the span; the same stroke after it is a change of its own.
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(1, Some(8)))
+            .unwrap();
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(2, Some(8)))
+            .unwrap();
+        // Another actor's frame never extends this actor's change.
+        history.set_actor("stdio:agent");
+        history
+            .execute(&mut doc, &registry, &prefabs, paint(3, Some(8)))
+            .unwrap();
+        let kinds: Vec<(ChangeKind, u64, u64)> = history
+            .log()
+            .map(|c| (c.kind, c.first_revision, c.revision))
+            .collect();
+        let r = history.revision();
+        assert_eq!(
+            kinds[2..],
+            [
+                (ChangeKind::Undo, r - 3, r - 3),
+                (ChangeKind::Edit, r - 2, r - 1),
+                (ChangeKind::Edit, r, r),
+            ]
+        );
     }
 
     /// Selective undo (ADR-0014 (g)): an entry with no later overlapping entry is undone by
