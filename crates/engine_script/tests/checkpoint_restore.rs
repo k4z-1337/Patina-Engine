@@ -173,3 +173,121 @@ fn last_write_is_restorable_and_further_writes_fail_before_mutation() {
         assert_eq!(rt.instances(), &last.instances);
     }
 }
+
+#[test]
+fn scheduled_zone_binds_the_player_to_the_authored_local() {
+    let zone = compiled(
+        "zone.pscript",
+        "object Zone\n  on enter_zone(visitor)\n    say \"Welcome\" to visitor\n  end\nend\n",
+    );
+    for key in ["player", "visitor"] {
+        let mut rt = runtime(&zone);
+        rt.spawn_instance(7, "zone.pscript", BTreeMap::new())
+            .unwrap();
+        rt.schedule_trigger(
+            2,
+            7,
+            "patina.enter_zone",
+            BTreeMap::from([(key.to_owned(), ScriptValue::Entity(48))]),
+        )
+        .unwrap();
+        let mut restored = runtime(&zone);
+        restored.restore(rt.checkpoint()).unwrap();
+        let out = restored.step_tick(2, &[], None);
+        assert_eq!(out.dialogue[0].to, 48);
+    }
+}
+
+#[test]
+fn scheduled_signal_survives_local_rename_and_rejects_payload_changes() {
+    let bell = |signature: &str, locals: &str, first: &str| {
+        compiled(
+            "bell.pscript",
+            &format!(
+                "object Bell\n  state rings: Int = 0\n  signal toll({signature})\n  on toll({locals})\n    set rings = {first}\n  end\nend\n"
+            ),
+        )
+    };
+    let original = bell("times: Int, level: Int", "times, level", "times");
+    let mut rt = runtime(&original);
+    rt.spawn_instance(7, "bell.pscript", BTreeMap::new())
+        .unwrap();
+    rt.schedule_trigger(
+        2,
+        7,
+        "toll",
+        BTreeMap::from([
+            ("times".to_owned(), ScriptValue::Int(4)),
+            ("level".to_owned(), ScriptValue::Int(9)),
+        ]),
+    )
+    .unwrap();
+    let saved = rt.checkpoint();
+    for changed in [
+        bell("times: Int", "times", "times"),
+        bell("times: Int, level: Bool", "times, level", "times"),
+        bell("times: Int, tone: Int", "times, level", "times"),
+    ] {
+        assert!(rt.hot_reload_behavior(changed.clone()).is_err());
+        assert_eq!(rt.checkpoint(), saved);
+        assert!(runtime(&changed).migrate_checkpoint(saved.clone()).is_err());
+    }
+    let swapped = bell("times: Int, level: Int", "level, times", "level");
+    let mut migrated = runtime(&swapped);
+    migrated.migrate_checkpoint(saved).unwrap();
+    rt.hot_reload_behavior(swapped).unwrap();
+    for mut live in [rt, migrated] {
+        assert!(live.step_tick(2, &[], None).diagnostics.is_empty());
+        assert_eq!(live.instance_state(7, "rings"), Some(&ScriptValue::Int(4)));
+    }
+}
+
+#[test]
+fn scheduled_bad_payload_fails_before_any_handler_write() {
+    let bell = compiled(
+        "bell.pscript",
+        "object Bell\n  state rings: Int = 0\n  signal toll(times: Int)\n  on toll(n)\n    set rings = n\n  end\nend\n",
+    );
+    for args in [
+        BTreeMap::new(),
+        BTreeMap::from([("times".to_owned(), ScriptValue::Bool(true))]),
+    ] {
+        let mut rt = runtime(&bell);
+        rt.spawn_instance(7, "bell.pscript", BTreeMap::new())
+            .unwrap();
+        rt.schedule_trigger(2, 7, "toll", args).unwrap();
+        let out = rt.step_tick(2, &[], None);
+        assert_eq!(out.diagnostics.len(), 1);
+        assert_eq!(out.diagnostics[0].code, "PS0201");
+        assert_eq!(rt.instance_state(7, "rings"), Some(&ScriptValue::Int(0)));
+        rt.restore(rt.checkpoint()).unwrap();
+    }
+}
+
+#[test]
+fn duplicate_signal_keys_cannot_create_an_unrestorable_timer() {
+    assert_invalid_timer(
+        "signal toll(times: Int, times: Int)\n  on interact(player)\n    after 1 ticks emit toll(times: 2)\n  end\n  on toll(a, b)\n    set rings = b\n  end",
+    );
+}
+
+#[test]
+fn signal_shadowing_a_trigger_cannot_schedule_an_unreachable_handler() {
+    assert_invalid_timer(
+        "signal enter_zone()\n  on interact(player)\n    after 1 ticks emit enter_zone()\n  end\n  on enter_zone(visitor)\n    set rings = 1\n  end",
+    );
+}
+
+fn assert_invalid_timer(body: &str) {
+    let src = format!("object Bell\n  state rings: Int = 0\n  {body}\nend\n");
+    let result = compile_pscript(
+        "bell.pscript",
+        &src,
+        &BehaviorRegistry::with_patina_defaults(),
+    );
+    assert!(
+        result.diagnostics.iter().any(|d| d.code == "PS0101"),
+        "{:?}",
+        result.diagnostics
+    );
+}

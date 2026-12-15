@@ -9702,6 +9702,30 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Parity note, not new here: an agent reads Studio's animator drafts but cannot apply or discard them over MCP. It edits the animator component directly, as before.
     - README updated: the animator-draft line is now main truth.
 
+289. **Scripting: pending signals and timers bind by declaration order across delivery, hot reload and checkpoint restore, reviewed and merged** (Codex's `codex-script-timer-bindings` at `5864d3e`, branched from `0e40730`; hub #3171; review in Peter's #3173). Codex's record from the branch:
+    - Renamed handler locals no longer corrupt typed state or prevent a pending signal from restoring. Delivery, reload and restore bind named signal values in declaration order. The compiler refuses duplicate payload keys and signals shadowing registered triggers. Studio zone events accept the registered player key and historical handler names. Custom host triggers still use handler names. No checkpoint or bytecode format changes.
+    - Seven failing-before regressions now pass. All 131 script tests passed on Linux and WASI, including serial and pooled delivery, malformed arguments, migration and reload. Formatting and strict native and browser-target library Clippy passed.
+    - My merge review on local main (items 287–288 included):
+      - Scope: `engine_script` only.
+        - `PendingTimer::bind_args` binds and type-checks a timer's values for delivery, hot reload and restore alike, by the signal's declared order.
+        - The compiler adds two PS0101 errors: duplicate signal parameter names, and a signal named like a registered trigger or alias (`interact`, `enter_zone`, `ui_action` by default).
+        - `PendingTimer`, the checkpoint and compiled bytecode are unchanged.
+        - Equal handler and signal arity was already a compile error (PS0104), so the runtime count check only fires on stale or malformed timers.
+      - Compatibility: no tracked script declares a signal, so the new errors break no shipped content.
+      - The merge was clean apart from adjacent README/HANDOFF lines.
+      - Each fix reverted on the merged tree fails its tests:
+        - name-based delivery: 5 tests;
+        - the restore check;
+        - the hot-reload check;
+        - the type check: 2 tests;
+        - the built-in trigger key fallback;
+        - the duplicate-key error;
+        - the trigger-shadowing error.
+        - Breaking the handler-name fallback, which custom triggers use, fails 3 tests in `engine_script`, `engine_scene` and Studio's sensor preview.
+      - Tests: `engine_script`, `engine_scene`, `engine_editor` and `engine_mcp`: 929 passed, 2 ignored, 0 failed. `engine_script` on wasm32-wasip1 under Wasmtime: 131 passed.
+      - Lints: fmt; Clippy `-D warnings` on 1.98.1 and 1.100.1 for the workspace, all targets with CI's features; CI's wasm32-unknown-unknown workspace Clippy; `engine_script` all targets on wasip1.
+    - README updated: the delayed-signal sentence is now main wording.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

@@ -789,7 +789,28 @@ fn compile_one_object(
                 params: sig_params,
                 ..
             }) => {
-                if signals.contains_key(name) {
+                let mut keys = BTreeSet::new();
+                if let Some(key) = sig_params.iter().find(|p| !keys.insert(&p.name)) {
+                    diags.push(ScriptDiagnostic {
+                        code: "PS0101".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Duplicate parameter `{}` on signal `{name}`", key.name),
+                        message: "Give each signal argument a distinct name so a timer can store every value.".to_owned(),
+                        span: key.name_span,
+                        quick_fix: None,
+                    });
+                } else if let Some(trigger) = registry.resolve_trigger(name) {
+                    diags.push(ScriptDiagnostic {
+                        code: "PS0101".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Signal `{name}` conflicts with trigger `{}`", trigger.id),
+                        message:
+                            "Choose a distinct signal name and update its handler and emit calls."
+                                .to_owned(),
+                        span: *name_span,
+                        quick_fix: None,
+                    });
+                } else if signals.contains_key(name) {
                     diags.push(ScriptDiagnostic {
                         code: "PS0101".to_owned(),
                         severity: DiagnosticSeverity::Error,

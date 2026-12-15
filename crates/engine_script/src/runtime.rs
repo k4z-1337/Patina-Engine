@@ -289,6 +289,72 @@ pub struct PendingTimer {
     pub args: BTreeMap<String, ScriptValue>,
 }
 
+impl PendingTimer {
+    // The timer stores the names used by emit. The handler may rename any
+    // parameter, so bind by declaration position, never by sorted map order.
+    // Restore and reload run this same check without staging any locals.
+    fn bind_args(
+        &self,
+        behavior: &CompiledBehavior,
+        mut bind: impl FnMut(&str, &ScriptValue),
+    ) -> Result<(), String> {
+        let id = &self.trigger_id;
+        let handler = behavior
+            .handlers
+            .get(id)
+            .ok_or_else(|| format!("pending timer handler `{id}` is missing."))?;
+        let locals = &handler.param_names;
+        let signal = behavior.signals.get(id);
+        if let Some(signature) = signal
+            && (signature.len() != locals.len() || signature.len() != self.args.len())
+        {
+            return Err(format!(
+                "pending timer `{id}` expects {} arguments, got {}. Check its signal declaration.",
+                signature.len(),
+                self.args.len()
+            ));
+        }
+
+        // Host calls historically used the handler's own names. Keep that
+        // convention for custom triggers and old saves. Studio schedules
+        // built-ins with the registered names, even for renamed locals.
+        static DEFAULTS: std::sync::LazyLock<crate::BehaviorRegistry> =
+            std::sync::LazyLock::new(crate::BehaviorRegistry::with_patina_defaults);
+        let builtin =
+            if signal.is_none() && !locals.iter().all(|(name, _)| self.args.contains_key(name)) {
+                DEFAULTS
+                    .resolve_trigger(id)
+                    .filter(|trigger| trigger.id == *id && trigger.params.len() == locals.len())
+            } else {
+                None
+            };
+        for (index, (local, ty)) in locals.iter().enumerate() {
+            let key = if let Some(signature) = signal {
+                &signature[index].0
+            } else if let Some(trigger) = builtin {
+                &trigger.params[index].name
+            } else {
+                local
+            };
+            let value = self.args.get(key).ok_or_else(|| {
+                format!(
+                    "pending timer `{id}` missing parameter `{key}`. Supply its declared {} value.",
+                    ty.display_name()
+                )
+            })?;
+            if value.script_type() != *ty {
+                return Err(format!(
+                    "pending timer `{id}` parameter `{key}` expects {}, got {}. Check the scheduled value.",
+                    ty.display_name(),
+                    value.script_type().display_name()
+                ));
+            }
+            bind(local, value);
+        }
+        Ok(())
+    }
+}
+
 /// Persistent runtime state for one placed behavior instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstanceRuntimeState {
@@ -627,26 +693,9 @@ impl ScriptRuntime {
             if let Some(inst) = self.instances.get(&timer.target)
                 && inst.asset_id == asset_id
             {
-                let Some(handler) = new_compiled.handlers.get(&timer.trigger_id) else {
-                    return Err(format!(
-                        "Incompatible hot-reload on `{asset_id}`: pending timer handler `{}` was removed.",
-                        timer.trigger_id
-                    ));
-                };
-                for (pname, pty) in &handler.param_names {
-                    let Some(arg_val) = timer.args.get(pname) else {
-                        return Err(format!(
-                            "Incompatible hot-reload on `{asset_id}`: pending timer `{}` missing parameter `{pname}`.",
-                            timer.trigger_id
-                        ));
-                    };
-                    if arg_val.script_type() != *pty {
-                        return Err(format!(
-                            "Incompatible hot-reload on `{asset_id}`: pending timer `{}` parameter `{pname}` changed type.",
-                            timer.trigger_id
-                        ));
-                    }
-                }
+                timer
+                    .bind_args(&new_compiled, |_, _| {})
+                    .map_err(|error| format!("Incompatible hot-reload on `{asset_id}`: {error}"))?;
             }
         }
 
@@ -826,26 +875,9 @@ impl ScriptRuntime {
                 ));
             };
             let beh = self.behaviors.get(&inst.asset_id).expect("verified above");
-            let Some(handler) = beh.handlers.get(&timer.trigger_id) else {
-                return Err(format!(
-                    "Incompatible checkpoint for `{}`: pending timer handler `{}` is missing.",
-                    inst.asset_id, timer.trigger_id
-                ));
-            };
-            for (pname, pty) in &handler.param_names {
-                let Some(arg_val) = timer.args.get(pname) else {
-                    return Err(format!(
-                        "Incompatible checkpoint for `{}`: pending timer `{}` missing parameter `{pname}`.",
-                        inst.asset_id, timer.trigger_id
-                    ));
-                };
-                if arg_val.script_type() != *pty {
-                    return Err(format!(
-                        "Incompatible checkpoint for `{}`: pending timer `{}` parameter `{pname}` type mismatch.",
-                        inst.asset_id, timer.trigger_id
-                    ));
-                }
-            }
+            timer.bind_args(beh, |_, _| {}).map_err(|error| {
+                format!("Incompatible checkpoint for `{}`: {error}", inst.asset_id)
+            })?;
         }
 
         if allow_compatible_hash_change {
@@ -1360,7 +1392,20 @@ where
         })
     })?;
     let mut locals = BTreeMap::new();
-    item.bind_locals(&handler.param_names, &mut locals);
+    item.bind_locals(beh, &handler.param_names, &mut locals)
+        .map_err(|error| {
+            Box::new(ScriptDiagnostic {
+                code: "PS0201".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                title: "Invalid scheduled arguments".to_owned(),
+                message: format!(
+                    "`{}` instance #{target} at tick {tick}: {error}",
+                    inst.asset_id
+                ),
+                span: handler.span,
+                quick_fix: None,
+            })
+        })?;
 
     let mut vm = InvocationVm {
         tick,
@@ -1426,9 +1471,10 @@ trait WorkItemView {
     fn trigger_id(&self) -> &str;
     fn bind_locals(
         &self,
-        expected: &[(String, crate::types::ScriptType)],
+        behavior: &CompiledBehavior,
+        expected: &[(String, ScriptType)],
         out: &mut BTreeMap<String, ScriptValue>,
-    );
+    ) -> Result<(), String>;
 }
 
 // Re-structure step_tick's WorkItem to be module-level so WorkItemView implements cleanly!
@@ -1465,9 +1511,10 @@ impl WorkItemView for RuntimeWorkItem {
 
     fn bind_locals(
         &self,
-        expected: &[(String, crate::types::ScriptType)],
+        behavior: &CompiledBehavior,
+        expected: &[(String, ScriptType)],
         out: &mut BTreeMap<String, ScriptValue>,
-    ) {
+    ) -> Result<(), String> {
         match self {
             Self::Interact { player, .. } => {
                 if let Some((pname, _)) = expected.first() {
@@ -1487,14 +1534,11 @@ impl WorkItemView for RuntimeWorkItem {
                     out.insert(p2.clone(), ScriptValue::Text(arg.clone()));
                 }
             }
-            Self::Timer(t) => {
-                for (pname, _) in expected {
-                    if let Some(v) = t.args.get(pname) {
-                        out.insert(pname.clone(), v.clone());
-                    }
-                }
-            }
+            Self::Timer(t) => t.bind_args(behavior, |name, value| {
+                out.insert(name.to_owned(), value.clone());
+            })?,
         }
+        Ok(())
     }
 }
 
