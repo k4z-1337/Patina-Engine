@@ -593,3 +593,196 @@ fn the_person_and_an_agent_share_unsaved_prefab_drafts() {
     assert_eq!(file["category"], "Mine");
     assert_eq!(file["components"]["engine.collider2d"]["sensor"], true);
 }
+
+const BELL: &str = "sounds/bell.wav";
+
+#[test]
+fn a_person_and_an_agent_share_unsaved_loop_points() {
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            std::fs::create_dir_all(root.join("sounds")).unwrap();
+            std::fs::write(root.join(BELL), super::sound_loop::wav(8)).unwrap();
+        });
+    let side = root.join(BELL).with_added_extension("meta.json");
+    let (c, edited) = agent(&mut studio, c, |c| {
+        let tools = c.rpc("tools/list", json!({}));
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == "sound_loop")
+            .unwrap();
+        assert!(
+            tool["inputSchema"]["properties"]["op"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("save"))
+        );
+        let read = bell(c);
+        let mut args = json!({"op":"set","path":BELL,"loop":[1,6],"expected_revision":read["revision"],"dry_run":true});
+        let preview = c.call("sound_loop", args.clone(), true);
+        assert_eq!(preview["loop"], json!([1, 6]));
+        assert_eq!(bell(c), read);
+        args["dry_run"] = json!(false);
+        c.call("sound_loop", args, true)
+    });
+    assert!(
+        !side.exists(),
+        "a hosted set must leave the unsaved edit in Studio"
+    );
+    assert!(studio.is_project_path_dirty(BELL));
+    let draft = &studio.loop_drafts[BELL];
+    assert_eq!(draft.range(), [1, 6]);
+    assert_eq!(edited["revision"], draft.revision().to_string());
+    assert_eq!(edited["saved"], false);
+    assert_eq!(draft.history(), (1, 0));
+    studio.open_project_file(BELL);
+    assert_eq!(studio.undo().unwrap().as_deref(), Some("Edit loop points"));
+    assert!(!studio.is_project_path_dirty(BELL));
+    let (c, after_undo) = agent(&mut studio, c, bell);
+    assert_eq!(after_undo["loop"], json!([0, 8]));
+    assert_eq!(after_undo["redo"], "1");
+
+    // One drag in the tab, one undo by the agent. Preview and stale writes
+    // must leave the recovery file alone.
+    let d = studio.loop_drafts.get_mut(BELL).unwrap();
+    d.edit(0, 2, true);
+    d.edit(0, 3, true);
+    d.finish_drag();
+    let revision = d.revision().to_string();
+    studio.tick_autosave(61.0);
+    let copy = engine_scene::document::autosave_path_for(&side);
+    assert!(copy.is_file());
+    let listed = serde_json::to_value(studio.unsaved_drafts()).unwrap();
+    let (c, undone) = agent(&mut studio, c, |c| {
+        let now = bell(c);
+        assert_eq!(now["loop"], json!([3, 8]));
+        assert_eq!(now["revision"], revision);
+        assert_eq!(now["undo"], "1");
+        assert_eq!(c.call("unsaved_drafts", json!({}), true)["drafts"], listed);
+        assert_eq!(listed[0]["kind"], "sound_loop");
+        let stale = loop_op(c, &edited, "undo", false, false);
+        assert_eq!(stale["code"], "revision_conflict");
+        assert_eq!(stale["actual"], revision);
+        let preview = loop_op(c, &now, "undo", true, true);
+        assert_eq!(preview["loop"], json!([0, 8]));
+        assert!(copy.is_file());
+        assert_eq!(bell(c), now);
+        loop_op(c, &now, "undo", false, true)
+    });
+    assert_eq!(studio.loop_drafts[BELL].range(), [0, 8]);
+    assert!(!copy.exists() && !side.exists());
+    let (c, redone) = agent(&mut studio, c, |c| loop_op(c, &undone, "redo", false, true));
+    assert_eq!(studio.loop_drafts[BELL].range(), [3, 8]);
+    studio.tick_autosave(61.0);
+    assert!(copy.is_file());
+    let (c, saved) = agent(&mut studio, c, |c| {
+        loop_op(c, &redone, "save", true, true);
+        assert!(copy.is_file() && !side.exists());
+        let saved = loop_op(c, &redone, "save", false, true);
+        let history = c.call("history_list", json!({}), true);
+        let actions: Vec<_> = history["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["tool"] == "sound_loop")
+            .collect();
+        assert_eq!(actions.len(), 4, "{actions:?}");
+        assert!(
+            actions
+                .iter()
+                .all(|a| a["tier"] == "write" && a["actor"].is_string())
+        );
+        saved
+    });
+    for action in ["opened", "edited", "saved"] {
+        let message = format!("An agent {action} loop points for `{BELL}`.");
+        assert!(
+            studio.console.iter().any(|e| e.text == message),
+            "{message}"
+        );
+    }
+    assert!(side.exists() && !copy.exists());
+    assert_eq!(saved["saved"], true);
+    assert!(!studio.is_project_path_dirty(BELL));
+    assert_eq!(
+        engine_sprite::project::sound_loop::read(&root, BELL)
+            .unwrap()
+            .range(),
+        [3, 8]
+    );
+    // A save from the other side uses the very same disk baseline.
+    let draft = studio.loop_drafts.get_mut(BELL).unwrap();
+    draft.edit(1, 7, false);
+    draft.save().unwrap();
+    let (_, now) = agent(&mut studio, c, bell);
+    assert_eq!(now["saved"], true);
+    assert_eq!(now["loop"], json!([3, 7]));
+}
+
+fn bell(c: &mut super::Client) -> Value {
+    c.call("sound_loop", json!({"op":"read","path":BELL}), true)
+}
+
+fn loop_op(c: &mut super::Client, draft: &Value, op: &str, dry: bool, ok: bool) -> Value {
+    c.call(
+        "sound_loop",
+        json!({"op":op,"path":BELL,"expected_revision":draft["revision"],"dry_run":dry}),
+        ok,
+    )
+}
+
+#[test]
+fn hosted_loop_recovery_survives_failed_saves() {
+    use std::fs;
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            fs::create_dir_all(root.join("sounds")).unwrap();
+            let path = root.join(BELL);
+            fs::write(&path, super::sound_loop::wav(8)).unwrap();
+            let side = path.with_added_extension("meta.json");
+            fs::write(&side, r#"{"volume_db":-2,"extra":42}"#).unwrap();
+            fs::write(
+                engine_scene::document::autosave_path_for(&side),
+                r#"{"loop_start_samples":1,"loop_end_samples":7}"#,
+            )
+            .unwrap();
+        });
+    let path = root.join(BELL);
+    let side = path.with_added_extension("meta.json");
+    let copy = engine_scene::document::autosave_path_for(&side);
+    let original = fs::read(&side).unwrap();
+    let (c, opened) = agent(&mut studio, c, bell);
+    assert_eq!(opened["recovered"], true);
+    assert_eq!(opened["loop"], json!([1, 7]));
+    assert_eq!(opened["undo"], "1");
+    let (c, ()) = agent(&mut studio, c, |c| {
+        for range in [[2, 2], [1, 9]] {
+            let err=c.call("sound_loop",json!({"op":"set","path":BELL,"loop":range,"expected_revision":opened["revision"],"dry_run":false}),false);
+            assert_eq!(err["code"], "sound_loop_refused");
+        }
+        fs::write(&path, super::sound_loop::wav(4)).unwrap();
+        for dry in [true, false] {
+            assert_eq!(
+                loop_op(c, &opened, "save", dry, false)["code"],
+                "sound_loop_refused"
+            );
+        }
+        assert_eq!(fs::read(&side).unwrap(), original);
+        fs::write(&path, super::sound_loop::wav(8)).unwrap();
+        fs::write(&side, b"{}").unwrap();
+        assert_eq!(
+            loop_op(c, &opened, "save", false, false)["code"],
+            "sound_loop_refused"
+        );
+        assert_eq!(fs::read(&side).unwrap(), b"{}");
+        assert_eq!(bell(c)["revision"], opened["revision"]);
+    });
+    assert!(copy.is_file() && studio.is_project_path_dirty(BELL));
+    fs::write(&side, original).unwrap();
+    let _ = agent(&mut studio, c, |c| loop_op(c, &opened, "save", false, true));
+    let metadata: Value = serde_json::from_slice(&fs::read(&side).unwrap()).unwrap();
+    assert_eq!(metadata["extra"], 42);
+    assert_eq!(metadata["loop_end_samples"], 7);
+    assert!(!copy.exists());
+}

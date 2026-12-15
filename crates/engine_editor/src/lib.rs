@@ -10,12 +10,11 @@ pub mod sample;
 pub mod script_workspace;
 mod selection;
 pub use selection::TileStamp;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod draft_recovery;
 // Uses the native-only sprite importer, like the viewport renderer.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use engine_sprite::project_checks as import_checks;
-mod loop_draft;
 pub mod state;
 mod triggers;
 

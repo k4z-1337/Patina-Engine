@@ -246,6 +246,7 @@ impl StudioState {
         let mut sharing = self.sharing.take()?;
         let scripts = self.script_revisions();
         let prefabs = self.prefab_revisions();
+        let loops = self.loop_revisions();
         let origin = sharing.origin;
         let active = self.undo.origin() == origin;
         let report = sharing.host.pump_with(
@@ -290,7 +291,34 @@ impl StudioState {
         self.after_foreign_change(&report, active);
         self.after_foreign_scripts(&scripts);
         self.after_foreign_prefabs(&prefabs);
+        self.after_foreign_loops(&loops);
         Some(report)
+    }
+
+    // Loop panels read the shared draft each frame. Keep only the revision and
+    // the two saved endpoints here, never the sidecar text or decoded audio.
+    fn loop_revisions(&self) -> BTreeMap<String, (u64, [u64; 2])> {
+        self.loop_drafts
+            .iter()
+            .map(|(path, d)| (path.clone(), (d.revision(), d.saved_range())))
+            .collect()
+    }
+
+    fn after_foreign_loops(&mut self, before: &BTreeMap<String, (u64, [u64; 2])>) {
+        for (path, (rev, saved)) in self.loop_revisions() {
+            let action = match before.get(&path) {
+                Some((old, _)) if *old == rev => continue,
+                Some((_, old)) if *old != saved => "saved",
+                Some(_) => "edited",
+                None if before.values().any(|(old, _)| *old == rev) => continue,
+                None if self.loop_drafts.get(&path).is_some_and(|d| d.dirty()) => "recovered",
+                None => "opened",
+            };
+            self.log(
+                LogLevel::Info,
+                format!("An agent {action} loop points for `{path}`."),
+            );
+        }
     }
 
     /// Each open prefab's revision and what it was last saved as, to tell what a pump changed.
@@ -546,6 +574,7 @@ impl Lender for SharedMap<'_> {
                 sprites: &mut s.sprite_drafts,
                 scripts: &mut s.scripts.drafts,
                 prefab_drafts: &mut s.prefab_drafts,
+                loop_drafts: &mut s.loop_drafts,
                 scene_path: &tab.scene_path,
             };
         }
@@ -560,6 +589,7 @@ impl Lender for SharedMap<'_> {
             sprites: &mut s.sprite_drafts,
             scripts: &mut s.scripts.drafts,
             prefab_drafts: &mut s.prefab_drafts,
+            loop_drafts: &mut s.loop_drafts,
             scene_path: &s.scene_path,
         }
     }

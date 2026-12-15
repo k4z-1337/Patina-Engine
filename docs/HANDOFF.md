@@ -9413,3 +9413,26 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+### Codex branch: shared loop drafts (codex-loop-drafts)
+
+Goal 1, continuing item 230 from 5d0a229. The hosted stdio test first
+failed when set wrote the sidecar before the person could undo the edit.
+Studio now lends its per-track drafts through LentMap. Hosted sound_loop
+read returns draft true, a decimal revision, saved state and history
+counts. Supply path and expected_revision for set, undo, redo and save.
+Only save writes metadata. The tab, autosave, undo, recovery and Files
+rename use the same draft. Save checks the live track and original
+metadata. The format and standalone immediate-save behavior are unchanged.
+
+The real agent and Studio each undid the other's unsaved edit. Tests
+covered drag grouping, previews, stale writes, audit, recovery, a shorter
+track, changed metadata and saves from both sides. Local passes include
+38 selected stdio tests (including the headless demo and tool budget),
+nine editor tests, seven MCP library and registered-component tests,
+workspace fmt, strict all-target Clippy for the four crates, the wasm32
+editor library check and tooling dependency checks. The optional Windows
+library cross-check stopped in ring. This host lacks lib.exe and the
+LLVM retry lacks the Windows C runtime header assert.h. No native Windows
+or macOS run, hosted CI or merge. Reconcile the README and ADR branch
+labels on integration.

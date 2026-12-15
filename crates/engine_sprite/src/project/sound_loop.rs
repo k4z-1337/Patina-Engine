@@ -4,7 +4,9 @@
 //! reads them ([`export::sound_bytes`], [`export::sound_sidecar_bytes`]): bounded by export's
 //! limits, confined to the project, and refused, in export's words, wherever export refuses
 //! them.
+mod draft;
 use super::export;
+pub use draft::{LoopDraft, LoopDrafts, unsaved};
 use engine_assets::{AUDIO_LOOP_META_VERSION, AudioFormat, AudioLoopMeta};
 use engine_audio::{Sound, decode_audio};
 use std::path::Path;

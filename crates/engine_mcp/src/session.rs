@@ -418,6 +418,7 @@ pub struct Session {
     scripts: crate::script::Scripts,
     /// Prefab drafts `prefab_read` opened and `prefab_edit` changes.
     prefab_drafts: engine_scene::drafts::PrefabDrafts,
+    loop_drafts: engine_sprite::project::sound_loop::LoopDrafts,
     sprites: crate::sprite::Sprites,
     loops: crate::sound_loop::Loops,
     retries: VecDeque<Retry>,
@@ -649,6 +650,7 @@ impl Session {
             materials: Default::default(),
             scripts,
             prefab_drafts: Default::default(),
+            loop_drafts: Default::default(),
             loops: Default::default(),
             sprites: Default::default(),
             retries: VecDeque::new(),
@@ -675,6 +677,7 @@ impl Session {
         std::mem::swap(self.sprites.drafts_mut(), map.sprites);
         std::mem::swap(self.scripts.drafts_mut(), map.scripts);
         std::mem::swap(&mut self.prefab_drafts, map.prefab_drafts);
+        std::mem::swap(&mut self.loop_drafts, map.loop_drafts);
         *lent = !*lent;
     }
 
@@ -798,7 +801,8 @@ impl Session {
         let drafts = self.materials.unsaved().len()
             + self.sprites.unsaved().len()
             + self.scripts.unsaved().len()
-            + self.prefab_drafts.unsaved().len();
+            + self.prefab_drafts.unsaved().len()
+            + self.loop_drafts.values().filter(|d| d.dirty()).count();
         if drafts > 0 {
             parts.push(format!("{drafts} unsaved draft(s)"));
         }
@@ -1177,6 +1181,9 @@ impl Session {
             drafts.extend(self.sprites.unsaved());
             drafts.extend(self.scripts.unsaved());
             drafts.extend(self.prefab_drafts.read_unsaved());
+            drafts.extend(engine_sprite::project::sound_loop::unsaved(
+                &self.loop_drafts,
+            ));
             return Ok(json!({ "drafts": drafts }));
         }
         if name == "script_edit" {
@@ -1187,7 +1194,8 @@ impl Session {
         }
         if name == "sound_loop" {
             let writable = self.writable();
-            let (result, label) = self.loops.call(&self.root, args, writable)?;
+            let hosted = self.is_lent().then_some(&mut self.loop_drafts);
+            let (result, label) = self.loops.call(&self.root, args, writable, hosted)?;
             if let Some(label) = label {
                 self.record(name, &label, tier);
             }

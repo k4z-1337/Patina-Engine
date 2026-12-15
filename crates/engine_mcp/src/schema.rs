@@ -205,7 +205,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "unsaved_drafts",
-        "This session's unsaved material, sprite-source, script and prefab drafts (path, revision, text, import settings or prefab definition), as Studio's unsaved-changes prompt reads them.",
+        "This session's unsaved material, sprite-source, script, prefab and hosted sound_loop drafts (path, revision, text, import settings, prefab definition or loop frame pair), as Studio's unsaved-changes prompt reads them.",
     ),
     (
         "ai_explain",
@@ -249,7 +249,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sound_loop",
-        "Studio's loop tab: read a track's loop (sample frames) and revision, set it at that revision, or undo the last set. Supports dry_run.",
+        "Studio's loop tab uses sample frames with an exclusive end. Use read with path. While Studio hosts, draft is true. The first read opens the shared draft, including valid recovery as one undoable edit. Use path and expected_revision from read for set (loop pair), undo, redo or save. Only save writes metadata. Use dry_run to preview. A stale revision returns revision_conflict. On sound_loop_refused check the track length and metadata. Outside Studio, set with path, loop and expected_revision writes immediately and undo takes back the latest save. Separate save and redo need lent drafts.",
     ),
     (
         "sprite_import_stage",
