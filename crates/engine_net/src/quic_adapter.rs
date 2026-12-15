@@ -1362,6 +1362,24 @@ pub struct QuicClientAdapter {
 }
 
 impl QuicClientAdapter {
+    /// Read the current TLS group and cumulative QUIC DATAGRAM frame counts for
+    /// the test client. A missing handshake is never evidence of negotiation.
+    #[cfg(feature = "test-hooks")]
+    #[must_use]
+    pub fn soak_stats(&self) -> Option<(String, u64, u64)> {
+        let conn = lock_or_recover(&self.peers).values().next()?.conn.clone();
+        let handshake = conn
+            .handshake_data()?
+            .downcast::<quinn::crypto::rustls::HandshakeData>()
+            .ok()?;
+        let stats = conn.stats();
+        Some((
+            format!("{:?}", handshake.negotiated_key_exchange_group),
+            stats.frame_tx.datagram,
+            stats.frame_rx.datagram,
+        ))
+    }
+
     /// Connects to a native QUIC TLS 1.3 server with mandatory SHA-256 leaf pin verification,
     /// blocking until the handshake finishes (at most about 5 s against a silent server).
     ///
