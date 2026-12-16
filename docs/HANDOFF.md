@@ -10578,3 +10578,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-sdk-networking-links` (from `e7c218e`)
+
+Item 298 follow-up. Item 303 already checks local links throughout the staged SDK. The seven named guides were a minimum contents check. The test now also requires every Markdown file declared by `bundle.SDK_FILES` to reach the SDK, including guides with no incoming links. The recursive scan still covers workspace members and copied trees. A regression check removes the soak plan from the temporary SDK and requires the networking guide to report its own broken link.
+
+All 24 distribution tests passed. The staged SDK contained all 29 explicitly listed Markdown files and 42 others. No broken local links were found. Adding a dead link to the staged networking guide, excluding that guide from the scan and declaring a missing file each failed the test independently. No packaging or anchor handling changed.
