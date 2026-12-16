@@ -21,9 +21,19 @@ use crate::script_workspace::{
     BehaviorTemplateKind, ScriptDocument, ScriptLeftTab, ScriptViewMode, WorkspaceSurface,
 };
 use crate::state::{StudioState, UiMode, extract_xy};
-use crate::theme::{paint_focus_ring, palette_for};
+use crate::theme::{PatinaPalette, paint_focus_ring, palette_for};
 use crate::ui::StudioUiInteraction;
 use crate::viewport_gpu::{AtlasUv, atlas_uvs};
+
+pub(crate) fn diagnostic_style(
+    severity: DiagnosticSeverity,
+    p: &PatinaPalette,
+) -> (&'static str, Color32) {
+    match severity {
+        DiagnosticSeverity::Error => ("error", p.error),
+        DiagnosticSeverity::Warning => ("warning", p.warning),
+    }
+}
 
 fn paint_thumb(ui: &Ui, rect: Rect, atlas_tex_id: egui::TextureId, uv: AtlasUv) {
     let aspect = uv.px_size[0].max(1) as f32 / uv.px_size[1].max(1) as f32;
@@ -332,11 +342,20 @@ pub fn draw_script_document_header(
         .iter()
         .filter(|pr| pr.severity == ProblemSeverity::Error)
         .count();
-    let warn_count = studio
-        .problems
-        .iter()
-        .filter(|pr| pr.severity == ProblemSeverity::Warning)
+    let script_warnings = studio
+        .scripts
+        .drafts
+        .documents
+        .values()
+        .flat_map(|doc| &doc.compile.diagnostics)
+        .filter(|d| d.severity == DiagnosticSeverity::Warning)
         .count();
+    let warn_count = script_warnings
+        + studio
+            .problems
+            .iter()
+            .filter(|pr| pr.severity == ProblemSeverity::Warning)
+            .count();
     let total_err = script_err_count + scene_err_count;
     let (owner_name, _, _) = owner_info(studio);
 
@@ -870,7 +889,11 @@ fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, com
         studio.scripts.active_doc().map_or((0, 0, 0, 1), |d| {
             (d.undo_len(), d.redo_len(), d.error_count(), d.draft_rev)
         });
-    let total_probs = err_cnt + studio.problems.len();
+    let total_probs = studio
+        .scripts
+        .active_doc()
+        .map_or(0, |d| d.compile.diagnostics.len())
+        + studio.problems.len();
     let active_path = studio.scripts.active_script.clone().unwrap_or_default();
 
     Panel::top("patina_script_subtoolbar")
@@ -1380,7 +1403,7 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
         .unwrap_or("guide.pscript")
         .to_owned();
 
-    let script_diags: Vec<(usize, String, String, u32, Span, bool)> = studio
+    let script_diags: Vec<_> = studio
         .scripts
         .active_doc()
         .map(|d| {
@@ -1393,7 +1416,7 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
                         i,
                         diag.title.clone(),
                         diag.code.clone(),
-                        diag.span.line,
+                        diag.severity,
                         diag.span,
                         diag.quick_fix.is_some(),
                     )
@@ -1402,16 +1425,27 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
         })
         .unwrap_or_default();
 
-    ui.label(
-        RichText::new(format!("ERRORS · {} · block Play", script_diags.len()))
-            .size(11.0)
-            .strong()
-            .color(if script_diags.is_empty() {
-                p.text_tertiary
-            } else {
-                p.error
-            }),
-    );
+    let errors = studio
+        .scripts
+        .active_doc()
+        .map_or(0, ScriptDocument::error_count);
+    let warnings = script_diags.len() - errors;
+    if errors > 0 {
+        ui.label(
+            RichText::new(format!("ERRORS · {errors} · block Play"))
+                .size(11.0)
+                .strong()
+                .color(p.error),
+        );
+    }
+    if warnings > 0 {
+        ui.label(
+            RichText::new(format!("WARNINGS · {warnings} · nonblocking"))
+                .size(11.0)
+                .strong()
+                .color(p.warning),
+        );
+    }
     ui.add_space(4.0);
 
     if script_diags.is_empty() {
@@ -1422,12 +1456,13 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
         );
     } else {
         let mut apply_idx = None;
-        for (idx, title, code, line, span, has_qf) in script_diags {
+        for (idx, title, code, severity, span, has_qf) in script_diags {
+            let (label, color) = diagnostic_style(severity, p);
             let selected = studio.scripts.selected_diagnostic == Some(idx);
             Frame::NONE
                 .fill(if selected { p.bg_selected } else { p.bg_raised })
                 .corner_radius(CornerRadius::same(7))
-                .stroke(Stroke::new(1.0, if selected { p.accent } else { p.error }))
+                .stroke(Stroke::new(1.0, if selected { p.accent } else { color }))
                 .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     let resp = ui.selectable_label(
@@ -1443,9 +1478,12 @@ fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
                     }
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("{active_file} · line {line} · {code}"))
-                                .size(11.5)
-                                .color(p.text_secondary),
+                            RichText::new(format!(
+                                "{active_file} · line {} · {code} · {label}",
+                                span.line
+                            ))
+                            .size(11.5)
+                            .color(p.text_secondary),
                         );
                         if has_qf && ui.small_button("Quick Fix").clicked() {
                             apply_idx = Some(idx);
@@ -1995,10 +2033,11 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
             // If current `.pscript` has diagnostics, show an actionable card at top with 1-click QuickFix or Jump to Text!
             if !doc_snap.compile.diagnostics.is_empty() {
                 let d0 = &doc_snap.compile.diagnostics[0];
+                let (_, color) = diagnostic_style(d0.severity, p);
                 Frame::NONE
                     .fill(p.bg_panel)
                     .corner_radius(CornerRadius::same(8))
-                    .stroke(Stroke::new(1.5, p.error))
+                    .stroke(Stroke::new(1.5, color))
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -2006,7 +2045,7 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
                                 RichText::new(format!("! {} ({})", d0.title, d0.code))
                                     .strong()
                                     .size(13.5)
-                                    .color(p.error),
+                                    .color(color),
                             );
                             if doc_snap.cards_stale {
                                 ui.label(
@@ -2692,11 +2731,12 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
 
     // Inline Diagnostic + 1-key QuickFix Card (`docs/studio-design/script-editor-broken-play-dark.png`)!
     if let Some(diag) = diag_to_show {
+        let (label, color) = diagnostic_style(diag.severity, p);
         ui.add_space(8.0);
         Frame::NONE
             .fill(p.bg_raised)
             .corner_radius(CornerRadius::same(9))
-            .stroke(Stroke::new(1.5, p.error))
+            .stroke(Stroke::new(1.5, color))
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2709,12 +2749,12 @@ fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "{} · line {} · error",
+                                "{} · line {} · {label}",
                                 diag.code, diag.span.line
                             ))
                             .monospace()
                             .size(12.0)
-                            .color(p.error),
+                            .color(color),
                         );
                     });
                 });
@@ -2796,4 +2836,35 @@ pub(crate) fn byte_to_char_index(s: &str, byte_idx: usize) -> usize {
         valid -= 1;
     }
     s[..valid].chars().count()
+}
+
+#[test]
+fn script_problems_shows_ignored_ids_as_warnings_that_allow_play() {
+    let mut studio = StudioState::new_with_sample();
+    studio.scripts.open_script("bell.pscript", None);
+    studio.update_active_script_source(
+        "object Bell\n  @id(\"old\")\n  signal toll()\n  @id(\"old\")\n  on toll()\n  end\nend\n"
+            .into(),
+    );
+    let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+        draw_script_problems_tab(ui, &mut studio);
+    });
+    output.textures_delta.clear();
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.contains(&"WARNINGS · 2 · nonblocking"), "{labels:?}");
+    assert!(!labels.iter().any(|s| s.contains("block Play")));
+    assert_eq!(
+        labels
+            .iter()
+            .filter(|s| s.contains("PS0108 · warning"))
+            .count(),
+        2
+    );
 }

@@ -6614,7 +6614,8 @@ end
             return (errs, warns);
         }
         if let Some(doc) = self.scripts.drafts.documents.get(&norm) {
-            return (doc.error_count(), 0);
+            let errors = doc.error_count();
+            return (errors, doc.compile.diagnostics.len() - errors);
         }
         (0, 0)
     }

@@ -10739,3 +10739,10 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — codex-signal-id-diagnostic
+
+- Branch only from `4ce36b0`. Before product edits, a signal and a qualified handler with `@id` each compiled with zero diagnostics. A script with both annotations also compiled silently, scheduled and restored a timer under the signal name and ran the handler.
+- Compiler warning `PS0108` names the declaration whose `@id` has no effect. Studio’s Script Problems tab, Cards and Text distinguish warnings from errors. MCP `script_read` and `script_edit` return the same draft diagnostics. Errors stay first under the existing reporting cap. Play remains available.
+- No signal or handler IDs implemented. Parameter and state IDs, name-based dispatch, hashes, formats, schemas and migrations are unchanged. README updated with branch-only guidance.
+- Linux passed 158 script tests, 195 editor library tests, 25 MCP library tests and 541 stdio tests. One existing installed-player test stayed ignored. Coverage includes the rendered Problems labels, preview, edit, read, Undo, Play, timer restore and unchanged syntax errors. Wasmtime passed 150 script tests. Formatting, the tooling boundary and strict Clippy passed (Rust 1.98.1 and 1.100.1 on native all targets, browser Wasm script and editor libraries, and WASI script tests). Browser checks were compile-only. No hosted CI run. Left unmerged for review.
