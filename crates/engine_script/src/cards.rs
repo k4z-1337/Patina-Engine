@@ -9,6 +9,9 @@ use crate::parser::{literal_token_span, parse_pscript};
 use crate::types::{BehaviorRegistry, Span};
 use serde::{Deserialize, Serialize};
 
+mod templates;
+pub use templates::BehaviorTemplateKind;
+
 /// Built-in starter script for **Add behavior -> Talking character** (`SCRIPTING_DESIGN.md` §The first five minutes).
 pub const TALKING_CHARACTER_TEMPLATE: &str = r#"# Greets visitors once, then shares a helpful hint on repeat visits.
 object Guide

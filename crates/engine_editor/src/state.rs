@@ -13,10 +13,13 @@ use engine_core::{Entity, Transform};
 use engine_ecs::Name;
 use engine_net::{LoopbackTransport, NetEvent, Transport};
 use engine_scene::command_bus::SceneEdit;
+use engine_scene::starter::maps;
+#[cfg(not(target_family = "wasm"))]
+use engine_scene::starter::maps::{Sample, map_slug, new_scene_target};
 use engine_scene::{
-    ComponentRegistry, LdtkEntityMeta, PlaceEntityCommand, PrefabRegistry, PreviewSession,
-    ProblemSeverity, SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError, SceneValidator,
-    UndoStack, ValidationProblem,
+    ComponentRegistry, LdtkEntityMeta, PrefabRegistry, PreviewSession, ProblemSeverity,
+    SceneDocument, SceneEntityId, SceneLayerKind, SceneSdkError, SceneValidator, UndoStack,
+    ValidationProblem,
 };
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
@@ -2219,7 +2222,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target(MEADOWBROOK_SAMPLE_MAP)
+            .set_replacement_map_target(&Sample::MeadowbrookSample.target())
             .is_err()
         {
             return;
@@ -2249,7 +2252,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self.set_replacement_map_target(TRIAL_TEMPLATE_MAP).is_err() {
+        if self
+            .set_replacement_map_target(&Sample::TrialCourtyard.target())
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2320,7 +2326,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target(APPROACH_TEMPLATE_MAP)
+            .set_replacement_map_target(&Sample::ApproachRoad.target())
             .is_err()
         {
             return;
@@ -2393,7 +2399,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target(SUPPLY_TEMPLATE_MAP)
+            .set_replacement_map_target(&Sample::SupplyWaystation.target())
             .is_err()
         {
             return;
@@ -2467,7 +2473,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target(ROSTER_TEMPLATE_MAP)
+            .set_replacement_map_target(&Sample::RosterGate.target())
             .is_err()
         {
             return;
@@ -2540,7 +2546,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target(DIGEST_TEMPLATE_MAP)
+            .set_replacement_map_target(&Sample::ReconnectDigest.target())
             .is_err()
         {
             return;
@@ -2622,7 +2628,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target("scenes/errand_notice_board.scene.json")
+            .set_replacement_map_target(&Sample::ErrandNoticeBoard.target())
             .is_err()
         {
             return;
@@ -2695,7 +2701,7 @@ impl StudioState {
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
         if self
-            .set_replacement_map_target("scenes/practice_trial.scene.json")
+            .set_replacement_map_target(&Sample::PracticeTrial.target())
             .is_err()
         {
             return;
@@ -2765,15 +2771,10 @@ impl StudioState {
     /// Replaces `doc` with a clean blank template scene.
     pub fn new_blank_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
-        let clean_name = if name.trim().is_empty() {
-            "Untitled Scene".to_owned()
-        } else {
-            name.trim().to_owned()
-        };
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if let Err(err) = self.set_replacement_map_target(&new_scene_target(&clean_name)) {
+        if let Err(err) = self.set_replacement_map_target(&new_scene_target(&name)) {
             // The dialog stays open with the name as typed, saying why.
             if matches!(err, SceneSdkError::MapTargetExists { .. }) {
                 self.modal = Some(StudioModal::NewScene {
@@ -2787,15 +2788,7 @@ impl StudioState {
         if self.pie.is_some() {
             self.stop_play();
         }
-        self.doc = SceneDocument::new_template(clean_name.clone(), tile_size.clamp(16, 256));
-        // Spawn a default player spawn so a blank template is playable immediately.
-        let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [0.0, 0.0]);
-        let _ = engine_scene::EditorCommand::apply(
-            &mut spawn,
-            &mut self.doc,
-            &self.registry,
-            &self.prefabs,
-        );
+        self.doc = maps::blank(&name, tile_size, &self.registry, &self.prefabs);
         self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
@@ -2809,7 +2802,10 @@ impl StudioState {
         self.refresh_validation();
         self.log(
             LogLevel::Info,
-            format!("Created new template scene '{clean_name}' ({tile_size}px grid)."),
+            format!(
+                "Created new template scene '{}' ({}px grid).",
+                self.doc.name, self.doc.tile_size
+            ),
         );
     }
 
@@ -2851,15 +2847,10 @@ impl StudioState {
     /// banner. Nothing is written either way.
     #[cfg(not(target_family = "wasm"))]
     fn ensure_new_map_target_free(&mut self, rel: &str) -> Result<(), SceneSdkError> {
-        if std::fs::symlink_metadata(self.project_target(rel)).is_err() {
-            return Ok(());
-        }
-        let err = SceneSdkError::MapTargetExists {
-            path: rel.to_owned(),
-        };
-        self.last_error_banner = Some(err.to_string());
-        self.log(LogLevel::Error, err.to_string());
-        Err(err)
+        maps::ensure_new_map_target_free(&self.project_target(rel), rel).inspect_err(|err| {
+            self.last_error_banner = Some(err.to_string());
+            self.log(LogLevel::Error, err.to_string());
+        })
     }
 
     /// Refuses `pending` before anything else happens (an unsaved-changes prompt, a save, or
@@ -2873,12 +2864,12 @@ impl StudioState {
     ) -> Result<(), SceneSdkError> {
         let rel = match pending {
             PendingDestructiveAction::NewScene { name, .. } => new_scene_target(name),
-            PendingDestructiveAction::OpenSample => MEADOWBROOK_SAMPLE_MAP.to_owned(),
-            PendingDestructiveAction::OpenTrialTemplate => TRIAL_TEMPLATE_MAP.to_owned(),
-            PendingDestructiveAction::OpenApproachTemplate => APPROACH_TEMPLATE_MAP.to_owned(),
-            PendingDestructiveAction::OpenSupplyTemplate => SUPPLY_TEMPLATE_MAP.to_owned(),
-            PendingDestructiveAction::OpenRosterTemplate => ROSTER_TEMPLATE_MAP.to_owned(),
-            PendingDestructiveAction::OpenDigestTemplate => DIGEST_TEMPLATE_MAP.to_owned(),
+            PendingDestructiveAction::OpenSample => Sample::MeadowbrookSample.target(),
+            PendingDestructiveAction::OpenTrialTemplate => Sample::TrialCourtyard.target(),
+            PendingDestructiveAction::OpenApproachTemplate => Sample::ApproachRoad.target(),
+            PendingDestructiveAction::OpenSupplyTemplate => Sample::SupplyWaystation.target(),
+            PendingDestructiveAction::OpenRosterTemplate => Sample::RosterGate.target(),
+            PendingDestructiveAction::OpenDigestTemplate => Sample::ReconnectDigest.target(),
             _ => return Ok(()),
         };
         let Err(err) = self.ensure_new_map_target_free(&rel) else {
@@ -7638,48 +7629,6 @@ mod same_folder_tests {
         assert!(!same_folder(&gone.join("../no-such-folder"), &gone));
         assert!(!same_folder(&gone, &cwd));
     }
-}
-
-// Where the starter sample and creator templates are created in a project.
-#[cfg(not(target_family = "wasm"))]
-const MEADOWBROOK_SAMPLE_MAP: &str = "scenes/meadowbrook_sample.scene.json";
-#[cfg(not(target_family = "wasm"))]
-const TRIAL_TEMPLATE_MAP: &str = "scenes/trial_courtyard.scene.json";
-#[cfg(not(target_family = "wasm"))]
-const APPROACH_TEMPLATE_MAP: &str = "scenes/approach_road.scene.json";
-#[cfg(not(target_family = "wasm"))]
-const SUPPLY_TEMPLATE_MAP: &str = "scenes/supply_waystation.scene.json";
-#[cfg(not(target_family = "wasm"))]
-const ROSTER_TEMPLATE_MAP: &str = "scenes/roster_gate.scene.json";
-#[cfg(not(target_family = "wasm"))]
-const DIGEST_TEMPLATE_MAP: &str = "scenes/reconnect_digest.scene.json";
-
-/// A new or imported map's file name stem: ASCII letters and digits lowercased, anything else
-/// `_`.
-#[cfg(not(target_family = "wasm"))]
-fn map_slug(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-/// The project-relative file New Scene creates for `name` (trimmed; blank is
-/// `Untitled Scene`).
-#[cfg(not(target_family = "wasm"))]
-fn new_scene_target(name: &str) -> String {
-    let name = name.trim();
-    let name = if name.is_empty() {
-        "Untitled Scene"
-    } else {
-        name
-    };
-    format!("scenes/{}.scene.json", map_slug(name))
 }
 
 /// The folder `path` names once a save has created the folders it lacks, as

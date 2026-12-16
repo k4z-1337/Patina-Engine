@@ -6,6 +6,9 @@
 //! all resolve a starter scene the same way.
 #![forbid(unsafe_code)]
 
+pub mod maps;
+pub mod templates;
+
 use crate::document::SceneDocument;
 use crate::preview::{ProblemSeverity, SceneValidator, ValidationProblem};
 use crate::{
