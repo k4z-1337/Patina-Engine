@@ -43,3 +43,10 @@ fn a_map_spanning_from_the_first_signed_column_or_row_draws() {
     draw([IVec2::new(i32::MIN, 0), IVec2::ZERO]);
     draw([IVec2::new(0, i32::MIN), IVec2::ZERO]);
 }
+
+#[test]
+fn a_map_ending_on_the_last_signed_row_or_column_draws() {
+    for cell in [IVec2::new(0, i32::MAX), IVec2::new(i32::MAX, 0)] {
+        draw([cell, cell]);
+    }
+}

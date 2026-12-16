@@ -2891,35 +2891,25 @@ impl StudioState {
     }
 
     /// Computes painted map bounds `(min_cell, max_cell_inclusive)` across all layers (falls back to `20×12` around origin).
+    /// Uses the map's own bounds, so a chunk no tile coordinate reaches adds nothing here either.
     pub fn painted_map_tile_bounds(&self) -> (IVec2, IVec2) {
-        let mut min_c = IVec2::new(i32::MAX, i32::MAX);
-        let mut max_c = IVec2::new(i32::MIN, i32::MIN);
-        let mut any = false;
-        for layer in &self.doc.tile_layers {
-            for (key, chunk) in &layer.chunks {
-                let Some((cx_s, cy_s)) = key.split_once(',') else {
-                    continue;
-                };
-                let (Ok(cx), Ok(cy)) = (cx_s.parse::<i32>(), cy_s.parse::<i32>()) else {
-                    continue;
-                };
-                for (idx, &tid) in chunk.iter().enumerate() {
-                    if tid != 0 {
-                        let lx = (idx % 16) as i32;
-                        let ly = (idx / 16) as i32;
-                        let cell = IVec2::new(cx * 16 + lx, cy * 16 + ly);
-                        min_c = min_c.min(cell);
-                        max_c = max_c.max(cell);
-                        any = true;
-                    }
-                }
-            }
-        }
-        if any {
-            (min_c, max_c)
-        } else {
-            (IVec2::new(-10, -6), IVec2::new(9, 5))
-        }
+        self.doc
+            .tile_layers
+            .iter()
+            .filter_map(engine_scene::TileLayerDoc::painted_tile_bounds)
+            .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
+            .unwrap_or((IVec2::new(-10, -6), IVec2::new(9, 5)))
+    }
+
+    /// The painted map's world-pixel corners. The far edge of a tile at `i32::MAX` is one past
+    /// the `i32` range, so it is widened before the add.
+    fn painted_map_world_corners(&self) -> (Vec2, Vec2) {
+        let ts = self.doc.tile_size.max(1) as f32;
+        let (min_c, max_c) = self.painted_map_tile_bounds();
+        (
+            min_c.as_vec2() * ts,
+            (max_c.as_i64vec2() + glam::I64Vec2::ONE).as_vec2() * ts,
+        )
     }
 
     /// Clamps a logical world camera target to the painted map bounds for a `640 × 360` game camera frame.
@@ -2942,9 +2932,7 @@ impl StudioState {
     /// centered on `PlayerSpawn` (if present in `self.doc`), clamped to painted map bounds.
     pub fn clamped_game_camera_center(&self) -> Vec2 {
         let ts = self.doc.tile_size.max(1) as f32;
-        let (min_c, max_c) = self.painted_map_tile_bounds();
-        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
-        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
+        let (min_w, max_w) = self.painted_map_world_corners();
         let fallback_center = (min_w + max_w) * 0.5;
 
         let mut spawn_foot: Option<Vec2> = None;
@@ -2976,9 +2964,7 @@ impl StudioState {
     /// centering on map bounds when the full map fits or on the clamped `PlayerSpawn` game frame when larger.
     pub fn fit_camera_to_map(&mut self, viewport_logical_size: Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
-        let (min_c, max_c) = self.painted_map_tile_bounds();
-        let min_w = Vec2::new(min_c.x as f32 * ts, min_c.y as f32 * ts);
-        let max_w = Vec2::new((max_c.x + 1) as f32 * ts, (max_c.y + 1) as f32 * ts);
+        let (min_w, max_w) = self.painted_map_world_corners();
         let map_center = (min_w + max_w) * 0.5;
 
         let map_size = (max_w - min_w).max(Vec2::splat(ts * 4.0));
