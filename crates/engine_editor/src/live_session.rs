@@ -512,18 +512,23 @@ impl StudioState {
 
     fn after_foreign_loops(&mut self, before: &BTreeMap<String, (u64, [u64; 2])>) {
         for (path, (rev, saved)) in self.loop_revisions() {
-            let action = match before.get(&path) {
+            let actions: &[&str] = match before.get(&path) {
                 Some((old, _)) if *old == rev => continue,
-                Some((_, old)) if *old != saved => "saved",
-                Some(_) => "edited",
+                Some((_, old)) if *old != saved => &["saved"],
+                Some(_) => &["edited"],
                 None if before.values().any(|(old, _)| *old == rev) => continue,
-                None if self.loop_drafts.get(&path).is_some_and(|d| d.dirty()) => "recovered",
-                None => "opened",
+                // Autosave runs outside the pump. A new draft can already
+                // be dirty from an agent's set without any recovery file.
+                None if self.loop_drafts[&path].recovered() => &["recovered"],
+                None if self.loop_drafts[&path].dirty() => &["opened", "edited"],
+                None => &["opened"],
             };
-            self.log(
-                LogLevel::Info,
-                format!("An agent {action} loop points for `{path}`."),
-            );
+            for action in actions {
+                self.log(
+                    LogLevel::Info,
+                    format!("An agent {action} loop points for `{path}`."),
+                );
+            }
         }
     }
 
@@ -997,5 +1002,53 @@ impl Lender for SharedMap<'_> {
             loop_drafts: &mut s.loop_drafts,
             scene_path: &s.scene_path,
         }
+    }
+}
+
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
+    use engine_sprite::project::sound_loop::LoopDraft;
+
+    const SOUND: &str = "bell.wav";
+
+    fn log_new_loop(draft: LoopDraft) -> Vec<String> {
+        let mut studio = StudioState::new_with_sample();
+        studio.console.clear();
+        studio.loop_drafts.insert(SOUND.into(), draft);
+        studio.after_foreign_loops(&BTreeMap::new());
+        studio.console.into_iter().map(|entry| entry.text).collect()
+    }
+
+    #[test]
+    fn loop_opened_and_edited_in_one_pump_is_not_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let mut draft = LoopDraft::new([0, 8], 8, None, root.path(), SOUND);
+        assert!(!draft.recover());
+        draft.set([1, 6]).unwrap();
+        assert_eq!(
+            log_new_loop(draft),
+            [
+                "An agent opened loop points for `bell.wav`.",
+                "An agent edited loop points for `bell.wav`.",
+            ]
+        );
+    }
+
+    #[test]
+    fn loop_opened_from_recovery_reports_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || LoopDraft::new([0, 8], 8, None, root.path(), SOUND);
+        let mut previous = open();
+        previous.set([1, 6]).unwrap();
+        previous.write_recovery().unwrap();
+
+        let mut draft = open();
+        assert!(draft.recover());
+        assert_eq!(draft.range(), [1, 6]);
+        assert_eq!(
+            log_new_loop(draft),
+            ["An agent recovered loop points for `bell.wav`."]
+        );
     }
 }

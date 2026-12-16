@@ -10631,3 +10631,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-loop-points-log` (from `f9c226d`)
+
+When an agent opened and set loop points during a single Studio pump, the Console called the dirty draft a recovery even when there was no recovery file. Studio now reports the open and edit in order. A newly opened draft that loaded its recovery copy still reports recovery. Autosave runs outside the pump, so Studio checks recovery ownership only when it first sees the draft.
+
+Two editor tests compare the Console output for the same loop range, once set directly and once read from a real recovery file. The original MCP test and its assertions are unchanged. Script and prefab logging are unchanged.
+
+Linux passed 600 runs of the shared loop-points test across 12 processes on four CPUs, all 18 Studio session tests, and three full stdio runs of 528 tests each. Editor library tests passed 186 with the installed-player test ignored. Sprite library tests passed 17. Formatting and strict native all-target and wasm32 library Clippy passed for both crates with Rust 1.98.1 and 1.100.1. No hosted or other desktop run.
