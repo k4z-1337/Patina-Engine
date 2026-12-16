@@ -80,7 +80,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          While backlogged the worker waits with `poll` (`WSAPoll` on Windows) until the socket
          can take more or has something to read, so it refills the socket as soon as the kernel
          frees space and keeps reading meanwhile. Idle, it waits only to read, at most 2 ms, the
-         longest a newly queued frame waits to be sent.
+         longest a newly queued frame waits to be sent; on Windows the idle wait is a 2 ms sleep.
+         A disconnect stops the worker even while it is backlogged. `send_binary` refuses a
+         payload over `MAX_WS_SEND_PAYLOAD_BYTES` (4 × (64 KiB + 16) − 14 bytes, what the
+         bounded write buffer can hold) with `WsError::PayloadTooLarge`, queueing nothing.
        - **Inbound limits:** a client holds at most 4096 received messages or 4 MiB for
          `poll`. It refuses a message over 64 KiB + 1, natively and in the browser, where the
          size is checked before the message is copied into Wasm memory. When the queue is full,

@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### WebSocket client
+
+- `WsClient::send_binary` refuses a payload larger than `ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES` with the new `WsError::PayloadTooLarge { size, cap }`, queueing nothing. Exhaustive matches on `WsError` need the new variant.
+
 ### Files and Trash
 
 - Studio protects unsaved map and loop edits before Trash. In Studio and MCP, Undo File Action restores a held script's saved text, file checks and edit history. Newly created scripts now start clean after a successful write.

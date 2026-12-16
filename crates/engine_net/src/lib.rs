@@ -178,6 +178,15 @@ pub enum WsError {
     /// Client has not been connected yet or was explicitly closed.
     #[error("WebSocket client is disconnected")]
     Disconnected,
+    /// A frame larger than the socket's bounded write buffer, which could never be sent.
+    /// Nothing was queued.
+    #[error("WebSocket frame of {size} bytes exceeds the {cap}-byte send limit")]
+    PayloadTooLarge {
+        /// Bytes in the refused payload.
+        size: usize,
+        /// [`ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES`].
+        cap: usize,
+    },
 }
 
 /// Transport lifecycle and payload events emitted into `Events<NetEvent>`.
@@ -452,6 +461,14 @@ impl WsClient {
 
     /// Queues a raw binary frame for transmission, returning `Err(WsError::SendQueueFull)` on back-pressure.
     pub fn send_binary(&self, payload: impl Into<Vec<u8>>) -> Result<(), WsError> {
+        let payload = payload.into();
+        // Refused before queueing: such a frame would wait at the front of the queue forever.
+        if payload.len() > ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES {
+            return Err(WsError::PayloadTooLarge {
+                size: payload.len(),
+                cap: ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES,
+            });
+        }
         let Some(cfg) = &self.config else {
             return Err(WsError::Disconnected);
         };
@@ -459,7 +476,7 @@ impl WsClient {
         if guard.closing {
             return Err(WsError::Disconnected);
         }
-        guard.queue_outbound(payload.into(), cfg.max_send_queue)?;
+        guard.queue_outbound(payload, cfg.max_send_queue)?;
         // The browser socket is driven by events, so send now rather than wait for one.
         #[cfg(all(target_family = "wasm", target_os = "unknown"))]
         if guard.connected
@@ -591,6 +608,13 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                     }
 
                     let closed_reason = 'session: loop {
+                        // Checked on every pass, so a client backlogged against a server that
+                        // stopped reading still stops when disconnected or dropped.
+                        if lock_or_recover(&shared).closing {
+                            let _ = socket.close(None);
+                            let _ = socket.flush();
+                            return;
+                        }
                         if backlogged {
                             match socket.flush() {
                                 Ok(()) => backlogged = false,
@@ -1346,5 +1370,91 @@ mod tests {
         assert_eq!(echoed, Some(vec![1, 2, 3, 4]));
         client.disconnect();
         let _ = server.join();
+    }
+
+    #[test]
+    fn a_frame_too_large_for_the_write_buffer_is_refused_before_it_is_queued() {
+        let client = WsClient::new();
+        let cap = ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES;
+        assert_eq!(
+            client.send_binary(vec![0u8; cap + 1]),
+            Err(WsError::PayloadTooLarge { size: cap + 1, cap })
+        );
+        // At the limit the frame passes the size check (and is refused only as unconnected).
+        assert_eq!(
+            client.send_binary(vec![0u8; cap]),
+            Err(WsError::Disconnected)
+        );
+    }
+
+    /// A worker whose socket cannot take more, because the server stopped reading, used to
+    /// look at `closing` only when it could write again, so `disconnect` and drop left its
+    /// thread and socket running for as long as the server stalled.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_client_backlogged_against_a_stalled_server_stops_when_disconnected() {
+        use std::time::{Duration, Instant};
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        // A small receive window, so the stalled server fills up quickly.
+        let _ = socket.set_recv_buffer_size(4 * 1024);
+        let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket.bind(&any.into()).unwrap();
+        socket.listen(1).unwrap();
+        let listener: std::net::TcpListener = socket.into();
+        let addr = listener.local_addr().unwrap();
+        // Completes the handshake, then never reads again.
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            tungstenite::accept(stream).unwrap()
+        });
+
+        let mut client = WsClient::new();
+        client.connect(WsConfig {
+            url: format!("ws://{addr}"),
+            auto_reconnect: false,
+            ..WsConfig::default()
+        });
+        let stalled = server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.is_connected() {
+            assert!(Instant::now() < deadline, "never connected");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Send until the queue has stayed full for half a second: the worker is then stuck on
+        // a socket that takes nothing.
+        let started = Instant::now();
+        let mut full_since: Option<Instant> = None;
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "never backlogged"
+            );
+            match client.send_binary(vec![0u8; 60 * 1024]) {
+                Ok(()) => full_since = None,
+                Err(WsError::SendQueueFull { .. }) => {
+                    if full_since.get_or_insert_with(Instant::now).elapsed()
+                        > Duration::from_millis(500)
+                    {
+                        break;
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let shared = Arc::clone(&client.shared);
+        client.disconnect();
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&shared) > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "the backlogged worker kept running after disconnect"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(stalled);
     }
 }

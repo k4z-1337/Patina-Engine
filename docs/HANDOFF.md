@@ -10021,7 +10021,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Tests:
         - `a_backlogged_client_waits_for_room_to_write_not_for_a_fixed_time` fills a non-blocking socket. It checks that a 100 ms wait blocks for at least 50 ms (no spin), and that a 30 s wait wakes once the server drains, after which the socket takes a write.
         - `a_waiting_client_wakes_to_read_whether_backlogged_or_idle` checks that a backlogged wait and an idle one both wake when the server sends, and that writability alone does not wake an idle wait.
-        - Controls: making the wait a plain sleep fails both tests by waiting out the 30 s bound. A writable-only backlogged wait fails the read test.
+        - Controls: making the helper a plain sleep fails both tests by waiting out the 30 s bound. A writable-only backlogged wait fails the read test. The tests exercise the helper, not the worker loop.
     - Diagnostics (test-only): the slow-server and stalled-server tests now report the send and receive buffer sizes `getsockopt` gives on both sockets, sampled while stalled and at failure, together with the elapsed time and the bytes delivered.
         - On Linux, forced to fail, each socket reports a 4 MiB send buffer, which `TCP_NOTSENT_LOWAT` leaves uncapped. The client's receive buffer is 128 KiB. The server's receive buffer was 150 KB while stalled and 390 to 706 KB at failure. The stall test delivered 262 stale states (314,400 bytes).
         - The macOS numbers arrive with the next macOS CI run.
@@ -10066,6 +10066,24 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Limits:
         - The hosted image has an older Mesa than the LLVM 22.1.2 llvmpipe here. The pixel probes allow small sRGB rounding differences, and only the first hosted run shows whether they hold there.
         - Nothing is claimed for CI until that run reports.
+
+309. **Networking: fixes from an independent review of items 305 and 306, before their push** (hub #3271). Read-only reviewers found four problems in item 306 that two skeptics each upheld. There were none in item 305 apart from a test nit.
+    - **A busy spin item 306 introduced.**
+        - The problem: a raw `WsClient::send_binary` payload larger than the bounded write buffer can never be written. Before, it waited at the front of the queue forever with a 2 ms sleep per pass. Item 306 skipped the wait while frames were queued, so it spun a core.
+        - The fix: `send_binary` now refuses such a payload before queueing it, with `WsError::PayloadTooLarge { size, cap }`. The cap is `MAX_WS_SEND_PAYLOAD_BYTES`: 4 × (64 KiB + 16) bytes less 14 header bytes. `WsFallbackAdapter` maps the error to `NetError::PayloadTooLarge`, and its own 64 KiB cap is unchanged.
+        - Rust callers that match `WsError` exhaustively need the new variant.
+    - **`disconnect` and drop could not stop a backlogged worker.** This bug predates item 306. The worker checked `closing` only when it could write again, so a server that stopped reading kept the thread and socket alive. The session loop now checks `closing` on every pass.
+    - **Windows idle wait.** WSAPoll's timeout is likely to follow the system timer tick, about 15.6 ms; this is not measured. An idle Windows worker therefore sleeps 2 ms as before. The backlogged wait still uses WSAPoll.
+    - **The new wait tests could flake on macOS and Windows.** There the 16 KiB `SO_SNDBUF` counts bytes in flight, so the first refused write did not mean the server's window was closed. The pair's server socket now has a 4 KiB receive buffer, and the fill repeats after each 100 ms pause until a write is still refused. The idle case of the read test does not run on Windows, where the idle wait sleeps.
+    - The ticket startup test now also checks that stderr never contains the first 30 hex digits of either ticket, which covers the 15-byte ticket.
+    - New tests:
+        - `a_frame_too_large_for_the_write_buffer_is_refused_before_it_is_queued` checks the cap and one byte over it.
+        - `a_client_backlogged_against_a_stalled_server_stops_when_disconnected` uses a server that completes the handshake and never reads again. Once the send queue has stayed full for 500 ms, the test disconnects and drops the client, and the worker must release the shared queues within 5 s.
+    - Controls:
+        - Without the per-pass `closing` check, the stalled-server test fails.
+        - Without the size check, the oversize test fails.
+    - Gates: `engine_net` tests with all features (145 lib tests, plus the integration suites) pass. Workspace Clippy with `net,debug,steam` and `-D warnings` passes on 1.98.1 and 1.100.1. Clippy for `engine_net` with all targets passes for `x86_64-pc-windows-msvc`, which covers the Windows branch, and for `wasm32-unknown-unknown`. The format check passes.
+    - Recorded, not changed: a test of the 2 ms idle bound on Windows. That needs a Windows run.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

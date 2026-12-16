@@ -42,7 +42,12 @@ fn ticket_file_startup_refuses_invalid_configuration_without_revealing_tickets()
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--ticket-file"));
         assert!(stderr.contains(reason), "expected diagnostic: {reason}");
-        assert!(!stderr.contains(&marker) && !stderr.contains(&first) && !stderr.contains(&second));
+        // The first 30 hex digits also cover the 15-byte ticket written below.
+        assert!(
+            !stderr.contains(&marker)
+                && !stderr.contains(&first[..30])
+                && !stderr.contains(&second[..30])
+        );
     };
 
     let path = file.to_str().unwrap();

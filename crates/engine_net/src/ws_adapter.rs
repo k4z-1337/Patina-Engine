@@ -192,6 +192,9 @@ impl TransportAdapter for WsFallbackAdapter {
                 capacity: self.max_queue,
             }),
             Err(WsError::Disconnected) => Err(NetError::Disconnected { peer }),
+            Err(WsError::PayloadTooLarge { size, cap }) => {
+                Err(NetError::PayloadTooLarge { lane, size, cap })
+            }
         }
     }
 
@@ -409,6 +412,11 @@ struct WsPeer {
 /// their frame headers. A reliable send past it returns `QueueFull` without queuing anything.
 pub const MAX_WS_WRITE_BUFFER_BYTES: usize = 4 * (MAX_RELIABLE_MESSAGE_BYTES + 16);
 
+/// The largest payload a client frame can carry within [`MAX_WS_WRITE_BUFFER_BYTES`]: a masked
+/// client frame adds at most 14 header bytes (2, an 8-byte length and a 4-byte mask).
+/// `WsClient::send_binary` refuses anything larger, which could never be written.
+pub const MAX_WS_SEND_PAYLOAD_BYTES: usize = MAX_WS_WRITE_BUFFER_BYTES - 14;
+
 /// The protocol limits every Patina WebSocket uses, server and native client: messages no larger
 /// than a reliable lane message plus its lane byte, and a bounded write buffer that is written
 /// to the socket at once rather than batched.
@@ -466,13 +474,22 @@ pub(crate) const WS_CLIENT_IDLE_WAIT: std::time::Duration = std::time::Duration:
 /// passes. A backlogged client waits for both, so it refills the socket as soon as the kernel
 /// frees space instead of after a fixed sleep, and still reads the server meanwhile. Errors and
 /// hang-ups wake it too; the next read reports them. A wait the platform refuses sleeps for
-/// `timeout` instead, so the caller can never spin.
+/// `timeout` instead, so the caller can never spin. On Windows an idle wait (not `writable`)
+/// sleeps for `timeout`.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn wait_for_socket(
     stream: &std::net::TcpStream,
     writable: bool,
     timeout: std::time::Duration,
 ) {
+    // WSAPoll's timeout is likely to follow the system timer tick, about 15.6 ms by default
+    // (not measured here), while `sleep` keeps its 2 ms. An idle Windows client therefore
+    // sleeps as before, so a newly queued frame still waits at most `timeout`.
+    #[cfg(windows)]
+    if !writable {
+        std::thread::sleep(timeout);
+        return;
+    }
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     let flags = if writable {
         PollFlags::IN | PollFlags::OUT
@@ -1250,9 +1267,15 @@ mod tests {
     }
 
     /// A connected loopback pair whose first socket, like the native client's, is non-blocking
-    /// with its unsent bytes bounded.
+    /// with its unsent bytes bounded. The second has a small receive window.
     fn socket_pair() -> (std::net::TcpStream, std::net::TcpStream) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let _ = socket.set_recv_buffer_size(4 * 1024);
+        let any: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket.bind(&any.into()).unwrap();
+        socket.listen(1).unwrap();
+        let listener: std::net::TcpListener = socket.into();
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         client.set_nonblocking(true).unwrap();
@@ -1260,14 +1283,25 @@ mod tests {
         (client, server)
     }
 
-    /// Writes to the non-blocking `client` until the kernel takes no more, as when the server
-    /// stops reading. Returns the bytes written.
+    /// Writes to the non-blocking `client` until the kernel takes no more even after a pause,
+    /// as when the server stops reading. A first refusal can mean only that bytes in flight
+    /// are not yet acknowledged (where the send buffer counts them, as on macOS and Windows),
+    /// so this fills again after each pause until the server's window is closed. Returns the
+    /// bytes written.
     fn fill_until_blocked(client: &mut std::net::TcpStream) -> u64 {
         use std::io::Write;
         let chunk = vec![7u8; 64 * 1024];
         let mut written = 0u64;
         loop {
-            assert!(written < 1 << 30, "the socket never pushed back");
+            loop {
+                assert!(written < 1 << 30, "the socket never pushed back");
+                match client.write(&chunk) {
+                    Ok(n) => written += u64::try_from(n).unwrap(),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
             match client.write(&chunk) {
                 Ok(n) => written += u64::try_from(n).unwrap(),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return written,
@@ -1317,7 +1351,13 @@ mod tests {
     fn a_waiting_client_wakes_to_read_whether_backlogged_or_idle() {
         use std::io::Write;
         use std::time::{Duration, Instant};
-        for backlogged in [true, false] {
+        // An idle wait on Windows sleeps for its bound (see `wait_for_socket`).
+        let cases: &[bool] = if cfg!(windows) {
+            &[true]
+        } else {
+            &[true, false]
+        };
+        for &backlogged in cases {
             let (mut client, mut server) = socket_pair();
             if backlogged {
                 fill_until_blocked(&mut client);
