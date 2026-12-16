@@ -206,6 +206,30 @@ class ReleaseTests(unittest.TestCase):
             for name in host | web | shared:
                 self.assertEqual(name, (dest / (name + "-1") / "LICENSE").read_text())
 
+    def test_browser_notices_check_prereleases_and_exclude_sibling_crates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            index = root / "crates.json"
+            prerelease = "wasm-bindgen-0.2.131-rc.1+build-2"
+            stable = "wasm-bindgen-0.2.130"
+            others = ["console_error_panic_hook-0.1.7", "console_log-1.0.0", "js-sys-0.3.0",
+                      "web-sys-0.3.0", "wasm-bindgen-macro-0.2.131"]
+            for crate in [*others, prerelease, stable]:
+                (root / crate).mkdir()
+                for license_file in ("LICENSE-APACHE", "LICENSE-MIT"):
+                    (root / crate / license_file).write_bytes(b"notice")
+
+            def verify(*versions):
+                index.write_text(json.dumps([{"crate": c} for c in [*others, *versions]]))
+                bundle.verify_notices(root)
+
+            verify(prerelease)
+            with self.assertRaisesRegex(ValueError, "missing browser dependency notice for wasm-bindgen"):
+                verify()
+            (root / prerelease / "LICENSE-MIT").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "empty LICENSE-MIT"):
+                verify(stable, prerelease)
+
     def test_windows_zip_keeps_pre_1980_dependency_notices(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

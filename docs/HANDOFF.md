@@ -10477,3 +10477,5 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 A preview of a different map requires a sole attached agent and lists `would_reset`. A committed switch reports `reset` for the debugger, playtest and AI, retires old capture IDs and preserves distinct headless history origins on return. Wait for the open reply before sending further requests. The host still stamps frames when it reads them, so a pipelined read or lease request can apply to the new map. No wire change.
 
 Local checks passed for 24 targeted MCP stdio tests, the registered-component acceptance test, formatting and strict all-target Clippy for `engine_mcp`.
+
+Browser license checks now match the full crate name with a version suffix, including hyphenated prereleases and build metadata. A sibling crate cannot satisfy the check. All 14 distribution bundle tests passed locally.
