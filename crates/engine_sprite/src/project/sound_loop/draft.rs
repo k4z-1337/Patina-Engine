@@ -615,6 +615,40 @@ mod tests {
     }
 
     #[test]
+    fn reloading_a_changed_range_clears_a_still_playable_redo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sound = "bell.wav";
+        std::fs::write(
+            root.join(sound),
+            engine_audio::encode_wav(&[0.; 8], 1, 8000),
+        )
+        .unwrap();
+        let mut draft = LoopDraft::new([0, 8], 8, None, &root, sound);
+        draft.set([1, 6]).unwrap();
+        draft.undo().unwrap();
+        assert_eq!(draft.history(), (0, 1));
+
+        // Only the sidecar changes. The old Redo would still fit the recording.
+        std::fs::write(
+            root.join("bell.wav.meta.json"),
+            r#"{"loop_start_samples":2,"loop_end_samples":7}"#,
+        )
+        .unwrap();
+        assert!(draft.reload(false).unwrap().1);
+        assert_eq!(draft.range(), [2, 7]);
+        let redone = draft.redo().map(|_| draft.range());
+        assert_eq!(redone, None, "Redo restored {redone:?} after reload");
+        assert_eq!(draft.history(), (1, 0));
+
+        draft.undo().unwrap();
+        assert_eq!(draft.range(), [0, 8]);
+        draft.redo().unwrap();
+        assert_eq!(draft.range(), [2, 7]);
+        assert!(!draft.dirty());
+    }
+
+    #[test]
     fn metadata_only_reload_keeps_history_and_updates_the_next_save() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
