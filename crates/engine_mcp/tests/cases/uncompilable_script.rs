@@ -6535,10 +6535,25 @@ fn an_uncompilable_script_refuses_nothing() {
     );
 }
 
+fn assert_ignored_handler_id(studio: &StudioState, client: &mut Client) {
+    let doc = studio.scripts.active_doc().unwrap();
+    assert!(doc.compile.is_ok());
+    let diagnostics = &doc.compile.diagnostics;
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    let warning = &diagnostics[0];
+    assert_eq!(warning.severity, engine_script::DiagnosticSeverity::Warning);
+    assert_eq!(warning.code, "PS0108");
+    assert_eq!(warning.title, "`@id` has no effect on handler `interact`");
+    assert_eq!(warning.span.text(&doc.source), Some("interact"));
+    assert_eq!((warning.span.line, warning.span.col), (6, 6));
+    let read = client.call("script_read", json!({"path":GUIDE}), true);
+    assert_eq!(read["draft"]["diagnostics"], json!(diagnostics));
+}
+
 /// Guide with an `@id` annotation whose string has no `(` before it is refused alike by Studio's
 /// validation, MCP's `scene_validate` and Studio's script editor, with PS0001 "Expected `(`" at
 /// its string; it used to compile as if written `@id("…")` (item 178). The closed annotation
-/// reports as the guide does, with no diagnostic in the editor, and the guide keeps its bytes.
+/// compiles with a warning only on the handler. The guide keeps its bytes.
 #[test]
 fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     use super::meadowbrook::meadowbrook_copy;
@@ -6553,6 +6568,7 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
     assert!(own.contains(state) && own.contains(handler));
     let before = |line: &str, id: &str| own.replacen(line, &format!("  {id}\n{line}"), 1);
 
+    let valid_handler = before(handler, "@id(\"interact\") # kept");
     for (text, refused) in [
         (
             before(state, "@id \"greeted\""),
@@ -6567,7 +6583,7 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
             Some((5, 7, "\"interact\"")),
         ),
         (before(state, "@id(\"greeted\")"), None),
-        (before(handler, "@id(\"interact\") # kept"), None),
+        (valid_handler.clone(), None),
     ] {
         let q = meadowbrook_copy();
         let root = q.path().canonicalize().unwrap();
@@ -6602,7 +6618,11 @@ fn an_annotation_with_no_open_parenthesis_is_refused_alike_in_studio_and_mcp() {
         );
         let Some((line, column, at)) = refused else {
             assert_eq!(in_studio, as_own, "{text:?}");
-            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            if text == valid_handler {
+                assert_ignored_handler_id(&s, &mut c);
+            } else {
+                assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            }
             continue;
         };
         let reported = uncompilable(&in_studio);
@@ -7155,9 +7175,8 @@ fn an_asset_type_left_open_is_refused_alike_in_studio_and_mcp() {
 
 /// Guide with an empty stable ID, `@id("")`, is refused alike by Studio's validation, MCP's
 /// `scene_validate` and Studio's script editor, with PS0001 "Empty string in `@id(...)`" at its
-/// `""`; it used to compile, the state's saved under the key `""` (a handler's `@id` is not
-/// read; item 179). A stable ID that is not empty reports as the guide does, with no diagnostic
-/// in the editor, and the guide keeps its bytes.
+/// `""`. It used to compile with state saved under the key `""` (item 179). A nonempty ID
+/// compiles with a warning only on the handler. The guide keeps its bytes.
 #[test]
 fn an_empty_stable_id_is_refused_alike_in_studio_and_mcp() {
     use super::meadowbrook::meadowbrook_copy;
@@ -7172,6 +7191,7 @@ fn an_empty_stable_id_is_refused_alike_in_studio_and_mcp() {
     assert!(own.contains(state) && own.contains(handler));
     let before = |line: &str, id: &str| own.replacen(line, &format!("  {id}\n{line}"), 1);
 
+    let valid_handler = before(handler, "@id(\"interact\") # kept");
     for (text, refused) in [
         (before(state, "@id(\"\")"), Some((3, 7, "\"\""))),
         (
@@ -7180,7 +7200,7 @@ fn an_empty_stable_id_is_refused_alike_in_studio_and_mcp() {
         ),
         (before(handler, "@id(\"\")"), Some((5, 7, "\"\""))),
         (before(state, "@id(\"greeted\")"), None),
-        (before(handler, "@id(\"interact\") # kept"), None),
+        (valid_handler.clone(), None),
     ] {
         let q = meadowbrook_copy();
         let root = q.path().canonicalize().unwrap();
@@ -7215,7 +7235,11 @@ fn an_empty_stable_id_is_refused_alike_in_studio_and_mcp() {
         );
         let Some((line, column, at)) = refused else {
             assert_eq!(in_studio, as_own, "{text:?}");
-            assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            if text == valid_handler {
+                assert_ignored_handler_id(&s, &mut c);
+            } else {
+                assert!(editor.is_empty(), "{text:?}: {editor:?}");
+            }
             continue;
         };
         let reported = uncompilable(&in_studio);

@@ -1277,7 +1277,7 @@ pub fn draw_side_by_side_script_pane(
                             if let Some(diag) = doc_snap.compile.diagnostics.first() {
                                 ui.add_space(6.0);
                                 ui.colored_label(
-                                    p.error,
+                                    crate::script_ui::diagnostic_style(diag.severity, p).1,
                                     format!(
                                         "! {} (line {}): {}",
                                         diag.title, diag.span.line, diag.message

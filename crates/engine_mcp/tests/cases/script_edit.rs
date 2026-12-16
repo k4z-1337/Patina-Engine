@@ -148,6 +148,48 @@ fn script_edit_is_listed_searchable_and_needs_write() {
     );
 }
 
+#[test]
+fn ignored_event_ids_warn_in_studio_and_mcp_without_blocking_play() {
+    let (mcp_project, studio_project) = (meadowbrook_copy(), meadowbrook_copy());
+    let mut c = open(mcp_project.path(), true);
+    let mut s = studio(studio_project.path());
+    let original = read(&mut c, GUIDE)["draft"].clone();
+    let source = held(&s).source.replace(
+        "  on interact(player)",
+        "  @id(\"old_ping\")\n  signal ping()\n  @id(\"old_interact\")\n  on interact(player)",
+    );
+    s.update_active_script_source(source.clone());
+    let doc = held(&s);
+    assert!(doc.compile.is_ok() && !doc.cards_stale);
+    assert_eq!(s.diagnostics_for_project_path(GUIDE), (0, 2));
+    let warnings = json!(doc.compile.diagnostics);
+    for warning in warnings.as_array().unwrap() {
+        assert_eq!(warning["code"], "PS0108");
+        assert_eq!(warning["severity"], "Warning");
+    }
+    let preview = edit(
+        &mut c,
+        &rev(&original),
+        "text",
+        json!({"text": source, "dry_run": true}),
+        true,
+    );
+    assert_eq!(preview["diagnostics"], warnings);
+    assert_eq!(read(&mut c, GUIDE)["draft"], original);
+    let changed = edit(
+        &mut c,
+        &rev(&original),
+        "text",
+        json!({"text": source}),
+        true,
+    );
+    assert_eq!(changed["diagnostics"], warnings);
+    assert_eq!(read(&mut c, GUIDE)["draft"]["diagnostics"], warnings);
+    let undo = edit(&mut c, &rev(&changed), "undo", json!({}), true);
+    assert_eq!(undo["diagnostics"], original["diagnostics"]);
+    s.start_play().unwrap();
+}
+
 /// Each op gives the same text over MCP as Studio's own control on a twin project, and the
 /// draft reads as Studio's: its diagnostics and cards are Studio's own, to the byte.
 #[test]

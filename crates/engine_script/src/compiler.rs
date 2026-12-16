@@ -466,11 +466,33 @@ pub fn compile_package_with_version(
     registry: &BehaviorRegistry,
 ) -> PackageCompileResult {
     let mut res = compile_package_uncapped(language_major, sources, registry);
+    // Keep blocking errors first in the editor and under the reporting cap.
+    res.diagnostics
+        .sort_by_key(|d| d.severity == DiagnosticSeverity::Warning);
     crate::types::cap_diagnostics(
         &mut res.diagnostics,
         crate::parser::reported_limit(sources.len()),
     );
     res
+}
+
+// Report each annotation at its declaration, never again on inherited members.
+fn ignored_event_id(member: &MemberDecl) -> Option<ScriptDiagnostic> {
+    let (kind, name, span) = match member {
+        MemberDecl::Signal(s) if s.stable_id_attr.is_some() => ("signal", &s.name, s.name_span),
+        MemberDecl::Handler(h) if h.stable_id_attr.is_some() => {
+            ("handler", &h.trigger, h.trigger_span)
+        }
+        _ => return None,
+    };
+    Some(ScriptDiagnostic {
+        code: "PS0108".to_owned(),
+        severity: DiagnosticSeverity::Warning,
+        title: format!("`@id` has no effect on {kind} `{name}`"),
+        message: "Patina currently uses the declared signal or trigger name. You can remove this annotation.".to_owned(),
+        span,
+        quick_fix: None,
+    })
 }
 
 fn compile_package_uncapped(
@@ -504,6 +526,12 @@ fn compile_package_uncapped(
 
     for (asset_id, src) in sources {
         let (ast_opt, parse_diags) = parse_pscript(src);
+        if parse_diags.is_empty()
+            && let Some(ast) = &ast_opt
+        {
+            res.diagnostics
+                .extend(ast.object.members.iter().filter_map(ignored_event_id));
+        }
         res.diagnostics.extend(parse_diags);
         if let Some(ast) = ast_opt {
             let obj_name = ast.object.name.clone();
