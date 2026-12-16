@@ -9988,6 +9988,15 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - CI runs neither the new Node test nor the `profiling` unit tests in `gpu_timing.rs`; it only compiles that code through the scene builds.
         - Two older unchecked `as` casts in the period conversion (`gpu_timing.rs`) still lack a comment proving their bound.
 
+303. **Download: the SDK test follows every local link in the shipped guides, reviewed and merged** (Codex's `codex-sdk-doc-links` at `40f28c3`, branched from `226804f`; merge ordered in Peter's #3257). Test and packaging only; no engine change. Codex's record from the branch:
+    - The distribution test now follows local links and images in every Markdown file in the staged SDK, including workspace members and copied directory trees. It checks SDK containment, file and directory targets, and cross-document Markdown heading fragments. External URLs, email links and same-page fragments are skipped. The archive README stays byte-identical to the quickstart source. The nested SDK copy rebases its eight links.
+    - On `226804f` the wider check found 14 broken links. In addition to the eight nested paths, the SDK lacked the Town Day AI guide, Simple map image, renderer benchmark reports and two referenced workflow files. The SDK now carries those files at the linked paths. A synthetic omission of `testdata/budgets/platforms.json` passed the old test and failed the new one. That file already shipped.
+    - `python3 -m unittest discover -s tools/distribution -v` passed all 11 tests. A local Linux pack using existing release binaries and web players passed its checksum, listing and extracted SDK checks. All 263 local links across 71 Markdown files resolved, including 40 cross-document fragments. No hosted CI or fresh binary build claimed.
+    - My merge review on local main (after item 302):
+      - The checker skips fenced and inline code, external and mail links, and same-page fragments, and refuses targets outside the SDK. Its fixture test covers each case. The nested quickstart's `](sdk/` to `](../../` rewrite is right for `sdk/tools/distribution/`. The bundle adds only files the shipped guides link.
+      - Gates on the merge: the distribution suite passed 11 of 11 against today's guides, including the anchors renamed in 374ccf5 and the README lines merged in items 300 and 301. As a control, changing README's `dynamics-spike.md#exported-games` to `#exported-gamez` failed it with "Broken SDK link in README.md".
+      - A fragment is checked only against Markdown headings, so a link to an HTML anchor (`<a id>`) would fail; none ships today.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
