@@ -1704,13 +1704,44 @@ impl StudioState {
     /// path as Studio recorded it) opens as the Start screen's "Open project" dialog opens it:
     /// the Start screen closes as that dialog's button closes it, and the banner ends as that
     /// path leaves it, except that a failure the dialog shows beside its box shows in the banner
-    /// instead (a refusal's own words are already there). Any other entry (a scene file, or a
-    /// path no longer on disk) opens as Open Scene opens it.
+    /// instead (a refusal's own words are already there). A scene file follows Open Scene.
+    /// A missing path with no held map marks the first matching entry before any prompt.
     #[cfg(not(target_family = "wasm"))]
     pub fn open_recent_project(&mut self, path: String) -> Result<(), SceneSdkError> {
-        let folder = Path::new(&path);
-        if !folder.is_dir() {
-            return self.request_open_scene(path);
+        let row = self.recent_projects.iter().position(|r| r.path == path);
+        self.open_recent_project_entry(path, row)
+    }
+
+    /// Locate can leave two entries with the same path. Keep the clicked row from the Start screen.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn open_recent_project_entry(
+        &mut self,
+        path: String,
+        row: Option<usize>,
+    ) -> Result<(), SceneSdkError> {
+        use std::io::ErrorKind;
+
+        let recorded = Path::new(&path);
+        match recorded.metadata() {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                // Open Scene can activate a parked map or prompt to save a new import
+                // before its first write. Use the same map identity it will use.
+                let key = self.written_map_key(&self.in_project_spelling(recorded));
+                if key == self.current_map_path() || self.parked_maps.contains_key(&key) {
+                    return self.request_open_scene(path);
+                }
+                if let Some(entry) = row.and_then(|i| self.recent_projects.get_mut(i))
+                    && entry.path == path
+                {
+                    entry.is_missing = true;
+                }
+                let msg = format!("Cannot open `{path}`: file or folder no longer exists.");
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::Io(msg));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            // Other metadata errors don't establish that the entry is missing.
+            _ => return self.request_open_scene(path),
         }
         self.cancel_modal();
         // Marks the banner so that what the open writes there is told from what was showing: a
@@ -1718,7 +1749,7 @@ impl StudioState {
         // and a reopen or a failure leaves it as it was. (Nothing in the open reads the banner.)
         const UNTOUCHED: &str = "\0";
         let showing = self.last_error_banner.replace(UNTOUCHED.to_owned());
-        let opened = self.open_project_directory(folder);
+        let opened = self.open_project_directory(recorded);
         if self.last_error_banner.as_deref() == Some(UNTOUCHED) {
             self.last_error_banner = match &opened {
                 // What the dialog shows beside its box.
