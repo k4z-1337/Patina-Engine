@@ -415,6 +415,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 return;
             }
         };
+        log_studio_backend(&gpu.adapter, &mut self.studio);
         window.set_visible(true);
         self.last_frame_instant = Instant::now();
         window.request_redraw();
@@ -1102,50 +1103,124 @@ fn verify_keyboard_acceptance(before: &SceneDocument, studio: &StudioState) -> R
     Ok(())
 }
 
+// Separate instances keep a discrete GL adapter from outranking a usable primary one.
+// A surface belongs to its instance, so retry the whole window setup before creating UI.
+async fn with_gl_fallback<T>(
+    target: &str,
+    mut open: impl AsyncFnMut(wgpu::Backends) -> Result<T, String>,
+) -> Result<T, String> {
+    let primary = match open(wgpu::Backends::PRIMARY).await {
+        Ok(gpu) => return Ok(gpu),
+        Err(reason) => reason,
+    };
+    log::info!("Patina Studio primary GPU unavailable ({primary}), trying GL");
+    open(wgpu::Backends::GL).await.map_err(|gl| {
+        format!(
+            "{target}. Patina Studio needs a usable Vulkan, Metal, Direct3D 12 or OpenGL \
+             adapter and device. PRIMARY: {primary}. GL: {gl}."
+        )
+    })
+}
+
+async fn studio_instance(backends: wgpu::Backends, window: Option<&Arc<Window>>) -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    };
+    // EGL must use the window's display for presentation. Headless GL uses no display.
+    if backends == wgpu::Backends::GL
+        && let Some(window) = window
+    {
+        desc = desc.with_display_handle(Box::new(Arc::clone(window)));
+    }
+    wgpu::util::new_instance_with_webgpu_detection(desc).await
+}
+
+// An adapter can be enumerated but unable to open the device Studio requires.
+// Check first: wgpu permits request_device to panic on unsupported limits.
+fn studio_limits(available: &wgpu::Limits) -> Result<wgpu::Limits, String> {
+    let required = wgpu::Limits::default();
+    let mut refusal = None;
+    required.check_limits_with_fail_fn(available, true, |name, want, got| {
+        refusal = Some(format!(
+            "device limit {name} requires {want}, adapter offers {got}"
+        ));
+    });
+    match refusal {
+        Some(reason) => Err(reason),
+        None => Ok(required),
+    }
+}
+
+async fn studio_device(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let options = wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: surface,
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    };
+    let adapter = match instance.request_adapter(&options).await {
+        Ok(adapter) => adapter,
+        Err(error) if surface.is_none() => instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                ..options
+            })
+            .await
+            .map_err(|fallback| format!("adapter: {error}, software adapter: {fallback}"))?,
+        Err(error) => return Err(format!("window adapter: {error}")),
+    };
+    let info = adapter.get_info();
+    let (device, queue) = adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some(if surface.is_some() {
+                "patina_studio_device"
+            } else {
+                "patina_studio_headless_device"
+            }),
+            required_features: wgpu::Features::empty(),
+            required_limits: studio_limits(&adapter.limits())?,
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        })
+        .await
+        .map_err(|e| format!("{:?} device: {e}", info.backend))?;
+    Ok((adapter, device, queue))
+}
+
+/// Logs the backend Studio chose and records it for agents (`session_info.host_gpu`).
+fn log_studio_backend(adapter: &wgpu::Adapter, studio: &mut StudioState) {
+    let info = adapter.get_info();
+    log::info!(
+        "Patina Studio GPU backend: {:?} ({})",
+        info.backend,
+        info.name
+    );
+    studio.set_host_gpu(info.backend.to_str(), &info.name);
+}
+
 async fn init_desktop_gpu(
     event_loop: &ActiveEventLoop,
     window: Arc<Window>,
     proxy: EventLoopProxy<StudioEvent>,
     ui_zoom_factor: Option<f32>,
 ) -> Result<DesktopGpuState, String> {
-    let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::PRIMARY,
-        ..wgpu::InstanceDescriptor::new_without_display_handle()
-    })
-    .await;
-
-    let surface = instance
-        .create_surface(Arc::clone(&window))
-        .map_err(|e| format!("Could not create a GPU surface for Patina Studio's window: {e}"))?;
-
-    let adapter = instance
-        .request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
+    let (instance, surface, adapter, device, queue, surface_config) =
+        with_gl_fallback("No GPU can draw Patina Studio's window", async |backends| {
+            let instance = studio_instance(backends, Some(&window)).await;
+            let surface = instance
+                .create_surface(Arc::clone(&window))
+                .map_err(|e| format!("window surface: {e}"))?;
+            let (adapter, device, queue) = studio_device(&instance, Some(&surface)).await?;
+            let config = configure_window(&window, &surface, &adapter, &device)?;
+            Ok((instance, surface, adapter, device, queue, config))
         })
-        .await
-        .map_err(|e| {
-            format!(
-                "No GPU adapter can draw Patina Studio's window ({e}). Studio needs Vulkan, \
-                 Metal or Direct3D 12; `--headless` also tries a software adapter."
-            )
-        })?;
-
-    let (device, queue) = adapter
-        .request_device(&wgpu::DeviceDescriptor {
-            label: Some("patina_studio_device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-        })
-        .await
-        .map_err(|e| format!("Could not open the GPU device for Patina Studio: {e}"))?;
-
-    let surface_config = configure_window(&window, &surface, &adapter, &device)?;
+        .await?;
     let (egui_ctx, egui_state, mut egui_renderer) = window_ui(
         event_loop,
         &window,
@@ -1211,7 +1286,17 @@ fn configure_window(
         surface_config.format = gamma_fmt;
     }
     surface_config.present_mode = wgpu::PresentMode::AutoVsync;
+    // Surface configuration reports errors to the device, not through its return value.
+    // A failed first configuration must still allow the other backend to try.
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     surface.configure(device, &surface_config);
+    for scope in [memory, internal, validation] {
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            return Err(format!("window surface configuration: {error}"));
+        }
+    }
     Ok(surface_config)
 }
 
@@ -1454,41 +1539,14 @@ fn run_headless_patina_studio(
     let width = headless_extent(log_w, zoom, 320)?;
     let height = headless_extent(log_h, zoom, 240)?;
 
-    let (device, queue) = pollster::block_on(async {
-        let instance = wgpu::util::new_instance_with_webgpu_detection(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        })
-        .await;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-            .or(instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
-                    compatible_surface: None,
-                    force_fallback_adapter: true,
-                    apply_limit_buckets: false,
-                })
-                .await)
-            .map_err(|e| format!("No headless wgpu adapter found: {e}"))?;
-        adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("patina_studio_headless_device"),
-                required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            })
-            .await
-            .map_err(|e| format!("Failed to create headless wgpu device: {e}"))
-    })?;
+    let (adapter, device, queue) = pollster::block_on(with_gl_fallback(
+        "No headless wgpu adapter could draw Patina Studio",
+        async |backends| {
+            let instance = studio_instance(backends, None).await;
+            studio_device(&instance, None).await
+        },
+    ))?;
+    log_studio_backend(&adapter, &mut studio);
     let max = device.limits().max_texture_dimension_2d;
     if width > max || height > max {
         return Err(format!(
@@ -1723,6 +1781,51 @@ fn run_headless_patina_studio(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+    use wgpu::Backends;
+
+    #[test]
+    fn usable_primary_never_opens_gl() {
+        let selected = pollster::block_on(with_gl_fallback("window", async |backends| {
+            assert_eq!(backends, Backends::PRIMARY);
+            Ok(backends)
+        }));
+        assert_eq!(selected, Ok(Backends::PRIMARY));
+    }
+
+    #[test]
+    fn an_adapter_below_the_device_limits_allows_gl_to_try() {
+        let mut attempts = Vec::new();
+        let result = pollster::block_on(with_gl_fallback("window", async |backends| {
+            attempts.push(backends);
+            let mut available = wgpu::Limits::default();
+            if backends == Backends::PRIMARY {
+                available.max_texture_dimension_2d = 2048;
+            }
+            studio_limits(&available)
+        }));
+        assert_eq!(attempts, [Backends::PRIMARY, Backends::GL]);
+        assert_eq!(result, Ok(wgpu::Limits::default()));
+    }
+
+    #[test]
+    fn neither_backend_can_draw_reports_both_causes() {
+        let error = pollster::block_on(with_gl_fallback("window", async |backends| {
+            let reason = if backends == Backends::PRIMARY {
+                "no compatible adapter"
+            } else {
+                "could not open device"
+            };
+            Err::<(), _>(reason.to_owned())
+        }))
+        .unwrap_err();
+        assert!(error.contains("PRIMARY: no compatible adapter"), "{error}");
+        assert!(error.contains("GL: could not open device"), "{error}");
+    }
 }
 
 #[cfg(test)]

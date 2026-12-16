@@ -64,6 +64,16 @@ pub struct LentMap<'a> {
     pub scene_path: &'a Path,
 }
 
+/// The GPU the hosting program draws with, as `session_info.host_gpu` reports it to agents.
+/// Read only: nothing an agent sends changes it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HostGpu {
+    /// The graphics API in use, as wgpu names it: `vulkan`, `metal`, `dx12` or `gl`.
+    pub backend: String,
+    /// The adapter's name as its driver reports it.
+    pub adapter: String,
+}
+
 /// What a program lends, between lends of its map, for an agent's file action.
 pub trait LentFiles {
     /// The program's project, as its own Files panel changes it: its file list, and the maps,
@@ -143,6 +153,14 @@ pub struct EmbeddedHost {
 }
 
 impl EmbeddedHost {
+    /// Names the GPU the program draws with, for `session_info.host_gpu`. Call it again
+    /// whenever the program changes device; until called, `host_gpu` is null.
+    pub fn set_host_gpu(&mut self, gpu: HostGpu) {
+        if let Some(session) = self.host.session_mut() {
+            session.set_host_gpu(gpu);
+        }
+    }
+
     /// Watch changes under the same actor labels Studio shows. A cascade's
     /// additional paths are attributed to all actors of this pump. Keep the
     /// individual connections separate from the combined display label.

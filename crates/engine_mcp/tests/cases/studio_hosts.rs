@@ -1316,3 +1316,52 @@ fn play_pair_follows_the_shared_map_and_crosses_the_studio_agent_undo_boundary()
     assert_eq!(studio.play_pair.status().digest, initial.digest);
     assert_eq!(studio.undo.revision(), map_revision);
 }
+
+/// `session_info.host_gpu` names the GPU Studio's window draws with, once Studio knows it: in
+/// the share running then and in every later share. A standalone session reports null.
+#[test]
+fn agents_read_the_gpu_studio_draws_with() {
+    let (_project, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    let gpu = |c: &mut Client| c.call("session_info", json!({}), true)["host_gpu"].clone();
+    let (c, before) = agent(&mut studio, c, gpu);
+    assert_eq!(before, Value::Null, "Studio has not chosen a GPU yet");
+
+    let fallback = json!({"backend": "gl", "adapter": "llvmpipe (LLVM 20.1.2, 256 bits)"});
+    studio.set_host_gpu("gl", "llvmpipe (LLVM 20.1.2, 256 bits)");
+    let (c, now) = agent(&mut studio, c, gpu);
+    assert_eq!(now, fallback, "read in the share already running");
+    drop(c);
+
+    let dir = sessions.path().join("s");
+    studio.stop_sharing();
+    let mut alone = command(&root, MAIN, false);
+    alone.env(SESSION_DIR_ENV, &dir);
+    let mut alone = Client::launch(alone);
+    assert_eq!(
+        alone.call("session_info", json!({}), true)["hosted_by"],
+        Value::Null
+    );
+    assert_eq!(gpu(&mut alone), Value::Null, "no Studio, no host GPU");
+    drop(alone);
+
+    studio.start_sharing(Some(&dir), Arc::new(|| {})).unwrap();
+    let mut again = command(&root, MAIN, true);
+    again.env(SESSION_DIR_ENV, &dir);
+    let c = pump_while(&mut studio, || Client::launch(again));
+    let (_c, later) = agent(&mut studio, c, gpu);
+    assert_eq!(later, fallback, "carried into a later share");
+
+    let hits = {
+        let mut docs = command(&root, MAIN, false);
+        docs.env(SESSION_DIR_ENV, sessions.path().join("none"));
+        Client::launch(docs).call("docs_search", json!({"query": "host_gpu"}), true)["matches"]
+            .clone()
+    };
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["output"] == "host_gpu"),
+        "{hits}"
+    );
+}

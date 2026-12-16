@@ -1204,6 +1204,10 @@ pub struct StudioState {
     /// Command Palette or the History panel; `None` is the user's own.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) session_dir: Option<std::path::PathBuf>,
+    /// The GPU Studio's window draws with, once chosen; agents read it in
+    /// `session_info.host_gpu` while Studio shares.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) host_gpu: Option<engine_mcp::embed::HostGpu>,
     /// Shared loop-point drafts keyed by track path.
     #[cfg(not(target_family = "wasm"))]
     pub loop_drafts: engine_sprite::project::sound_loop::LoopDrafts,
@@ -1379,6 +1383,8 @@ impl StudioState {
             session_wake: None,
             #[cfg(not(target_family = "wasm"))]
             session_dir: None,
+            #[cfg(not(target_family = "wasm"))]
+            host_gpu: None,
             prefab_drafts: engine_scene::drafts::PrefabDrafts::new(),
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]

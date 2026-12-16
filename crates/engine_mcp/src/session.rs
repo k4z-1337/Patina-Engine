@@ -418,6 +418,8 @@ pub struct Session {
     /// The agents connected to the shared session this session serves, in the order they
     /// connected; `None` when it serves one client of its own (`--stdio`).
     present: Option<Vec<Present>>,
+    /// The GPU the program lending this session's map draws with; `None` outside Studio.
+    host_gpu: Option<crate::embed::HostGpu>,
 }
 
 /// An agent connected to a shared session: its actor and what it was launched to do.
@@ -655,6 +657,7 @@ impl Session {
             gesture: 0,
             file_warnings: Vec::new(),
             present: None,
+            host_gpu: None,
         }
     }
 
@@ -783,6 +786,11 @@ impl Session {
             let message = format!("You changed {what}. The person's gesture stopped there and your change was kept.");
             json!({"id": id.to_string(), "path": path, "what": what, "message": message})
         }).collect()
+    }
+
+    /// The GPU the lending program draws with ([`crate::embed::EmbeddedHost::set_host_gpu`]).
+    pub(crate) fn set_host_gpu(&mut self, gpu: crate::embed::HostGpu) {
+        self.host_gpu = Some(gpu);
     }
 
     /// The agents connected to the shared session, as its hub sees them now.
@@ -1287,7 +1295,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"gesture_notices":self.gesture_notices()}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu}),
                 )
             }
             "scene_properties" => {

@@ -132,6 +132,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "session_info",
+        "host_gpu",
+        "When Studio hosts: the GPU its window draws with, as backend (\"vulkan\", \"metal\", \"dx12\" or \"gl\", the fallback) and adapter (the driver's name). Null otherwise, including in a standalone session.",
+    ),
+    (
+        "session_info",
         "session",
         "Who shares the map now: host (\"studio\" or \"patina-mcp\") and actors, each with actor, kind (\"person\" or \"agent\"), write and execute. When Studio hosts, the person (\"studio\") comes first; patina-mcp itself is never listed. Then each connected agent, in the order it connected. Null outside a shared session. Presence only: no leases, selection or activity.",
     ),

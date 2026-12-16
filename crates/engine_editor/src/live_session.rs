@@ -116,13 +116,17 @@ impl StudioState {
             write: true,
             execute: true,
         };
-        let host = match EmbeddedHost::start(&root, &relative, writer, grant, session_dir, wake) {
+        let mut host = match EmbeddedHost::start(&root, &relative, writer, grant, session_dir, wake)
+        {
             Ok(h) => h,
             Err(e) => {
                 let words = format!("Cannot share: {} {}", e.error.message, e.error.hint);
                 return refused(self, words);
             }
         };
+        if let Some(gpu) = &self.host_gpu {
+            host.set_host_gpu(gpu.clone());
+        }
         let relative = relative.to_string_lossy().replace('\\', "/");
         self.session_dir = session_dir.map(Path::to_path_buf);
         self.log(
@@ -140,6 +144,19 @@ impl StudioState {
             more: false,
         });
         Ok(())
+    }
+
+    /// Records the GPU Studio's window draws with, once its device is chosen, so agents can
+    /// read it in `session_info.host_gpu`: now, if Studio shares, and in every later share.
+    pub fn set_host_gpu(&mut self, backend: &str, adapter: &str) {
+        let gpu = engine_mcp::embed::HostGpu {
+            backend: backend.to_owned(),
+            adapter: adapter.to_owned(),
+        };
+        if let Some(sharing) = &mut self.sharing {
+            sharing.host.set_host_gpu(gpu.clone());
+        }
+        self.host_gpu = Some(gpu);
     }
 
     /// Sets what wakes Studio's window when agent requests arrive, for sharing started from
