@@ -175,6 +175,21 @@ fn changing_projection_during_play_keeps_the_follow_and_applies_the_shake_once()
         let flat = c.call("viewport", json!({}), true);
         assert_eq!(flat["display"]["playing"], true);
         assert_eq!(flat["display"]["shake"], json!(shake.to_array()));
+        assert_eq!(
+            flat["display"]["center_world"],
+            json!((follow + shake).to_array())
+        );
+        // Preview proposes a projection, while display still describes the live Play camera.
+        let preview = c.call("viewport", request(&flat, ISO, true), true);
+        assert_eq!(preview["projection"], "isometric_2_to_1");
+        assert_eq!(preview["center_world"], json!(projected.to_array()));
+        assert_ne!(preview["center_world"], flat["center_world"]);
+        assert_eq!(
+            preview["display"]["center_world"],
+            flat["display"]["center_world"]
+        );
+        assert_eq!(preview["display"], flat["display"]);
+        assert_eq!(c.call("viewport", json!({}), true), flat);
         let iso = c.call("viewport", request(&flat, ISO, false), true);
         assert_eq!(iso["logical_center"], json!(follow.to_array()));
         assert_eq!(iso["center_world"], json!(projected.to_array()));

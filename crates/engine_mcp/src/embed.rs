@@ -118,6 +118,8 @@ pub struct LentView<'a> {
     pub history: &'a engine_scene::viewport::Viewport,
     pub status: engine_scene::viewport::ViewStatus,
     pub logical_center: glam::Vec2,
+    /// Actual camera center including shake, even while previewing a different projection.
+    pub display_center: glam::Vec2,
     pub shake: glam::Vec2,
     pub zoom: f32,
     pub scale: f32,

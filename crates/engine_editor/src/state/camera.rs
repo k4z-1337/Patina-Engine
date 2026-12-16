@@ -177,6 +177,7 @@ impl StudioState {
             history: &view.history,
             status,
             logical_center: view.logical,
+            display_center: view.camera.center_world,
             shake,
             zoom: view.camera.scale(),
             scale: view.camera.effective_px_scale(),

@@ -131,7 +131,7 @@ impl Session {
             (Disk::Lent { lent: false, .. }, Some(host)) => {
                 let view = host.viewport(request).map_err(refusal)?;
                 let display = json!({
-                    "center_world":(view.status.center_world + view.shake).to_array(),
+                    "center_world":view.display_center.to_array(),
                     "shake":view.shake.to_array(), "zoom":view.zoom, "scale":view.scale,
                     "playing":view.playing,
                 });
