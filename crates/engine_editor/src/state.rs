@@ -1704,13 +1704,38 @@ impl StudioState {
     /// path as Studio recorded it) opens as the Start screen's "Open project" dialog opens it:
     /// the Start screen closes as that dialog's button closes it, and the banner ends as that
     /// path leaves it, except that a failure the dialog shows beside its box shows in the banner
-    /// instead (a refusal's own words are already there). Any other entry (a scene file, or a
-    /// path no longer on disk) opens as Open Scene opens it.
+    /// instead (a refusal's own words are already there). A scene file follows Open Scene.
+    /// A missing path marks the first matching entry before any unsaved-edit prompt.
     #[cfg(not(target_family = "wasm"))]
     pub fn open_recent_project(&mut self, path: String) -> Result<(), SceneSdkError> {
+        let row = self.recent_projects.iter().position(|r| r.path == path);
+        self.open_recent_project_entry(path, row)
+    }
+
+    /// Locate can leave two entries with the same path. Keep the clicked row from the Start screen.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn open_recent_project_entry(
+        &mut self,
+        path: String,
+        row: Option<usize>,
+    ) -> Result<(), SceneSdkError> {
+        use std::io::ErrorKind;
+
         let folder = Path::new(&path);
-        if !folder.is_dir() {
-            return self.request_open_scene(path);
+        match folder.metadata() {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                if let Some(entry) = row.and_then(|i| self.recent_projects.get_mut(i))
+                    && entry.path == path
+                {
+                    entry.is_missing = true;
+                }
+                let msg = format!("Cannot open `{path}`: file or folder no longer exists.");
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::Io(msg));
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            // Other metadata errors don't establish that the entry is missing.
+            _ => return self.request_open_scene(path),
         }
         self.cancel_modal();
         // Marks the banner so that what the open writes there is told from what was showing: a

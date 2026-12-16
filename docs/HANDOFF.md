@@ -10739,3 +10739,23 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-recent-gone-entry` (item 160)
+
+On `4ce36b0`, a headless Studio click on a deleted project raised Open Scene’s prompt.
+Save & Continue wrote the edited script and cleared its dirty flag before the open failed.
+
+Recent Projects now checks the recorded path on Open. A missing path keeps Start open,
+names the path in the banner and offers Locate… and Remove on just the clicked row
+for this session. No save, discard or scene open runs. Locate can leave duplicate paths,
+so the button carries the row index. No new entry fields, persistence or list scan on draw.
+Existing folders, scene files and inconclusive metadata errors keep their prior routes.
+MCP has no Start screen or Recent Projects list. No project command or schema changed.
+
+Both new headless regressions failed before the fix and passed after it. They cover
+clean and dirty sessions, vanished folders and files, the absent sample, duplicate
+paths, the visible banner and controls, and unchanged script contents in memory and
+on disk. The full `engine_editor` suite passed 300 tests with three existing skips
+for display and player fixtures. Formatting and strict editor Clippy passed on
+1.98.1 and 1.100.1 (native all targets and the wasm32-unknown-unknown library).
+README updated with branch-specific Start screen guidance.

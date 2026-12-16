@@ -5093,7 +5093,7 @@ fn draw_start_screen_surface(
     let mut pending_open_directory = false;
     let mut pending_import_ldtk = false;
 
-    let mut pending_open_recent: Option<String> = None;
+    let mut pending_open_recent = None;
     let mut pending_remove_recent: Option<usize> = None;
     let mut pending_locate_confirm: Option<(usize, String)> = None;
     let mut pending_recover_autosave = false;
@@ -5398,7 +5398,7 @@ fn draw_start_screen_surface(
                                                 });
                                                 paint_focus_ring(ui, &open_r, studio.theme);
                                                 if open_r.clicked() {
-                                                    pending_open_recent = Some(entry.path.clone());
+                                                    pending_open_recent = Some((idx, entry.path.clone()));
                                                 }
                                                 ui.label(
                                                     RichText::new(&entry.path)
@@ -5916,8 +5916,8 @@ fn draw_start_screen_surface(
     } else if pending_open_directory {
         studio.cancel_modal();
         ui_state.new_project.begin(false);
-    } else if let Some(path) = pending_open_recent {
-        let _ = studio.open_recent_project(path);
+    } else if let Some((idx, path)) = pending_open_recent {
+        let _ = studio.open_recent_project_entry(path, Some(idx));
     } else if let Some(rem_idx) = pending_remove_recent {
         studio.remove_recent_project(rem_idx);
     } else if let Some((loc_idx, new_p)) = pending_locate_confirm {
@@ -10791,10 +10791,8 @@ mod place_browser_tests {
             "a project folder now without maps",
         ] {
             // Before the open compared: nothing; an earlier try of the same entry by its Open; Open
-            // on the sample's entry, whose scene is not on disk here (its error stays in the
-            // banner; with unsaved edits it raises only Open Scene's prompt, which the Start
-            // screen then replaces); or Locate… of a path not on disk (its error stays in the
-            // banner, with or without unsaved edits).
+            // on the absent sample entry or Locate… of a path not on disk (either leaves
+            // its error in the banner, with or without unsaved edits).
             for earlier in [
                 "",
                 "the same entry",
@@ -10820,11 +10818,11 @@ mod place_browser_tests {
                             }
                             "the sample's entry" => {
                                 open_recent(&mut studio, "scenes/meadowbrook_sample.scene.json");
-                                assert_eq!(
-                                    studio.last_error_banner.is_some(),
-                                    !unsaved,
-                                    "the sample's error"
-                                );
+                                assert!(studio.last_error_banner.as_deref().is_some_and(
+                                    |banner| {
+                                        banner.contains("scenes/meadowbrook_sample.scene.json")
+                                    }
+                                ));
                             }
                             "a Locate… not on disk" => {
                                 let gone = folders.paths[2].join("not-on-disk");
@@ -10889,33 +10887,114 @@ mod place_browser_tests {
         }
     }
 
-    /// Recent Projects' entries that are not a project folder open as Open Scene opens them, as
-    /// before: a scene file (the moved "Old Crossing" entry located at another project's map),
-    /// the "Meadowbrook" sample entry (a scene path not on disk here), and a project folder's
-    /// entry whose folder has since gone (nothing tells it from a moved file).
+    /// Both a folder and a scene located in it can disappear between recording and Open.
+    /// The sample's Recent entry also names a path absent here. Only the clicked row changes.
+    #[cfg(unix)]
+    #[test]
+    fn a_gone_recent_entry_stops_before_the_unsaved_prompt() {
+        for unsaved in [true, false] {
+            let folders = RecentFolders::new();
+            let map = folders.other().join("scenes/meadowbrook.scene.json");
+            let mut studio = folders.session(Some(&map), unsaved);
+            let script = folders.root().join(GUIDE);
+            let bytes = std::fs::read(&script).unwrap();
+            let copies = held_copies(&studio);
+            let edit = shown(&studio);
+            assert_eq!(edit.2, unsaved);
+            std::fs::remove_dir_all(folders.other()).unwrap();
+
+            for path in [
+                folders.other().display().to_string(),
+                map.display().to_string(),
+                "scenes/meadowbrook_sample.scene.json".to_owned(),
+            ] {
+                let mut expected = studio.recent_projects.clone();
+                let row = expected.iter_mut().find(|r| r.path == path).unwrap();
+                assert!(!row.is_missing);
+                row.is_missing = true;
+                let name = row.name.clone();
+                let modal = open_recent(&mut studio, &path);
+                assert_eq!(modal, "Some(StartScreen)", "{path}");
+                assert_eq!(studio.recent_projects, expected);
+                assert_eq!(std::fs::read(&script).unwrap(), bytes);
+                assert_eq!(held_copies(&studio), copies);
+                assert_eq!(shown(&studio), edit);
+                let banner = format!("Cannot open `{path}`: file or folder no longer exists.");
+                assert_eq!(studio.last_error_banner.as_deref(), Some(banner.as_str()));
+
+                let mut w = studio_window();
+                w.wait(&mut studio, 2);
+                assert!(w.nodes.iter().any(|n| n.1.as_ref() == Some(&banner)));
+                for label in [
+                    format!("Locate {name}"),
+                    format!("Remove {name} from recent"),
+                ] {
+                    assert!(w.nodes.iter().any(|n| n.0 == label), "{label}");
+                }
+            }
+        }
+    }
+
+    /// Locate can leave two rows pointing at one file. Opening the second must leave the
+    /// first alone, even if both paths have gone.
+    #[test]
+    fn a_gone_recent_entry_is_identified_by_the_clicked_row() {
+        let project = meadowbrook();
+        let map = project.path().join(MAIN_MAP);
+        let mut studio = StudioState::new_with_sample();
+        studio.record_recent_project("Existing", map.display().to_string());
+        let index = studio
+            .recent_projects
+            .iter()
+            .position(|r| r.name == "Old Crossing")
+            .unwrap();
+        studio
+            .locate_recent_project(index, map.display().to_string())
+            .unwrap();
+        let mut expected = studio.recent_projects.clone();
+        assert_eq!(expected[0].path, expected[index].path);
+        // The recorded file is gone even if a regular file now occupies its parent.
+        let parent = map.parent().unwrap();
+        std::fs::remove_dir_all(parent).unwrap();
+        std::fs::write(parent, b"no longer a folder").unwrap();
+
+        let mut w = studio_window();
+        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+        w.wait(&mut studio, 2);
+        assert_eq!(studio.recent_projects, expected);
+        let label = format!(
+            "Open recent project Old Crossing ({})",
+            expected[index].path
+        );
+        w.click(&mut studio, &label);
+        expected[index].is_missing = true;
+        assert_eq!(studio.recent_projects, expected);
+
+        // The public path-based entry point still addresses the first match.
+        assert!(
+            studio
+                .open_recent_project(expected[0].path.clone())
+                .is_err()
+        );
+        expected[0].is_missing = true;
+        assert_eq!(studio.recent_projects, expected);
+    }
+
+    /// An existing scene and an inconclusive metadata check still follow Open Scene.
     #[cfg(unix)]
     #[test]
     fn other_recent_entries_open_as_open_scene_opens_them() {
-        for case in [
-            "a scene file",
-            "the sample's entry",
-            "a project folder now gone",
-        ] {
+        for case in ["a scene file", "a symlink loop"] {
             for unsaved in [false, true] {
                 let run = |by_recent: bool| {
                     let folders = RecentFolders::new();
                     let map = folders.other().join("scenes/meadowbrook.scene.json");
-                    let mut studio =
-                        folders.session((case == "a scene file").then_some(map.as_path()), unsaved);
-                    let entry = match case {
-                        "a scene file" => map.display().to_string(),
-                        "the sample's entry" => "scenes/meadowbrook_sample.scene.json".to_owned(),
-                        _ => {
-                            let other = folders.other().display().to_string();
-                            std::fs::remove_dir_all(&other).unwrap();
-                            other
-                        }
-                    };
+                    let mut studio = folders.session(Some(&map), unsaved);
+                    if case == "a symlink loop" {
+                        std::fs::remove_file(&map).unwrap();
+                        std::os::unix::fs::symlink(&map, &map).unwrap();
+                    }
+                    let entry = map.display().to_string();
                     let before = held_copies(&studio);
                     let modal = if by_recent {
                         open_recent(&mut studio, &entry)

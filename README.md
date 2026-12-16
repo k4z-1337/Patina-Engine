@@ -45,6 +45,8 @@ cargo run --locked -p engine --example overworld
 cargo run --locked -p engine_editor --bin patina-studio
 ```
 
+On this branch, if a file or folder you select in **Recent projects** has disappeared, Studio keeps the Start screen open and leaves unsaved edits untouched. It shows the missing path so you can choose **Locate…** or **Remove**.
+
 To play the example in a browser, start the local web server and open the address it prints.
 
 ```sh
