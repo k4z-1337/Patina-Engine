@@ -9,9 +9,43 @@ import zipfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 import bundle
 from bundle import check_archive, version_notes
+
+
+def broken_sdk_links(sdk):
+    """Check the installed Markdown, including workspace members and whole copied trees."""
+    sdk = sdk.resolve()
+    pages = {}
+    headings = {}
+    for source in sorted(sdk.rglob("*")):
+        if source.suffix.lower() not in {".md", ".markdown"} or not source.is_file():
+            continue
+        text = source.read_text(encoding="utf-8")
+        # Fenced examples are neither navigation nor headings.
+        pages[source] = re.sub(r"(?ms)^ {0,3}(```+|~~~+)[^\n]*\n.*?^ {0,3}\1[ \t]*$", "", text)
+        # The SDK uses ATX headings for cross-document fragments.
+        headings[source] = {
+            re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-")
+            for title in re.findall(r"(?m)^ {0,3}#{1,6}[ \t]+(.+)$", pages[source])
+        }
+
+    for source, text in pages.items():
+        # Inline links, images and reference definitions. Leave footnotes alone.
+        for match in re.finditer(r"`[^`\n]*`|\]\(([^)\n]+)\)|^ {0,3}\[(?!\^)[^\]\n]+\]:[ \t]+(\S+)", text, re.M):
+            link = match[1] or match[2]
+            if not link:  # inline code
+                continue
+            url = urlsplit(link.removeprefix("<").removesuffix(">"))
+            if url.scheme or url.netloc or not url.path:
+                continue
+            target = (source.parent / unquote(url.path)).resolve()
+            if not target.is_relative_to(sdk) or not target.exists():
+                yield source.relative_to(sdk).as_posix(), link
+            elif url.fragment and target in headings and unquote(url.fragment) not in headings[target]:
+                yield source.relative_to(sdk).as_posix(), link
 
 
 class ReleaseTests(unittest.TestCase):
@@ -98,15 +132,34 @@ class ReleaseTests(unittest.TestCase):
             for path in paths:
                 with self.subTest(guide="QUICKSTART.md", path=path):
                     self.assertTrue((sdk.parent / path.partition("#")[0]).is_file())
+            # Preserve the original minimum contents check even for guides with no
+            # inbound links. The link scan below discovers its own inputs on disk.
             for guide in ["README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
                           "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
                           "docs/design/NETWORKING_DESIGN.md"]:
-                source = sdk / guide
-                for link in re.findall(r"\]\(([^)]+)\)", source.read_text(encoding="utf-8")):
-                    target = link.partition("#")[0]
-                    if target and "://" not in target:
-                        with self.subTest(guide=guide, target=target):
-                            self.assertTrue((source.parent / target).is_file())
+                self.assertTrue((sdk / guide).is_file(), guide)
+            for guide, link in broken_sdk_links(sdk):
+                with self.subTest(guide=guide, link=link):
+                    self.fail(f"Broken SDK link in {guide}: {link}")
+
+    def test_sdk_links_include_unlisted_guides_and_cannot_escape_the_sdk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            sdk = Path(temporary) / "sdk"
+            guide = sdk / "member" / "guide.md"
+            guide.parent.mkdir(parents=True)
+            (sdk.parent / "outside.md").touch()
+            (sdk / "other.md").write_text("## A guide (part 1)\n", encoding="utf-8")
+            guide.write_text(
+                "[ok](../other.md#a-guide-part-1) [folder](../member) [here](#here)\n"
+                "[web](https://example.org) [mail](mailto:someone@example.org)\n"
+                "`[example](inline.md)`\n```md\n[example](fenced.md)\n```\n"
+                "[omitted](missing.md) ![image](photo.png) [outside](../../outside.md)\n"
+                "[typo](../other.md#missing) [more][extra]\n\n[extra]: missing-ref.md\n",
+                encoding="utf-8")
+            self.assertEqual(list(broken_sdk_links(sdk)), [
+                ("member/guide.md", link) for link in
+                ("missing.md", "photo.png", "../../outside.md", "../other.md#missing", "missing-ref.md")
+            ])
 
     def test_windows_zip_keeps_pre_1980_dependency_notices(self):
         with tempfile.TemporaryDirectory() as temporary:

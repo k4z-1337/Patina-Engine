@@ -45,6 +45,9 @@ DESTRUCTION_PLAYER_FILES = ("index.html", "authored_scene_destruction.js", "auth
 DYNAMICS_PLAYER_FILES = ("index.html", "authored_scene_dynamics.js", "authored_scene_dynamics_bg.wasm",
                          "icon-192.png", "icon-512.png", "manifest.webmanifest")
 SDK_FILES = {
+    # Local references from the shipped guides, including the exact CI configurations.
+    ".github/workflows/browser-2d.yml", ".github/workflows/performance-2d.yml",
+    "docs/ai-preview.md", "docs/design/references/simple-map.png",
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
     "docs/renderer-head-to-head.md", "docs/netem-soak.md",
@@ -90,6 +93,7 @@ def copy_sdk(sdk):
     # The editable project at the archive root can be moved or changed independently.
     prefixes = tuple(members + [
         "testdata/", "docs/adr/", "docs/studio-design/", "docs/screenshots/", "docs/design/studio-",
+        "docs/benchmarks/renderer-head-to-head/",
         "tools/distribution/templates/", "tools/distribution/replay/",
     ])
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
@@ -97,7 +101,13 @@ def copy_sdk(sdk):
         if name in SDK_FILES or name.startswith(prefixes):
             dest = sdk / name
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / name, dest)
+            if name == "tools/distribution/QUICKSTART.md":
+                # The original becomes the archive README. Only this nested copy
+                # needs links relative to sdk/tools/distribution/.
+                guide = (ROOT / name).read_text(encoding="utf-8")
+                dest.write_text(guide.replace("](sdk/", "](../../"), encoding="utf-8")
+            else:
+                shutil.copy2(ROOT / name, dest)
 
 
 def copy_notices(dest):
