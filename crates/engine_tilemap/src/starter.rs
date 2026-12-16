@@ -62,6 +62,19 @@ fn painted_bounds(doc: &SceneDocument) -> Option<(IVec2, IVec2)> {
         .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))
 }
 
+// abs_diff covers the entire signed coordinate range. Including both ends
+// may take 2^32 cells, which cannot fit a layer or level dimension.
+fn inclusive_span(min: IVec2, max: IVec2) -> Option<UVec2> {
+    UVec2::new(min.x.abs_diff(max.x), min.y.abs_diff(max.y)).checked_add(UVec2::ONE)
+}
+
+// Both factors fit u32, so the area fits u64 exactly. Check the rectangle
+// before scanning it, even when only two distant chunks are allocated.
+fn bounded_span(min: IVec2, max: IVec2) -> Option<UVec2> {
+    inclusive_span(min, max)
+        .filter(|size| u64::from(size.x) * u64::from(size.y) <= MAX_STARTER_CELLS)
+}
+
 struct LayerBuilder {
     tile_size: i32,
     scale: u32,
@@ -87,7 +100,8 @@ impl LayerBuilder {
 /// Build the starter tilemap layers of `doc`: `None` when it paints nothing with starter art.
 ///
 /// # Errors
-/// When the grid size cannot use the starter art, or a layer exceeds [`MAX_STARTER_CELLS`].
+/// When the grid cannot use starter art, the scan exceeds [`MAX_STARTER_CELLS`],
+/// or a painted cell falls outside the pixel coordinate range.
 pub fn starter_project(doc: &SceneDocument) -> Result<Option<LdtkProject>, String> {
     if !doc.tile_layers.iter().any(draws_with_starter_art) {
         return Ok(None);
@@ -97,14 +111,17 @@ pub fn starter_project(doc: &SceneDocument) -> Result<Option<LdtkProject>, Strin
     let Some((map_min, map_max)) = painted_bounds(doc) else {
         return Ok(None);
     };
-    let cells = |min: IVec2, max: IVec2| {
-        let size = (max - min + IVec2::ONE).max(IVec2::ZERO).as_i64vec2();
-        u64::try_from(size.x.saturating_mul(size.y)).unwrap_or(u64::MAX)
-    };
-    if cells(map_min, map_max) > MAX_STARTER_CELLS {
+    let Some(span) = bounded_span(map_min, map_max) else {
         return Err(format!(
             "The painted map spans more than {MAX_STARTER_CELLS} cells; paint a smaller map."
         ));
+    };
+    // Starter tiles are at least 8 px wide, so representable pixel origins
+    // also leave room for the dual grid's +/-1 cell neighbours.
+    for corner in [map_min, map_max] {
+        if corner.checked_mul(IVec2::splat(tile_size)).is_none() {
+            return Err("The painted map extends outside world coordinates.".into());
+        }
     }
     // Studio's dual grid: corners at cells (x, y)..(x + 1, y + 1), drawn half a tile in.
     let wang_max = IVec2::new(
@@ -192,9 +209,8 @@ pub fn starter_project(doc: &SceneDocument) -> Result<Option<LdtkProject>, Strin
         }
     }
     stack.retain(|(_, _, b)| !b.tiles.is_empty());
-    let size_cells = (map_max - map_min + IVec2::splat(2))
-        .max(IVec2::ONE)
-        .as_uvec2();
+    // At most (MAX_STARTER_CELLS + 1) * 32 pixels per padded axis.
+    let size_cells = span + UVec2::ONE;
     let mut layers = Vec::new();
     let mut layer_defs = Vec::new();
     stack.reverse();
@@ -351,13 +367,12 @@ pub fn own_tileset_project(
         let Some((min, max)) = layer.painted_tile_bounds() else {
             continue;
         };
-        let span = (max - min + IVec2::ONE).max(IVec2::ZERO).as_i64vec2();
-        if u64::try_from(span.x.saturating_mul(span.y)).unwrap_or(u64::MAX) > MAX_STARTER_CELLS {
+        let Some(size_cells) = bounded_span(min, max) else {
             return Err(format!(
                 "Layer {} spans more than {MAX_STARTER_CELLS} cells; paint a smaller map.",
                 layer.name
             ));
-        }
+        };
         map_min = map_min.min(min);
         map_max = map_max.max(max);
         let count = u64::from(cells.x) * u64::from(cells.y);
@@ -404,7 +419,7 @@ pub fn own_tileset_project(
             layer_def_uid: uid,
             kind: LayerKind::Tiles,
             grid_size: grid,
-            size_cells: (max - min + IVec2::ONE).max(IVec2::ONE).as_uvec2(),
+            size_cells,
             px_total_offset: offset,
             opacity: 1.0,
             visible: true,
@@ -434,7 +449,11 @@ pub fn own_tileset_project(
     }
     // LDtk lists the top layer first.
     layers.reverse();
-    let size_cells = (map_max - map_min + IVec2::ONE).max(IVec2::ONE).as_uvec2();
+    // Separate layers can be far apart. Their union is level metadata only,
+    // so check that its pixel dimensions fit without charging a second scan.
+    let size = inclusive_span(map_min, map_max)
+        .and_then(|span| span.checked_mul(UVec2::splat(grid)))
+        .ok_or("The combined tileset layers exceed the level's pixel dimensions.")?;
     Ok(Some(LdtkProject {
         json_version: "Patina own tilesets".into(),
         base_dir: String::new(),
@@ -447,7 +466,7 @@ pub fn own_tileset_project(
                 uid: 0,
                 world_position: IVec2::ZERO,
                 world_depth: 0,
-                size: size_cells * grid,
+                size,
                 bg_color: None,
                 layers,
                 fields: vec![],
