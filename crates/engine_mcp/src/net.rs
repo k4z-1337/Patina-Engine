@@ -336,7 +336,7 @@ pub fn tool() -> Tool {
     let command = op_schema();
     Tool {
         name: "net_preset",
-        description: "Network presets, checks and two-player preview. Read pair_status for command schemas.",
+        description: "Test or set presets.",
         access: Access::ReadWriteExecute,
         input: json!({
             "type": "object",

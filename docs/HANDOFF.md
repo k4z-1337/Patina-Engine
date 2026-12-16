@@ -10504,3 +10504,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-viewport-wiring` (unmerged, based on 41a819d)
+
+MCP discovery keeps one page with or without a progress archive. All 61 original summaries and seven input help entries remain searchable verbatim in `docs_search`. Access, annotations, validation and commands are unchanged. The original archive writer and writer with execute exceeded the limit at 32,839 and 34,743 bytes.
+
+After moving the prose, actual stdio responses in read, write, execute and combined order measured 25,181 / 28,059 / 27,014 / 29,888 bytes without an archive and 26,141 / 29,951 / 27,974 / 31,780 with one. All 507 MCP tests, formatting and strict all-target MCP Clippy passed. No viewport tool yet.

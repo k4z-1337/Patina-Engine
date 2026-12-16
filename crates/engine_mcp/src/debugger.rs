@@ -65,7 +65,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Drive an isolated fixed-tick debugger; never edits the scene.",
+            description: "Debug isolated run.",
             access: Access::Execute,
             input: json!({
                 "type": "object",
@@ -105,7 +105,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "debug_pins",
-            description: "Local DBG-* world-comment pins shared with Studio.",
+            description: "Manage DBG pins.",
             access: Access::PreviewOrWrite,
             input: json!({
                 "type": "object",
