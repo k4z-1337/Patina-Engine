@@ -1,16 +1,18 @@
 //! A delayed resume is decided when the host processes the ticket, not when the
-//! client connects or when the Welcome reaches it. Advance only the link clock
-//! across the outage so the journal retains both sides of the disconnect.
+//! client connects or when the Welcome reaches it. The deadline tests advance
+//! only the link clock. The rolling replay test also steps the offline world.
 #![forbid(unsafe_code)]
 
 use engine_net::{
     DedicatedServerHost, MoveInput2d, Net, NetProfile, NetReplayJournal, PeerId, RejectCode,
-    ReplayEvent, SessionClient, SessionEvent, SimulatedEndpoint, SimulatedLink, TransportAdapter,
-    verify_and_bisect_replay,
+    ReplayEvent, SessionClient, SessionEvent, SimulatedEndpoint, SimulatedLink, SnapshotDelta,
+    TransportAdapter, state_checksum, verify_and_bisect_replay,
 };
 
 // One reliable leg on BadMobile takes at most 95 ms + 55 ms jitter + 190 ms retransmit.
 const LEG: u64 = 350;
+const PLAY_TICKS: u64 = 80;
+const STEP_MS: u64 = 17;
 
 fn handshake(
     host: &mut DedicatedServerHost,
@@ -44,8 +46,10 @@ fn play(
 ) {
     let mut events = Vec::new();
     let start_tick = host.tick;
-    for i in 1..=80 {
-        let now = start_ms + i * 17;
+    let entity = client.session().controlled_entity.unwrap();
+    let start_x = host.replication().entity(entity).unwrap().pos_x_q64;
+    for i in 1..=PLAY_TICKS {
+        let now = start_ms + i * STEP_MS;
         link.pump(now);
         client.poll(&mut link.client, now, &mut events);
         let tick = host.tick + 1;
@@ -60,11 +64,93 @@ fn play(
         host.step(&mut link.server, now);
     }
     assert!(link.client.stats().packets_dropped_simulated > 0);
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, SessionEvent::State { tick, .. } if *tick > start_tick))
+    // A later timestamp alone cannot prove the rejoined avatar moved. Compare
+    // the first acknowledged move to the recorded world at the snapshot tick,
+    // not to the host's newer pose when the delayed snapshot arrives.
+    let (tick, snapshot) = events
+        .iter()
+        .find_map(|event| {
+            let SessionEvent::State { tick, payload } = event else {
+                return None;
+            };
+            let snapshot = SnapshotDelta::decode(payload).unwrap();
+            (snapshot.last_processed_input_tick > start_tick).then_some((*tick, snapshot))
+        })
+        .expect("no state acknowledging this connection's input");
+    assert_eq!(snapshot.tick, tick);
+    assert!(tick >= snapshot.last_processed_input_tick);
+    let [avatar] = snapshot.upserts.as_slice() else {
+        panic!("expected the single player's avatar")
+    };
+    assert_eq!(avatar.id, entity);
+    assert_eq!(avatar.owner, client.session().player_id);
+    assert!(avatar.pos_x_q64 > start_x);
+    let frame = host.journal.frames.iter().find(|f| f.tick == tick).unwrap();
+    assert_eq!(
+        frame.server_checksum,
+        state_checksum(tick, &snapshot.upserts)
     );
+}
+
+#[test]
+fn rolling_replay_keeps_every_tick_across_a_fifteen_second_outage() {
+    let preset = Net::fps().dedicated();
+    let hz = u64::from(preset.sim_tick_hz);
+    let mut host = DedicatedServerHost::new("rolling", preset);
+    let target = host.session_target();
+    let mut first = SessionClient::new(target, b"player".to_vec(), [1; 16]);
+    let mut link = handshake(&mut host, &mut first, PeerId(1), 2_000);
+    let joined_by = host.tick;
+    let start = 2_000 + LEG;
+    // Let the original Join roll out of the default window before the cut.
+    for step in 1..=125 * hz {
+        let now = start + step * 1000 / hz;
+        link.pump(now);
+        first.poll(&mut link.client, now, &mut Vec::new());
+        host.step(&mut link.server, now);
+    }
+    play(&mut host, &mut first, &mut link, start + 125_000);
+    let cut = start + 125_000 + (PLAY_TICKS + 1) * STEP_MS;
+    link.client.disconnect(PeerId(1), "outage");
+    link.pump(cut);
+    host.step(&mut link.server, cut);
+    let leave = host.tick;
+    assert_eq!(host.peer_count(), 0);
+    for step in 1..=15 * hz {
+        host.step(&mut link.server, cut + step * 1000 / hz);
+    }
+    let restored = host.tick;
+    assert_eq!(restored - leave, 900);
+    let ticket = cut + 15_000 + 3 * LEG;
+    let mut next = SessionClient::resuming(target, first.session().resume_secret.unwrap(), [2; 16]);
+    let mut link = handshake(&mut host, &mut next, PeerId(2), ticket);
+    assert_eq!(next.session().player_id, first.session().player_id);
+    assert_eq!(next.session().replication_epoch, 2);
+    play(&mut host, &mut next, &mut link, ticket + LEG);
+
+    let json = host.journal_for_export().unwrap().to_json_string().unwrap();
+    let journal = NetReplayJournal::from_json_str(&json).unwrap();
+    let first_tick = journal.frames.front().unwrap().tick;
+    assert!(first_tick > joined_by && first_tick <= leave - PLAY_TICKS);
+    assert_eq!(host.journal_status().missed_ticks, 0);
+    let mut expected = first_tick;
+    for frame in &journal.frames {
+        assert_eq!(frame.tick, expected);
+        expected += 1;
+        if frame.tick == leave {
+            assert!(matches!(
+                frame.events.as_slice(),
+                [ReplayEvent::Leave { peer: PeerId(1) }]
+            ));
+        } else if (leave + 1..=restored).contains(&frame.tick) {
+            assert!(frame.events.is_empty());
+            assert_eq!(frame.server_checksum, state_checksum(frame.tick, &[]));
+        }
+    }
+    assert_eq!(expected, host.tick + 1);
+    let replay = verify_and_bisect_replay(&journal);
+    assert!(replay.verified, "{replay:?}");
+    assert_eq!(replay.ticks_verified, host.tick - first_tick + 1);
 }
 
 #[test]
@@ -81,7 +167,7 @@ fn a_delayed_resume_ticket_on_either_side_of_expiry_replays() {
             &mut host,
             &mut first,
             &mut original,
-            DISCONNECT - 10_000 - 80 * 17,
+            DISCONNECT - 10_000 - PLAY_TICKS * STEP_MS,
         );
         let old = first.session();
         let secret = old.resume_secret.unwrap();

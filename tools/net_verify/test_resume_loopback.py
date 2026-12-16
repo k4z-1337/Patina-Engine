@@ -1,26 +1,28 @@
 """Negative controls for the loopback receipt. These need no sockets."""
 import unittest
 
-from resume_loopback import BOTS, RESTORE, check_joins, check_journal
+from resume_loopback import BOTS, DURATION, RESTORE, check_joins, check_journal
 
 
 class ResumeReceipt(unittest.TestCase):
     def setUp(self):
         self.lines = []
-        self.events = []
+        # The retained window starts mid-match. Bot 1 rejoins a tick later.
+        self.frames = [dict(tick=tick, events=[]) for tick in range(100, 107)]
         for bot in range(1, BOTS + 1):
             for resumed, start in [(False, 0), (True, RESTORE * 1000)]:
                 self.lines.extend([
                     dict(event="soak_welcome", now_ms=start + 50, bot=bot,
                          player=bot, resumed=resumed),
                     dict(event="soak_first_state", now_ms=start + 70, bot=bot,
-                         player=bot, tick=start + 1),
+                         player=bot, tick=104 if resumed else 1),
                 ])
-            self.events.extend([
-                dict(kind="input", peer=bot), dict(kind="leave", peer=bot),
-                dict(kind="join", peer=bot + BOTS, player=bot),
-                dict(kind="input", peer=bot + BOTS),
-            ])
+            self.frames[0]["events"].append(dict(kind="input", peer=bot))
+            self.frames[1]["events"].append(dict(kind="leave", peer=bot))
+            join = self.frames[4 if bot == 1 else 3]
+            join["events"].append(dict(kind="join", peer=bot + BOTS, player=bot))
+            self.frames[5]["events"].append(dict(kind="input", peer=bot + BOTS))
+            self.frames[6]["events"].append(dict(kind="leave", peer=bot + BOTS))
         self.lines.append(dict(event="soak_summary", bots_welcomed_at_end=BOTS,
                                overall={"quic": dict(resumed_same_player=BOTS,
                                                      resumed_new_player=0, rejects=0)}))
@@ -36,16 +38,38 @@ class ResumeReceipt(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "two first states"):
             check_joins(self.lines)
 
-    def test_verified_suffix_must_include_inputs_on_both_sides(self):
-        def verify(events):
-            check_journal([dict(events=events)], check_joins(self.lines),
-                          dict(verified=True, ticks_verified=1))
+    def verify(self):
+        check_journal(self.frames, check_joins(self.lines),
+                      dict(verified=True, ticks_verified=len(self.frames)))
 
-        verify(self.events)
+    def test_verified_suffix_must_include_inputs_on_both_sides(self):
+        self.verify()
+        inputs = self.frames[0]["events"]
+        first = inputs.pop(0)
         with self.assertRaisesRegex(RuntimeError, "pre-outage input"):
-            verify(self.events[1:])
+            self.verify()
+        inputs.insert(0, first)
+        self.frames[5]["events"].pop()
         with self.assertRaisesRegex(RuntimeError, "resumed inputs"):
-            verify(self.events[:-1])
+            self.verify()
+
+    def test_first_state_must_arrive_while_the_client_is_running(self):
+        self.lines[3]["now_ms"] = DURATION * 1000
+        with self.assertRaisesRegex(RuntimeError, "recovery after outage"):
+            self.verify()
+
+    def test_first_state_must_belong_to_its_own_rejoined_player(self):
+        self.verify()  # A state on the join tick is valid.
+        for tick in (103, 104.5, 106, 107):
+            with self.subTest(tick=tick):
+                self.lines[3]["tick"] = tick
+                with self.assertRaisesRegex(RuntimeError, "player 1"):
+                    self.verify()
+
+    def test_verified_frames_cannot_skip_an_idle_outage_tick(self):
+        del self.frames[2]
+        with self.assertRaisesRegex(RuntimeError, "tick 102"):
+            self.verify()
 
 
 if __name__ == "__main__":

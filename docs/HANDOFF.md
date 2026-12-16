@@ -10640,3 +10640,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-net-resume-proof` (from `177d8b5`)
+
+The [loopback check](networking.md#checking-quic-resume-on-linux-loopback) accepted a first state from before the player rejoined, one beyond the journal and one after the client stopped. Removing a quiet tick from a saved run also passed. The replay verifier checks the frames it receives. The driver now separately requires consecutive retained ticks and checks each resumed `state_tick` against that player’s new join, departure and the journal end. No change to the resume window, transport or replay format.
+
+On Linux loopback with seed 3073 and a 15-second cut, all 12 players resumed with their original identities. Welcome took 2,169–2,469 ms after scheduled restoration and the first state took 2,186–2,469 ms. All 2,014 retained frames (ticks 7,169–9,182) verified with no gaps. These timings include process startup skew and polling. This was a userspace relay run only.
+
+The seeded BadMobile test steps the host through 900 offline ticks after the original join has rolled out of the journal. It checks the idle world and matches acknowledged avatar movement to the snapshot tick’s recorded checksum. Six receipt tests, 13 native networking tests and 12 Wasmtime tests passed, including the existing journal and resume goldens.

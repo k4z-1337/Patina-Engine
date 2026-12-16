@@ -146,11 +146,11 @@ def check_joins(lines):
         require(not initial["resumed"] and resume["resumed"] and player not in players
                 and all(e["player"] == player for e in events), f"bot {bot} lost its player")
         players.add(player)
-        require(initial["now_ms"] <= first["now_ms"] < CUT * 1000
-                and RESTORE * 1000 <= resume["now_ms"] <= state["now_ms"]
+        require(0 <= initial["now_ms"] <= first["now_ms"] < CUT * 1000
+                and RESTORE * 1000 <= resume["now_ms"] <= state["now_ms"] < DURATION * 1000
                 and state["tick"] > first["tick"], f"bot {bot} missing recovery after outage")
         timings.append(dict(bot=bot, player=player, welcome_ms=resume["now_ms"] - RESTORE * 1000,
-                            state_ms=state["now_ms"] - RESTORE * 1000))
+                            state_ms=state["now_ms"] - RESTORE * 1000, state_tick=state["tick"]))
     return timings
 
 
@@ -159,22 +159,34 @@ def check_journal(frames, timings, proof):
     # outage, even if a truncated suffix alone would still verify successfully.
     require(frames and proof["verified"] and proof["ticks_verified"] == len(frames),
             "incomplete replay verification")
-    events = [event for frame in frames for event in frame.get("events", [])]
-    joins = [e for e in events if e["kind"] == "join"]
-    require(len(joins) == BOTS and {e["player"] for e in joins} == {t["player"] for t in timings},
-            "retained journal lacks the resumed roster")
-    old, new, active = set(), set(), set()
-    for event in events:
-        kind, peer = event["kind"], event["peer"]
-        if kind == "input":
-            active.add(peer)
-        elif kind == "leave" and peer not in new:
-            require(peer in active, "missing pre-outage input")
-            old.add(peer)
-        elif kind == "join":
-            require(peer not in active and peer not in new, "duplicate peer")
-            new.add(peer)
-    require(len(old) == BOTS and new <= active, "missing disconnects or resumed inputs")
+    # Replay verifies the frames it receives. Dropping a quiet tick can leave
+    # every later movement checksum intact, even across the entire outage.
+    state_ticks = {t["player"]: t["state_tick"] for t in timings}
+    departed, resumed, inputs = set(), {}, set()
+    for expected, frame in enumerate(frames, start=frames[0]["tick"]):
+        tick = frame["tick"]
+        require(tick == expected, f"expected journal tick {expected}, got {tick}")
+        for event in frame.get("events", []):
+            kind, peer = event["kind"], event["peer"]
+            if kind == "input":
+                inputs.add(peer)
+            elif kind == "join":
+                require(peer not in inputs and peer not in resumed, "duplicate peer")
+                player = event["player"]
+                require(player in state_ticks, "unexpected or duplicate resumed player")
+                state = state_ticks.pop(player)
+                require(type(state) is int and tick <= state <= frames[-1]["tick"],
+                        f"player {player} first state tick {state} outside resumed replay")
+                resumed[peer] = (player, state)
+            elif kind == "leave" and peer in resumed:
+                player, state = resumed[peer]
+                require(state < tick, f"player {player} first state after disconnect at tick {tick}")
+            elif kind == "leave":
+                require(peer in inputs, "missing pre-outage input")
+                departed.add(peer)
+    require(len(resumed) == BOTS and not state_ticks, "retained journal lacks the resumed roster")
+    require(len(departed) == BOTS and resumed.keys() <= inputs,
+            "missing disconnects or resumed inputs")
 
 
 def verify(out, drops):

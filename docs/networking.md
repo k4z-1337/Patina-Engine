@@ -400,14 +400,20 @@ directions from second 125 through second 140. This ages the original welcome pa
 
 `net_soak --join-events` adds the welcome and first received state for each connection to
 the usual JSON lines. The driver checks the same player came back using a resume, received
-new state and sent input. In `report.json`, `welcome_ms` and `state_ms` measure from the
-scheduled restoration using the client clock, which starts just after the relay clock.
+new state and sent input before the client run ended. In `report.json`, `state_tick` is the
+server tick of the first state received after rejoining. It must fall within the retained
+replay, at or after that player’s new join and before that peer leaves.
+`welcome_ms` and `state_ms` measure from the scheduled restoration using the client
+clock, which starts just after the relay clock.
 Allow for process startup and the 60 Hz polling interval. The ordinary `welcome_ms` tally
 instead measures from the most recent connection attempt.
 
 The driver stops the dedicated host after 150 seconds, verifies its retained journal
 with `net_soak --verify-replay` and checks it covers pre-outage inputs, disconnects,
 the returning players and their new inputs. The journal holds at most 2,048 frames.
+The first retained tick can advance as the journal fills. From there the driver requires
+every tick in order, including quiet ticks during the outage.
+
 The separate `resume_adverse` test advances simulated time on a seeded BadMobile link
 to deliver a ticket 1 ms before expiry and exactly at expiry. The `quic_resume_replay`
 test removes an accepted move to check the verifier reports the first divergent tick.
@@ -417,7 +423,12 @@ the first, already used secret before its original expiry and accepts the rotate
 one 1 ms before the new deadline. The test checks movement and a health edit for
 each of the three avatars. It verifies all 262 journal frames, then removes the
 last edit and checks that replay diverges at that tick. Only the simulated link
-clock jumps across the outages. Run `cargo test --locked -p engine_net --test resume_adverse`.
+clock jumps across the outages.
+
+A third case lets the original join roll out of the journal, then steps the server through
+900 offline ticks. It checks the empty world’s checksum on every offline tick and compares
+the first snapshot acknowledging movement on each connection with the recorded checksum
+at that tick. Run `cargo test --locked -p engine_net --test resume_adverse`.
 
 ### Beacon Pair
 
