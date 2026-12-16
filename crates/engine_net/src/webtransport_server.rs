@@ -49,7 +49,7 @@ pub(crate) const H3_REQUEST_REJECTED: u32 = 0x10b;
 const H3_FRAME_DATA: u64 = 0x00;
 /// The protocol's limit on a close reason.
 const MAX_CLOSE_REASON_BYTES: usize = 1024;
-/// How long a server-side close waits for the browser to acknowledge the close capsule.
+/// Total budget to send the close capsule and let the peer end its side of CONNECT.
 const CLOSE_DRAIN: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Which browser sessions the server accepts.
@@ -212,8 +212,13 @@ pub(crate) fn watch_session(
                     if let Ok(frame) = frame
                         && connect_send.write_all(&frame).await.is_ok()
                         && connect_send.finish().is_ok()
+                        && matches!(connect_send.stopped().await, Ok(None))
                     {
-                        let _ = connect_send.stopped().await;
+                        // A QUIC ACK only confirms delivery to the peer's transport.
+                        // Closing the connection now can overtake the browser's
+                        // processing of the capsule. Keep CONNECT alive until the
+                        // reader sees the peer end it, within the same drain budget.
+                        let _ = end_rx.recv().await;
                     }
                 })
                 .await;
@@ -222,10 +227,10 @@ pub(crate) fn watch_session(
             Some(SessionEnd::Remote(reason)) => reason,
             None => "WebTransport session ended".into(),
         };
-        reader.abort();
-        drop(control);
         ended_tx.send_replace(Some(reason.clone()));
         conn.close(H3_NO_ERROR.into(), reason.as_bytes());
+        reader.abort();
+        drop(control);
     });
     (local_tx, ended_rx)
 }
@@ -762,6 +767,75 @@ pub fn run_webtransport_loopback_check() -> Result<WebTransportCheckReport, NetE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_close_keeps_connect_alive_while_the_peer_processes_the_capsule() {
+        let cert = crate::dev_cert::generate_browser_dev_certificate(3600).unwrap();
+        let mut server = QuicServerAdapter::bind_with_webtransport(
+            QuicServerConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                cert_der: cert.cert_der,
+                key_der: cert.key_pkcs8_der,
+                max_peers: 1,
+                max_datagram_bytes: MAX_DATAGRAM_BYTES,
+            },
+            Some(WebTransportServerConfig {
+                path: CHECK_PATH.into(),
+                allowed_origins: vec![CHECK_ORIGIN.into()],
+            }),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for peer_fin in [true, false] {
+            let mut session = rt
+                .block_on(open_client_session(
+                    server.local_addr(),
+                    cert.pin,
+                    CHECK_PATH,
+                    CHECK_ORIGIN,
+                ))
+                .unwrap();
+            assert_eq!(session.status, 200);
+            let peer = wait_for(
+                &mut server,
+                |event| match event {
+                    TransportEvent::Connected { peer, .. } => Some(*peer),
+                    _ => None,
+                },
+                "WebTransport peer",
+            )
+            .unwrap();
+            server.disconnect(peer, CHECK_CLOSE_REASON);
+            rt.block_on(async {
+                // Drive QUIC (including ACKs) before the application consumes CONNECT.
+                let early = tokio::time::timeout(CLOSE_DRAIN / 3, session.conn.closed()).await;
+                assert!(
+                    early.is_err(),
+                    "QUIC closed ahead of the session: {early:?}"
+                );
+                let capsule =
+                    tokio::time::timeout(CHECK_TIMEOUT, session.connect_recv.read_to_end(2048))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(capsule, close_capsule_frame(0, CHECK_CLOSE_REASON).unwrap());
+                // A peer that never finishes CONNECT must still be released.
+                if peer_fin {
+                    session.connect_send.finish().unwrap();
+                }
+                let end = tokio::time::timeout(CHECK_TIMEOUT, session.conn.closed())
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(end, quinn::ConnectionError::ApplicationClosed(_)),
+                    "{end:?}"
+                );
+            });
+        }
+    }
 
     #[test]
     fn datagram_prefix_round_trips_and_rejects_other_sessions() {

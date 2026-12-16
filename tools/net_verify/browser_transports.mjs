@@ -491,7 +491,11 @@ function check(result, transport) {
     }
     assert.match(result.sendAfterClose, /disconnect/i);
     assert.equal(result.serverClose.length, 1);
-    assert.match(result.serverClose[0], /closed by the echo server/);
+    if (transport === 'webtransport') {
+        assert.equal(result.serverClose[0], 'WebTransport session closed: closed by the echo server');
+    } else {
+        assert.match(result.serverClose[0], /closed by the echo server/);
+    }
     assert.equal(result.pageClose, 1);
     assert.equal(result.bytesSentFor100, 100, 'bytes_sent should count payload bytes');
     assert.equal(result.handlesAfterServerClose, 0, 'a server-closed session kept its handles');
