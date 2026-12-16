@@ -41,7 +41,7 @@ pub struct LoopDraft {
     /// The project and the track's path in it, from which the metadata is read as export reads it.
     root: std::path::PathBuf,
     sound: String,
-    /// Whether this draft wrote a crash-recovery file next to `sidecar`.
+    /// Whether this draft owns a recovery copy it loaded or wrote.
     recovery_written: bool,
 }
 
@@ -147,6 +147,11 @@ impl LoopDraft {
         self.change(range, None, false);
         self.recovery_written = true;
         true
+    }
+    /// On a newly opened draft, whether it took over a recovery copy.
+    /// Later autosaves also set this flag until the copy is retired.
+    pub fn recovered(&self) -> bool {
+        self.recovery_written
     }
     pub fn dirty(&self) -> bool {
         self.range != self.saved
