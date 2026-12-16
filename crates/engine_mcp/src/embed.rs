@@ -277,6 +277,14 @@ pub struct StartError {
     pub writer: LockGuard,
 }
 
+/// The retained session_info events in cursor order, borrowed until the next lend.
+pub struct EventWindow<'a> {
+    pub epoch: &'a str,
+    pub entries: &'a std::collections::VecDeque<Value>,
+    /// Older events in this epoch have left the window.
+    pub truncated: bool,
+}
+
 /// The shared session of one map, hosted by the program that holds the map.
 pub struct EmbeddedHost {
     hub: Hub,
@@ -284,6 +292,29 @@ pub struct EmbeddedHost {
 }
 
 impl EmbeddedHost {
+    /// Read the session's event window between lends, using the shared tab's history.
+    ///
+    /// # Errors
+    /// The map is no longer hosted or the host could not start a fresh epoch.
+    pub fn event_window(
+        &mut self,
+        scene: &Path,
+        history: &UndoStack,
+    ) -> Result<EventWindow<'_>, Value> {
+        self.host
+            .session_mut()
+            .filter(|session| same_file(session.opened(), scene))
+            .ok_or_else(|| {
+                crate::session::failure(
+                    "document_changed",
+                    "The shared map changed",
+                    "scene",
+                    "Refresh the shared map before reading its changes.",
+                )
+            })?
+            .event_window(history)
+    }
+
     /// Share a different saved map through the same command as a bridge.
     pub fn open_map(
         &mut self,

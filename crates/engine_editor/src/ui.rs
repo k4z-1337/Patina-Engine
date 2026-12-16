@@ -3708,8 +3708,47 @@ fn draw_sharing_row(ui: &mut Ui, studio: &mut StudioState) {
                 }
             });
         });
+        ui.collapsing("Recent shared changes", |ui| {
+            draw_shared_changes(ui, studio);
+        });
     }
     ui.separator();
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn draw_shared_changes(ui: &mut Ui, studio: &mut StudioState) {
+    let changes = match studio.shared_changes() {
+        Ok(Some(changes)) => changes,
+        Ok(None) => return,
+        Err(_) => {
+            ui.small("Shared changes unavailable. Check that the shared map is still open.");
+            return;
+        }
+    };
+    if changes.epoch_changed {
+        ui.small("New session or feed reset. Cursors start over.");
+    }
+    if changes.window.truncated {
+        ui.small("Earlier changes are no longer available.");
+    }
+    if changes.window.entries.is_empty() {
+        ui.small("No shared changes yet.");
+    }
+    for row in changes.window.entries {
+        let field = |key: &str| row[key].as_str().unwrap_or("unknown");
+        let actor = field("actor").replace(char::is_control, " ");
+        let mut line = format!(
+            "Cursor {} · revision {} · {} · {actor}",
+            field("cursor"),
+            field("revision"),
+            field("kind")
+        );
+        if let Some(scene) = row["scene"].as_str() {
+            line.push_str(" · ");
+            line.push_str(scene);
+        }
+        ui.small(line);
+    }
 }
 
 fn draw_console_panel(ui: &mut Ui, studio: &StudioState) {
@@ -11174,6 +11213,63 @@ mod map_history_panel_tests {
     }
 
     #[test]
+    fn history_panel_shows_the_hosted_feed_and_marks_a_restart() {
+        let project = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let start = |studio: &mut StudioState| {
+            studio
+                .start_sharing(Some(&sessions.path().join("s")), std::sync::Arc::new(|| {}))
+                .unwrap();
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let title = "Recent shared changes";
+        assert!(
+            !frame(&ctx, &mut studio, vec![], &mut time)
+                .iter()
+                .any(|(l, _)| l == title)
+        );
+        start(&mut studio);
+        let nodes = click(&ctx, &mut studio, &mut time, title, 0);
+        assert!(
+            nodes.iter().any(|(l, _)| l == "No shared changes yet."),
+            "{nodes:?}"
+        );
+        let id = *studio.doc.entities.keys().next().unwrap();
+        for x in 1..=17 {
+            studio
+                .set_entity_property(id, "engine.transform", "xy", json!([x, 1]), None)
+                .unwrap();
+        }
+        let rev = studio.undo.revision();
+        let nodes = frame(&ctx, &mut studio, vec![], &mut time);
+        assert!(
+            nodes
+                .iter()
+                .any(|(l, _)| l.contains("Earlier changes are no longer available."))
+        );
+        let latest = format!("Cursor 17 · revision {rev} · edit · studio");
+        assert!(
+            nodes.iter().any(|(l, _)| l.starts_with(&latest)),
+            "{nodes:?}"
+        );
+        assert_eq!(studio.undo.revision(), rev);
+        studio.stop_sharing();
+        start(&mut studio);
+        let nodes = frame(&ctx, &mut studio, vec![], &mut time);
+        assert!(
+            nodes.iter().any(|(l, _)| l.contains("New session")),
+            "{nodes:?}"
+        );
+        assert!(!nodes.iter().any(|(l, _)| l.starts_with(&latest)));
+    }
+
+    #[test]
     fn document_open_switches_sharing_only_after_the_person_clicks() {
         let project = tempfile::tempdir().unwrap();
         let sessions = tempfile::tempdir().unwrap();
@@ -11207,6 +11303,12 @@ mod map_history_panel_tests {
                 .iter()
                 .any(|(name, _)| name == "Share this map instead")
         );
+        let nodes = click(&ctx, &mut studio, &mut time, "Recent shared changes", 0);
+        let switch = format!(
+            "Cursor 1 · revision {} · document.open · studio · {other}",
+            studio.undo.revision()
+        );
+        assert!(nodes.iter().any(|(name, _)| name == &switch), "{nodes:?}");
     }
 
     #[test]

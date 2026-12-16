@@ -613,7 +613,7 @@ Studio offers **Share this map instead** in Undo History when viewing a differen
 
 ### Polling map changes
 
-The first `session_info` snapshot establishes a baseline for the session. It does not replay earlier edits. Call with `{}` to get the current `events.epoch` and `events.cursor` with an empty `entries` list. Pass both values back on the next call. For example, given the corresponding values from a snapshot, the arguments would be
+The first reader establishes the baseline. Headless sessions start with the first `session_info` snapshot. On the `codex-studio-change-feed` branch, Studio takes that first snapshot when sharing starts, so later reads can see changes made before the panel opened. Neither host replays edits from before the baseline. Call with `{}` to get the current `events.epoch` and `events.cursor` with an empty `entries` list. Pass both values back on the next call. For example, given the corresponding values from a snapshot, the arguments would be
 
 ```json
 {"epoch":"900fd59a2cfb4f8f5f16deab87b3e513","since":"7"}
@@ -626,6 +626,8 @@ The host retains at most 16 events. Each has a decimal string `cursor`, a decima
 When `events.gap` is null, `events.entries` contains all events after `since` in cursor order. A `truncated` gap returns the retained suffix only. An `epoch_changed` gap or an `ahead` cursor returns no entries. After any gap, take a new snapshot, refresh the map and resume from that snapshot’s position. A missing switch may have changed which map an edit belongs to.
 
 The feed lives in the host session and uses the same committed log for both Studio and headless maps. It reads the bounded tail before switching and when polling. No map copies, document contents, absolute file paths or session credentials are added to events. The handshake and saved formats are unchanged.
+
+In Studio’s **Undo History**, expand **Recent shared changes** while sharing a map. To read the same retained window over MCP, send the current epoch with `"since":"0"`. The list follows the shared session across map switches, even when the shared map is in a background tab. It shows the retained events in cursor order, including the relative path on a map switch. The panel flags older events that have left the window and warns when sharing restarts or the feed resets. The separate Undo and Redo controls still apply to the active document.
 
 ### Reading Studio's selection
 
@@ -642,7 +644,7 @@ The primary ID, if still present, comes first. Remaining IDs follow in numeric o
 Only the person controls the selection. Read again to see changes. They leave the map revision, event cursor and undo history unchanged. The host discards the snapshot after the request.
 
 Still outstanding on this branch:
-- live feed display in Studio, notifications and persistent event cursors;
+- notifications and persistent event cursors;
 - other document leases, activity presence, scopes, proposals or approvals;
 - path-level conflict detection (`conflict_path` only reports where a refused edit met the newer change);
 - a durable edit journal or audit;

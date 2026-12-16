@@ -1892,3 +1892,120 @@ fn selection_presence_parked_primary_removal_keeps_other_ids_without_promoting_o
     assert_eq!(studio.selected_entity, None);
     assert_eq!(agent(&mut studio, c, read).1, parked);
 }
+
+#[test]
+fn studio_change_feed_matches_agent_polls_through_undo_overflow_and_restart() {
+    let (_p, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    let first = studio.shared_changes().unwrap().unwrap();
+    assert!(first.window.entries.is_empty());
+    assert!(!first.window.truncated && !first.epoch_changed);
+    let epoch = first.window.epoch.to_owned();
+    let poll = |c: &mut super::Client| {
+        c.call("session_info", json!({"epoch":epoch,"since":"0"}), true)["events"].clone()
+    };
+    let (c, actor) = agent(&mut studio, c, |c| {
+        let rev = revision(c);
+        let edit = c.call(
+            "transaction_apply",
+            set_xy(&rev, [112.0, 80.0], false),
+            true,
+        );
+        let undo = c.call("undo", json!({"expected_revision":edit["revision"]}), true);
+        c.call("redo", json!({"expected_revision":undo["revision"]}), true);
+        c.call("history_list", json!({}), true)["you"].clone()
+    });
+    let entry = drag(&mut studio, [144.0, 96.0]);
+    let view = studio.shared_changes().unwrap().unwrap();
+    let rows = json!(view.window.entries);
+    assert_eq!(rows.as_array().unwrap().len(), 4);
+    for (i, kind) in ["edit", "undo", "redo", "edit"].iter().enumerate() {
+        assert_eq!(rows[i]["kind"], *kind);
+        assert_eq!(
+            rows[i]["cursor"],
+            (u64::try_from(i).unwrap() + 1).to_string()
+        );
+    }
+    assert_eq!(rows[0]["actor"], actor);
+    assert_eq!(rows[3]["actor"], "studio");
+    assert_eq!(rows[3]["entry"], entry.to_string());
+    assert_eq!(rows[3]["revision"], studio.undo.revision().to_string());
+    let (c, seen) = agent(&mut studio, c, poll);
+    assert_eq!(seen["entries"], rows);
+    assert_eq!(
+        json!(studio.shared_changes().unwrap().unwrap().window.entries),
+        rows
+    );
+    for i in 0..13 {
+        drag(&mut studio, [if i % 2 == 0 { 96.0 } else { 128.0 }, 80.0]);
+    }
+    let (c, suffix) = agent(&mut studio, c, poll);
+    let view = studio.shared_changes().unwrap().unwrap();
+    assert!(view.window.truncated);
+    assert!(!view.epoch_changed);
+    assert_eq!(view.window.entries.len(), 16);
+    assert_eq!(view.window.entries[0]["cursor"], "2");
+    assert_eq!(suffix["gap"], "truncated");
+    assert_eq!(json!(view.window.entries), suffix["entries"]);
+
+    studio.stop_sharing();
+    drop(c);
+    assert!(studio.shared_changes().unwrap().is_none());
+    let dir = sessions.path().join("s");
+    studio
+        .start_sharing(Some(&dir), std::sync::Arc::new(|| {}))
+        .unwrap();
+    let mut command = super::command(&root, MAIN, true);
+    command.env(engine_session::SESSION_DIR_ENV, dir);
+    let c = pump_while(&mut studio, || super::Client::launch(command));
+    let (_c, restarted) = agent(&mut studio, c, poll);
+    let view = studio.shared_changes().unwrap().unwrap();
+    assert!(view.epoch_changed);
+    assert!(view.window.entries.is_empty() && !view.window.truncated);
+    assert_eq!(restarted["gap"], "epoch_changed");
+    assert_eq!(restarted["epoch"], view.window.epoch);
+}
+
+#[test]
+fn studio_change_feed_tracks_the_shared_tab_across_document_open() {
+    const NORTH: &str = "scenes/north.scene.json";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    // No viewer has opened History and no agent has polled since sharing started.
+    let entry = drag(&mut studio, [96.0, 96.0]);
+    studio.save_scene().unwrap();
+    let expected = studio.undo.revision().to_string();
+    studio.open_project_file(NORTH);
+    drag(&mut studio, [112.0, 96.0]);
+    let (c, opened) = agent(&mut studio, c, |c| {
+        c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,
+            "expected_revision":expected,"dry_run":false}),
+            true,
+        )
+    });
+    studio.open_project_file(MAIN);
+    drag(&mut studio, [128.0, 80.0]);
+    let (c, edit) = agent(&mut studio, c, |c| {
+        c.call(
+            "transaction_apply",
+            set_xy(&opened["revision"], [144.0, 80.0], false),
+            true,
+        )
+    });
+    let view = studio.shared_changes().unwrap().unwrap();
+    assert!(!view.epoch_changed && !view.window.truncated);
+    let rows = json!(view.window.entries);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["entry"], entry.to_string());
+    assert_eq!(rows[0]["actor"], "studio");
+    assert_eq!(rows[1]["kind"], "document.open");
+    assert_eq!(rows[1]["scene"], NORTH);
+    assert_eq!(rows[1]["revision"], opened["revision"]);
+    assert_eq!(rows[2]["entry"], edit["entry"]);
+    assert_eq!(rows[2]["revision"], edit["revision"]);
+    assert!(!rows.to_string().contains(root.to_str().unwrap()));
+    let args = json!({"epoch":view.window.epoch, "since":"0"});
+    let (_c, info) = agent(&mut studio, c, |c| c.call("session_info", args, true));
+    assert_eq!(info["events"]["entries"], rows);
+    assert_eq!(studio.scene_path, root.join(MAIN));
+}

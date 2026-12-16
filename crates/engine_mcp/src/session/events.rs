@@ -57,6 +57,19 @@ pub(super) struct Feed {
 }
 
 impl Feed {
+    /// Both an MCP poll and Studio's view read the same ring. Between lends
+    /// Studio supplies the actual hosted history, not the session placeholder.
+    fn refresh<'a>(slot: &'a mut Option<Self>, history: &UndoStack) -> Result<&'a Self, Value> {
+        let current = slot.take().and_then(|mut feed| {
+            feed.collect(history)?;
+            Some(feed)
+        });
+        Ok(slot.insert(match current {
+            Some(feed) => feed,
+            None => Self::start(history.revision())?,
+        }))
+    }
+
     fn start(revision: u64) -> Result<Self, Value> {
         let mut bytes = [0; 16];
         getrandom::getrandom(&mut bytes).map_err(|_| {
@@ -150,15 +163,19 @@ impl Feed {
 impl Session {
     pub(super) fn poll_events(&mut self, args: Value) -> ToolResult {
         let poll = Poll::parse(args)?;
-        if let Some(feed) = &mut self.events
-            && feed.collect(&self.history).is_some()
-        {
-            return Ok(feed.page(poll));
-        }
-        let feed = Feed::start(self.history.revision())?;
-        let page = feed.page(poll);
-        self.events = Some(feed);
-        Ok(page)
+        Ok(Feed::refresh(&mut self.events, &self.history)?.page(poll))
+    }
+
+    pub(crate) fn event_window(
+        &mut self,
+        history: &UndoStack,
+    ) -> Result<crate::embed::EventWindow<'_>, Value> {
+        let feed = Feed::refresh(&mut self.events, history)?;
+        Ok(crate::embed::EventWindow {
+            epoch: &feed.epoch,
+            entries: &feed.rows,
+            truncated: feed.cursor > u64::try_from(feed.rows.len()).expect("bounded event window"),
+        })
     }
 }
 

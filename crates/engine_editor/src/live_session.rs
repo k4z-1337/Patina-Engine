@@ -48,6 +48,14 @@ pub(crate) struct Sharing {
     /// Requests were still waiting when the last pump ended.
     more: bool,
     next_heartbeat: Instant,
+    feed_reset: bool,
+}
+
+/// The host's actual event window, including any discontinuity since the
+/// previous session. No document or copy of the feed lives in the panel.
+pub struct SharedChanges<'a> {
+    pub window: engine_mcp::embed::EventWindow<'a>,
+    pub epoch_changed: bool,
 }
 
 /// What Studio shares, for its panels and for MCP's readers.
@@ -148,7 +156,20 @@ impl StudioState {
             relative,
             more: false,
             next_heartbeat: Instant::now() + Duration::from_secs(10),
+            feed_reset: false,
         });
+        // Studio is the first reader. Capture the baseline before anyone
+        // edits, even if Undo History is opened later.
+        if self.shared_changes().is_err() {
+            // A later successful read cannot recover an unobserved start.
+            if let Some(sharing) = &mut self.sharing {
+                sharing.feed_reset = true;
+            }
+            self.log(
+                LogLevel::Warn,
+                "Could not start the shared change feed. Open Undo History to retry.".to_owned(),
+            );
+        }
         Ok(())
     }
 
@@ -250,6 +271,35 @@ impl StudioState {
         self.sharing.as_ref().map(|s| SharingStatus {
             map: s.relative.clone(),
         })
+    }
+
+    /// Recent changes across the hosted session, or None when not sharing.
+    ///
+    /// # Errors
+    /// The hosted tab is unavailable or the host could not start the feed.
+    pub fn shared_changes(&mut self) -> Result<Option<SharedChanges<'_>>, Value> {
+        let Some(sharing) = self.sharing.as_mut() else {
+            return Ok(None);
+        };
+        let (path, history) = if self.undo.origin() == sharing.origin {
+            (&self.scene_path, &self.undo)
+        } else {
+            let tab = self.parked_maps.values().find(|tab| tab.undo.origin() == sharing.origin)
+                .ok_or_else(|| json!({"code":"document_changed","path":"scene",
+                    "message":"Studio no longer holds the shared map","hint":"Share the map again."}))?;
+            (&tab.scene_path, &tab.undo)
+        };
+        let window = sharing.host.event_window(path, history)?;
+        if self.last_feed_epoch.as_deref() != Some(window.epoch) {
+            sharing.feed_reset |= self
+                .last_feed_epoch
+                .replace(window.epoch.to_owned())
+                .is_some();
+        }
+        Ok(Some(SharedChanges {
+            window,
+            epoch_changed: sharing.feed_reset,
+        }))
     }
 
     pub(crate) fn shared_history(&self) -> &UndoStack {

@@ -1202,6 +1202,9 @@ pub struct StudioState {
     /// ([`crate::live_session`]).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) sharing: Option<crate::live_session::Sharing>,
+    /// Only the last public feed identity survives a stop, never any rows.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) last_feed_epoch: Option<String>,
     /// Wakes Studio's window when agent requests arrive; set by the window that runs Studio.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) session_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -1422,6 +1425,8 @@ impl StudioState {
             known_maps: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             sharing: None,
+            #[cfg(not(target_family = "wasm"))]
+            last_feed_epoch: None,
             #[cfg(not(target_family = "wasm"))]
             session_wake: None,
             #[cfg(not(target_family = "wasm"))]
