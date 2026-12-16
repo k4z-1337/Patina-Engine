@@ -58,6 +58,15 @@ pub enum SceneSdkError {
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(String),
+    /// Trash would discard edits that Undo File Action cannot restore.
+    #[cfg(feature = "project-files")]
+    #[error("Cannot trash `{path}` with unsaved edits. Save or discard the edits first.")]
+    FileHasUnsavedEdits {
+        /// Project-relative path of the dirty file.
+        path: String,
+        /// The file's category in the project explorer.
+        kind: crate::project_files::ProjectItemKind,
+    },
     /// A command that would change nothing refused, saying why; nothing was changed.
     #[error("{0}")]
     NothingToChange(String),

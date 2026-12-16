@@ -89,7 +89,7 @@ pub trait ProjectFileHost {
     fn files_mut(&mut self) -> &mut ProjectExplorerState;
     /// Project-relative path of the open map, which cannot be trashed.
     fn active_map(&self) -> String;
-    /// Unsaved tab edits that Undo File Action cannot restore (maps and sound loops).
+    /// Unsaved edits that Undo File Action cannot restore, even without a tab.
     fn trash_would_lose_edits(&self, _rel: &str) -> bool {
         false
     }
@@ -1392,12 +1392,12 @@ pub fn check_trash<H: ProjectFileHost + ?Sized>(
         ));
     }
     if host.trash_would_lose_edits(norm) {
-        return Err(refuse(
-            host,
-            format!(
-                "Cannot trash `{norm}` with unsaved edits. Save or discard them in its tab first."
-            ),
-        ));
+        let error = SceneSdkError::FileHasUnsavedEdits {
+            path: norm.to_owned(),
+            kind: entry.kind,
+        };
+        host.refused(error.to_string());
+        return Err(error);
     }
     #[cfg(not(target_family = "wasm"))]
     if let Some(root) = host.files().project_root.clone() {

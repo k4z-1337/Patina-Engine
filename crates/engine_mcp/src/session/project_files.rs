@@ -116,6 +116,22 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             out["recovery"] = json!(recovery);
             out
         }
+        SceneSdkError::FileHasUnsavedEdits { path, kind } => {
+            let hint = match kind {
+                ProjectItemKind::Sound => {
+                    "Use sound_loop read, review the loop points, then use sound_loop save with the returned revision before retrying Trash."
+                }
+                ProjectItemKind::MapScene => {
+                    "Ask the person to save or discard the map edits and close the map in Studio before retrying Trash."
+                }
+                _ => "Save or discard the edits in the host before retrying Trash.",
+            };
+            let mut out = failure("file_has_unsaved_edits", error, path, hint);
+            out["kind"] = json!(kind_name(*kind));
+            out["expected"] = json!("saved");
+            out["actual"] = json!("unsaved");
+            out
+        }
         SceneSdkError::Io(message) => failure(
             "file_operation_refused",
             message,

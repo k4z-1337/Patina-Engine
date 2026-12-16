@@ -63,7 +63,7 @@ To let several agents work on one map together, start a host on the project and 
 target/debug/patina-mcp --host --project /absolute/path/to/my-patina-game --write
 ```
 
-**On this branch**, Studio blocks Trash for maps and sound loops with unsaved edits. Save or discard the edits first. During the same session, Undo File Action in Studio or MCP restores a script's unsaved text and undo history. Saving still checks for edits made by another program.
+**On this branch**, Studio blocks Trash for maps and sound loops with unsaved edits. Hosted MCP reports `file_has_unsaved_edits` with the path and file kind even for a loop draft without an open tab. Save or discard the edits first. During the same session, Undo File Action in Studio or MCP restores a script's unsaved text and undo history. Saving still checks for edits made by another program.
 
 Studio keeps [unapplied animator edits](docs/sprite-animator.md) with their map when you switch tabs. Attached agents can read them by map and entity with `unsaved_drafts`. Stop Play before saving these edits.
 

@@ -64,6 +64,8 @@ A map that changes on disk between being read and written stops the operation (`
 
 Studio refuses Trash for the active map. Save or discard edits to a map in another tab or to a sound's loop points before moving that file to Trash. A refusal leaves the tab, its edits and its undo history intact. An agent connected to Studio must still ask the person to close any open tab first.
 
+A hosted `sound_loop` edit can leave unsaved loop points without opening a tab. Trash preview and commit then return `file_has_unsaved_edits` with the project-relative `path`, file `kind` and a recovery hint. Read the draft with `sound_loop` and review the loop points. To keep them, call `sound_loop` with `op` set to `save` and the draft revision as `expected_revision` before retrying Trash.
+
 During the same session, Undo File Action (`project_file_edit` with `op` set to `undo`) restores a held script's text, saved version and undo and redo history. Use `script_read` for its new revision. Save still compares the file with the version the editor last read or wrote, even if another program changed it before Trash. Closing the project clears the undo history. Files on disk stay in the project’s Trash folder. Save any edits you want to keep before closing the project.
 
 ## Delivery and acceptance
