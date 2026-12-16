@@ -95,6 +95,7 @@ gilrs = "0.11"
 tungstenite = "0.30"
 # Already in the tree through quinn and tokio; `all` exposes TCP_NOTSENT_LOWAT.
 socket2 = { version = "0.6.5", features = ["all"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "event"] }
 ring = { version = "0.17.14", default-features = false }
 # Native QUIC + TLS 1.3 (quarantined inside optional `engine_net/quic` feature; never linked into Wasm)
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }

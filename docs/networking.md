@@ -77,6 +77,10 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          or flush would block. Frames then wait in the send queue, where lane shedding keeps the
          newest states and reliable frames are never dropped, instead of filling tungstenite's
          256 KiB write buffer with states that would arrive stale.
+         While backlogged the worker waits with `poll` (`WSAPoll` on Windows) until the socket
+         can take more or has something to read, so it refills the socket as soon as the kernel
+         frees space and keeps reading meanwhile. Idle, it waits only to read, at most 2 ms, the
+         longest a newly queued frame waits to be sent.
        - **Inbound limits:** a client holds at most 4096 received messages or 4 MiB for
          `poll`. It refuses a message over 64 KiB + 1, natively and in the browser, where the
          size is checked before the message is copied into Wasm memory. When the queue is full,

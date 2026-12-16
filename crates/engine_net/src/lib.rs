@@ -662,7 +662,22 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                             Err(tungstenite::Error::Io(ref io_err))
                                 if io_err.kind() == std::io::ErrorKind::WouldBlock =>
                             {
-                                std::thread::sleep(Duration::from_millis(2));
+                                // Nothing to read. A backlogged socket is waited on until it
+                                // can take more or has something to read, never for a fixed
+                                // time, so throughput does not depend on the size of the
+                                // kernel's send buffer. An idle one waits only to read, at most
+                                // `WS_CLIENT_IDLE_WAIT`, so newly queued frames go out soon.
+                                // Frames queued while this loop read are sent at once.
+                                let wait = ws_adapter::WS_CLIENT_IDLE_WAIT;
+                                let MaybeTlsStream::Plain(tcp) = socket.get_ref() else {
+                                    std::thread::sleep(wait);
+                                    continue;
+                                };
+                                if backlogged {
+                                    ws_adapter::wait_for_socket(tcp, true, wait);
+                                } else if lock_or_recover(&shared).outbound.is_empty() {
+                                    ws_adapter::wait_for_socket(tcp, false, wait);
+                                }
                             }
                             Err(e) => {
                                 break e.to_string();

@@ -30,6 +30,9 @@ web-time.workspace = true
 tungstenite.workspace = true
 # Bounds the unsent bytes the kernel holds for a WebSocket peer, so stale states are shed.
 socket2.workspace = true
+# A safe poll(2)/WSAPoll, so the native client waits for its socket instead of a fixed
+# time (already in the tree through async-io).
+rustix.workspace = true
 # OS randomness for the dedicated host's session secret key (already in the tree via ring).
 getrandom = "0.2"
 

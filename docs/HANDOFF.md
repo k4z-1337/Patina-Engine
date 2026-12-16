@@ -9939,7 +9939,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - `engine_upgrade`, `engine_session` and `engine_mcp` `scene_spelling` now pass on macOS.
       - Still failing, the known item 222: `repro_s45_bug6_..._at_100km`, "FoW + Water2d at +100km diverged from origin due to WGSL f32 world-pos cancellation (max_channel_diff=168)".
       - Still failing, `ws_adapter`, now with messages:
-        - `fallback_client_pushes_back_on_a_slow_server_without_disconnecting`: "got 202 of 263" (`ws_adapter.rs:1285`). The server, polling again, received 202 of the 263 accepted 60 KiB messages within 10 s, about 1.2 MiB/s. The forced 16 KiB branch measured 49 to 63 MB/s on Linux, so macOS delivers about 40 times slower than that emulation. That fits the backlog sleep and the small send buffer capping throughput, but it is not proven.
+        - `fallback_client_pushes_back_on_a_slow_server_without_disconnecting`: "got 202 of 263" (`ws_adapter.rs:1285`). The server, polling again, received 202 of the 263 accepted 60 KiB messages within 10 s, about 1.2 MiB/s. The forced 16 KiB branch measured 49 to 63 MB/s on Linux, so macOS delivers about 40 times slower than that emulation. That fits the backlog sleep and the small send buffer capping throughput, but it is not proven. Item 306 replaces the sleep; macOS CI has not yet run it.
         - `a_native_client_sheds_states_while_its_server_is_stalled`: "491 stale states delivered" (`ws_adapter.rs:1413`), against a bound of 400 (a third of 1200). The client handed about 590 KB of 1200-byte states to the kernel while the server read nothing. Only 16 KiB of that fits the requested send buffer, so the rest sat in the server's receive buffer (macOS sizes loopback receive buffers itself) or in a send buffer macOS did not cap. Option (a) would raise this count, and option (b) limits only unsent bytes, so it helps only in the second case.
       - No change to `SO_SNDBUF`, `TCP_NOTSENT_LOWAT` or the 2 ms sleep until Peter rules (hub #3238).
     - **New on Windows at `e49ab4a`, now fixed: the test this item added for `default_scene_in` failed there.** `scenes/a.scene.json/.` named the map, because Windows drops a trailing `.` and the file then exists. `default_scene_in` now refuses a trailing empty or `.` segment from the text, before asking the file system. The unit test adds backslash spellings and checks that a `.` between names is still skipped. Linux refuses these spellings with or without the fix, so only the next Windows CI run can prove it.
@@ -10010,6 +10010,27 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Controls: with the minimum set to 1, the unit test and the startup test both fail.
     - Gates: formatting; `engine_net` with QUIC, library, binaries and integration tests, 190 passed and 4 ignored; Clippy with `-D warnings` on 1.98.1 and 1.100.1; the distribution suite.
     - The [networking guide](networking.md#standalone-server-tickets) now says 16 to 4,096 bytes. README makes no length claim and is unaffected. The FIFO swap in item 300 stays recorded: refusing it at open needs a non-blocking open flag from `libc`, and the race cannot be tested.
+
+306. **Networking: the native WebSocket client waits for its socket, not for 2 ms; backpressure failures name both ends' buffers** (Peter, hub #3266, ruling 2, from item 299's two macOS failures).
+    - The change: when a read would block, the client worker no longer always sleeps 2 ms. A backlogged worker waits until the socket is readable or writable (`ws_adapter::wait_for_socket`, a `poll`, or `WSAPoll` on Windows), so it refills the socket as soon as the kernel frees space and still reads the server. An idle worker waits only to read, at most `WS_CLIENT_IDLE_WAIT` (2 ms), so a newly queued frame waits no longer than before. Frames queued while it read are sent without waiting. A wait the platform refuses falls back to the 2 ms sleep, so the worker never spins. Backpressure, shedding, ordering, reconnect and close are unchanged.
+    - Dependency: `rustix` 1.1.6 (features `std`, `event`), already in the lock through `async-io`, gives a safe `poll`, since `engine_net` forbids `unsafe`. `Cargo.lock` gains one line, `engine_net`'s edge to it, and no package. It builds only for native targets.
+    - Measured on Linux, 259 × 60 KiB to the slow server in `fallback_client_pushes_back_on_a_slow_server_without_disconnecting`, three runs each:
+        - Old sleep: 29 to 48 ms with default buffers, and 502 to 505 ms with the client's `SO_SNDBUF` capped at 16 KiB as macOS caps it. That is about one message per sleep.
+        - New wait: 10 to 12 ms with default buffers, and 88 to 254 ms with the 16 KiB cap.
+        - These numbers come from a temporary probe that was not committed. The spread is too wide for an honest timing assertion in CI, so no test asserts throughput.
+    - Tests:
+        - `a_backlogged_client_waits_for_room_to_write_not_for_a_fixed_time` fills a non-blocking socket. It checks that a 100 ms wait blocks for at least 50 ms (no spin), and that a 30 s wait wakes once the server drains, after which the socket takes a write.
+        - `a_waiting_client_wakes_to_read_whether_backlogged_or_idle` checks that a backlogged wait and an idle one both wake when the server sends, and that writability alone does not wake an idle wait.
+        - Controls: making the wait a plain sleep fails both tests by waiting out the 30 s bound. A writable-only backlogged wait fails the read test.
+    - Diagnostics (test-only): the slow-server and stalled-server tests now report the send and receive buffer sizes `getsockopt` gives on both sockets, sampled while stalled and at failure, together with the elapsed time and the bytes delivered.
+        - On Linux, forced to fail, each socket reports a 4 MiB send buffer, which `TCP_NOTSENT_LOWAT` leaves uncapped. The client's receive buffer is 128 KiB. The server's receive buffer was 150 KB while stalled and 390 to 706 KB at failure. The stall test delivered 262 stale states (314,400 bytes).
+        - The macOS numbers arrive with the next macOS CI run.
+    - Not changed, per the ruling: `SO_RCVBUF` on accepted sockets, the 400-state bound and `SO_SNDBUF`. The stall test may still fail on macOS. The buffer ruling waits for its numbers.
+    - Limits:
+        - Nothing is claimed fixed on macOS until its CI runs there.
+        - The macOS target is not compiled locally.
+        - The Windows target passes Clippy for `engine_net` without QUIC.
+    - Gates: formatting; `engine_net` with QUIC, 192 passed and 4 ignored; without QUIC, 130 passed; Clippy with `-D warnings` on 1.98.1 and 1.100.1, for wasm32 and for `x86_64-pc-windows-msvc`; workspace Clippy with `net,debug,steam`.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

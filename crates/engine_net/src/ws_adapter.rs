@@ -457,6 +457,37 @@ pub(crate) fn bound_unsent_bytes(stream: &std::net::TcpStream) -> std::io::Resul
     }
 }
 
+/// The longest the native WebSocket client waits for its socket before it looks at its queue
+/// again: a frame queued meanwhile, or a disconnect, waits no longer than this.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const WS_CLIENT_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Blocks until `stream` is readable, or also writable when `writable` is set, or `timeout`
+/// passes. A backlogged client waits for both, so it refills the socket as soon as the kernel
+/// frees space instead of after a fixed sleep, and still reads the server meanwhile. Errors and
+/// hang-ups wake it too; the next read reports them. A wait the platform refuses sleeps for
+/// `timeout` instead, so the caller can never spin.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn wait_for_socket(
+    stream: &std::net::TcpStream,
+    writable: bool,
+    timeout: std::time::Duration,
+) {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let flags = if writable {
+        PollFlags::IN | PollFlags::OUT
+    } else {
+        PollFlags::IN
+    };
+    let mut fds = [PollFd::new(stream, flags)];
+    let waited = Timespec::try_from(timeout)
+        .ok()
+        .map(|limit| poll(&mut fds, Some(&limit)));
+    if !matches!(waited, Some(Ok(_))) {
+        std::thread::sleep(timeout);
+    }
+}
+
 /// How long a closed socket may take to flush its close frame.
 #[cfg(not(target_family = "wasm"))]
 const WS_CLOSE_LINGER: std::time::Duration = std::time::Duration::from_secs(1);
@@ -1216,6 +1247,107 @@ mod tests {
         assert_eq!(client.stats().packets_received, 1);
         client.disconnect(PeerId(1), "done");
         server.join().unwrap();
+    }
+
+    /// A connected loopback pair whose first socket, like the native client's, is non-blocking
+    /// with its unsent bytes bounded.
+    fn socket_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        let _ = bound_unsent_bytes(&client);
+        (client, server)
+    }
+
+    /// Writes to the non-blocking `client` until the kernel takes no more, as when the server
+    /// stops reading. Returns the bytes written.
+    fn fill_until_blocked(client: &mut std::net::TcpStream) -> u64 {
+        use std::io::Write;
+        let chunk = vec![7u8; 64 * 1024];
+        let mut written = 0u64;
+        loop {
+            assert!(written < 1 << 30, "the socket never pushed back");
+            match client.write(&chunk) {
+                Ok(n) => written += u64::try_from(n).unwrap(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return written,
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    /// The client's wait replaces a fixed 2 ms sleep. With nothing to read and no room to write
+    /// it blocks for its bound rather than spinning; it wakes as soon as the server drains the
+    /// socket, long before a bound that a fixed sleep would always serve in full.
+    #[test]
+    fn a_backlogged_client_waits_for_room_to_write_not_for_a_fixed_time() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let (mut client, mut server) = socket_pair();
+        let written = fill_until_blocked(&mut client);
+
+        let started = Instant::now();
+        wait_for_socket(&client, true, Duration::from_millis(100));
+        let blocked = started.elapsed();
+        assert!(blocked >= Duration::from_millis(50), "spun: {blocked:?}");
+
+        let drain = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut read = 0u64;
+            while read < written {
+                read += u64::try_from(server.read(&mut buf).unwrap()).unwrap();
+            }
+            server
+        });
+        let started = Instant::now();
+        wait_for_socket(&client, true, Duration::from_secs(30));
+        let woke = started.elapsed();
+        assert!(
+            woke < Duration::from_secs(10),
+            "waited out the bound: {woke:?}"
+        );
+        assert!(client.write(&[1]).is_ok(), "woke without room to write");
+        drop(drain.join().unwrap());
+    }
+
+    /// Reads never starve: a client waiting for room to write wakes when the server sends, and
+    /// an idle client, which waits only to read, wakes for that too.
+    #[test]
+    fn a_waiting_client_wakes_to_read_whether_backlogged_or_idle() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+        for backlogged in [true, false] {
+            let (mut client, mut server) = socket_pair();
+            if backlogged {
+                fill_until_blocked(&mut client);
+            } else {
+                // Idle: room to write, nothing to read. Writability alone must not wake it.
+                let started = Instant::now();
+                wait_for_socket(&client, false, Duration::from_millis(100));
+                let blocked = started.elapsed();
+                assert!(blocked >= Duration::from_millis(50), "spun: {blocked:?}");
+            }
+            let send = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                server.write_all(b"state").unwrap();
+                server
+            });
+            let started = Instant::now();
+            wait_for_socket(&client, backlogged, Duration::from_secs(30));
+            let woke = started.elapsed();
+            assert!(
+                woke < Duration::from_secs(10),
+                "backlogged {backlogged}: waited out the bound: {woke:?}"
+            );
+            let mut buf = [0u8; 5];
+            assert_eq!(
+                client.peek(&mut buf).unwrap(),
+                5,
+                "woke with nothing to read"
+            );
+            drop(send.join().unwrap());
+        }
     }
 
     /// Both ends' kernel buffers on the one fallback connection, as `getsockopt` reports them,
