@@ -1,4 +1,7 @@
-use engine_save::{LoadOutcome, Migrations, SaveArchive, SaveError, SaveSlot, SlotCopies};
+use engine_save::{
+    Generation, LoadOutcome, Migrations, SaveArchive, SaveError, SaveSlot, SlotCopies,
+    StorageBackend,
+};
 use serde_json::json;
 const GOLDEN: &[u8] = include_bytes!("fixtures/town-v1.sav");
 #[test]
@@ -42,11 +45,17 @@ fn golden_bytes_and_replay_digest_survive_restore_and_migration() {
     assert_eq!(migrations.load(&bytes).unwrap(), migrated);
     assert!(matches!(
         Migrations::new("town.demo", 1).load(&bytes),
-        Err(SaveError::FutureSchema { .. })
+        Err(SaveError::FutureSchema {
+            generation: None,
+            ..
+        })
     ));
     assert!(matches!(
         Migrations::new("other", 1).load(GOLDEN),
-        Err(SaveError::WrongGame { .. })
+        Err(SaveError::WrongGame {
+            generation: None,
+            ..
+        })
     ));
 }
 #[test]
@@ -83,4 +92,89 @@ fn rejects_truncation_corruption_and_wide_lengths_before_allocation() {
     for id in ["../slot", "Hero", "slot/file", "", "é"] {
         assert!(SaveSlot::new(id).is_err());
     }
+}
+
+// A refusal must happen before any backend I/O, including on Wasm.
+struct NoWrites;
+impl StorageBackend for NoWrites {
+    async fn list(&self) -> Result<Vec<SaveSlot>, SaveError> {
+        unreachable!()
+    }
+    async fn read(&self, _: &SaveSlot) -> Result<SlotCopies, SaveError> {
+        unreachable!()
+    }
+    async fn commit(
+        &self,
+        _: &SaveSlot,
+        _: &SlotCopies,
+        _: &[u8],
+        _: bool,
+    ) -> Result<(), SaveError> {
+        panic!("refused save reached commit")
+    }
+}
+
+fn check_refusal(generation: Generation, game: &str, schema: u32) {
+    use std::task::{Context, Poll, Waker};
+    let slot = SaveSlot::new("town").unwrap();
+    let incoming = SaveArchive::decode(GOLDEN).unwrap();
+    let mut incompatible = incoming.clone();
+    incompatible.header.game_id = game.into();
+    incompatible.header.schema_version = schema;
+    let mut copies = SlotCopies {
+        primary: Some(GOLDEN.to_vec()),
+        backup: Some(GOLDEN.to_vec()),
+        ..Default::default()
+    };
+    let blocked = Some(incompatible.encode().unwrap());
+    match generation {
+        Generation::Primary => copies.primary = blocked,
+        Generation::Backup => copies.backup = blocked,
+    }
+    let mut save = std::pin::pin!(NoWrites.save(&slot, &copies, &incoming));
+    let Poll::Ready(Err(error)) = save.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("expected refusal before commit")
+    };
+    let message = error.to_string().to_ascii_lowercase();
+    let name = match generation {
+        Generation::Primary => "primary",
+        Generation::Backup => "backup",
+    };
+    assert!(message.contains(name), "{error}");
+    let source = match error {
+        SaveError::WrongGame {
+            generation,
+            expected,
+            found,
+        } if game != "town.demo" => {
+            assert_eq!(expected, "town.demo");
+            assert_eq!(found, game);
+            generation
+        }
+        SaveError::FutureSchema {
+            generation,
+            found,
+            supported: 1,
+        } if schema > 1 && found == schema => generation,
+        other => panic!("unexpected refusal: {other:?}"),
+    };
+    assert_eq!(source, Some(generation));
+}
+
+#[test]
+fn wrong_game_names_primary() {
+    check_refusal(Generation::Primary, "other", 1);
+}
+#[test]
+fn wrong_game_names_backup() {
+    check_refusal(Generation::Backup, "other", 1);
+}
+#[test]
+fn future_schema_names_primary() {
+    check_refusal(Generation::Primary, "town.demo", 2);
+}
+#[test]
+fn future_schema_names_backup() {
+    check_refusal(Generation::Backup, "town.demo", 2);
 }

@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Save slots
+
+- `SaveError::WrongGame` and `SaveError::FutureSchema` now include `generation: Option<Generation>`. `StorageBackend::save` reports `Some(Generation::Primary)` or `Some(Generation::Backup)` for the copy that blocked the write. Loads and standalone archive checks use `None`. Rust callers constructing either error must supply the field. Patterns can bind it or use `..`.
+
 ### Sound loops
 
 - Hosted `sound_loop` accepts `reload` for a clean draft without an open Studio tab or owned recovery copy. Rust hosts can use `EmbeddedHost::pump_with` to supply tab state. Studio logs a save and a reload in the same pump in commit order. `PumpReport` literals need both `loop_saves` and `loop_reloads`, or `..Default::default()`. The existing `DiscardError` name remains available as an alias for `LoopDraftError`.
