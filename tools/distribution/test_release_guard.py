@@ -1,0 +1,157 @@
+"""Exercise the tag job without a token, a release or a network connection."""
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import bundle
+
+TAG = "v1.2.3-preview.2"
+NOTES = "Update the starter.\n"
+TITLE = "Patina 1.2.3-preview.2"
+
+
+class WorkflowTests(unittest.TestCase):
+    def test_workflow_stops_at_the_draft(self):
+        workflow = (bundle.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--draft=false", workflow)
+        self.assertNotIn("gh release ", workflow)
+        self.assertIn("python tools/distribution/release_guard.py", workflow)
+        self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", workflow)
+
+
+class DraftTests(unittest.TestCase):
+    def setUp(self):
+        import release_guard
+        self.guard = release_guard
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.files = {}
+        for platform, ext in (("linux-x86_64", "tar.gz"), ("windows-x86_64", "zip"),
+                              ("macos-aarch64", "tar.gz")):
+            directory = self.root / ("patina-" + platform)
+            directory.mkdir()
+            archive = directory / f"patina-1.2.3-preview.2-{platform}.{ext}"
+            archive.write_bytes(platform.encode())
+            sidecar = directory / (archive.name + ".sha256")
+            sidecar.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+            self.files.update({archive.name: archive, sidecar.name: sidecar})
+
+        self.releases = [{"id": 17, "tag_name": TAG, "draft": True, "prerelease": False,
+                          "name": "Stale title", "body": "Stale notes"}]
+        self.assets = []
+        self.writes = []
+        self.after_upload = lambda: None
+        mock = patch("release_guard.subprocess.run", side_effect=self.gh)
+        self.addCleanup(mock.stop)
+        self.run_gh = mock.start()
+
+    def gh(self, args, **kwargs):
+        """Model paginated reads, metadata writes and a tag-scoped upload."""
+        self.assertEqual(args[0], "gh")
+        if args[1:3] == ["release", "upload"]:
+            self.assertEqual(args[3], TAG)
+            self.writes.append("upload")
+            for filename in args[4:]:
+                if filename == "--clobber":
+                    continue
+                path = Path(filename)
+                self.assets = [a for a in self.assets if a["name"] != path.name]
+                self.assets.append({"name": path.name, "state": "uploaded", "size": path.stat().st_size,
+                                    "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()})
+            self.after_upload()
+            return subprocess.CompletedProcess(args, 0)
+        self.assertEqual(args[1], "api")
+        if "--method" in args:
+            method = args[args.index("--method") + 1]
+            self.writes.append(method)
+            fields = json.loads(kwargs["input"])
+            if method == "POST":
+                self.assertEqual(self.releases, [])
+                self.assertIs(fields["draft"], True)
+                self.releases.append({"id": 17, **fields})
+            else:
+                self.assertEqual(method, "PATCH")
+                self.assertTrue(any(a.endswith("/releases/17") for a in args))
+                self.assertNotIn("draft", fields)
+                self.releases[0].update(fields)
+            reply = self.releases[0]
+        else:
+            self.assertIn("--paginate", args)
+            self.assertIn("--slurp", args)
+            assets = any("/releases/17/assets" in a for a in args)
+            reply = [[], self.assets if assets else self.releases]
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply))
+
+    def prepare(self):
+        self.guard.prepare_draft(TAG, NOTES, self.root)
+
+    def test_new_release_is_draft_and_retry_refreshes_partial_draft(self):
+        self.releases.clear()
+        self.prepare()
+        self.assertEqual(self.writes, ["POST", "upload"])
+        self.assets.pop()
+        self.releases[0].update(name="Old", body="Outdated", prerelease=False)
+        self.prepare()
+        self.assertEqual(self.writes[-2:], ["PATCH", "upload"])
+        self.assertEqual(self.releases, [{"id": 17, "tag_name": TAG, "draft": True,
+                                        "prerelease": True, "name": TITLE, "body": NOTES}])
+        self.assertCountEqual([a["name"] for a in self.assets], self.files)
+
+    def test_published_collision_or_ambiguous_tag_never_writes(self):
+        self.releases[0]["draft"] = False
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.releases[0]["draft"] = True
+        self.releases.append(dict(self.releases[0], id=18))
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.assertEqual(self.writes, [])
+
+    def test_extra_or_wrong_version_asset_blocks_retry_before_changes(self):
+        for name in ("loose-helper", "patina-1.2.3-preview.1-windows-x86_64.zip"):
+            self.assets = [{"name": name}]
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.prepare()
+        self.assertEqual(self.writes, [])
+
+    def test_bad_checksum_or_missing_local_sidecar_stops_before_lookup(self):
+        sidecar = next(p for p in self.files.values() if p.suffix == ".sha256")
+        sidecar.write_text(sidecar.read_text().replace("patina-", "other-"))
+        with self.assertRaises(ValueError):
+            self.prepare()
+        sidecar.unlink()
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.run_gh.assert_not_called()
+
+    def test_post_upload_rereads_draft_metadata_and_complete_inventory(self):
+        for label, change in (
+            ("extra", lambda: self.assets.append({"name": "extra"})),
+            ("duplicate", lambda: self.assets.append(self.assets[0])),
+            ("missing sidecar", lambda: self.assets.remove(next(a for a in self.assets
+                                                              if a["name"].endswith(".sha256")))),
+            ("wrong version", lambda: self.assets[0].update(name="patina-0.1.0-linux-x86_64.tar.gz")),
+            ("wrong bytes", lambda: self.assets[0].update(digest="sha256:wrong")),
+            ("incomplete", lambda: self.assets[0].update(state="starter")),
+            ("title", lambda: self.releases[0].update(name="Stale")),
+            ("body", lambda: self.releases[0].update(body="Stale")),
+            ("published", lambda: self.releases[0].update(draft=False)),
+            ("replaced", lambda: self.releases[0].update(id=18)),
+        ):
+            self.assets.clear()
+            self.releases[0].update(draft=True, id=17)
+            self.after_upload = change
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                self.prepare()
+
+    def test_failed_lookup_does_not_trigger_creation(self):
+        self.run_gh.side_effect = subprocess.CalledProcessError(1, ["gh", "api"])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.prepare()
+        self.assertEqual(self.run_gh.call_count, 1)
