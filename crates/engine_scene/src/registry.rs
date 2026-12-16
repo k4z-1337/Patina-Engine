@@ -58,6 +58,10 @@ pub enum SceneSdkError {
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(String),
+    /// A saved map or one of the files owned by its Files action needs attention.
+    #[cfg(all(feature = "project-files", not(target_family = "wasm")))]
+    #[error(transparent)]
+    MapFile(Box<crate::file_ops::maps::MapFileIssue>),
     /// A new, sample or imported map would be written where a file or folder already is.
     /// Nothing was written; its stable code is [`Self::MAP_TARGET_EXISTS`].
     #[error("`{path}` already exists. Choose another name; nothing was written.")]

@@ -479,6 +479,11 @@ mod validate;
 #[path = "cases/file_ops.rs"]
 mod file_ops;
 
+#[path = "cases/create_map.rs"]
+mod create_map;
+#[path = "cases/host_create_map.rs"]
+mod host_create_map;
+
 #[path = "cases/export_apply.rs"]
 mod export_apply;
 #[path = "cases/export_components.rs"]

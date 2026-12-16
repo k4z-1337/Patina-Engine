@@ -38,6 +38,9 @@ use crate::{
 };
 use serde_json::Value;
 
+#[cfg(not(target_family = "wasm"))]
+pub mod maps;
+
 /// Largest map or prefab file a script rename reads to re-point its references, in bytes: the
 /// size MCP opens a scene at, and the size prefabs are loaded at. A policy limit; a larger file
 /// refuses the rename ([`MAP_UNREADABLE`], [`PREFAB_UNREADABLE`]).
@@ -89,6 +92,10 @@ pub trait ProjectFileHost {
     fn files_mut(&mut self) -> &mut ProjectExplorerState;
     /// Project-relative path of the open map, which cannot be trashed.
     fn active_map(&self) -> String;
+    /// A map whose history the host retains outside its open tabs.
+    fn retained_map(&self) -> Option<String> {
+        None
+    }
     /// Unsaved edits that Undo File Action cannot restore, even without a tab.
     fn trash_would_lose_edits(&self, _rel: &str) -> bool {
         false
@@ -1457,6 +1464,8 @@ pub fn trash<H: ProjectFileHost + ?Sized>(host: &mut H, rel: &str) -> Result<(),
 /// What Undo File Action would undo next, for a dry run.
 pub fn describe_undo(files: &ProjectExplorerState) -> Option<String> {
     files.file_undo_stack.last().map(|record| match record {
+        #[cfg(not(target_family = "wasm"))]
+        FileUndoRecord::CreatedMap { rel_path, .. } => format!("Undo create `{rel_path}`"),
         FileUndoRecord::Created { rel_path, .. } => format!("Undo create `{rel_path}`"),
         FileUndoRecord::RenamedOrMoved {
             old_rel, new_rel, ..
@@ -1470,6 +1479,8 @@ pub fn describe_undo(files: &ProjectExplorerState) -> Option<String> {
 /// Undo the most recent file operation. A refused undo keeps its record, so it can be tried
 /// again once the conflict is resolved. Returns a summary, or `None` with nothing to undo.
 pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>, SceneSdkError> {
+    #[cfg(not(target_family = "wasm"))]
+    maps::check_undo(host).inspect_err(|e| host.refused(e.to_string()))?;
     let kind = match host.files().file_undo_stack.last() {
         Some(FileUndoRecord::Trashed { entry, .. }) => entry.kind,
         Some(FileUndoRecord::RenamedOrMoved { new_rel, .. }) => host
@@ -1491,6 +1502,17 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
         return Ok(None);
     };
     match record {
+        #[cfg(not(target_family = "wasm"))]
+        FileUndoRecord::CreatedMap { rel_path, files } => {
+            if let Err(error) = maps::undo(host, &files) {
+                host.refused(error.to_string());
+                host.files_mut()
+                    .file_undo_stack
+                    .push(FileUndoRecord::CreatedMap { rel_path, files });
+                return Err(error);
+            }
+            Ok(Some(format!("Undo create `{rel_path}`")))
+        }
         FileUndoRecord::Created {
             rel_path,
             wrote_disk,
@@ -2075,6 +2097,88 @@ mod tests {
             banners: Vec::new(),
         };
         (dir, root, host)
+    }
+
+    #[test]
+    fn created_map_duplicate_companion_is_a_bad_argument_inside_the_project() {
+        let (_dir, root, mut host) = project_with_map(&map_text());
+        let map = "scenes/cabin.scene.json";
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let scripts = [(OLD, "starter"), ("behaviors/A.pscript", "starter")];
+        for dry in [true, false] {
+            let error = maps::create(&mut host, map, &doc, &scripts, dry).unwrap_err();
+            let SceneSdkError::MapFile(issue) = error else {
+                panic!("{error}")
+            };
+            assert_eq!(issue.code, "invalid_arguments");
+            assert_eq!(issue.path, scripts[1].0);
+            assert_eq!(issue.expected, "a unique companion path");
+            assert!(!root.join(map).exists());
+            assert!(!root.join(OLD).exists());
+            assert!(describe_undo(host.files()).is_none());
+        }
+    }
+
+    #[test]
+    fn created_map_undo_refuses_to_break_a_second_maps_script_references() {
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let (_dir, root, mut host) = project_with_map(&doc.to_json_pretty().unwrap());
+        let map = "scenes/cabin.scene.json";
+        maps::create(&mut host, map, &doc, &[(OLD, "starter")], false).unwrap();
+        std::fs::write(root.join("scenes/a.scene.json"), map_text()).unwrap();
+        assert!(maps::check_undo(&mut host).is_err());
+        assert!(undo(&mut host).is_err());
+        assert!(root.join(map).is_file());
+        assert_eq!(std::fs::read_to_string(root.join(OLD)).unwrap(), "starter");
+        assert!(describe_undo(host.files()).is_some());
+    }
+
+    #[test]
+    fn created_map_undo_keeps_shared_scripts_and_protects_recovery() {
+        let (_dir, root, mut host) = project_with_map(&map_text());
+        let map = "scenes/cabin.scene.json";
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let scripts = [("shared.pscript", "shared"), ("new.pscript", "new")];
+        std::fs::write(root.join("shared.pscript"), "shared").unwrap();
+        maps::create(&mut host, map, &doc, &scripts, true).unwrap();
+        assert!(!root.join(map).exists());
+        assert!(!root.join("new.pscript").exists());
+        assert!(describe_undo(host.files()).is_none());
+        maps::create(&mut host, map, &doc, &scripts, false).unwrap();
+        let recovery = crate::document::autosave_path_for(&root.join("new.pscript"));
+        std::fs::write(&recovery, "my edits").unwrap();
+        assert!(maps::check_undo(&mut host).is_err());
+        assert!(undo(&mut host).is_err());
+        assert!(root.join(map).is_file());
+        assert!(root.join("new.pscript").is_file());
+        assert_eq!(std::fs::read_to_string(&recovery).unwrap(), "my edits");
+        std::fs::remove_file(recovery).unwrap();
+        maps::check_undo(&mut host).unwrap();
+        assert!(undo(&mut host).unwrap().is_some());
+        assert!(!root.join(map).exists());
+        assert!(!root.join("new.pscript").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("shared.pscript")).unwrap(),
+            "shared"
+        );
+        assert!(describe_undo(host.files()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_map_respects_a_tab_open_through_a_link_even_after_disk_deletion() {
+        let (_dir, root, mut host) = project_with_map(&map_text());
+        let map = "scenes/cabin.scene.json";
+        let doc = SceneDocument::new_template("Cabin", 32);
+        maps::create(&mut host, map, &doc, &[], false).unwrap();
+        std::os::unix::fs::symlink("cabin.scene.json", root.join("scenes/open.scene.json"))
+            .unwrap();
+        assert!(maps::check_undo(&mut host).is_err());
+        assert!(undo(&mut host).is_err());
+        assert!(root.join(map).is_file());
+        std::fs::remove_file(root.join(map)).unwrap();
+        assert!(maps::create(&mut host, map, &doc, &[], false).is_err());
+        assert!(!root.join(map).exists());
     }
 
     /// Runs `read` until `change` has had `tries` chances to act between a map's check and its

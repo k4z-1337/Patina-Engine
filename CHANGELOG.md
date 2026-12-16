@@ -4,6 +4,11 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Map creation
+
+- MCP writers can create a blank map, use one of Studio's eight templates or import an LDtk level with `project_file_edit`. A reader can preview the destination. These actions leave the current map open and share Studio's file undo. Existing project formats are unchanged.
+- Rust hosts with `project-files` enabled should handle `FileUndoRecord::CreatedMap` and `SceneSdkError::MapFile` in exhaustive matches on non-Wasm targets (`#[cfg(not(target_family = "wasm"))]`). Delegate undo to `file_ops::undo`. Hosts keeping a separate return history can implement `ProjectFileHost::retained_map`. Existing Studio builder and template imports still work.
+
 ### Rendering
 
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).

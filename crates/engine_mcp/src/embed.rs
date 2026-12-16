@@ -675,6 +675,7 @@ pub fn lease_file_impact(
                 }
             }
             FileUndoRecord::Trashed { entry, .. } => affects(&entry.rel_path).then_some(true),
+            FileUndoRecord::CreatedMap { rel_path, .. } => affects(rel_path).then_some(true),
             FileUndoRecord::Created { .. } => None,
         };
     };
