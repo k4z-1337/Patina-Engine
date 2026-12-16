@@ -293,8 +293,8 @@ impl Session {
         };
         if !dry_run {
             self.retries.clear();
-            self.playtest = Default::default();
-            self.ai = Default::default();
+            self.playtest.clear();
+            self.ai.clear();
             self.debugger = Default::default();
             self.play_pair = Default::default();
             self.file_warnings.clear();
@@ -311,6 +311,8 @@ impl Session {
             result["origin"] = json!(next.origin.to_string());
             result["recovery"] = self.recovery();
         }
+        let field = if dry_run { "would_reset" } else { "reset" };
+        result[field] = json!(["debugger", "playtest", "ai"]);
         Ok(result)
     }
 
@@ -332,7 +334,9 @@ impl Session {
                 opened: paths.opened,
                 path: paths.path,
                 doc,
-                history: UndoStack::new(),
+                // Give the second map its own origin. As for a new Studio tab,
+                // the checked rebind below still guards revision exhaustion.
+                history: UndoStack::new().continuing(),
                 baseline,
             }))
         };

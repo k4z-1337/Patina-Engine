@@ -65,6 +65,11 @@ fn range(tick: u32, max: u32) -> Result<(), Value> {
     Ok(())
 }
 impl Captures {
+    /// Discard the previous map's captures without reusing their run IDs.
+    pub(crate) fn clear(&mut self) {
+        self.runs.clear();
+    }
+
     pub fn run(
         &mut self,
         doc: &SceneDocument,

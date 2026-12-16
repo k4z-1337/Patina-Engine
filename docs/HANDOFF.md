@@ -10471,3 +10471,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-postmerge-nits` (unmerged, based on ab06a80)
+
+A preview of a different map requires a sole attached agent and lists `would_reset`. A committed switch reports `reset` for the debugger, playtest and AI, retires old capture IDs and preserves distinct headless history origins on return. Wait for the open reply before sending further requests. The host still stamps frames when it reads them, so a pipelined read or lease request can apply to the new map. No wire change.
+
+Local checks passed for 24 targeted MCP stdio tests, the registered-component acceptance test, formatting and strict all-target Clippy for `engine_mcp`.

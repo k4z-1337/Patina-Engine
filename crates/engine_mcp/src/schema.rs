@@ -99,7 +99,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "project_file_edit",
         "scene",
-        "document.open returns the target scene, changed, dry_run, dirty and decimal revision. Preview keeps the current revision. After a switch read session_info for recovery, lease and the new revision. Reopening the same map changes nothing.",
+        "document.open returns the target scene, changed, dry_run, dirty and decimal revision. Preview keeps the current revision. For a different map, would_reset (preview) or reset (switch) lists debugger, playtest and AI state cleared on switch. A committed open reports the history origin as a decimal string. After a switch read session_info for recovery, lease and the new revision. Reopening the same map changes nothing.",
     ),
     (
         "net_preset",
@@ -285,7 +285,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Preview as a reader. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
+        "Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
     ),
     (
         "project_upgrade",
