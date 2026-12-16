@@ -44,6 +44,7 @@ impl ArchiveTransaction {
                     let candidate = SaveArchive::decode(&bytes)?;
                     if candidate.header.game_id != before.header.game_id {
                         return Err(SaveError::WrongGame {
+                            generation: None,
                             expected: before.header.game_id.clone(),
                             found: candidate.header.game_id,
                         });

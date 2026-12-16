@@ -124,12 +124,14 @@ pub trait StorageBackend {
             };
             if old.game_id != archive.header.game_id {
                 return Err(SaveError::WrongGame {
+                    generation: Some(generation),
                     expected: archive.header.game_id.clone(),
                     found: old.game_id,
                 });
             }
             if old.schema_version > archive.header.schema_version {
                 return Err(SaveError::FutureSchema {
+                    generation: Some(generation),
                     found: old.schema_version,
                     supported: archive.header.schema_version,
                 });

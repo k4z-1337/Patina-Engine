@@ -10,6 +10,9 @@ fn actual_stdio_validates_imports_previews_and_undoes_a_progress_archive() {
     let mut imported = SaveArchive::decode(original).unwrap();
     imported.world.ticks += 30;
     fs::write(root.join("import.sav"), imported.encode().unwrap()).unwrap();
+    let mut other = imported.clone();
+    other.header.game_id = "other".into();
+    fs::write(root.join("other.sav"), other.encode().unwrap()).unwrap();
     initial()
         .save_to_path(&root.join("map.scene.json"))
         .unwrap();
@@ -25,6 +28,11 @@ fn actual_stdio_validates_imports_previews_and_undoes_a_progress_archive() {
         c.call("save_archive_read", json!({}), true)["archive"]["state_digest"].clone();
     let mut args = json!({"expected_revision":"0","label":"Use town save","dry_run":true,"edits":[{"op":"save.label.set","value":"ignored"},{"op":"save.import","file":"invalid.sav"}]});
     c.call("save_archive_edit", args.clone(), false);
+    // A standalone archive import has no primary or backup generation.
+    args["edits"][1]["file"] = json!("other.sav");
+    let error = c.call("save_archive_edit", args.clone(), false);
+    assert_eq!(error["code"], "archive_error");
+    assert_eq!(error["message"], "expected game town.demo, found other");
     assert_eq!(
         c.call("save_archive_read", json!({}), true)["revision"],
         "0"

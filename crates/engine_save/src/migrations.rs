@@ -29,12 +29,14 @@ impl Migrations {
         let mut archive = SaveArchive::decode(bytes)?;
         if archive.header.game_id != self.game_id {
             return Err(SaveError::WrongGame {
+                generation: None,
                 expected: self.game_id.clone(),
                 found: archive.header.game_id,
             });
         }
         if archive.header.schema_version > self.version {
             return Err(SaveError::FutureSchema {
+                generation: None,
                 found: archive.header.schema_version,
                 supported: self.version,
             });

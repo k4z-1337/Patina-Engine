@@ -58,6 +58,46 @@ fn portable_file_import_export_and_inspection_match_the_golden_archive() {
 }
 
 #[test]
+fn import_names_the_generation_that_blocked_the_write() {
+    use engine_save::SaveArchive;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("import.sav");
+    let primary = dir.path().join("slot-town.sav");
+    let backup = dir.path().join("slot-town.bak");
+    let golden = include_bytes!("fixtures/town-v1.sav");
+    fs::write(&input, golden).unwrap();
+    let mut other = SaveArchive::decode(golden).unwrap();
+    let mut newer = other.clone();
+    other.header.game_id = "other".into();
+    newer.header.schema_version = 2;
+    for (archive, reason) in [(other, "WrongGame"), (newer, "FutureSchema")] {
+        let blocked = archive.encode().unwrap();
+        for (generation, first, second) in [
+            ("Primary", blocked.as_slice(), &golden[..]),
+            ("Backup", &golden[..], blocked.as_slice()),
+        ] {
+            fs::write(&primary, first).unwrap();
+            fs::write(&backup, second).unwrap();
+            let result = Command::new(env!("CARGO_BIN_EXE_patina-save"))
+                .arg("import")
+                .arg(dir.path())
+                .arg("town")
+                .arg(&input)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert_eq!(fs::read(&primary).unwrap(), first);
+            assert_eq!(fs::read(&backup).unwrap(), second);
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                error.contains(reason) && error.contains(generation),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn older_import_cannot_hide_the_only_recoverable_newer_save() {
     use engine_save::{
         LoadOutcome, Migrations, NativeSlots, SaveArchive, SaveError, SaveSlot, StorageBackend,
@@ -81,6 +121,7 @@ fn older_import_cannot_hide_the_only_recoverable_newer_save() {
         assert!(matches!(
             before.load(&Migrations::new("town.demo", 1)),
             Err(SaveError::FutureSchema {
+                generation: None,
                 found: 2,
                 supported: 1
             })
@@ -113,7 +154,7 @@ fn older_import_cannot_hide_the_only_recoverable_newer_save() {
 
 #[test]
 fn rotation_cannot_overwrite_an_incompatible_backup_in_an_existing_slot() {
-    use engine_save::{NativeSlots, SaveArchive, SaveError, SaveSlot, StorageBackend};
+    use engine_save::{Generation, NativeSlots, SaveArchive, SaveError, SaveSlot, StorageBackend};
     let dir = tempfile::tempdir().unwrap();
     let store = NativeSlots::open(dir.path()).unwrap();
     let slot = SaveSlot::new("town").unwrap();
@@ -135,6 +176,7 @@ fn rotation_cannot_overwrite_an_incompatible_backup_in_an_existing_slot() {
     assert!(matches!(
         replace(&newer.encode().unwrap()),
         Err(SaveError::FutureSchema {
+            generation: Some(Generation::Backup),
             found: 2,
             supported: 1
         })
@@ -143,7 +185,9 @@ fn rotation_cannot_overwrite_an_incompatible_backup_in_an_existing_slot() {
     other.header.game_id = "other".into();
     assert!(matches!(
         replace(&other.encode().unwrap()),
-        Err(SaveError::WrongGame { expected, found }) if expected == "town.demo" && found == "other"
+        Err(SaveError::WrongGame {
+            generation: Some(Generation::Backup), expected, found
+        }) if expected == "town.demo" && found == "other"
     ));
     let mut future = golden.to_vec();
     future[8..12].copy_from_slice(&2_u32.to_le_bytes());
@@ -155,8 +199,15 @@ fn rotation_cannot_overwrite_an_incompatible_backup_in_an_existing_slot() {
     // A broken backup can still be replaced with a complete primary.
     replace(&golden[..20]).unwrap();
     let after = pollster::block_on(store.read(&slot)).unwrap();
-    assert_eq!(after.primary.unwrap(), next.encode().unwrap());
-    assert_eq!(after.backup.unwrap(), golden);
+    assert_eq!(after.primary, Some(next.encode().unwrap()));
+    assert_eq!(after.backup.as_deref(), Some(golden.as_slice()));
+
+    // With two compatible copies the next write rotates the intact primary.
+    next.world.ticks += 1;
+    pollster::block_on(store.save(&slot, &after, &next)).unwrap();
+    let rotated = pollster::block_on(store.read(&slot)).unwrap();
+    assert_eq!(rotated.primary.unwrap(), next.encode().unwrap());
+    assert_eq!(rotated.backup, after.primary);
 }
 
 #[test]

@@ -23,6 +23,14 @@ pub use web::IndexedDbSlots;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
+fn generation_prefix(generation: Option<Generation>) -> &'static str {
+    match generation {
+        Some(Generation::Primary) => "primary generation: ",
+        Some(Generation::Backup) => "backup generation: ",
+        None => "",
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum SaveError {
     #[error(
@@ -35,14 +43,27 @@ pub enum SaveError {
     Checksum,
     #[error("unsupported save format version {0}")]
     UnsupportedFormat(u32),
-    #[error("progress schema {found} is newer than supported schema {supported}")]
-    FutureSchema { found: u32, supported: u32 },
+    #[error(
+        "{}progress schema {found} is newer than supported schema {supported}",
+        generation_prefix(*.generation)
+    )]
+    FutureSchema {
+        /// The copy blocking a slot write. Absent for archive validation and loads.
+        generation: Option<Generation>,
+        found: u32,
+        supported: u32,
+    },
     #[error("no migration from schema {0} to its successor")]
     MissingMigration(u32),
     #[error("migration from schema {from} failed: {message}")]
     Migration { from: u32, message: String },
-    #[error("expected game {expected}, found {found}")]
-    WrongGame { expected: String, found: String },
+    #[error("{}expected game {expected}, found {found}", generation_prefix(*.generation))]
+    WrongGame {
+        /// The copy blocking a slot write. Absent for archive validation and loads.
+        generation: Option<Generation>,
+        expected: String,
+        found: String,
+    },
     #[error("progress changed since this slot was read")]
     Conflict,
     #[error("storage: {0}")]
