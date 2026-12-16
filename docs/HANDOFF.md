@@ -10505,3 +10505,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-export-span` (unmerged, based on c94a63f)
+
+Item 329's release export hang reproduced in both starter-art and own-tileset export. Each original release test exceeded a three-second watchdog with only two cells painted, from x = 0 through i32::MAX. The inclusive span wrapped before the area check. Both exporters now check the inclusive dimensions and calculate area in u64 before scanning. Both watchdog cases now complete in under 0.01 seconds. The 1,048,576-cell cap is unchanged. Starter art still scans the common bounds and separate tilesets still scan their own layers.
+
+Debug tests also reproduced overflow at the lower edge of the starter blending grid and when calculating the combined size of distant tileset layers. Starter pixel origins and aggregate tileset pixel dimensions must fit. Tests cover a full signed range on both axes, an exact-cap scan, valid extreme pixel positions and widely separated layers with a representable union. No change to map formats, export codes or renderer paths.
+
+All 25 tilemap library tests and six span tests passed in native debug and release. Seven release export-issue tests passed, including identical `export_starter_tiles` refusals from planning and publishing before an output directory is created. Formatting and strict native Clippy passed. The tilemap library and span tests also passed strict Clippy for wasm32-unknown-unknown. Execution was native only.

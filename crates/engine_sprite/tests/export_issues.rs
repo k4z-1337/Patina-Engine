@@ -115,6 +115,19 @@ fn invalid_starter_grid_is_reported_before_publication() {
 }
 
 #[test]
+fn excessive_painted_span_refuses_planning_and_publication_before_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let mut doc = painted();
+    doc.layer_mut("Ground")
+        .unwrap()
+        .set_tile(IVec2::new(i32::MAX, 0), 1)
+        .unwrap();
+    let issue = refused(root.path(), &doc, "export_starter_tiles");
+    assert!(issue.message.contains("1048576"));
+    assert_eq!(issue.path, "scene/tile_layers");
+}
+
+#[test]
 fn scene_payload_cap_counts_serialized_bytes() {
     let root = tempfile::tempdir().unwrap();
     let mut doc = painted();
