@@ -1292,7 +1292,10 @@ impl Session {
                     .call(&self.root, args, writable, hosted, self.lent_loop_tab)?;
             let tier = if let Some(command) = command {
                 let tier = engine_scene::tier::of_change(command);
-                result["tier"] = json!(tier);
+                // A discard that leaves the draft open changes nothing, so it claims no tier.
+                if command != "sound_loop.discard" || result["changed"] == true {
+                    result["tier"] = json!(tier);
+                }
                 tier
             } else {
                 tier

@@ -1619,6 +1619,8 @@ fn clean_loop_discard_preserves_the_revision_history_and_audit() {
         assert_eq!(reply["changed"], false);
         assert_eq!(reply["discarded"], false);
         assert_eq!(reply["draft"], true);
+        // Nothing is discarded, so the reply claims no destructive tier.
+        assert_eq!(reply.get("tier"), None, "{reply}");
         assert_eq!(read(c), clean);
         assert_eq!(c.call("history_list", json!({}), true), history);
     };
@@ -1719,6 +1721,7 @@ fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
         }
         let preview = discard(c, &edited, true, true);
         assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["tier"], "destructive");
         assert_eq!(preview["before"], json!([1, 6]));
         assert_eq!(read(c), edited);
         assert_eq!(c.call("history_list", json!({}), true), history);
