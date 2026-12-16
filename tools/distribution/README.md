@@ -6,7 +6,11 @@ Each version ships one archive for Windows x86-64, Linux x86-64 and macOS Apple 
 
 Update the workspace version in `Cargo.toml` and add a matching `## [version]` section to `CHANGELOG.md`. A prerelease such as `v0.1.0-preview.1` may use the base workspace version `0.1.0` and the `[Unreleased]` notes until its own section is ready.
 
-Run the **Patina download** workflow manually for the proposed tag. Packaging changes on main also run the same three builds. Each native job uploads its archive, downloads it to a new directory, checks its SHA-256, extracts it, replays the starter and exports a WebAssembly game using the extracted SDK. Linux additionally renders a Studio frame in software. After the three jobs pass, push the corresponding `v*` tag at the verified commit. The tag workflow repeats the checks and publishes all three downloads and their checksum files together. A prerelease tag produces a GitHub prerelease.
+On this branch, select the verified commit’s branch in **Patina download** and enter the proposed tag as the candidate version. Manual runs and pushes to main only build and verify candidates. Each native job uploads its archive, downloads it to a new directory, checks its SHA-256, extracts it, replays the starter and exports a WebAssembly game using the extracted SDK. Linux additionally renders a Studio frame in software.
+
+After all required checks pass and tagging is approved, push the new `v*` tag at the verified commit. The tag workflow rebuilds the downloads and stops at a **draft**. Rerunning the tag job refreshes the draft’s title, notes and prerelease status from the tagged tree. It refuses an already published release or unexpected assets. Investigate failures before retrying.
+
+Wait for the tag run to finish before editing or publishing the draft. Check the tag’s commit, title, notes and prerelease status. Verify exactly three archives and their three matching SHA-256 files against that run’s artifacts. Smoke-test the final downloads. Publication requires separate human approval and a manual action outside the workflow.
 
 ## Verify locally
 

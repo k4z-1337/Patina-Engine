@@ -47,15 +47,19 @@ class DraftTests(unittest.TestCase):
         self.assets = []
         self.writes = []
         self.after_upload = lambda: None
+        self.after_write = lambda: None
+        self.tag_object = {"type": "commit", "sha": "abc123"}
         mock = patch("release_guard.subprocess.run", side_effect=self.gh)
         self.addCleanup(mock.stop)
         self.run_gh = mock.start()
 
     def gh(self, args, **kwargs):
         """Model paginated reads, metadata writes and a tag-scoped upload."""
+        if args == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(args, 0, stdout="abc123\n")
         self.assertEqual(args[0], "gh")
         if args[1:3] == ["release", "upload"]:
-            self.assertEqual(args[3], TAG)
+            self.assertEqual(args[3], self.releases[0]["tag_name"])
             self.writes.append("upload")
             for filename in args[4:]:
                 if filename == "--clobber":
@@ -67,7 +71,11 @@ class DraftTests(unittest.TestCase):
             self.after_upload()
             return subprocess.CompletedProcess(args, 0)
         self.assertEqual(args[1], "api")
-        if "--method" in args:
+        if "/git/ref/tags/" in args[-1]:
+            reply = {"object": self.tag_object}
+        elif args[-1].endswith("/git/tags/annotated"):
+            reply = {"object": {"type": "commit", "sha": "abc123"}}
+        elif "--method" in args:
             method = args[args.index("--method") + 1]
             self.writes.append(method)
             fields = json.loads(kwargs["input"])
@@ -80,7 +88,8 @@ class DraftTests(unittest.TestCase):
                 self.assertTrue(any(a.endswith("/releases/17") for a in args))
                 self.assertNotIn("draft", fields)
                 self.releases[0].update(fields)
-            reply = self.releases[0]
+            reply = dict(self.releases[0])
+            self.after_write()
         else:
             self.assertIn("--paginate", args)
             self.assertIn("--slurp", args)
@@ -92,6 +101,7 @@ class DraftTests(unittest.TestCase):
         self.guard.prepare_draft(TAG, NOTES, self.root)
 
     def test_new_release_is_draft_and_retry_refreshes_partial_draft(self):
+        self.tag_object = {"type": "tag", "sha": "annotated"}
         self.releases.clear()
         self.prepare()
         self.assertEqual(self.writes, ["POST", "upload"])
@@ -102,6 +112,18 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.releases, [{"id": 17, "tag_name": TAG, "draft": True,
                                         "prerelease": True, "name": TITLE, "body": NOTES}])
         self.assertCountEqual([a["name"] for a in self.assets], self.files)
+
+    def test_stable_tag_clears_stale_prerelease_flag(self):
+        tag = "v1.2.3"
+        self.releases[0].update(tag_name=tag, prerelease=True)
+        for path in self.files.values():
+            renamed = path.with_name(path.name.replace("-preview.2", ""))
+            path.rename(renamed)
+            if renamed.suffix == ".sha256":
+                renamed.write_text(renamed.read_text().replace("-preview.2", ""))
+        self.guard.prepare_draft(tag, NOTES, self.root)
+        self.assertIs(self.releases[0]["prerelease"], False)
+        self.assertEqual(self.releases[0]["name"], "Patina 1.2.3")
 
     def test_published_collision_or_ambiguous_tag_never_writes(self):
         self.releases[0]["draft"] = False
@@ -138,7 +160,10 @@ class DraftTests(unittest.TestCase):
                                                               if a["name"].endswith(".sha256")))),
             ("wrong version", lambda: self.assets[0].update(name="patina-0.1.0-linux-x86_64.tar.gz")),
             ("wrong bytes", lambda: self.assets[0].update(digest="sha256:wrong")),
+            ("absent digest", lambda: self.assets[0].update(digest=None)),
+            ("wrong size", lambda: self.assets[0].update(size=0)),
             ("incomplete", lambda: self.assets[0].update(state="starter")),
+            ("prerelease", lambda: self.releases[0].update(prerelease=False)),
             ("title", lambda: self.releases[0].update(name="Stale")),
             ("body", lambda: self.releases[0].update(body="Stale")),
             ("published", lambda: self.releases[0].update(draft=False)),
@@ -149,6 +174,18 @@ class DraftTests(unittest.TestCase):
             self.after_upload = change
             with self.subTest(label=label), self.assertRaises(ValueError):
                 self.prepare()
+
+    def test_moved_tag_prevents_writes(self):
+        self.tag_object["sha"] = "different"
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.assertEqual(self.writes, [])
+
+    def test_publication_after_metadata_write_prevents_upload(self):
+        self.after_write = lambda: self.releases[0].update(draft=False)
+        with self.assertRaises(ValueError):
+            self.prepare()
+        self.assertEqual(self.writes, ["PATCH"])
 
     def test_failed_lookup_does_not_trigger_creation(self):
         self.run_gh.side_effect = subprocess.CalledProcessError(1, ["gh", "api"])

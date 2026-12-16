@@ -10457,4 +10457,6 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 
 ## Codex branch · codex-release-hold
 
-Unmerged from 205e165. Checking the tag workflow's draft boundary, retry metadata and three archive/checksum pairs with offline fixtures.
+Unmerged from 205e165. A new version tag push stages a draft for separate manual review. Branch builds and manual dispatches only verify candidates. The guard checks the tag against the checkout, rejects published collisions and unexpected draft assets, refreshes the tagged title, notes and prerelease status on retries, and verifies the six uploaded files against the local names, sizes and SHA-256 digests. Wait for the job to finish before editing or publishing the draft.
+
+All 21 offline distribution tests passed, including the new release guard fixtures. The workflow parsed locally and its shell steps passed syntax checks. GitHub operations were simulated. No hosted run or release action was performed.
