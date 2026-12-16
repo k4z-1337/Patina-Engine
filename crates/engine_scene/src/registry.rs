@@ -65,6 +65,20 @@ pub enum SceneSdkError {
         /// Project-relative path of the target, as Studio derived it from the map's name.
         path: String,
     },
+    /// An LDtk file gave a size or position that a Patina map cannot hold (a grid size past
+    /// `i32::MAX`, or a sum of positions that overflows `i32`). Nothing was imported; its stable
+    /// code is [`Self::LDTK_OUT_OF_RANGE`].
+    #[error(
+        "LDtk level `{level}`: {field} is out of range ({value}). Nothing was imported; move it nearer the origin or use a smaller grid size in LDtk."
+    )]
+    LdtkOutOfRange {
+        /// The level's identifier.
+        level: String,
+        /// Where in the level, e.g. `layer Ground grid_size` or `layer Ground tile px`.
+        field: String,
+        /// The value or sum that did not fit.
+        value: String,
+    },
     /// Trash would discard edits that Undo File Action cannot restore.
     #[cfg(feature = "project-files")]
     #[error("Cannot trash `{path}` with unsaved edits. Save or discard the edits first.")]
@@ -137,6 +151,8 @@ pub enum SceneSdkError {
 impl SceneSdkError {
     /// Stable code of [`Self::MapTargetExists`].
     pub const MAP_TARGET_EXISTS: &'static str = "scene_target_exists";
+    /// Stable code of [`Self::LdtkOutOfRange`].
+    pub const LDTK_OUT_OF_RANGE: &'static str = "ldtk_out_of_range";
 }
 
 /// Schema and semantic validation for a structured JSON property.

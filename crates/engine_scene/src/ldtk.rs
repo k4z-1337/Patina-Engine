@@ -234,7 +234,7 @@ impl SceneDocument {
         let raw: RawLdtkProject = serde_json::from_str(ldtk_json)?;
         let (legend_by_uid, legend_by_ident) = build_legend_maps(&raw.defs.layers);
         let default_grid = raw.default_grid_size.unwrap_or(32).max(1);
-        let levels = collect_positioned_levels(&raw);
+        let levels = collect_positioned_levels(&raw)?;
         let mut docs = Vec::with_capacity(levels.len());
         for (level, world_pos) in levels {
             docs.push(convert_level_to_scene(
@@ -268,7 +268,7 @@ fn import_ldtk_internal(
     let raw: RawLdtkProject = serde_json::from_str(ldtk_json)?;
     let (legend_by_uid, legend_by_ident) = build_legend_maps(&raw.defs.layers);
     let default_grid = raw.default_grid_size.unwrap_or(32).max(1);
-    let levels = collect_positioned_levels(&raw);
+    let levels = collect_positioned_levels(&raw)?;
     if levels.is_empty() {
         return Err(SceneSdkError::Io(
             "LDtk project contains no levels".to_owned(),
@@ -316,38 +316,95 @@ fn build_legend_maps(layer_defs: &[RawLayerDef]) -> LegendMaps {
     (by_uid, by_ident)
 }
 
-fn collect_positioned_levels(raw: &RawLdtkProject) -> Vec<(RawLevel, IVec2)> {
+fn collect_positioned_levels(
+    raw: &RawLdtkProject,
+) -> Result<Vec<(RawLevel, IVec2)>, SceneSdkError> {
     let root_layout = raw.world_layout.as_deref().unwrap_or("Free");
     let mut out = Vec::new();
     if raw.worlds.is_empty() {
-        layout_levels(&raw.levels, root_layout, &mut out);
+        layout_levels(&raw.levels, root_layout, &mut out)?;
     } else {
         for w in &raw.worlds {
             let layout = w.world_layout.as_deref().unwrap_or(root_layout);
-            layout_levels(&w.levels, layout, &mut out);
+            layout_levels(&w.levels, layout, &mut out)?;
         }
     }
-    out
+    Ok(out)
 }
 
-fn layout_levels(levels: &[RawLevel], layout: &str, out: &mut Vec<(RawLevel, IVec2)>) {
+fn layout_levels(
+    levels: &[RawLevel],
+    layout: &str,
+    out: &mut Vec<(RawLevel, IVec2)>,
+) -> Result<(), SceneSdkError> {
     let mut cursor = IVec2::ZERO;
     for l in levels {
         let world_pos = match layout {
             "LinearHorizontal" => {
                 let p = cursor;
-                cursor.x += l.px_wid as i32;
+                cursor.x = advance(cursor.x, l.px_wid).ok_or_else(|| {
+                    out_of_range(
+                        &l.identifier,
+                        "pxWid in a horizontal layout",
+                        cursor.x,
+                        l.px_wid,
+                    )
+                })?;
                 p
             }
             "LinearVertical" => {
                 let p = cursor;
-                cursor.y += l.px_hei as i32;
+                cursor.y = advance(cursor.y, l.px_hei).ok_or_else(|| {
+                    out_of_range(
+                        &l.identifier,
+                        "pxHei in a vertical layout",
+                        cursor.y,
+                        l.px_hei,
+                    )
+                })?;
                 p
             }
             _ => IVec2::new(l.world_x, l.world_y),
         };
         out.push((l.clone(), world_pos));
     }
+    Ok(())
+}
+
+/// `at + by`, or `None` when the sum does not fit an `i32` pixel coordinate.
+fn advance(at: i32, by: u32) -> Option<i32> {
+    i32::try_from(i64::from(at) + i64::from(by)).ok()
+}
+
+/// The refusal for a sum `a + b` (or a single value) that a Patina map cannot hold.
+fn out_of_range(
+    level: &str,
+    field: &str,
+    a: impl std::fmt::Display,
+    b: impl std::fmt::Display,
+) -> SceneSdkError {
+    SceneSdkError::LdtkOutOfRange {
+        level: level.to_owned(),
+        field: field.to_owned(),
+        value: format!("{a} + {b}"),
+    }
+}
+
+/// `a + b` per axis, refused with [`SceneSdkError::LdtkOutOfRange`] when it overflows.
+fn checked_px(level: &str, field: &str, a: IVec2, b: IVec2) -> Result<IVec2, SceneSdkError> {
+    match (a.x.checked_add(b.x), a.y.checked_add(b.y)) {
+        (Some(x), Some(y)) => Ok(IVec2::new(x, y)),
+        _ => Err(out_of_range(level, field, a, b)),
+    }
+}
+
+/// A layer's grid size as a divisor: at least 1, refused when past `i32::MAX`.
+fn grid_divisor(level: &str, layer: &RawLayer) -> Result<i32, SceneSdkError> {
+    i32::try_from(layer.grid_size.max(1)).map_err(|_| SceneSdkError::LdtkOutOfRange {
+        level: level.to_owned(),
+        field: format!("layer {} gridSize", layer.identifier),
+        value: layer.grid_size.to_string(),
+    })
 }
 
 fn convert_level_to_scene(
@@ -427,10 +484,17 @@ fn convert_level_to_scene(
 
     // LDtk stores layers top-to-bottom (`0` = topmost); `SceneDocument::tile_layers` is bottom-to-top.
     let mut tile_layers = Vec::new();
+    let level_name = level.identifier.as_str();
     for raw_layer in raw_layers.iter().rev() {
-        let gs = raw_layer.grid_size.max(1) as i32;
-        let layer_world_px =
-            level_world_pos + IVec2::new(raw_layer.px_total_offset_x, raw_layer.px_total_offset_y);
+        let gs = grid_divisor(level_name, raw_layer)?;
+        let layer_field = format!("layer {} pxTotalOffset", raw_layer.identifier);
+        let tile_field = format!("layer {} tile px", raw_layer.identifier);
+        let layer_world_px = checked_px(
+            level_name,
+            &layer_field,
+            level_world_pos,
+            IVec2::new(raw_layer.px_total_offset_x, raw_layer.px_total_offset_y),
+        )?;
         let origin_tile = IVec2::new(
             layer_world_px.x.div_euclid(gs),
             layer_world_px.y.div_euclid(gs),
@@ -465,7 +529,12 @@ fn convert_level_to_scene(
                     if tile.t < 0 {
                         continue;
                     }
-                    let world_px = layer_world_px + IVec2::new(tile.px[0], tile.px[1]);
+                    let world_px = checked_px(
+                        level_name,
+                        &tile_field,
+                        layer_world_px,
+                        IVec2::new(tile.px[0], tile.px[1]),
+                    )?;
                     let cell = IVec2::new(world_px.x.div_euclid(gs), world_px.y.div_euclid(gs));
                     // Store `t + 1` (`1`-based) so atlas tile `t = 0` (`src = [0, 0]`) is never pruned!
                     tdoc.set_tile(cell, tile.t.saturating_add(1))?;
@@ -490,7 +559,12 @@ fn convert_level_to_scene(
                         if tile.t < 0 {
                             continue;
                         }
-                        let world_px = layer_world_px + IVec2::new(tile.px[0], tile.px[1]);
+                        let world_px = checked_px(
+                            level_name,
+                            &tile_field,
+                            layer_world_px,
+                            IVec2::new(tile.px[0], tile.px[1]),
+                        )?;
                         let cell = IVec2::new(world_px.x.div_euclid(gs), world_px.y.div_euclid(gs));
                         auto_doc.set_tile(cell, tile.t.saturating_add(1))?;
                     }
@@ -513,14 +587,20 @@ fn convert_level_to_scene(
                     idoc.int_grid_legend = legend.clone();
                 }
 
-                let w = raw_layer.c_wid as usize;
+                let cell_field = format!("layer {} intGridCsv cell", raw_layer.identifier);
+                let w = u64::from(raw_layer.c_wid);
                 for (idx, &val) in raw_layer.int_grid_csv.iter().enumerate() {
                     if val == 0 || w == 0 {
                         continue;
                     }
-                    let lx = (idx % w) as i32;
-                    let ly = (idx / w) as i32;
-                    idoc.set_tile(origin_tile + IVec2::new(lx, ly), val)?;
+                    let idx = u64::try_from(idx)
+                        .map_err(|_| out_of_range(level_name, &cell_field, "index", "past u64"))?;
+                    let (Ok(lx), Ok(ly)) = (i32::try_from(idx % w), i32::try_from(idx / w)) else {
+                        return Err(out_of_range(level_name, &cell_field, origin_tile, idx));
+                    };
+                    let cell =
+                        checked_px(level_name, &cell_field, origin_tile, IVec2::new(lx, ly))?;
+                    idoc.set_tile(cell, val)?;
                 }
                 tile_layers.push(idoc);
             }
@@ -539,9 +619,14 @@ fn convert_level_to_scene(
         if raw_layer.kind != "Entities" {
             continue;
         }
-        let gs = raw_layer.grid_size.max(1) as i32;
-        let layer_world_px =
-            level_world_pos + IVec2::new(raw_layer.px_total_offset_x, raw_layer.px_total_offset_y);
+        let gs = grid_divisor(level_name, raw_layer)?;
+        let layer_world_px = checked_px(
+            level_name,
+            &format!("layer {} pxTotalOffset", raw_layer.identifier),
+            level_world_pos,
+            IVec2::new(raw_layer.px_total_offset_x, raw_layer.px_total_offset_y),
+        )?;
+        let entity_field = format!("layer {} entity", raw_layer.identifier);
         let layer_origin_tile = IVec2::new(
             layer_world_px.x.div_euclid(gs),
             layer_world_px.y.div_euclid(gs),
@@ -557,14 +642,30 @@ fn convert_level_to_scene(
                 }
             };
 
-            let world_xy = [
-                (layer_world_px.x + ent.px[0]) as f32,
-                (layer_world_px.y + ent.px[1]) as f32,
-            ];
-            let signed_grid = [
-                layer_origin_tile.x + ent.grid[0],
-                layer_origin_tile.y + ent.grid[1],
-            ];
+            let world_px = checked_px(
+                level_name,
+                &entity_field,
+                layer_world_px,
+                IVec2::new(ent.px[0], ent.px[1]),
+            )?;
+            // Pixel positions in an authored level, as the transform's `f32` holds them.
+            #[allow(clippy::cast_precision_loss)]
+            let world_xy = [world_px.x as f32, world_px.y as f32];
+            let signed_grid = checked_px(
+                level_name,
+                &entity_field,
+                layer_origin_tile,
+                IVec2::new(ent.grid[0], ent.grid[1]),
+            )?;
+            let signed_grid = [signed_grid.x, signed_grid.y];
+            let (Ok(width), Ok(height)) = (i32::try_from(ent.width), i32::try_from(ent.height))
+            else {
+                return Err(SceneSdkError::LdtkOutOfRange {
+                    level: level_name.to_owned(),
+                    field: format!("{entity_field} {} size", ent.identifier),
+                    value: format!("{} x {}", ent.width, ent.height),
+                });
+            };
 
             let mut field_map = BTreeMap::new();
             for f in &ent.field_instances {
@@ -590,7 +691,7 @@ fn convert_level_to_scene(
                 layer: raw_layer.identifier.clone(),
                 grid: signed_grid,
                 pivot: ent.pivot,
-                size: [ent.width as i32, ent.height as i32],
+                size: [width, height],
                 tags: ent.tags.clone(),
                 tile: tile_val,
                 fields: field_map,
@@ -962,6 +1063,96 @@ mod tests {
         }
       ]
     }"##;
+
+    /// A hostile or corrupt LDtk file with sizes or positions past what `i32` holds is refused
+    /// with `ldtk_out_of_range`, naming the level and field. It used to panic (a grid size of
+    /// `u32::MAX` became a divisor of -1, and `i32::MIN / -1` overflows even in release) or wrap
+    /// silently in release, moving tiles and entities across the map.
+    #[test]
+    fn out_of_range_sizes_and_positions_are_refused_not_panicked_or_wrapped() {
+        type Edit = fn(&mut Value);
+        let cases: [(&str, &str, Edit); 9] = [
+            ("grid size past i32", "layer Ground gridSize", |v| {
+                v["levels"][0]["layerInstances"][2]["__gridSize"] = json!(u32::MAX);
+                v["levels"][0]["worldX"] = json!(i32::MIN);
+            }),
+            (
+                "entity grid size past i32",
+                "layer Entities gridSize",
+                |v| {
+                    v["levels"][0]["layerInstances"][0]["__gridSize"] = json!(u32::MAX);
+                },
+            ),
+            ("layer offset", "layer Ground pxTotalOffset", |v| {
+                v["levels"][0]["worldX"] = json!(i32::MAX);
+                v["levels"][0]["layerInstances"][2]["__pxTotalOffsetX"] = json!(1);
+            }),
+            ("tile position", "layer Ground tile px", |v| {
+                v["levels"][0]["worldX"] = json!(i32::MAX - 10);
+            }),
+            ("auto-layer tile position", "layer Collision tile px", |v| {
+                v["levels"][0]["worldY"] = json!(i32::MIN);
+                v["levels"][0]["layerInstances"][1]["autoLayerTiles"] =
+                    json!([{ "px": [0, -1], "t": 1 }]);
+            }),
+            ("entity position", "layer Entities entity", |v| {
+                v["levels"][0]["worldX"] = json!(10);
+                v["levels"][0]["layerInstances"][0]["entityInstances"][0]["px"] =
+                    json!([i32::MAX, 0]);
+            }),
+            ("entity grid", "layer Entities entity", |v| {
+                v["levels"][0]["worldX"] = json!(64);
+                v["levels"][0]["layerInstances"][0]["entityInstances"][0]["__grid"] =
+                    json!([i32::MAX, 0]);
+            }),
+            (
+                "entity size past i32",
+                "layer Entities entity PlayerSpawn size",
+                |v| {
+                    v["levels"][0]["layerInstances"][0]["entityInstances"][0]["width"] =
+                        json!(u32::MAX);
+                },
+            ),
+            ("horizontal layout", "pxWid in a horizontal layout", |v| {
+                v["worldLayout"] = json!("LinearHorizontal");
+                let mut second = v["levels"][0].clone();
+                second["identifier"] = json!("Second");
+                let mut third = second.clone();
+                third["identifier"] = json!("Third");
+                v["levels"][0]["pxWid"] = json!(u32::MAX);
+                v["levels"].as_array_mut().unwrap().extend([second, third]);
+            }),
+        ];
+        for (case, field, edit) in cases {
+            let mut raw: Value = serde_json::from_str(SAMPLE_SIGNED_LDTK).unwrap();
+            edit(&mut raw);
+            let text = raw.to_string();
+            let level = raw["levels"][0]["identifier"].as_str().unwrap().to_owned();
+            let result =
+                std::panic::catch_unwind(|| SceneDocument::from_ldtk_json(&text, Some(&level)));
+            let result = result.unwrap_or_else(|_| panic!("{case}: panicked"));
+            match result {
+                Err(SceneSdkError::LdtkOutOfRange {
+                    level: got,
+                    field: got_field,
+                    ..
+                }) => {
+                    assert_eq!(got, level, "{case}");
+                    assert_eq!(got_field, field, "{case}");
+                }
+                other => panic!("{case}: {:?}", other.map(|doc| doc.name)),
+            }
+            assert!(
+                SceneDocument::all_from_ldtk_json(&text).is_err(),
+                "{case}: every-level import"
+            );
+        }
+        // The same file at the edge of range still imports.
+        let mut raw: Value = serde_json::from_str(SAMPLE_SIGNED_LDTK).unwrap();
+        raw["levels"][0]["worldX"] = json!(i32::MAX - 128);
+        let doc = SceneDocument::from_ldtk_json(&raw.to_string(), None).unwrap();
+        assert_eq!(doc.origin_px, Some([i32::MAX - 128, -32]));
+    }
 
     #[test]
     fn imports_signed_coords_atlas_tile_zero_intgrid_trailing_zeros_entities_and_reimports_stably()
