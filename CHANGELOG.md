@@ -165,6 +165,8 @@ All notable changes to the engine repository are documented in this file.
 
 - Chromium WebTransport sessions no longer drop 5 s after their first reliable message. Chromium opens its QPACK streams lazily, so they arrived empty and the server stopped them. Networking also fixes: datagram floods no longer evict connection or reliable events; WebSocket sends are bounded and never duplicated on retry; a WebTransport CONNECT stream has a byte budget; dropped clients release their sockets and browser objects; and reordered UDP inputs replay identically.
 
+- Save Scene As and New Scene refuse a target that resolves, through a file link or a path outside the project, to a map open in another tab with unsaved edits. They used to overwrite that map's file.
+
 - Studio routes undo to the active prefab, script or sound tab. Renaming or moving a sprite or sound preserves its companion metadata. A stationary pointer no longer resets the keyboard paint cursor. A failed replay journal creation preserves existing session data and can be retried.
 
 - Flash onsets are rate-limited when restoring an earlier transition snapshot or reinserting the same flash after an intervening frame.

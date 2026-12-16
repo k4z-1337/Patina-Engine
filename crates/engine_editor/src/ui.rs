@@ -8039,8 +8039,9 @@ mod place_browser_tests {
         // `..`. It used to be held under `newdir/../…`, a second key, and Save Scene As of its
         // Files spelling wrote over it. Where the main map is held with unsaved edits under a
         // spelling outside the project (saved as through a link from outside to the project
-        // folder), Studio matches the held copy by no spelling, so all three write the main map's
-        // file, as before (the outside link remain).
+        // folder), Studio matches the held copy by no spelling, but all three resolve to its file,
+        // so all three are refused in the held copy's words and write nothing (item 324). They
+        // used to write over the main map's file (the outside link remain).
         for (state, saved_through) in [
             ("saved through a folder the save made", "newdir/.."),
             ("saved through an existing folder", "scenes/.."),
@@ -8085,7 +8086,7 @@ mod place_browser_tests {
                         .into_iter()
                         .map(|(key, _, dirty, _, _)| (key, dirty))
                         .collect::<Vec<_>>(),
-                    [(held, true)],
+                    [(held.clone(), true)],
                     "{state}, {typed}"
                 );
                 // A trailing line break on disk, which a save does not write, tells a write.
@@ -8104,10 +8105,20 @@ mod place_browser_tests {
                 if !wrote {
                     assert_eq!(files_under(root), files_before, "{state}, {typed}");
                 }
-                outcomes.push((studio.last_error_banner.clone(), wrote));
+                // The held copy's outside spelling names this case's own temporary folder.
+                let banner = studio.last_error_banner.clone();
+                let banner = if saved_through.is_empty() {
+                    banner.map(|banner| banner.replace(&held, "<held>"))
+                } else {
+                    banner
+                };
+                outcomes.push((banner, wrote));
             }
             let expected = if saved_through.is_empty() {
-                (None, true)
+                (
+                    Some("I/O error: Map <held> has unsaved edits in another tab.".to_owned()),
+                    false,
+                )
             } else {
                 (Some(refused_words.clone()), false)
             };
@@ -8118,10 +8129,12 @@ mod place_browser_tests {
             );
         }
 
-        // A path not written inside the project folder is judged as written, as before, like
-        // its twin through an existing folder's `..`: through a link from outside to the project
-        // folder, and relative to Studio's working folder. Both spellings save over the main
-        // map's file (the outside link and relative path remain of item 165).
+        // A path not written inside the project folder keeps its spelling, as before, like its
+        // twin through an existing folder's `..`: through a link from outside to the project
+        // folder, and relative to Studio's working folder. Both resolve to the main map's file,
+        // held with unsaved edits, so both are refused in its words and write nothing (item
+        // 324). They used to save over it (the outside link and relative path remain of item
+        // 165).
         let cwd = std::env::current_dir().unwrap();
         let ups = "../".repeat(cwd.components().count() - 1);
         for how in [
@@ -8160,7 +8173,8 @@ mod place_browser_tests {
                     std::fs::read(root.join(MAIN_MAP)).unwrap() != before,
                 ));
             }
-            assert_eq!(outcomes, [(None, true), (None, true)], "{how}");
+            let refused = (Some(refused_words.clone()), false);
+            assert_eq!(outcomes, [refused.clone(), refused], "{how}");
         }
 
         // The project opened through a link from outside to its folder: its folder is resolved
@@ -8271,9 +8285,11 @@ mod place_browser_tests {
     /// (beside the folders the save makes), the map shown, its key (the link's own name, as
     /// before), the tabs, the held copies, the banner and the dialog. That holds for a link
     /// relative to its folder or absolute, to a map, to a new map, and, as before, to a file
-    /// outside the project, and to the map held in another tab with unsaved edits, which is
-    /// written through the link unrefused (a link file keeps its own key; link identity
-    /// remains).
+    /// outside the project. A link to the map held in another tab with unsaved edits is
+    /// refused with that map's banner and nothing is written, as its own spelling is (item
+    /// 324). It used to be written through the link unrefused, because the refusal compared
+    /// only keys and a link file keeps its own key, so the held map's file was replaced under
+    /// its unsaved edits.
     #[test]
     fn save_scene_as_onto_a_linked_map_through_folders_it_makes_writes_through_the_link() {
         // (where the link leads, the file the save writes, the main map held in another tab
@@ -8328,13 +8344,27 @@ mod place_browser_tests {
                     root.join(written)
                 };
                 let saved = std::fs::read(&written).unwrap();
-                assert_ne!(saved.last(), Some(&b'\n'), "{case}: {}", written.display());
-                assert_eq!(studio.last_error_banner, None, "{case}");
-                assert_eq!(
-                    studio.current_map_path(),
-                    "scenes/linked.scene.json",
-                    "{case}"
-                );
+                // The link leads to the map held in another tab with unsaved edits.
+                let refused = target == "meadowbrook.scene.json" && held;
+                if refused {
+                    assert_eq!(saved.last(), Some(&b'\n'), "{case}: {}", written.display());
+                    assert_eq!(
+                        studio.last_error_banner.as_deref(),
+                        Some(
+                            "I/O error: Map scenes/meadowbrook.scene.json has unsaved edits in another tab."
+                        ),
+                        "{case}"
+                    );
+                    assert_eq!(studio.current_map_path(), SECOND_MAP, "{case}");
+                } else {
+                    assert_ne!(saved.last(), Some(&b'\n'), "{case}: {}", written.display());
+                    assert_eq!(studio.last_error_banner, None, "{case}");
+                    assert_eq!(
+                        studio.current_map_path(),
+                        "scenes/linked.scene.json",
+                        "{case}"
+                    );
+                }
                 let changed = |before: &[(String, (u64, u64))],
                                after: Vec<(String, (u64, u64))>| {
                     after
@@ -8348,7 +8378,9 @@ mod place_browser_tests {
                     .filter(|file| file.0.starts_with("newdir"))
                     .map(|(rel, _)| rel)
                     .collect();
+                // A refused save makes no folders.
                 let expected: &[&str] = match via {
+                    _ if refused => &[],
                     "newdir/../" => &["newdir/"],
                     "newdir/a/../../" => &["newdir/", "newdir/a/"],
                     _ => &[],
@@ -8374,6 +8406,55 @@ mod place_browser_tests {
                     .iter()
                     .map(|record| (&record.0, &record.1, record.3, &record.4, &record.5))
                     .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A map target that resolves to the file of the map held in another tab with unsaved
+    /// edits is refused however it is spelled (item 324): New Scene whose `scenes/<name>`
+    /// target is a link to that map, and Save Scene As through a folder link from outside the
+    /// project, which keeps its spelling as written. Each is refused with the held map's
+    /// banner, the held map's file and edits are kept, and the map shown stays as it was. Both
+    /// used to replace the held map's file, because the refusal compared only keys.
+    #[cfg(unix)]
+    #[test]
+    fn a_map_target_resolving_to_a_held_unsaved_map_is_refused_however_spelled() {
+        let refused = format!("Map {MAIN_MAP} has unsaved edits in another tab.");
+        for how in ["new scene onto a link", "save as from outside"] {
+            let project = meadowbrook();
+            let root = project.path();
+            std::fs::copy(root.join(MAIN_MAP), root.join(SECOND_MAP)).unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(root.join(MAIN_MAP), root.join("scenes/north.scene.json"))
+                .unwrap();
+            std::os::unix::fs::symlink(root, outside.path().join("alias")).unwrap();
+            let main_before = std::fs::read(root.join(MAIN_MAP)).unwrap();
+            let mut studio = map_session_on(root, true, true);
+            assert_eq!(studio.current_map_path(), SECOND_MAP, "{how}");
+            match how {
+                "new scene onto a link" => studio.new_blank_scene("North", 16),
+                _ => through_scene_dialog(
+                    &mut studio,
+                    crate::state::CommandAction::SaveSceneAsModal,
+                    &format!("{}/alias/{MAIN_MAP}", outside.path().display()),
+                    "Save Scene",
+                    "",
+                ),
+            }
+            let banner = studio.last_error_banner.clone().unwrap_or_default();
+            assert!(banner.ends_with(&refused), "{how}: {banner}");
+            assert_eq!(
+                std::fs::read(root.join(MAIN_MAP)).unwrap(),
+                main_before,
+                "{how}"
+            );
+            assert_eq!(studio.current_map_path(), SECOND_MAP, "{how}");
+            assert!(
+                studio
+                    .parked_map_states()
+                    .into_iter()
+                    .any(|(key, _, dirty, _, _)| key == MAIN_MAP && dirty),
+                "{how}"
             );
         }
     }

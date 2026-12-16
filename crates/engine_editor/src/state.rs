@@ -6108,7 +6108,9 @@ end
 
     /// Refuses a map target that a map with unsaved edits in another tab is held under: Save
     /// Scene As's, spelled as [`StudioState::save_as_spelling`] gives it, or a new or sample
-    /// map's, as written.
+    /// map's, as written. A target spelled differently (through a file link, or from outside
+    /// the project folder) that resolves to the same file as such a map is refused too, so
+    /// the write cannot replace that map's file under its unsaved edits.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn ensure_map_target_available(
         &mut self,
@@ -6119,6 +6121,30 @@ end
             return Err(
                 self.map_change_error(format!("Map {key} has unsaved edits in another tab."))
             );
+        }
+        // The file the write will reach, its folders judged as they resolve once the save makes
+        // them (Unix; elsewhere only a target that resolves already). A missing file cannot
+        // replace a held map's file, so it never matches one.
+        let real = if cfg!(unix) {
+            spelled
+                .parent()
+                .zip(spelled.file_name())
+                .and_then(|(folder, name)| Some(folder_once_created(folder)?.join(name)))
+                .map(|file| std::fs::canonicalize(&file).unwrap_or(file))
+        } else {
+            std::fs::canonicalize(spelled).ok()
+        };
+        if let Some(real) = real {
+            let held = self.parked_maps.iter().find(|(_, map)| {
+                map.dirty()
+                    && std::fs::canonicalize(&map.scene_path).is_ok_and(|other| other == real)
+            });
+            if let Some((held, _)) = held {
+                let held = held.clone();
+                return Err(
+                    self.map_change_error(format!("Map {held} has unsaved edits in another tab."))
+                );
+            }
         }
         Ok(())
     }
