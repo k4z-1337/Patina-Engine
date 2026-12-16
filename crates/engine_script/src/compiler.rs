@@ -457,8 +457,23 @@ pub fn compile_package(
     compile_package_with_version(SUPPORTED_LANGUAGE_MAJOR, sources, registry)
 }
 
-/// Compiles a multi-file `.pscript` package under explicit `language_major`.
+/// Compiles a multi-file `.pscript` package under explicit `language_major`. Diagnostics are
+/// capped at [`MAX_REPORTED_DIAGNOSTICS`](crate::types::MAX_REPORTED_DIAGNOSTICS) per file in the
+/// package, with a `PS0003` count of the rest.
 pub fn compile_package_with_version(
+    language_major: u32,
+    sources: &BTreeMap<String, String>,
+    registry: &BehaviorRegistry,
+) -> PackageCompileResult {
+    let mut res = compile_package_uncapped(language_major, sources, registry);
+    crate::types::cap_diagnostics(
+        &mut res.diagnostics,
+        crate::parser::reported_limit(sources.len()),
+    );
+    res
+}
+
+fn compile_package_uncapped(
     language_major: u32,
     sources: &BTreeMap<String, String>,
     registry: &BehaviorRegistry,

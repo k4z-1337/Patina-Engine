@@ -42,7 +42,7 @@ pub use runtime::{
 };
 pub use types::{
     AccessFootprint, ActionDescriptor, BehaviorRegistry, CAMERA_SHAKE_ACTION,
-    DESTRUCTION_DAMAGE_ACTION, DiagnosticSeverity, HAPTIC_ACTION, ManualEntry, PLAY_TWEEN_ACTION,
-    ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic, ScriptProjectManifest, ScriptType,
-    ScriptValue, Span, TriggerDescriptor, closest_match,
+    DESTRUCTION_DAMAGE_ACTION, DiagnosticSeverity, HAPTIC_ACTION, MAX_REPORTED_DIAGNOSTICS,
+    ManualEntry, PLAY_TWEEN_ACTION, ParamSpec, QueryDescriptor, QuickFix, ScriptDiagnostic,
+    ScriptProjectManifest, ScriptType, ScriptValue, Span, TriggerDescriptor, closest_match,
 };

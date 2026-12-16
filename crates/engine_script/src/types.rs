@@ -155,6 +155,57 @@ pub enum DiagnosticSeverity {
     Warning,
 }
 
+/// Most diagnostics reported for one script file. A file of junk would otherwise give one per
+/// character (a 256 KiB file gave 262,145, about 32 MiB of text, all returned by MCP
+/// `script_read`); past this many, one `PS0003` diagnostic gives the count of the rest. A policy
+/// limit: raise it by decision.
+pub const MAX_REPORTED_DIAGNOSTICS: u32 = 200;
+
+/// Keeps the first `limit` of `diags` and replaces the rest with one `PS0003` diagnostic that
+/// counts them, at the first one's span, an error if any of them is. Nothing is dropped silently:
+/// a `PS0003` among the rest (a file's own count, capped again in its package) adds its count.
+pub(crate) fn cap_diagnostics(diags: &mut Vec<ScriptDiagnostic>, limit: usize) {
+    if diags.len() <= limit {
+        return;
+    }
+    let omitted = diags.split_off(limit);
+    let count = omitted.iter().fold(0_usize, |sum, d| {
+        sum.saturating_add(if d.code == "PS0003" {
+            omitted_count(&d.title)
+        } else {
+            1
+        })
+    });
+    let severity = if omitted
+        .iter()
+        .any(|d| d.severity == DiagnosticSeverity::Error)
+    {
+        DiagnosticSeverity::Error
+    } else {
+        DiagnosticSeverity::Warning
+    };
+    diags.push(ScriptDiagnostic {
+        code: "PS0003".to_owned(),
+        severity,
+        title: format!("{count} more problems not listed"),
+        message: format!(
+            "Only the first {limit} problems are listed. Fix those and check again to see the \
+             rest."
+        ),
+        span: omitted[0].span,
+        quick_fix: None,
+    });
+}
+
+/// The count a `PS0003` title written by [`cap_diagnostics`] gives.
+fn omitted_count(title: &str) -> usize {
+    title
+        .split(' ')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1)
+}
+
 /// One-click / one-key (`Enter` / `Ctrl+.`) source repair attached to a `ScriptDiagnostic`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickFix {

@@ -274,3 +274,32 @@ fn an_ambiguous_parent_object_is_refused_and_a_module_name_picks_one() {
         );
     }
 }
+
+/// A file of junk reports its first `MAX_REPORTED_DIAGNOSTICS` problems and one `PS0003` that
+/// counts the rest, from the parser and the compiler alike; exactly that many problems report no
+/// count. It used to report one problem per character (and one for the missing `object`): 262,145
+/// for a 256 KiB file.
+#[test]
+fn diagnostics_past_the_cap_are_counted_in_one() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let limit = usize::try_from(engine_script::MAX_REPORTED_DIAGNOSTICS).unwrap();
+    let junk = "\u{1}".repeat(256 * 1024);
+    let (_, parsed) = engine_script::parse_pscript(&junk);
+    let compiled = compile_pscript("behaviors/junk.pscript", &junk, &registry).diagnostics;
+    for diags in [&parsed, &compiled] {
+        assert_eq!(diags.len(), limit + 1);
+        assert!(diags[..limit].iter().all(|d| d.code == "PS0001"));
+        let count = &diags[limit];
+        assert_eq!(count.code, "PS0003");
+        assert_eq!(count.severity, engine_script::DiagnosticSeverity::Error);
+        // One per character, and the missing `object` at the end.
+        assert_eq!(
+            count.title,
+            format!("{} more problems not listed", 256 * 1024 + 1 - limit)
+        );
+        assert_eq!(count.span.range(), limit..limit + 1);
+    }
+    let (_, exact) = engine_script::parse_pscript(&"\u{1}".repeat(limit - 1));
+    assert_eq!(exact.len(), limit);
+    assert!(exact.iter().all(|d| d.code == "PS0001"));
+}

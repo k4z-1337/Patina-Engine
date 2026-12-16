@@ -377,3 +377,61 @@ fn menu_answer_pair_in_the_manual_and_script_drafts() {
         original["draft"]["sha256"]
     );
 }
+
+/// A script of junk reports its first problems and one `PS0003` count of the rest over MCP, in
+/// `script_read` and `script_edit` alike. A 256 KiB file of junk used to return one diagnostic
+/// per character, about 32 MiB of text in one reply.
+#[test]
+fn a_junk_script_reports_a_capped_list_of_problems() {
+    use engine_scene::{ComponentRegistry, SceneDocument};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let map = Path::new("menu.scene.json");
+    let path = "junk.pscript";
+    std::fs::write(
+        root.join(map),
+        SceneDocument::new_template("Menu", 16)
+            .to_json_pretty()
+            .unwrap(),
+    )
+    .unwrap();
+    let junk = "$".repeat(64 * 1024);
+    std::fs::write(root.join(path), &junk).unwrap();
+    let mut host = crate::project::Host::open(
+        root,
+        Some(map),
+        None,
+        crate::Permissions {
+            write: true,
+            execute: false,
+        },
+        ComponentRegistry::with_engine_defaults(),
+    )
+    .unwrap();
+    let mut call = |name: &str, args: Value| {
+        let access = host.tools().iter().find(|t| t.name == name).unwrap().access;
+        host.call(name, access, args).unwrap()
+    };
+    let limit = usize::try_from(engine_script::MAX_REPORTED_DIAGNOSTICS).unwrap();
+    let capped = |diags: &Value| {
+        let diags = diags.as_array().unwrap();
+        assert_eq!(diags.len(), limit + 1);
+        let last = &diags[limit];
+        assert_eq!(last["code"], "PS0003", "{last}");
+        last["title"].as_str().unwrap().to_owned()
+    };
+    let read = call("script_read", json!({"path":path}));
+    assert_eq!(
+        capped(&read["draft"]["diagnostics"]),
+        format!("{} more problems not listed", 64 * 1024 + 1 - limit)
+    );
+    let edit = call(
+        "script_edit",
+        json!({"op":"text","dry_run":true,"path":path,
+        "expected_revision":read["draft"]["revision"],"text":format!("{junk}$")}),
+    );
+    assert_eq!(
+        capped(&edit["diagnostics"]),
+        format!("{} more problems not listed", 64 * 1024 + 2 - limit)
+    );
+}

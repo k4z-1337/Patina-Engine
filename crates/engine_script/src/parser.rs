@@ -48,7 +48,9 @@ pub const MAX_SOURCE_BYTES: u32 = 16 * 1024 * 1024;
 /// The UTF-8 byte order mark some editors write at the start of a text file.
 const BYTE_ORDER_MARK: char = '\u{feff}';
 
-/// Parses `source` into a `ScriptFile` AST plus any syntax diagnostics (`PS0001`).
+/// Parses `source` into a `ScriptFile` AST plus any syntax diagnostics (`PS0001`), at most
+/// [`MAX_REPORTED_DIAGNOSTICS`](crate::types::MAX_REPORTED_DIAGNOSTICS) and a `PS0003` count of
+/// the rest.
 ///
 /// One byte order mark at the very start of `source`, as some editors save one, is not part of
 /// the script: it is skipped as if absent. Spans stay byte offsets into `source` as given (so
@@ -88,7 +90,17 @@ pub fn parse_pscript(source: &str) -> (Option<ScriptFile>, Vec<ScriptDiagnostic>
         too_deep: false,
     };
     let file = parser.parse_file();
-    (file, parser.diags)
+    let mut diags = parser.diags;
+    crate::types::cap_diagnostics(&mut diags, reported_limit(1));
+    (file, diags)
+}
+
+/// [`MAX_REPORTED_DIAGNOSTICS`](crate::types::MAX_REPORTED_DIAGNOSTICS) for each of `files`
+/// files, as an in-memory count.
+pub(crate) fn reported_limit(files: usize) -> usize {
+    usize::try_from(crate::types::MAX_REPORTED_DIAGNOSTICS)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(files.max(1))
 }
 
 /// Locates a text or boolean token within its enclosing, possibly parenthesized expression.

@@ -165,6 +165,8 @@ All notable changes to the engine repository are documented in this file.
 
 - Chromium WebTransport sessions no longer drop 5 s after their first reliable message. Chromium opens its QPACK streams lazily, so they arrived empty and the server stopped them. Networking also fixes: datagram floods no longer evict connection or reliable events; WebSocket sends are bounded and never duplicated on retry; a WebTransport CONNECT stream has a byte budget; dropped clients release their sockets and browser objects; and reordered UDP inputs replay identically.
 
+- Patina Script lists at most 200 problems per file, then one `PS0003` that counts the rest. A file of junk used to report one problem per character (262,145 for 256 KiB), all returned by MCP `script_read`.
+
 - Patina Script refuses a second `verb` with the same name (PS0101) and an `extends` whose parent name two files declare (PS0107, naming both files); a module name or `import` picks one. Both used to drop code silently.
 
 - A script tick on a worker pool no longer hangs when a host query panics on a worker, and no longer drops that tick's intents and timers when the pool fails: the work runs on the serial path with the same result. A panicking pool job now fails its handle instead of leaving it unanswered.
