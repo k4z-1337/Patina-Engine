@@ -26,6 +26,21 @@ impl MapView {
         Ok(())
     }
 
+    fn apply(
+        &mut self,
+        request: ViewRequest<'_>,
+        registry: &engine_scene::ComponentRegistry,
+        prefabs: &engine_scene::PrefabRegistry,
+        shake: Vec2,
+    ) -> Result<ViewStatus, ViewError> {
+        let preview = request.dry_run;
+        let status = self.history.execute(request, registry, prefabs)?;
+        if !preview {
+            self.display(status, shake);
+        }
+        Ok(status)
+    }
+
     fn display(&mut self, status: ViewStatus, shake: Vec2) {
         self.camera.projection = status.projection;
         self.camera.center_world = status.center_world + shake;
@@ -49,7 +64,11 @@ impl StudioState {
 
     /// Recenter in logical pixels without changing the map or projection history.
     pub fn set_camera_center(&mut self, logical: Vec2) -> Result<(), ViewError> {
-        self.view.focus(logical, self.camera_shake())
+        self.view.focus(logical, self.camera_shake())?;
+        // Opening a map schedules a fit on the next layout. A more recent
+        // target (including a Play spawn or a pin jump) takes precedence.
+        self.pending_fit_to_map = false;
+        Ok(())
     }
 
     pub(crate) fn focus_camera(&mut self, logical: Vec2) {
@@ -61,6 +80,11 @@ impl StudioState {
     /// Revision of this map's transient projection history.
     pub fn view_revision(&self) -> u64 {
         self.view.history.revision()
+    }
+
+    /// Current projection and independent view undo/redo availability.
+    pub fn view_status(&self) -> Result<ViewStatus, ViewError> {
+        self.view.history.status(self.view.logical)
     }
 
     /// Preview or commit an explicit batch against the active view revision.
@@ -90,7 +114,7 @@ impl StudioState {
                 });
             }
         }
-        let status = self.view.history.execute(
+        self.view.apply(
             ViewRequest {
                 ops,
                 expected_revision,
@@ -100,11 +124,8 @@ impl StudioState {
             },
             &self.registry,
             &self.prefabs,
-        )?;
-        if !dry_run {
-            self.view.display(status, self.camera_shake());
-        }
-        Ok(status)
+            self.camera_shake(),
+        )
     }
 
     /// Select a projection through the active map's guarded view history.

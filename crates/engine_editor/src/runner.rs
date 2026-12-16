@@ -135,8 +135,7 @@ fn share_on_launch(
     Ok(())
 }
 
-/// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
-pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
+fn initial_studio(options: &StudioLaunchOptions) -> Result<StudioState, String> {
     let mut studio = StudioState::new_with_sample();
     if let Some(ref proj_dir) = options.initial_project {
         let has_existing_project = proj_dir.join("patina.project.json").exists()
@@ -247,6 +246,12 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
             .map_err(|e| format!("Failed to start Play-In-Editor: {e}"))?;
     }
 
+    Ok(studio)
+}
+
+/// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
+pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
+    let mut studio = initial_studio(&options)?;
     let keyboard_baseline = if options.run_keyboard_acceptance {
         let ground = studio
             .doc
@@ -1799,6 +1804,28 @@ fn run_headless_patina_studio(
     }
 
     Ok(())
+}
+
+#[test]
+fn viewport_tests_iso_launch_before_play_has_its_own_history() {
+    use engine_scene::viewport::ViewportOp;
+
+    let mut studio = initial_studio(&StudioLaunchOptions {
+        start_isometric: true,
+        start_in_play_mode: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(studio.pie.is_some());
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
+    studio.stop_play();
+    assert_eq!(studio.view_revision(), 1);
+    let scene_revision = studio.undo.revision();
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], 1, false)
+        .unwrap();
+    assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    assert_eq!(studio.undo.revision(), scene_revision);
 }
 
 #[cfg(test)]

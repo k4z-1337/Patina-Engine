@@ -945,13 +945,7 @@ fn draw_title_menu_bar(
                             studio.execute_command_action(CommandAction::ResetCameraView);
                             ui.close();
                         }
-                        if ui
-                            .button("Switch Top down / Diamond isometric  (I)")
-                            .clicked()
-                        {
-                            studio.execute_command_action(CommandAction::ToggleProjection);
-                            ui.close();
-                        }
+                        draw_projection_menu(ui, studio);
                         ui.separator();
                         if ui.button("Edit Ground Layer  (Alt+1)").clicked() {
                             studio.execute_command_action(CommandAction::SelectLayerGround);
@@ -3908,6 +3902,47 @@ fn icon_for_tool(tool: StudioTool) -> StudioIcon {
     }
 }
 
+/// Shared by Map, the compact toolbar's More menu and the wide projection picker.
+fn draw_projection_menu(ui: &mut Ui, studio: &mut StudioState) {
+    use engine_scene::viewport::ViewportOp;
+
+    let status = match studio.view_status() {
+        Ok(status) => status,
+        Err(error) => {
+            studio.last_error_banner = Some(error.to_string());
+            return;
+        }
+    };
+    let mut choice = None;
+    for (label, projection) in [
+        ("Top down", GridProjection::Orthogonal),
+        ("Diamond isometric", GridProjection::Isometric2to1),
+    ] {
+        if ui
+            .selectable_label(status.projection == projection, label)
+            .on_hover_text("Press I in Edit mode to switch projection")
+            .clicked()
+        {
+            choice = Some(ViewportOp::SetProjection { projection });
+        }
+    }
+    ui.separator();
+    for (label, enabled, op) in [
+        ("Undo view change", status.can_undo, ViewportOp::Undo {}),
+        ("Redo view change", status.can_redo, ViewportOp::Redo {}),
+    ] {
+        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            choice = Some(op);
+        }
+    }
+    if let Some(op) = choice {
+        if let Err(error) = studio.apply_viewport(&[op], studio.view_revision(), false) {
+            studio.last_error_banner = Some(error.to_string());
+        }
+        ui.close();
+    }
+}
+
 fn draw_viewport_toolbar(
     ui: &mut Ui,
     studio: &mut StudioState,
@@ -4064,10 +4099,8 @@ fn draw_viewport_toolbar(
                                 studio.execute_command_action(CommandAction::ResetCameraView);
                                 ui.close();
                             }
-                            if ui.button("Switch Top down / Diamond  (I)").clicked() {
-                                studio.execute_command_action(CommandAction::ToggleProjection);
-                                ui.close();
-                            }
+                            draw_projection_menu(ui, studio);
+                            ui.separator();
                             ui.checkbox(&mut studio.snap_to_grid, "Grid Snap  (Alt+S)");
                             ui.checkbox(&mut ui_state.lighting_gizmos.visible, "Lighting gizmos");
                             ui.checkbox(&mut ui_state.physics_gizmos.visible, "Physics gizmos");
@@ -4131,28 +4164,7 @@ fn draw_viewport_toolbar(
                         egui::ComboBox::from_id_salt("vtoolbar_proj_combo")
                             .selected_text(proj_lbl)
                             .width(96.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        studio.camera().projection == GridProjection::Orthogonal,
-                                        "Top down",
-                                    )
-                                    .clicked()
-                                    && studio.camera().projection != GridProjection::Orthogonal
-                                {
-                                    studio.execute_command_action(CommandAction::ToggleProjection);
-                                }
-                                if ui
-                                    .selectable_label(
-                                        studio.camera().projection == GridProjection::Isometric2to1,
-                                        "Diamond isometric",
-                                    )
-                                    .clicked()
-                                    && studio.camera().projection != GridProjection::Isometric2to1
-                                {
-                                    studio.execute_command_action(CommandAction::ToggleProjection);
-                                }
-                            });
+                            .show_ui(ui, |ui| draw_projection_menu(ui, studio));
 
                         let redo_r = ui.add_enabled(
                             studio.document_history_counts().1 > 0 && studio.pie.is_none(),
@@ -6572,6 +6584,8 @@ fn draw_reconnect_digest_game_frame_preview(
 
 #[cfg(test)]
 mod reflected_json_tests;
+#[cfg(test)]
+mod viewport_tests;
 
 #[cfg(test)]
 mod place_browser_tests {
@@ -6853,7 +6867,7 @@ mod place_browser_tests {
     /// Drives one Studio panel headless, frame by frame, with pointer and key events and a
     /// clock, and reads what it shows by accessible names. Only that panel is drawn (not
     /// Studio's global shortcuts); menus, boxes, typing and Ctrl+Z go through egui's own input.
-    struct Window {
+    pub(super) struct Window {
         ctx: egui::Context,
         ui_state: StudioUiInteraction,
         draw: DrawPanel,
@@ -6864,7 +6878,7 @@ mod place_browser_tests {
 
     impl Window {
         /// A fresh window (no egui memory, as a fresh session's) drawing `draw`.
-        fn new(draw: DrawPanel, size: egui::Vec2) -> Self {
+        pub(super) fn new(draw: DrawPanel, size: egui::Vec2) -> Self {
             let ctx = egui::Context::default();
             ctx.enable_accesskit();
             Self {
@@ -6889,7 +6903,7 @@ mod place_browser_tests {
         }
 
         /// Draws one frame 0.1 s after the last with these events.
-        fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
+        pub(super) fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
             self.time += 0.1;
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
@@ -6933,13 +6947,13 @@ mod place_browser_tests {
         }
 
         /// Lets `frames` frames (0.1 s each) pass with no input.
-        fn wait(&mut self, studio: &mut StudioState, frames: u32) {
+        pub(super) fn wait(&mut self, studio: &mut StudioState, frames: u32) {
             for _ in 0..frames {
                 self.frame(studio, Vec::new());
             }
         }
 
-        fn rect_where(
+        pub(super) fn rect_where(
             &self,
             what: &str,
             pick: impl Fn(&str, Option<&str>, bool) -> bool,
@@ -6969,7 +6983,7 @@ mod place_browser_tests {
         }
 
         /// Clicks the control labelled `label`.
-        fn click(&mut self, studio: &mut StudioState, label: &str) {
+        pub(super) fn click(&mut self, studio: &mut StudioState, label: &str) {
             let at = self.rect_where(label, |l, _, _| l == label).center();
             self.click_at(studio, at, egui::PointerButton::Primary);
         }
@@ -6999,7 +7013,12 @@ mod place_browser_tests {
             self.click_at(studio, at, egui::PointerButton::Primary);
         }
 
-        fn key(&mut self, studio: &mut StudioState, key: egui::Key, modifiers: egui::Modifiers) {
+        pub(super) fn key(
+            &mut self,
+            studio: &mut StudioState,
+            key: egui::Key,
+            modifiers: egui::Modifiers,
+        ) {
             let event = |pressed| egui::Event::Key {
                 key,
                 physical_key: None,
