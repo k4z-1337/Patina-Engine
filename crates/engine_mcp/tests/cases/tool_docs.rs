@@ -485,3 +485,18 @@ fn event_cursor_is_discoverable_and_validates_both_fields() {
     assert_eq!(ahead["events"]["entries"], json!([]));
     assert_eq!(c.call("session_info", json!({}), true)["events"], start);
 }
+
+#[test]
+fn selection_presence_is_documented_as_output_only() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = discovery_client(root.path(), false, false, false);
+    let found = c.call("docs_search", json!({"query":"selection"}), true);
+    assert!(
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "session_info" && m["output"] == "selection"),
+        "{found}"
+    );
+}

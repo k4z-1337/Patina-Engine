@@ -1274,6 +1274,23 @@ pub struct BehaviorCard {
 pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
 
 impl StudioState {
+    /// Read the shared tab by history identity without changing the visible map.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn selection_for(&self, origin: u64) -> Option<engine_mcp::embed::MapSelection> {
+        let (doc, primary, secondary) = if self.undo.origin() == origin {
+            (&self.doc, self.selected_entity, &self.secondary_selection)
+        } else {
+            let tab = self
+                .parked_maps
+                .values()
+                .find(|tab| tab.undo.origin() == origin)?;
+            (&tab.doc, tab.selected_entity, &tab.secondary_selection)
+        };
+        Some(engine_mcp::embed::MapSelection::new(
+            doc, primary, secondary,
+        ))
+    }
+
     // A replacement map starts with a fresh view as well as a fresh document.
     fn reset_map_history(&mut self, saved: bool) {
         self.reset_document_history(saved);

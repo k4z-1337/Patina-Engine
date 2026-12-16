@@ -23,7 +23,7 @@ use crate::{
     shared::{Admission, Event, Hub},
 };
 use engine_scene::{
-    ChangeKind, ComponentRegistry, PrefabRegistry, SceneDocument, UndoStack,
+    ChangeKind, ComponentRegistry, PrefabRegistry, SceneDocument, SceneEntityId, UndoStack,
     document::KnownMapFiles, file_ops::ProjectFileHost, project::LockGuard,
 };
 use engine_session::{Endpoint, SessionError};
@@ -174,10 +174,54 @@ pub trait LentFiles {
     fn set_actor(&mut self, actor: &str);
 }
 
+/// Read-only selection for one session_info response. Never stored in the map.
+#[derive(serde::Serialize)]
+pub struct MapSelection {
+    ids: Vec<String>,
+    total: u64,
+    truncated: bool,
+}
+
+impl MapSelection {
+    /// Keep the primary first, then the remaining live IDs in numeric order.
+    /// A parked tab can remember deleted IDs until it is next activated.
+    pub fn new(
+        doc: &SceneDocument,
+        primary: Option<SceneEntityId>,
+        secondary: &BTreeSet<SceneEntityId>,
+    ) -> Self {
+        const LIMIT: u64 = 64;
+        let mut ids = Vec::new();
+        let others = secondary.iter().copied().filter(|id| Some(*id) != primary);
+        let live = primary
+            .into_iter()
+            .chain(others)
+            .filter(|id| doc.entities.contains_key(id));
+        let mut total = 0_u64;
+        for id in live {
+            // Unique members of a single in-memory map, counted at most once each.
+            total += 1;
+            if total <= LIMIT {
+                ids.push(id.0.to_string());
+            }
+        }
+        Self {
+            ids,
+            total,
+            truncated: total > LIMIT,
+        }
+    }
+}
+
 /// A program that lends its map, and its project's files, for [`EmbeddedHost::pump_with`].
 pub trait Lender: LentFiles {
     /// The map to lend now: the one hosting started on, wherever the program holds it.
     fn lend(&mut self) -> LentMap<'_>;
+
+    /// Snapshot the shared map's selection only when session_info asks for it.
+    fn selection(&self) -> Option<MapSelection> {
+        None
+    }
 
     /// Unapplied animators across the program's open maps. Only requested for
     /// `unsaved_drafts`, between lends, so idle pumps never copy definitions.
@@ -467,9 +511,11 @@ impl EmbeddedHost {
                 }
                 LenderCall::SessionInfo => {
                     let dirty = lender.has_map_drafts();
+                    let selection = lender.selection();
                     with_lent(&mut self.host, &mut lender.lend(), |host| {
                         if let Some(session) = host.session_mut() {
                             session.lent_map_drafts = dirty;
+                            session.lent_selection = selection;
                         }
                         self.hub.handle(event, host);
                     });

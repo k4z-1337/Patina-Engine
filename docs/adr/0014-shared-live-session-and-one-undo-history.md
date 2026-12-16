@@ -627,9 +627,23 @@ When `events.gap` is null, `events.entries` contains all events after `since` in
 
 The feed lives in the host session and uses the same committed log for both Studio and headless maps. It reads the bounded tail before switching and when polling. No map copies, document contents, absolute file paths or session credentials are added to events. The handshake and saved formats are unchanged.
 
+### Reading Studio's selection
+
+On the `codex-session-selection` branch, every `session_info` response includes `selection`, even for a read-only client polling an unchanged cursor. Studio resolves the shared map by its history identity and reads that tab’s own selection without changing focus. After a committed map switch, the next read uses the destination tab. Entities deleted since the last visit to a tab are excluded.
+
+For example, a person who selected entity 8 and then added entity 12 sees this selection through MCP.
+
+```json
+{"ids":["12","8"],"total":2,"truncated":false}
+```
+
+The primary ID, if still present, comes first. Remaining IDs follow in numeric order. All IDs are decimal strings. The list holds at most 64 IDs. `total` counts all selected entities still in the shared map and `truncated` tells the reader whether any were omitted. Studio returns an empty list with zero total and `truncated: false` for an empty selection. Headless sessions and embedded hosts without a selection provider return `null`.
+
+Only the person controls the selection. Read again to see changes. They leave the map revision, event cursor and undo history unchanged. The host discards the snapshot after the request.
+
 Still outstanding on this branch:
 - live feed display in Studio, notifications and persistent event cursors;
-- other document leases, selection or activity presence, scopes, proposals or approvals;
+- other document leases, activity presence, scopes, proposals or approvals;
 - path-level conflict detection (`conflict_path` only reports where a refused edit met the newer change);
 - a durable edit journal or audit;
 - host-crash replay.

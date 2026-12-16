@@ -431,6 +431,7 @@ pub struct Session {
     retained: Option<Box<document::Retained>>,
     /// Snapshot for session_info only. Cleared when handing the map back.
     pub(crate) lent_map_drafts: bool,
+    pub(crate) lent_selection: Option<crate::embed::MapSelection>,
     pub(crate) opened_target: Option<(String, u64)>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
@@ -681,6 +682,7 @@ impl Session {
             binding: None,
             opened_target: None,
             lent_map_drafts: false,
+            lent_selection: None,
             host_gpu: None,
         }
     }
@@ -699,6 +701,7 @@ impl Session {
         };
         // Also runs when a malformed or interrupted request never consumed its snapshot.
         self.lent_map_drafts = false;
+        self.lent_selection = None;
         animators.clear();
         std::mem::swap(&mut self.doc, map.doc);
         std::mem::swap(&mut self.history, map.history);
@@ -1326,7 +1329,7 @@ impl Session {
             "session_info" => {
                 let events = self.poll_events(args)?;
                 Ok(
-                    json!({"scene":self.scene_path(),"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty() || self.lent_map_drafts,"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu,"events":events}),
+                    json!({"scene":self.scene_path(),"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty() || self.lent_map_drafts,"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu,"events":events,"selection":self.lent_selection}),
                 )
             }
             "scene_properties" => {

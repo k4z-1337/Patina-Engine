@@ -1686,3 +1686,119 @@ fn event_cursor_clips_merged_drags_and_skips_the_destination_tabs_old_history() 
         assert!(!events.to_string().contains(root.to_str().unwrap()));
     });
 }
+
+#[test]
+fn selection_presence_updates_for_a_reader_without_an_edit_or_event() {
+    let (_p, sessions, root, mut studio, _writer) = studio_sharing_meadowbrook();
+    let mut cmd = super::command(&root, MAIN, false);
+    cmd.env(engine_session::SESSION_DIR_ENV, sessions.path().join("s"));
+    let reader = pump_while(&mut studio, || super::Client::launch_as(cmd, "observer"));
+    studio.select_entity(None, false);
+    let (reader, start) = agent(&mut studio, reader, |c| {
+        c.call("session_info", json!({}), true)
+    });
+    assert_eq!(start["permission"], "read");
+    let empty = json!({"ids":[],"total":0,"truncated":false});
+    assert_eq!(start["selection"], empty);
+    studio.select_entity(Some(SceneEntityId(1)), false);
+    studio.select_entity(Some(SceneEntityId(2)), true);
+    let (reader, info) = agent(&mut studio, reader, |c| {
+        let events = &start["events"];
+        c.call(
+            "session_info",
+            json!({"epoch":events["epoch"],"since":events["cursor"]}),
+            true,
+        )
+    });
+    assert_eq!(
+        info["selection"],
+        json!({"ids":["2","1"],"total":2,"truncated":false})
+    );
+    assert_eq!(info["revision"], start["revision"]);
+    assert_eq!(info["events"], start["events"]);
+    assert_eq!(info["dirty"], start["dirty"]);
+    studio.select_entity(None, false);
+    let (_reader, ()) = agent(&mut studio, reader, |c| {
+        let error = c.call("session_info", json!({"selection":["2"]}), false);
+        assert_eq!(error["code"], "invalid_arguments");
+        assert_eq!(c.call("session_info", json!({}), true)["selection"], empty);
+    });
+}
+
+#[test]
+fn selection_presence_follows_the_shared_history_even_when_parked() {
+    const NORTH: &str = "scenes/north.scene.json";
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    studio.select_entity(Some(SceneEntityId(2)), false);
+    studio.open_project_file(NORTH);
+    studio.select_entity(Some(SceneEntityId(1)), false);
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["scene"], MAIN);
+        assert_eq!(info["selection"]["ids"], json!(["2"]));
+        c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,
+            "expected_revision":info["revision"],"dry_run":false}),
+            true,
+        );
+        assert_eq!(
+            c.call("session_info", json!({}), true)["selection"]["ids"],
+            json!(["1"])
+        );
+    });
+    studio.open_project_file(MAIN);
+    studio.select_entity(Some(SceneEntityId(1)), true);
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["scene"], NORTH);
+        assert_eq!(info["selection"]["ids"], json!(["1"]));
+        // The parked tab can still remember a deleted ID until reactivation.
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":info["revision"],
+            "label":"Delete","dry_run":false,"edits":[{"op":"entity.delete","entity":"1"}]}),
+            true,
+        );
+        assert_eq!(
+            c.call("session_info", json!({}), true)["selection"],
+            json!({"ids":[],"total":0,"truncated":false})
+        );
+    });
+    assert_eq!(studio.selected_entities().len(), 2);
+}
+
+#[test]
+fn selection_presence_bounds_the_list_and_preserves_large_primary_ids() {
+    const BIG: u64 = u64::MAX - 1;
+    let (_p, _s, _root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            super::file_caps::edit_json(root, MAIN, |map| {
+                for id in (100..164).chain([BIG]) {
+                    map["entities"][id.to_string()] = json!({"id":id,"components":{}});
+                }
+                map["next_entity_id"] = json!(u64::MAX);
+            });
+        });
+    studio.select_entity(None, false);
+    for id in (100..164).rev() {
+        studio.select_entity(Some(SceneEntityId(id)), true);
+    }
+    let (c, info) = agent(&mut studio, c, |c| c.call("session_info", json!({}), true));
+    let ids: Vec<_> = (100..164).map(|id| id.to_string()).collect();
+    assert_eq!(
+        info["selection"],
+        json!({"ids":ids,"total":64,"truncated":false})
+    );
+    studio.select_entity(Some(SceneEntityId(BIG)), true);
+    let (_c, info) = agent(&mut studio, c, |c| c.call("session_info", json!({}), true));
+    let ids: Vec<_> = [BIG]
+        .into_iter()
+        .chain(100..163)
+        .map(|id| id.to_string())
+        .collect();
+    assert_eq!(
+        info["selection"],
+        json!({"ids":ids,"total":65,"truncated":true})
+    );
+}

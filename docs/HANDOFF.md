@@ -10631,3 +10631,13 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-session-selection` (from `f9c226d`)
+
+Studio stores a separate entity selection with each map tab. The existing MCP session, history and viewport reads do not report it. This branch adds a read-only snapshot to `session_info` for the shared map.
+
+Each read resolves the shared history’s active or parked tab and filters deleted IDs against its own document. `selection.ids` lists the primary first, followed by other IDs in numeric order, up to 64 decimal strings. `total` and `truncated` describe the complete live selection. An empty list means nothing selected. Headless sessions and lenders without a selection provider return `null`. Selection changes leave revisions and the event cursor alone. See [ADR-0014](adr/0014-shared-live-session-and-one-undo-history.md#reading-studios-selection).
+
+Five cases failed on the previous host. They passed on this branch and in five repeat runs, covering a read-only bridge, unchanged event poll, clearing, switching, parked deletion, 64 and 65 selected entities, a primary ID above 2⁵³, headless reads and discovery. All eight `tools/list` sizes were unchanged, at most 32,746 bytes. No tool, input schema, protocol or saved format changed.
+
+Linux passed 558 MCP tests, 284 editor tests including doctests and 24 distribution tests. Three editor tests for installed players and GL stayed ignored. Formatting, the tooling boundary, strict native and wasm32 library Clippy and the wasm32 editor check passed. No Windows or macOS runtime run.

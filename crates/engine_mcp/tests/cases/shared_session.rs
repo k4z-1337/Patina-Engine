@@ -1574,10 +1574,12 @@ fn agents_see_who_shares_the_map() {
     let _host = host(root, &sessions);
     let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
     let b = Client::launch_as(client(root, &sessions, false), "agent-b");
-    let session = a.call("session_info", json!({}), true)["session"].clone();
+    let info = a.call("session_info", json!({}), true);
+    assert_eq!(info.get("selection"), Some(&Value::Null));
+    let session = &info["session"];
     assert_eq!(
         session,
-        json!({"host": "patina-mcp", "actors": [
+        &json!({"host": "patina-mcp", "actors": [
             {"actor": "stdio:agent-a", "kind": "agent", "write": true, "execute": false},
             {"actor": "stdio:agent-b", "kind": "agent", "write": false, "execute": false},
         ]})
@@ -1602,6 +1604,10 @@ fn agents_see_who_shares_the_map() {
     assert_eq!(
         alone.call("session_info", json!({}), true)["gesture_notices"],
         json!([])
+    );
+    assert_eq!(
+        alone.call("session_info", json!({}), true).get("selection"),
+        Some(&Value::Null)
     );
     assert_eq!(
         alone.call("session_info", json!({}), true)["session"],

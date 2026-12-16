@@ -143,6 +143,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "session_info",
+        "selection",
+        "Studio's read-only entity selection for the shared map, even in a background tab. ids contains up to 64 decimal strings, primary first then others in numeric order. total counts all live selected entities. truncated means some IDs were omitted. Empty ids means none selected. Null means no selection provider, including headless sessions. Read again for changes. Selection does not advance the revision or event cursor.",
+    ),
+    (
+        "session_info",
         "events",
         "Read session_info with no arguments for a snapshot and starting cursor. Poll with epoch=events.epoch and since=events.cursor (decimal) together. Up to 16 committed edit, undo, redo and document.open entries follow in cursor order. Polling never consumes them. If gap is truncated, epoch_changed or ahead, refresh map state and use the new snapshot cursor. Events live only in memory for this session.",
     ),

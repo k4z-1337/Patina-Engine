@@ -955,6 +955,10 @@ impl LentFiles for SharedMap<'_> {
 }
 
 impl Lender for SharedMap<'_> {
+    fn selection(&self) -> Option<engine_mcp::embed::MapSelection> {
+        self.studio.selection_for(self.origin)
+    }
+
     fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         self.studio.unsaved_animators()
     }
