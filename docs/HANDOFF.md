@@ -10513,3 +10513,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-export-issue-fields` (from `ebce41f`)
+
+Item 295 follow-up. The read-error tests check the changed asset's code, path, asset, expected and actual values and original message. They also check the exact byte limit above 2³² and the fallback when no limit is supplied. The tests caught a changed read reported as unreadable, a dropped limit and a fabricated zero-byte fallback. The production source matches `ebce41f` byte for byte.
+
+The [export issue table](sprite-import.md#export-issues) distinguishes three Studio-only job and project errors from the shared exporter. A test exercises the 17 fixed codes from the current `issue.rs` constructors and checks the table. It caught both missing shared entries, `internal` and `export_count_limit`. Host-supplied codes remain outside that test. Eleven focused native export and file tests passed with `import-authoring`. Formatting, diff checks and strict native test and browser Wasm library Clippy passed. Export authoring is native-only.
