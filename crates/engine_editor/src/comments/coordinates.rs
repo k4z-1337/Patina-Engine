@@ -107,3 +107,26 @@ fn shake_is_a_pixel_offset_in_the_flat_game_frame() {
     assert_eq!(pin.camera.position, (FOOT + shake).to_array());
     assert_eq!(pin.pin.window_physical_px, [317., 185.]);
 }
+
+#[test]
+fn toggling_projection_mid_shake_preserves_the_clean_frame_and_pin() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut studio, mut dock) = paused(data.path());
+    let shake = Vec2::new(3., -5.);
+    studio.pie.as_mut().unwrap().camera_shake = shake;
+    studio.camera.center_world = DIAMOND_FOOT + shake;
+    for expected in [FOOT, DIAMOND_FOOT] {
+        studio.execute_command_action(crate::CommandAction::ToggleProjection);
+        assert_eq!(
+            crate::viewport_gpu::game_frame_center(&studio),
+            FOOT + shake
+        );
+        assert_eq!(studio.camera.center_world, expected + shake);
+        dock.note = "Projection during shake".into();
+        dock.save(&studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+            .unwrap();
+        let pin = &dock.entries[0].comment;
+        assert_eq!(pin.camera.position, (FOOT + shake).to_array());
+        assert_eq!(pin.pin.window_physical_px, [317., 185.]);
+    }
+}

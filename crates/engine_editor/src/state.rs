@@ -5922,12 +5922,16 @@ end
             }
             CommandAction::ToggleProjection => {
                 let ts = self.doc.tile_size.max(1) as f32;
-                let logical_center = self.camera.view_to_logical(self.camera.center_world, ts);
+                // Shake is a screen offset in either projection.
+                let shake = self.pie.as_ref().map_or(Vec2::ZERO, |pie| pie.camera_shake);
+                let logical_center = self
+                    .camera
+                    .view_to_logical(self.camera.center_world - shake, ts);
                 self.camera.projection = match self.camera.projection {
                     GridProjection::Orthogonal => GridProjection::Isometric2to1,
                     GridProjection::Isometric2to1 => GridProjection::Orthogonal,
                 };
-                self.camera.center_world = self.camera.logical_to_view(logical_center, ts);
+                self.camera.center_world = self.camera.logical_to_view(logical_center, ts) + shake;
             }
             CommandAction::ToggleTheme => {
                 self.theme = match self.theme {
