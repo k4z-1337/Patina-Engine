@@ -33,14 +33,7 @@ pub(crate) fn game_frame_center(studio: &StudioState) -> Vec2 {
     let Some(play) = &studio.pie else {
         return studio.clamped_game_camera_center();
     };
-    let camera = &studio.camera;
-    if camera.projection == GridProjection::Orthogonal {
-        return camera.center_world;
-    }
-    camera.view_to_logical(
-        camera.center_world - play.camera_shake,
-        studio.doc.tile_size as f32,
-    ) + play.camera_shake
+    studio.camera_center() + play.camera_shake
 }
 
 /// Atlas dimensions in texels (`16` columns × `32 px` = `512 px` wide, `256 px` tall).
@@ -1720,28 +1713,28 @@ impl WgpuViewportRenderer {
         let vp_size = Vec2::new(target.width as f32, target.height as f32);
         let ts = studio.doc.tile_size.max(1) as f32;
         let is_iso =
-            !hide_editor_chrome && studio.camera.projection == GridProjection::Isometric2to1;
+            !hide_editor_chrome && studio.camera().projection == GridProjection::Isometric2to1;
         let zoom = if hide_editor_chrome {
             1.0
         } else {
-            studio.camera.effective_px_scale().max(0.25)
+            studio.camera().effective_px_scale().max(0.25)
         };
         let active_cam_center = if hide_editor_chrome {
             game_frame_center(studio)
         } else {
-            studio.camera.center_world
+            studio.camera().center_world
         };
 
         let (view_min, view_max) = if is_iso {
             let corners = [
-                studio.camera.screen_to_world(Vec2::ZERO, vp_size, ts),
+                studio.camera().screen_to_world(Vec2::ZERO, vp_size, ts),
                 studio
-                    .camera
+                    .camera()
                     .screen_to_world(Vec2::new(vp_size.x, 0.0), vp_size, ts),
                 studio
-                    .camera
+                    .camera()
                     .screen_to_world(Vec2::new(0.0, vp_size.y), vp_size, ts),
-                studio.camera.screen_to_world(vp_size, vp_size, ts),
+                studio.camera().screen_to_world(vp_size, vp_size, ts),
             ];
             let mut min_l = corners[0];
             let mut max_l = corners[0];
@@ -1789,7 +1782,7 @@ impl WgpuViewportRenderer {
 
         let tile_box_at = |logical_min: Vec2| -> (Vec2, Vec2, f32) {
             if is_iso {
-                let top_center = studio.camera.logical_to_view(logical_min, ts);
+                let top_center = studio.camera().logical_to_view(logical_min, ts);
                 (
                     Vec2::new(top_center.x - ts * 0.5, top_center.y),
                     Vec2::new(ts, ts * 0.5),
@@ -2016,7 +2009,7 @@ impl WgpuViewportRenderer {
             .unwrap_or(false);
         let draw_collision = !hide_editor_chrome
             && studio.pie.is_none()
-            && (studio.camera.show_collision
+            && (studio.camera().show_collision
                 || col_layer_vis
                 || studio.active_layer == "Collision");
         if draw_collision && let Some(col_layer) = studio.doc.layer("Collision") {
@@ -2103,7 +2096,7 @@ impl WgpuViewportRenderer {
         }
 
         // 4. Crisp tile grid lines over the map bounds (Edit mode).
-        if !hide_editor_chrome && studio.camera.show_grid && studio.pie.is_none() {
+        if !hide_editor_chrome && studio.camera().show_grid && studio.pie.is_none() {
             if is_iso {
                 let first = map_min.max(view_min);
                 let last = map_max.min(view_max);
@@ -2255,7 +2248,7 @@ impl WgpuViewportRenderer {
         // as it draws sprites: a schematic, since the game has no isometric view.
         self.glow.gather(studio, &live_positions, |p| {
             if is_iso {
-                studio.camera.logical_to_view(p, ts)
+                studio.camera().logical_to_view(p, ts)
             } else {
                 p
             }
@@ -2480,7 +2473,7 @@ impl WgpuViewportRenderer {
             }
             if let Some(reference) = imported::Reference::from_components(&resolved) {
                 let view = if is_iso {
-                    studio.camera.logical_to_view(pos, ts)
+                    studio.camera().logical_to_view(pos, ts)
                 } else {
                     pos
                 };
@@ -2645,7 +2638,7 @@ impl WgpuViewportRenderer {
                         };
                         let uv = if flip { base_uv.flipped_x() } else { base_uv };
                         let draw_min = if is_iso {
-                            let view_foot = studio.camera.logical_to_view(pos, ts);
+                            let view_foot = studio.camera().logical_to_view(pos, ts);
                             Vec2::new(
                                 (view_foot.x - eff_piv.x).round(),
                                 (view_foot.y - eff_piv.y).round(),
@@ -2792,7 +2785,7 @@ impl WgpuViewportRenderer {
                     };
                     let size = Vec2::new(uv.px_size[0] as f32, uv.px_size[1] as f32);
                     let draw_min = if is_iso {
-                        let view_foot = studio.camera.logical_to_view(pos, ts);
+                        let view_foot = studio.camera().logical_to_view(pos, ts);
                         Vec2::new((view_foot.x - piv.x).round(), (view_foot.y - piv.y).round())
                     } else {
                         Vec2::new((pos.x - piv.x).round(), (pos.y - piv.y).round())
@@ -2883,7 +2876,7 @@ impl WgpuViewportRenderer {
 
             let foot_center = if is_iso {
                 studio
-                    .camera
+                    .camera()
                     .logical_to_view(pos + Vec2::splat(ts * 0.5), ts)
             } else {
                 Vec2::new(pos.x + ts * 0.5, pos.y + ts)
@@ -2943,7 +2936,9 @@ impl WgpuViewportRenderer {
         // Temporary preview explorer spawned when an empty template has no `PlayerSpawn` entity yet.
         for p in extra_pie_actors {
             let foot_center = if is_iso {
-                studio.camera.logical_to_view(p + Vec2::splat(ts * 0.5), ts)
+                studio
+                    .camera()
+                    .logical_to_view(p + Vec2::splat(ts * 0.5), ts)
             } else {
                 Vec2::new(p.x + ts * 0.5, p.y + ts)
             };
@@ -3009,7 +3004,7 @@ impl WgpuViewportRenderer {
                     _ => engine_core::RenderLayer::OVERHEAD.0,
                 };
                 let y = if is_iso {
-                    studio.camera.logical_to_view(d.foot_pos, ts).y
+                    studio.camera().logical_to_view(d.foot_pos, ts).y
                 } else {
                     d.foot_pos.y
                 };
@@ -3056,7 +3051,7 @@ impl WgpuViewportRenderer {
                         && d.scene_id == studio.selected_entity
                     {
                         let gizmo_foot = if is_iso {
-                            studio.camera.logical_to_view(d.foot_pos, ts)
+                            studio.camera().logical_to_view(d.foot_pos, ts)
                         } else {
                             d.foot_pos
                         };
@@ -3112,7 +3107,7 @@ impl WgpuViewportRenderer {
                     missing_warning,
                 } => {
                     let p_view = if is_iso {
-                        studio.camera.logical_to_view(d.foot_pos, ts)
+                        studio.camera().logical_to_view(d.foot_pos, ts)
                     } else {
                         d.foot_pos
                     };
@@ -3148,7 +3143,7 @@ impl WgpuViewportRenderer {
         for (id, pos, cfg) in &particle_previews {
             for p in cfg.sample_preview_particles(*pos, particle_secs, 48) {
                 let center = if is_iso {
-                    studio.camera.logical_to_view(p.center_plane, ts)
+                    studio.camera().logical_to_view(p.center_plane, ts)
                 } else {
                     p.center_plane
                 };
@@ -3170,7 +3165,7 @@ impl WgpuViewportRenderer {
                     pos.y + cfg.offset[1] - cfg.height_offset,
                 );
                 let center = if is_iso {
-                    studio.camera.logical_to_view(origin_plane, ts)
+                    studio.camera().logical_to_view(origin_plane, ts)
                 } else {
                     origin_plane
                 };
@@ -3192,7 +3187,7 @@ impl WgpuViewportRenderer {
                 }
                 let origin_plane = Vec2::new(pos.x, pos.y - cfg.height_offset);
                 let center = if is_iso {
-                    studio.camera.logical_to_view(origin_plane, ts)
+                    studio.camera().logical_to_view(origin_plane, ts)
                 } else {
                     origin_plane
                 };
@@ -3338,7 +3333,10 @@ impl WgpuViewportRenderer {
         }
 
         // 7. 640×360 game camera frame guide centered on `PlayerSpawn` clamped to map bounds (`#39` item 2.1).
-        if !hide_editor_chrome && studio.pie.is_none() && studio.camera.show_camera_frame && !is_iso
+        if !hide_editor_chrome
+            && studio.pie.is_none()
+            && studio.camera().show_camera_frame
+            && !is_iso
         {
             let cam_center = studio.clamped_game_camera_center();
             let cam_half = Vec2::new(320.0, 180.0);
@@ -3477,7 +3475,7 @@ impl WgpuViewportRenderer {
         );
         let sh_anchor = Vec2::new(pos.x, pos.y - 1.0);
         let sh_min = if is_iso {
-            let vf = studio.camera.logical_to_view(sh_anchor, ts);
+            let vf = studio.camera().logical_to_view(sh_anchor, ts);
             Vec2::new((vf.x - sh_piv.x).round(), (vf.y - sh_piv.y).round())
         } else {
             Vec2::new(
@@ -4010,7 +4008,7 @@ mod glow_tests {
             let tex = renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
             let px = engine_render::read_texture_rgba8(&gpu, &tex).unwrap();
             let cam = if studio.pie.is_some() {
-                studio.camera.center_world
+                studio.camera().center_world
             } else {
                 studio.clamped_game_camera_center()
             };
@@ -4090,9 +4088,11 @@ mod glow_tests {
             layer.chunks.clear();
         }
         let ts = f32::from(u16::try_from(studio.doc.tile_size.max(1)).unwrap());
-        studio.camera.projection = GridProjection::Isometric2to1;
-        studio.camera.zoom_index = 1;
-        studio.camera.pixels_per_point = 1.0;
+        studio
+            .set_projection(GridProjection::Isometric2to1)
+            .unwrap();
+        *studio.camera_zoom_index_mut() = 1;
+        studio.set_pixels_per_point(1.0);
         let o = studio.clamped_game_camera_center().round();
         // The flat test's lights: a blue point light, a torch aimed along +X, a lamp aimed down.
         let lights = [
@@ -4118,8 +4118,8 @@ mod glow_tests {
             ),
         ];
         let torch = lights[1];
-        studio.camera.center_world = studio.camera.logical_to_view(o, ts).round();
-        let zoom = studio.camera.effective_px_scale();
+        studio.set_camera_center(o).unwrap();
+        let zoom = studio.camera().effective_px_scale();
         assert!((zoom - 1.0).abs() < f32::EPSILON);
 
         let shot = |renderer: &mut WgpuViewportRenderer, studio: &StudioState| -> Vec<u8> {
@@ -4149,7 +4149,7 @@ mod glow_tests {
                         extract_xy(&r.components) + if *id == torch { shift } else { Vec2::ZERO };
                     // Projected centres can fall on half texels; `LightInstance::new` snaps
                     // them to whole texels, as sprite origins are.
-                    let at = (studio.camera.logical_to_view(at, ts) + Vec2::splat(0.5)).floor();
+                    let at = (studio.camera().logical_to_view(at, ts) + Vec2::splat(0.5)).floor();
                     r.components.get("engine.point_light2d").map_or_else(
                         || {
                             ExtractedLight::spot(
@@ -4185,8 +4185,8 @@ mod glow_tests {
                 let v = c.components.values_mut().find(|v| v.get("color").is_some());
                 v.unwrap()["color"] = colour;
             }
-            let cam = studio.camera.center_world;
-            let torch_at = studio.camera.world_to_screen(
+            let cam = studio.camera().center_world;
+            let torch_at = studio.camera().world_to_screen(
                 extract_xy(&studio.doc.entities[&torch].components) + shift,
                 Vec2::new(640.0, 360.0),
                 ts,
@@ -4231,7 +4231,7 @@ mod glow_tests {
                 }
             }
             // The blue point light centres on its projected position, not its flat one.
-            let point_at = studio.camera.world_to_screen(
+            let point_at = studio.camera().world_to_screen(
                 extract_xy(&studio.doc.entities[&lights[0]].components),
                 Vec2::new(640.0, 360.0),
                 ts,
@@ -4248,7 +4248,7 @@ mod glow_tests {
         };
         check(&mut renderer, &mut studio, Vec2::ZERO, "iso edit");
         studio.start_play().unwrap();
-        studio.camera.center_world = studio.camera.logical_to_view(o, ts).round();
+        studio.set_camera_center(o).unwrap();
         check(&mut renderer, &mut studio, Vec2::ZERO, "iso play");
         // In Play the glow follows the light where the running game moves it.
         let pie = studio.pie.as_mut().unwrap();

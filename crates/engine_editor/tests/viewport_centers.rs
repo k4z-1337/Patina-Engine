@@ -37,9 +37,9 @@ fn clean_play_frame_keeps_the_follow_center_when_the_editor_switches_projection(
         .paint_specific_tile_at("Ground", IVec2::new(28, 18), 1, None)
         .unwrap();
     studio.start_play().unwrap();
-    let spawn = studio.camera.center_world;
+    let spawn = studio.camera().center_world;
     studio.step_play(0.05, Vec2::X);
-    let follow = studio.camera.center_world;
+    let follow = studio.camera().center_world;
     assert!(follow.x > spawn.x && follow.x > 0.0 && follow.y > 0.0 && follow.x != follow.y);
     let flat = frame(&studio);
     assert_eq!(flat.len(), 640 * 360 * 4);
@@ -48,8 +48,8 @@ fn clean_play_frame_keeps_the_follow_center_when_the_editor_switches_projection(
 
     // Compare the same Play tick. Only the editor's view changes.
     studio.execute_command_action(CommandAction::ToggleProjection);
-    assert_eq!(studio.camera.projection, GridProjection::Isometric2to1);
-    assert_ne!(studio.camera.center_world, follow);
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
+    assert_ne!(studio.camera().center_world, follow);
     let diamond = frame(&studio);
     assert_eq!(diamond.len(), flat.len());
     let changed = pixels

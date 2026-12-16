@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         paused_at_fixed_tick: 60,
         resolved_pin: &resolved,
         camera: CameraSnapshotV1 {
-            position: studio.camera.center_world.to_array(),
+            position: studio.camera().center_world.to_array(),
             zoom: 1,
             zoom_steps: 0,
             viewport_logical_size: size,

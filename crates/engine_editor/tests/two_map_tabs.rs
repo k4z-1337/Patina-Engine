@@ -72,7 +72,7 @@ fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
     studio.selected_entity = studio.doc.entities.keys().next_back().copied();
     let selected = studio.selected_entity;
     studio.cursor_tile = IVec2::new(-2, 11);
-    studio.camera.center_world = Vec2::new(81.0, 43.0);
+    studio.set_camera_center(Vec2::new(81.0, 43.0)).unwrap();
     studio.active_layer = "Decor".into();
     studio.pending_fit_to_map = false;
     studio.autosave_timer_secs = 42.0;
@@ -83,7 +83,7 @@ fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
     assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 0);
     assert!(studio.is_project_path_dirty(A));
     assert!(!studio.is_project_path_dirty(B));
-    assert_ne!(studio.camera.center_world, Vec2::new(81.0, 43.0));
+    assert_ne!(studio.camera().center_world, Vec2::new(81.0, 43.0));
     assert!(studio.has_any_unsaved_changes());
     studio
         .paint_specific_tile_at("Ground", tile, 7, None)
@@ -95,7 +95,7 @@ fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
     assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 4);
     assert_eq!(studio.selected_entity, selected);
     assert_eq!(studio.cursor_tile, IVec2::new(-2, 11));
-    assert_eq!(studio.camera.center_world, Vec2::new(81.0, 43.0));
+    assert_eq!(studio.camera().center_world, Vec2::new(81.0, 43.0));
     assert_eq!(studio.active_layer, "Decor");
     assert!(studio.layer_locked["Collision"]);
     assert_eq!(studio.autosave_timer_secs, 42.0);
@@ -288,7 +288,7 @@ fn document_open_keeps_the_viewport_and_blocks_an_animator_only_on_the_outgoing_
     studio.animator_drafts.discard_unsaved();
     studio.activate_open_tab(tab(&studio, B));
     studio.selected_entity = Some(id);
-    studio.camera.center_world = Vec2::new(321.0, 123.0);
+    studio.set_camera_center(Vec2::new(321.0, 123.0)).unwrap();
     studio.cursor_tile = IVec2::new(11, -2);
     studio.autosave_timer_secs = 42.0;
     let preview = studio.share_map_instead(B, &expected, true).unwrap();
@@ -304,7 +304,7 @@ fn document_open_keeps_the_viewport_and_blocks_an_animator_only_on_the_outgoing_
     assert_eq!(studio.files.active_tab, active);
     assert_eq!(studio.files.open_tabs, tabs);
     assert_eq!(studio.selected_entity, Some(id));
-    assert_eq!(studio.camera.center_world, Vec2::new(321.0, 123.0));
+    assert_eq!(studio.camera().center_world, Vec2::new(321.0, 123.0));
     assert_eq!(studio.cursor_tile, IVec2::new(11, -2));
     assert_eq!(studio.autosave_timer_secs, 42.0);
     assert_eq!(project.files(), disk);

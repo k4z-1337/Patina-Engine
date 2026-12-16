@@ -222,7 +222,7 @@ fn draw_studio_ui_frame(
         ui_state.applied_theme = Some(studio.theme);
     }
 
-    studio.camera.pixels_per_point = ctx.pixels_per_point();
+    studio.set_pixels_per_point(ctx.pixels_per_point());
     if studio.digest_banner_preview {
         draw_reconnect_digest_game_frame_preview(root_ui, studio, ui_state, viewport_tex_id);
         return;
@@ -298,7 +298,7 @@ fn draw_studio_ui_frame(
                 .filter(|p| rect.contains(*p))
                 .map(|p| {
                     let scale = ctx.pixels_per_point();
-                    studio.camera.screen_to_world(
+                    studio.camera().screen_to_world(
                         Vec2::new(p.x - rect.min.x, p.y - rect.min.y) * scale,
                         Vec2::new(rect.width(), rect.height()) * scale,
                         studio.doc.tile_size.max(1) as f32,
@@ -926,12 +926,9 @@ fn draw_title_menu_bar(
                         ui.checkbox(&mut ui_state.physics_gizmos.visible, "Physics gizmos");
                         ui.checkbox(&mut ui_state.rig_gizmos.visible, "Rig gizmos");
                         ui.checkbox(&mut ui_state.spline_gizmos.visible, "Spline gizmos");
-                        ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
-                        ui.checkbox(&mut studio.camera.show_collision, "Collision Overlay  (C)");
-                        ui.checkbox(
-                            &mut studio.camera.show_camera_frame,
-                            "640×360 Game Camera Frame",
-                        );
+                        ui.checkbox(studio.camera_show_grid_mut(), "Tile Grid  (H)");
+                        ui.checkbox(studio.camera_show_collision_mut(), "Collision Overlay  (C)");
+                        ui.checkbox(studio.camera_show_frame_mut(), "640×360 Game Camera Frame");
                         ui.separator();
                         let theme_label = match studio.theme {
                             StudioTheme::PatinaDark => "Switch to Patina Light Theme",
@@ -1438,8 +1435,8 @@ fn draw_status_footer(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let zoom_pct = (studio.camera.scale() * 100.0).round() as i32;
-                    let proj_name = match studio.camera.projection {
+                    let zoom_pct = (studio.camera().scale() * 100.0).round() as i32;
+                    let proj_name = match studio.camera().projection {
                         GridProjection::Orthogonal => "Top down",
                         GridProjection::Isometric2to1 => "Diamond",
                     };
@@ -2260,7 +2257,7 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                                 .layer_visibility
                                 .insert(layer_name.to_owned(), !is_visible);
                             if layer_name == "Collision" {
-                                studio.camera.show_collision = !is_visible;
+                                *studio.camera_show_collision_mut() = !is_visible;
                             }
                         }
                     });
@@ -2565,10 +2562,7 @@ fn draw_prefab_browser(
                             .clicked()
                         {
                             studio.selected_prefab_id = pid.clone();
-                            let ts = studio.doc.tile_size.max(1) as f32;
-                            let target = studio
-                                .camera
-                                .view_to_logical(studio.camera.center_world, ts);
+                            let target = studio.camera_center();
                             if let Ok(new_id) = studio.place_prefab_at(&pid, target) {
                                 studio.selected_entity = Some(new_id);
                                 studio.active_tool = StudioTool::Move;
@@ -2628,8 +2622,7 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
         }
         if row_resp.double_clicked() {
             studio.select_entity(Some(id), false);
-            let ts = studio.doc.tile_size.max(1) as f32;
-            studio.camera.center_world = studio.camera.logical_to_view(xy, ts);
+            studio.focus_camera(xy);
         }
     }
 }
@@ -2848,9 +2841,7 @@ fn draw_inspector_panel(
                             .on_hover_text("Center viewport camera on this entity")
                             .clicked()
                         {
-                            let ts = studio.doc.tile_size.max(1) as f32;
-                            studio.camera.center_world =
-                                studio.camera.logical_to_view(extract_xy(&resolved), ts);
+                            studio.focus_camera(extract_xy(&resolved));
                         }
                         let del_r = ui.small_button(RichText::new("Delete").color(p.error));
                         paint_focus_ring(ui, &del_r, studio.theme);
@@ -3826,7 +3817,7 @@ fn draw_central_workspace(
             let ts = studio.doc.tile_size.max(1) as f32;
             let hovered = response.hover_pos().map(|hp| {
                 let local = Vec2::new((hp.x - rect.min.x) * ppp, (hp.y - rect.min.y) * ppp);
-                studio.camera.screen_to_world(local, vp_px_vec, ts)
+                studio.camera().screen_to_world(local, vp_px_vec, ts)
             });
             // A parked pointer must not move a keyboard cursor, including when returning
             // from another document. A fresh pointer movement or click takes over immediately.
@@ -3854,7 +3845,7 @@ fn draw_central_workspace(
             if response.hovered() {
                 let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                 if scroll_y.abs() > 0.5 && studio.modal.is_none() && !studio.command_palette_open {
-                    studio.camera.step_zoom(if scroll_y > 0.0 { 1 } else { -1 });
+                    studio.step_zoom(if scroll_y > 0.0 { 1 } else { -1 });
                 }
             }
 
@@ -3863,8 +3854,8 @@ fn draw_central_workspace(
             if is_panning {
                 let delta_pts = response.drag_delta();
                 let delta_world = Vec2::new(delta_pts.x * ppp, delta_pts.y * ppp)
-                    / studio.camera.effective_px_scale();
-                studio.camera.center_world -= delta_world;
+                    / studio.camera().effective_px_scale();
+                studio.pan_camera(-delta_world);
             } else if studio.modal.is_none()
                 && !studio.command_palette_open
                 && ui_state.dragging_prefab.is_none()
@@ -4082,9 +4073,9 @@ fn draw_viewport_toolbar(
                             ui.checkbox(&mut ui_state.physics_gizmos.visible, "Physics gizmos");
                             ui.checkbox(&mut ui_state.rig_gizmos.visible, "Rig gizmos");
                             ui.checkbox(&mut ui_state.spline_gizmos.visible, "Spline gizmos");
-                            ui.checkbox(&mut studio.camera.show_grid, "Tile Grid  (H)");
+                            ui.checkbox(studio.camera_show_grid_mut(), "Tile Grid  (H)");
                             ui.checkbox(
-                                &mut studio.camera.show_collision,
+                                studio.camera_show_collision_mut(),
                                 "Collision Overlay  (C)",
                             );
                             if ui
@@ -4113,7 +4104,7 @@ fn draw_viewport_toolbar(
                         }
                     }
 
-                    let zoom_pct = (studio.camera.scale() * 100.0).round() as i32;
+                    let zoom_pct = (studio.camera().scale() * 100.0).round() as i32;
                     egui::ComboBox::from_id_salt("vtoolbar_zoom_combo")
                         .selected_text(format!("{zoom_pct}%"))
                         .width(68.0)
@@ -4121,7 +4112,7 @@ fn draw_viewport_toolbar(
                             for (idx, &sc) in ZOOM_SCALES.iter().enumerate() {
                                 let pct = (sc * 100.0).round() as i32;
                                 ui.selectable_value(
-                                    &mut studio.camera.zoom_index,
+                                    studio.camera_zoom_index_mut(),
                                     idx,
                                     format!("{pct}%"),
                                 );
@@ -4133,7 +4124,7 @@ fn draw_viewport_toolbar(
                         });
 
                     if !narrow_vp {
-                        let proj_lbl = match studio.camera.projection {
+                        let proj_lbl = match studio.camera().projection {
                             GridProjection::Orthogonal => "Top down",
                             GridProjection::Isometric2to1 => "Diamond",
                         };
@@ -4143,21 +4134,21 @@ fn draw_viewport_toolbar(
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(
-                                        studio.camera.projection == GridProjection::Orthogonal,
+                                        studio.camera().projection == GridProjection::Orthogonal,
                                         "Top down",
                                     )
                                     .clicked()
-                                    && studio.camera.projection != GridProjection::Orthogonal
+                                    && studio.camera().projection != GridProjection::Orthogonal
                                 {
                                     studio.execute_command_action(CommandAction::ToggleProjection);
                                 }
                                 if ui
                                     .selectable_label(
-                                        studio.camera.projection == GridProjection::Isometric2to1,
+                                        studio.camera().projection == GridProjection::Isometric2to1,
                                         "Diamond isometric",
                                     )
                                     .clicked()
-                                    && studio.camera.projection != GridProjection::Isometric2to1
+                                    && studio.camera().projection != GridProjection::Isometric2to1
                                 {
                                     studio.execute_command_action(CommandAction::ToggleProjection);
                                 }
@@ -4472,7 +4463,7 @@ fn draw_viewport_overlays(
         for id in &studio.secondary_selection {
             if let Ok(data) = studio.resolve_effective_components(*id) {
                 let pos = extract_xy(&data);
-                let xy = studio.camera.world_to_screen(pos, vp_px_vec, ts) / ppp;
+                let xy = studio.camera().world_to_screen(pos, vp_px_vec, ts) / ppp;
                 ui.painter().circle_stroke(
                     rect.min + vec2(xy.x, xy.y),
                     6.0,
@@ -4493,9 +4484,9 @@ fn draw_viewport_overlays(
         } else {
             pos + Vec2::new(ts * 0.5, ts)
         };
-        let foot_px = studio.camera.world_to_screen(foot_world, vp_px_vec, ts);
+        let foot_px = studio.camera().world_to_screen(foot_world, vp_px_vec, ts);
         let foot_pt = Pos2::new(rect.min.x + foot_px.x / ppp, rect.min.y + foot_px.y / ppp);
-        let sprite_h_pts = (67.0 * studio.camera.effective_px_scale() / ppp).clamp(28.0, 260.0);
+        let sprite_h_pts = (67.0 * studio.camera().effective_px_scale() / ppp).clamp(28.0, 260.0);
         let tag_center = Pos2::new(foot_pt.x, foot_pt.y - sprite_h_pts - 14.0);
         if rect.shrink(16.0).contains(tag_center) {
             let nm = entity_short_name(&res);
@@ -4520,7 +4511,7 @@ fn draw_viewport_overlays(
 
             if matches!(studio.active_tool, StudioTool::Select | StudioTool::Move) {
                 let arm_pts =
-                    (ts * 1.15 * studio.camera.effective_px_scale() / ppp).clamp(28.0, 120.0);
+                    (ts * 1.15 * studio.camera().effective_px_scale() / ppp).clamp(28.0, 120.0);
                 let x_badge = Rect::from_center_size(
                     Pos2::new(foot_pt.x + arm_pts + 10.0, foot_pt.y),
                     vec2(18.0, 18.0),
@@ -4584,7 +4575,7 @@ fn draw_viewport_overlays(
     if studio.pie.is_none() && (map_has_focus || pointer_inside) {
         let tc = studio.cursor_tile;
         let cell_world = Vec2::new((tc.x as f32 + 1.0) * ts, tc.y as f32 * ts);
-        let cell_px = studio.camera.world_to_screen(cell_world, vp_px_vec, ts);
+        let cell_px = studio.camera().world_to_screen(cell_world, vp_px_vec, ts);
         let anchor = Pos2::new(
             (rect.min.x + cell_px.x / ppp + 8.0).clamp(rect.min.x + 12.0, rect.max.x - 220.0),
             (rect.min.y + cell_px.y / ppp - 12.0).clamp(rect.min.y + 44.0, rect.max.y - 36.0),
@@ -4639,7 +4630,7 @@ fn draw_viewport_overlays(
         let (bmin, bmax) = studio.painted_map_tile_bounds();
         let w_tiles = (bmax.x - bmin.x + 1).max(1);
         let h_tiles = (bmax.y - bmin.y + 1).max(1);
-        let bl_px = studio.camera.world_to_screen(
+        let bl_px = studio.camera().world_to_screen(
             Vec2::new(bmin.x as f32 * ts, (bmax.y + 1) as f32 * ts),
             vp_px_vec,
             ts,
@@ -6385,7 +6376,7 @@ fn draw_reconnect_digest_game_frame_preview(
         ((rect.width() * ppp).round() as u32).max(64),
         ((rect.height() * ppp).round() as u32).max(64),
     ];
-    studio.camera.center_world = glam::Vec2::ZERO;
+    studio.focus_camera(glam::Vec2::ZERO);
 
     egui::CentralPanel::default()
         .frame(Frame::NONE.fill(p.bg_app))

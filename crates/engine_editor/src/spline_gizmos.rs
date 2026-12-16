@@ -98,7 +98,7 @@ impl SplineGizmos {
         let tile = studio.doc.tile_size.max(1) as f32;
         let painter = ui.painter().with_clip_rect(rect);
         let project = |p: Vec2| -> Pos2 {
-            let screen = studio.camera.world_to_screen(p, viewport, tile) / ppp;
+            let screen = studio.camera().world_to_screen(p, viewport, tile) / ppp;
             rect.min + egui::vec2(screen.x, screen.y)
         };
 

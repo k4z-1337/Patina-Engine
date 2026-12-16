@@ -300,17 +300,6 @@ impl StudioComments {
         self.note.clear();
         Ok(())
     }
-    fn frame_point(studio: &mut StudioState, logical: Vec2) {
-        let shake = studio
-            .pie
-            .as_ref()
-            .map_or(Vec2::ZERO, |pie| pie.camera_shake);
-        studio.camera.center_world = studio
-            .camera
-            .logical_to_view(logical, studio.doc.tile_size as f32)
-            + shake;
-    }
-
     fn jump(studio: &mut StudioState, comment: &CommentJsonV1) -> Result<(), String> {
         let scene = comment
             .studio_scene
@@ -333,7 +322,9 @@ impl StudioComments {
             studio.select_entity(Some(id), false);
         }
         if let Some(xy) = comment.pin.plane_xy {
-            Self::frame_point(studio, Vec2::from_array(xy));
+            studio
+                .set_camera_center(Vec2::from_array(xy))
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -405,7 +396,7 @@ impl StudioComments {
                 if ui.button("Frame target").clicked()
                     && let Ok(xy) = Self::point(studio)
                 {
-                    Self::frame_point(studio, xy);
+                    studio.focus_camera(xy);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -630,7 +621,9 @@ mod tests {
         dock.advance(&mut studio, 1., Vec2::Y, true);
         assert_eq!(dock.play.as_ref().unwrap().tick, 61);
         let id = studio.selected_entity.unwrap();
-        studio.camera.center_world = StudioComments::point(&studio).unwrap();
+        studio
+            .set_camera_center(StudioComments::point(&studio).unwrap())
+            .unwrap();
         dock.note = "Crossing the east threshold".into();
         let clean = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
         dock.save(&studio, &clean).unwrap();
@@ -681,7 +674,9 @@ mod tests {
             .unwrap();
         dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
         dock.toggle(&mut studio);
-        studio.camera.center_world = StudioComments::point(&studio).unwrap();
+        studio
+            .set_camera_center(StudioComments::point(&studio).unwrap())
+            .unwrap();
         dock.note = "After a temporary preview edit".into();
         dock.save(&studio, &clean).unwrap();
         let edited = &dock.entries[0];

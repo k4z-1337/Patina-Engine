@@ -266,8 +266,8 @@ mod tests {
         studio.paint_tile_at(IVec2::new(0, 0), None).unwrap();
         let edited_doc = studio.doc.clone();
         let saved_sel = studio.selected_entity;
-        studio.camera.center_world = Vec2::new(192.0, -64.0);
-        let saved_cam = studio.camera.center_world;
+        studio.set_camera_center(Vec2::new(192.0, -64.0)).unwrap();
+        let saved_cam = studio.camera_center();
         assert!(studio.undo.is_dirty());
 
         // 1. Requesting Open Sample on a dirty map does NOT replace immediately — opens Save/Discard/Cancel!
@@ -285,7 +285,7 @@ mod tests {
         assert!(studio.modal.is_none());
         assert_eq!(studio.doc, edited_doc);
         assert_eq!(studio.selected_entity, saved_sel);
-        assert_eq!(studio.camera.center_world, saved_cam);
+        assert_eq!(studio.camera_center(), saved_cam);
         assert_eq!(studio.undo.undo_len(), 1);
 
         // 3. Simulate a SAVE FAILURE (pointing scene_path at an existing directory so fs::write fails!):
@@ -889,9 +889,9 @@ mod tests {
 
         // Fit-to-map chooses 200% on desktop (1560x860) and 100% on compact (720x460).
         studio.fit_camera_to_map(Vec2::new(1560.0, 860.0));
-        assert_eq!(studio.camera.scale(), 2.0);
+        assert_eq!(studio.camera().scale(), 2.0);
         studio.fit_camera_to_map(Vec2::new(720.0, 460.0));
-        assert_eq!(studio.camera.scale(), 1.0);
+        assert_eq!(studio.camera().scale(), 1.0);
 
         // Locking Ground prevents painting without mutating scene or undo stack.
         let before_lock = studio.doc.clone();
@@ -911,8 +911,8 @@ mod tests {
         // Play -> Stop restores active_tool, simple_tab, camera, selection, and focus request!
         studio.simple_tab = SimpleTab::Inspector;
         studio.active_tool = StudioTool::Move;
-        studio.camera.center_world = Vec2::new(-64.0, 32.0);
-        let pre_cam = studio.camera.center_world;
+        studio.set_camera_center(Vec2::new(-64.0, 32.0)).unwrap();
+        let pre_cam = studio.camera_center();
         let pre_sel = studio.selected_entity;
 
         studio.start_play().unwrap();
@@ -921,7 +921,7 @@ mod tests {
 
         assert_eq!(studio.simple_tab, SimpleTab::Inspector);
         assert_eq!(studio.active_tool, StudioTool::Move);
-        assert_eq!(studio.camera.center_world, pre_cam);
+        assert_eq!(studio.camera_center(), pre_cam);
         assert_eq!(studio.selected_entity, pre_sel);
         assert!(studio.restore_focus_after_stop);
     }

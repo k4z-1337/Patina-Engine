@@ -940,7 +940,7 @@ fn studio_frame(studio: &mut StudioState, focus: [f32; 2]) -> Option<Vec<u8>> {
             return None;
         }
     };
-    studio.camera.center_world = glam::Vec2::from(focus);
+    studio.set_camera_center(glam::Vec2::from(focus)).unwrap();
     let mut renderer =
         WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
     let texture = renderer.render_game_frame_to_texture(&gpu.device, &gpu.queue, studio, 320, 180);

@@ -235,7 +235,9 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         studio.theme = theme;
     }
     if options.start_isometric {
-        studio.camera.projection = GridProjection::Isometric2to1;
+        studio
+            .set_projection(GridProjection::Isometric2to1)
+            .map_err(|e| format!("Failed to set isometric projection: {e}"))?;
     }
     if options.show_start_screen {
         studio.open_modal(StudioModal::StartScreen);

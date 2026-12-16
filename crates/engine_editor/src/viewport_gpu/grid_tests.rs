@@ -43,8 +43,8 @@ fn map() -> StudioState {
     for layer in &mut studio.doc.tile_layers {
         layer.chunks.clear();
     }
-    studio.camera.zoom_index = 1;
-    studio.camera.show_camera_frame = false;
+    *studio.camera_zoom_index_mut() = 1;
+    *studio.camera_show_frame_mut() = false;
     studio
 }
 
@@ -62,9 +62,9 @@ fn grid_outer_edge_at_last_signed_tile_is_clipped() {
             .unwrap();
         assert_eq!(studio.painted_map_tile_bounds(), (cell, cell));
         let clipped = shot(&gpu, &mut renderer, &studio);
-        studio.camera.show_grid = false;
+        *studio.camera_show_grid_mut() = false;
         assert!(clipped == shot(&gpu, &mut renderer, &studio));
-        studio.camera.show_grid = true;
+        *studio.camera_show_grid_mut() = true;
         studio
             .paint_specific_tile_at("Ground", cell, 0, None)
             .unwrap();
@@ -94,14 +94,14 @@ fn grid_work_is_bounded_by_the_view_and_follows_the_camera() {
                     .paint_specific_tile_at("Ground", IVec2::splat(n), 1, None)
                     .unwrap();
             }
-            studio.camera.center_world = studio
-                .camera
-                .logical_to_view(Vec2::splat(center as f32 * 32.), 32.);
-            studio.camera.show_grid = false;
+            studio
+                .set_camera_center(Vec2::splat(center as f32 * 32.))
+                .unwrap();
+            *studio.camera_show_grid_mut() = false;
             let off = shot(&gpu, &mut renderer, &studio);
             let baseline = renderer.instances.len();
             assert!(renderer.instances.iter().all(|q| q.shape_flags[2] == 0.0));
-            studio.camera.show_grid = true;
+            *studio.camera_show_grid_mut() = true;
             let on = shot(&gpu, &mut renderer, &studio);
             assert!(off != on, "missing grid at {center} (iso {iso})");
             assert!(
@@ -138,10 +138,10 @@ fn flat_grid_draws_both_edges_of_the_final_column_and_row() {
             .unwrap();
         // At 2^31 the nearest f32 to MAX is one past the tile. The camera
         // therefore falls on its right or bottom edge, not its start.
-        studio.camera.center_world = tile.as_vec2() * 32.;
-        studio.camera.show_grid = false;
+        studio.set_camera_center(tile.as_vec2() * 32.).unwrap();
+        *studio.camera_show_grid_mut() = false;
         let off = shot(&gpu, &mut renderer, &studio);
-        studio.camera.show_grid = true;
+        *studio.camera_show_grid_mut() = true;
         let on = shot(&gpu, &mut renderer, &studio);
         for (x, y) in [
             (left + 16, top),
@@ -168,7 +168,7 @@ fn singleton_wang_anchors_survive_both_signed_limits() {
             .unwrap();
         // Include the offscreen singleton and then frame it to exercise both subtractions.
         let _ = shot(&gpu, &mut renderer, &studio);
-        studio.camera.center_world = tile.as_vec2() * 32.;
+        studio.set_camera_center(tile.as_vec2() * 32.).unwrap();
         let _ = shot(&gpu, &mut renderer, &studio);
         let uv = AtlasUv::from_rect(engine_scene::starter::path_variant_rect(
             PATH_WANG_BY_CORNERS[8],

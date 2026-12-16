@@ -115,12 +115,13 @@ fn studio_play() -> Played {
     for _ in 0..TICKS {
         let pie = studio.pie.as_ref().unwrap();
         path.push(xy(pie.session.world(), pie.session.map.scene_to_ecs[&bell]));
-        let before = studio.camera.center_world - pie.camera_shake;
+        let before = studio.camera_center();
         studio.step_play(0.05, glam::Vec2::ZERO);
         let shake = studio.pie.as_ref().unwrap().camera_shake;
         // The view is the follow plus the shake. The player stands still, so the follow is
         // where it was.
-        assert_eq!(studio.camera.center_world - shake, before);
+        assert_eq!(studio.camera_center(), before);
+        assert_eq!(studio.camera().center_world, before + shake);
         shakes.push(shake);
     }
     let reports = studio

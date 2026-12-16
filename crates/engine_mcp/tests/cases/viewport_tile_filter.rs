@@ -43,7 +43,7 @@ fn frames(
     let mut studio = super::uncompilable_script::studio(root);
     let edit = studio_frame(&studio, renderer)?;
     studio.start_play().unwrap();
-    studio.camera.center_world = centre;
+    studio.set_camera_center(centre).unwrap();
     let play = studio_frame(&studio, renderer).unwrap();
     studio.stop_play();
     Some([edit, play])
