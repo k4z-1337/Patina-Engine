@@ -635,7 +635,12 @@ impl Session {
         }
         let open_map = self.active_map();
         if matches!(a.op, Op::Trash) && (self.present.is_some() || self.is_lent()) {
-            check_shared_trash(self, &open_map, required(a.path.as_ref(), "path")?)?;
+            check_shared_trash(
+                self,
+                &open_map,
+                required(a.path.as_ref(), "path")?,
+                "Save changes and stop patina-mcp --host by closing its standard input before trashing the map, or trash another file.",
+            )?;
         } else if !a.dry_run
             && !self.lease_info().is_null()
             && let Some(replacing) = file_impact(self, &open_map, &a)?
@@ -686,7 +691,12 @@ impl Session {
                     || p.strip_prefix(removed.as_str())
                         .is_some_and(|rest| rest.starts_with('/'))
             };
-            check_shared_trash(files.files(), &open_map, &removed)?;
+            check_shared_trash(
+                files.files(),
+                &open_map,
+                &removed,
+                "Ask the person to stop sharing it first, or trash another file.",
+            )?;
             // Studio would close the tab, and with it anything unsaved there; the person's own
             // Trash asks first, an agent cannot.
             let open = files
@@ -774,13 +784,18 @@ impl Session {
 }
 
 /// Removing the shared map or a containing folder stays forbidden after a lease ends.
-fn check_shared_trash(host: &mut dyn ProjectFileHost, map: &str, path: &str) -> Result<(), Value> {
+fn check_shared_trash(
+    host: &mut dyn ProjectFileHost,
+    map: &str,
+    path: &str,
+    hint: &str,
+) -> Result<(), Value> {
     if crate::embed::lease_file_impact(host, map, Some(path), None).is_some() {
         return Err(failure(
             "file_is_shared_map",
             format!("The shared map `{map}` cannot be trashed while sharing is active."),
             "path",
-            "Ask the person to stop sharing it first, or trash another file.",
+            hint,
         ));
     }
     Ok(())

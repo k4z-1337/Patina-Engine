@@ -632,6 +632,54 @@ fn hosted_map_lease_release_cannot_make_a_clean_shared_map_trashable() {
 }
 
 #[test]
+fn hosted_map_lease_from_before_studio_restarted_sharing_is_stale() {
+    let (_p, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    studio.lease_command("acquire", None, false).unwrap();
+    let (c, old) = agent(&mut studio, c, |c| {
+        c.call("session_info", json!({}), true)["lease"]["lease_id"].clone()
+    });
+    let old = old.as_str().unwrap();
+    studio.stop_sharing();
+    drop(c);
+    let dir = sessions.path().join("s");
+    studio
+        .start_sharing(Some(&dir), std::sync::Arc::new(|| {}))
+        .unwrap();
+    assert!(studio.lease_info().is_null());
+    let held = studio.lease_command("acquire", None, false).unwrap();
+    let current = held["lease"]["lease_id"].as_str().unwrap();
+    assert_ne!(current, old);
+    let mut command = super::command(&root, MAIN, true);
+    command.env(engine_session::SESSION_DIR_ENV, dir);
+    let c = pump_while(&mut studio, || super::Client::launch(command));
+    for dry in [true, false] {
+        let refusal = studio.lease_command("release", Some(old), dry).unwrap_err();
+        assert_eq!(refusal["code"], "lease_changed");
+        assert_eq!(refusal["path"], "lease_id");
+    }
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        for dry in [true, false] {
+            let refusal = c.call(
+                "session_lease",
+                json!({"op":"break","lease_id":old,"dry_run":dry}),
+                false,
+            );
+            assert_eq!(refusal["code"], "lease_changed");
+            assert_eq!(refusal["path"], "lease_id");
+        }
+        assert_eq!(
+            c.call("session_info", json!({}), true)["lease"]["lease_id"],
+            current
+        );
+    });
+    assert_eq!(studio.lease_info()["lease_id"], current);
+    studio
+        .lease_command("release", Some(current), false)
+        .unwrap();
+    assert!(studio.lease_info().is_null());
+}
+
+#[test]
 fn hosted_map_lease_break_is_explicit_audited_and_never_transfers_ownership() {
     let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
     let before = studio.doc.clone();
