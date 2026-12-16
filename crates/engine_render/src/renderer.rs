@@ -994,6 +994,10 @@ impl Renderer {
         let mut draw_calls = 0;
         let mut ui_stats = SpritePrepareStats::default();
         for phase in RenderPhase::ORDERED {
+            #[cfg(feature = "profiling")]
+            if measure && let Some(t) = &self.timer {
+                t.phase(&mut encoder, phase);
+            }
             match phase {
                 #[cfg(feature = "mesh3d")]
                 RenderPhase::Opaque3d if route_a2 => {

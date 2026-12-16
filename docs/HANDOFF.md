@@ -10123,9 +10123,9 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - The fall-through cost fits SwiftShader executing code after an early return under an empty lane mask. That mechanism is inferred, not read from SwiftShader's source.
         - All scenes share this shader and the 960×540 window. That fits the cost being scene-independent on hosted runs.
     - **Not a measurement or reporting defect.** The receipts, markers, percentile and pairing were all consistent, so nothing was fixed.
-    - **Options for Peter (none taken):**
+    - **Options for Peter:**
         - (a) Taken in item 311 (Peter's #3286). Choose the composite path on the CPU, where it is uniform per frame. Use one pipeline or entry point for integer nearest and one for sharp-bilinear. Draw the letterbox bars with the pass clear and a scissor to the aperture, so no fragment runs code it will not use. Output must stay byte-identical: composite pixel tests, plus WebGPU and WebGL2 browser image checks. The local estimate is composite 17.3 → about 3 ms when pinned. The hosted effect is unproven until CI runs it.
-        - (b) Make the per-phase markers a permanent part of the `profiling` receipts, reporting only, so hosted runs attribute their own time.
+        - (b) Taken in item 312 (Peter's #3286). Make the per-phase markers a permanent part of the `profiling` receipts, reporting only, so hosted runs attribute their own time.
         - (c) Change nothing. The hosted SwiftShader job then stays red.
 
 311. **Rendering: the composite runs only the code each pixel needs** (Peter's #3286, option (a) of item 310). This is a bounded `engine_render` composite slice. It does not touch `engine_gpu_2d`, item 222, any budget, limit, sample count or pass condition.
@@ -10171,6 +10171,47 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - Workspace Clippy with `net,debug,steam` and `-D warnings` passes on 1.98.1 and 1.100.1.
         - `engine_render` Clippy passes with `profiling,materials,mesh3d`, and on wasm32 with `profiling`.
         - The distribution suite passes.
+
+312. **Profiling: frame-budget receipts split the GPU frame at each render phase** (Peter's #3286, option (b) of item 310). Reporting only: no budget, limit, sample count or pass condition changed.
+    - **Scope.**
+        - Everything is behind the `profiling` feature, which has the only GPU timer. Unprofiled builds have no timer, so their frames, synchronisation and readbacks are unchanged.
+        - In a measured frame, the timer's query set grows from 2 timestamps to 13: one before each of the 12 `RenderPhase::ORDERED` phases and one after the last. The first and last are the old frame markers, so the frame duration is measured exactly as before.
+        - The same single resolve and asynchronous readback carries 104 bytes instead of 16. No frame waits for it.
+    - **Data.**
+        - `GpuFrameSample::phase_ns` holds the 12 intervals. Each marker is converted from its offset to the first marker, so the intervals sum exactly to `duration_ns`.
+        - If any marker precedes the one before it, `phase_ns` is `None` and the frame duration is kept as before.
+        - The frame-budget receipt adds `gpu_window.phases`:
+            - `samples`;
+            - `p95_us`: each phase's own p95, which does not sum to the frame p95;
+            - `at_frame_p95_ns`: the split of the sample at the frame p95, which does sum to its duration.
+        - `browser_report.mjs` and `native.py` already forward `gpu_window` intact. The node test now carries `phases` through.
+    - **Attribution limits, also in the [frame-budget guide](frame-budgets.md).**
+        - An interval is the time between two markers, not the work of the passes inside it. A GPU that overlaps passes can count work in a neighbouring phase.
+        - Browser timestamp quantization can turn a short phase into 0.
+        - On SwiftShader, item 310's microbenchmark showed a marker waits for earlier work, so there an interval is close to its phase's GPU time.
+    - **Overhead check.**
+        - Setup: navigation_town on WebGPU SwiftShader, the official harness, the item 311 build without markers (B) against the same build with markers (C), 3 alternating rounds each pinned and unpinned. Load average was 15–19 from other work, so this bound is coarse.
+
+          | Pinning | B median | C median | B p95 | C p95 |
+          | --- | --- | --- | --- | --- |
+          | 2 cores with SMT (`taskset -c 0,1,8,9`, 57 and 55 samples) | 9.78 ms | 7.19 ms | 26.67 ms | 18.38 ms |
+          | 16 threads (94 and 131 samples) | 3.44 ms | 3.27 ms | 15.79 ms | 12.13 ms |
+
+        - The markers added no visible cost.
+        - In one pinned run, the frame at the p95 split as World2d 13.0 ms and CompositeUpscale 9.4 ms. Every other phase was under 2 µs.
+    - **Test.**
+        - `tests/gpu_phase_timing.rs` renders a letterboxed frame through `Renderer` until three samples complete.
+        - It asserts that every split sums to its frame, and that World2d and CompositeUpscale both get time.
+        - Mesa Vulkan (lavapipe) has timestamp queries and passes. Mesa GL has none and passes by asserting there is no timing at all.
+        - Control: removing the phase markers fails the test.
+        - CI's GPU job runs it on both backends.
+    - Gates:
+        - Format check and the report node test (3) pass.
+        - CI's profiling library step (`engine_render` and `engine_core`): 314 tests. `engine_render` library without profiling: 201.
+        - `gpu_phase_timing` and `gpu_readback` pass on Mesa Vulkan and GL.
+        - Workspace Clippy with `net,debug,steam` passes on 1.98.1 and 1.100.1.
+        - `engine_render` Clippy passes with `profiling,materials,mesh3d` on both toolchains, and on wasm32 with `profiling`.
+        - The four profiled frame-budget examples pass Clippy with CI's features on both toolchains.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

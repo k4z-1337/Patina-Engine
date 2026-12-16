@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 
 // Keep the requested backend for existing log readers and the actual renderer for diagnosis.
-// Forward each timing window intact so durations stay paired with their frame and readback gap.
+// Forward each timing window intact so durations stay paired with their frame and readback gap,
+// and the per-phase split stays with the samples it came from.
 export function budgetSummary(r, scene, backend) {
     return {
         scene, backend, frame: r.cpu.frame, adapter: r.browser.adapter,

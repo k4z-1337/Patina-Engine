@@ -8,6 +8,7 @@ All notable changes to the engine repository are documented in this file.
 
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).
 - `CompositePass::encode` returns the number of draws it recorded (up to 5), and `RenderFrameStats::draw_calls` counts each of them instead of one per composite.
+- With the `profiling` feature, `GpuFrameSample` gains `phase_ns`: the frame split at a timestamp before each `RenderPhase` (`GPU_PHASES` entries). Struct literals of `GpuFrameSample` need the new field. Frame-budget receipts report it as `gpu_window.phases`.
 
 ### WebSocket client
 

@@ -2,7 +2,9 @@
 use engine::{
     core::profiling::{FrameProfiler, budget::CpuBudget},
     prelude::*,
-    render::{ExtractedSprites, RenderFrameStats, Renderer},
+    render::{
+        ExtractedSprites, GPU_PHASES, GpuFrameSample, RenderFrameStats, RenderPhase, Renderer,
+    },
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +35,45 @@ pub fn install(app: &mut App, scene: &'static str, required: &'static [&'static 
             engine::log::info!("PATINA_FRAME_BUDGET {record}");
         }
     });
+}
+
+/// The p95 at the same rank as the frame p95, from sorted values.
+fn p95(mut values: Vec<u64>) -> Option<u64> {
+    values.sort_unstable();
+    let rank = (values.len() * 95).div_ceil(100).checked_sub(1)?;
+    values.get(rank).copied()
+}
+
+/// Per-phase GPU time from the markers written before each `RenderPhase`. A phase entry is the
+/// time between two markers, so the split shows where the frame's GPU time fell, not which
+/// pass did the work. `p95_us` is each phase's own p95, so those do not add up to the frame;
+/// `at_frame_p95_ns` is the split of the one sample at the frame p95 and sums to its duration.
+fn phase_report<'a>(samples: impl Iterator<Item = &'a GpuFrameSample>) -> Value {
+    let split: Vec<(u64, [u64; GPU_PHASES])> = samples
+        .filter_map(|sample| Some((sample.duration_ns, sample.phase_ns?)))
+        .collect();
+    let Some(frame_p95) = p95(split.iter().map(|(ns, _)| *ns).collect()) else {
+        return Value::Null;
+    };
+    let at_frame_p95 = split
+        .iter()
+        .find(|(ns, _)| *ns == frame_p95)
+        .map(|(_, phases)| phases);
+    let mut p95_us = serde_json::Map::new();
+    let mut at_frame_p95_ns = serde_json::Map::new();
+    for (i, phase) in RenderPhase::ORDERED.iter().enumerate() {
+        let name = format!("{phase:?}");
+        let ns = p95(split.iter().map(|(_, phases)| phases[i]).collect()).unwrap_or(0);
+        p95_us.insert(name.clone(), json!(ns.div_ceil(1000)));
+        if let Some(phases) = at_frame_p95 {
+            at_frame_p95_ns.insert(name, json!(phases[i]));
+        }
+    }
+    json!({
+        "samples": u32::try_from(split.len()).expect("GPU window is capped at 60 samples"),
+        "p95_us": p95_us,
+        "at_frame_p95_ns": at_frame_p95_ns,
+    })
 }
 
 fn receipt(
@@ -117,6 +158,7 @@ fn receipt(
             "duration_ns": duration_ns,
             "submitted_frame": submitted_frame,
             "readback_gap_frames": readback_gap_frames,
+            "phases": phase_report(renderer.gpu_samples()),
         })
     });
     json!({

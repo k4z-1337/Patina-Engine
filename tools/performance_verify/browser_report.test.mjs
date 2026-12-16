@@ -13,6 +13,10 @@ function report(samples, p95_us) {
             duration_ns,
             submitted_frame: Array.from({length: samples}, (_, i) => 66 + i),
             readback_gap_frames: Array(samples).fill(1),
+            phases: {
+                samples, p95_us: {World2d: 400, CompositeUpscale: p95_us - 400},
+                at_frame_p95_ns: {World2d: 400000, CompositeUpscale: p95_us * 1000 - 400000},
+            },
         },
     };
 }
