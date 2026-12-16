@@ -223,6 +223,12 @@ fn spawn_unbounded(extra: &[&str]) -> (Server, serde_json::Value) {
 }
 
 fn spawn_with_cert(cert: &str, extra: &[&str]) -> (Server, serde_json::Value) {
+    let mut child = spawn_server(cert, extra, Stdio::inherit());
+    let ready = read_ready(&mut child);
+    (child, ready)
+}
+
+fn spawn_server(cert: &str, extra: &[&str], stderr: Stdio) -> Server {
     let child = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
         .args([
             "--bind",
@@ -237,16 +243,26 @@ fn spawn_with_cert(cert: &str, extra: &[&str]) -> (Server, serde_json::Value) {
         ])
         .args(extra)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .expect("spawn patina-net-server");
-    let mut child = Server(child);
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
+    Server(child)
+}
+
+fn read_ready(child: &mut Server) -> serde_json::Value {
+    let stdout = child.stdout.take().unwrap().take(64 * 1024 + 1);
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = send.send(result);
+    });
+    let line = receive
+        .recv_timeout(Duration::from_secs(10))
+        .expect("server startup timed out")
         .expect("read ready JSON");
-    let ready = serde_json::from_str(line.trim()).expect("parse ready JSON");
-    (child, ready)
+    assert!(line.len() <= 64 * 1024, "oversized server ready line");
+    serde_json::from_str(line.trim()).expect("parse ready JSON")
 }
 
 mod ticket_file {
@@ -385,7 +401,23 @@ mod ticket_file {
         }
 
         let file = TicketFile::new(player, &ticket);
-        let (_server, ready) = spawn_unbounded(&["--ticket-file", file.0.to_str().unwrap()]);
+        let mut server = spawn_server(
+            "--dev-loopback-cert",
+            &["--ticket-file", file.0.to_str().unwrap()],
+            Stdio::piped(),
+        );
+        // Drain from startup through the final resume so a full pipe cannot stall the server.
+        let stderr = server.stderr.take().unwrap();
+        let (send, capture) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stderr
+                .take(64 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .map(|_| bytes);
+            let _ = send.send(result);
+        });
+        let ready = read_ready(&mut server);
         assert!(ready["authenticator"] == "ticket_file");
         assert!(!ready.to_string().contains(&hex(&ticket)));
         refused(&ready, unknown.to_vec());
@@ -436,6 +468,26 @@ mod ticket_file {
         let peers = wait_peers(1);
         assert_eq!(peers[0].player_id, player.0);
         assert_eq!(peers[0].entity_id, resumed.controlled_entity.unwrap().0);
+
+        drop(server); // Kill and reap before waiting for EOF on the child's pipe.
+        let stderr = capture
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server stderr did not close")
+            .expect("read server stderr");
+        assert!(
+            stderr.len() <= 64 * 1024,
+            "unexpected volume of server diagnostics"
+        );
+        let next_secret = resumed.resume_secret.unwrap();
+        for value in [&ticket[..], &unknown, &secret, &next_secret] {
+            let encoded = hex(value);
+            assert!(!stderr.windows(value.len()).any(|w| w == value));
+            assert!(
+                !stderr
+                    .windows(encoded.len())
+                    .any(|w| w.eq_ignore_ascii_case(encoded.as_bytes()))
+            );
+        }
     }
 }
 

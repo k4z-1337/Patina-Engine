@@ -20,6 +20,52 @@ fn random_hex() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(unix)]
+#[test]
+fn ticket_file_startup_refuses_a_fifo_without_waiting_for_a_writer() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(random_hex());
+    fs::create_dir(&dir).unwrap();
+    let fixture = Fixture(dir);
+    let fifo = fixture.0.join("tickets");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_patina-net-server"))
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--dev-loopback-cert",
+            "--ticket-file",
+        ])
+        .arg(&fifo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("ticket file startup stalled on a FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--ticket-file must name a regular file")
+    );
+}
+
 #[test]
 fn ticket_file_startup_refuses_invalid_configuration_without_revealing_tickets() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(random_hex());
