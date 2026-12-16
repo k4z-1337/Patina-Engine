@@ -72,7 +72,13 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          backlog drains (`send` retries the flush first). Reliable frames still wait in the
          bounded 256 KiB write buffer. Without the cap, the kernel's autotuned send buffer took a
          stalled peer's whole 15 s outage of states and delivered them stale afterwards.
-       - **Native client send backlog:** the native `WsClient` caps its own socket the same way
+       - **Server receive backlog.** `WsServerAdapter` requests a 16 KiB TCP receive buffer
+         on the listener. TCP can acknowledge states while the game has stopped polling.
+         A smaller receive window pushes back sooner, while the client can still replace
+         queued states. The OS can adjust the request or refuse it with a warning in the
+         server log. Proxies can buffer additional data. Large reliable transfers can take
+         longer to drain, especially on links with a long round trip.
+       - **Native client send backlog.** The native `WsClient` uses the server's send limit
          (`bound_unsent_bytes`), and its worker stops handing frames to the socket while a write
          or flush would block. Frames then wait in the send queue, where lane shedding keeps the
          newest states and reliable frames are never dropped, instead of filling tungstenite's

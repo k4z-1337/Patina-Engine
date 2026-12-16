@@ -448,6 +448,12 @@ pub(crate) fn ws_would_block(error: &tungstenite::Error) -> bool {
 /// in flight.
 pub const MAX_WS_UNSENT_KERNEL_BYTES: u32 = 16 * 1024;
 
+/// Request one sender's worth of unread data on the server. TCP can acknowledge
+/// data before the game polls, so a large receive window defeats the sender's
+/// unsent-byte limit. The OS may round or scale this socket buffer request.
+#[cfg(not(target_family = "wasm"))]
+const WS_SERVER_RECV_BUFFER_BYTES: usize = 16 * 1024;
+
 /// Applies [`MAX_WS_UNSENT_KERNEL_BYTES`] to an accepted socket. A platform that refuses the
 /// option keeps its default buffering: the connection still works, it only sheds later.
 #[cfg(not(target_family = "wasm"))]
@@ -532,6 +538,21 @@ impl WsServerAdapter {
             code: "ws_bind_failed",
             detail: format!("ws bind failed: {e}"),
         })?;
+        Self::from_listener(listener, config)
+    }
+
+    fn from_listener(
+        listener: std::net::TcpListener,
+        config: WsServerConfig,
+    ) -> Result<Self, NetError> {
+        // Set the window on the listener before clients connect. Shrinking it
+        // after accept can strand data sent against the old advertised window
+        // until TCP retransmits, delaying reliable messages as well as states.
+        if let Err(e) =
+            socket2::SockRef::from(&listener).set_recv_buffer_size(WS_SERVER_RECV_BUFFER_BYTES)
+        {
+            log::warn!("websocket listener keeps default receive buffering: {e}");
+        }
         listener
             .set_nonblocking(true)
             .map_err(|e| NetError::Rejected {
@@ -1509,15 +1530,38 @@ mod tests {
     /// bounded few rather than the whole stall.
     #[test]
     fn a_native_client_sheds_states_while_its_server_is_stalled() {
-        use crate::WsConfig;
-        let mut server = WsServerAdapter::bind(WsServerConfig {
+        check_stalled_server(WsServerAdapter::bind(stall_config()).unwrap());
+    }
+
+    /// Start with a large receive buffer before the TCP handshake. A sender can keep
+    /// writing to an unread socket while the receiver acknowledges the queued data.
+    #[test]
+    fn a_large_listener_buffer_cannot_hide_a_stalled_server() {
+        let config = stall_config();
+        let listener = std::net::TcpListener::bind(&config.bind_addr).unwrap();
+        let socket = socket2::SockRef::from(&listener);
+        // Linux reports twice the request. Match the 408,192 bytes observed on
+        // macOS where possible, without assuming the OS grants a particular size.
+        const LARGE_BUFFER: usize = 408_192;
+        socket.set_recv_buffer_size(LARGE_BUFFER / 2).unwrap();
+        if socket.recv_buffer_size().unwrap() < LARGE_BUFFER {
+            socket.set_recv_buffer_size(LARGE_BUFFER).unwrap();
+        }
+        check_stalled_server(WsServerAdapter::from_listener(listener, config).unwrap());
+    }
+
+    fn stall_config() -> WsServerConfig {
+        WsServerConfig {
             bind_addr: "127.0.0.1:0".into(),
             max_peers: 1,
             allow_non_loopback: false,
             behind_tls_proxy: false,
             ..WsServerConfig::default()
-        })
-        .unwrap();
+        }
+    }
+
+    fn check_stalled_server(mut server: WsServerAdapter) {
+        use crate::WsConfig;
         let mut client = WsFallbackAdapter::connect(
             PeerId(1),
             WsConfig {
@@ -1561,6 +1605,12 @@ mod tests {
         );
         assert!(stats.packets_dropped_stale > 0, "nothing shed: {stats:?}");
         let stalled = socket_buffers(&server, &client);
+        // The drained total includes frames still eligible for shedding here.
+        let queued_states = crate::lock_or_recover(&client.client.shared)
+            .outbound
+            .iter()
+            .filter(|frame| frame.first() == Some(&Lane::StateUnreliable.to_wire()))
+            .count();
 
         // The server reads again.
         let mut states = Vec::new();
@@ -1591,7 +1641,13 @@ mod tests {
             };
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(reliable, 1);
+        assert_eq!(
+            reliable,
+            1,
+            "{} states delivered, {queued_states} queued while stalled, {stalled}, now {}",
+            states.len(),
+            socket_buffers(&server, &client),
+        );
         assert_eq!(
             states.last(),
             Some(&(STALL_TICKS - 1)),
@@ -1604,7 +1660,7 @@ mod tests {
         );
         assert!(
             states.len() < usize::try_from(STALL_TICKS / 3).unwrap(),
-            "{} stale states delivered ({} bytes of state); while stalled {stalled}; now {}",
+            "{} stale states delivered ({} bytes of state), {queued_states} queued while stalled, {stalled}, now {}",
             states.len(),
             states.len() * 1200,
             socket_buffers(&server, &client),
