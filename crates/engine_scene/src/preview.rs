@@ -298,6 +298,10 @@ pub const SCRIPT_PARAM_UNKNOWN: &str = "scene.script_param_unknown";
 /// a `params` that is not an object, with no `parameter`. `asset_ref` is the script.
 pub const SCRIPT_PARAM_INVALID: &str = "scene.script_param_invalid";
 
+/// A parameter's authored name is another parameter's stable ID. The script is
+/// valid. Use the shadowed parameter's own ID to override it.
+pub const SCRIPT_PARAM_SHADOWED: &str = "scene.script_param_shadowed";
+
 /// Problem code: an entity's own asset path uses `\` between folders and its `/` form is a
 /// valid project path, so "Use / in asset paths" ([`crate::asset_paths`]) fixes it. Play and
 /// export refuse the scene until then. `asset_ref` is the path as written. A `\` path the fix

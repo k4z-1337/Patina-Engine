@@ -346,7 +346,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_validate",
-        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them.",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available.",
     ),
     (
         "scene_summary",
