@@ -46,6 +46,21 @@ fn issue(
     }))
 }
 
+pub(super) fn blocked_undo(
+    code: &'static str,
+    map: &str,
+    script: &str,
+    why: String,
+) -> SceneSdkError {
+    issue(
+        code,
+        map,
+        format!("a readable scene to check whether it uses companion `{script}`"),
+        why,
+        "Repair or restore the named map, then retry Undo. The created map and its scripts are still in place.",
+    )
+}
+
 fn inaccessible(rel: &str, error: impl ToString) -> SceneSdkError {
     issue(
         "file_unreadable",
@@ -243,6 +258,27 @@ pub fn create(
     companions: &[(&str, &str)],
     dry_run: bool,
 ) -> Result<(), SceneSdkError> {
+    create_with_report(host, rel, doc, companions, dry_run).map(|_| ())
+}
+
+/// Companion paths in template order, classified during preflight.
+#[derive(Debug, Default)]
+pub struct MapCreationReport {
+    /// New files owned by the action if applied.
+    pub created_scripts: Vec<String>,
+    /// Matching files that remain with their existing owners.
+    pub reused_scripts: Vec<String>,
+}
+
+/// Preview or apply the same action as [`create`], reporting which scripts Undo owns.
+pub fn create_with_report(
+    host: &mut (impl ProjectFileHost + ?Sized),
+    rel: &str,
+    doc: &SceneDocument,
+    companions: &[(&str, &str)],
+    dry_run: bool,
+) -> Result<MapCreationReport, SceneSdkError> {
+    let mut report = MapCreationReport::default();
     let root = project(host)?;
     let target = path(root, rel, ".scene.json", true)?;
     no_recovery(&target, rel)?;
@@ -278,9 +314,12 @@ pub fn create(
         }
         let draft = host.script_source(script);
         match read(&full, script, MAX_SCRIPT_BYTES)? {
-            Some(saved) if saved == source && draft.as_deref().is_none_or(|d| d == source) => {}
+            Some(saved) if saved == source && draft.as_deref().is_none_or(|d| d == source) => {
+                report.reused_scripts.push(script.to_owned());
+            }
             None if draft.is_none() => {
                 check_held(host, root, script)?;
+                report.created_scripts.push(script.to_owned());
                 files.push((script.to_owned(), source.to_owned()));
             }
             saved => {
@@ -300,7 +339,7 @@ pub fn create(
         }
     }
     if dry_run {
-        return Ok(());
+        return Ok(report);
     }
     // Publish the map last. Undo removes it first and restores it last on failure.
     for (i, (name, text)) in files.iter().enumerate().rev() {
@@ -319,7 +358,7 @@ pub fn create(
         rel_path: rel.to_owned(),
         files,
     });
-    Ok(())
+    Ok(report)
 }
 
 fn owned_path(root: &Path, rel: &str) -> Result<PathBuf, SceneSdkError> {

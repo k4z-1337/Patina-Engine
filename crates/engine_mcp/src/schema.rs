@@ -102,6 +102,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "New Scene, sample and LDtk import report the destination path, command ID and companion scripts. The active scene and its revision stay unchanged.",
     ),
     (
+        "project_file_edit",
+        "scripts",
+        "Preview and apply list every companion in scripts. Undo owns created_scripts and keeps reused_scripts. If project.references.map_unreadable or project.references.map_unparseable blocks Undo, repair or restore the scene in map and retry Undo.",
+    ),
+    (
         "project_files",
         "map_creation",
         "Input schemas and template names for new_scene, sample and import_ldtk. Add dry_run and expected_revision to the selected command.",

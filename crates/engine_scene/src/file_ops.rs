@@ -777,7 +777,13 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         if held.contains(&map) {
             continue;
         }
+        // Map creation checks ownership with a same-path preview. Even a scene
+        // that fails to parse without a literal path could contain an escaped reference.
+        let checking_companion = undo.is_none() && from == to;
         let text = match read_map(&root, &map) {
+            Err(why) if checking_companion => {
+                return Err(maps::blocked_undo(MAP_UNREADABLE, &map, from, why));
+            }
             Ok(Some(text)) => text,
             Ok(None) => continue,
             Err(why) => {
@@ -809,6 +815,14 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         }
         let doc = match SceneDocument::from_json(&text) {
             Ok(doc) => doc,
+            Err(error) if checking_companion => {
+                return Err(maps::blocked_undo(
+                    MAP_UNPARSEABLE,
+                    &map,
+                    from,
+                    error.to_string(),
+                ));
+            }
             Err(_) if !mentions(&text, from) => continue,
             Err(error) => {
                 return Err(refuse_map(

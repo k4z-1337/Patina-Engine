@@ -261,3 +261,44 @@ fn hosted_ldtk_import_preserves_the_source_and_the_dirty_authoring_tab() {
     assert_eq!(studio.doc, dirty);
     assert!(studio.undo.is_dirty());
 }
+
+#[test]
+fn hosted_undo_and_studio_name_the_unreadable_map_and_allow_retry() {
+    let south = "scenes/south.scene.json";
+    let (_p, _s, root, mut studio, c) =
+        super::studio_hosts::studio_sharing_meadowbrook_with(|root| {
+            fs::copy(root.join(MAIN), root.join(south)).unwrap();
+        });
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let sample = json!({"op":"sample","template":"trial_courtyard"});
+        for dry in [true, false] {
+            let report = edit(c, sample.clone(), dry, true);
+            assert_eq!(report["created_scripts"], report["scripts"]);
+            assert_eq!(report["reused_scripts"], json!([]));
+        }
+    });
+    fs::write(root.join(south), [0xff]).unwrap();
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        for dry in [true, false] {
+            let error = edit(c, json!({"op":"undo"}), dry, false);
+            assert_eq!(
+                error["code"], "project.references.map_unreadable",
+                "{error}"
+            );
+            assert_eq!(error["path"], south);
+        }
+    });
+    assert!(studio.undo_file_operation().is_err());
+    let banner = studio.last_error_banner.as_deref().unwrap();
+    assert!(
+        banner.contains(south) && banner.contains("retry Undo"),
+        "{banner}"
+    );
+    let script = root.join("behaviors/steward_trial.pscript");
+    assert!(script.is_file());
+    assert_eq!(studio.files.file_undo_stack.len(), 1);
+    fs::copy(root.join(MAIN), root.join(south)).unwrap();
+    studio.undo_file_operation().unwrap();
+    assert!(!script.exists());
+    assert!(studio.files.file_undo_stack.is_empty());
+}

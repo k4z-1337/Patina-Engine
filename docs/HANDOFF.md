@@ -10578,3 +10578,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-map-create-undo` (from `e7c218e`)
+
+Item 332 follow-up. An unreadable map produced a move error at `op` during Undo. The shared Files check now keeps the action and files, names the blocking map and companion, and explains how to retry. An unparseable scene can hide an escaped path, so it also blocks companion removal. The existing rename scan is unchanged. Preview and apply keep `scripts` and report `created_scripts` and `reused_scripts` from the same check that determines Undo ownership.
+
+Standalone MCP, hosted Studio and direct Undo cover refusal and retry. All 28 selected stdio cases passed, including rename coverage and eight tools/list combinations (largest 32,613 bytes, limit 32,768). Empty parent folders still remain after Undo and failed publication in the new local reproductions.
