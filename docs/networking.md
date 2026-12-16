@@ -78,6 +78,12 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          queued states. The OS can adjust the request or refuse it with a warning in the
          server log. Proxies can buffer additional data. Large reliable transfers can take
          longer to drain, especially on links with a long round trip.
+         On Linux loopback (Ryzen 7 9700X), the server reported 32 KiB for that request.
+         After a stall it drained 257 reliable 60 KiB messages from the client in 242 ms,
+         compared with 259 in 16 ms using the original receive defaults. Forcing both
+         send buffers to report 16 KiB as well gave 694 ms for 257 messages. These are
+         individual test observations under different loads. Throughput on a remote
+         link and macOS runtime performance remain unmeasured.
        - **Native client send backlog.** The native `WsClient` uses the server's send limit
          (`bound_unsent_bytes`), and its worker stops handing frames to the socket while a write
          or flush would block. Frames then wait in the send queue, where lane shedding keeps the
