@@ -28,12 +28,12 @@ PLATFORMS = {
 }
 TOOLS = {
     "patina-studio": "patina-studio",
-    "patina-mcp": "patina-mcp",
-    "patina-save": "patina-save",
-    "patina-debug-capture": "patina-debug-capture",
-    "patina-proxy-fit": "patina-proxy-fit",
-    "xtask": "patina-build",
-    "examples/overworld": "overworld",
+    "patina-mcp": "tools/patina-mcp",
+    "patina-save": "tools/patina-save",
+    "patina-debug-capture": "tools/patina-debug-capture",
+    "patina-proxy-fit": "tools/patina-proxy-fit",
+    "xtask": "tools/patina-build",
+    "examples/overworld": "examples/overworld",
 }
 PLAYER_FILES = ("index.html", "authored_scene.js", "authored_scene_bg.wasm", "icon-192.png", "icon-512.png", "manifest.webmanifest")
 # Scenes with destructibles export with the player built with destruction; every other scene
@@ -185,10 +185,10 @@ def assemble_macos_app(stage, tag):
     with (app / "Contents" / "Info.plist").open("wb") as output:
         plistlib.dump(info, output)
     # Also keep the documented CLI entry points. The video helper must sit beside Studio.
-    for binary in ("patina-studio", "patina-debug-capture"):
-        installed = executables / binary
-        (stage / binary).rename(installed)
-        (stage / binary).symlink_to(installed.relative_to(stage))
+    for launcher in (stage / "patina-studio", stage / "tools/patina-debug-capture"):
+        installed = executables / launcher.name
+        launcher.rename(installed)
+        launcher.symlink_to(os.path.relpath(installed, launcher.parent))
     subprocess.run(["codesign", "--force", "--sign", "-", executables / "patina-debug-capture"], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
     subprocess.run(["codesign", "--verify", "--strict", app], check=True)
@@ -214,7 +214,9 @@ def build(tag, binary_dir, out):
         copy_sdk(stage / "sdk")
         suffix = ".exe" if os.name == "nt" else ""
         for source, dest in TOOLS.items():
-            shutil.copy2(binary_dir / (source + suffix), stage / (dest + suffix))
+            destination = stage / (dest + suffix)
+            destination.parent.mkdir(exist_ok=True)
+            shutil.copy2(binary_dir / (source + suffix), destination)
         for web, files in (("player", PLAYER_FILES), ("player-dynamics", DYNAMICS_PLAYER_FILES),
                            ("player-destruction", DESTRUCTION_PLAYER_FILES)):
             built = binary_dir.parent / "web-dist" / files[1].removesuffix(".js")
@@ -299,7 +301,7 @@ SETTLED = {
 def verify_destruction_export(bundle, where, suffix):
     """Export the destruction proofs through the installed patina-mcp, which must find the
     bundled destruction players on its own, and break them in the exported desktop games."""
-    mcp = bundle / ("patina-mcp" + suffix)
+    mcp = bundle / "tools" / ("patina-mcp" + suffix)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
     build = HERE.parent / "export_verify" / "build_scenes.py"
     player = checksum(bundle / "player" / ("patina-player-destruction" + suffix))
@@ -332,7 +334,7 @@ def verify_dynamics_export(bundle, where, suffix):
     """Export testdata's crate yard through the installed patina-mcp, which must find the bundled
     dynamics players on its own, and step it in the exported desktop game to the digest Studio's
     Play and MCP's debug_session reach (testdata/dynamics/yard/digests.json)."""
-    mcp = bundle / ("patina-mcp" + suffix)
+    mcp = bundle / "tools" / ("patina-mcp" + suffix)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
     build = HERE.parent / "export_verify" / "build_scenes.py"
     pinned = json.loads((ROOT / "testdata" / "dynamics" / "yard" / "digests.json").read_text(encoding="utf-8"))
@@ -370,7 +372,7 @@ def verify_meadowbrook(bundle, where, suffix):
              for target in ("web", host)]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("PATINA_WEB_PLAYER", "PATINA_NATIVE_PLAYER"))}
     web, native = json.loads(subprocess.check_output(
-        [bundle / ("patina-mcp" + suffix), "--batch", "--project", project, "--write"],
+        [bundle / "tools" / ("patina-mcp" + suffix), "--batch", "--project", project, "--write"],
         input=json.dumps(calls), cwd=where, env=env, text=True, timeout=120, stderr=subprocess.PIPE))
     site = project / web["directory"]
     desktop = project / native["directory"]
@@ -429,6 +431,30 @@ def verify_notices(directory):
                     raise ValueError(f"empty {license_file} for {crate}")
 
 
+def verify_helpers(bundle, where, suffix):
+    """Exercise installed commands outside the bundle, without requiring FFmpeg or a display."""
+    tools = bundle / "tools"
+    for name, command in (("patina-save", "inspect"), ("patina-proxy-fit", "check")):
+        help_text = subprocess.check_output([tools / (name + suffix), "--help"], cwd=where,
+                                            text=True, timeout=30)
+        if f"{name} {command}" not in help_text:
+            raise ValueError(f"unexpected {name} usage: {help_text}")
+    # Even inside a valid checkout, a copied build tool must report its missing SDK.
+    partial = where / "incomplete" / "tools"
+    partial.mkdir(parents=True)
+    build = shutil.copy2(tools / ("patina-build" + suffix), partial)
+    result = subprocess.run([build, "web-build", "--example", "distribution_probe"],
+                            cwd=bundle / "sdk", text=True, capture_output=True, timeout=30)
+    if result.returncode == 0 or "Missing SDK" not in result.stderr:
+        raise ValueError(f"build tool did not diagnose missing SDK: {result.stderr}")
+    # Pause before sending a frame. The worker acknowledges the epoch without encoding video.
+    capture = tools / ("patina-debug-capture" + suffix)
+    reply = subprocess.check_output([capture, "2", "2", where], cwd=where,
+                                    input=b"P" + struct.pack("<QQ", 0, 7), timeout=30)
+    if reply.splitlines() != [b"EMPTY 7"]:
+        raise ValueError(f"unexpected capture worker reply: {reply!r}")
+
+
 def verify(tag, archives, scratch, render):
     archive = archives / archive_name(tag)
     check_archive(archive)
@@ -452,11 +478,13 @@ def verify(tag, archives, scratch, render):
         suffix = ".exe" if os.name == "nt" else ""
         studio = bundle / ("patina-studio" + suffix)
         project = bundle / "templates" / "Meadowbrook"
-        verify_mcp(bundle / ("patina-mcp" + suffix), project, where)
-        game = author(bundle / ("patina-mcp" + suffix), where / "authored-project", sdk / "testdata" / "aseprite")
+        verify_helpers(bundle, where, suffix)
+        mcp = bundle / "tools" / ("patina-mcp" + suffix)
+        verify_mcp(mcp, project, where)
+        game = author(mcp, where / "authored-project", sdk / "testdata" / "aseprite")
         if checksum(game / "authored_scene_bg.wasm") != checksum(bundle / "player" / "authored_scene_bg.wasm"):
             raise ValueError("installed authoring tool used a different player")
-        desktop, desktop_bin = verify_desktop_export(bundle / ("patina-mcp" + suffix), where / "authored-project")
+        desktop, desktop_bin = verify_desktop_export(mcp, where / "authored-project")
         if checksum(desktop_bin) != checksum(bundle / "player" / ("patina-player" + suffix)):
             raise ValueError("installed authoring tool used a different native player")
         # Run the exported standalone desktop game from a clean directory outside the project and SDK.
@@ -486,7 +514,7 @@ def verify(tag, archives, scratch, render):
         # A new example that exists only in the extracted SDK catches accidental use of the producer checkout.
         examples = sdk / "crates" / "engine" / "examples"
         shutil.copy2(examples / "clear.rs", examples / "distribution_probe.rs")
-        subprocess.run([bundle / ("patina-build" + suffix), "web-build", "--example", "distribution_probe",
+        subprocess.run([bundle / "tools" / ("patina-build" + suffix), "web-build", "--example", "distribution_probe",
                         "--release"], cwd=where, check=True)
         output = Path(workspace_data(sdk)["target_directory"]) / "web-dist" / "distribution_probe"
         if not (output / "index.html").is_file() or not any(output.rglob("*.wasm")):

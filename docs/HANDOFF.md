@@ -10428,3 +10428,7 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 Unmerged from e46ddb4. The bundle collects third-party notices from locked host and Wasm metadata with the required features of all three players, deduplicated by Cargo package ID. Archive verification checks the browser crates and their license files.
 
 The regression failed on the old host-only inventory. Offline Linux verification retained all 389 host entries and included 14 more from the Wasm graph. All 12 distribution tests passed. No release was made.
+
+Studio stays at the archive root. The five command-line helpers live in tools/ and Overworld in examples/. The macOS capture worker stays inside the app with a relative link from tools/. The build tool finds the bundled SDK from another directory and diagnoses a missing SDK even inside a different workspace.
+
+Linux passed 13 distribution tests, 26 engine_debug and xtask tests, formatting and strict Clippy. An offline local archive used rebuilt workspace binaries and cached example and player builds. Extraction under a path with spaces verified checksums, notices, the tool commands, web and desktop exports including dynamics and destruction, Meadowbrook playback, Studio replay and a 640×360 Vulkan frame. The extracted SDK built its own Wasm probe. The separate GPU video test passed with the extracted worker and FFmpeg. macOS signing was mocked for the layout test. Windows and macOS execution remain unverified here.

@@ -418,13 +418,37 @@ struct BuildStats {
     brotli_bytes: usize,
 }
 
+fn bundled_sdk(exe: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(dir) = exe.parent() else {
+        return Ok(None);
+    };
+    // A damaged installation must not silently build a different checkout in the cwd.
+    let installed = dir
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("tools"))
+        && exe
+            .file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("patina-build"));
+    let root = if installed {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    let sdk = root.join("sdk");
+    if sdk.join("crates/engine/Cargo.toml").is_file() {
+        Ok(Some(sdk))
+    } else if installed {
+        Err(format!(
+            "Missing SDK at {}. Extract the entire Patina archive.",
+            sdk.display()
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 fn workspace_root() -> Result<PathBuf, String> {
-    // The distributed build tool lives next to its SDK and may be started from anywhere.
-    if let Some(sdk) = env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("sdk")))
-        && sdk.join("crates/engine/Cargo.toml").is_file()
-    {
+    if let Some(sdk) = bundled_sdk(&env::current_exe().map_err(|e| e.to_string())?)? {
         return Ok(sdk);
     }
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
@@ -435,7 +459,7 @@ fn workspace_root() -> Result<PathBuf, String> {
         })
         .map(Path::to_owned)
         .ok_or_else(|| {
-            "Run the build tool inside the Patina workspace or beside its sdk directory".to_owned()
+            "Run inside the Patina workspace or use the extracted tools/patina-build".to_owned()
         })
 }
 
@@ -881,6 +905,36 @@ mod tests {
 
     fn vec_args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn relocated_build_tool_uses_its_own_sdk_or_reports_incomplete_extraction() {
+        let temp = TempDirGuard::new("patina download");
+        let root = temp.path();
+        let exe = root
+            .join("tools")
+            .join(format!("patina-build{}", env::consts::EXE_SUFFIX));
+        assert!(
+            super::bundled_sdk(&exe)
+                .unwrap_err()
+                .contains("Missing SDK")
+        );
+        let sdk = root.join("sdk");
+        fs::create_dir_all(sdk.join("crates/engine")).unwrap();
+        fs::write(sdk.join("crates/engine/Cargo.toml"), []).unwrap();
+        assert_eq!(super::bundled_sdk(&exe).unwrap(), Some(sdk.clone()));
+        assert_eq!(
+            super::bundled_sdk(&root.join("TOOLS/PATINA-BUILD.EXE")).unwrap(),
+            Some(sdk.clone())
+        );
+        assert_eq!(
+            super::bundled_sdk(&root.join("patina-build")).unwrap(),
+            Some(sdk)
+        );
+        assert_eq!(
+            super::bundled_sdk(&root.join("target/debug/xtask")).unwrap(),
+            None
+        );
     }
 
     #[test]
