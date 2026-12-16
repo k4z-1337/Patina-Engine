@@ -14,6 +14,10 @@ All notable changes to the engine repository are documented in this file.
 
 - `WsClient::send_binary` refuses a payload larger than `ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES` with the new `WsError::PayloadTooLarge { size, cap }`, queueing nothing. Exhaustive matches on `WsError` need the new variant.
 
+### WebSocket server
+
+- When one peer fills all 64 reads of a `WsServerAdapter::poll`, only that batch's newest `StateUnreliable` message is delivered, in its original position. The superseded ones still count in `packets_received` and `bytes_received` and also in `packets_dropped_stale`. Reliable lanes, `InputUnreliable` and shorter batches are unchanged. Use `StateUnreliable` only for snapshots that supersede earlier ones from the same peer.
+
 ### Files and Trash
 
 - Studio protects unsaved map and loop edits before Trash. In Studio and MCP, Undo File Action restores a held script's saved text, file checks and edit history. Newly created scripts now start clean after a successful write.

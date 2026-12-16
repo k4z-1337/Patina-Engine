@@ -532,6 +532,13 @@ impl WsServerAdapter {
             code: "ws_bind_failed",
             detail: format!("ws bind failed: {e}"),
         })?;
+        Self::from_listener(listener, config)
+    }
+
+    fn from_listener(
+        listener: std::net::TcpListener,
+        config: WsServerConfig,
+    ) -> Result<Self, NetError> {
         listener
             .set_nonblocking(true)
             .map_err(|e| NetError::Rejected {
@@ -683,10 +690,16 @@ impl TransportAdapter for WsServerAdapter {
                 }
             }
             let ws = &mut slot.ws;
-            for _ in 0..64 {
+            const READ_BUDGET: u32 = 64;
+            let start = out.len();
+            let mut newest_state = None;
+            for read in 1..=READ_BUDGET {
                 match ws.read() {
                     Ok(tungstenite::Message::Binary(bytes)) => {
                         if let Some((lane, body)) = accept_frame(&bytes, &mut self.stats) {
+                            if lane == Lane::StateUnreliable {
+                                newest_state = Some(out.len());
+                            }
                             out.push(TransportEvent::Message {
                                 peer,
                                 lane,
@@ -708,6 +721,25 @@ impl TransportAdapter for WsServerAdapter {
                     Err(err) => {
                         disconnected.push((peer, format!("websocket io error: {err}")));
                         break;
+                    }
+                }
+                // Exhausting this peer's read budget signals congestion. Keep the
+                // newest snapshot in its original order relative to other lanes.
+                // accept_frame already counted the valid frames and bytes received.
+                if read == READ_BUDGET
+                    && let Some(last) = newest_state
+                {
+                    for _ in out.extract_if(start..last, |event| {
+                        matches!(
+                            event,
+                            TransportEvent::Message {
+                                lane: Lane::StateUnreliable,
+                                ..
+                            }
+                        )
+                    }) {
+                        self.stats.packets_dropped_stale =
+                            self.stats.packets_dropped_stale.saturating_add(1);
                     }
                 }
             }
@@ -1501,23 +1533,112 @@ mod tests {
         );
     }
 
+    /// Preload real masked frames so packet timing cannot split a full read batch.
+    #[test]
+    fn only_a_full_peer_drain_sheds_superseded_states_in_place() {
+        use tungstenite::{Message, WebSocket, protocol::Role};
+
+        let mut server = WsServerAdapter::bind(WsServerConfig::default()).unwrap();
+        let mut events = Vec::new();
+        let mut clients = Vec::new();
+        let mut expected = Vec::new();
+        for (peer, count) in [(PeerId(1), 63u8), (PeerId(2), 66)] {
+            let mut encoder =
+                WebSocket::from_raw_socket(std::io::Cursor::new(Vec::new()), Role::Client, None);
+            for i in 0..count {
+                let lane = match i {
+                    1 | 60 => Lane::InputUnreliable,
+                    2 | 59 => Lane::ControlReliable,
+                    3 | 62 => Lane::GameplayReliable,
+                    63 => {
+                        encoder.send(Message::Binary(vec![0xff].into())).unwrap();
+                        continue;
+                    }
+                    _ => Lane::StateUnreliable,
+                };
+                encoder
+                    .send(Message::Binary(vec![lane.to_wire(), i].into()))
+                    .unwrap();
+                // Peer one drains below the limit. Peer two ends its full batch
+                // with a valid snapshot at 61, gameplay at 62 and an invalid frame.
+                if peer == PeerId(1) || lane != Lane::StateUnreliable || i >= 61 {
+                    expected.push(TransportEvent::Message {
+                        peer,
+                        lane,
+                        payload: vec![i],
+                    });
+                }
+            }
+            let (stream, client) = socket_pair();
+            clients.push(client);
+            let ws = WebSocket::from_partially_read(
+                stream,
+                encoder.into_inner().into_inner(),
+                Role::Server,
+                Some(bounded_ws_config()),
+            );
+            server.register_peer(ws, &mut events);
+        }
+        events.clear();
+        let prior = TransportEvent::Message {
+            peer: PeerId(2),
+            lane: Lane::StateUnreliable,
+            payload: vec![99],
+        };
+        events.push(prior.clone());
+        expected.insert(0, prior);
+        server.poll(0, &mut events);
+        assert_eq!(events, expected[..expected.len() - 2]);
+        assert_eq!(server.stats().packets_dropped_stale, 56);
+        assert_eq!(server.stats().packets_dropped_invalid, 1);
+        server.poll(1, &mut events);
+        assert_eq!(events, expected);
+        let stats = server.stats();
+        assert_eq!(stats.packets_received, 128);
+        assert_eq!(stats.bytes_received, 128);
+        assert_eq!(stats.packets_dropped_stale, 56);
+    }
+
     /// The client side of a stalled connection (here: the server stops reading). The native
     /// client's socket holds at most `MAX_WS_UNSENT_KERNEL_BYTES` unsent and the worker stops
     /// handing it frames while it would block, so states wait in the send queue, whose lane
-    /// shedding keeps the newest. Every state is counted once as sent or shed, the newest
-    /// arrives, a reliable message sent during the stall arrives once, and what arrives is a
-    /// bounded few rather than the whole stall.
+    /// shedding keeps the newest. A full server read batch also sheds superseded
+    /// snapshots. Every state is accounted for, the newest arrives, a reliable
+    /// message sent during the stall arrives once, and delivery stays bounded.
     #[test]
     fn a_native_client_sheds_states_while_its_server_is_stalled() {
-        use crate::WsConfig;
-        let mut server = WsServerAdapter::bind(WsServerConfig {
+        check_stalled_server(WsServerAdapter::bind(stall_config()).unwrap());
+    }
+
+    /// Start with a large receive buffer before the TCP handshake. A sender can keep
+    /// writing to an unread socket while the receiver acknowledges the queued data.
+    #[test]
+    fn a_large_listener_buffer_cannot_hide_a_stalled_server() {
+        let config = stall_config();
+        let listener = std::net::TcpListener::bind(&config.bind_addr).unwrap();
+        let socket = socket2::SockRef::from(&listener);
+        // Linux reports twice the request. Match the 408,192 bytes observed on
+        // macOS where possible, without assuming the OS grants a particular size.
+        const LARGE_BUFFER: usize = 408_192;
+        socket.set_recv_buffer_size(LARGE_BUFFER / 2).unwrap();
+        if socket.recv_buffer_size().unwrap() < LARGE_BUFFER {
+            socket.set_recv_buffer_size(LARGE_BUFFER).unwrap();
+        }
+        check_stalled_server(WsServerAdapter::from_listener(listener, config).unwrap());
+    }
+
+    fn stall_config() -> WsServerConfig {
+        WsServerConfig {
             bind_addr: "127.0.0.1:0".into(),
             max_peers: 1,
             allow_non_loopback: false,
             behind_tls_proxy: false,
             ..WsServerConfig::default()
-        })
-        .unwrap();
+        }
+    }
+
+    fn check_stalled_server(mut server: WsServerAdapter) {
+        use crate::WsConfig;
         let mut client = WsFallbackAdapter::connect(
             PeerId(1),
             WsConfig {
@@ -1561,12 +1682,30 @@ mod tests {
         );
         assert!(stats.packets_dropped_stale > 0, "nothing shed: {stats:?}");
         let stalled = socket_buffers(&server, &client);
+        // The drained total includes frames still eligible for shedding here.
+        let queued_states = crate::lock_or_recover(&client.client.shared)
+            .outbound
+            .iter()
+            .filter(|frame| frame.first() == Some(&Lane::StateUnreliable.to_wire()))
+            .count();
 
         // The server reads again.
         let mut states = Vec::new();
         let mut reliable = 0;
         let mut idle = 0;
-        while idle < 300 {
+        // TCP can go quiet during retransmission. On Linux the forced large
+        // window took up to 1.86 s to deliver the last state. Allow two such
+        // intervals plus the original quiet check for duplicates, bounded
+        // from resumption even if more frames keep arriving.
+        let resumed = std::time::Instant::now();
+        while states.last() != Some(&(STALL_TICKS - 1)) || idle < 300 {
+            assert!(
+                resumed.elapsed() < std::time::Duration::from_secs(5),
+                "drain incomplete after {:?}, last {:?}, {reliable} reliable, {stalled}, now {}",
+                resumed.elapsed(),
+                states.last(),
+                socket_buffers(&server, &client),
+            );
             server.poll(0, &mut server_events);
             let before = states.len() + reliable;
             for event in server_events.drain(..) {
@@ -1591,20 +1730,27 @@ mod tests {
             };
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert_eq!(reliable, 1);
+        assert_eq!(
+            reliable,
+            1,
+            "{} states delivered, {queued_states} queued while stalled, {stalled}, now {}",
+            states.len(),
+            socket_buffers(&server, &client),
+        );
         assert_eq!(
             states.last(),
             Some(&(STALL_TICKS - 1)),
             "the newest state was shed"
         );
         assert!(states.windows(2).all(|w| w[0] < w[1]), "{states:?}");
+        assert_eq!(client.stats().packets_sent, server.stats().packets_received);
         assert_eq!(
             client.stats().packets_sent,
-            u64::try_from(states.len()).unwrap() + 1
+            u64::try_from(states.len()).unwrap() + server.stats().packets_dropped_stale + 1
         );
         assert!(
             states.len() < usize::try_from(STALL_TICKS / 3).unwrap(),
-            "{} stale states delivered ({} bytes of state); while stalled {stalled}; now {}",
+            "{} stale states delivered ({} bytes of state), {queued_states} queued while stalled, {stalled}, now {}",
             states.len(),
             states.len() * 1200,
             socket_buffers(&server, &client),

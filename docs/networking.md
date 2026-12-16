@@ -72,7 +72,25 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          backlog drains (`send` retries the flush first). Reliable frames still wait in the
          bounded 256 KiB write buffer. Without the cap, the kernel's autotuned send buffer took a
          stalled peer's whole 15 s outage of states and delivered them stale afterwards.
-       - **Native client send backlog:** the native `WsClient` caps its own socket the same way
+       - **Server receive backlog.** `WsServerAdapter` leaves TCP receive buffering to the
+         OS. When one peer uses all 64 reads in a poll, only that batch's newest valid
+         `StateUnreliable` snapshot reaches the game. It keeps its position among the
+         other messages. Shorter batches, prior events, inputs and both reliable lanes
+         keep their original order and contents. Use this lane only for snapshots that
+         supersede earlier ones from the same peer. Valid frames and payload bytes count
+         toward `packets_received` and `bytes_received` even when the server sheds them.
+         Each suppressed snapshot also increments `packets_dropped_stale`. This reduces
+         work for the game after a stall. TCP still carries the bytes.
+       - **Linux loopback measurements** (Ryzen 7 9700X, optimized test profile).
+         In 20 interleaved runs per build, 259 ordered reliable messages of 60 KiB
+         each drained after a stall in a median of 10.28 ms at `48180c7` and 10.24 ms
+         with receiver shedding. In eight paired state-stall runs the newest snapshot
+         arrived 3.3–5.0 ms after polling resumed with default buffering. With a
+         test-only 408,192-byte receive buffer, four runs took 6.6–8.9 ms and four took
+         1.83–1.86 s during TCP retransmissions. The test now waits for the newest
+         snapshot and checks for duplicates for another 300 idle polls, with a five-second
+         deadline from resumption. macOS and Windows runtime verification remains open.
+       - **Native client send backlog.** The native `WsClient` uses the server's send limit
          (`bound_unsent_bytes`), and its worker stops handing frames to the socket while a write
          or flush would block. Frames then wait in the send queue, where lane shedding keeps the
          newest states and reliable frames are never dropped, instead of filling tungstenite's

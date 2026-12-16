@@ -40,7 +40,8 @@ pub enum Lane {
     ControlReliable,
     /// Ordered, reliable gameplay events / RPC requests (rate-limited).
     GameplayReliable,
-    /// Unreliable, newest-wins replicated state snapshots (stale drops before send on TCP/WS).
+    /// Unreliable, newest-wins replicated state snapshots. TCP/WS senders drop stale ones before
+    /// send, and a WebSocket server that fills a peer's whole read batch keeps only its newest.
     StateUnreliable,
     /// Unreliable, redundant client input frames.
     InputUnreliable,
