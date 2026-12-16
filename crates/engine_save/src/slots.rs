@@ -101,7 +101,8 @@ pub trait StorageBackend {
         rotate: bool,
     ) -> Result<(), SaveError>;
     /// Write a local capture or an imported archive. A broken primary never replaces the last
-    /// complete backup. A future-format or wrong-game primary is protected against overwrites.
+    /// complete backup. Both generations are protected against writes from a different game
+    /// or an older schema or container format.
     async fn save(
         &self,
         slot: &SaveSlot,
@@ -109,26 +110,34 @@ pub trait StorageBackend {
         archive: &SaveArchive,
     ) -> Result<(), SaveError> {
         observed.comparable()?;
-        let rotate = match observed.primary.as_deref().map(SaveArchive::decode) {
-            None => false,
-            Some(Ok(old)) => {
-                if old.header.game_id != archive.header.game_id {
-                    return Err(SaveError::WrongGame {
-                        expected: archive.header.game_id.clone(),
-                        found: old.header.game_id,
-                    });
-                }
-                if old.header.schema_version > archive.header.schema_version {
-                    return Err(SaveError::FutureSchema {
-                        found: old.header.schema_version,
-                        supported: archive.header.schema_version,
-                    });
-                }
-                true
+        // A write can hide the only recoverable backup even before a later rotation erases it.
+        let mut rotate = false;
+        for (generation, copy) in [
+            (Generation::Primary, &observed.primary),
+            (Generation::Backup, &observed.backup),
+        ] {
+            let Some(bytes) = copy else { continue };
+            let old = match SaveArchive::decode(bytes) {
+                Ok(old) => old.header,
+                Err(SaveError::Checksum | SaveError::Format(_) | SaveError::Json(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            if old.game_id != archive.header.game_id {
+                return Err(SaveError::WrongGame {
+                    expected: archive.header.game_id.clone(),
+                    found: old.game_id,
+                });
             }
-            Some(Err(SaveError::Checksum | SaveError::Format(_) | SaveError::Json(_))) => false,
-            Some(Err(error)) => return Err(error),
-        };
+            if old.schema_version > archive.header.schema_version {
+                return Err(SaveError::FutureSchema {
+                    found: old.schema_version,
+                    supported: archive.header.schema_version,
+                });
+            }
+            if generation == Generation::Primary {
+                rotate = true;
+            }
+        }
         let bytes = archive.encode()?;
         self.commit(slot, observed, &bytes, rotate).await
     }

@@ -58,6 +58,108 @@ fn portable_file_import_export_and_inspection_match_the_golden_archive() {
 }
 
 #[test]
+fn older_import_cannot_hide_the_only_recoverable_newer_save() {
+    use engine_save::{
+        LoadOutcome, Migrations, NativeSlots, SaveArchive, SaveError, SaveSlot, StorageBackend,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = NativeSlots::open(dir.path()).unwrap();
+    let slot = SaveSlot::new("town").unwrap();
+    let golden = include_bytes!("fixtures/town-v1.sav");
+    let input = dir.path().join("old.sav");
+    fs::write(&input, golden).unwrap();
+    let mut newer = SaveArchive::decode(golden).unwrap();
+    newer.header.schema_version = 2;
+    let mut damaged = newer.encode().unwrap();
+    fs::write(dir.path().join("slot-town.bak"), &damaged).unwrap();
+    damaged[27] ^= 1;
+    for primary in [None, Some(&golden[..20]), Some(damaged.as_slice())] {
+        if let Some(bytes) = primary {
+            fs::write(dir.path().join("slot-town.sav"), bytes).unwrap();
+        }
+        let before = pollster::block_on(store.read(&slot)).unwrap();
+        assert!(matches!(
+            before.load(&Migrations::new("town.demo", 1)),
+            Err(SaveError::FutureSchema {
+                found: 2,
+                supported: 1
+            })
+        ));
+        let result = Command::new(env!("CARGO_BIN_EXE_patina-save"))
+            .arg("import")
+            .arg(dir.path())
+            .arg("town")
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "older import masked schema 2");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("FutureSchema"));
+        assert_eq!(pollster::block_on(store.read(&slot)).unwrap(), before);
+    }
+
+    // A compatible game can still recover and upgrade without rotating the damaged primary.
+    let mut migrations = Migrations::new("town.demo", 3);
+    migrations.register(2, |_| Ok(())).unwrap();
+    let before = pollster::block_on(store.read(&slot)).unwrap();
+    let LoadOutcome::Recovered { archive, .. } = before.load(&migrations).unwrap() else {
+        panic!("expected recovery from schema 2");
+    };
+    assert_eq!(archive.header.schema_version, 3);
+    pollster::block_on(store.save(&slot, &before, &archive)).unwrap();
+    let after = pollster::block_on(store.read(&slot)).unwrap();
+    assert_eq!(after.primary.unwrap(), archive.encode().unwrap());
+    assert_eq!(after.backup, before.backup);
+}
+
+#[test]
+fn rotation_cannot_overwrite_an_incompatible_backup_in_an_existing_slot() {
+    use engine_save::{NativeSlots, SaveArchive, SaveError, SaveSlot, StorageBackend};
+    let dir = tempfile::tempdir().unwrap();
+    let store = NativeSlots::open(dir.path()).unwrap();
+    let slot = SaveSlot::new("town").unwrap();
+    let golden = include_bytes!("fixtures/town-v1.sav");
+    fs::write(dir.path().join("slot-town.sav"), golden).unwrap();
+    let mut next = SaveArchive::decode(golden).unwrap();
+    next.world.ticks += 1;
+    let replace = |backup: &[u8]| {
+        fs::write(dir.path().join("slot-town.bak"), backup).unwrap();
+        let before = pollster::block_on(store.read(&slot)).unwrap();
+        let result = pollster::block_on(store.save(&slot, &before, &next));
+        if result.is_err() {
+            assert_eq!(pollster::block_on(store.read(&slot)).unwrap(), before);
+        }
+        result
+    };
+    let mut newer = next.clone();
+    newer.header.schema_version = 2;
+    assert!(matches!(
+        replace(&newer.encode().unwrap()),
+        Err(SaveError::FutureSchema {
+            found: 2,
+            supported: 1
+        })
+    ));
+    let mut other = next.clone();
+    other.header.game_id = "other".into();
+    assert!(matches!(
+        replace(&other.encode().unwrap()),
+        Err(SaveError::WrongGame { expected, found }) if expected == "town.demo" && found == "other"
+    ));
+    let mut future = golden.to_vec();
+    future[8..12].copy_from_slice(&2_u32.to_le_bytes());
+    assert!(matches!(
+        replace(&future),
+        Err(SaveError::UnsupportedFormat(2))
+    ));
+
+    // A broken backup can still be replaced with a complete primary.
+    replace(&golden[..20]).unwrap();
+    let after = pollster::block_on(store.read(&slot)).unwrap();
+    assert_eq!(after.primary.unwrap(), next.encode().unwrap());
+    assert_eq!(after.backup.unwrap(), golden);
+}
+
+#[test]
 fn oversized_generations_leave_intact_progress_readable_and_preserve_compare_and_swap() {
     use engine_save::{
         Generation, LoadOutcome, MAX_SAVE_BYTES, Migrations, NativeSlots, SaveArchive, SaveError,

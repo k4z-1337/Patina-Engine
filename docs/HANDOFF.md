@@ -10673,3 +10673,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-save-robustness` (from `61c42f3`)
+
+When the primary was missing, truncated or checksum-damaged, two different schema 1 imports through `patina-save` erased the only intact schema 2 save. The first import hid the backup. The second rotated the older primary over it.
+
+`StorageBackend::save` now checks both generations before committing. A different game, a newer schema or an unsupported container version stops the write and leaves both generations unchanged. A compatible game can still recover the backup and upgrade it without rotating a damaged primary. The save format and migration steps are unchanged.
+
+Both regressions failed before the fix. Eight native tests and two portable tests under Wasmtime passed. In a separate Wasmtime probe, a schema 2 backup blocked a schema 1 write before commit with a missing, truncated or intact schema 1 primary. Windows and browser checks were compile-only.
