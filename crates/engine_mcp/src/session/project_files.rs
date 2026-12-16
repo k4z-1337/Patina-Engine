@@ -200,7 +200,7 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
         SceneSdkError::FileHasUnsavedEdits { path, kind } => {
             let hint = match kind {
                 ProjectItemKind::Sound => {
-                    "Use sound_loop read, review the loop points, then use sound_loop save with the returned revision before retrying Trash."
+                    "Use sound_loop read, review the loop points, then use sound_loop save or discard with the returned revision before retrying Trash."
                 }
                 ProjectItemKind::MapScene => {
                     "Ask the person to save or discard the map edits and close the map in Studio before retrying Trash."

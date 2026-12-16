@@ -150,6 +150,32 @@ fn loop_points_set_over_mcp_are_the_ones_studio_opens_and_undo_restores_them() {
     assert_eq!(side(&root), None);
 }
 
+#[test]
+fn standalone_discard_refuses_preview_and_commit_and_preserves_the_last_save() {
+    let (_p, root) = project(Some(VOLUME));
+    let mut c = open(&root, true);
+    let first = read(&mut c, true);
+    let done = set(
+        &mut c,
+        [2, 6],
+        first["revision"].as_str().unwrap(),
+        false,
+        true,
+    );
+    let saved = side(&root).unwrap();
+    for dry_run in [true, false] {
+        let refused = c.call(
+            "sound_loop",
+            json!({"op": "discard", "path": TRACK, "expected_revision": done["revision"], "dry_run": dry_run}),
+            false,
+        );
+        assert_eq!(refused["code"], "sound_loop_not_hosted", "{refused}");
+        assert_eq!(side(&root).unwrap(), saved);
+    }
+    c.call("sound_loop", json!({"op": "undo"}), true);
+    assert_eq!(side(&root).as_deref(), Some(VOLUME.as_bytes()));
+}
+
 /// Loop points Studio's loop tab saved (its save is `sound_loop::save`), or wrote in seconds,
 /// are read over MCP as the tab reads them, and a set over MCP replaces seconds with frames.
 #[test]
@@ -376,6 +402,12 @@ fn a_read_only_session_reads_and_previews_but_cannot_write() {
         .cloned()
         .expect("sound_loop is listed");
     assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert!(
+        tool["inputSchema"]["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("discard"))
+    );
     let rev = read(&mut c, true)["revision"].as_str().unwrap().to_owned();
     set(&mut c, [2, 6], &rev, true, true);
     assert_eq!(
@@ -388,7 +420,15 @@ fn a_read_only_session_reads_and_previews_but_cannot_write() {
     );
     assert_eq!(side(&root).as_deref(), Some(VOLUME.as_bytes()));
     let found = c.call("docs_search", json!({"query": "loop tab"}), true);
-    assert!(found.to_string().contains("sound_loop"), "{found}");
+    assert!(
+        found["matches"].as_array().unwrap().iter().any(|hit| {
+            hit["tool"] == "sound_loop"
+                && hit["details"]
+                    .as_str()
+                    .is_some_and(|details| details.contains("discard"))
+        }),
+        "{found}"
+    );
 
     drop(c);
     let mut w = open(&root, true);

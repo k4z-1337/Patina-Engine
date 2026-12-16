@@ -1,10 +1,106 @@
 //! Small per-tab loop edits. Decoded PCM lives only in the visible preview.
-use engine_scene::document::{autosave_path_for, read_draft_recovery, write_replacement};
+use engine_core::digest::sha256_bytes;
+use engine_scene::document::{
+    MAX_DRAFT_RECOVERY_BYTES, autosave_path_for, read_draft_recovery, write_replacement,
+};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The loop tabs held by an editor, keyed by project-relative sound path.
-pub type LoopDrafts = std::collections::BTreeMap<String, LoopDraft>;
+/// Open loop tabs and the last discarded range for each recently closed sound.
+/// Reopening reads the track anew. Neither audio nor metadata stays in this history.
+#[derive(Clone, Default)]
+pub struct LoopDrafts {
+    open: BTreeMap<String, LoopDraft>,
+    discarded: VecDeque<Discarded>,
+}
+
+#[derive(Clone)]
+struct Discarded {
+    sound: String,
+    range: [u64; 2],
+    frames: u64,
+    baseline: String,
+}
+
+impl std::ops::Deref for LoopDrafts {
+    type Target = BTreeMap<String, LoopDraft>;
+    fn deref(&self) -> &Self::Target {
+        &self.open
+    }
+}
+
+impl std::ops::DerefMut for LoopDrafts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.open
+    }
+}
+
+impl LoopDrafts {
+    pub fn clear(&mut self) {
+        self.open.clear();
+        self.discarded.clear();
+    }
+
+    /// A pending Undo belongs to the moved track, never a replacement at its old path.
+    pub fn relocate_discard(&mut self, old: &str, new: &str) {
+        self.forget_discard(new);
+        if let Some(step) = self.discarded.iter_mut().find(|step| step.sound == old) {
+            new.clone_into(&mut step.sound);
+        }
+    }
+
+    pub fn forget_discard(&mut self, sound: &str) {
+        self.discarded.retain(|step| step.sound != sound);
+    }
+
+    /// Both the tab and the agent open drafts here. Offer Undo after a discard
+    /// only on the same baseline and never over a newly recovered draft.
+    pub fn open(
+        &mut self,
+        sound: &str,
+        make: impl FnOnce() -> LoopDraft,
+    ) -> (&mut LoopDraft, bool) {
+        let mut recovered = false;
+        let held = self.open.entry(sound.to_owned()).or_insert_with(|| {
+            let mut draft = make();
+            recovered = draft.recover();
+            if let Some(i) = self.discarded.iter().position(|d| d.sound == draft.sound)
+                && let Some(old) = self.discarded.remove(i)
+                && !recovered
+                && old.frames == draft.frames
+                && old.baseline == super::revision(draft.original())
+            {
+                draft.undo.push_back(old.range);
+            }
+            draft
+        });
+        (held, recovered)
+    }
+
+    /// Close a shared draft after checking its recovery copy. Keep one inverse
+    /// for the next open, bounded like the loop tab's own undo stack.
+    pub fn discard(&mut self, sound: &str, dry_run: bool) -> Result<(), String> {
+        let draft = self.open.get_mut(sound).ok_or("Loop draft is not open")?;
+        draft.clear_recovery(dry_run)?;
+        if !dry_run {
+            if draft.dirty() {
+                if self.discarded.len() == 128 {
+                    self.discarded.pop_front();
+                }
+                self.discarded.push_back(Discarded {
+                    sound: sound.to_owned(),
+                    range: draft.range,
+                    frames: draft.frames,
+                    baseline: super::revision(draft.original()),
+                });
+            }
+            draft.discard();
+            self.open.remove(sound);
+        }
+        Ok(())
+    }
+}
 
 /// Unsaved loop tabs in stable project path order.
 pub fn unsaved(
@@ -41,8 +137,8 @@ pub struct LoopDraft {
     /// The project and the track's path in it, from which the metadata is read as export reads it.
     root: std::path::PathBuf,
     sound: String,
-    /// Whether this draft wrote a crash-recovery file next to `sidecar`.
-    recovery_written: bool,
+    /// Only retire the exact recovery copy this draft wrote or took over.
+    recovery_written: Option<[u8; 32]>,
 }
 
 /// Unsaved loop points in a crash-recovery file, in sample frames.
@@ -56,7 +152,7 @@ impl LoopDraft {
     /// A preview owns no recovery file, even when undo reaches the saved range.
     pub fn preview(&self) -> Self {
         Self {
-            recovery_written: false,
+            recovery_written: None,
             ..self.clone()
         }
     }
@@ -109,7 +205,7 @@ impl LoopDraft {
             sidecar: root.join(sound).with_added_extension("meta.json"),
             root: root.to_path_buf(),
             sound: sound.to_owned(),
-            recovery_written: false,
+            recovery_written: None,
         }
     }
     /// Write the unsaved loop points as a crash-recovery file next to the audio metadata.
@@ -123,21 +219,56 @@ impl LoopDraft {
             f.write_all(text.as_bytes())
         })
         .map_err(|e| e.to_string())?;
-        self.recovery_written = true;
+        self.recovery_written = Some(sha256_bytes(text.as_bytes()));
         Ok(())
     }
-    /// Remove the crash-recovery file this draft wrote, if any.
+    /// Best-effort cleanup after a save or close. A later draft may own the path.
     pub fn forget_recovery(&mut self) {
-        if std::mem::take(&mut self.recovery_written) {
-            let _ = std::fs::remove_file(autosave_path_for(&self.sidecar));
+        let _ = self.clear_recovery(false);
+        self.recovery_written = None;
+    }
+    fn clear_recovery(&mut self, dry_run: bool) -> Result<(), String> {
+        use super::super::files::{ReadKind, read_checked};
+        let Some(owned) = self.recovery_written else {
+            return Ok(());
+        };
+        let path = autosave_path_for(&self.sidecar);
+        let relative = path
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .ok_or("Invalid loop recovery path")?;
+        // A verbatim Windows root can turn joined project separators into backslashes.
+        #[cfg(windows)]
+        let portable = relative.replace('\\', "/");
+        #[cfg(windows)]
+        let relative = portable.as_str();
+        let limit = usize::try_from(MAX_DRAFT_RECOVERY_BYTES)
+            .map_err(|_| "Loop recovery limit exceeds addressable memory")?;
+        let root = self.root.canonicalize().map_err(|e| e.to_string())?;
+        match read_checked(&root, relative, limit) {
+            Err(e) if e.kind == ReadKind::Missing => {}
+            Err(e) => return Err(e.message),
+            Ok(bytes) if sha256_bytes(&bytes) != owned => {
+                return Err(format!("Loop recovery copy changed on disk: {relative}"));
+            }
+            Ok(_) if !dry_run => {
+                std::fs::remove_file(root.join(relative)).map_err(|e| e.to_string())?
+            }
+            Ok(_) => {}
         }
+        if !dry_run {
+            self.recovery_written = None;
+        }
+        Ok(())
     }
     /// Take back loop points that were unsaved when Studio stopped, if a recovery file newer
     /// than the metadata holds a valid loop for this track. Returns whether it did.
     pub fn recover(&mut self) -> bool {
-        let Some(r) = read_draft_recovery(&self.sidecar, &self.sidecar)
-            .and_then(|text| serde_json::from_str::<LoopRecovery>(&text).ok())
-        else {
+        let Some(text) = read_draft_recovery(&self.sidecar, &self.sidecar) else {
+            return false;
+        };
+        let Ok(r) = serde_json::from_str::<LoopRecovery>(&text) else {
             return false;
         };
         let range = [r.loop_start_samples, r.loop_end_samples];
@@ -145,7 +276,7 @@ impl LoopDraft {
             return false;
         }
         self.change(range, None, false);
-        self.recovery_written = true;
+        self.recovery_written = Some(sha256_bytes(text.as_bytes()));
         true
     }
     pub fn dirty(&self) -> bool {

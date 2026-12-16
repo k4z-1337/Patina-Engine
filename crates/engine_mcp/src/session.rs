@@ -1087,8 +1087,8 @@ impl Session {
         if matches!(access, Access::Write) {
             self.require_writer()?;
         }
-        // The tier the audit records for a change this call makes here; transaction_apply and
-        // project_file_edit judge their own.
+        // The tier the audit records for a change this call makes here; transaction_apply,
+        // project_file_edit and sound_loop judge their own.
         let tier = if matches!(access, Access::Execute) {
             Tier::Execute
         } else {
@@ -1278,7 +1278,15 @@ impl Session {
         if name == "sound_loop" {
             let writable = self.writable();
             let hosted = self.is_lent().then_some(&mut self.loop_drafts);
-            let (result, label) = self.loops.call(&self.root, args, writable, hosted)?;
+            let discard = args["op"] == "discard";
+            let (mut result, label) = self.loops.call(&self.root, args, writable, hosted)?;
+            let tier = if discard {
+                let tier = engine_scene::tier::of_change("sound_loop.discard");
+                result["tier"] = json!(tier);
+                tier
+            } else {
+                tier
+            };
             if let Some(label) = label {
                 self.record(name, &label, tier);
             }

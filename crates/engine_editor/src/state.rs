@@ -1401,7 +1401,7 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             import_checks: Default::default(),
             #[cfg(not(target_family = "wasm"))]
-            loop_drafts: BTreeMap::new(),
+            loop_drafts: Default::default(),
             recent_projects: vec![
                 RecentProjectEntry {
                     name: "Meadowbrook".to_owned(),
@@ -7091,8 +7091,11 @@ end
                 kind: ProjectItemKind::Sound,
                 ..
             }) => {
-                if let Some(draft) = self.loop_drafts.get_mut(&rel_path) {
-                    draft.discard();
+                if self.loop_drafts.contains_key(&rel_path)
+                    && let Err(error) = self.loop_drafts.discard(&rel_path, false)
+                {
+                    self.last_error_banner = Some(error);
+                    return;
                 }
             }
             _ => {}
@@ -7866,6 +7869,8 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         #[cfg(not(target_family = "wasm"))]
         self.prefabs.relocate_project_prefab(old_norm, new_norm);
         #[cfg(not(target_family = "wasm"))]
+        self.loop_drafts.relocate_discard(old_norm, new_norm);
+        #[cfg(not(target_family = "wasm"))]
         if let Some(mut draft) = self.loop_drafts.remove(old_norm) {
             if let Some(root) = &self.files.project_root {
                 draft.relocate(root, new_norm);
@@ -7971,6 +7976,8 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
     }
 
     fn removed(&mut self, rel: &str) {
+        #[cfg(not(target_family = "wasm"))]
+        self.loop_drafts.forget_discard(rel);
         self.scripts.drafts.removed(rel);
         if self.scripts.active_script.as_deref() == Some(rel) {
             self.scripts.active_script = self.scripts.drafts.documents.keys().next().cloned();

@@ -1214,6 +1214,151 @@ fn trash_refuses_an_unsaved_hosted_sound_loop_without_an_open_tab() {
     });
 }
 
+#[test]
+fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
+    const TRACK: &str = "sounds/bell.wav";
+    const META: &str = r#"{"volume_db":-2,"extra":42}"#;
+    let wav = super::sound_loop::wav(8);
+    let (_project, sessions, root, mut studio, c) = studio_sharing_meadowbrook_with(|root| {
+        std::fs::create_dir_all(root.join("sounds")).unwrap();
+        std::fs::write(root.join(TRACK), &wav).unwrap();
+        std::fs::write(root.join(TRACK).with_added_extension("meta.json"), META).unwrap();
+    });
+    let side = root.join(TRACK).with_added_extension("meta.json");
+    let copy = engine_scene::document::autosave_path_for(&side);
+    let read = |c: &mut Client| c.call("sound_loop", json!({"op":"read","path":TRACK}), true);
+    let discard = |c: &mut Client, d: &Value, dry_run: bool, ok: bool| {
+        c.call(
+            "sound_loop",
+            json!({"op":"discard","path":TRACK,
+            "expected_revision":d["revision"],"dry_run":dry_run}),
+            ok,
+        )
+    };
+    let (c, (opened, edited)) = agent(&mut studio, c, |c| {
+        let opened = read(c);
+        c.call(
+            "sound_loop",
+            json!({"op":"set","path":TRACK,"loop":[1,6],
+            "expected_revision":opened["revision"],"dry_run":false}),
+            true,
+        );
+        let edited = read(c);
+        let expected = revision(c);
+        let blocked = c.call(
+            "project_file_edit",
+            json!({"op":"trash","path":TRACK,
+            "expected_revision":expected,"dry_run":true}),
+            false,
+        );
+        assert_eq!(blocked["code"], "file_has_unsaved_edits");
+        assert!(blocked["hint"].as_str().unwrap().contains("discard"));
+        (opened, edited)
+    });
+    studio.tick_autosave(61.0);
+    let bytes = std::fs::read(&copy).unwrap();
+    let mut cmd = command(&root, MAIN, false);
+    cmd.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    pump_while(&mut studio, || {
+        let mut reader = Client::launch(cmd);
+        assert_eq!(
+            discard(&mut reader, &edited, true, true)["tier"],
+            "destructive"
+        );
+        assert_eq!(
+            discard(&mut reader, &edited, false, false)["code"],
+            "permission_denied"
+        );
+    });
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let history = c.call("history_list", json!({}), true);
+        let missing = c.call("sound_loop", json!({"op":"discard","path":TRACK}), false);
+        assert_eq!(missing["code"], "missing_argument");
+        for dry in [true, false] {
+            let stale = discard(c, &opened, dry, false);
+            assert_eq!(stale["code"], "revision_conflict", "{stale}");
+            assert_eq!(stale["actual"], edited["revision"]);
+        }
+        let preview = discard(c, &edited, true, true);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["before"], json!([1, 6]));
+        assert_eq!(read(c), edited);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    });
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    assert!(studio.is_project_path_dirty(TRACK));
+    // A different recovery at the same path belongs to someone else.
+    std::fs::write(&copy, b"replacement").unwrap();
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let history = c.call("history_list", json!({}), true);
+        for dry in [true, false] {
+            let err = discard(c, &edited, dry, false);
+            assert_eq!(err["code"], "sound_loop_recovery_conflict");
+        }
+        assert_eq!(read(c), edited);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    });
+    assert_eq!(std::fs::read(&copy).unwrap(), b"replacement");
+    assert_eq!(std::fs::read(root.join(TRACK)).unwrap(), wav);
+    assert_eq!(std::fs::read_to_string(&side).unwrap(), META);
+    std::fs::write(&copy, bytes).unwrap();
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let result = discard(c, &edited, false, true);
+        assert_eq!(result["changed"], true);
+        assert_eq!(result["tier"], "destructive");
+        assert_eq!(result["discarded"], true);
+        for dry in [true, false] {
+            assert_eq!(
+                discard(c, &edited, dry, false)["code"],
+                "sound_loop_not_open"
+            );
+        }
+        assert_eq!(result["dry_run"], false);
+        let history = c.call("history_list", json!({}), true);
+        let action = history["actions"].as_array().unwrap().last().unwrap();
+        assert_eq!(action["tool"], "sound_loop");
+        assert_eq!(action["tier"], "destructive");
+        assert!(action["label"].as_str().unwrap().contains("Discard"));
+        assert!(action["actor"].is_string());
+    });
+    assert!(!studio.is_project_path_dirty(TRACK));
+    assert!(!copy.exists());
+    assert_eq!(std::fs::read(root.join(TRACK)).unwrap(), wav);
+    assert_eq!(std::fs::read_to_string(&side).unwrap(), META);
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let expected = revision(c);
+        c.call(
+            "project_file_edit",
+            json!({"op":"trash","path":TRACK,
+            "expected_revision":expected,"dry_run":true}),
+            true,
+        );
+        let fresh = read(c);
+        assert_eq!(fresh["loop"], json!([0, 8]));
+        assert_eq!(fresh["saved"], true);
+        assert_eq!(fresh["recovered"], false);
+        assert_ne!(fresh["revision"], edited["revision"]);
+        assert_eq!(
+            discard(c, &edited, false, false)["code"],
+            "revision_conflict"
+        );
+    });
+    studio.open_project_file(TRACK);
+    assert!(studio.undo().unwrap().is_some());
+    assert_eq!(studio.loop_drafts[TRACK].range(), [1, 6]);
+    agent(&mut studio, c, |c| {
+        let rev = read(c);
+        let redo = c.call(
+            "sound_loop",
+            json!({"op":"redo","path":TRACK,
+            "expected_revision":rev["revision"],"dry_run":false}),
+            true,
+        );
+        assert_eq!(redo["loop"], json!([0, 8]));
+        assert_eq!(redo["saved"], true);
+    });
+}
+
 /// Undoing an agent's rename after the person closed a map it re-pointed: that map is put
 /// back on disk, and the agent is not warned about entities Studio no longer holds.
 #[test]

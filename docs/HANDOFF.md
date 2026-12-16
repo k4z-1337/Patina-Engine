@@ -10640,3 +10640,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — hosted sound-loop discard
+
+`codex-sound-loop-discard` starts at `177d8b5` and addresses the remaining discard gap in item 307. Studio and MCP share checked discard of a hosted draft and its own recovery copy. Only a writer can commit, with the observed revision and a destructive audit entry. Preview and refusal leave the draft intact. Reopening from disk offers Undo of the discarded range on matching metadata and frame count. Standalone saves are unchanged.
+
+The Rust `LoopDrafts` collection now wraps the open map and a bounded in-memory undo list. Construct it with `LoopDrafts::default()` and use `open` to pick up recovery or an inverse. When integrating with `a9db8ef`, keep its `recovered()` accessor and return `self.recovery_written.is_some()`.
+
+Local proof on Linux covered discard after a blocked Trash, stale and missing revisions, read-only preview, recovery replacement, byte-identical saved files, a fresh read, Studio Undo and MCP Redo. Pending Undo follows Files rename and expires on Trash. The two new stdio cases failed on the base with unknown operation. All 530 stdio tests passed here, with the largest of eight tools lists at 32,755 of 32,768 bytes. The editor, sprite and scene library suites passed with one installed-player test ignored. Formatting and strict Clippy passed on Rust 1.98.1 and 1.100.1 for native and the applicable Wasm libraries. Windows MSVC cross-Clippy passed for the sprite library on 1.98.1. No Windows runtime or hosted CI run for this branch.

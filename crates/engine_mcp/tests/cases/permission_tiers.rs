@@ -70,6 +70,7 @@ fn destructive_tools_are_advertised_only_to_a_writer() {
             "project_file_edit",
             "project_upgrade",
             "session_lease",
+            "sound_loop",
             "transaction_apply"
         ]
     );
@@ -189,7 +190,8 @@ fn docs_search_lists_the_destructive_commands() {
             ("file.trash", "project_file_edit"),
             ("project.upgrade.apply", "project_upgrade"),
             ("project.upgrade.restore", "project_upgrade"),
-            ("session.lease.break", "session_lease")
+            ("session.lease.break", "session_lease"),
+            ("sound_loop.discard", "sound_loop")
         ]
     );
     let trash = c.call("docs_search", json!({"query":"trash"}), true)["matches"].clone();
