@@ -14,6 +14,8 @@ from urllib.parse import unquote, urlsplit
 import bundle
 from bundle import check_archive, version_notes
 
+MARKDOWN_SUFFIXES = {".md", ".markdown"}
+
 
 def broken_sdk_links(sdk):
     """Check the installed Markdown, including workspace members and whole copied trees."""
@@ -21,7 +23,7 @@ def broken_sdk_links(sdk):
     pages = {}
     headings = {}
     for source in sorted(sdk.rglob("*")):
-        if source.suffix.lower() not in {".md", ".markdown"} or not source.is_file():
+        if source.suffix.lower() not in MARKDOWN_SUFFIXES or not source.is_file():
             continue
         text = source.read_text(encoding="utf-8")
         # Fenced examples are neither navigation nor headings.
@@ -139,15 +141,24 @@ class ReleaseTests(unittest.TestCase):
             for path in paths:
                 with self.subTest(guide="QUICKSTART.md", path=path):
                     self.assertTrue((sdk.parent / path.partition("#")[0]).is_file())
-            # Preserve the original minimum contents check even for guides with no
-            # inbound links. The link scan below discovers its own inputs on disk.
-            for guide in ["README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
-                          "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
-                          "docs/design/NETWORKING_DESIGN.md"]:
-                self.assertTrue((sdk / guide).is_file(), guide)
+            # copy_sdk selects tracked files. A stale declaration with no inbound
+            # links would otherwise disappear before the staged Markdown scan.
+            declared = {name for name in bundle.SDK_FILES
+                        if Path(name).suffix.lower() in MARKDOWN_SUFFIXES}
+            # Keep the minimum even if a guide is removed from SDK_FILES itself.
+            minimum = {"README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
+                       "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
+                       "docs/design/NETWORKING_DESIGN.md"}
+            for guide in sorted(minimum | declared):
+                with self.subTest(guide=guide):
+                    self.assertTrue((sdk / guide).is_file(), f"Missing SDK guide: {guide}")
             for guide, link in broken_sdk_links(sdk):
                 with self.subTest(guide=guide, link=link):
                     self.fail(f"Broken SDK link in {guide}: {link}")
+            # Recreate the missing soak plan in this temporary SDK. The networking
+            # guide must report its own broken link even if README also links there.
+            (sdk / "docs/netem-soak.md").rename(sdk.parent / "netem-soak.md")
+            self.assertIn(("docs/networking.md", "netem-soak.md"), list(broken_sdk_links(sdk)))
 
     def test_sdk_links_include_unlisted_guides_and_cannot_escape_the_sdk(self):
         with tempfile.TemporaryDirectory() as temporary:
