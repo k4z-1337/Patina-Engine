@@ -845,6 +845,17 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A quiet shared session still needs a timed pump when the window is idle.
+        if self
+            .studio
+            .next_lease_heartbeat()
+            .is_some_and(|at| at <= Instant::now())
+        {
+            self.studio.pump_shared_session();
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
         // Agent requests the last batch left waiting are answered in the loop's next turn.
         if self.studio.shared_session_has_more() {
             let _ = self.proxy.send_event(StudioEvent::SharedSession);
@@ -859,7 +870,12 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
         let pair_tick = self
             .pair
             .sync(event_loop, &self.proxy, &mut self.studio, gpu, now);
-        let wake = self.repaint_at.into_iter().chain(pair_tick).min();
+        let wake = self
+            .repaint_at
+            .into_iter()
+            .chain(pair_tick)
+            .chain(self.studio.next_lease_heartbeat())
+            .min();
         let flow = studio_control_flow(continuous, now, wake);
         event_loop.set_control_flow(flow);
         if continuous || self.repaint_at.is_some_and(|at| at <= now) {

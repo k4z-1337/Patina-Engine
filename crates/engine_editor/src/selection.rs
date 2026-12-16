@@ -118,7 +118,7 @@ impl StudioState {
         anchor: IVec2,
         group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Paste tile stamp")?;
+        self.guard_map_edit("Paste tile stamp")?;
         let name = self.active_layer.clone();
         self.guard_layer_writable(&name)?;
         let stamp = self

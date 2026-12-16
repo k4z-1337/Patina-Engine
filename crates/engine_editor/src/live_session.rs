@@ -18,12 +18,13 @@ use engine_mcp::{
     Permissions,
     embed::{EmbeddedHost, Lender, LentFiles, LentMap, PumpReport},
 };
-use engine_scene::{ChangeKind, UndoStack, file_ops::ProjectFileHost};
+use engine_scene::{ChangeKind, SceneSdkError, UndoStack, file_ops::ProjectFileHost};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// How long one pump may keep Studio's UI thread, and how many requests it answers at most,
@@ -43,6 +44,7 @@ pub(crate) struct Sharing {
     relative: String,
     /// Requests were still waiting when the last pump ended.
     more: bool,
+    next_heartbeat: Instant,
 }
 
 /// What Studio shares, for its panels and for MCP's readers.
@@ -142,6 +144,7 @@ impl StudioState {
             origin: self.undo.origin(),
             relative,
             more: false,
+            next_heartbeat: Instant::now() + Duration::from_secs(10),
         });
         Ok(())
     }
@@ -246,6 +249,130 @@ impl StudioState {
         })
     }
 
+    pub(crate) fn shared_history(&self) -> &UndoStack {
+        self.history_of(
+            self.sharing
+                .as_ref()
+                .map_or(self.undo.origin(), |s| s.origin),
+        )
+    }
+
+    fn history_of(&self, origin: u64) -> &UndoStack {
+        if self.undo.origin() == origin {
+            return &self.undo;
+        }
+        self.parked_maps
+            .values()
+            .find(|t| t.undo.origin() == origin)
+            .map_or(&self.undo, |t| &t.undo)
+    }
+
+    /// The shared map's live lease as seen by Studio, even when its tab is parked.
+    pub fn lease_info(&mut self) -> Value {
+        self.sharing
+            .as_mut()
+            .map_or(Value::Null, |s| s.host.lease_info())
+    }
+
+    /// The History panel and attached agents use the same session_lease commands.
+    pub fn lease_command(
+        &mut self,
+        op: &str,
+        lease_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Value, Value> {
+        let result = match &mut self.sharing {
+            Some(s) => {
+                // A local edit since the last pump may have advanced the audit revision.
+                if self.undo.origin() == s.origin {
+                    s.host.sync_lease(&mut self.undo);
+                } else if let Some(tab) = self
+                    .parked_maps
+                    .values_mut()
+                    .find(|t| t.undo.origin() == s.origin)
+                {
+                    s.host.sync_lease(&mut tab.undo);
+                }
+                s.host.lease_command(op, lease_id, dry_run)
+            }
+            None => Err(json!({"code":"lease_unavailable","path":"session",
+                "message":"Only a shared map can be leased","hint":"Share a saved map first."})),
+        };
+        if let Err(error) = &result {
+            self.last_error_banner = Some(lease_message(error));
+        } else if !dry_run {
+            self.last_error_banner = None;
+        }
+        result
+    }
+
+    pub(crate) fn check_shared_lease(&mut self, replacing: bool) -> Result<(), SceneSdkError> {
+        if let Some(sharing) = &mut self.sharing
+            && let Err(error) = sharing.host.check_lease(replacing)
+        {
+            let message = lease_message(&error);
+            self.last_error_banner = Some(message.clone());
+            return Err(SceneSdkError::Io(message));
+        }
+        Ok(())
+    }
+
+    /// A different tab can be edited normally. Saving it over the shared file (including
+    /// through an alias) would replace the map even if the person owns the lease.
+    pub(crate) fn check_active_lease(
+        &mut self,
+        target: Option<&Path>,
+        replacing: bool,
+    ) -> Result<(), SceneSdkError> {
+        let Some(s) = &self.sharing else {
+            return Ok(());
+        };
+        let active = self.undo.origin() == s.origin;
+        let same = target.is_none_or(|p| same_file(p, &s.map));
+        if active || (target.is_some() && same) {
+            self.check_shared_lease(replacing || !active || !same)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_tab_lease(
+        &mut self,
+        path: &str,
+        replacing: bool,
+    ) -> Result<(), SceneSdkError> {
+        if self.sharing.as_ref().is_some_and(|s| {
+            s.relative == path
+                || (self.undo.origin() == s.origin && self.current_map_path() == path)
+                || self
+                    .parked_maps
+                    .get(path)
+                    .is_some_and(|t| t.undo.origin() == s.origin)
+        }) {
+            self.check_shared_lease(replacing)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_file_lease(
+        &mut self,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<(), SceneSdkError> {
+        if let Some(s) = &mut self.sharing
+            && !s.host.lease_info().is_null()
+        {
+            let map = s.relative.clone();
+            if let Some(replacing) = engine_mcp::embed::lease_file_impact(self, &map, from, to) {
+                self.check_shared_lease(replacing)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_lease_heartbeat(&self) -> Option<Instant> {
+        self.sharing.as_ref().map(|s| s.next_heartbeat)
+    }
+
     /// Whether agent requests were still waiting when the last pump ended: pump again soon.
     pub fn shared_session_has_more(&self) -> bool {
         self.sharing.as_ref().is_some_and(|s| s.more)
@@ -261,6 +388,11 @@ impl StudioState {
         // Taken out for the pump, so Studio itself can be lent: its map, and its project for an
         // agent's file action.
         let mut sharing = self.sharing.take()?;
+        let now = Instant::now();
+        if now >= sharing.next_heartbeat {
+            sharing.host.renew_studio_lease();
+            sharing.next_heartbeat = now + Duration::from_secs(10);
+        }
         let scripts = self.script_revisions();
         let prefabs = self.prefab_revisions();
         let loops = self.loop_revisions();
@@ -531,6 +663,23 @@ impl StudioState {
     }
 }
 
+fn lease_message(error: &Value) -> String {
+    if error["code"] == "lease_held" {
+        return format!(
+            "{} ({}) · lease #{}. Wait for release or expiry, or review the lease in Undo History.",
+            error["message"].as_str().unwrap_or("Map leased"),
+            error["path"].as_str().unwrap_or("shared map"),
+            error["lease_id"].as_str().unwrap_or_default()
+        );
+    }
+    format!(
+        "{} ({}). {}",
+        error["message"].as_str().unwrap_or("Lease refused"),
+        error["path"].as_str().unwrap_or("session"),
+        error["hint"].as_str().unwrap_or_default()
+    )
+}
+
 /// Studio, lent for one pump: the shared map wherever Studio holds it (found by its history's
 /// origin, which a rename does not change), and Studio's project for an agent's file action.
 struct SharedMap<'a> {
@@ -544,14 +693,7 @@ impl LentFiles for SharedMap<'_> {
     }
 
     fn history(&self) -> &UndoStack {
-        let s = &*self.studio;
-        if s.undo.origin() == self.origin {
-            return &s.undo;
-        }
-        s.parked_maps
-            .values()
-            .find(|t| t.undo.origin() == self.origin)
-            .map_or(&s.undo, |t| &t.undo)
+        self.studio.history_of(self.origin)
     }
 
     fn shared_map(&self) -> Option<String> {

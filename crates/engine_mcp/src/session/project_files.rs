@@ -505,6 +505,12 @@ impl Session {
             self.require_writer()?;
         }
         self.require_revision(&a.expected_revision)?;
+        if !a.dry_run && !self.lease_info().is_null() {
+            let map = self.scene_path();
+            if let Some(replacing) = file_impact(self, &map, &a)? {
+                self.check_lease(replacing)?;
+            }
+        }
         self.file_warnings.clear();
         let open_map = self.active_map();
         let (label, mut out) = file_action(self, &a, &open_map)?;
@@ -528,6 +534,12 @@ impl Session {
         }
         self.require_revision_in(files.history(), &a.expected_revision)?;
         let open_map = self.active_map();
+        if !a.dry_run
+            && !self.lease_info().is_null()
+            && let Some(replacing) = file_impact(files.files(), &open_map, &a)?
+        {
+            self.check_lease(replacing)?;
+        }
         // What the action would take out of the project: a trashed file or folder, or the
         // script an Undo File Action of its creation deletes.
         let removes = match a.op {
@@ -622,6 +634,31 @@ impl Session {
             self.record_at(revision, "project_file_edit", label, tier);
         }
         out.take()
+    }
+}
+
+fn file_impact(host: &mut dyn ProjectFileHost, map: &str, a: &Edit) -> Result<Option<bool>, Value> {
+    use crate::embed::lease_file_impact;
+    match a.op {
+        Op::Create => Ok(None),
+        Op::Undo => Ok(lease_file_impact(host, map, None, None)),
+        Op::Trash => Ok(lease_file_impact(
+            host,
+            map,
+            Some(required(a.path.as_ref(), "path")?),
+            None,
+        )),
+        Op::Rename | Op::Move => {
+            let old = required(a.path.as_ref(), "path")?;
+            let new = if matches!(a.op, Op::Rename) {
+                file_ops::rename_target(old, required(a.new_name.as_ref(), "new_name")?)
+                    .map_err(|e| refusal(&e, "new_name"))?
+            } else {
+                file_ops::move_target(old, required(a.folder.as_ref(), "folder")?)
+                    .map_err(|e| refusal(&e, "folder"))?
+            };
+            Ok(lease_file_impact(host, map, Some(old), Some(&new)))
+        }
     }
 }
 
