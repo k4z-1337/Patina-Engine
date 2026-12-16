@@ -25,6 +25,22 @@ use wgpu::util::DeviceExt;
 use crate::sample::PlayerSpawn;
 use crate::state::{GridProjection, StudioState, StudioTheme, StudioTool, extract_xy};
 
+/// The clean game frame and its comment pins both use logical world pixels.
+/// Shake is already a screen-space offset, so never unproject it.
+pub(crate) fn game_frame_center(studio: &StudioState) -> Vec2 {
+    let Some(play) = &studio.pie else {
+        return studio.clamped_game_camera_center();
+    };
+    let camera = &studio.camera;
+    if camera.projection == GridProjection::Orthogonal {
+        return camera.center_world;
+    }
+    camera.view_to_logical(
+        camera.center_world - play.camera_shake,
+        studio.doc.tile_size as f32,
+    ) + play.camera_shake
+}
+
 /// Atlas dimensions in texels (`16` columns × `32 px` = `512 px` wide, `256 px` tall).
 pub const ATLAS_W: u32 = 512;
 /// Atlas height in texels.
@@ -1694,11 +1710,7 @@ impl WgpuViewportRenderer {
             studio.camera.effective_px_scale().max(0.25)
         };
         let active_cam_center = if hide_editor_chrome {
-            if studio.pie.is_some() {
-                studio.camera.center_world
-            } else {
-                studio.clamped_game_camera_center()
-            }
+            game_frame_center(studio)
         } else {
             studio.camera.center_world
         };
