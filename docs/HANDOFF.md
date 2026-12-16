@@ -10516,3 +10516,11 @@ Toggling projection during a paused shake used to move the clean frame and comme
 A hosted view resolves the same map even when Studio holds a linked filename. A successful focus or Play spawn cancels a pending first-layout fit. The hosted tests cover joint undo and redo, actor attribution, inactive tabs, stale revisions across reopening, read-only preview, gestures, leases and a script-driven shake. A preview reports the proposed display without moving the camera.
 
 Final native suites passed 277 editor, 521 MCP and 129 scene tests with four existing ignores. Formatting, strict native all-target Clippy, Wasm editor and scene library Clippy and seven Wasmtime viewport tests passed. On each of Mesa Vulkan and GL the moving Play check and all five grid cases passed. A separate earlier forced Vulkan grid invocation also hit the intermittent parallel SIGSEGV described above. Its cause remains open. No browser, physical GPU, capture host or standalone renderer proof was run for this branch.
+
+Review follow-up on this branch covers Discard of the same map and the live display during a hosted preview. A map's view history accepts up to 4,096 live edits. At that limit a new projection change returns `view_history_full`. Undo a view change before making another. The intermittent parallel SIGSEGV remains open.
+
+Before the fix, Discard reset both active and parked isometric views to revision zero. Now it clears the scene history and animator drafts while keeping the same map's projection, logical center, camera and view undo. Replacing a map still resets the view. During Play with shake, a projection preview returned a display center of (−3, −1) while the live camera was at (3, 8). Hosted `display.center_world` now comes directly from that camera. The top-level `center_world` still previews the proposed projection.
+
+All three regressions failed first and passed in the full editor, MCP and scene run (929 passed, four existing ignores). All eight id-2 stdio discovery responses matched the preceding measurements byte for byte, with a maximum of 32,663 bytes against the unchanged 32,768 limit.
+
+Formatting, strict native all-target Clippy and strict wasm32 editor and scene library Clippy passed on the review fixes. The README projection and preview instructions remain accurate.
