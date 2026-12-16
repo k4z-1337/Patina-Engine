@@ -10745,17 +10745,30 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 On `4ce36b0`, a headless Studio click on a deleted project raised Open Scene’s prompt.
 Save & Continue wrote the edited script and cleared its dirty flag before the open failed.
 
-Recent Projects now checks the recorded path on Open. A missing path keeps Start open,
-names the path in the banner and offers Locate… and Remove on just the clicked row
-for this session. No save, discard or scene open runs. Locate can leave duplicate paths,
-so the button carries the row index. No new entry fields, persistence or list scan on draw.
-Existing folders, scene files and inconclusive metadata errors keep their prior routes.
+Recent Projects checks the recorded path on Open. If it is missing, Studio checks
+the same map key as Open Scene. Current and parked maps still go through Open Scene.
+Other missing paths keep Start open with a banner naming the path and Locate… and
+Remove on just the clicked row for this session. No prompt, save, discard or scene
+open runs for those entries. Locate can leave duplicate paths, so the button carries
+the row index. No new entry fields, persistence or list scan on draw. Existing folders
+still use Open Project. Files and inconclusive metadata errors still use Open Scene.
 MCP has no Start screen or Recent Projects list. No project command or schema changed.
 
-Both new headless regressions failed before the fix and passed after it. They cover
-clean and dirty sessions, vanished folders and files, the absent sample, duplicate
-paths, the visible banner and controls, and unchanged script contents in memory and
-on disk. The full `engine_editor` suite passed 300 tests with three existing skips
-for display and player fixtures. Formatting and strict editor Clippy passed on
-1.98.1 and 1.100.1 (native all targets and the wasm32-unknown-unknown library).
-README updated with branch-specific Start screen guidance.
+The two original headless regressions failed on the base and passed on `3e065df`.
+They cover clean and dirty sessions, vanished folders and files, an absent sample
+with no held copy, duplicate paths, the banner and controls, and unchanged script
+contents in memory and on disk. The duplicate-row fixture now releases the map
+opened by Locate before testing the two missing entries.
+
+Two further headless tests reproduced the review finding on `3e065df`. Start stayed
+open both for a parked map after file deletion and for a never-saved LDtk import.
+The parked map now opens from memory by its direct path or through a linked folder.
+The import prompts before writing. Save & Continue saves and reopens it. Neither
+action flags the row as missing.
+
+All six Recent tests passed, including five repeat runs. The full `engine_editor`
+suite passed 302 tests with three existing skips for display and player fixtures.
+Formatting and strict editor Clippy passed on Rust 1.98.1 and 1.100.1 (native all
+targets and features, plus the wasm32-unknown-unknown library). The tooling boundary
+check and all 24 distribution tests passed. README updated with branch-specific
+guidance for held maps and missing entries.

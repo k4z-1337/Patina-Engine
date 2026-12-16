@@ -1705,7 +1705,7 @@ impl StudioState {
     /// the Start screen closes as that dialog's button closes it, and the banner ends as that
     /// path leaves it, except that a failure the dialog shows beside its box shows in the banner
     /// instead (a refusal's own words are already there). A scene file follows Open Scene.
-    /// A missing path marks the first matching entry before any unsaved-edit prompt.
+    /// A missing path with no held map marks the first matching entry before any prompt.
     #[cfg(not(target_family = "wasm"))]
     pub fn open_recent_project(&mut self, path: String) -> Result<(), SceneSdkError> {
         let row = self.recent_projects.iter().position(|r| r.path == path);
@@ -1721,9 +1721,15 @@ impl StudioState {
     ) -> Result<(), SceneSdkError> {
         use std::io::ErrorKind;
 
-        let folder = Path::new(&path);
-        match folder.metadata() {
+        let recorded = Path::new(&path);
+        match recorded.metadata() {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                // Open Scene can activate a parked map or prompt to save a new import
+                // before its first write. Use the same map identity it will use.
+                let key = self.written_map_key(&self.in_project_spelling(recorded));
+                if key == self.current_map_path() || self.parked_maps.contains_key(&key) {
+                    return self.request_open_scene(path);
+                }
                 if let Some(entry) = row.and_then(|i| self.recent_projects.get_mut(i))
                     && entry.path == path
                 {
@@ -1743,7 +1749,7 @@ impl StudioState {
         // and a reopen or a failure leaves it as it was. (Nothing in the open reads the banner.)
         const UNTOUCHED: &str = "\0";
         let showing = self.last_error_banner.replace(UNTOUCHED.to_owned());
-        let opened = self.open_project_directory(folder);
+        let opened = self.open_project_directory(recorded);
         if self.last_error_banner.as_deref() == Some(UNTOUCHED) {
             self.last_error_banner = match &opened {
                 // What the dialog shows beside its box.

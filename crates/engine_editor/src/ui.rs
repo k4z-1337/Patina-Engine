@@ -10887,6 +10887,69 @@ mod place_browser_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recent_opens_a_held_map_in_another_tab_after_its_file_disappears() {
+        // Locate may record the map through the project's link to its scenes folder.
+        for rel in [MAIN_MAP, "levels/meadowbrook.scene.json"] {
+            let (project, _links) = linked_maps();
+            let map = project.path().join(rel);
+            let mut studio = map_session_on(project.path(), false, false);
+            locate_old_crossing(&mut studio, &map);
+            studio.open_project_file(SECOND_MAP);
+            assert_eq!(studio.current_map_path(), SECOND_MAP);
+            assert_eq!(map_tabs(&studio), [MAIN_MAP, SECOND_MAP]);
+            let recents = studio.recent_projects.clone();
+            std::fs::remove_file(&map).unwrap();
+
+            open_recent(&mut studio, &map.display().to_string());
+            assert_eq!(studio.modal, None);
+            assert_eq!(studio.current_map_path(), MAIN_MAP);
+            assert_eq!(map_tabs(&studio), [MAIN_MAP, SECOND_MAP]);
+            assert_eq!(studio.recent_projects, recents);
+            assert_eq!(studio.last_error_banner, None);
+            assert!(!map.exists());
+        }
+    }
+
+    #[test]
+    fn recent_prompts_before_opening_a_held_ldtk_import_that_has_never_been_saved() {
+        let project = meadowbrook();
+        let mut studio = map_session_on(project.path(), false, false);
+        let ldtk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../engine_tilemap/tests/fixtures/small.ldtk");
+        studio.import_ldtk_from(&ldtk, Some("Level_0")).unwrap();
+        let target = studio.scene_path.clone();
+        assert!(target.starts_with(project.path()));
+        let recents = studio.recent_projects.clone();
+        let path = &recents[0].path;
+        assert_eq!(*path, target.display().to_string().replace('\\', "/"));
+        assert!(!target.exists());
+        assert!(studio.undo.is_dirty());
+
+        open_recent(&mut studio, path);
+        assert_eq!(
+            studio.modal,
+            Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenScene { path: path.clone() },
+            })
+        );
+        assert_eq!(studio.recent_projects, recents);
+        assert!(!target.exists());
+        assert!(studio.undo.is_dirty());
+
+        let mut w = studio_window();
+        w.wait(&mut studio, 2);
+        w.click(&mut studio, "Save & Continue");
+        w.wait(&mut studio, 2);
+        assert!(target.is_file());
+        assert_eq!(studio.scene_path, target);
+        assert!(!studio.undo.is_dirty());
+        assert_eq!(studio.modal, None);
+        assert_eq!(studio.last_error_banner, None);
+        assert_eq!(studio.recent_projects, recents);
+    }
+
     /// Both a folder and a scene located in it can disappear between recording and Open.
     /// The sample's Recent entry also names a path absent here. Only the clicked row changes.
     #[cfg(unix)]
@@ -10951,6 +11014,9 @@ mod place_browser_tests {
         studio
             .locate_recent_project(index, map.display().to_string())
             .unwrap();
+        // Release the map opened by Locate so neither row has a held copy.
+        studio.open_sample_scene();
+        assert_ne!(studio.scene_path, map);
         let mut expected = studio.recent_projects.clone();
         assert_eq!(expected[0].path, expected[index].path);
         // The recorded file is gone even if a regular file now occupies its parent.
