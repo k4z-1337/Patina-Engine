@@ -168,6 +168,10 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 /// finds the rest here, returned as the hit's `details`.
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
+        "viewport",
+        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps.",
+    ),
+    (
         "session_info",
         "Read map, grants, revision, lease and recovery. Inspect session scope, permission, lease, revision and recovery copy.",
     ),
@@ -776,6 +780,21 @@ pub fn tools() -> Vec<Tool> {
     tools.extend(crate::sprite::tools());
     tools.extend(crate::sound_loop::tools());
     tools.push(crate::upgrade::tool());
+    let mut input = object(
+        json!({
+            "expected_revision": decimal(), "expected_view_revision": decimal(),
+            "dry_run":{"type":"boolean"}, "ops":engine_scene::ComponentRegistry::viewport_ops_schema()
+        }),
+        &[],
+    );
+    input["oneOf"] = json!([{"maxProperties":0},
+        {"required":["expected_revision","expected_view_revision","dry_run","ops"]}]);
+    tools.push(Tool {
+        name: "viewport",
+        description: "Read or change the map projection.",
+        access: Access::PreviewOrWrite,
+        input,
+    });
     tools
 }
 

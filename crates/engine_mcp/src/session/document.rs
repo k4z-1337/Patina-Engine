@@ -38,6 +38,7 @@ pub(super) struct Retained {
     path: PathBuf,
     doc: SceneDocument,
     history: UndoStack,
+    viewport: Box<engine_scene::viewport::Viewport>,
     baseline: String,
 }
 
@@ -242,7 +243,7 @@ impl Session {
             return Err(changed(&from));
         }
         let outgoing = read_scene(&self.path).map_err(|_| external(&from))?;
-        if matches!(&self.disk,Disk::Baseline(bytes) if *bytes != outgoing) {
+        if matches!(&self.disk, Disk::Baseline { bytes, .. } if *bytes != outgoing) {
             return Err(external(&from));
         }
         for spelling in [requested, &paths.relative] {
@@ -322,7 +323,7 @@ impl Session {
         doc: SceneDocument,
         baseline: String,
     ) -> Result<OpenedMap, Value> {
-        let Disk::Baseline(bytes) = &mut self.disk else {
+        let Disk::Baseline { bytes, viewport } = &mut self.disk else {
             return Err(changed("session"));
         };
         let mut fresh = None;
@@ -337,6 +338,7 @@ impl Session {
                 // Give the second map its own origin. As for a new Studio tab,
                 // the checked rebind below still guards revision exhaustion.
                 history: UndoStack::new().continuing(),
+                viewport: Box::default(),
                 baseline,
             }))
         };
@@ -357,6 +359,7 @@ impl Session {
         mem::swap(&mut self.path, &mut other.path);
         mem::swap(&mut self.doc, &mut other.doc);
         mem::swap(&mut self.history, &mut other.history);
+        mem::swap(viewport, &mut other.viewport);
         mem::swap(bytes, &mut other.baseline);
         if self.retained.is_none() {
             self.retained = fresh;

@@ -398,6 +398,24 @@ pub struct ComponentRegistry {
 }
 
 impl ComponentRegistry {
+    /// The transient viewport command vocabulary is common to every map.
+    /// Keep it separate from components that can be attached and saved.
+    #[must_use]
+    pub fn viewport_ops_schema() -> Value {
+        use crate::viewport::{GridProjection, MAX_OPS, ViewportOp};
+        let id = |op: ViewportOp| json!(op)["op"].take();
+        json!({"type":"array", "minItems":1, "maxItems":MAX_OPS, "items":{"oneOf":[
+            {"type":"object","additionalProperties":false,
+             "properties":{
+                "op":{"const":id(ViewportOp::SetProjection { projection: GridProjection::Orthogonal })},
+                "projection":{"enum":[GridProjection::Orthogonal,GridProjection::Isometric2to1]}
+             }, "required":["op","projection"]},
+            {"type":"object","additionalProperties":false,
+             "properties":{"op":{"enum":[id(ViewportOp::Undo {}), id(ViewportOp::Redo {})]}},
+             "required":["op"]}
+        ]}})
+    }
+
     /// Creates an empty `ComponentRegistry`.
     pub const fn new() -> Self {
         Self {

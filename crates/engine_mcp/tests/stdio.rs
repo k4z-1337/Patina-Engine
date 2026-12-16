@@ -572,3 +572,6 @@ mod scene_spelling;
 
 #[path = "cases/document_history.rs"]
 mod document_history;
+
+#[path = "cases/viewport.rs"]
+mod viewport;
