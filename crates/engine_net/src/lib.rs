@@ -255,6 +255,31 @@ struct SharedQueues {
         allow(dead_code)
     )]
     fatal: Option<String>,
+    /// The native worker's socket buffers, read once the connection opens. Test diagnostics.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    socket_buffers: Option<SocketBuffers>,
+}
+
+/// The kernel buffer sizes a socket reports through `getsockopt`, in bytes: what the platform
+/// applied, which Linux doubles from the request and macOS may grow on its own. Test
+/// diagnostics only, so a failure names the buffers the platform actually used.
+#[cfg(all(test, not(target_family = "wasm")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SocketBuffers {
+    pub(crate) send: Option<u64>,
+    pub(crate) recv: Option<u64>,
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+impl SocketBuffers {
+    pub(crate) fn of(stream: &std::net::TcpStream) -> Self {
+        let socket = socket2::SockRef::from(stream);
+        let bytes = |size: std::io::Result<usize>| size.ok().and_then(|b| u64::try_from(b).ok());
+        Self {
+            send: bytes(socket.send_buffer_size()),
+            recv: bytes(socket.recv_buffer_size()),
+        }
+    }
 }
 
 /// What [`SharedQueues::push_binary`] did with a message.
@@ -451,6 +476,12 @@ impl WsClient {
         lock_or_recover(&self.shared).dropped_inbound
     }
 
+    /// The current connection's socket buffers, once open (native tests only).
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn socket_buffers(&self) -> Option<SocketBuffers> {
+        lock_or_recover(&self.shared).socket_buffers
+    }
+
     /// Unreliable-lane frames dropped from the send queue for a newer one, and their bytes
     /// (only with [`Self::shed_unreliable_lanes`]).
     pub fn dropped_outbound(&self) -> (u64, u64) {
@@ -537,6 +568,10 @@ fn spawn_native_ws_worker(config: WsConfig, shared: Arc<Mutex<SharedQueues>>) {
                         let _ = tcp.set_nonblocking(true);
                         if let Err(e) = ws_adapter::bound_unsent_bytes(tcp) {
                             log::warn!("websocket client keeps default send buffering: {e}");
+                        }
+                        #[cfg(test)]
+                        {
+                            lock_or_recover(&shared).socket_buffers = Some(SocketBuffers::of(tcp));
                         }
                     }
                     // The socket would not take everything last time: frames wait in `outbound`,

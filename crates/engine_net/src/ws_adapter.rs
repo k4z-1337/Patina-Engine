@@ -1218,6 +1218,21 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Both ends' kernel buffers on the one fallback connection, as `getsockopt` reports them,
+    /// for a failure message: which side held the bytes differs by platform.
+    fn socket_buffers(server: &WsServerAdapter, client: &WsFallbackAdapter) -> String {
+        let server_side: Vec<_> = server
+            .peers
+            .values()
+            .map(|peer| crate::SocketBuffers::of(peer.ws.get_ref()))
+            .collect();
+        format!(
+            "client socket {:?}, server socket {:?}",
+            client.client.socket_buffers(),
+            server_side
+        )
+    }
+
     #[test]
     fn fallback_client_pushes_back_on_a_slow_server_without_disconnecting() {
         use crate::WsConfig;
@@ -1279,13 +1294,17 @@ mod tests {
             }
         }
 
+        let stalled = socket_buffers(&server, &client);
         let mut received = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let started = std::time::Instant::now();
+        let deadline = started + std::time::Duration::from_secs(10);
         while received.len() < usize::try_from(accepted).unwrap() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "got {} of {accepted}",
-                received.len()
+                "got {} of {accepted} 60 KiB messages in {:?}; while stalled {stalled}; now {}",
+                received.len(),
+                started.elapsed(),
+                socket_buffers(&server, &client),
             );
             server.poll(0, &mut server_events);
             for event in server_events.drain(..) {
@@ -1369,6 +1388,7 @@ mod tests {
             u64::from(STALL_TICKS) + 1
         );
         assert!(stats.packets_dropped_stale > 0, "nothing shed: {stats:?}");
+        let stalled = socket_buffers(&server, &client);
 
         // The server reads again.
         let mut states = Vec::new();
@@ -1412,8 +1432,10 @@ mod tests {
         );
         assert!(
             states.len() < usize::try_from(STALL_TICKS / 3).unwrap(),
-            "{} stale states delivered",
-            states.len()
+            "{} stale states delivered ({} bytes of state); while stalled {stalled}; now {}",
+            states.len(),
+            states.len() * 1200,
+            socket_buffers(&server, &client),
         );
         assert!(client.is_connected());
     }
