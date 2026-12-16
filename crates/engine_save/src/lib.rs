@@ -41,8 +41,15 @@ pub enum SaveError {
     Format(String),
     #[error("save checksum mismatch")]
     Checksum,
-    #[error("unsupported save format version {0}")]
-    UnsupportedFormat(u32),
+    #[error(
+        "{}unsupported save format version {version}",
+        generation_prefix(*.generation)
+    )]
+    UnsupportedFormat {
+        /// The copy blocking a slot write. Absent for archive validation and loads.
+        generation: Option<Generation>,
+        version: u32,
+    },
     #[error(
         "{}progress schema {found} is newer than supported schema {supported}",
         generation_prefix(*.generation)

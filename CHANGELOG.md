@@ -7,6 +7,7 @@ All notable changes to the engine repository are documented in this file.
 ### Save slots
 
 - `SaveError::WrongGame` and `SaveError::FutureSchema` now include `generation: Option<Generation>`. `StorageBackend::save` reports `Some(Generation::Primary)` or `Some(Generation::Backup)` for the copy that blocked the write. Loads and standalone archive checks use `None`. Rust callers constructing either error must supply the field. Patterns can bind it or use `..`.
+- `SaveError::UnsupportedFormat(u32)` is now `SaveError::UnsupportedFormat { generation: Option<Generation>, version: u32 }`. `StorageBackend::save` reports which copy holds the unsupported container format version, and its message starts with `primary generation: ` or `backup generation: `. Loads and standalone archive checks use `None` and keep the message `unsupported save format version N`. Replace `UnsupportedFormat(version)` patterns with `UnsupportedFormat { version, .. }`.
 
 ### Sound loops
 

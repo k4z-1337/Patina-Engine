@@ -70,8 +70,13 @@ fn import_names_the_generation_that_blocked_the_write() {
     let mut newer = other.clone();
     other.header.game_id = "other".into();
     newer.header.schema_version = 2;
-    for (archive, reason) in [(other, "WrongGame"), (newer, "FutureSchema")] {
-        let blocked = archive.encode().unwrap();
+    let mut future = golden.to_vec();
+    future[8..12].copy_from_slice(&2_u32.to_le_bytes());
+    for (blocked, reason) in [
+        (other.encode().unwrap(), "WrongGame"),
+        (newer.encode().unwrap(), "FutureSchema"),
+        (future, "UnsupportedFormat"),
+    ] {
         for (generation, first, second) in [
             ("Primary", blocked.as_slice(), &golden[..]),
             ("Backup", &golden[..], blocked.as_slice()),
@@ -193,7 +198,10 @@ fn rotation_cannot_overwrite_an_incompatible_backup_in_an_existing_slot() {
     future[8..12].copy_from_slice(&2_u32.to_le_bytes());
     assert!(matches!(
         replace(&future),
-        Err(SaveError::UnsupportedFormat(2))
+        Err(SaveError::UnsupportedFormat {
+            generation: Some(Generation::Backup),
+            version: 2
+        })
     ));
 
     // A broken backup can still be replaced with a complete primary.

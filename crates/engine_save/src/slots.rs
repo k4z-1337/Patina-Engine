@@ -120,6 +120,12 @@ pub trait StorageBackend {
             let old = match SaveArchive::decode(bytes) {
                 Ok(old) => old.header,
                 Err(SaveError::Checksum | SaveError::Format(_) | SaveError::Json(_)) => continue,
+                Err(SaveError::UnsupportedFormat { version, .. }) => {
+                    return Err(SaveError::UnsupportedFormat {
+                        generation: Some(generation),
+                        version,
+                    });
+                }
                 Err(error) => return Err(error),
             };
             if old.game_id != archive.header.game_id {

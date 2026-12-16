@@ -106,7 +106,10 @@ impl SaveArchive {
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().expect("fixed header"));
         if version != FORMAT_VERSION {
-            return Err(SaveError::UnsupportedFormat(version));
+            return Err(SaveError::UnsupportedFormat {
+                generation: None,
+                version,
+            });
         }
         let len = u64::from_le_bytes(bytes[12..20].try_into().expect("fixed header"));
         let width = u16::from_le_bytes(bytes[20..22].try_into().expect("fixed header"));

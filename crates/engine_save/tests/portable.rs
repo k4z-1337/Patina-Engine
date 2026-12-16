@@ -114,19 +114,18 @@ impl StorageBackend for NoWrites {
     }
 }
 
-fn check_refusal(generation: Generation, game: &str, schema: u32) {
+/// Saves the golden archive over a slot whose `generation` holds `blocked` and the other
+/// generation the golden copy, and returns the refusal, which must name that generation.
+fn refusal(generation: Generation, blocked: Vec<u8>) -> SaveError {
     use std::task::{Context, Poll, Waker};
     let slot = SaveSlot::new("town").unwrap();
     let incoming = SaveArchive::decode(GOLDEN).unwrap();
-    let mut incompatible = incoming.clone();
-    incompatible.header.game_id = game.into();
-    incompatible.header.schema_version = schema;
     let mut copies = SlotCopies {
         primary: Some(GOLDEN.to_vec()),
         backup: Some(GOLDEN.to_vec()),
         ..Default::default()
     };
-    let blocked = Some(incompatible.encode().unwrap());
+    let blocked = Some(blocked);
     match generation {
         Generation::Primary => copies.primary = blocked,
         Generation::Backup => copies.backup = blocked,
@@ -142,7 +141,14 @@ fn check_refusal(generation: Generation, game: &str, schema: u32) {
         Generation::Backup => "backup",
     };
     assert!(message.contains(name), "{error}");
-    let source = match error {
+    error
+}
+
+fn check_refusal(generation: Generation, game: &str, schema: u32) {
+    let mut incompatible = SaveArchive::decode(GOLDEN).unwrap();
+    incompatible.header.game_id = game.into();
+    incompatible.header.schema_version = schema;
+    let source = match refusal(generation, incompatible.encode().unwrap()) {
         SaveError::WrongGame {
             generation,
             expected,
@@ -177,4 +183,57 @@ fn future_schema_names_primary() {
 #[test]
 fn future_schema_names_backup() {
     check_refusal(Generation::Backup, "town.demo", 2);
+}
+
+/// The golden archive with its container format version changed to 2.
+fn future_format() -> Vec<u8> {
+    let mut bytes = GOLDEN.to_vec();
+    bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
+    bytes
+}
+
+fn check_format_refusal(generation: Generation) {
+    let error = refusal(generation, future_format());
+    let name = format!("{generation:?}").to_ascii_lowercase();
+    assert_eq!(
+        error.to_string(),
+        format!("{name} generation: unsupported save format version 2")
+    );
+    assert!(matches!(
+        error,
+        SaveError::UnsupportedFormat { generation: source, version: 2 } if source == Some(generation)
+    ));
+}
+
+#[test]
+fn unsupported_format_names_primary() {
+    check_format_refusal(Generation::Primary);
+}
+#[test]
+fn unsupported_format_names_backup() {
+    check_format_refusal(Generation::Backup);
+}
+
+#[test]
+fn loads_and_archive_checks_name_no_generation_for_an_unsupported_format() {
+    let bytes = future_format();
+    let copies = SlotCopies {
+        primary: Some(bytes.clone()),
+        backup: Some(GOLDEN.to_vec()),
+        ..Default::default()
+    };
+    for error in [
+        SaveArchive::decode(&bytes).unwrap_err(),
+        Migrations::new("town.demo", 1).load(&bytes).unwrap_err(),
+        copies.load(&Migrations::new("town.demo", 1)).unwrap_err(),
+    ] {
+        assert_eq!(error.to_string(), "unsupported save format version 2");
+        assert!(matches!(
+            error,
+            SaveError::UnsupportedFormat {
+                generation: None,
+                version: 2
+            }
+        ));
+    }
 }
