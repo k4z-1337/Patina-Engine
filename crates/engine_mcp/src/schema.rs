@@ -88,6 +88,7 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
         "transaction_apply" => &["entity.delete"],
         "project_file_edit" => &["file.trash"],
         "project_upgrade" => &["project.upgrade.apply", "project.upgrade.restore"],
+        "session_lease" => &["session.lease.break"],
         _ => &[],
     }
 }
@@ -138,7 +139,12 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "session_info",
         "session",
-        "Who shares the map now: host (\"studio\" or \"patina-mcp\") and actors, each with actor, kind (\"person\" or \"agent\"), write and execute. When Studio hosts, the person (\"studio\") comes first; patina-mcp itself is never listed. Then each connected agent, in the order it connected. Null outside a shared session. Presence only: no leases, selection or activity.",
+        "Who shares the map now: host (\"studio\" or \"patina-mcp\") and actors, each with actor, kind (\"person\" or \"agent\"), write and execute. When Studio hosts, the person (\"studio\") comes first; patina-mcp itself is never listed. Then each connected agent, in the order it connected. Null outside a shared session. See session_info.lease for the map lease.",
+    ),
+    (
+        "session_info",
+        "lease",
+        "Null when the map is unleased or unshared. Otherwise path is the project-relative map path, holder is the actor, lease_id is a decimal string, mine identifies ownership by this connection and expires_in_ms is the remaining lifetime. Use session_lease to acquire, release or break it.",
     ),
     (
         "transaction_apply",
@@ -156,6 +162,10 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 /// within its 32 KiB budget, and an agent searching for a tool's operation, option or limit
 /// finds the rest here, returned as the hit's `details`.
 pub const TOOL_DOCS: &[(&str, &str)] = &[
+    (
+        "session_lease",
+        "Optionally reserve the saved map shared by Studio or patina-mcp --host. Read session_info.lease first. Use acquire without lease_id. Repeating acquire on the same connection keeps its ID. Release by the holder and explicit break by any writer require the observed decimal lease_id. Acquire and release are writes. Break is destructive (session.lease.break) and leaves the map unleased. Set dry_run to true to preview, even read-only. The result gives the current lease, tier and dry_run. Other connections can still read and preview. On lease_held check path, holder, lease_id and expires_in_ms. Wait for release or review the holder before breaking. On lease_changed read session_info again. A standalone session returns lease_unavailable. The bridge sends a heartbeat every 10 seconds. Disconnect or 30 seconds without renewal ends the lease. Transitions appear in history_list actions and leave the map, revision and undo history unchanged. Edits still require the current revision.",
+    ),
     (
         "debug_pins",
         "List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
@@ -478,9 +488,18 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "session_info",
-            description: "Inspect session scope, permission, revision and recovery copy.",
+            description: "Inspect session scope, permission, lease, revision and recovery copy.",
             access: Access::Read,
             input: none.clone(),
+        },
+        Tool {
+            name: "session_lease",
+            description: "Lease a shared map. Release or break needs lease_id.",
+            access: Access::PreviewOrWrite,
+            input: object(
+                json!({"op":{"enum":["acquire","release","break"]},"lease_id":decimal(),"dry_run":{"type":"boolean"}}),
+                &["op", "dry_run"],
+            ),
         },
         Tool {
             name: "scene_properties",

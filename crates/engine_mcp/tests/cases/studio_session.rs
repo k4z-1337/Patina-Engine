@@ -272,40 +272,89 @@ fn hosted_map_lease_protects_active_and_parked_studio_edits() {
     studio.undo().unwrap();
     let before = studio.doc.clone();
     let revision = studio.undo.revision();
+    let recovery = before.write_autosave(&root.join(MAIN)).unwrap();
+    let sidecar = std::fs::read(&recovery).unwrap();
     // A gesture already in progress must check the lease on every update.
     let g = studio.start_gesture();
     let (c, lease) = agent(&mut studio, c, |c| {
-        c.call("session_lease", json!({"op":"acquire","dry_run":false}), true)["lease"].clone()
+        c.call(
+            "session_lease",
+            json!({"op":"acquire","dry_run":false}),
+            true,
+        )["lease"]
+            .clone()
     });
     assert_eq!(lease["path"], MAIN);
     assert_eq!(lease["mine"], true);
     let holder = lease["holder"].as_str().unwrap();
+    let person = studio.lease_info();
+    assert_eq!(person["mine"], false);
+    for key in ["path", "lease_id", "holder"] {
+        assert_eq!(person[key], lease[key]);
+    }
     assert!(
         studio
             .move_entity_to(SceneEntityId(2), glam::Vec2::splat(48.0), Some(g))
             .is_err()
     );
     studio.undo.end_gesture(g);
-    for action in [CommandAction::Undo, CommandAction::Redo, CommandAction::SaveScene] {
+    for action in [
+        CommandAction::Undo,
+        CommandAction::Redo,
+        CommandAction::SaveScene,
+    ] {
         studio.last_error_banner = None;
         studio.execute_command_action(action);
-        assert!(studio.last_error_banner.as_deref().unwrap().contains(holder));
+        assert!(
+            studio
+                .last_error_banner
+                .as_deref()
+                .unwrap()
+                .contains(holder)
+        );
     }
     studio.request_map_history_step(first, true);
-    assert!(studio.last_error_banner.as_deref().unwrap().contains(holder));
+    assert!(
+        studio
+            .last_error_banner
+            .as_deref()
+            .unwrap()
+            .contains(holder)
+    );
     assert!(studio.save_scene().is_err());
     let copy = root.join("scenes/copy.scene.json");
     assert!(studio.save_scene_to(&copy).is_err());
     assert!(!copy.exists());
     assert!(studio.open_scene_from(&root.join(MAIN)).is_err());
+    studio.request_recover_autosave().unwrap();
+    assert!(studio.confirm_save_and_continue().is_err());
+    assert!(studio.confirm_discard_and_continue().is_err());
+    studio.cancel_modal();
+    assert_eq!(std::fs::read(&recovery).unwrap(), sidecar);
     assert_eq!(studio.doc, before);
 
     // The other tab is editable, but Save All must refuse before saving either.
     studio.open_project_file(NORTH);
     drag(&mut studio, [32.0, 32.0]);
     studio.execute_command_action(CommandAction::SaveAll);
-    assert!(studio.last_error_banner.as_deref().unwrap().contains(holder));
+    assert!(
+        studio
+            .last_error_banner
+            .as_deref()
+            .unwrap()
+            .contains(holder)
+    );
     assert!(studio.is_project_path_dirty(NORTH));
+    let tab = studio
+        .files
+        .open_tabs
+        .iter()
+        .position(|t| t.canonical_path() == MAIN)
+        .unwrap();
+    assert!(studio.confirm_save_and_close_tab(tab).is_err());
+    studio.force_discard_and_close_tab(tab);
+    assert_eq!(studio.files.open_tabs[tab].canonical_path(), MAIN);
+    assert!(studio.is_project_path_dirty(MAIN));
     assert!(studio.rename_project_file(GUIDE, "mentor").is_err());
     assert!(studio.rename_project_file(MAIN, "village").is_err());
     assert!(studio.trash_project_file(MAIN).is_err());
@@ -317,10 +366,96 @@ fn hosted_map_lease_protects_active_and_parked_studio_edits() {
     assert_eq!((studio.undo.undo_len(), studio.undo.redo_len()), (1, 1));
     assert!(studio.undo.is_dirty());
     let (_c, _) = agent(&mut studio, c, |c| {
-        c.call("session_lease", json!({"op":"release","lease_id":lease["lease_id"],"dry_run":false}), true)
+        c.call(
+            "session_lease",
+            json!({"op":"release","lease_id":lease["lease_id"],"dry_run":false}),
+            true,
+        )
     });
     studio.redo().unwrap();
     assert_eq!(xy(&studio, 2), json!([64.0, 64.0]));
+}
+
+#[test]
+fn hosted_map_lease_break_is_explicit_audited_and_never_transfers_ownership() {
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let before = studio.doc.clone();
+    let initial = studio.undo.revision();
+    let (c, lease) = agent(&mut studio, c, |c| {
+        c.call(
+            "session_lease",
+            json!({"op":"acquire","dry_run":false}),
+            true,
+        )["lease"]
+            .clone()
+    });
+    let id = lease["lease_id"].as_str().unwrap();
+    let refused = studio.lease_command("acquire", None, false).unwrap_err();
+    assert_eq!(refused["code"], "lease_held");
+    let preview = studio.lease_command("break", Some(id), true).unwrap();
+    assert_eq!(preview["tier"], "destructive");
+    assert_eq!(studio.lease_info()["lease_id"], id);
+    studio.lease_command("break", Some(id), false).unwrap();
+    assert!(studio.lease_info().is_null());
+    studio.lease_command("acquire", None, true).unwrap();
+    assert!(studio.lease_info().is_null());
+    let held = studio.lease_command("acquire", None, false).unwrap();
+    let mine = held["lease"]["lease_id"].as_str().unwrap();
+    assert_ne!(mine, id);
+    assert_eq!(held["lease"]["mine"], true);
+    assert!(studio.lease_command("break", Some(id), false).is_err());
+    assert!(studio.rename_project_file(MAIN, "village").is_err());
+    assert!(root.join(MAIN).is_file());
+    assert_eq!(studio.undo.revision(), initial);
+    assert_eq!(studio.doc, before);
+    assert!(!studio.undo.is_dirty());
+    let base = json!(initial.to_string());
+    let (c, _) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["lease"]["mine"], false);
+        assert_eq!(info["lease"]["holder"], "studio");
+        assert_eq!(info["lease"]["lease_id"], mine);
+        let history = c.call("history_list", json!({}), true);
+        assert!(
+            history["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["command"] == "session.lease.break"
+                    && a["tier"] == "destructive"
+                    && a["actor"] == "studio"
+                    && a["holder"] == lease["holder"]
+                    && a["lease_id"] == id
+                    && a["path"] == MAIN),
+            "{history}"
+        );
+        c.call("transaction_apply", set_xy(&base, [48.0, 48.0], true), true);
+        let denial = c.call(
+            "transaction_apply",
+            set_xy(&base, [48.0, 48.0], false),
+            false,
+        );
+        assert_eq!(denial["code"], "lease_held");
+        assert_eq!(denial["lease_id"], mine);
+    });
+    assert_eq!(studio.doc, before);
+    drag(&mut studio, [96.0, 96.0]);
+    studio.lease_command("release", Some(mine), false).unwrap();
+    let (_c, _) = agent(&mut studio, c, |c| {
+        let stale = c.call(
+            "transaction_apply",
+            set_xy(&base, [48.0, 48.0], false),
+            false,
+        );
+        assert_eq!(stale["code"], "revision_conflict");
+        let latest = revision(c);
+        c.call(
+            "transaction_apply",
+            set_xy(&latest, [48.0, 48.0], false),
+            true,
+        );
+    });
+    assert_eq!(xy(&studio, 2), json!([48.0, 48.0]));
 }
 
 #[test]

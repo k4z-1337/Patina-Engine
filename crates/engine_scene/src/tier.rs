@@ -1,10 +1,8 @@
 //! Permission tiers for commands, shared by Studio, MCP and the tests (ADR-0014 (e)).
 //!
-//! Every command declares one: `read` changes nothing; `write` changes a document and can be
-//! undone; `destructive` removes or rewrites what a person made in a way that is harder to get
-//! back (it can still be undone or restored, but loses more if done by mistake); `execute` runs
-//! code. Which commands are destructive is a decision recorded in ADR-0014: the list below is
-//! never widened silently.
+//! Each command declares a tier. `read` changes nothing. `write` changes a document or shared
+//! session. `destructive` removes or rewrites work or breaks a map lease. `execute` runs code.
+//! ADR-0014 records which commands are destructive.
 //!
 //! Until proposals exist (ADR-0014 Phase 3), a destructive command runs under the same launch
 //! grant as a write; the tier is declared, reported with each result and audited, and MCP
@@ -61,6 +59,10 @@ pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
     DestructiveCommand {
         id: "project.upgrade.restore",
         description: "Writes an upgrade's backed-up originals back over the project's files (Project upgrade's Restore).",
+    },
+    DestructiveCommand {
+        id: "session.lease.break",
+        description: "Ends the observed map lease without transferring ownership. The map and its undo history stay unchanged.",
     },
 ];
 

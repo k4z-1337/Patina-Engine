@@ -7,6 +7,7 @@ use super::{Client, command, meadowbrook::meadowbrook_copy};
 use engine_session::SESSION_DIR_ENV;
 use serde_json::{Value, json};
 use std::{
+    io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -202,7 +203,6 @@ fn the_host_answers_large_reads_and_is_not_stalled_by_a_client() {
         .spawn()
         .unwrap();
     {
-        use std::io::Write;
         let input = stuck.stdin.as_mut().unwrap();
         let hello = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
             "protocolVersion":"2025-11-25","capabilities":{},
@@ -437,11 +437,17 @@ fn clients_with_the_same_name_stay_apart() {
 
 fn lease(c: &mut Client) -> Value {
     c.call("session_info", json!({}), true)
-        .get("lease").expect("session_info reports the lease").clone()
+        .get("lease")
+        .expect("session_info reports the lease")
+        .clone()
 }
 
 fn acquire(c: &mut Client) -> Value {
-    let result = c.call("session_lease", json!({"op":"acquire","dry_run":false}), true);
+    let result = c.call(
+        "session_lease",
+        json!({"op":"acquire","dry_run":false}),
+        true,
+    );
     assert_eq!(result["tier"], "write");
     assert_eq!(result["dry_run"], false);
     let held = &result["lease"];
@@ -460,7 +466,48 @@ fn assert_held(error: &Value, held: &Value) {
     assert_eq!(error["lease_id"], held["lease_id"]);
     assert!((1..=30_000).contains(&error["expires_in_ms"].as_u64().unwrap()));
     for field in ["message", "expected", "actual", "hint"] {
-        assert!(error[field].as_str().is_some_and(|s| !s.is_empty()), "{error}");
+        assert!(
+            error[field].as_str().is_some_and(|s| !s.is_empty()),
+            "{error}"
+        );
+    }
+}
+
+fn assert_lease_audit(history: &Value, expected: &[(&str, &str, &Value)]) {
+    let events: Vec<_> = history["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tool"] == "session_lease")
+        .collect();
+    assert_eq!(events.len(), expected.len(), "{events:?}");
+    for (event, &(reason, actor, held)) in events.into_iter().zip(expected) {
+        assert_eq!(event["command"], format!("session.lease.{reason}"));
+        assert_eq!(event["actor"], actor);
+        assert_eq!(
+            event["tier"],
+            if reason == "break" {
+                "destructive"
+            } else {
+                "write"
+            }
+        );
+        assert_eq!(event["path"], MAP);
+        assert_eq!(event["holder"], held["holder"]);
+        assert_eq!(event["lease_id"], held["lease_id"]);
+    }
+}
+
+fn assert_map_history_unchanged(before: &Value, after: &Value) {
+    for key in [
+        "revision",
+        "entries",
+        "redo_entries",
+        "changes",
+        "undo_count",
+        "redo_count",
+    ] {
+        assert_eq!(after[key], before[key], "{key}");
     }
 }
 
@@ -472,9 +519,435 @@ fn wait_for_release(c: &mut Client) {
         if held.is_null() {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "still leased: {held}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "still leased: {held}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn lease_contention_has_one_winner_even_with_identical_client_names() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "same");
+    let mut b = Client::launch_as(client(root, &sessions, true), "same");
+    let gate = std::sync::Barrier::new(2);
+    let attempt = |c: &mut Client| {
+        gate.wait();
+        c.rpc(
+            "tools/call",
+            json!({"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}),
+        )["result"]
+            .clone()
+    };
+    let (first, second) = std::thread::scope(|s| {
+        let pending = s.spawn(|| attempt(&mut a));
+        let second = attempt(&mut b);
+        (pending.join().unwrap(), second)
+    });
+    let (won, lost, owner, other) = if first["isError"] == false {
+        (first, second, &mut a, &mut b)
+    } else {
+        (second, first, &mut b, &mut a)
+    };
+    assert_eq!(won["isError"], false, "{won}");
+    assert_eq!(lost["isError"], true, "{lost}");
+    let held = &won["structuredContent"]["lease"];
+    assert_held(&lost["structuredContent"], held);
+    assert_eq!(lease(owner)["mine"], true);
+    assert_eq!(lease(other)["mine"], false);
+    let denied = other.call(
+        "session_lease",
+        json!({"op":"release","dry_run":false,"lease_id":held["lease_id"]}),
+        false,
+    );
+    assert_held(&denied, held);
+    assert_eq!(lease(owner)["lease_id"], held["lease_id"]);
+}
+
+#[test]
+fn lease_requires_host_identity_and_canonical_observed_ids() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut c = Client::launch_as(client(root, &sessions, true), "agent");
+    for args in [
+        json!({"dry_run":false}),
+        json!({"op":"acquire"}),
+        json!({"op":"acquire","dry_run":false,"holder":"studio"}),
+        json!({"op":"acquire","dry_run":false,"path":MAP}),
+        json!({"op":"acquire","dry_run":false,"lease_id":null}),
+        json!({"op":"acquire","dry_run":false,"lease_id":"1"}),
+        json!({"op":"heartbeat","dry_run":false}),
+    ] {
+        c.call("session_lease", args, false);
+        assert_eq!(lease(&mut c), Value::Null);
+    }
+    let held = acquire(&mut c);
+    for op in ["release", "break"] {
+        c.call("session_lease", json!({"op":op,"dry_run":false}), false);
+        for id in [
+            json!(1),
+            json!("+1"),
+            json!("01"),
+            json!("-1"),
+            json!("18446744073709551616"),
+        ] {
+            c.call(
+                "session_lease",
+                json!({"op":op,"dry_run":false,"lease_id":id}),
+                false,
+            );
+        }
+        assert_eq!(lease(&mut c)["lease_id"], held["lease_id"]);
+    }
+    assert_lease_audit(
+        &c.call("history_list", json!({}), true),
+        &[("acquire", "stdio:agent", &held)],
+    );
+}
+
+#[test]
+fn lease_permissions_preview_break_and_release_preserve_dirty_history() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let mut reader = Client::launch_as(client(root, &sessions, false), "reader");
+    let bytes = std::fs::read(root.join(MAP)).unwrap();
+    let r = revision(&mut a);
+    let preview = reader.call(
+        "session_lease",
+        json!({"op":"acquire","dry_run":true}),
+        true,
+    );
+    assert_eq!(preview["tier"], "write");
+    assert_eq!(preview["dry_run"], true);
+    let denied = reader.call(
+        "session_lease",
+        json!({"op":"acquire","dry_run":false}),
+        false,
+    );
+    assert_eq!(denied["code"], "permission_denied");
+    assert_eq!(lease(&mut b), Value::Null);
+    let held = acquire(&mut a);
+    let id = &held["lease_id"];
+    assert_eq!(&acquire(&mut a)["lease_id"], id);
+    assert_eq!(&lease(&mut reader)["lease_id"], id);
+    for op in ["release", "break"] {
+        let denied = reader.call(
+            "session_lease",
+            json!({"op":op,"lease_id":id,"dry_run":false}),
+            false,
+        );
+        assert_eq!(denied["code"], "permission_denied");
+    }
+    set_xy(&mut a, "2", [14.0, 8.0], &r, true);
+    assert_eq!(
+        set_xy(&mut a, "2", [9.0, 9.0], &r, false)["code"],
+        "revision_conflict"
+    );
+    let before = b.call("history_list", json!({}), true);
+    let r1 = &before["revision"];
+    let entry = &before["entries"]["listed"][0]["entry"];
+    assert_held(
+        &b.call(
+            "undo",
+            json!({"expected_revision":r1,"entry":entry,"cascade":true}),
+            false,
+        ),
+        &held,
+    );
+    let preview = b.call(
+        "session_lease",
+        json!({"op":"break","lease_id":id,"dry_run":true}),
+        true,
+    );
+    assert_eq!(preview["tier"], "destructive");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(&lease(&mut a)["lease_id"], id);
+    assert_eq!(
+        b.call("history_list", json!({}), true)["actions"],
+        before["actions"]
+    );
+    let broken = b.call(
+        "session_lease",
+        json!({"op":"break","lease_id":id,"dry_run":false}),
+        true,
+    );
+    assert_eq!(broken["tier"], "destructive");
+    assert_eq!(broken["lease"], Value::Null);
+    assert_eq!(lease(&mut a), Value::Null);
+    // A stale break or release must not touch the next generation, even with the same owner.
+    let fresh = acquire(&mut a);
+    assert_ne!(fresh["lease_id"], held["lease_id"]);
+    for (c, op) in [(&mut a, "release"), (&mut b, "break")] {
+        let stale = c.call(
+            "session_lease",
+            json!({"op":op,"lease_id":id,"dry_run":false}),
+            false,
+        );
+        assert_eq!(stale["code"], "lease_changed", "{stale}");
+    }
+    for dry_run in [true, false] {
+        let released = a.call(
+            "session_lease",
+            json!({"op":"release","lease_id":fresh["lease_id"],"dry_run":dry_run}),
+            true,
+        );
+        assert_eq!(released["tier"], "write");
+        assert_eq!(released["dry_run"], dry_run);
+        if dry_run {
+            assert_eq!(lease(&mut b)["lease_id"], fresh["lease_id"]);
+        } else {
+            assert_eq!(released["lease"], Value::Null);
+            assert_eq!(lease(&mut b), Value::Null);
+        }
+    }
+    let after = b.call("history_list", json!({}), true);
+    assert_map_history_unchanged(&before, &after);
+    assert_lease_audit(
+        &after,
+        &[
+            ("acquire", "stdio:agent-a", &held),
+            ("break", "stdio:agent-b", &held),
+            ("acquire", "stdio:agent-a", &fresh),
+            ("release", "stdio:agent-a", &fresh),
+        ],
+    );
+    assert_eq!(b.call("session_info", json!({}), true)["dirty"], true);
+    assert_eq!(xy(&mut reader, "2"), json!([14.0, 8.0]));
+    assert_eq!(std::fs::read(root.join(MAP)).unwrap(), bytes);
+    set_xy(&mut b, "2", [18.0, 9.0], r1, true);
+}
+
+#[test]
+fn lease_guards_file_rewrites_and_recovery_without_blocking_disjoint_files() {
+    use super::rename_references::{differ, tree};
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::copy(root.join(MAP), root.join("scenes/north.scene.json")).unwrap();
+    let mut recovered = engine_scene::SceneDocument::load_from_path(&root.join(MAP)).unwrap();
+    recovered.name = "Recovered".to_owned();
+    std::fs::write(
+        root.join(format!("{MAP}.autosave.json")),
+        recovered.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let held = acquire(&mut a);
+    let original = tree(root);
+    let history = b.call("history_list", json!({}), true);
+    let rev = &history["revision"];
+    let files = b.call("project_files", json!({}), true);
+    let guide = b.call("entity_get", json!({"entity":"2"}), true);
+    assert_eq!(
+        guide["components"]["patina.behavior"]["asset"],
+        "behaviors/guide.pscript"
+    );
+
+    for (tool, mut args) in [
+        (
+            "project_file_edit",
+            json!({"op":"rename","path":MAP,"new_name":"village"}),
+        ),
+        (
+            "project_file_edit",
+            json!({"op":"rename","path":"behaviors/guide.pscript","new_name":"mentor"}),
+        ),
+        ("scene_recover", json!({})),
+    ] {
+        args["expected_revision"] = rev.clone();
+        args["dry_run"] = json!(true);
+        let plan = b.call(tool, args.clone(), true);
+        if args["path"] == "behaviors/guide.pscript" {
+            assert_eq!(plan["references"], json!(["2"]));
+            assert!(plan["maps"].to_string().contains("scenes/north.scene.json"));
+        }
+        args["dry_run"] = json!(false);
+        if args["path"] == MAP {
+            // Even the owner must end the lease before replacing the shared path.
+            assert_held(&a.call(tool, args.clone(), false), &held);
+        }
+        assert_held(&b.call(tool, args, false), &held);
+        assert!(differ(&original, &tree(root)).is_empty());
+        assert_eq!(b.call("project_files", json!({}), true), files);
+        assert_eq!(b.call("history_list", json!({}), true), history);
+        assert_eq!(b.call("entity_get", json!({"entity":"2"}), true), guide);
+        assert_eq!(b.call("session_info", json!({}), true)["dirty"], false);
+    }
+    let created = b.call(
+        "project_file_edit",
+        json!({"op":"create","path":"other","expected_revision":rev,"dry_run":false}),
+        true,
+    );
+    assert_eq!(differ(&original, &tree(root)), ["behaviors/other.pscript"]);
+    b.call(
+        "project_file_edit",
+        json!({"op":"undo","expected_revision":created["revision"],"dry_run":false}),
+        true,
+    );
+    assert!(differ(&original, &tree(root)).is_empty());
+    assert_eq!(lease(&mut a)["lease_id"], held["lease_id"]);
+}
+
+#[test]
+fn lease_blocks_upgrade_and_restore_and_keeps_ids_distinct_across_reopen() {
+    use super::rename_references::tree;
+    let project = super::project_upgrade::preview_meadowbrook();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let held = acquire(&mut a);
+    let original = tree(root);
+    let plan = b.call("project_upgrade", json!({"operation":"dry_run"}), true);
+    let apply = json!({"operation":"apply","plan_id":plan["plan"]["plan_id"]});
+    for c in [&mut a, &mut b] {
+        assert_held(&c.call("project_upgrade", apply.clone(), false), &held);
+    }
+    assert_eq!(tree(root), original);
+    a.call(
+        "session_lease",
+        json!({"op":"release","lease_id":held["lease_id"],"dry_run":false}),
+        true,
+    );
+    let applied = b.call("project_upgrade", apply, true);
+    assert!(root.join("patina.project.json").is_file());
+    let upgraded = tree(root);
+    let next = acquire(&mut a);
+    assert_ne!(next["lease_id"], held["lease_id"]);
+    let stale = b.call(
+        "session_lease",
+        json!({"op":"break","lease_id":held["lease_id"],"dry_run":false}),
+        false,
+    );
+    assert_eq!(stale["code"], "lease_changed");
+    let restore = json!({"operation":"restore","record":applied["record"]});
+    for c in [&mut a, &mut b] {
+        assert_held(&c.call("project_upgrade", restore.clone(), false), &next);
+    }
+    assert_eq!(tree(root), upgraded);
+    a.call(
+        "session_lease",
+        json!({"op":"release","lease_id":next["lease_id"],"dry_run":false}),
+        true,
+    );
+    b.call("project_upgrade", restore, true);
+    assert!(!root.join("patina.project.json").exists());
+}
+
+// Attach at the bridge's transport boundary to control when the host can drain replies.
+fn leased_stream(root: &Path, sessions: &Path) -> BufReader<engine_session::Stream> {
+    let request = engine_session::Request {
+        write: true,
+        execute: false,
+        scene: Some(MAP.to_owned()),
+    };
+    let (mut stream, _) =
+        engine_session::attach_in(sessions, &root.canonicalize().unwrap(), &request)
+            .unwrap()
+            .unwrap();
+    for frame in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"holder","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}}),
+    ] {
+        writeln!(stream, "{frame}").unwrap();
+    }
+    let mut reader = BufReader::new(stream);
+    read_reply(&mut reader, 1);
+    let reply = read_reply(&mut reader, 2);
+    assert_eq!(
+        reply["result"]["structuredContent"]["lease"]["mine"], true,
+        "{reply}"
+    );
+    reader
+}
+
+fn read_reply(reader: &mut impl BufRead, id: u32) -> Value {
+    let mut line = String::new();
+    assert_ne!(
+        reader.read_line(&mut line).unwrap(),
+        0,
+        "missing reply {id}"
+    );
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], id);
+    reply
+}
+
+#[test]
+fn lease_ends_on_graceful_eof_before_pending_replies_are_drained() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let mut stream = leased_stream(root, &sessions);
+    assert_eq!(lease(&mut b)["holder"], "stdio:holder");
+    // Stay below the in-flight request limit while exceeding local answer buffers.
+    for id in 3..43 {
+        writeln!(
+            stream.get_mut(),
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/list"})
+        )
+        .unwrap();
+    }
+    stream
+        .get_mut()
+        .write_all(engine_session::END_OF_INPUT)
+        .unwrap();
+    wait_for_release(&mut b);
+    let mine = acquire(&mut b);
+    for id in 3..43 {
+        assert!(read_reply(&mut stream, id)["result"]["tools"].is_array());
+    }
+    drop(stream);
+    assert_eq!(lease(&mut b)["lease_id"], mine["lease_id"]);
+}
+
+// A Unix socket can lose only its answer direction while the request stream stays open.
+#[cfg(unix)]
+#[test]
+fn lease_ends_on_broken_answer_writer_without_request_eof() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let mut stream = leased_stream(root, &sessions);
+    assert_eq!(lease(&mut b)["holder"], "stdio:holder");
+    stream.get_mut().shutdown(std::net::Shutdown::Read).unwrap();
+    writeln!(
+        stream.get_mut(),
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"ping"})
+    )
+    .unwrap();
+    wait_for_release(&mut b);
+    acquire(&mut b);
+    drop(stream);
 }
 
 /// ADR-0014's Scenario B with agent A in Studio's place. The first edits need no lease.
@@ -626,9 +1099,15 @@ fn scenario_b_two_agents() {
     assert_eq!(mine["holder"], "stdio:agent-b");
     assert_ne!(mine["lease_id"], held["lease_id"]);
     let after = b.call("history_list", json!({}), true);
-    for key in ["revision", "entries", "redo_entries", "changes", "undo_count", "redo_count"] {
-        assert_eq!(after[key], before[key], "{key}");
-    }
+    assert_map_history_unchanged(&before, &after);
+    assert_lease_audit(
+        &after,
+        &[
+            ("acquire", "stdio:agent-a", &held),
+            ("disconnect", "stdio:agent-a", &held),
+            ("acquire", "stdio:agent-b", &mine),
+        ],
+    );
     assert_eq!(b.call("session_info", json!({}), true)["dirty"], false);
     assert_eq!(xy(&mut b, &entity), original);
     assert_eq!(std::fs::read(root.join(MAP)).unwrap(), bytes);
@@ -639,7 +1118,7 @@ fn scenario_b_two_agents() {
 /// client exits: nothing waits on an answer that cannot be matched, and nothing is cut off.
 #[test]
 fn every_line_is_answered_however_the_input_ends() {
-    use std::io::{Read, Write};
+    use std::io::Read;
     let project = meadowbrook_copy();
     let root = project.path();
     let dir = tempfile::tempdir().unwrap();
@@ -730,6 +1209,13 @@ fn agents_see_who_shares_the_map() {
         alone.call("session_info", json!({}), true)["session"],
         Value::Null
     );
+    assert_eq!(lease(&mut alone), Value::Null);
+    let unavailable = alone.call(
+        "session_lease",
+        json!({"op":"acquire","dry_run":false}),
+        false,
+    );
+    assert_eq!(unavailable["code"], "lease_unavailable");
 }
 
 /// A refused transaction says where it met the change that refused it (`conflict_path`, in the

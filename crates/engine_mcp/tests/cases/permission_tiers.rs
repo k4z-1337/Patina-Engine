@@ -66,14 +66,21 @@ fn destructive_tools_are_advertised_only_to_a_writer() {
     sorted.sort();
     assert_eq!(
         sorted,
-        ["project_file_edit", "project_upgrade", "transaction_apply"]
+        [
+            "project_file_edit",
+            "project_upgrade",
+            "session_lease",
+            "transaction_apply"
+        ]
     );
     drop(writer);
     // A read-only session can only preview: nothing it lists is destructive.
     let mut reader = Client::launch(command(project.path(), MAP, false));
-    for (name, read_only, destructive) in annotations(&mut reader) {
+    let tools = annotations(&mut reader);
+    assert!(tools.iter().any(|(name, ..)| name == "session_lease"));
+    for (name, read_only, destructive) in tools {
         assert!(!destructive, "{name}");
-        if name == "transaction_apply" {
+        if matches!(name.as_str(), "transaction_apply" | "session_lease") {
             assert!(read_only);
         }
     }
@@ -181,7 +188,8 @@ fn docs_search_lists_the_destructive_commands() {
             ("entity.delete", "transaction_apply"),
             ("file.trash", "project_file_edit"),
             ("project.upgrade.apply", "project_upgrade"),
-            ("project.upgrade.restore", "project_upgrade")
+            ("project.upgrade.restore", "project_upgrade"),
+            ("session.lease.break", "session_lease")
         ]
     );
     let trash = c.call("docs_search", json!({"query":"trash"}), true)["matches"].clone();
