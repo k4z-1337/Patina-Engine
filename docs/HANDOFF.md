@@ -10757,3 +10757,15 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-browser-install-retry`
+
+The Browser 2D Chromium setup step now retries each of its four install commands
+independently, up to three attempts with a five-second pause between failures.
+The final attempt runs directly so its output and exit status reach the job.
+
+YAML parsing and `bash -n` passed. The extracted step passed 14 local cases
+with fake commands, including success on attempts two and three, independent
+retries and persistent failures that returned the third status and stopped
+later commands. Package arguments and the Playwright 1.65.2 pin are unchanged.
+README verified unaffected. Hosted proof awaits Claude’s merge and push to `main`.

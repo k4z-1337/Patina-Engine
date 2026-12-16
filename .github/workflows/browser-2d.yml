@@ -87,10 +87,21 @@ jobs:
           node-version: '22'
       - name: Install pinned Chromium and Linux presentation dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y xvfb xauth libvulkan1 mesa-vulkan-drivers
-          npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
-          "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps chromium
+          set -e
+          retry_install() {
+            local attempt
+            for attempt in 1 2; do
+              "$@" && return 0
+              printf 'Install attempt %s of 3 failed with exit %s. Retrying in 5 seconds.\n' "$attempt" "$?" >&2
+              sleep 5
+            done
+            "$@"
+          }
+
+          retry_install sudo apt-get update
+          retry_install sudo apt-get install -y xvfb xauth libvulkan1 mesa-vulkan-drivers
+          retry_install npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
+          retry_install "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps chromium
       - name: Check compositor retry rules
         if: matrix.example == 'oblique_world2d'
         run: node --test tools/lighting_verify/presentation.test.mjs
