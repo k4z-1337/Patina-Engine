@@ -111,12 +111,18 @@ fn kind_name(kind: ProjectItemKind) -> &'static str {
 /// A refused or failed operation, with the argument it concerns.
 fn refusal(error: &SceneSdkError, path: &str) -> Value {
     match error {
+        SceneSdkError::MapFile(issue) => {
+            let mut out = failure(issue.code, error, &issue.path, issue.hint);
+            out["expected"] = json!(issue.expected);
+            out["actual"] = json!(issue.actual);
+            out
+        }
         SceneSdkError::MapTargetExists { path } => {
             let mut out = failure(
                 SceneSdkError::MAP_TARGET_EXISTS,
-                error,
+                format!("`{path}` already exists. Nothing was written."),
                 path,
-                "Choose a different map name, or open the existing map.",
+                "Inspect the existing entry. Open it if it is a map, or move it before retrying.",
             );
             out["expected"] = json!("unused path");
             out["actual"] = json!("occupied");

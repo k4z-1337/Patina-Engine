@@ -1,6 +1,6 @@
 //! Translate a reflected map source to one undoable Files operation.
 use super::{MapCreation, ProjectFileHost, Value, failure, file_ops, json, refusal};
-use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, starter};
+use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneSdkError, starter};
 use engine_script::cards::BehaviorTemplateKind;
 
 pub(super) fn create(
@@ -55,7 +55,18 @@ pub(super) fn create(
             let text = file_ops::maps::read_ldtk(root, path).map_err(|e| refusal(&e, path))?;
             let level = level.trim();
             let doc = SceneDocument::from_ldtk_json(&text, (!level.is_empty()).then_some(level))
-                .map_err(|e| refusal(&e, path))?;
+                .map_err(|error| match error {
+                    // This parses in-memory text. A missing or unsupported level
+                    // is a source problem even when the importer reports Io.
+                    SceneSdkError::Io(_) | SceneSdkError::Json(_) => {
+                        let mut out = failure("invalid_arguments", &error, path,
+                            "Check the LDtk JSON and use an embedded level with a matching identifier.");
+                        out["expected"] = json!("a supported embedded LDtk level");
+                        out["actual"] = json!(error.to_string());
+                        out
+                    }
+                    other => refusal(&other, path),
+                })?;
             (
                 "Import LDtk",
                 format!("scenes/{}.scene.json", starter::maps::map_slug(&doc.name)),

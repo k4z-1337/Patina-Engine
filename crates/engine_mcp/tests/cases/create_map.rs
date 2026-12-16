@@ -141,9 +141,122 @@ fn occupied(c: &mut Client, root: &Path, op: &Value) {
     for dry in [true, false] {
         let error = edit(c, op.clone(), dry, false);
         assert_eq!(error["code"], "scene_target_exists", "{error}");
+        if op["op"] == "sample" {
+            for field in ["hint", "message"] {
+                assert!(
+                    !error[field].as_str().unwrap().contains("another name"),
+                    "{error}"
+                );
+            }
+        }
         assert_eq!(tree(root), disk);
         assert_eq!(files(c), listing);
     }
+}
+
+fn refusal_at(root: &Path, op: Value, code: &str, path: &str, expected: Option<&str>) {
+    let mut c = meadowbrook::open(root, true);
+    let disk = tree(root);
+    let listing = files(&mut c);
+    let history = c.call("history_list", json!({}), true);
+    for dry in [true, false] {
+        let error = edit(&mut c, op.clone(), dry, false);
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["path"], path, "{error}");
+        for key in ["expected", "actual", "hint"] {
+            assert!(
+                error[key].as_str().is_some_and(|s| !s.trim().is_empty()),
+                "{key} missing in {error}"
+            );
+        }
+        if let Some(value) = expected {
+            assert_eq!(error["expected"], value, "{error}");
+        }
+        assert_eq!(tree(root), disk);
+        assert_eq!(files(&mut c), listing);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+    }
+}
+
+#[test]
+fn companion_script_conflict_identifies_the_existing_ledger() {
+    let dir = project();
+    let ledger = "behaviors/milestone_ledger.pscript";
+    fs::write(
+        dir.path().join(ledger),
+        engine_script::EMPTY_SCRIPT_TEMPLATE,
+    )
+    .unwrap();
+    refusal_at(
+        dir.path(),
+        json!({"op":"sample","template":"trial_courtyard"}),
+        "companion_script_conflict",
+        ledger,
+        None,
+    );
+}
+
+#[test]
+fn recovery_present_identifies_the_companion_recovery_copy() {
+    let dir = project();
+    let recovery = "behaviors/milestone_ledger.pscript.autosave.json";
+    let draft = json!({"asset":"behaviors/milestone_ledger.pscript","source":engine_script::EMPTY_SCRIPT_TEMPLATE});
+    fs::write(dir.path().join(recovery), draft.to_string()).unwrap();
+    refusal_at(
+        dir.path(),
+        json!({"op":"sample","template":"trial_courtyard"}),
+        "recovery_present",
+        recovery,
+        None,
+    );
+}
+
+#[test]
+fn wrong_ldtk_extension_reports_the_required_suffix() {
+    let dir = project();
+    let source = "levels.json";
+    fs::write(dir.path().join(source), LDTK).unwrap();
+    refusal_at(
+        dir.path(),
+        json!({"op":"import_ldtk","path":source}),
+        "invalid_arguments",
+        source,
+        Some(".ldtk"),
+    );
+}
+
+#[test]
+fn ldtk_source_and_level_errors_are_distinct_from_destination_errors() {
+    let dir = project();
+    refusal_at(
+        dir.path(),
+        json!({"op":"import_ldtk","path":SOURCE,"level":"NotInTheFile"}),
+        "invalid_arguments",
+        SOURCE,
+        None,
+    );
+    refusal_at(
+        dir.path(),
+        json!({"op":"import_ldtk","path":"../other.ldtk"}),
+        "path_outside_project",
+        "../other.ldtk",
+        None,
+    );
+}
+
+#[test]
+fn ldtk_source_requires_a_real_parent_folder() {
+    let dir = project();
+    fs::write(dir.path().join("blocked"), "keep this file").unwrap();
+    let source = "blocked/levels.ldtk";
+    refusal_at(
+        dir.path(),
+        json!({"op":"import_ldtk","path":source}),
+        "invalid_arguments",
+        source,
+        None,
+    );
 }
 
 #[test]
@@ -227,7 +340,11 @@ fn undo_checks_the_created_bytes_and_preserves_the_record_after_refusal() {
         let listing = files(&mut c);
         fs::write(&path, b"external changes").unwrap();
         let changed = tree(root);
-        edit(&mut c, json!({"op":"undo"}), false, false);
+        for dry in [true, false] {
+            let error = edit(&mut c, json!({"op":"undo"}), dry, false);
+            assert_eq!(error["code"], "file_changed", "{error}");
+            assert_eq!(error["path"], target);
+        }
         assert_eq!(tree(root), changed);
         assert_eq!(files(&mut c), listing);
         fs::write(&path, saved).unwrap();
@@ -330,7 +447,9 @@ fn trial_template_reuses_only_identical_scripts_and_undo_removes_only_its_own() 
     );
     fs::write(&steward, b"changed after creation").unwrap();
     let changed = tree(root);
-    edit(&mut c, json!({"op":"undo"}), false, false);
+    let error = edit(&mut c, json!({"op":"undo"}), false, false);
+    assert_eq!(error["code"], "file_changed", "{error}");
+    assert_eq!(error["path"], "behaviors/steward_trial.pscript");
     assert_eq!(tree(root), changed);
     fs::write(&steward, engine_script::STEWARD_TRIAL_TEMPLATE).unwrap();
     edit(&mut c, json!({"op":"undo"}), false, true);
@@ -365,6 +484,9 @@ fn catalog_and_docs_explain_the_commands_and_only_matching_fields_are_accepted()
         "file.import_ldtk",
         "practice_trial",
         "ldtk_out_of_range",
+        "companion_script_conflict",
+        "recovery_present",
+        "rollback_incomplete",
     ] {
         let matches = c.call("docs_search", json!({"query":query}), true);
         assert!(

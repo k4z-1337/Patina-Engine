@@ -69,6 +69,45 @@ fn hosted_creation_checks_the_callers_grant_map_revision_and_lease() {
 }
 
 #[test]
+fn new_scene_reports_document_busy_for_a_parked_map_removed_on_disk() {
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let north = "scenes/north.scene.json";
+    studio.open_project_file(north);
+    studio
+        .paint_specific_tile_at("Ground", IVec2::splat(40), 4, None)
+        .unwrap();
+    let edited = studio.doc.clone();
+    let rev = studio.undo.revision();
+    studio.open_project_file(MAIN);
+    assert!(studio.is_project_path_dirty(north));
+    fs::remove_file(root.join(north)).unwrap();
+    studio.last_error_banner = Some("Existing Studio message".into());
+    let (_c, refusals) = agent(&mut studio, c, |c| {
+        let before = c.call("history_list", json!({}), true);
+        [true, false].map(|dry| {
+            let op = json!({"op":"new_scene","new_name":"North","tile_size":32});
+            let error = edit(c, op, dry, false);
+            assert!(!root.join(north).exists());
+            assert_eq!(c.call("history_list", json!({}), true), before);
+            error
+        })
+    });
+    for error in refusals {
+        assert_eq!(error["code"], "document_busy", "{error}");
+        assert_eq!(error["path"], north);
+    }
+    assert_eq!(
+        studio.last_error_banner.as_deref(),
+        Some("Existing Studio message")
+    );
+    assert!(studio.files.file_undo_stack.is_empty());
+    studio.open_project_file(north);
+    assert_eq!(studio.doc, edited);
+    assert_eq!(studio.undo.revision(), rev);
+    assert!(studio.undo.is_dirty());
+}
+
+#[test]
 fn shared_then_parked_map_cannot_be_unlinked_by_undoing_creation() {
     let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
     let (c, ()) = agent(&mut studio, c, |c| {
@@ -144,10 +183,24 @@ fn studio_and_agent_share_one_undo_for_the_whole_sample() {
     assert!(paths.iter().all(|p| p.is_file()));
     let original = fs::read(&paths[2]).unwrap();
     fs::write(&paths[2], b"changed externally").unwrap();
+    studio.last_error_banner = Some("Existing Studio message".into());
     let (c, ()) = agent(&mut studio, c, |c| {
         edit(c, json!({"op":"undo"}), false, false);
     });
+    assert_eq!(
+        studio.last_error_banner.as_deref(),
+        Some("Existing Studio message")
+    );
+    studio.last_error_banner = None;
     assert!(studio.undo_file_operation().is_err());
+    assert!(
+        studio
+            .last_error_banner
+            .as_deref()
+            .is_some_and(|banner| { banner.contains("behaviors/milestone_ledger.pscript") }),
+        "Studio must explain which file blocked Undo: {:?}",
+        studio.last_error_banner
+    );
     assert!(paths.iter().all(|p| p.is_file()));
     assert_eq!(fs::read(&paths[2]).unwrap(), b"changed externally");
     fs::write(&paths[2], original).unwrap();
