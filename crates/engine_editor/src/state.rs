@@ -1166,6 +1166,8 @@ pub struct StudioState {
     pub command_palette_selected: usize,
     /// Search filter inside `Ctrl+P`.
     pub command_palette_query: String,
+    /// Windowed host preference, independent of the map. Headless Play leaves it unknown.
+    pub(crate) play_reduced_motion: Option<bool>,
     /// Active Play-In-Editor session (`Some` while playing, `None` while editing).
     pub pie: Option<LivePieRuntime>,
     /// Monotonic counter generating unique drag/stroke coalescing IDs (`merge_with`).
@@ -1367,6 +1369,7 @@ impl StudioState {
             command_palette_just_opened: false,
             command_palette_selected: 0,
             command_palette_query: String::new(),
+            play_reduced_motion: None,
             pie: None,
             next_interaction_group: 1,
             console: Vec::new(),
@@ -4793,7 +4796,8 @@ impl StudioState {
             active_interaction: None,
             script_runtime,
             scene_tweens: Default::default(),
-            scene_camera: engine_script::camera::SceneCamera::new(&self.doc, player_scene_u64),
+            scene_camera: engine_script::camera::SceneCamera::new(&self.doc, player_scene_u64)
+                .with_reduced_motion(self.play_reduced_motion),
             camera_shake: Vec2::ZERO,
             #[cfg(not(target_family = "wasm"))]
             game_menu,

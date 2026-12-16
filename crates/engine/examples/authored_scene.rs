@@ -42,6 +42,10 @@ struct Project {
 }
 impl Asset for Project {}
 struct Loading(Handle<Project>);
+
+/// Only the interactive player samples the OS or browser. Native smoke runs omit it.
+struct ReducedMotion(bool);
+
 struct Cast {
     actors: Vec<Entity>,
     active: usize,
@@ -528,7 +532,8 @@ fn start_scripts(
         scripted,
         player,
         tile_size,
-        camera: SceneCamera::with_profile(shakes, player_id),
+        camera: SceneCamera::with_profile(shakes, player_id)
+            .with_reduced_motion(res.get::<ReducedMotion>().map(|motion| motion.0)),
     });
     res.insert(CameraShake::default());
     res.insert(Banner {
@@ -734,6 +739,61 @@ fn shake_camera(world: &mut World, res: &mut Resources) {
     applied.0 = shown;
     for cam in world.query::<&mut Camera2d>().iter() {
         cam.position += delta;
+    }
+}
+
+#[test]
+fn exported_player_applies_motion_preference_to_the_view() {
+    use engine::scene_sdk::{InstantiatedScene, SceneEntityId};
+
+    for preference in [None, Some(false), Some(true)] {
+        let mut world = World::new();
+        let player = world.spawn((Transform::default(),));
+        let view = world.spawn((Camera2d::new(Vec2::ZERO),));
+        let mut map = InstantiatedScene::default();
+        map.scene_to_ecs.insert(SceneEntityId(1), player);
+        map.scene_to_ecs
+            .insert(SceneEntityId(2), world.spawn((Transform::default(),)));
+        let mut res = Resources::new();
+        res.insert(AssetServer::default());
+        if let Some(reduced) = preference {
+            res.insert(ReducedMotion(reduced));
+        }
+        let bell = scene_play::Attachment {
+            entity: 2,
+            asset: "bell.pscript".into(),
+            params: Default::default(),
+        };
+        let source = r#"object Bell
+  on interact(player)
+    do patina.camera_shake(to: player, preset: "bump")
+  end
+end
+"#;
+        let shakes =
+            serde_json::from_str(r#"{"bump":{"kind":"kick","x":[3],"hold_ticks":2}}"#).unwrap();
+        start_scripts(
+            &mut world,
+            &mut res,
+            &[(bell.asset.clone(), source.into())].into(),
+            &[bell],
+            Some((player, 0.)),
+            16,
+            (ComponentRegistry::default(), map, Ok(shakes)),
+        );
+        let scripts = res.get_mut::<Scripts>().unwrap();
+        let (target, _) = in_reach(&world, scripts).unwrap();
+        scripts.play.interact(target);
+        scripts.pending_ns = SCRIPT_TICK_NS;
+        run_scripts(&mut world, &mut res);
+        shake_camera(&mut world, &mut res);
+        let expected = if preference == Some(true) {
+            Vec2::ZERO
+        } else {
+            Vec2::new(3., 0.)
+        };
+        assert_eq!(world.get::<&Camera2d>(view).unwrap().position, expected);
+        assert_eq!(res.get::<Scripts>().unwrap().play.ticks(), 1);
     }
 }
 
@@ -1287,6 +1347,9 @@ pub(crate) fn main() {
     let smoke_ticks: Option<u64> = None;
 
     if smoke_ticks.is_none() {
+        if let Some(reduced) = prefers_reduced_motion() {
+            app.resources.insert(ReducedMotion(reduced));
+        }
         app.add_plugin(PlatformPlugin {
             window: WindowConfig {
                 initial_size: SIZE * 3,

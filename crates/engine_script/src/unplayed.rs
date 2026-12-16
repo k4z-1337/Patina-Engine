@@ -12,8 +12,8 @@ use crate::{
 
 /// A keyed line (`patina.show_message`) was shown as its key, not as localized text.
 pub const MESSAGE_UNLOCALIZED: &str = "script.message_unlocalized";
-/// A camera cue (`patina.camera_shake`) was not played: not to the player, or naming no shake
-/// of the scene ([`SceneCamera::check`]).
+/// A camera cue (`patina.camera_shake`) was suppressed by reduced motion or could not
+/// play for its recipient or preset ([`SceneCamera::check`]).
 pub const CAMERA_NOT_PLAYED: &str = "script.camera_not_played";
 /// A camera cue was dropped by the runtime's per-recipient rate limit.
 pub const CAMERA_RATE_LIMITED: &str = "script.camera_rate_limited";

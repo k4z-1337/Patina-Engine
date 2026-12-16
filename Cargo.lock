@@ -1394,6 +1394,7 @@ dependencies = [
  "engine_mcp",
  "engine_net",
  "engine_physics_rapier2d",
+ "engine_platform",
  "engine_render",
  "engine_save",
  "engine_scene",

@@ -10555,3 +10555,13 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-camera-reduced-motion` (from `f5c5542`)
+
+Item 248 follow-up. Windowed Studio and the interactive authored-scene player sample the OS or browser reduced-motion preference at launch. `SceneCamera` maps it through `CameraMotionPrefs`. A reduced-motion request disables scripted shakes. Otherwise, including an unknown preference, shakes play at full strength. There is no new setting, Low option or live preference watcher. Headless Studio and native `--smoke-ticks` keep full strength. Standalone MCP captures do not probe the OS. Attached MCP reads the displayed Studio viewport.
+
+A suppressed cue reports `script.camera_not_played` once with the preset and reason, without a shake-start message. A bad recipient or preset keeps its existing reason. The same manual entry feeds Studio F1 and MCP `docs_search`. Script ticks and checkpoint data are unchanged.
+
+Studio's bell test compares the displayed offset and canonical replay digest at each of 25 steps. The exported player test steps a script and checks the camera position with reduced, full and unknown preferences. Both inject host preferences. Forcing full strength in the offset calculation failed the active-kick test (3 px instead of zero).
+
+Passed 20 script library tests, 13 guide tests, 184 editor library tests (serial software GL, one existing ignore) and both authored player tests. Formatting, strict native Clippy for the touched targets, Wasm checks for the script and editor libraries and player, tooling boundary and plain player dependency checks passed. Live OS preference changes, real browser media queries and physical displays were not exercised.

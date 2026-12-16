@@ -1,11 +1,11 @@
 //! The scene's camera shakes (`scene.properties.camera_shakes`) played from script camera cues
 //! (`patina.camera_shake`), shared by Studio's Play and the exported game.
 //!
-//! A cue plays when it is to the player and names a shake of the scene's profile; anything else
+//! A cue plays when it targets the player, names a scene shake and motion is enabled. Otherwise it
 //! is reported by `crate::unplayed::not_played` with [`SceneCamera::check`]'s reason. Shakes run
 //! on the script tick clock ([`crate::scene_play::SCRIPT_HZ`]) through
 //! `engine_camera::ScreenShake`, stepped once per script tick by [`SceneCamera::play`], so both
-//! hosts show the same offset after the same script tick, whatever their frame pacing. The
+//! hosts with the same preference show the same offset at the same tick, regardless of frame pacing. The
 //! offset moves only the view: nothing reads it back into simulation.
 use crate::{
     CAMERA_SHAKE_ACTION, CompiledBehavior, ScriptCameraCue, ScriptCameraKind, ScriptValue,
@@ -13,7 +13,9 @@ use crate::{
     compiler::{IrExprKind, IrStmt},
     scene_play::SCRIPT_HZ,
 };
-use engine_camera::{NamedShake, ScreenShake, ShakeConfig, ShakeLevel, ShakeProfile, ShakeStart};
+use engine_camera::{
+    CameraMotionPrefs, NamedShake, ScreenShake, ShakeConfig, ShakeLevel, ShakeProfile, ShakeStart,
+};
 use engine_scene::SceneDocument;
 use engine_scene::{
     ComponentRegistry, PrefabRegistry,
@@ -55,6 +57,7 @@ pub struct SceneCamera {
     profile: Result<ShakeProfile, String>,
     /// The player's scene entity ID: the one recipient whose camera this is.
     player: u64,
+    level: ShakeLevel,
     shake: ScreenShake,
     /// The offset after the last script tick played.
     shown: Vec2,
@@ -73,16 +76,25 @@ impl SceneCamera {
         Self {
             profile,
             player,
+            level: ShakeLevel::Full,
             shake: ScreenShake::new(ShakeConfig::default(), SCRIPT_HZ),
             shown: Vec2::ZERO,
         }
+    }
+
+    /// Use the host's motion preference for this view. Unknown and unconfigured hosts
+    /// keep full shake. The setting never enters the script runtime or checkpoint.
+    #[must_use]
+    pub fn with_reduced_motion(mut self, preference: Option<bool>) -> Self {
+        self.level = CameraMotionPrefs::from_reduced_motion(preference.unwrap_or(false)).shake;
+        self
     }
 
     /// The shake `cue` plays, or why it plays nothing.
     ///
     /// # Errors
     /// The scene's property is invalid, the cue is not to the player, or its preset is not one
-    /// of the scene's shakes.
+    /// of the scene's shakes, or reduced motion suppresses the shake.
     pub fn check(&self, cue: &ScriptCameraCue) -> Result<&NamedShake, String> {
         let ScriptCameraKind::Shake { preset } = &cue.kind;
         let profile = self.profile.as_ref().map_err(|e| {
@@ -96,7 +108,7 @@ impl SceneCamera {
                 cue.to, self.player
             ));
         }
-        profile.get(preset).ok_or_else(|| {
+        let named = profile.get(preset).ok_or_else(|| {
             let names: Vec<&str> = profile.0.keys().map(String::as_str).collect();
             if names.is_empty() {
                 format!(
@@ -108,7 +120,13 @@ impl SceneCamera {
                     names.join(", ")
                 )
             }
-        })
+        })?;
+        if self.level == ShakeLevel::Off {
+            return Err(format!(
+                "shake preset \"{preset}\" suppressed by reduced motion"
+            ));
+        }
+        Ok(named)
     }
 
     /// Start the shakes script tick `tick`'s cues ask for, in commit order, then step the
@@ -129,9 +147,7 @@ impl SceneCamera {
                 start: self.shake.start(&shake, cue.tick, cue.delivery_id),
             });
         }
-        self.shown = self
-            .shake
-            .offset(tick.tick.saturating_add(1), ShakeLevel::Full);
+        self.shown = self.shake.offset(tick.tick.saturating_add(1), self.level);
         played
     }
 
@@ -322,6 +338,67 @@ end
         }
         // Each offset is held 2 ticks; the first shows at the end of the cue's tick.
         assert_eq!(xs, [3.0, 3.0, -2.0, -2.0, 0.0]);
+    }
+
+    #[test]
+    fn motion_preference_only_suppresses_valid_shakes() {
+        let tick = tick();
+        for preference in [None, Some(false), Some(true)] {
+            let mut camera = camera().with_reduced_motion(preference);
+            let reduced = preference == Some(true);
+            let played = camera.play(&tick);
+            let reports = crate::unplayed::not_played(&tick, &camera);
+            assert_eq!(played.len(), if reduced { 0 } else { 1 });
+            if reduced {
+                assert_eq!(
+                    reports[0].to_string(),
+                    r#"tick=5 entity=2 action=patina.camera_shake code=script.camera_not_played: shake preset "bump" suppressed by reduced motion"#
+                );
+            }
+            let invalid = &reports[usize::from(reduced)..];
+            assert_eq!(invalid.len(), 2);
+            assert!(invalid[0].why.contains("not the player"));
+            assert!(
+                invalid[1]
+                    .why
+                    .contains("not one of this scene's camera shakes")
+            );
+            for (t, full) in (5..10).zip([3., 3., -2., -2., 0.]) {
+                if t != 5 {
+                    camera.play(&TickOutcome {
+                        tick: t,
+                        ..Default::default()
+                    });
+                }
+                assert_eq!(
+                    camera.shown(),
+                    if reduced {
+                        Vec2::ZERO
+                    } else {
+                        Vec2::new(full, 0.)
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_motion_clears_a_playing_kick_on_the_next_tick() {
+        let mut camera = camera();
+        camera.play(&tick());
+        assert_eq!(camera.shown().x, 3.);
+        camera = camera.with_reduced_motion(Some(true));
+        camera.play(&TickOutcome {
+            tick: 6,
+            ..Default::default()
+        });
+        assert_eq!(camera.shown(), Vec2::ZERO);
+        camera = camera.with_reduced_motion(Some(false));
+        camera.play(&TickOutcome {
+            tick: 7,
+            ..Default::default()
+        });
+        assert_eq!(camera.shown(), Vec2::ZERO);
     }
 
     #[test]
