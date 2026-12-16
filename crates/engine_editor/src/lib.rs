@@ -200,6 +200,7 @@ mod tests {
         studio.open_modal(StudioModal::NewScene {
             name: "Wipe Attempt".to_owned(),
             tile_size: 32,
+            refused: None,
         });
         studio.cancel_modal();
         assert!(studio.modal.is_none());

@@ -5904,6 +5904,7 @@ fn draw_start_screen_surface(
         studio.open_modal(StudioModal::NewScene {
             name: "Untitled Map".to_owned(),
             tile_size: 32,
+            refused: None,
         });
     } else if pending_import_ldtk {
         studio.execute_command_action(CommandAction::ImportLdtkModal);
@@ -6249,6 +6250,7 @@ fn draw_active_modal(
         StudioModal::NewScene {
             mut name,
             mut tile_size,
+            refused,
         } => {
             egui::Window::new("New Scene from Template")
                 .collapsible(false)
@@ -6258,6 +6260,9 @@ fn draw_active_modal(
                 .show(ctx, |ui| {
                     ui.label("Scene title:");
                     let c1 = ui.text_edit_singleline(&mut name).changed();
+                    if let Some(refused) = &refused {
+                        ui.colored_label(ui.visuals().error_fg_color, refused);
+                    }
                     ui.horizontal(|ui| {
                         ui.label("Logical Tile Size:");
                         let c2 = ui
@@ -6265,9 +6270,11 @@ fn draw_active_modal(
                             .changed();
                         let c3 = ui.selectable_value(&mut tile_size, 64, "64 px").changed();
                         if c1 || c2 || c3 {
+                            // A new name or size clears the refusal until the next try.
                             studio.modal = Some(StudioModal::NewScene {
                                 name: name.clone(),
                                 tile_size,
+                                refused: None,
                             });
                         }
                     });

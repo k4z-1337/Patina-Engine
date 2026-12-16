@@ -165,6 +165,8 @@ All notable changes to the engine repository are documented in this file.
 
 - Chromium WebTransport sessions no longer drop 5 s after their first reliable message. Chromium opens its QPACK streams lazily, so they arrived empty and the server stopped them. Networking also fixes: datagram floods no longer evict connection or reliable events; WebSocket sends are bounded and never duplicated on retry; a WebTransport CONNECT stream has a byte budget; dropped clients release their sockets and browser objects; and reordered UDP inputs replay identically.
 
+- New Scene, the starter sample and templates, and LDtk import refuse when a file already sits at the map's path (`scene_target_exists`). They used to take the path, and the next save replaced that map. A refused New Scene keeps its dialog open.
+
 - Patina Script lists at most 200 problems per file, then one `PS0003` that counts the rest. A file of junk used to report one problem per character (262,145 for 256 KiB), all returned by MCP `script_read`.
 
 - Patina Script refuses a second `verb` with the same name (PS0101) and an `extends` whose parent name two files declare (PS0107, naming both files); a module name or `import` picks one. Both used to drop code silently.

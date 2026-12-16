@@ -201,6 +201,9 @@ pub enum StudioModal {
         name: String,
         /// Logical grid size in pixels (`32` or `64`).
         tile_size: u32,
+        /// Why creating it was refused (its file already exists), shown in the dialog until
+        /// the name changes.
+        refused: Option<String>,
     },
     /// Unsaved changes guard (`Save`, `Discard`, `Cancel`) protecting dirty documents (`#166`).
     UnsavedChangesPrompt {
@@ -1792,26 +1795,9 @@ impl StudioState {
                 return Err(err);
             }
         };
-        let slug: String = imported
-            .name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let rel = format!("scenes/{slug}.scene.json");
+        let rel = format!("scenes/{}.scene.json", map_slug(&imported.name));
         let old_path = self.current_map_path();
-        if !self.set_replacement_map_target(&rel) {
-            return Err(SceneSdkError::Io(
-                self.last_error_banner
-                    .clone()
-                    .unwrap_or_else(|| "Target map has unsaved edits".to_owned()),
-            ));
-        }
+        self.set_replacement_map_target(&rel)?;
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -1846,6 +1832,13 @@ impl StudioState {
 
     /// Requests opening the `"Meadowbrook Sample"` scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_open_sample(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenSample)
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenSample,
@@ -1857,6 +1850,13 @@ impl StudioState {
 
     /// Requests opening the `"Trial Courtyard"` gated 3v3 trial creator template, prompting `Save / Discard / Cancel` if dirty.
     pub fn request_open_trial_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenTrialTemplate)
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenTrialTemplate,
@@ -1868,6 +1868,13 @@ impl StudioState {
 
     /// Requests opening the `"Approach Road"` tease-and-return creator template, prompting `Save / Discard / Cancel` if dirty.
     pub fn request_open_approach_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenApproachTemplate)
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenApproachTemplate,
@@ -1879,6 +1886,13 @@ impl StudioState {
 
     /// Requests opening the `"Supply Waystation"` creator template, prompting `Save / Discard / Cancel` if dirty.
     pub fn request_open_supply_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenSupplyTemplate)
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenSupplyTemplate,
@@ -1890,6 +1904,13 @@ impl StudioState {
 
     /// Requests opening the `"Roster Gate"` creator template, prompting `Save / Discard / Cancel` if dirty.
     pub fn request_open_roster_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenRosterTemplate)
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenRosterTemplate,
@@ -1901,6 +1922,13 @@ impl StudioState {
 
     /// Requests opening the `"Reconnect Digest"` creator template, prompting `Save / Discard / Cancel` if dirty.
     pub fn request_open_digest_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenDigestTemplate)
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::OpenDigestTemplate,
@@ -1913,6 +1941,16 @@ impl StudioState {
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::NewScene {
+                name: name.clone(),
+                tile_size,
+            })
+            .is_err()
+        {
+            return;
+        }
         if self.has_any_unsaved_changes() {
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::NewScene { name, tile_size },
@@ -1970,6 +2008,8 @@ impl StudioState {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
+        // Before saving: a map created over a taken target is refused anyway.
+        self.refuse_taken_replacement(&pending)?;
         if pending == PendingDestructiveAction::RecoverAutosave {
             self.check_active_lease(None, false)?;
             let recovered = self.read_recovery()?;
@@ -2008,6 +2048,9 @@ impl StudioState {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
+        // Before any draft is discarded: a map created over a taken target is refused anyway.
+        #[cfg(not(target_family = "wasm"))]
+        self.refuse_taken_replacement(&pending)?;
         #[cfg(not(target_family = "wasm"))]
         if !matches!(
             pending,
@@ -2175,7 +2218,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/meadowbrook_sample.scene.json") {
+        if self
+            .set_replacement_map_target(MEADOWBROOK_SAMPLE_MAP)
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2203,7 +2249,7 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/trial_courtyard.scene.json") {
+        if self.set_replacement_map_target(TRIAL_TEMPLATE_MAP).is_err() {
             return;
         }
         if self.pie.is_some() {
@@ -2273,7 +2319,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/approach_road.scene.json") {
+        if self
+            .set_replacement_map_target(APPROACH_TEMPLATE_MAP)
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2343,7 +2392,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/supply_waystation.scene.json") {
+        if self
+            .set_replacement_map_target(SUPPLY_TEMPLATE_MAP)
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2414,7 +2466,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/roster_gate.scene.json") {
+        if self
+            .set_replacement_map_target(ROSTER_TEMPLATE_MAP)
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2484,7 +2539,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/reconnect_digest.scene.json") {
+        if self
+            .set_replacement_map_target(DIGEST_TEMPLATE_MAP)
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2563,7 +2621,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/errand_notice_board.scene.json") {
+        if self
+            .set_replacement_map_target("scenes/errand_notice_board.scene.json")
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2633,7 +2694,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if !self.set_replacement_map_target("scenes/practice_trial.scene.json") {
+        if self
+            .set_replacement_map_target("scenes/practice_trial.scene.json")
+            .is_err()
+        {
             return;
         }
         if self.pie.is_some() {
@@ -2709,20 +2773,16 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        {
-            let slug: String = clean_name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '_'
-                    }
-                })
-                .collect();
-            if !self.set_replacement_map_target(&format!("scenes/{slug}.scene.json")) {
-                return;
+        if let Err(err) = self.set_replacement_map_target(&new_scene_target(&clean_name)) {
+            // The dialog stays open with the name as typed, saying why.
+            if matches!(err, SceneSdkError::MapTargetExists { .. }) {
+                self.modal = Some(StudioModal::NewScene {
+                    name,
+                    tile_size,
+                    refused: Some(err.to_string()),
+                });
             }
+            return;
         }
         if self.pie.is_some() {
             self.stop_play();
@@ -2753,21 +2813,17 @@ impl StudioState {
         );
     }
 
-    /// Installs the new/sample target only after checking for a conflicting unsaved document.
+    /// Installs the new/sample target only after checking for a conflicting unsaved document,
+    /// and that nothing is at the target yet ([`Self::ensure_new_map_target_free`]).
     #[cfg(not(target_family = "wasm"))]
-    fn set_replacement_map_target(&mut self, rel: &str) -> bool {
-        let target = self
-            .files
-            .project_root
-            .as_ref()
-            .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
-        if self.check_active_lease(Some(&target), true).is_err() {
-            return false;
-        }
+    fn set_replacement_map_target(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+        let target = self.project_target(rel);
+        self.check_active_lease(Some(&target), true)?;
         if let Err(err) = self.ensure_map_target_available(&target) {
             self.last_error_banner = Some(err.to_string());
-            return false;
+            return Err(err);
         }
+        self.ensure_new_map_target_free(rel)?;
         // Choosing a sample template explicitly makes its authoring prefabs available.
         self.place_offers_starter = true;
         if self.prefabs.get("player.spawn").is_none() {
@@ -2777,7 +2833,66 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         self.known_maps.expect(&target);
         self.scene_path = target;
-        true
+        Ok(())
+    }
+
+    /// `rel` in the open project (as written without one).
+    #[cfg(not(target_family = "wasm"))]
+    fn project_target(&self, rel: &str) -> PathBuf {
+        self.files
+            .project_root
+            .as_ref()
+            .map_or_else(|| PathBuf::from(rel), |root| root.join(rel))
+    }
+
+    /// Refuses a new, sample or imported map's target when anything is there already (a map,
+    /// opened or not, any other file, a folder or a link, even a broken one), so creating the
+    /// map can never replace a file: [`SceneSdkError::MapTargetExists`], also shown as the
+    /// banner. Nothing is written either way.
+    #[cfg(not(target_family = "wasm"))]
+    fn ensure_new_map_target_free(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+        if std::fs::symlink_metadata(self.project_target(rel)).is_err() {
+            return Ok(());
+        }
+        let err = SceneSdkError::MapTargetExists {
+            path: rel.to_owned(),
+        };
+        self.last_error_banner = Some(err.to_string());
+        self.log(LogLevel::Error, err.to_string());
+        Err(err)
+    }
+
+    /// Refuses `pending` before anything else happens (an unsaved-changes prompt, a save, or
+    /// discarding drafts) when it creates a map whose target is taken
+    /// ([`Self::ensure_new_map_target_free`]). A refused New Scene reopens its dialog with the
+    /// name as typed; any other refusal closes the prompt, keeping every document as it was.
+    #[cfg(not(target_family = "wasm"))]
+    fn refuse_taken_replacement(
+        &mut self,
+        pending: &PendingDestructiveAction,
+    ) -> Result<(), SceneSdkError> {
+        let rel = match pending {
+            PendingDestructiveAction::NewScene { name, .. } => new_scene_target(name),
+            PendingDestructiveAction::OpenSample => MEADOWBROOK_SAMPLE_MAP.to_owned(),
+            PendingDestructiveAction::OpenTrialTemplate => TRIAL_TEMPLATE_MAP.to_owned(),
+            PendingDestructiveAction::OpenApproachTemplate => APPROACH_TEMPLATE_MAP.to_owned(),
+            PendingDestructiveAction::OpenSupplyTemplate => SUPPLY_TEMPLATE_MAP.to_owned(),
+            PendingDestructiveAction::OpenRosterTemplate => ROSTER_TEMPLATE_MAP.to_owned(),
+            PendingDestructiveAction::OpenDigestTemplate => DIGEST_TEMPLATE_MAP.to_owned(),
+            _ => return Ok(()),
+        };
+        let Err(err) = self.ensure_new_map_target_free(&rel) else {
+            return Ok(());
+        };
+        self.modal = match pending {
+            PendingDestructiveAction::NewScene { name, tile_size } => Some(StudioModal::NewScene {
+                name: name.clone(),
+                tile_size: *tile_size,
+                refused: Some(err.to_string()),
+            }),
+            _ => None,
+        };
+        Err(err)
     }
 
     fn sync_layer_visibility(&mut self) {
@@ -5846,6 +5961,7 @@ end
             CommandAction::OpenStartScreen => self.open_modal(StudioModal::StartScreen),
             CommandAction::LoadSampleScene => self.request_open_sample(),
             CommandAction::NewBlankScene => self.open_modal(StudioModal::NewScene {
+                refused: None,
                 name: "New Meadow".to_owned(),
                 tile_size: 32,
             }),
@@ -7522,6 +7638,48 @@ mod same_folder_tests {
         assert!(!same_folder(&gone.join("../no-such-folder"), &gone));
         assert!(!same_folder(&gone, &cwd));
     }
+}
+
+// Where the starter sample and creator templates are created in a project.
+#[cfg(not(target_family = "wasm"))]
+const MEADOWBROOK_SAMPLE_MAP: &str = "scenes/meadowbrook_sample.scene.json";
+#[cfg(not(target_family = "wasm"))]
+const TRIAL_TEMPLATE_MAP: &str = "scenes/trial_courtyard.scene.json";
+#[cfg(not(target_family = "wasm"))]
+const APPROACH_TEMPLATE_MAP: &str = "scenes/approach_road.scene.json";
+#[cfg(not(target_family = "wasm"))]
+const SUPPLY_TEMPLATE_MAP: &str = "scenes/supply_waystation.scene.json";
+#[cfg(not(target_family = "wasm"))]
+const ROSTER_TEMPLATE_MAP: &str = "scenes/roster_gate.scene.json";
+#[cfg(not(target_family = "wasm"))]
+const DIGEST_TEMPLATE_MAP: &str = "scenes/reconnect_digest.scene.json";
+
+/// A new or imported map's file name stem: ASCII letters and digits lowercased, anything else
+/// `_`.
+#[cfg(not(target_family = "wasm"))]
+fn map_slug(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The project-relative file New Scene creates for `name` (trimmed; blank is
+/// `Untitled Scene`).
+#[cfg(not(target_family = "wasm"))]
+fn new_scene_target(name: &str) -> String {
+    let name = name.trim();
+    let name = if name.is_empty() {
+        "Untitled Scene"
+    } else {
+        name
+    };
+    format!("scenes/{}.scene.json", map_slug(name))
 }
 
 /// The folder `path` names once a save has created the folders it lacks, as

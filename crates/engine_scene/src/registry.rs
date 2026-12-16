@@ -58,6 +58,13 @@ pub enum SceneSdkError {
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(String),
+    /// A new, sample or imported map would be written where a file or folder already is.
+    /// Nothing was written; its stable code is [`Self::MAP_TARGET_EXISTS`].
+    #[error("`{path}` already exists. Choose another name; nothing was written.")]
+    MapTargetExists {
+        /// Project-relative path of the target, as Studio derived it from the map's name.
+        path: String,
+    },
     /// Trash would discard edits that Undo File Action cannot restore.
     #[cfg(feature = "project-files")]
     #[error("Cannot trash `{path}` with unsaved edits. Save or discard the edits first.")]
@@ -125,6 +132,11 @@ pub enum SceneSdkError {
         /// What was found and what to do about it.
         reason: String,
     },
+}
+
+impl SceneSdkError {
+    /// Stable code of [`Self::MapTargetExists`].
+    pub const MAP_TARGET_EXISTS: &'static str = "scene_target_exists";
 }
 
 /// Schema and semantic validation for a structured JSON property.
