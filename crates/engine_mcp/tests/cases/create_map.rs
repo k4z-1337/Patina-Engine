@@ -58,6 +58,13 @@ fn create(c: &mut Client, root: &Path, op: Value, target: &str) {
     for dry in [true, false] {
         let result = edit(c, op.clone(), dry, true);
         assert_eq!(result["path"], target);
+        if op["template"] == "trial_courtyard" {
+            let steward = "behaviors/steward_trial.pscript";
+            let ledger = "behaviors/milestone_ledger.pscript";
+            assert_eq!(result["scripts"], json!([steward, ledger]));
+            assert_eq!(result["created_scripts"], json!([steward]));
+            assert_eq!(result["reused_scripts"], json!([ledger]));
+        }
         assert_eq!(result["scene"], MAIN);
         assert_eq!(result["dry_run"], dry);
         assert_eq!(result["tier"], "write");
@@ -487,6 +494,9 @@ fn catalog_and_docs_explain_the_commands_and_only_matching_fields_are_accepted()
         "companion_script_conflict",
         "recovery_present",
         "rollback_incomplete",
+        "created_scripts",
+        "reused_scripts",
+        "project.references.map_unreadable",
     ] {
         let matches = c.call("docs_search", json!({"query":query}), true);
         assert!(
@@ -518,4 +528,81 @@ fn catalog_and_docs_explain_the_commands_and_only_matching_fields_are_accepted()
     }
     assert_eq!(files(&mut c), listing);
     assert_eq!(tree(root), before);
+}
+
+#[test]
+fn unreadable_map_identifies_what_blocks_undo_and_preserves_the_action() {
+    let dir = project();
+    let root = dir.path();
+    let south = "scenes/south.scene.json";
+    fs::copy(root.join(MAIN), root.join(south)).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let before = tree(root);
+    let op = json!({"op":"sample","template":"trial_courtyard"});
+    edit(&mut c, op, false, true);
+    fs::write(root.join(south), [0xff]).unwrap();
+    let disk = tree(root);
+    let listing = files(&mut c);
+    let history = c.call("history_list", json!({}), true);
+    for dry in [true, false] {
+        let error = edit(&mut c, json!({"op":"undo"}), dry, false);
+        assert_eq!(
+            error["code"], "project.references.map_unreadable",
+            "{error}"
+        );
+        assert_eq!(error["map"], south);
+        assert_eq!(error["path"], south, "{error}");
+        assert!(
+            error["expected"]
+                .as_str()
+                .unwrap()
+                .contains("steward_trial.pscript")
+        );
+        assert!(!error["actual"].as_str().unwrap().is_empty());
+        assert!(error["hint"].as_str().unwrap().contains("retry Undo"));
+        assert!(!error["message"].as_str().unwrap().contains("moving"));
+        assert_eq!(tree(root), disk);
+        assert_eq!(files(&mut c), listing);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    }
+    // A scene we cannot interpret might use an escaped path.
+    fs::write(
+        root.join(south),
+        r#"{"asset":"behaviors\u002fsteward_trial.pscript"}"#,
+    )
+    .unwrap();
+    let malformed = tree(root);
+    let error = edit(&mut c, json!({"op":"undo"}), false, false);
+    assert_eq!(
+        error["code"], "project.references.map_unparseable",
+        "{error}"
+    );
+    assert_eq!(error["path"], south);
+    assert_eq!(tree(root), malformed);
+    fs::write(root.join(south), &before[south]).unwrap();
+    edit(&mut c, json!({"op":"undo"}), false, true);
+    assert_eq!(tree(root), before);
+}
+
+#[test]
+fn undo_only_removes_the_companion_folder_when_created_and_still_empty() {
+    let dir = project();
+    let root = dir.path();
+    let folder = root.join("behaviors");
+    fs::rename(&folder, root.join("saved")).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let sample = json!({"op":"sample", "template":"trial_courtyard"});
+    for already_exists in [false, true] {
+        if already_exists {
+            fs::create_dir(&folder).unwrap();
+        }
+        edit(&mut c, sample.clone(), true, true);
+        assert_eq!(folder.exists(), already_exists);
+        edit(&mut c, sample.clone(), false, true);
+        edit(&mut c, json!({"op":"undo"}), true, true);
+        assert!(folder.join("steward_trial.pscript").is_file());
+        edit(&mut c, json!({"op":"undo"}), false, true);
+        assert_eq!(folder.exists(), already_exists);
+        assert!(root.join("saved/guide.pscript").is_file());
+    }
 }

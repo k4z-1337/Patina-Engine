@@ -113,6 +113,12 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
     match error {
         SceneSdkError::MapFile(issue) => {
             let mut out = failure(issue.code, error, &issue.path, issue.hint);
+            if matches!(
+                issue.code,
+                file_ops::MAP_UNREADABLE | file_ops::MAP_UNPARSEABLE
+            ) {
+                out["map"] = json!(issue.path);
+            }
             out["expected"] = json!(issue.expected);
             out["actual"] = json!(issue.actual);
             out

@@ -74,12 +74,15 @@ pub(super) fn create(
             )
         }
     };
-    file_ops::maps::create(host, &target, &doc, &scripts, dry_run)
+    let report = file_ops::maps::create_with_report(host, &target, &doc, &scripts, dry_run)
         .map_err(|e| refusal(&e, &target))?;
     let scripts: Vec<_> = scripts.iter().map(|(path, _)| path).collect();
     Ok((
         label,
-        json!({"path":target, "scripts":scripts, "command":command.id()}),
+        json!({
+            "path":target, "command":command.id(), "scripts":scripts,
+            "created_scripts":report.created_scripts, "reused_scripts":report.reused_scripts
+        }),
     ))
 }
 

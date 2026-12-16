@@ -6,6 +6,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Map creation
 
+- Map creation previews and applies report `created_scripts` (owned by Undo) and `reused_scripts` (kept) next to `scripts`. Undo and rollback remove only the empty folders the action itself created. If another map cannot be read or parsed while Undo checks companion use, Undo keeps every file and names the blocking map (`project.references.map_unreadable` / `map_unparseable`, with `map`). `FileUndoRecord::CreatedMap` gains a `folders` field, and `file_ops::maps::create_with_report` returns the split.
+
 - MCP writers can create a blank map, use one of Studio's eight templates or import an LDtk level with `project_file_edit`. A reader can preview the destination. These actions leave the current map open and share Studio's file undo. Existing project formats are unchanged.
 - Rust hosts with `project-files` enabled should handle `FileUndoRecord::CreatedMap` and `SceneSdkError::MapFile` in exhaustive matches on non-Wasm targets (`#[cfg(not(target_family = "wasm"))]`). Delegate undo to `file_ops::undo`. Hosts keeping a separate return history can implement `ProjectFileHost::retained_map`. Existing Studio builder and template imports still work.
 

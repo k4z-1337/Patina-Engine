@@ -46,6 +46,21 @@ fn issue(
     }))
 }
 
+pub(super) fn blocked_undo(
+    code: &'static str,
+    map: &str,
+    script: &str,
+    why: String,
+) -> SceneSdkError {
+    issue(
+        code,
+        map,
+        format!("a readable scene to check whether it uses companion `{script}`"),
+        why,
+        "Repair or restore the named map, then retry Undo. The created map and its scripts are still in place.",
+    )
+}
+
 fn inaccessible(rel: &str, error: impl ToString) -> SceneSdkError {
     issue(
         "file_unreadable",
@@ -243,6 +258,27 @@ pub fn create(
     companions: &[(&str, &str)],
     dry_run: bool,
 ) -> Result<(), SceneSdkError> {
+    create_with_report(host, rel, doc, companions, dry_run).map(|_| ())
+}
+
+/// Companion paths in template order, classified during preflight.
+#[derive(Debug, Default)]
+pub struct MapCreationReport {
+    /// New files owned by the action if applied.
+    pub created_scripts: Vec<String>,
+    /// Matching files that remain with their existing owners.
+    pub reused_scripts: Vec<String>,
+}
+
+/// Preview or apply the same action as [`create`], reporting which scripts Undo owns.
+pub fn create_with_report(
+    host: &mut (impl ProjectFileHost + ?Sized),
+    rel: &str,
+    doc: &SceneDocument,
+    companions: &[(&str, &str)],
+    dry_run: bool,
+) -> Result<MapCreationReport, SceneSdkError> {
+    let mut report = MapCreationReport::default();
     let root = project(host)?;
     let target = path(root, rel, ".scene.json", true)?;
     no_recovery(&target, rel)?;
@@ -278,9 +314,12 @@ pub fn create(
         }
         let draft = host.script_source(script);
         match read(&full, script, MAX_SCRIPT_BYTES)? {
-            Some(saved) if saved == source && draft.as_deref().is_none_or(|d| d == source) => {}
+            Some(saved) if saved == source && draft.as_deref().is_none_or(|d| d == source) => {
+                report.reused_scripts.push(script.to_owned());
+            }
             None if draft.is_none() => {
                 check_held(host, root, script)?;
+                report.created_scripts.push(script.to_owned());
                 files.push((script.to_owned(), source.to_owned()));
             }
             saved => {
@@ -300,14 +339,15 @@ pub fn create(
         }
     }
     if dry_run {
-        return Ok(());
+        return Ok(report);
     }
+    let mut folders = Vec::new();
     // Publish the map last. Undo removes it first and restores it last on failure.
     for (i, (name, text)) in files.iter().enumerate().rev() {
-        if let Err(err) = write_new(root, name, text) {
-            return Err(rollback(err, &files[i + 1..], |name, text| {
-                remove(root, name, text)
-            }));
+        if let Err(err) = write_new(root, name, text, &mut folders) {
+            let error = rollback(err, &files[i + 1..], |name, text| remove(root, name, text));
+            prune_folders(root, &mut folders);
+            return Err(error);
         }
     }
     let state = host.files_mut();
@@ -318,8 +358,9 @@ pub fn create(
     state.file_undo_stack.push(FileUndoRecord::CreatedMap {
         rel_path: rel.to_owned(),
         files,
+        folders,
     });
-    Ok(())
+    Ok(report)
 }
 
 fn owned_path(root: &Path, rel: &str) -> Result<PathBuf, SceneSdkError> {
@@ -333,7 +374,35 @@ fn owned_path(root: &Path, rel: &str) -> Result<PathBuf, SceneSdkError> {
     Ok(full)
 }
 
-fn write_new(root: &Path, rel: &str, text: &str) -> Result<(), SceneSdkError> {
+/// A live identity prevents a replacement directory from inheriting the action's ownership.
+#[derive(Clone, Debug)]
+pub struct CreatedFolder {
+    rel: String,
+    handle: std::sync::Arc<same_file::Handle>,
+}
+
+// Cleanup is best effort after file removal. Never follow a changed path or
+// recursively remove contents. A failed rmdir leaves the folder in place.
+fn prune_folders(root: &Path, folders: &mut Vec<CreatedFolder>) {
+    while let Some(CreatedFolder { rel, handle }) = folders.pop() {
+        let Ok(full) = confined_join(root, &rel) else {
+            continue;
+        };
+        if fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir())
+            && same_file::Handle::from_path(&full).is_ok_and(|now| now == *handle)
+        {
+            drop(handle);
+            let _ = fs::remove_dir(full);
+        }
+    }
+}
+
+fn write_new(
+    root: &Path,
+    rel: &str,
+    text: &str,
+    folders: &mut Vec<CreatedFolder>,
+) -> Result<(), SceneSdkError> {
     let full = owned_path(root, rel)?;
     let failed = |err: std::io::Error| {
         issue(
@@ -344,8 +413,25 @@ fn write_new(root: &Path, rel: &str, text: &str) -> Result<(), SceneSdkError> {
             "Check for an existing entry, folder permissions and available space.",
         )
     };
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent).map_err(failed)?;
+    // Only a successful mkdir establishes ownership. Existing parents, including
+    // ones created by somebody else after preflight, are never claimed.
+    for (end, _) in rel.match_indices('/') {
+        let parent = &rel[..end];
+        let dir = root.join(parent);
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                if let Ok(handle) = same_file::Handle::from_path(&dir) {
+                    folders.push(CreatedFolder {
+                        rel: parent.to_owned(),
+                        handle: handle.into(),
+                    });
+                }
+            }
+            Err(e)
+                if e.kind() == ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => return Err(failed(e)),
+        }
     }
     let mut file = fs::File::create_new(&full).map_err(failed)?;
     if let Err(err) = file
@@ -400,7 +486,7 @@ fn remove(root: &Path, rel: &str, text: &str) -> Result<(), SceneSdkError> {
 fn rollback(
     error: SceneSdkError,
     files: &[(String, String)],
-    restore: impl Fn(&str, &str) -> Result<(), SceneSdkError>,
+    mut restore: impl FnMut(&str, &str) -> Result<(), SceneSdkError>,
 ) -> SceneSdkError {
     let mut first_failure = None;
     let mut failures = Vec::new();
@@ -439,7 +525,9 @@ fn verify(
 
 /// Check a pending map creation without consuming the action or changing disk.
 pub fn check_undo(host: &mut (impl ProjectFileHost + ?Sized)) -> Result<(), SceneSdkError> {
-    let Some(FileUndoRecord::CreatedMap { rel_path, files }) = host.files().file_undo_stack.last()
+    let Some(FileUndoRecord::CreatedMap {
+        rel_path, files, ..
+    }) = host.files().file_undo_stack.last()
     else {
         return Ok(());
     };
@@ -470,15 +558,17 @@ pub fn check_undo(host: &mut (impl ProjectFileHost + ?Sized)) -> Result<(), Scen
 pub(super) fn undo(
     host: &mut (impl ProjectFileHost + ?Sized),
     files: &[(String, String)],
+    folders: &mut Vec<CreatedFolder>,
 ) -> Result<(), SceneSdkError> {
     let root = project(host)?;
     for (i, (name, text)) in files.iter().enumerate() {
         if let Err(err) = remove(root, name, text) {
             return Err(rollback(err, &files[..i], |name, text| {
-                write_new(root, name, text)
+                write_new(root, name, text, folders)
             }));
         }
     }
+    prune_folders(root, folders);
     for (name, _) in files {
         host.files_mut().entries.remove(name);
         host.removed(name);

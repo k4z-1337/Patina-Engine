@@ -777,7 +777,13 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         if held.contains(&map) {
             continue;
         }
+        // Map creation checks ownership with a same-path preview. Even a scene
+        // that fails to parse without a literal path could contain an escaped reference.
+        let checking_companion = undo.is_none() && from == to;
         let text = match read_map(&root, &map) {
+            Err(why) if checking_companion => {
+                return Err(maps::blocked_undo(MAP_UNREADABLE, &map, from, why));
+            }
             Ok(Some(text)) => text,
             Ok(None) => continue,
             Err(why) => {
@@ -809,6 +815,14 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         }
         let doc = match SceneDocument::from_json(&text) {
             Ok(doc) => doc,
+            Err(error) if checking_companion => {
+                return Err(maps::blocked_undo(
+                    MAP_UNPARSEABLE,
+                    &map,
+                    from,
+                    error.to_string(),
+                ));
+            }
             Err(_) if !mentions(&text, from) => continue,
             Err(error) => {
                 return Err(refuse_map(
@@ -1503,12 +1517,20 @@ fn undo_record<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<Strin
     };
     match record {
         #[cfg(not(target_family = "wasm"))]
-        FileUndoRecord::CreatedMap { rel_path, files } => {
-            if let Err(error) = maps::undo(host, &files) {
+        FileUndoRecord::CreatedMap {
+            rel_path,
+            files,
+            mut folders,
+        } => {
+            if let Err(error) = maps::undo(host, &files, &mut folders) {
                 host.refused(error.to_string());
                 host.files_mut()
                     .file_undo_stack
-                    .push(FileUndoRecord::CreatedMap { rel_path, files });
+                    .push(FileUndoRecord::CreatedMap {
+                        rel_path,
+                        files,
+                        folders,
+                    });
                 return Err(error);
             }
             Ok(Some(format!("Undo create `{rel_path}`")))
@@ -2097,6 +2119,58 @@ mod tests {
             banners: Vec::new(),
         };
         (dir, root, host)
+    }
+
+    #[test]
+    fn created_map_undo_prunes_only_its_own_empty_folders() {
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let (_dir, root, mut host) = project_with_map(&doc.to_json_pretty().unwrap());
+        let map = "scenes/new/levels/cabin.scene.json";
+        let scripts = [("custom/deep/helper.pscript", "starter")];
+        maps::create(&mut host, map, &doc, &scripts, true).unwrap();
+        assert!(!root.join("scenes/new").exists());
+        assert!(!root.join("custom").exists());
+        maps::create(&mut host, map, &doc, &scripts, false).unwrap();
+        std::fs::write(root.join("custom/note"), "keep").unwrap();
+        undo(&mut host).unwrap();
+        assert!(!root.join("scenes/new").exists());
+        assert!(!root.join("custom/deep").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("custom/note")).unwrap(),
+            "keep"
+        );
+        std::fs::create_dir(root.join("scenes/new")).unwrap();
+        maps::create(&mut host, map, &doc, &[], false).unwrap();
+        undo(&mut host).unwrap();
+        assert!(!root.join("scenes/new/levels").exists());
+        assert!(root.join("scenes/new").is_dir());
+    }
+
+    #[test]
+    fn created_map_undo_leaves_a_replacement_folder_in_place() {
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let (_dir, root, mut host) = project_with_map(&doc.to_json_pretty().unwrap());
+        let map = "new/cabin.scene.json";
+        maps::create(&mut host, map, &doc, &[], false).unwrap();
+        std::fs::rename(root.join("new"), root.join("original")).unwrap();
+        std::fs::create_dir(root.join("new")).unwrap();
+        std::fs::rename(root.join("original/cabin.scene.json"), root.join(map)).unwrap();
+        undo(&mut host).unwrap();
+        assert!(!root.join(map).exists());
+        assert!(root.join("new").is_dir());
+        assert!(root.join("original").is_dir());
+    }
+
+    #[test]
+    fn created_map_publish_failure_prunes_the_companions_new_folders() {
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let (_dir, root, mut host) = project_with_map(&doc.to_json_pretty().unwrap());
+        // Publishing the companion first occupies the map destination with a folder.
+        let map = "new/gate.scene.json";
+        let scripts = [("new/gate.scene.json/nested/x.pscript", "starter")];
+        maps::create(&mut host, map, &doc, &scripts, false).unwrap_err();
+        assert!(describe_undo(host.files()).is_none());
+        assert!(!root.join("new").exists());
     }
 
     #[test]
