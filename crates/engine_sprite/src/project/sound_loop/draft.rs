@@ -376,3 +376,62 @@ impl LoopDraft {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{LoopDraft, LoopDrafts};
+    use std::path::Path;
+
+    fn discard_range(drafts: &mut LoopDrafts, root: &Path, sound: &str) {
+        let (draft, _) = drafts.open(sound, || LoopDraft::new([0, 8], 8, None, root, sound));
+        draft.set([1, 6]).unwrap();
+        drafts.discard(sound, false).unwrap();
+    }
+
+    #[test]
+    fn discard_undo_never_overrides_new_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let make = || LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav");
+        discard_range(&mut drafts, dir.path(), "bell.wav");
+        let mut newer = make();
+        newer.set([2, 7]).unwrap();
+        newer.write_recovery().unwrap();
+
+        let (draft, recovered) = drafts.open("bell.wav", make);
+        assert!(recovered);
+        assert_eq!(draft.range(), [2, 7]);
+        assert!(draft.undo().is_some());
+        assert_eq!(draft.range(), [0, 8]);
+        assert!(draft.undo().is_none());
+    }
+
+    #[test]
+    fn discard_undo_requires_matching_frame_count_even_if_range_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        discard_range(&mut drafts, dir.path(), "bell.wav");
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 9], 9, None, dir.path(), "bell.wav")
+        });
+        assert!(draft.undo().is_none());
+        assert_eq!(draft.range(), [0, 9]);
+    }
+
+    #[test]
+    fn discard_undo_keeps_only_the_latest_128_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        for i in 0..=128_u32 {
+            discard_range(&mut drafts, dir.path(), &format!("{i}.wav"));
+        }
+        for i in 0..=128_u32 {
+            let sound = format!("{i}.wav");
+            let (draft, _) = drafts.open(&sound, || {
+                LoopDraft::new([0, 8], 8, None, dir.path(), &sound)
+            });
+            assert_eq!(draft.undo().is_some(), i != 0, "{sound}");
+            assert_eq!(draft.range(), if i == 0 { [0, 8] } else { [1, 6] });
+        }
+    }
+}
