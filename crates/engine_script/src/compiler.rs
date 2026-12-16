@@ -482,8 +482,10 @@ pub fn compile_package_with_version(
     }
 
     // 1. Parse all files and index object types by short & qualified names.
-    let mut type_to_asset: BTreeMap<String, String> = BTreeMap::new();
-    let mut fq_to_asset: BTreeMap<String, String> = BTreeMap::new();
+    // Every file declaring each name: two files may declare the same object, which is only an
+    // error where an `extends` names it ambiguously.
+    let mut type_to_asset: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut fq_to_asset: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (asset_id, src) in sources {
         let (ast_opt, parse_diags) = parse_pscript(src);
@@ -491,9 +493,15 @@ pub fn compile_package_with_version(
         if let Some(ast) = ast_opt {
             let obj_name = ast.object.name.clone();
             if let Some((ref m, _)) = ast.module_name {
-                fq_to_asset.insert(format!("{m}.{obj_name}"), asset_id.clone());
+                fq_to_asset
+                    .entry(format!("{m}.{obj_name}"))
+                    .or_default()
+                    .push(asset_id.clone());
             }
-            type_to_asset.insert(obj_name, asset_id.clone());
+            type_to_asset
+                .entry(obj_name)
+                .or_default()
+                .push(asset_id.clone());
             res.asts.insert(asset_id.clone(), ast);
         }
     }
@@ -510,21 +518,38 @@ pub fn compile_package_with_version(
     let mut parent_of: BTreeMap<String, String> = BTreeMap::new();
     for (asset_id, ast) in &res.asts {
         if let Some((ref ext_name, ext_span)) = ast.object.extends {
+            // A qualified name, then an explicit import, then the bare name. Each must name one
+            // file: a name two files declare is refused, never settled by file order.
             let resolved = fq_to_asset
                 .get(ext_name)
-                .or_else(|| type_to_asset.get(ext_name))
                 .or_else(|| {
-                    // Check explicit imports in `ast`
                     ast.imports
                         .iter()
                         .find(|(imp, _)| imp.ends_with(&format!(".{ext_name}")))
                         .and_then(|(imp, _)| fq_to_asset.get(imp))
-                });
-            match resolved {
-                Some(p_asset) => {
+                })
+                .or_else(|| type_to_asset.get(ext_name));
+            match resolved.map(Vec::as_slice) {
+                Some([p_asset]) => {
                     parent_of.insert(asset_id.clone(), p_asset.clone());
                 }
-                None => {
+                Some(candidates) if candidates.len() > 1 => {
+                    res.diagnostics.push(ScriptDiagnostic {
+                        code: "PS0107".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Ambiguous parent object `{ext_name}`"),
+                        message: format!(
+                            "`{}` extends `{ext_name}`, which is declared in {}. Give those \
+                             files distinct object names or `module` names, then extend or \
+                             `import` the parent by its module name.",
+                            ast.object.name,
+                            candidates.join(" and ")
+                        ),
+                        span: ext_span,
+                        quick_fix: None,
+                    });
+                }
+                _ => {
                     res.diagnostics.push(ScriptDiagnostic {
                         code: "PS0107".to_owned(),
                         severity: DiagnosticSeverity::Error,
@@ -847,7 +872,23 @@ fn compile_one_object(
                     raw_procs.push(p);
                 }
             }
-            MemberDecl::Verb(v) => raw_verbs.push(v),
+            MemberDecl::Verb(v) => {
+                // The second `verb` with a name would silently replace the first.
+                if raw_verbs.iter().any(|seen| seen.name == v.name) {
+                    diags.push(ScriptDiagnostic {
+                        code: "PS0101".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        title: format!("Duplicate verb `{}`", v.name),
+                        message: "An object can declare each verb once. Rename one, or merge \
+                                  their bodies."
+                            .to_owned(),
+                        span: v.name_span,
+                        quick_fix: None,
+                    });
+                } else {
+                    raw_verbs.push(v);
+                }
+            }
         }
     }
 

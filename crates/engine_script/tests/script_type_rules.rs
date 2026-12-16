@@ -1,5 +1,5 @@
-//! Compiler and registry rules from the scripting audit (P1-3a duplicate procs, P1-4a schema
-//! hash boundaries, P1-6a `patina.behavior` apply errors).
+//! Compiler and registry rules from the scripting audit (P1-3a duplicate procs, P1-3b duplicate
+//! verbs, P1-3c same-named objects in two files, P1-4a schema hash boundaries, P1-6a `patina.behavior` apply errors).
 
 use engine_core::World;
 use engine_script::{
@@ -18,6 +18,25 @@ fn duplicate_proc_is_rejected() {
         "{:?}",
         res.diagnostics
     );
+    assert!(!res.is_ok());
+}
+
+/// A second `verb` with the same name is refused at its name. It used to replace the first
+/// silently, so the first verb's label, condition and body were lost.
+#[test]
+fn duplicate_verb_is_rejected() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let src = "object Door\n  verb open(player: Entity) label \"Open\"\n    require true\n  end\n  verb open(player: Entity) label \"Force\"\n    require true\n  end\nend\n";
+    let res = compile_pscript("behaviors/door.pscript", src, &registry);
+    let dup: Vec<_> = res
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "PS0101")
+        .collect();
+    assert_eq!(dup.len(), 1, "{:?}", res.diagnostics);
+    assert_eq!(dup[0].title, "Duplicate verb `open`");
+    let second = src.rfind("open(").unwrap();
+    assert_eq!(dup[0].span.range(), second..second + "open".len());
     assert!(!res.is_ok());
 }
 
@@ -183,4 +202,75 @@ end
         "{:?}",
         res.diagnostics
     );
+}
+
+/// Two files may declare the same object name, but an `extends` naming it ambiguously is
+/// refused with both files named; a module name or an `import` picks one. The parent used to be
+/// whichever file sorted last, silently, even over an explicit `import` of the other.
+#[test]
+fn an_ambiguous_parent_object_is_refused_and_a_module_name_picks_one() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let villager = |module: &str, field: &str| {
+        format!("module {module}\nobject Villager\n  state {field}: Int = 0\nend\n")
+    };
+    let package = |child: &str| {
+        let sources = std::collections::BTreeMap::from([
+            (
+                "behaviors/farm.pscript".to_owned(),
+                villager("farm", "crops"),
+            ),
+            (
+                "behaviors/town.pscript".to_owned(),
+                villager("town", "coins"),
+            ),
+            ("behaviors/child.pscript".to_owned(), child.to_owned()),
+        ]);
+        engine_script::compile_package(&sources, &registry)
+    };
+
+    let ambiguous = package("object Child extends Villager\nend\n");
+    assert_eq!(
+        ambiguous.diagnostics.len(),
+        1,
+        "{:?}",
+        ambiguous.diagnostics
+    );
+    let diag = &ambiguous.diagnostics[0];
+    assert_eq!(
+        (diag.code.as_str(), diag.title.as_str()),
+        ("PS0107", "Ambiguous parent object `Villager`")
+    );
+    assert!(
+        diag.message
+            .contains("behaviors/farm.pscript and behaviors/town.pscript"),
+        "{}",
+        diag.message
+    );
+    assert!(ambiguous.artifacts.is_empty());
+
+    for (child, inherited) in [
+        ("object Child extends farm.Villager\nend\n", "crops"),
+        (
+            "import farm.Villager\nobject Child extends Villager\nend\n",
+            "crops",
+        ),
+        ("object Child extends town.Villager\nend\n", "coins"),
+        (
+            "import town.Villager\nobject Child extends Villager\nend\n",
+            "coins",
+        ),
+    ] {
+        let picked = package(child);
+        assert!(
+            picked.diagnostics.is_empty(),
+            "{child}: {:?}",
+            picked.diagnostics
+        );
+        let states = &picked.artifacts["behaviors/child.pscript"].states;
+        assert_eq!(
+            states.keys().map(String::as_str).collect::<Vec<_>>(),
+            [inherited],
+            "{child}"
+        );
+    }
 }
