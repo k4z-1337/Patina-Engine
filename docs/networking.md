@@ -337,14 +337,14 @@ Use one line per player, with a single tab between the two fields.
 | Field | Format |
 | --- | --- |
 | Player ID | Nonzero decimal `u64`, with no sign or leading zeros |
-| Ticket | Hex digits in pairs, either case, encoding 1 to 4,096 bytes |
+| Ticket | Hex digits in pairs, either case, encoding 16 to 4,096 bytes |
 
 Use UTF-8 with LF or CRLF line endings. The final line ending is optional. The file must
 be a regular file of at most 1 MiB with 1 to 1,024 entries. Missing files, malformed rows,
 blank lines, duplicate IDs or duplicate decoded tickets stop startup before any listener
 opens. The server reads the file once. Restart to apply changes.
 
-Generate a separate unpredictable random ticket for each player. Protect the file as a
+Generate a separate unpredictable random ticket of at least 16 bytes for each player. A shorter ticket stops startup, naming its line but not the ticket. Protect the file as a
 secret outside the project and version control. Deliver each player’s bytes privately.
 Pass the decoded bytes to `SessionClient::new`. The text representation belongs only in
 the operator file. The server keeps SHA-256 digests and compares every entry with

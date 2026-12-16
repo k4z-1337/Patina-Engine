@@ -78,6 +78,8 @@ fn ticket_file_startup_refuses_invalid_configuration_without_revealing_tickets()
     invalid("", "empty");
     invalid(&format!("{good}2\t"), "line 2");
     invalid(&format!("{good}2\t{second}zz"), "invalid hex");
+    // 15 random bytes: refused at startup, naming the minimum but never the ticket.
+    invalid(&format!("{good}2\t{}", &second[..30]), "at least 16 bytes");
     invalid(
         &format!("{good}2\t{}", first.to_uppercase()),
         "duplicate ticket",
