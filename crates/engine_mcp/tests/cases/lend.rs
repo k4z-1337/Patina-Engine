@@ -203,6 +203,29 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
         assert_eq!(c.call("session_info", json!({}), true)["scene"], MAP);
     });
 
+    // A bare map lender has no camera. Never fall back to a detached headless view.
+    let original = lender.doc.clone();
+    let saved = std::fs::read(&lender.path).unwrap();
+    let (c, (), reports) = agent(&mut host, &mut lender, c, |c| {
+        let set = |dry_run: bool| {
+            json!({"expected_revision":"0","expected_view_revision":"0","dry_run":dry_run,
+                "ops":[{"op":"viewport.set_projection","projection":"isometric_2_to_1"}]})
+        };
+        for args in [json!({}), set(true), set(false)] {
+            let refused = c.call("viewport", args, false);
+            assert_eq!(refused["code"], "viewport_unavailable", "{refused}");
+        }
+    });
+    assert_eq!(lender.doc, original);
+    assert_eq!(lender.history.revision(), 0);
+    assert!(!lender.history.is_dirty());
+    assert_eq!(std::fs::read(&lender.path).unwrap(), saved);
+    assert!(
+        reports
+            .iter()
+            .all(|r| !r.saved && r.foreign.is_empty() && r.touched.is_empty())
+    );
+
     // 1. The agent's edit lands in the lender's own document and history.
     let before = lender.history.revision();
     let (c, (tools, applied), reports) = agent(&mut host, &mut lender, c, |c| {

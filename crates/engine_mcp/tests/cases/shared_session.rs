@@ -90,6 +90,151 @@ fn open_args(path: &str, revision: &Value, dry_run: bool) -> Value {
     json!({"op":"open","path":path,"expected_revision":revision,"dry_run":dry_run})
 }
 
+fn view_args(view: &Value, op: &str, dry_run: bool) -> Value {
+    let mut command = json!({"op":op});
+    if op == "viewport.set_projection" {
+        command["projection"] = json!("isometric_2_to_1");
+    }
+    json!({"expected_revision":view["revision"],"expected_view_revision":view["view_revision"],
+        "dry_run":dry_run,"ops":[command]})
+}
+
+#[test]
+fn viewport_follows_the_retained_map_and_rejects_stale_map_revisions() {
+    let project = two_maps();
+    let root = project.path();
+    let bytes = std::fs::read(root.join(MAP)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut c = Client::launch_as(client(root, &sessions, true), "writer");
+    let first = c.call("viewport", json!({}), true);
+    assert_eq!(first["scene"], MAP);
+    let set = view_args(&first, "viewport.set_projection", false);
+    let iso = c.call("viewport", set.clone(), true);
+    let parked = c.call("viewport", view_args(&iso, "viewport.undo", false), true);
+    assert_eq!(parked["view_revision"], "2");
+    assert_eq!(parked["can_redo"], true);
+    let redo = view_args(&parked, "viewport.redo", false);
+
+    c.call(
+        "project_file_edit",
+        open_args(SECOND, &first["revision"], true),
+        true,
+    );
+    assert_eq!(c.call("viewport", json!({}), true), parked);
+    let opened = c.call(
+        "project_file_edit",
+        open_args(SECOND, &first["revision"], false),
+        true,
+    );
+    let second = c.call("viewport", json!({}), true);
+    assert_eq!(second["scene"], SECOND);
+    assert_eq!(second["revision"], opened["revision"]);
+    assert_eq!(second["view_revision"], first["view_revision"]);
+    assert_eq!(second["projection"], "orthogonal");
+    assert_eq!(second["audit"], json!([]));
+    assert_eq!(second["can_redo"], false);
+    let stale_preview = view_args(&first, "viewport.set_projection", true);
+    assert_eq!(
+        c.call("viewport", stale_preview, false)["code"],
+        "revision_conflict"
+    );
+    assert_eq!(c.call("viewport", set, false)["code"], "revision_conflict");
+    assert_eq!(c.call("viewport", json!({}), true), second);
+    c.call(
+        "viewport",
+        view_args(&second, "viewport.set_projection", false),
+        true,
+    );
+
+    let opened = c.call(
+        "project_file_edit",
+        open_args(MAP, &second["revision"], false),
+        true,
+    );
+    let back = c.call("viewport", json!({}), true);
+    assert_eq!(back["scene"], MAP);
+    assert_eq!(back["revision"], opened["revision"]);
+    for key in [
+        "view_revision",
+        "projection",
+        "can_undo",
+        "can_redo",
+        "audit",
+    ] {
+        assert_eq!(back[key], parked[key], "{key}");
+    }
+    assert_eq!(c.call("viewport", redo, false)["code"], "revision_conflict");
+    let redone = c.call("viewport", view_args(&back, "viewport.redo", false), true);
+    assert_eq!(redone["projection"], "isometric_2_to_1");
+    assert_eq!(redone["view_revision"], "3");
+    assert_eq!(revision(&mut c), back["revision"]);
+    for map in [MAP, SECOND] {
+        assert_eq!(std::fs::read(root.join(map)).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn viewport_lease_allows_every_preview_and_only_the_owners_commits() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let bytes = std::fs::read(root.join(MAP)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut owner = Client::launch_as(client(root, &sessions, true), "owner");
+    let mut other = Client::launch_as(client(root, &sessions, true), "other");
+    let mut reader = Client::launch_as(client(root, &sessions, false), "reader");
+    let held = acquire(&mut owner);
+    let before = owner.call("history_list", json!({}), true);
+    for (op, target, next) in [
+        ("viewport.set_projection", "isometric_2_to_1", "1"),
+        ("viewport.undo", "orthogonal", "2"),
+        ("viewport.redo", "isometric_2_to_1", "3"),
+    ] {
+        let view = owner.call("viewport", json!({}), true);
+        for c in [&mut owner, &mut other, &mut reader] {
+            assert_eq!(c.call("viewport", json!({}), true), view);
+            let preview = c.call("viewport", view_args(&view, op, true), true);
+            assert_eq!(preview["projection"], target);
+            assert_eq!(preview["view_revision"], view["view_revision"]);
+            assert_eq!(preview["audit"], view["audit"]);
+        }
+        let args = view_args(&view, op, false);
+        let denied = reader.call("viewport", args.clone(), false);
+        assert_eq!(denied["code"], "permission_denied");
+        assert_held(&other.call("viewport", args.clone(), false), &held);
+        assert_eq!(owner.call("viewport", json!({}), true), view);
+        let committed = owner.call("viewport", args, true);
+        assert_eq!(committed["projection"], target);
+        assert_eq!(committed["view_revision"], next);
+        assert_eq!(committed["revision"], before["revision"]);
+        let shared = reader.call("viewport", json!({}), true);
+        assert_eq!(shared["audit"], committed["audit"]);
+        assert_eq!(shared["projection"], target);
+        assert_eq!(shared["view_revision"], next);
+    }
+    let view = other.call("viewport", json!({}), true);
+    let audit = view["audit"].as_array().unwrap();
+    assert_eq!(audit.len(), 3);
+    for action in audit {
+        assert_eq!(action["actor"], "stdio:owner");
+    }
+    owner.call(
+        "session_lease",
+        json!({"op":"release","lease_id":held["lease_id"],"dry_run":false}),
+        true,
+    );
+    let undone = other.call("viewport", view_args(&view, "viewport.undo", false), true);
+    assert_eq!(undone["projection"], "orthogonal");
+    assert_eq!(undone["audit"][3]["actor"], "stdio:other");
+    let after = reader.call("history_list", json!({}), true);
+    assert_map_history_unchanged(&before, &after);
+    assert_eq!(reader.call("session_info", json!({}), true)["dirty"], false);
+    assert_eq!(std::fs::read(root.join(MAP)).unwrap(), bytes);
+}
+
 #[test]
 fn document_open_round_trip_invalidates_old_revisions_and_transaction_retries() {
     let project = two_maps();

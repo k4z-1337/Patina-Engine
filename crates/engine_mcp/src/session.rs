@@ -379,6 +379,7 @@ mod document;
 mod lease;
 pub(crate) use lease::Heartbeats;
 mod project_files;
+mod viewport;
 
 pub struct Session {
     pub archive: Option<crate::progress::ArchiveSession>,
@@ -440,10 +441,13 @@ pub(crate) struct Present {
     pub(crate) grant: crate::Permissions,
 }
 
-/// What a session checks the map on disk against before saving over it.
+/// Who holds the map and its on-disk baseline. Only a standalone session
+/// owns the view. A lender must supply its own before it can be controlled.
 enum Disk {
-    /// The text this session last read or wrote there.
-    Baseline(String),
+    Baseline {
+        bytes: String,
+        viewport: Box<engine_scene::viewport::Viewport>,
+    },
     /// Another program holds the map and lends it for each batch of requests
     /// ([`crate::embed`]): its document, history, registries and disk tracker are swapped in
     /// while `lent` is true. A save goes through its tracker, as its own saves do.
@@ -576,7 +580,10 @@ impl Session {
             doc,
             registry,
             prefabs,
-            Disk::Baseline(baseline),
+            Disk::Baseline {
+                bytes: baseline,
+                viewport: Box::default(),
+            },
             writer,
             permissions,
         ))
@@ -759,7 +766,7 @@ impl Session {
     pub(crate) fn take_saved(&mut self) -> bool {
         match &mut self.disk {
             Disk::Lent { saved, .. } => std::mem::take(saved),
-            Disk::Baseline(_) => false,
+            Disk::Baseline { .. } => false,
         }
     }
 
@@ -1027,6 +1034,9 @@ impl Session {
     ) -> ToolResult {
         if name == "project_file_edit" && args.get("op").and_then(Value::as_str) == Some("open") {
             return self.open_document(args, files);
+        }
+        if name == "viewport" {
+            return self.viewport(args, files);
         }
         if let Some(files) = files {
             if name != "project_file_edit" || !matches!(self.disk, Disk::Lent { lent: false, .. }) {
@@ -1881,7 +1891,7 @@ impl Session {
             )
         };
         let changed = match &self.disk {
-            Disk::Baseline(baseline) => read_scene(&self.path).map_err(disk_error)? != *baseline,
+            Disk::Baseline { bytes, .. } => read_scene(&self.path).map_err(disk_error)? != *bytes,
             // The lender's tracker judges it when saving (below).
             Disk::Lent { .. } => false,
         };
@@ -1913,7 +1923,7 @@ impl Session {
             ));
         }
         match &mut self.disk {
-            Disk::Baseline(baseline) => {
+            Disk::Baseline { bytes, .. } => {
                 engine_scene::document::write_replacement(&self.path, |f| {
                     f.write_all(text.as_bytes())
                 })
@@ -1922,7 +1932,7 @@ impl Session {
                 // this, beside the map as opened, as Studio's does (a link's own copy, never its
                 // target's).
                 engine_scene::document::clear_map_recovery(&self.opened);
-                *baseline = text;
+                *bytes = text;
             }
             // Saved as the lender saves it, through its tracker, so the lender's next save
             // knows this one: written over the map as opened and its recovery copy cleared. A

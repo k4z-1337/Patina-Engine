@@ -8,6 +8,8 @@
 //! - `WgpuViewportRenderer` (dual-grid 4-corner Wang autotiling, external project tilesets/sprites/props
 //!   with Aseprite JSON frame-0 & slice-pivot parity, Y-sorted draw layers, and non-character missing-asset pins).
 
+#[cfg(test)]
+mod grid_tests;
 mod imported;
 mod surfaces;
 use std::collections::{HashMap, HashSet};
@@ -24,6 +26,15 @@ use wgpu::util::DeviceExt;
 
 use crate::sample::PlayerSpawn;
 use crate::state::{GridProjection, StudioState, StudioTheme, StudioTool, extract_xy};
+
+/// The clean game frame and its comment pins both use logical world pixels.
+/// Shake is already a screen-space offset, so never unproject it.
+pub(crate) fn game_frame_center(studio: &StudioState) -> Vec2 {
+    let Some(play) = &studio.pie else {
+        return studio.clamped_game_camera_center();
+    };
+    studio.camera_center() + play.camera_shake
+}
 
 /// Atlas dimensions in texels (`16` columns × `32 px` = `512 px` wide, `256 px` tall).
 pub const ATLAS_W: u32 = 512;
@@ -380,8 +391,22 @@ struct QuadInstance {
     uv_max: [f32; 2],
     tint: [f32; 4],
     // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline; [1] = rotation in
-    // radians about the quad's centre (y down), 0 for none.
+    // radians about the quad's centre (y down), 0 for none. [2] = camera-relative position for flat grid lines only.
     shape_flags: [f32; 4],
+}
+
+// Beyond the signed tile domain there is no neighbor. In particular a
+// singleton on the last row/column still contributes its own corner.
+fn wang_mask(x: i32, y: i32, painted: impl Fn(IVec2) -> bool) -> usize {
+    let right = x.checked_add(1);
+    let below = y.checked_add(1);
+    let tl = painted(IVec2::new(x, y));
+    let tr = right.is_some_and(|r| painted(IVec2::new(r, y)));
+    let bl = below.is_some_and(|b| painted(IVec2::new(x, b)));
+    let br = right
+        .zip(below)
+        .is_some_and(|(r, b)| painted(IVec2::new(r, b)));
+    (usize::from(tl) << 3) | (usize::from(tr) << 2) | (usize::from(bl) << 1) | usize::from(br)
 }
 
 const VIEWPORT_WGSL: &str = r#"
@@ -437,7 +462,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
         let k = cos(turn);
         world_pos = mid + vec2<f32>(d.x * k - d.y * s, d.x * s + d.y * k);
     }
-    let screen_px = round((world_pos - u_view.camera_center) * u_view.zoom_scale + u_view.viewport_size * 0.5);
+    let relative = select(world_pos - u_view.camera_center, world_pos, inst.shape_flags.z == 1.0);
+    let screen_px = round(relative * u_view.zoom_scale + u_view.viewport_size * 0.5);
     let ndc = vec2<f32>(
         (screen_px.x / u_view.viewport_size.x) * 2.0 - 1.0,
         1.0 - (screen_px.y / u_view.viewport_size.y) * 2.0,
@@ -1687,32 +1713,28 @@ impl WgpuViewportRenderer {
         let vp_size = Vec2::new(target.width as f32, target.height as f32);
         let ts = studio.doc.tile_size.max(1) as f32;
         let is_iso =
-            !hide_editor_chrome && studio.camera.projection == GridProjection::Isometric2to1;
+            !hide_editor_chrome && studio.camera().projection == GridProjection::Isometric2to1;
         let zoom = if hide_editor_chrome {
             1.0
         } else {
-            studio.camera.effective_px_scale().max(0.25)
+            studio.camera().effective_px_scale().max(0.25)
         };
         let active_cam_center = if hide_editor_chrome {
-            if studio.pie.is_some() {
-                studio.camera.center_world
-            } else {
-                studio.clamped_game_camera_center()
-            }
+            game_frame_center(studio)
         } else {
-            studio.camera.center_world
+            studio.camera().center_world
         };
 
-        let (min_tx, max_tx, min_ty, max_ty) = if is_iso {
+        let (view_min, view_max) = if is_iso {
             let corners = [
-                studio.camera.screen_to_world(Vec2::ZERO, vp_size, ts),
+                studio.camera().screen_to_world(Vec2::ZERO, vp_size, ts),
                 studio
-                    .camera
+                    .camera()
                     .screen_to_world(Vec2::new(vp_size.x, 0.0), vp_size, ts),
                 studio
-                    .camera
+                    .camera()
                     .screen_to_world(Vec2::new(0.0, vp_size.y), vp_size, ts),
-                studio.camera.screen_to_world(vp_size, vp_size, ts),
+                studio.camera().screen_to_world(vp_size, vp_size, ts),
             ];
             let mut min_l = corners[0];
             let mut max_l = corners[0];
@@ -1721,26 +1743,46 @@ impl WgpuViewportRenderer {
                 max_l = max_l.max(*c);
             }
             (
-                ((min_l.x / ts).floor() as i32 - 2).max(-64),
-                ((max_l.x / ts).ceil() as i32 + 2).min(64),
-                ((min_l.y / ts).floor() as i32 - 2).max(-64),
-                ((max_l.y / ts).ceil() as i32 + 2).min(64),
+                (min_l / ts)
+                    .floor()
+                    .as_ivec2()
+                    .saturating_sub(IVec2::splat(2)),
+                (max_l / ts)
+                    .ceil()
+                    .as_ivec2()
+                    .saturating_add(IVec2::splat(2)),
             )
         } else {
             let half_world = (vp_size * 0.5) / zoom + Vec2::splat(ts * 2.0);
             let world_min = active_cam_center - half_world;
             let world_max = active_cam_center + half_world;
             (
-                (world_min.x / ts).floor() as i32 - 1,
-                (world_max.x / ts).ceil() as i32 + 1,
-                (world_min.y / ts).floor() as i32 - 1,
-                (world_max.y / ts).ceil() as i32 + 1,
+                (world_min / ts)
+                    .floor()
+                    .as_ivec2()
+                    .saturating_sub(IVec2::ONE),
+                (world_max / ts)
+                    .ceil()
+                    .as_ivec2()
+                    .saturating_add(IVec2::ONE),
             )
+        };
+        // Preserve the tile art's existing iso window. Grid lines must follow
+        // the camera even when the visible cells lie outside that window.
+        let (min_tx, max_tx, min_ty, max_ty) = if is_iso {
+            (
+                view_min.x.max(-64),
+                view_max.x.min(64),
+                view_min.y.max(-64),
+                view_max.y.min(64),
+            )
+        } else {
+            (view_min.x, view_max.x, view_min.y, view_max.y)
         };
 
         let tile_box_at = |logical_min: Vec2| -> (Vec2, Vec2, f32) {
             if is_iso {
-                let top_center = studio.camera.logical_to_view(logical_min, ts);
+                let top_center = studio.camera().logical_to_view(logical_min, ts);
                 (
                     Vec2::new(top_center.x - ts * 0.5, top_center.y),
                     Vec2::new(ts, ts * 0.5),
@@ -1773,10 +1815,11 @@ impl WgpuViewportRenderer {
 
         // 2. Render visible Ground and Decor tile layers (with seamless 4-corner Wang autotiling or external 1x atlas!).
         let (map_min, map_max) = studio.painted_map_tile_bounds();
-        let wang_min_x = (min_tx - 1).max(map_min.x);
-        let wang_max_x = max_tx.min((map_max.x - 1).max(map_min.x));
-        let wang_min_y = (min_ty - 1).max(map_min.y);
-        let wang_max_y = max_ty.min((map_max.y - 1).max(map_min.y));
+        // A Wang quad samples the next row and column as well as its origin.
+        let wang_min_x = min_tx.saturating_sub(1).max(map_min.x);
+        let wang_max_x = max_tx.min(map_max.x.saturating_sub(1).max(map_min.x));
+        let wang_min_y = min_ty.saturating_sub(1).max(map_min.y);
+        let wang_max_y = max_ty.min(map_max.y.saturating_sub(1).max(map_min.y));
 
         let ground_visible = studio
             .layer_visibility
@@ -1846,11 +1889,7 @@ impl WgpuViewportRenderer {
                 if uses_studio_wang {
                     for ty in wang_min_y..=wang_max_y {
                         for tx in wang_min_x..=wang_max_x {
-                            let tl = usize::from(ground.get_tile(IVec2::new(tx, ty)) == 3);
-                            let tr = usize::from(ground.get_tile(IVec2::new(tx + 1, ty)) == 3);
-                            let bl = usize::from(ground.get_tile(IVec2::new(tx, ty + 1)) == 3);
-                            let br = usize::from(ground.get_tile(IVec2::new(tx + 1, ty + 1)) == 3);
-                            let mask = (tl << 3) | (tr << 2) | (bl << 1) | br;
+                            let mask = wang_mask(tx, ty, |cell| ground.get_tile(cell) == 3);
                             if mask == 0 {
                                 continue;
                             }
@@ -1918,11 +1957,7 @@ impl WgpuViewportRenderer {
             } else {
                 for ty in wang_min_y..=wang_max_y {
                     for tx in wang_min_x..=wang_max_x {
-                        let tl = usize::from(decor.get_tile(IVec2::new(tx, ty)) == 2);
-                        let tr = usize::from(decor.get_tile(IVec2::new(tx + 1, ty)) == 2);
-                        let bl = usize::from(decor.get_tile(IVec2::new(tx, ty + 1)) == 2);
-                        let br = usize::from(decor.get_tile(IVec2::new(tx + 1, ty + 1)) == 2);
-                        let mask = (tl << 3) | (tr << 2) | (bl << 1) | br;
+                        let mask = wang_mask(tx, ty, |cell| decor.get_tile(cell) == 2);
                         if mask == 0 {
                             continue;
                         }
@@ -1974,7 +2009,7 @@ impl WgpuViewportRenderer {
             .unwrap_or(false);
         let draw_collision = !hide_editor_chrome
             && studio.pie.is_none()
-            && (studio.camera.show_collision
+            && (studio.camera().show_collision
                 || col_layer_vis
                 || studio.active_layer == "Collision");
         if draw_collision && let Some(col_layer) = studio.doc.layer("Collision") {
@@ -2061,43 +2096,56 @@ impl WgpuViewportRenderer {
         }
 
         // 4. Crisp tile grid lines over the map bounds (Edit mode).
-        let (map_min, map_max) = studio.painted_map_tile_bounds();
-        let gmin_x = map_min.x.max(min_tx);
-        let gmax_x = (map_max.x + 1).min(max_tx);
-        let gmin_y = map_min.y.max(min_ty);
-        let gmax_y = (map_max.y + 1).min(max_ty);
-
-        if !hide_editor_chrome
-            && studio.camera.show_grid
-            && studio.pie.is_none()
-            && !is_iso
-            && gmin_x <= gmax_x
-            && gmin_y <= gmax_y
-        {
-            let line_w = (1.0 / zoom).max(0.5);
-            let grid_col = srgb_u8_to_linear([24, 52, 28, 48]);
-            for tx in gmin_x..=gmax_x {
-                let x = tx as f32 * ts;
-                self.push_solid_rect(
-                    Vec2::new(x, gmin_y as f32 * ts),
-                    Vec2::new(line_w, (gmax_y - gmin_y) as f32 * ts),
-                    grid_col,
-                );
-            }
-            for ty in gmin_y..=gmax_y {
-                let y = ty as f32 * ts;
-                self.push_solid_rect(
-                    Vec2::new(gmin_x as f32 * ts, y),
-                    Vec2::new((gmax_x - gmin_x) as f32 * ts, line_w),
-                    grid_col,
-                );
-            }
-        } else if !hide_editor_chrome && studio.camera.show_grid && studio.pie.is_none() && is_iso {
-            let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
-            for ty in map_min.y..=map_max.y {
-                for tx in map_min.x..=map_max.x {
-                    let (bmin, bsize, _) = tile_box(tx, ty);
-                    self.push_solid_rect_shaped(bmin, bsize, grid_col, 2.0);
+        if !hide_editor_chrome && studio.camera().show_grid && studio.pie.is_none() {
+            if is_iso {
+                let first = map_min.max(view_min);
+                let last = map_max.min(view_max);
+                let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
+                for ty in first.y..=last.y {
+                    for tx in first.x..=last.x {
+                        let (bmin, bsize, _) = tile_box(tx, ty);
+                        self.push_solid_rect_shaped(bmin, bsize, grid_col, 2.0);
+                    }
+                }
+            } else {
+                // At i32::MAX even a whole tile disappears if its world
+                // position is rounded to f32 before subtracting the camera.
+                // Match the flat view's three guard cells in wider arithmetic.
+                let center = active_cam_center.as_dvec2();
+                let tile = f64::from(ts);
+                let half = vp_size.as_dvec2() * 0.5 / f64::from(zoom);
+                let pad = glam::DVec2::splat(3.);
+                let first = map_min
+                    .as_i64vec2()
+                    .max((((center - half) / tile).floor() - pad).as_i64vec2());
+                let outer = map_max.as_i64vec2() + glam::I64Vec2::ONE;
+                let last = outer.min((((center + half) / tile).ceil() + pad).as_i64vec2());
+                if first.cmple(last).all() {
+                    // The intersection bounds all coordinates to i32::MIN
+                    // through i32::MAX + 1, exactly representable in f64.
+                    let span = ((last - first).as_dvec2() * tile).as_vec2();
+                    let line_w = (1.0 / zoom).max(0.5);
+                    let grid_col = srgb_u8_to_linear([24, 52, 28, 48]);
+                    let start = self.instances.len();
+                    for x in first.x..=last.x {
+                        let at = glam::I64Vec2::new(x, first.y);
+                        self.push_solid_rect(
+                            (at.as_dvec2() * tile - center).as_vec2(),
+                            Vec2::new(line_w, span.y),
+                            grid_col,
+                        );
+                    }
+                    for y in first.y..=last.y {
+                        let at = glam::I64Vec2::new(first.x, y);
+                        self.push_solid_rect(
+                            (at.as_dvec2() * tile - center).as_vec2(),
+                            Vec2::new(span.x, line_w),
+                            grid_col,
+                        );
+                    }
+                    for line in &mut self.instances[start..] {
+                        line.shape_flags[2] = 1.0;
+                    }
                 }
             }
         }
@@ -2200,7 +2248,7 @@ impl WgpuViewportRenderer {
         // as it draws sprites: a schematic, since the game has no isometric view.
         self.glow.gather(studio, &live_positions, |p| {
             if is_iso {
-                studio.camera.logical_to_view(p, ts)
+                studio.camera().logical_to_view(p, ts)
             } else {
                 p
             }
@@ -2425,7 +2473,7 @@ impl WgpuViewportRenderer {
             }
             if let Some(reference) = imported::Reference::from_components(&resolved) {
                 let view = if is_iso {
-                    studio.camera.logical_to_view(pos, ts)
+                    studio.camera().logical_to_view(pos, ts)
                 } else {
                     pos
                 };
@@ -2590,7 +2638,7 @@ impl WgpuViewportRenderer {
                         };
                         let uv = if flip { base_uv.flipped_x() } else { base_uv };
                         let draw_min = if is_iso {
-                            let view_foot = studio.camera.logical_to_view(pos, ts);
+                            let view_foot = studio.camera().logical_to_view(pos, ts);
                             Vec2::new(
                                 (view_foot.x - eff_piv.x).round(),
                                 (view_foot.y - eff_piv.y).round(),
@@ -2737,7 +2785,7 @@ impl WgpuViewportRenderer {
                     };
                     let size = Vec2::new(uv.px_size[0] as f32, uv.px_size[1] as f32);
                     let draw_min = if is_iso {
-                        let view_foot = studio.camera.logical_to_view(pos, ts);
+                        let view_foot = studio.camera().logical_to_view(pos, ts);
                         Vec2::new((view_foot.x - piv.x).round(), (view_foot.y - piv.y).round())
                     } else {
                         Vec2::new((pos.x - piv.x).round(), (pos.y - piv.y).round())
@@ -2828,7 +2876,7 @@ impl WgpuViewportRenderer {
 
             let foot_center = if is_iso {
                 studio
-                    .camera
+                    .camera()
                     .logical_to_view(pos + Vec2::splat(ts * 0.5), ts)
             } else {
                 Vec2::new(pos.x + ts * 0.5, pos.y + ts)
@@ -2888,7 +2936,9 @@ impl WgpuViewportRenderer {
         // Temporary preview explorer spawned when an empty template has no `PlayerSpawn` entity yet.
         for p in extra_pie_actors {
             let foot_center = if is_iso {
-                studio.camera.logical_to_view(p + Vec2::splat(ts * 0.5), ts)
+                studio
+                    .camera()
+                    .logical_to_view(p + Vec2::splat(ts * 0.5), ts)
             } else {
                 Vec2::new(p.x + ts * 0.5, p.y + ts)
             };
@@ -2954,7 +3004,7 @@ impl WgpuViewportRenderer {
                     _ => engine_core::RenderLayer::OVERHEAD.0,
                 };
                 let y = if is_iso {
-                    studio.camera.logical_to_view(d.foot_pos, ts).y
+                    studio.camera().logical_to_view(d.foot_pos, ts).y
                 } else {
                     d.foot_pos.y
                 };
@@ -3001,7 +3051,7 @@ impl WgpuViewportRenderer {
                         && d.scene_id == studio.selected_entity
                     {
                         let gizmo_foot = if is_iso {
-                            studio.camera.logical_to_view(d.foot_pos, ts)
+                            studio.camera().logical_to_view(d.foot_pos, ts)
                         } else {
                             d.foot_pos
                         };
@@ -3057,7 +3107,7 @@ impl WgpuViewportRenderer {
                     missing_warning,
                 } => {
                     let p_view = if is_iso {
-                        studio.camera.logical_to_view(d.foot_pos, ts)
+                        studio.camera().logical_to_view(d.foot_pos, ts)
                     } else {
                         d.foot_pos
                     };
@@ -3093,7 +3143,7 @@ impl WgpuViewportRenderer {
         for (id, pos, cfg) in &particle_previews {
             for p in cfg.sample_preview_particles(*pos, particle_secs, 48) {
                 let center = if is_iso {
-                    studio.camera.logical_to_view(p.center_plane, ts)
+                    studio.camera().logical_to_view(p.center_plane, ts)
                 } else {
                     p.center_plane
                 };
@@ -3115,7 +3165,7 @@ impl WgpuViewportRenderer {
                     pos.y + cfg.offset[1] - cfg.height_offset,
                 );
                 let center = if is_iso {
-                    studio.camera.logical_to_view(origin_plane, ts)
+                    studio.camera().logical_to_view(origin_plane, ts)
                 } else {
                     origin_plane
                 };
@@ -3137,7 +3187,7 @@ impl WgpuViewportRenderer {
                 }
                 let origin_plane = Vec2::new(pos.x, pos.y - cfg.height_offset);
                 let center = if is_iso {
-                    studio.camera.logical_to_view(origin_plane, ts)
+                    studio.camera().logical_to_view(origin_plane, ts)
                 } else {
                     origin_plane
                 };
@@ -3283,7 +3333,10 @@ impl WgpuViewportRenderer {
         }
 
         // 7. 640×360 game camera frame guide centered on `PlayerSpawn` clamped to map bounds (`#39` item 2.1).
-        if !hide_editor_chrome && studio.pie.is_none() && studio.camera.show_camera_frame && !is_iso
+        if !hide_editor_chrome
+            && studio.pie.is_none()
+            && studio.camera().show_camera_frame
+            && !is_iso
         {
             let cam_center = studio.clamped_game_camera_center();
             let cam_half = Vec2::new(320.0, 180.0);
@@ -3422,7 +3475,7 @@ impl WgpuViewportRenderer {
         );
         let sh_anchor = Vec2::new(pos.x, pos.y - 1.0);
         let sh_min = if is_iso {
-            let vf = studio.camera.logical_to_view(sh_anchor, ts);
+            let vf = studio.camera().logical_to_view(sh_anchor, ts);
             Vec2::new((vf.x - sh_piv.x).round(), (vf.y - sh_piv.y).round())
         } else {
             Vec2::new(
@@ -3955,7 +4008,7 @@ mod glow_tests {
             let tex = renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
             let px = engine_render::read_texture_rgba8(&gpu, &tex).unwrap();
             let cam = if studio.pie.is_some() {
-                studio.camera.center_world
+                studio.camera().center_world
             } else {
                 studio.clamped_game_camera_center()
             };
@@ -4035,9 +4088,11 @@ mod glow_tests {
             layer.chunks.clear();
         }
         let ts = f32::from(u16::try_from(studio.doc.tile_size.max(1)).unwrap());
-        studio.camera.projection = GridProjection::Isometric2to1;
-        studio.camera.zoom_index = 1;
-        studio.camera.pixels_per_point = 1.0;
+        studio
+            .set_projection(GridProjection::Isometric2to1)
+            .unwrap();
+        *studio.camera_zoom_index_mut() = 1;
+        studio.set_pixels_per_point(1.0);
         let o = studio.clamped_game_camera_center().round();
         // The flat test's lights: a blue point light, a torch aimed along +X, a lamp aimed down.
         let lights = [
@@ -4063,8 +4118,8 @@ mod glow_tests {
             ),
         ];
         let torch = lights[1];
-        studio.camera.center_world = studio.camera.logical_to_view(o, ts).round();
-        let zoom = studio.camera.effective_px_scale();
+        studio.set_camera_center(o).unwrap();
+        let zoom = studio.camera().effective_px_scale();
         assert!((zoom - 1.0).abs() < f32::EPSILON);
 
         let shot = |renderer: &mut WgpuViewportRenderer, studio: &StudioState| -> Vec<u8> {
@@ -4094,7 +4149,7 @@ mod glow_tests {
                         extract_xy(&r.components) + if *id == torch { shift } else { Vec2::ZERO };
                     // Projected centres can fall on half texels; `LightInstance::new` snaps
                     // them to whole texels, as sprite origins are.
-                    let at = (studio.camera.logical_to_view(at, ts) + Vec2::splat(0.5)).floor();
+                    let at = (studio.camera().logical_to_view(at, ts) + Vec2::splat(0.5)).floor();
                     r.components.get("engine.point_light2d").map_or_else(
                         || {
                             ExtractedLight::spot(
@@ -4130,8 +4185,8 @@ mod glow_tests {
                 let v = c.components.values_mut().find(|v| v.get("color").is_some());
                 v.unwrap()["color"] = colour;
             }
-            let cam = studio.camera.center_world;
-            let torch_at = studio.camera.world_to_screen(
+            let cam = studio.camera().center_world;
+            let torch_at = studio.camera().world_to_screen(
                 extract_xy(&studio.doc.entities[&torch].components) + shift,
                 Vec2::new(640.0, 360.0),
                 ts,
@@ -4176,7 +4231,7 @@ mod glow_tests {
                 }
             }
             // The blue point light centres on its projected position, not its flat one.
-            let point_at = studio.camera.world_to_screen(
+            let point_at = studio.camera().world_to_screen(
                 extract_xy(&studio.doc.entities[&lights[0]].components),
                 Vec2::new(640.0, 360.0),
                 ts,
@@ -4193,7 +4248,7 @@ mod glow_tests {
         };
         check(&mut renderer, &mut studio, Vec2::ZERO, "iso edit");
         studio.start_play().unwrap();
-        studio.camera.center_world = studio.camera.logical_to_view(o, ts).round();
+        studio.set_camera_center(o).unwrap();
         check(&mut renderer, &mut studio, Vec2::ZERO, "iso play");
         // In Play the glow follows the light where the running game moves it.
         let pie = studio.pie.as_mut().unwrap();

@@ -384,6 +384,8 @@ mod shared_session;
 mod studio_hosts;
 #[path = "cases/studio_session.rs"]
 mod studio_session;
+#[path = "cases/studio_viewport.rs"]
+mod studio_viewport;
 #[path = "cases/tween_stdio.rs"]
 mod tween_stdio;
 
@@ -572,3 +574,6 @@ mod scene_spelling;
 
 #[path = "cases/document_history.rs"]
 mod document_history;
+
+#[path = "cases/viewport.rs"]
+mod viewport;

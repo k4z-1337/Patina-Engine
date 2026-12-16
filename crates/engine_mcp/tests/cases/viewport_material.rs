@@ -159,7 +159,7 @@ fn studios_viewport_draws_a_signposts_surface_material_as_the_game_does() {
     check(&edit, "edit");
 
     studio.start_play().unwrap();
-    studio.camera.center_world = centre;
+    studio.set_camera_center(centre).unwrap();
     let play = studio_frame(&studio, &mut renderer).unwrap();
     check(&play, "Play");
     studio.stop_play();

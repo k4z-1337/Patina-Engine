@@ -930,6 +930,13 @@ impl LentFiles for SharedMap<'_> {
             .any(|tab| tab.undo.origin() == self.origin && tab.dirty())
     }
 
+    fn viewport(
+        &mut self,
+        edit: Option<engine_mcp::embed::ViewEdit<'_>>,
+    ) -> Result<engine_mcp::embed::LentView<'_>, engine_scene::viewport::ViewError> {
+        self.studio.lend_view(self.origin, edit)
+    }
+
     fn history(&self) -> &UndoStack {
         self.studio.history_of(self.origin)
     }

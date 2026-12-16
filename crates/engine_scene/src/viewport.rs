@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::any::Any;
 
 const HISTORY_LIMIT: usize = 4096;
-const MAX_OPS: usize = 16;
+/// Maximum operations in a projection edit, also published by the registry.
+pub const MAX_OPS: u32 = 16;
 const MAX_ACTOR_BYTES: usize = 256;
 
 /// The two projections of a 2D editor grid.
@@ -250,10 +251,11 @@ impl Viewport {
             });
         }
         let mut result = self.status(logical_center)?;
+        let within_limit = u32::try_from(ops.len()).is_ok_and(|n| n <= MAX_OPS);
         let action = match ops {
             [op @ (ViewportOp::Undo {} | ViewportOp::Redo {})] => *op,
             [.., last]
-                if ops.len() <= MAX_OPS
+                if within_limit
                     && ops
                         .iter()
                         .all(|op| matches!(op, ViewportOp::SetProjection { .. })) =>
@@ -267,7 +269,7 @@ impl Viewport {
                     expected: "1 to 16 sets or one undo or redo".into(),
                     got: if ops.is_empty() {
                         "empty batch"
-                    } else if ops.len() > MAX_OPS {
+                    } else if !within_limit {
                         "too many operations"
                     } else {
                         "mixed history operations"

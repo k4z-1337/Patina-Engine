@@ -172,6 +172,45 @@ fn commands_have_a_closed_explicit_spelling() {
 }
 
 #[test]
+fn viewport_ops_schema_matches_the_typed_commands() {
+    let schema = ComponentRegistry::viewport_ops_schema();
+    assert_eq!(schema["type"], "array");
+    assert_eq!(schema["minItems"], 1);
+    assert_eq!(schema["maxItems"], 16);
+    let variants = schema["items"]["oneOf"].as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    let (set, history) = (&variants[0], &variants[1]);
+    for (variant, fields) in [(set, &["op", "projection"][..]), (history, &["op"])] {
+        assert_eq!(variant["type"], "object");
+        assert_eq!(variant["additionalProperties"], false);
+        assert_eq!(
+            variant["properties"].as_object().unwrap().len(),
+            fields.len()
+        );
+        assert_eq!(variant["required"], serde_json::json!(fields));
+    }
+    let projections = set["properties"]["projection"]["enum"].as_array().unwrap();
+    let history_ids = history["properties"]["op"]["enum"].as_array().unwrap();
+    assert_eq!(projections.len(), 2);
+    assert_eq!(history_ids.len(), 2);
+    for command in [FLAT, ISO, Undo {}, Redo {}] {
+        let wire = serde_json::to_value(command).unwrap();
+        assert_eq!(command.tier(), engine_scene::tier::Tier::Write);
+        assert_eq!(
+            engine_scene::tier::of_change(wire["op"].as_str().unwrap()),
+            command.tier()
+        );
+        match command {
+            SetProjection { .. } => {
+                assert_eq!(wire["op"], set["properties"]["op"]["const"]);
+                assert!(projections.contains(&wire["projection"]));
+            }
+            Undo {} | Redo {} => assert!(history_ids.contains(&wire["op"])),
+        }
+    }
+}
+
+#[test]
 fn view_edits_never_dirty_the_map_or_consume_scene_history_numbers() {
     // Only this test in this integration binary touches the scene history.
     let registry = ComponentRegistry::new();

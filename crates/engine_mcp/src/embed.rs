@@ -92,8 +92,57 @@ pub struct OpenedMap {
     pub dirty: bool,
 }
 
-/// What a program lends, between lends of its map, for an agent's file action.
+/// Validated arguments supplied by the session. The owner provides the center.
+pub struct ViewEdit<'a> {
+    pub ops: &'a [engine_scene::viewport::ViewportOp],
+    pub expected_revision: u64,
+    pub dry_run: bool,
+    pub actor: &'a str,
+}
+
+impl<'a> ViewEdit<'a> {
+    pub fn request(self, logical_center: glam::Vec2) -> engine_scene::viewport::ViewRequest<'a> {
+        engine_scene::viewport::ViewRequest {
+            ops: self.ops,
+            expected_revision: self.expected_revision,
+            actor: self.actor,
+            dry_run: self.dry_run,
+            logical_center,
+        }
+    }
+}
+
+/// The held map's own history and the result of a read, preview or commit.
+/// Only the projected status is hypothetical in a preview.
+pub struct LentView<'a> {
+    pub history: &'a engine_scene::viewport::Viewport,
+    pub status: engine_scene::viewport::ViewStatus,
+    pub logical_center: glam::Vec2,
+    /// Actual camera center including shake, even while previewing a different projection.
+    pub display_center: glam::Vec2,
+    pub shake: glam::Vec2,
+    pub zoom: f32,
+    pub scale: f32,
+    pub playing: bool,
+}
+
+/// Project and view access between lends of the hosted map.
 pub trait LentFiles {
+    /// Read or edit the hosted map's own transient view between map lends.
+    /// A bare lender has no display and must never get a substitute view.
+    fn viewport(
+        &mut self,
+        _edit: Option<ViewEdit<'_>>,
+    ) -> Result<LentView<'_>, engine_scene::viewport::ViewError> {
+        Err(engine_scene::viewport::ViewError {
+            code: "viewport_unavailable",
+            path: "viewport",
+            expected: "a hosted viewport".into(),
+            got: "map only".into(),
+            hint: "Use Studio or a standalone session for projection commands.",
+        })
+    }
+
     /// Return the original absolute spelling of a held target, including aliases.
     fn held_map(&self, _path: &Path) -> Option<std::path::PathBuf> {
         None
@@ -413,6 +462,9 @@ impl EmbeddedHost {
                         report.moved_to = Some(moved);
                     }
                 }
+                LenderCall::Viewport => {
+                    self.hub.handle_with(event, &mut self.host, Some(lender));
+                }
                 LenderCall::SessionInfo => {
                     let dirty = lender.has_map_drafts();
                     with_lent(&mut self.host, &mut lender.lend(), |host| {
@@ -555,6 +607,7 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
 enum LenderCall {
     FileEdit { opening: bool },
     SessionInfo,
+    Viewport,
     UnsavedDrafts,
 }
 
@@ -572,6 +625,7 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
             opening: request["params"]["arguments"]["op"] == "open",
         }),
         "session_info" => Some(LenderCall::SessionInfo),
+        "viewport" => Some(LenderCall::Viewport),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
         _ => None,
     }
@@ -716,6 +770,50 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn viewport_commit_checks_expiry_without_consuming_a_revision_on_refusal() {
+        let dir = project();
+        let mut s = Session::open(
+            dir.path(),
+            Path::new("scenes/a.scene.json"),
+            Permissions {
+                write: true,
+                execute: false,
+            },
+            ComponentRegistry::with_engine_defaults(),
+        )
+        .unwrap();
+        let start = Instant::now();
+        s.set_lease_time(start);
+        s.set_connection(Some((1, &Arc::default())));
+        s.set_actor("stdio:first");
+        s.lease_command(json!({"op":"acquire","dry_run":false}))
+            .unwrap();
+        s.set_connection(None);
+        s.set_connection(Some((2, &Arc::default())));
+        s.set_actor("stdio:second");
+        let edit = json!({"expected_revision":"0","expected_view_revision":"0","dry_run":false,
+            "ops":[{"op":"viewport.set_projection","projection":"isometric_2_to_1"}]});
+        let apply = |s: &mut Session| {
+            s.call_with(
+                "viewport",
+                crate::schema::Access::PreviewOrWrite,
+                edit.clone(),
+                None,
+            )
+        };
+        assert_eq!(apply(&mut s).unwrap_err()["code"], "lease_held");
+        s.set_lease_time(start + Duration::from_secs(31));
+        let view = apply(&mut s).unwrap();
+        assert_eq!(view["revision"], "0");
+        assert_eq!(view["view_revision"], "1");
+        assert_eq!(view["audit"][0]["actor"], "stdio:second");
+        let audit = s.take_audit();
+        assert_eq!(audit[1]["command"], "session.lease.expired");
+        assert_eq!(audit[2]["view_revision"], "1");
+        assert_eq!(audit.len(), 3);
     }
 
     #[test]

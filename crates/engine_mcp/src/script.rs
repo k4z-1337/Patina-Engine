@@ -289,7 +289,7 @@ pub fn tools() -> Vec<Tool> {
     let n = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
     vec![Tool {
         name: "script_edit",
-        description: "Edit, undo, save or reload a script read with script_read, as Studio's Script view does.",
+        description: "Edit or save script.",
         access: Access::PreviewOrWrite,
         input: json!({"type":"object","properties":{
             "path":{"type":"string"},

@@ -1004,7 +1004,7 @@ fn t53_camera_clamp_missing_asset_diagnostics_and_starter_provenance() {
 
     // Fit-to-map on a 1440x900 viewport central stage (`1116 x 706`) picks crisp 100% (`zoom_index == 1`), NEVER 50%!
     studio.fit_camera_to_map(Vec2::new(1116.0, 706.0));
-    assert_eq!(studio.camera.zoom_index, 1);
+    assert_eq!(studio.camera().zoom_index, 1);
 
     // Missing `nonexistent_prop_xyz.png` MUST surface in `studio.problems` (`#40` item 1)!
     assert!(

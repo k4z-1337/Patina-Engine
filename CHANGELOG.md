@@ -25,6 +25,12 @@ All notable changes to the engine repository are documented in this file.
 - Rust callers matching `SceneSdkError` with the `project-files` feature should handle `FileHasUnsavedEdits { path, kind }`. MCP reports `file_has_unsaved_edits` for this refusal.
 - Rust hosts matching `FileUndoRecord::Trashed` should include the new `script` field or use `..`. Hosts with script drafts can implement `ProjectFileHost::script_drafts` to retain them. Text-only hosts keep the existing `script_source` and `restored` callbacks. The `engine_script::drafts::ScriptOnDisk` import still works.
 
+### Studio camera access
+
+- Replace reads of `studio.camera` with `studio.camera()`. The returned reference is read-only. Clone it for detached calculations. Replace assignments to the projected center with `studio.set_camera_center(logical_pixels)?`. Read the unshaken point with `studio.camera_center()`.
+- Use `studio.set_projection(target)?` or `studio.apply_viewport(ops, studio.view_revision(), dry_run)?`. A whole camera can no longer replace the active view. Each map owns its projection history. The existing `engine_editor::GridProjection` import now names the shared scene type. No map file conversion is needed.
+- Hosts constructing `engine_mcp::embed::LentView` supply the actual camera center including shake in `display_center`. A preview returns the proposed center in `status` and keeps the live display unchanged.
+
 ### Studio animator drafts
 
 - Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.

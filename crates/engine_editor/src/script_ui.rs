@@ -1155,9 +1155,7 @@ fn draw_script_outline_tab(ui: &mut Ui, studio: &mut StudioState, atlas_tex_id: 
                                 && let Ok(res) =
                                     rec.resolve_components(&studio.registry, &studio.prefabs)
                             {
-                                let ts = studio.doc.tile_size.max(1) as f32;
-                                studio.camera.center_world =
-                                    studio.camera.logical_to_view(extract_xy(&res), ts);
+                                studio.focus_camera(extract_xy(&res));
                             }
                         }
                         studio.scripts.surface = WorkspaceSurface::Map;

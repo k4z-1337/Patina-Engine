@@ -6,7 +6,7 @@ use crate::{
 use engine_core::{Transform, ViewportConfig, jobs::JobCancelToken};
 use engine_debug::{
     BuildProvenanceV1, CameraSnapshotV1, CommentJsonV1, HAssumptionSource, PinCategory, PinKind,
-    PinSpace, ResolvedPin2d, RgbaImage, SystemClipboard,
+    PinSpace, ResolvedPin2d, RgbaImage,
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, write_studio_pin_bundle},
@@ -223,7 +223,8 @@ impl StudioComments {
         }
         let xy = Self::point(studio)?;
         let size = UVec2::new(frame.width, frame.height);
-        let px = (xy - studio.camera.center_world + size.as_vec2() * 0.5).round();
+        let center = crate::viewport_gpu::game_frame_center(studio);
+        let px = (xy - center + size.as_vec2() * 0.5).round();
         if px.min_element() < 0. || px.cmpge(size.as_vec2()).any() {
             return Err("The selected object is outside the captured game frame. Frame the object and retry.".into());
         }
@@ -266,7 +267,7 @@ impl StudioComments {
                 paused_at_fixed_tick: play.tick,
                 resolved_pin: &resolved,
                 camera: CameraSnapshotV1 {
-                    position: studio.camera.center_world.to_array(),
+                    position: center.to_array(),
                     zoom: 1,
                     zoom_steps: 0,
                     viewport_logical_size: size.to_array(),
@@ -278,7 +279,10 @@ impl StudioComments {
                 category: self.category,
                 note: &self.note,
                 clean_frame: frame,
-                clipboard: &SystemClipboard,
+                #[cfg(not(test))]
+                clipboard: &engine_debug::SystemClipboard,
+                #[cfg(test)]
+                clipboard: &engine_debug::MemoryClipboard::new(),
             },
             StudioSceneRef {
                 map: studio.current_map_path(),
@@ -318,9 +322,9 @@ impl StudioComments {
             studio.select_entity(Some(id), false);
         }
         if let Some(xy) = comment.pin.plane_xy {
-            studio.camera.center_world = studio
-                .camera
-                .logical_to_view(Vec2::from_array(xy), studio.doc.tile_size as f32);
+            studio
+                .set_camera_center(Vec2::from_array(xy))
+                .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -392,7 +396,7 @@ impl StudioComments {
                 if ui.button("Frame target").clicked()
                     && let Ok(xy) = Self::point(studio)
                 {
-                    studio.camera.center_world = xy;
+                    studio.focus_camera(xy);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -509,6 +513,9 @@ fn export(entry: &Entry) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod coordinates;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -614,7 +621,9 @@ mod tests {
         dock.advance(&mut studio, 1., Vec2::Y, true);
         assert_eq!(dock.play.as_ref().unwrap().tick, 61);
         let id = studio.selected_entity.unwrap();
-        studio.camera.center_world = StudioComments::point(&studio).unwrap();
+        studio
+            .set_camera_center(StudioComments::point(&studio).unwrap())
+            .unwrap();
         dock.note = "Crossing the east threshold".into();
         let clean = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
         dock.save(&studio, &clean).unwrap();
@@ -665,7 +674,9 @@ mod tests {
             .unwrap();
         dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
         dock.toggle(&mut studio);
-        studio.camera.center_world = StudioComments::point(&studio).unwrap();
+        studio
+            .set_camera_center(StudioComments::point(&studio).unwrap())
+            .unwrap();
         dock.note = "After a temporary preview edit".into();
         dock.save(&studio, &clean).unwrap();
         let edited = &dock.entries[0];

@@ -1381,8 +1381,16 @@ mod tests {
         let acquire = json!({"op":"acquire","dry_run":false});
         send(&mut stream, 2, "session_lease", acquire.clone());
         send(&mut stream, 3, "project_upgrade", json!({}));
-        // All three frames must already have been read before the switch.
-        let events = [next_event(&hub), next_event(&hub), next_event(&hub)];
+        send(&mut stream, 4, "viewport", json!({}));
+        send(
+            &mut stream,
+            5,
+            "viewport",
+            json!({"expected_revision":"0","expected_view_revision":"0","dry_run":false,
+                "ops":[{"op":"viewport.set_projection","projection":"isometric_2_to_1"}]}),
+        );
+        // All five frames must already have been read before the switch.
+        let events: [_; 5] = std::array::from_fn(|_| next_event(&hub));
         for event in events {
             hub.handle(event, &mut host);
         }
@@ -1392,7 +1400,7 @@ mod tests {
             "{opened}"
         );
         assert!(old.upgrade().is_none());
-        for id in [2, 3] {
+        for id in 2..=5 {
             let rejected = reply(&mut stream, id);
             assert_eq!(rejected["isError"], true);
             assert_eq!(
@@ -1401,10 +1409,22 @@ mod tests {
             );
         }
         assert!(host.session_mut().unwrap().lease_info().is_null());
-        send(&mut stream, 4, "session_lease", acquire);
+        send(&mut stream, 6, "viewport", json!({}));
+        hub.handle(next_event(&hub), &mut host);
+        let view = reply(&mut stream, 6);
+        assert_eq!(
+            view["structuredContent"]["projection"], "orthogonal",
+            "{view}"
+        );
+        assert_eq!(view["structuredContent"]["view_revision"], "0");
+        assert_eq!(
+            view["structuredContent"]["revision"],
+            opened["structuredContent"]["revision"]
+        );
+        send(&mut stream, 7, "session_lease", acquire);
         hub.handle(next_event(&hub), &mut host);
         assert_eq!(
-            reply(&mut stream, 4)["structuredContent"]["lease"]["path"],
+            reply(&mut stream, 7)["structuredContent"]["lease"]["path"],
             "scenes/b.scene.json"
         );
         hub.close();

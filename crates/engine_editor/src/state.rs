@@ -214,14 +214,9 @@ pub enum StudioModal {
     ControlsHelp,
 }
 
-/// Tilemap & world projection mode (`Orthogonal` top-down 2D/2.5D vs `Isometric2to1` 2:1 diamond).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GridProjection {
-    /// Classic orthogonal top-down / 2.5D grid.
-    Orthogonal,
-    /// Classic 2:1 pixel-art diamond isometric projection (`iso_x = (gx - gy) * ts/2`, `iso_y = (gx + gy) * ts/4`).
-    Isometric2to1,
-}
+mod camera;
+use camera::MapView;
+pub use engine_scene::viewport::GridProjection;
 
 /// Viewport 2D camera with integer zoom steps, HiDPI whole-pixel scaling, projection mode, and overlay toggles.
 #[derive(Debug, Clone)]
@@ -411,8 +406,10 @@ pub struct LivePieRuntime {
     pub player_entity: Entity,
     /// Per-NPC patrol origin & current direction (`+1.0` or `-1.0`).
     npc_patrols: HashMap<Entity, NpcPatrolState>,
-    /// Authoring camera center saved at Play start and restored on Stop.
+    /// Projected camera center at Play start. Stop projects the saved logical
+    /// center into the current view, which may use a different projection.
     pub saved_camera_center: Vec2,
+    saved_logical_center: Vec2,
     /// Authoring selection saved at Play start and restored on Stop.
     pub saved_selection: Option<SceneEntityId>,
     /// Authoring tool saved at Play start and restored on Stop (`T-28`).
@@ -950,7 +947,7 @@ pub(crate) struct MapTabState {
     pub(crate) play_pair: engine_scene::net::pair::PlayPair,
     #[cfg(not(target_family = "wasm"))]
     animator_drafts: crate::animator_drafts::AnimatorDrafts,
-    camera: ViewportCamera,
+    view: MapView,
     selected_entity: Option<SceneEntityId>,
     secondary_selection: BTreeSet<SceneEntityId>,
     cursor_tile: IVec2,
@@ -996,7 +993,7 @@ impl MapTabState {
             undo: studio_history(true),
             play_pair: Default::default(),
             animator_drafts: Default::default(),
-            camera: ViewportCamera::default(),
+            view: MapView::default(),
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
             autosave_timer_secs: 0.0,
@@ -1014,7 +1011,7 @@ impl MapTabState {
         swap(&mut self.play_pair, &mut active.play_pair);
         #[cfg(not(target_family = "wasm"))]
         swap(&mut self.animator_drafts, &mut active.animator_drafts);
-        swap(&mut self.camera, &mut active.camera);
+        swap(&mut self.view, &mut active.view);
         swap(&mut self.selected_entity, &mut active.selected_entity);
         swap(
             &mut self.secondary_selection,
@@ -1132,7 +1129,7 @@ pub struct StudioState {
     /// Active Studio colour theme.
     pub theme: StudioTheme,
     /// 2D viewport camera state.
-    pub camera: ViewportCamera,
+    view: MapView,
     /// Fit map bounds into the viewport automatically once the first desktop frame measures panel size.
     pub pending_fit_to_map: bool,
     /// Request restoring keyboard focus to the pre-Play widget on the frame after `Stop`.
@@ -1272,8 +1269,13 @@ pub struct BehaviorCard {
 pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
 
 impl StudioState {
-    // The scene-local entity IDs of an unrelated map must not inherit these drafts.
+    // A replacement map starts with a fresh view as well as a fresh document.
     fn reset_map_history(&mut self, saved: bool) {
+        self.reset_document_history(saved);
+        self.view.reset();
+    }
+
+    fn reset_document_history(&mut self, saved: bool) {
         self.undo = studio_history(saved);
         #[cfg(not(target_family = "wasm"))]
         {
@@ -1343,7 +1345,7 @@ impl StudioState {
             simple_tab: SimpleTab::Tiles,
             bottom_tab: BottomTab::TilePalette,
             theme: StudioTheme::PatinaDark,
-            camera: ViewportCamera::default(),
+            view: MapView::default(),
             pending_fit_to_map: true,
             restore_focus_after_stop: false,
             #[cfg(not(target_family = "wasm"))]
@@ -1767,7 +1769,6 @@ impl StudioState {
         self.reset_map_history(false); // Imported scene starts unsaved until written to `*.scene.json`.
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         self.modal = None;
         self.last_error_banner = None;
@@ -1813,7 +1814,6 @@ impl StudioState {
         self.reset_map_history(false);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         self.retarget_map_tab(&old_path);
         self.modal = None;
@@ -2182,10 +2182,10 @@ impl StudioState {
             self.cursor_tile.x as f32 * ts,
             self.cursor_tile.y as f32 * ts,
         );
-        let view_pos = self.camera.logical_to_view(logical, ts);
-        let diff = view_pos - self.camera.center_world;
+        let view_pos = self.view.camera.logical_to_view(logical, ts);
+        let diff = view_pos - self.view.camera.center_world;
         if diff.x.abs() > ts * 8.0 || diff.y.abs() > ts * 4.5 {
-            self.camera.center_world = view_pos;
+            self.focus_camera(logical);
         }
     }
 
@@ -2233,7 +2233,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().nth(1).copied();
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2289,7 +2288,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(steward_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2362,7 +2360,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(anchor_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2435,7 +2432,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(clerk_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2509,7 +2505,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(gate_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2582,7 +2577,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2612,7 +2606,7 @@ impl StudioState {
         self.open_digest_template_scene();
         self.secondary_selection.clear();
         self.selected_entity = None;
-        self.camera.show_grid = false;
+        self.view.camera.show_grid = false;
         self.digest_banner_preview = true;
     }
 
@@ -2664,7 +2658,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(board_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2737,7 +2730,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = Some(ring_id);
-        self.camera.center_world = Vec2::ZERO;
         self.pending_fit_to_map = true;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
@@ -2801,7 +2793,6 @@ impl StudioState {
         self.reset_map_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self.doc.entities.keys().next().copied();
-        self.camera.center_world = Vec2::ZERO;
         #[cfg(not(target_family = "wasm"))]
         self.retarget_map_tab(&old_path);
         self.modal = None;
@@ -2997,7 +2988,7 @@ impl StudioState {
         let map_center = (min_w + max_w) * 0.5;
 
         let map_size = (max_w - min_w).max(Vec2::splat(ts * 4.0));
-        let projected_size = match self.camera.projection {
+        let projected_size = match self.view.camera.projection {
             GridProjection::Orthogonal => map_size,
             GridProjection::Isometric2to1 => Vec2::new(
                 (map_size.x + map_size.y) * 0.5,
@@ -3015,12 +3006,12 @@ impl StudioState {
             }
         }
         if let Some(idx) = best_fit_idx {
-            self.camera.zoom_index = idx;
-            self.camera.center_world = self.camera.logical_to_view(map_center, ts);
+            self.view.camera.zoom_index = idx;
+            self.focus_camera(map_center);
         } else {
-            self.camera.zoom_index = 1; // Crisp 100% 1:1 pixel zoom centered on clamped PlayerSpawn!
+            self.view.camera.zoom_index = 1; // Crisp 100% 1:1 pixel zoom centered on clamped PlayerSpawn!
             let spawn_cam = self.clamped_game_camera_center();
-            self.camera.center_world = self.camera.logical_to_view(spawn_cam, ts);
+            self.focus_camera(spawn_cam);
         }
         self.pending_fit_to_map = false;
     }
@@ -4446,8 +4437,7 @@ impl StudioState {
             self.secondary_selection.clear();
             self.selected_entity = Some(id);
             if let Ok(resolved) = rec.resolve_components(&self.registry, &self.prefabs) {
-                let ts = self.doc.tile_size.max(1) as f32;
-                self.camera.center_world = self.camera.logical_to_view(extract_xy(&resolved), ts);
+                self.focus_camera(extract_xy(&resolved));
             }
             self.simple_tab = SimpleTab::Inspector;
         }
@@ -4579,7 +4569,8 @@ impl StudioState {
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
         let fork_us = session.fork_duration_us;
 
-        let saved_camera_center = self.camera.center_world;
+        let saved_camera_center = self.view.camera.center_world;
+        let saved_logical_center = self.camera_center();
         let saved_selection = self.selected_entity;
         let saved_tool = self.active_tool;
         let saved_simple_tab = self.simple_tab;
@@ -4636,7 +4627,7 @@ impl StudioState {
                     pos + Vec2::new(ts * 0.5, ts)
                 };
                 let clamped = self.clamp_camera_to_map_bounds(foot);
-                self.camera.center_world = self.camera.logical_to_view(clamped, ts);
+                self.focus_camera(clamped);
                 e
             }
             None => {
@@ -4646,7 +4637,7 @@ impl StudioState {
                     PlayerSpawn::default(),
                 ));
                 let clamped = self.clamp_camera_to_map_bounds(Vec2::ZERO);
-                self.camera.center_world = self.camera.logical_to_view(clamped, ts);
+                self.focus_camera(clamped);
                 e
             }
         };
@@ -4802,6 +4793,7 @@ impl StudioState {
             player_entity,
             npc_patrols,
             saved_camera_center,
+            saved_logical_center,
             saved_selection,
             saved_tool,
             saved_simple_tab,
@@ -5194,12 +5186,8 @@ impl StudioState {
             Vec2::new(320.0, 180.0),
         );
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
-        let target_view = self.camera.logical_to_view(clamped, ts);
-        // The script shake is taken off before the follow and added back after this step's
-        // script ticks, so the follow never sees it.
-        self.camera.center_world =
-            (self.camera.center_world - pie.camera_shake).lerp(target_view, follow_alpha);
-        pie.camera_shake = Vec2::ZERO;
+        // Follow the unshaken logical point, regardless of the current projection.
+        let follow = self.view.logical.lerp(clamped, follow_alpha);
 
         // 3. Advance deterministic 20 Hz (`0.05 s`) fixed ticks on `script_runtime` so `after N ticks emit` timers fire!
         pie.fixed_tick_accum += dt;
@@ -5221,7 +5209,9 @@ impl StudioState {
         }
         // The shake after the last script tick, as the exported game shows it.
         pie.camera_shake = pie.scene_camera.shown();
-        self.camera.center_world += pie.camera_shake;
+        if let Err(error) = self.view.focus(follow, pie.camera_shake) {
+            self.last_error_banner = Some(error.to_string());
+        }
 
         // 4. Check proximity to scripted objects, NPCs, and Signposts for live speech bubble!
         let mut nearest_scripted: Option<(f32, SceneEntityId, String)> = None;
@@ -5930,13 +5920,13 @@ end
     }
 
     /// Stops Play-In-Editor (`Esc` / `Stop`), discarding all temporary runtime state and
-    /// restoring `self.doc`, `self.camera.center_world`, `self.selected_entity`, `self.active_tool`,
+    /// restoring `self.doc`, the saved logical camera center, `self.selected_entity`, `self.active_tool`,
     /// `self.simple_tab`, and keyboard focus intact (`T-28`).
     pub fn stop_play(&mut self) {
         if let Some(pie) = self.pie.take() {
             pie.server_transport.close("stop_play");
             pie.client_transport.close("stop_play");
-            self.camera.center_world = pie.saved_camera_center;
+            self.focus_camera(pie.saved_logical_center);
             self.secondary_selection.clear();
             // An agent sharing the map may have deleted it during Play.
             self.selected_entity = pie
@@ -6037,13 +6027,13 @@ end
                 self.focus_map_view = !self.focus_map_view;
             }
             CommandAction::ToggleProjection => {
-                let ts = self.doc.tile_size.max(1) as f32;
-                let logical_center = self.camera.view_to_logical(self.camera.center_world, ts);
-                self.camera.projection = match self.camera.projection {
+                let target = match self.camera().projection {
                     GridProjection::Orthogonal => GridProjection::Isometric2to1,
                     GridProjection::Isometric2to1 => GridProjection::Orthogonal,
                 };
-                self.camera.center_world = self.camera.logical_to_view(logical_center, ts);
+                if let Err(error) = self.set_projection(target) {
+                    self.last_error_banner = Some(error.to_string());
+                }
             }
             CommandAction::ToggleTheme => {
                 self.theme = match self.theme {
@@ -6051,17 +6041,19 @@ end
                     StudioTheme::PatinaLight => StudioTheme::PatinaDark,
                 };
             }
-            CommandAction::ToggleGrid => self.camera.show_grid = !self.camera.show_grid,
+            CommandAction::ToggleGrid => self.view.camera.show_grid = !self.view.camera.show_grid,
             CommandAction::ToggleCollisionOverlay => {
-                self.camera.show_collision = !self.camera.show_collision;
+                self.view.camera.show_collision = !self.view.camera.show_collision;
             }
-            CommandAction::ToggleBounds => self.camera.show_bounds = !self.camera.show_bounds,
+            CommandAction::ToggleBounds => {
+                self.view.camera.show_bounds = !self.view.camera.show_bounds
+            }
             CommandAction::ToggleCameraFrame => {
-                self.camera.show_camera_frame = !self.camera.show_camera_frame;
+                self.view.camera.show_camera_frame = !self.view.camera.show_camera_frame;
             }
             CommandAction::ToggleSnapToGrid => self.snap_to_grid = !self.snap_to_grid,
             CommandAction::ResetCameraView => {
-                self.camera.center_world = Vec2::ZERO;
+                self.focus_camera(Vec2::ZERO);
                 self.pending_fit_to_map = true;
             }
             CommandAction::ShowControlsHelp => self.open_modal(StudioModal::ControlsHelp),
@@ -6936,7 +6928,8 @@ end
         }
         self.doc = saved;
         self.play_pair = Default::default();
-        self.reset_map_history(true);
+        // Discard restores this same map. Its independent view history survives.
+        self.reset_document_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
@@ -8199,6 +8192,49 @@ mod studio_history_tests {
         studio
             .set_entity_property(id, "engine.transform", "xy", json!([3.0, 4.0]), None)
             .unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn discard_parked_map_keeps_both_views_until_the_tab_is_closed() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let first = studio.current_map_path();
+        let saved = studio.doc.clone();
+        let other = "scenes/other.scene.json";
+        SceneDocument::new_template("Other", 32)
+            .save_to_path(&project.path().join(other))
+            .unwrap();
+        studio.files.register_map_entry(other);
+        studio
+            .set_projection(GridProjection::Isometric2to1)
+            .unwrap();
+        studio.pan_camera(Vec2::new(32., -16.));
+        let view = studio.view_status().unwrap();
+        let center = studio.camera_center();
+        edit(&mut studio);
+        assert!(studio.undo.is_dirty());
+        studio.open_project_file(other);
+        assert_eq!(studio.current_map_path(), other);
+        studio.set_camera_center(Vec2::new(-120., 80.)).unwrap();
+        let foreground = studio.view_status().unwrap();
+
+        // This is the Discard step of force_discard_and_close_tab, before
+        // closing the tab intentionally drops its in-memory view.
+        studio
+            .with_map_document(&first, StudioState::discard_map_document)
+            .unwrap();
+        assert_eq!(studio.current_map_path(), other);
+        assert_eq!(studio.view_status().unwrap(), foreground);
+        studio.activate_map_document(&first).unwrap();
+        assert_eq!(studio.doc, saved);
+        assert!(!studio.undo.is_dirty());
+        assert_eq!(studio.view_status().unwrap(), view);
+        assert_eq!(studio.camera_center(), center);
+        assert!(!studio.pending_fit_to_map);
     }
 
     /// Every way Studio starts a map's history afresh records Studio's entries as `studio`,

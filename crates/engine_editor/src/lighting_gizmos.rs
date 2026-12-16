@@ -218,8 +218,10 @@ impl LightingGizmos {
         let painter = ui.painter().with_clip_rect(rect);
         let project = |p: Vec3| {
             // A change in H lifts the point vertically after projecting its ground position.
-            let ground = studio.camera.world_to_screen(p.truncate(), viewport, tile);
-            let v = (ground - Vec2::Y * p.z * studio.camera.effective_px_scale()) / ppp;
+            let ground = studio
+                .camera()
+                .world_to_screen(p.truncate(), viewport, tile);
+            let v = (ground - Vec2::Y * p.z * studio.camera().effective_px_scale()) / ppp;
             rect.min + egui::vec2(v.x, v.y)
         };
         let stroke = |lines: Wires, origin: Vec3, scale: Vec3, color: Color32| {

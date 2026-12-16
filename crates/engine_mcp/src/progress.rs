@@ -227,35 +227,35 @@ pub fn tools() -> Vec<Tool> {
     let rev = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
     let expected = json!({"type":"object","properties":{"expected_revision":rev},"required":["expected_revision"],"additionalProperties":false});
     let label = json!({"type":"object","properties":{"op":{"const":"save.label.set"},"value":{"type":"string","maxLength":256}},"required":["op","value"],"additionalProperties":false});
-    let import = json!({"type":"object","properties":{"op":{"const":"save.import"},"file":{"type":"string","description":"A .sav file relative to the selected project."}},"required":["op","file"],"additionalProperties":false});
+    let import = json!({"type":"object","properties":{"op":{"const":"save.import"},"file":{"type":"string"}},"required":["op","file"],"additionalProperties":false});
     vec![
         Tool {
             name: "save_archive_read",
-            description: "Inspect the opened progress archive, integrity-checked metadata, snapshot digest and undo history.",
+            description: "Inspect archive.",
             access: Access::Read,
             input: empty,
         },
         Tool {
             name: "save_archive_edit",
-            description: "Preview or atomically import a save snapshot and edit its label.",
+            description: "Import or edit label.",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{"expected_revision":rev,"dry_run":{"type":"boolean"},"label":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"oneOf":[label,import]}}},"additionalProperties":false,"required":["expected_revision","dry_run","label","edits"]}),
         },
         Tool {
             name: "save_archive_undo",
-            description: "Undo a save archive transaction.",
+            description: "Undo archive edit.",
             access: Access::Write,
             input: expected.clone(),
         },
         Tool {
             name: "save_archive_redo",
-            description: "Redo a save archive transaction.",
+            description: "Redo archive edit.",
             access: Access::Write,
             input: expected.clone(),
         },
         Tool {
             name: "save_archive_persist",
-            description: "Atomically export the current progress to the owner-selected archive and keep the previous copy.",
+            description: "Export with backup.",
             access: Access::Write,
             input: expected,
         },
