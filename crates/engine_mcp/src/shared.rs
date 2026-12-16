@@ -45,8 +45,8 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const EVENT_QUEUE: usize = 1024;
 /// The most answers waiting for one client's writer.
 const ANSWER_QUEUE: usize = 64;
-/// The most frames one client may have with the host unanswered: its connection reads no more
-/// until its writer has written answers. Its answers then always fit its queue (with room for
+/// The most frames one client may have with the host unanswered. Its forwarder waits for
+/// credits from the writer. Its answers then always fit its queue (with room for
 /// the end of input), so a burst of pipelined requests waits in the client's own socket instead
 /// of overflowing the queue, and a client that stops reading stalls only itself.
 const IN_FLIGHT: u32 = 63;
@@ -104,7 +104,7 @@ pub(crate) enum Event {
         attachment: Attachment,
     },
     Frame(u64, Vec<u8>, u64),
-    /// The reader already recorded the receipt, even if this wake has to wait.
+    /// One optional wake for all receipts already recorded by readers.
     Heartbeat,
     /// The client sent its last frame: once everything before is answered, its connection
     /// closes.
@@ -395,16 +395,34 @@ impl Connections {
 struct ToHost {
     tx: mpsc::SyncSender<Event>,
     pending: Arc<AtomicBool>,
+    heartbeat_pending: Arc<AtomicBool>,
     wake: Wake,
 }
 
 impl ToHost {
     fn send(&self, event: Event) -> Result<(), ()> {
         self.tx.send(event).map_err(drop)?;
+        self.notify();
+        Ok(())
+    }
+
+    // Every event checks expiry. One outstanding heartbeat wake is enough for
+    // all readers, and a full queue already guarantees a check on dispatch.
+    fn heartbeat(&self) {
+        if self.heartbeat_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if self.tx.try_send(Event::Heartbeat).is_ok() {
+            self.notify();
+        } else {
+            self.heartbeat_pending.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn notify(&self) {
         if !self.pending.swap(true, Ordering::SeqCst) {
             (self.wake)();
         }
-        Ok(())
     }
 }
 
@@ -444,6 +462,7 @@ impl Hub {
         let to_host = ToHost {
             tx,
             pending: Arc::new(AtomicBool::new(false)),
+            heartbeat_pending: Arc::default(),
             wake,
         };
         let admission = Arc::new(admission);
@@ -665,7 +684,10 @@ impl Hub {
                     client.credits.release();
                 }
             }
-            Event::Heartbeat => {} // The expiry check above consumed the updated deadline.
+            Event::Heartbeat => self
+                .to_host
+                .heartbeat_pending
+                .store(false, Ordering::SeqCst),
             Event::End(id) => {
                 // Retire the connection immediately. Its writer drains earlier answers in
                 // order before closing, including on Windows where disconnect discards them.
@@ -833,29 +855,43 @@ fn connection(
     if tx.send(open).is_err() {
         return;
     }
-    let mut reader = BufReader::new(stream);
-    let mut frame = Vec::new();
-    // An oversized frame ends the connection, as it ends a stdio session.
-    while let Ok(true) = protocol::read_frame(&mut reader, &mut frame) {
-        let event = if frame == END_OF_INPUT {
-            Event::End(id)
-        } else if frame == HEARTBEAT {
-            receipts.receive();
-            Event::Heartbeat
-        } else {
-            // A wait for credits or space in the owner's queue may span an open.
-            let generation = lock(&admission.state).generation;
-            // Waits while this client has its share of frames unanswered.
-            if !credits.acquire() {
+    // A rendezvous gives the reader one frame of lookahead without another
+    // request queue. While the forwarder waits on that frame, the reader can
+    // still stamp following beats. A second real frame backpressures the stream.
+    thread::scope(|scope| {
+        let (send, frames) = mpsc::sync_channel(0);
+        scope.spawn(move || {
+            for event in frames {
+                if matches!(event, Event::Frame(..)) && !credits.acquire() {
+                    break;
+                }
+                if tx.send(event).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Event::Closed(id));
+        });
+        let mut reader = BufReader::new(stream);
+        let mut frame = Vec::new();
+        // An oversized frame ends the connection, as it ends a stdio session.
+        while let Ok(true) = protocol::read_frame(&mut reader, &mut frame) {
+            if frame == HEARTBEAT {
+                receipts.receive();
+                tx.heartbeat();
+                continue;
+            }
+            let event = if frame == END_OF_INPUT {
+                Event::End(id)
+            } else {
+                // Capture the document before any wait, including the rendezvous.
+                let generation = lock(&admission.state).generation;
+                Event::Frame(id, std::mem::take(&mut frame), generation)
+            };
+            if send.send(event).is_err() {
                 break;
             }
-            Event::Frame(id, std::mem::take(&mut frame), generation)
-        };
-        if tx.send(event).is_err() {
-            return;
         }
-    }
-    let _ = tx.send(Event::Closed(id));
+    });
 }
 
 /// Takes a connection out of [`Connections`] when its thread ends.
@@ -1431,6 +1467,114 @@ mod tests {
     }
 
     #[test]
+    fn lease_heartbeats_with_full_event_queue() {
+        lease_under_pressure(true);
+    }
+
+    #[test]
+    fn lease_heartbeats_with_exhausted_credits() {
+        lease_under_pressure(false);
+    }
+
+    fn lease_under_pressure(full_queue: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        host.session_mut().unwrap().set_lease_time(start);
+        let mut stream = acquire_on_stream(&sessions, &root);
+        for _ in 0..4 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let client = hub.clients.values().next().unwrap();
+        let receipts = Arc::clone(&client.receipts);
+        until("initial answers written", || {
+            lock(&client.credits.state).0 == 0
+        });
+        let session = host.session_mut().unwrap();
+        let lease = session.lease_info();
+        assert_eq!(lease["holder"], "stdio:alice");
+        let ping = |id: u32| json!({"jsonrpc":"2.0","id":id,"method":"ping"});
+        let mut requests = Vec::new();
+        if full_queue {
+            // Model an owner busy with other connections. Even a second wake must fit
+            // the existing deadline without taking space from the real backlog.
+            for _ in 0..EVENT_QUEUE {
+                hub.to_host.tx.try_send(Event::Closed(u64::MAX)).unwrap();
+            }
+        } else {
+            // Take every request off the queue but answer none. The next real
+            // request has to wait for the writer to release a credit.
+            for id in 0..IN_FLIGHT {
+                write_line(&mut stream, &ping(id + 10)).unwrap();
+                requests.push(next_event(&hub));
+            }
+            assert_eq!(lock(&client.credits.state).0, IN_FLIGHT);
+        }
+        for t in [10, 20, 40, 60] {
+            session.set_lease_time(at(t));
+            if t == 10 && !full_queue || t == 40 && full_queue {
+                write_line(&mut stream, &ping(IN_FLIGHT + 10)).unwrap();
+            }
+            stream.write_all(HEARTBEAT).unwrap();
+            let end = Instant::now() + Duration::from_secs(3);
+            while receipts.remaining() != Duration::from_secs(30) {
+                assert!(Instant::now() < end, "missed heartbeat at {t}s");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        session.set_lease_time(at(80));
+        assert_eq!(session.lease_info()["lease_id"], lease["lease_id"]);
+        assert_eq!(session.lease_info()["expires_in_ms"], 10_000);
+        // A beat exactly at the deadline must not renew it, even before
+        // owner dispatch resumes. The following ping fences that receipt.
+        session.set_lease_time(at(90));
+        stream.write_all(HEARTBEAT).unwrap();
+        write_line(&mut stream, &ping(IN_FLIGHT + 11)).unwrap();
+        stream.write_all(END_OF_INPUT).unwrap();
+        if full_queue {
+            for _ in 0..EVENT_QUEUE {
+                assert!(matches!(next_event(&hub), Event::Closed(u64::MAX)));
+            }
+        }
+        let first = if full_queue { IN_FLIGHT + 10 } else { 10 };
+        let mut ids = Vec::new();
+        let mut requests = requests.into_iter();
+        loop {
+            let event = requests.next().unwrap_or_else(|| next_event(&hub));
+            if let Event::Frame(_, bytes, _) = &event {
+                ids.push(
+                    serde_json::from_slice::<Value>(bytes).unwrap()["id"]
+                        .as_u64()
+                        .unwrap(),
+                );
+            }
+            let end = matches!(event, Event::End(_));
+            hub.handle(event, &mut host);
+            if end {
+                break;
+            }
+        }
+        assert_eq!(
+            ids,
+            (first..=IN_FLIGHT + 11).map(u64::from).collect::<Vec<_>>()
+        );
+        assert!(
+            receipts.remaining().is_zero(),
+            "late beat revived the original deadline"
+        );
+        let session = host.session_mut().unwrap();
+        assert!(session.lease_info().is_null());
+        let audit = session.take_audit();
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert_eq!(audit[1]["command"], "session.lease.expired");
+        assert_eq!(audit[1]["lease_id"], lease["lease_id"]);
+        hub.close();
+    }
+
+    #[test]
     fn lease_reader_renews_through_host_backlog_then_expires_in_studio_and_audit() {
         use engine_scene::{PrefabRegistry, RecoverMapCommand, SceneDocument, UndoStack};
         let dir = tempfile::tempdir().unwrap();
@@ -1469,20 +1613,24 @@ mod tests {
         .unwrap();
         let ping = next_event(&hub);
         assert!(matches!(ping, Event::Frame(..)));
-        let mut queued = Vec::new();
+        let receipts = &hub.clients.values().next().unwrap().receipts;
         for t in [20, 40, 60] {
             session.set_lease_time(at(t));
             stream.write_all(HEARTBEAT).unwrap();
-            let beat = next_event(&hub);
-            assert!(matches!(beat, Event::Heartbeat));
-            queued.push(beat);
+            until("heartbeat receipt", || {
+                receipts.remaining() == Duration::from_secs(30)
+            });
         }
+        let beat = next_event(&hub);
+        assert!(matches!(beat, Event::Heartbeat));
+        assert!(
+            hub.try_recv().is_none(),
+            "only one heartbeat wake may queue"
+        );
         session.set_lease_time(at(80));
         assert!(commit().unwrap_err().to_string().contains("stdio:alice"));
         hub.handle(ping, &mut host);
-        for event in queued {
-            hub.handle(event, &mut host);
-        }
+        hub.handle(beat, &mut host);
         let session = host.session_mut().unwrap();
         let renewed = session.lease_info();
         assert_eq!(renewed["lease_id"], lease["lease_id"]);

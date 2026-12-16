@@ -10607,3 +10607,13 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-map-lease-heartbeats` (from `592415f`)
+
+The fake-clock regressions missed the 20-second beat with all 1,024 events queued and the 10-second beat behind request 64 with all 63 credits in use. The host reader now stamps its own connection’s receipts and attempts one nonblocking wake shared by all readers. A full queue already gives the owner work that checks expiry. An ordered forwarder waits for the credits and queue space, using a zero-capacity handoff. Request generation is captured before waiting. The 30-second deadline and handshake v3 are unchanged.
+
+One additional bounded frame can be in the forwarder per connection. Beats following that frame count even if the owner has stopped dispatching. A second stalled request still backpressures the ordered stream. Reading past arbitrary queued requests would require a separate control path or sender flow control, outside this host-only change.
+
+The final u64 lease ID is issued once and further attempts fail without wrapping. Stopping and restarting sharing in the same Studio rejects stale release and break IDs on preview and apply. Headless shared-map Trash refusals now explain how to stop the host. Studio retains its own guidance.
+
+Linux passed 24 MCP library tests, 40 selected stdio cases and registered component acceptance. Both pressure tests passed 20 additional runs apiece. Formatting and strict MCP Clippy passed. Windows MSVC checked `engine_session` across targets. Missing Windows C headers (`assert.h` in ring) blocked the MCP cross-check before its Rust code compiled. Windows and macOS runtime checks remain open.

@@ -59,7 +59,7 @@ impl Heartbeats {
         }
     }
 
-    fn remaining(&self) -> Duration {
+    pub(crate) fn remaining(&self) -> Duration {
         let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         slot.as_ref().map_or(Duration::ZERO, |d| {
             d.until.saturating_duration_since(d.clock.now())
@@ -101,7 +101,10 @@ impl Held {
 // The external ID stays a canonical decimal u64, never an authentication token.
 fn next_generation() -> Result<u64, Value> {
     static LAST: Mutex<Option<u64>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    allocate_generation(&mut LAST.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+fn allocate_generation(last: &mut Option<u64>) -> Result<u64, Value> {
     let next = if let Some(previous) = *last {
         previous.checked_add(1).ok_or_else(|| {
             failure(
@@ -390,6 +393,19 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_id_exhaustion_never_wraps_or_reuses_the_last_id() {
+        let mut last = Some(u64::MAX - 1);
+        assert_eq!(allocate_generation(&mut last).unwrap(), u64::MAX);
+        for _ in 0..2 {
+            let error = allocate_generation(&mut last).unwrap_err();
+            assert_eq!(error["code"], "lease_id_exhausted");
+            assert_eq!(error["path"], "lease_id");
+            assert!(error["hint"].as_str().unwrap().contains("Restart"));
+            assert_eq!(last, Some(u64::MAX));
+        }
+    }
 
     #[test]
     fn timely_heartbeat_counts_after_a_slow_request() {

@@ -1091,6 +1091,11 @@ fn lease_guards_file_rewrites_and_recovery_without_blocking_disjoint_files() {
                 false,
             );
             assert_eq!(denial["code"], "file_is_shared_map", "{denial}");
+            let hint = denial["hint"].as_str().unwrap();
+            assert!(
+                hint.contains("patina-mcp --host") && !hint.contains("person"),
+                "{denial}"
+            );
         }
     }
     let guide = b.call("entity_get", json!({"entity":"2"}), true);
