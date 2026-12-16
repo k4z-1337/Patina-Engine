@@ -268,16 +268,17 @@ fn lent(
             "Save"
         }
         Op::Discard => {
-            drafts.discard(path, a.dry_run).map_err(|error| {
+            let changed = drafts.discard(path, a.dry_run).map_err(|error| {
                 let mut err = failure(error.code, error.message, &error.path, error.hint);
                 err["expected"] = json!(error.expected);
                 err["actual"] = json!(error.actual);
                 err
             })?;
+            let discarded = changed && !a.dry_run;
             return Ok((
-                json!({"path":path,"before":before,"draft":a.dry_run,"changed":true,
-                    "dry_run":a.dry_run,"discarded":!a.dry_run}),
-                (!a.dry_run).then(|| format!("Discard loop points · {path}")),
+                json!({"path":path,"before":before,"draft":!discarded,"changed":changed,
+                    "dry_run":a.dry_run,"discarded":discarded}),
+                discarded.then(|| format!("Discard loop points · {path}")),
             ));
         }
         Op::Read => return Ok((view(path, draft), None)),

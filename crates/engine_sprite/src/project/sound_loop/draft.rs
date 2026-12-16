@@ -112,9 +112,9 @@ impl LoopDrafts {
         (held, recovered)
     }
 
-    /// Close a shared draft after checking its recovery copy. Keep one inverse
-    /// for the next open, bounded like the loop tab's own undo stack.
-    pub fn discard(&mut self, sound: &str, dry_run: bool) -> Result<(), DiscardError> {
+    /// Return whether discard would close the draft, even for a preview.
+    /// A clean draft with no owned recovery keeps its revision and history.
+    pub fn discard(&mut self, sound: &str, dry_run: bool) -> Result<bool, DiscardError> {
         let draft = self.open.get_mut(sound).ok_or_else(|| DiscardError {
             code: "sound_loop_not_open",
             path: sound.to_owned(),
@@ -123,8 +123,9 @@ impl LoopDrafts {
             actual: "closed".into(),
             hint: "Open the sound or use sound_loop read first.",
         })?;
+        let changed = draft.dirty() || draft.recovery_written.is_some();
         draft.clear_recovery(dry_run)?;
-        if !dry_run {
+        if changed && !dry_run {
             if draft.dirty() {
                 if self.discarded.len() == 128 {
                     self.discarded.pop_front();
@@ -139,7 +140,7 @@ impl LoopDrafts {
             draft.discard();
             self.open.remove(sound);
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -451,6 +452,57 @@ mod tests {
         let (draft, _) = drafts.open(sound, || LoopDraft::new([0, 8], 8, None, root, sound));
         draft.set([1, 6]).unwrap();
         drafts.discard(sound, false).unwrap();
+    }
+
+    #[test]
+    fn clean_discard_keeps_undo_and_leaves_unowned_recovery_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        discard_range(&mut drafts, dir.path(), "bell.wav");
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav")
+        });
+        let revision = draft.revision();
+        let copy = dir.path().join("bell.wav.meta.json.autosave.json");
+        std::fs::write(&copy, b"someone else's copy").unwrap();
+        for dry_run in [true, false] {
+            assert!(!drafts.discard("bell.wav", dry_run).unwrap());
+            let held = drafts.get("bell.wav").expect("clean draft stays open");
+            assert_eq!(held.revision(), revision);
+            assert_eq!(held.history(), (1, 0));
+            assert_eq!(std::fs::read(&copy).unwrap(), b"someone else's copy");
+        }
+        let held = drafts.get_mut("bell.wav").unwrap();
+        assert!(held.undo().is_some());
+        assert_eq!(held.range(), [1, 6]);
+    }
+
+    #[test]
+    fn clean_discard_still_checks_owned_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav")
+        });
+        // Studio autosaves only dirty drafts, but the shared API can write a clean range.
+        draft.write_recovery().unwrap();
+        assert!(!draft.dirty());
+        let revision = draft.revision();
+        let copy = dir.path().join("bell.wav.meta.json.autosave.json");
+        let owned = std::fs::read(&copy).unwrap();
+        std::fs::write(&copy, b"replacement").unwrap();
+        for dry_run in [true, false] {
+            let error = drafts.discard("bell.wav", dry_run).unwrap_err();
+            assert_eq!(error.code, "sound_loop_recovery_conflict");
+            assert_eq!(drafts["bell.wav"].revision(), revision);
+            assert_eq!(std::fs::read(&copy).unwrap(), b"replacement");
+        }
+        std::fs::write(&copy, &owned).unwrap();
+        assert!(drafts.discard("bell.wav", true).unwrap());
+        assert_eq!(std::fs::read(&copy).unwrap(), owned);
+        assert!(drafts.discard("bell.wav", false).unwrap());
+        assert!(!copy.exists());
+        assert!(!drafts.contains_key("bell.wav"));
     }
 
     #[test]

@@ -1307,6 +1307,78 @@ fn check_unavailable_loop_recovery(missing_parent: bool) {
 }
 
 #[test]
+fn clean_loop_discard_preserves_the_revision_history_and_audit() {
+    const TRACK: &str = "sounds/bell.wav";
+    let wav = super::sound_loop::wav(8);
+    let (_project, sessions, root, mut studio, c) = studio_sharing_meadowbrook_with(|root| {
+        std::fs::create_dir_all(root.join("sounds")).unwrap();
+        std::fs::write(root.join(TRACK), &wav).unwrap();
+    });
+    let read = |c: &mut Client| c.call("sound_loop", json!({"op":"read","path":TRACK}), true);
+    let (c, (stale, clean)) = agent(&mut studio, c, |c| {
+        let first = read(c);
+        let edit = c.call(
+            "sound_loop",
+            json!({"op":"set","path":TRACK,"loop":[1,6],"expected_revision":first["revision"]}),
+            true,
+        );
+        c.call(
+            "sound_loop",
+            json!({"op":"undo","path":TRACK,"expected_revision":edit["revision"]}),
+            true,
+        );
+        (edit, read(c))
+    });
+    assert_eq!(clean["saved"], true);
+    assert_eq!(clean["redo"], "1");
+    let discard = |c: &mut Client, d: &Value, dry_run: bool, ok: bool| {
+        c.call(
+            "sound_loop",
+            json!({"op":"discard","path":TRACK,"expected_revision":d["revision"],"dry_run":dry_run}),
+            ok,
+        )
+    };
+    let check_noop = |c: &mut Client, dry_run: bool| {
+        let history = c.call("history_list", json!({}), true);
+        let reply = discard(c, &clean, dry_run, true);
+        assert_eq!(reply["dry_run"], dry_run);
+        assert_eq!(reply["changed"], false);
+        assert_eq!(reply["discarded"], false);
+        assert_eq!(reply["draft"], true);
+        assert_eq!(read(c), clean);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    };
+    let mut cmd = command(&root, MAIN, false);
+    cmd.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    pump_while(&mut studio, || {
+        let mut reader = Client::launch(cmd);
+        assert_eq!(
+            discard(&mut reader, &clean, false, false)["code"],
+            "permission_denied"
+        );
+        check_noop(&mut reader, true);
+    });
+    agent(&mut studio, c, |c| {
+        for dry_run in [true, false] {
+            let err = discard(c, &stale, dry_run, false);
+            assert_eq!(err["code"], "revision_conflict");
+            assert_eq!(err["actual"], clean["revision"]);
+            check_noop(c, dry_run);
+        }
+        let redo = c.call(
+            "sound_loop",
+            json!({"op":"redo","path":TRACK,"expected_revision":clean["revision"]}),
+            true,
+        );
+        assert_eq!(redo["loop"], json!([1, 6]));
+        assert_eq!(redo["saved"], false);
+        assert_eq!(discard(c, &redo, false, true)["discarded"], true);
+    });
+    assert_eq!(std::fs::read(root.join(TRACK)).unwrap(), wav);
+    assert!(!root.join(TRACK).with_added_extension("meta.json").exists());
+}
+
+#[test]
 fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
     const TRACK: &str = "sounds/bell.wav";
     const META: &str = r#"{"volume_db":-2,"extra":42}"#;

@@ -66,7 +66,7 @@ pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
     },
     DestructiveCommand {
         id: "sound_loop.discard",
-        description: "Closes a hosted loop draft and removes its own recovery copy. The saved track and metadata stay unchanged.",
+        description: "Discards unsaved loop points and the hosted draft's own recovery copy. A clean draft without an owned copy stays open. The saved track and metadata stay unchanged.",
     },
 ];
 
