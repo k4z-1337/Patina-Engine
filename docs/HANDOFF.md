@@ -10749,3 +10749,32 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-studio-gl-limits` (item 301)
+
+On `40b0a5f`, Studio refused a synthetic WebGL2-level adapter. Both launchers
+also failed on Mesa GL 3.3 with compute and storage extensions disabled. They
+requested four dynamic storage buffers per pipeline layout and the adapter
+offered zero. The viewport, Play and egui draw without compute or storage
+bindings. GL now requests `downlevel_webgl2_defaults()` with the adapter’s
+texture dimensions. Primary backends still request `Limits::default()`. Backend
+order, adapter selection and `session_info.host_gpu` reporting are unchanged.
+
+The larger GL texture range exposed a PNG readback panic. Both launchers now
+check the padded byte count before allocating the readback buffer. On restricted
+llvmpipe, an 8193×8192 screenshot needed 270532608 bytes (33024 per row), above
+`max_buffer_size` of 268435456. Both exited 1 with the sizes and left an existing
+file intact. Unit tests cover both limit profiles, named refusals, padding,
+the exact buffer boundary and overflow without allocating a large image.
+
+Linux software rendering only. Both GL launcher image tests passed on stock
+and restricted Mesa (surfaceless EGL and X11 under Xvfb). All 16 viewport tests
+passed on restricted GL. A 1281×800 Play capture succeeded. The 640×360 game
+frame matched the original PNG on restricted GL and software Vulkan. No physical
+GPU, Windows, Wayland or macOS run. README updated with the branch limits.
+
+The full editor suite passed 304 tests with three ignored. The two GL tests
+ran separately as above. The installed-player export test was skipped.
+Formatting and strict editor Clippy passed on Rust 1.98.1 and 1.100.1 (native
+all targets and features, plus the wasm32-unknown-unknown library). The tooling
+boundary check and all 24 distribution tests passed.
