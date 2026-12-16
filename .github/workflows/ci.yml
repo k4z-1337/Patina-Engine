@@ -81,6 +81,16 @@ jobs:
       - name: Verify imported animation-state playback and frame events
         run: cargo test --locked -p engine_sprite --features animator,sprite-import --test animator_binding
 
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'github-hosted'
+        with:
+          node-version: '22'
+      # The frame-budget workflow judges these reports and samples; check the code that builds them.
+      - name: Frame-budget report parsing and GPU timing samples (profiling feature)
+        run: |
+          node --test tools/performance_verify/browser_report.test.mjs
+          cargo test --locked -p engine_render -p engine_core --features profiling --lib
+
       - name: Build Linux desktop binaries and examples
         run: cargo build --locked --workspace --bins --examples --features debug
 
@@ -239,6 +249,43 @@ jobs:
           sudo apt-get install -y xvfb xauth at-spi2-core python3-dbus libxkbcommon-x11-0
           cargo build --locked -p engine --features accessibility --example harbor_menu
           dbus-run-session -- xvfb-run -a /usr/bin/python3 tools/accessibility_verify/desktop.py target/debug/examples/harbor_menu
+
+  studio-gl-fallback:
+    # Desktop Studio with no Vulkan driver must fall back to GL and draw Meadowbrook: headless on
+    # surfaceless EGL, and in an X11 window under Xvfb. Each test hides Vulkan from Studio itself
+    # and requires `Patina Studio GPU backend: Gl` in its log and the expected pixels.
+    name: Studio GL fallback on Mesa llvmpipe
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Mesa software GL, Xvfb and build headers
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 xvfb xauth \
+            pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libasound2-dev libudev-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.environment == 'github-hosted'
+      - name: Use the host Rust toolchain (self-hosted runner)
+        if: runner.environment != 'github-hosted'
+        run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
+        with:
+          key: studio-gl-fallback
+
+      - name: Headless Studio falls back to GL (surfaceless EGL)
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test studio_gl_fallback -- --ignored --exact studio_falls_back_to_gl_and_draws_meadowbrook_without_vulkan --nocapture
+
+      - name: Windowed Studio falls back to GL (X11 under Xvfb)
+        run: xvfb-run -a -s '-screen 0 1440x900x24 -nolisten tcp' python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test studio_gl_fallback -- --ignored --exact studio_draws_a_window_without_vulkan --nocapture
 
   wasi-camera:
     # T-137 P1a & P2-3D M3: `engine_camera` and GPU-free `engine_mesh` (32-bit `usize` glTF

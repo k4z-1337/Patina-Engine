@@ -9971,7 +9971,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Remains, not fixed in this merge:
         - The GL device still requires `Limits::default()`, as Studio did before. wgpu reports compute and storage buffers on GL only from OpenGL 4.3 or GLES 3.1, so older GL drivers are still refused. `engine_render` already asks GL for `downlevel_webgl2_defaults()` sized to the adapter; Studio would need its renderers checked against that before doing the same.
         - wgpu builds GL only on Windows and Linux here (no `angle`), so on macOS the GL attempt always fails. The README says Windows and Linux; the startup error still names OpenGL on every platform.
-        - Both GL tests are `#[ignore]` and no workflow runs them. The CI `gl` matrix leg already sets software GL and could run the headless one.
+        - Closed in item 308: both GL tests were `#[ignore]`, and no workflow ran them.
         - A CPU Vulkan adapter such as lavapipe still wins over hardware GL, as before. Studio ignores `WGPU_BACKEND`. The primary failure reason reaches only the log.
 
 302. **Performance: frame-budget receipts list each GPU sample with its frame and readback delay, reviewed and merged** (Codex's `codex-frame-budget-evidence` at `0783d28`, branched from `226804f`; merge ordered in Peter's #3257). Evidence for the hosted SwiftShader misses; no budget, limit or pass condition changed. Codex's record from the branch:
@@ -9985,7 +9985,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Gates on the merge: formatting; `node --test tools/performance_verify/` 3 of 3; `engine_render` library 199, and 203 with `profiling`; all four profiled scenes built with CI's feature lists and passed Clippy with `-D warnings` on 1.98.1 and 1.100.1; workspace Clippy on both; `engine_render` with `profiling` on wasm32; Navigation Town natively on llvmpipe under `xvfb-run`, p95 3134 µs over 60 samples.
       - Remains, not fixed in this merge:
         - A failed mapping restarts the window and a reversed timestamp pair is skipped, neither counted in the receipt. A readback dropped at a window restart also discards the next good sample.
-        - CI runs neither the new Node test nor the `profiling` unit tests in `gpu_timing.rs`; it only compiles that code through the scene builds.
+        - Closed in item 308: CI ran neither the new Node test nor the `profiling` unit tests in `gpu_timing.rs`.
         - Two older unchecked `as` casts in the period conversion (`gpu_timing.rs`) still lack a comment proving their bound.
 
 303. **Download: the SDK test follows every local link in the shipped guides, reviewed and merged** (Codex's `codex-sdk-doc-links` at `40f28c3`, branched from `226804f`; merge ordered in Peter's #3257). Test and packaging only; no engine change. Codex's record from the branch:
@@ -10050,6 +10050,22 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - This code puts the file path in `path`, where the other `project_file_edit` refusals name the argument. The `unapplied_edits` refusal, from `session::unapplied_in_studio`, also puts the file path there.
         - No `sound_loop` op discards a hosted draft. An agent can only `undo`, and the docs do not say so.
         - No MCP test drives the map-kind refusal.
+
+308. **CI: the Studio GL fallback tests, the frame-budget report test and the `profiling` unit tests now run in hosted CI** (Peter, hub #3271 item 4; this closes coverage gaps recorded in items 301 and 302). Workflow and docs only. No test, budget, threshold or dependency changed.
+    - A new `Studio GL fallback on Mesa llvmpipe` job on `ubuntu-24.04` installs Mesa's software EGL and GL, Xvfb and the build headers. It runs both `#[ignore]` tests in `engine_editor/tests/studio_gl_fallback.rs`, each named with `--exact`:
+        - the headless test, with no display and surfaceless EGL;
+        - the windowed test, under `xvfb-run`.
+        Each test hides the Vulkan driver from Studio and requires `Patina Studio GPU backend: Gl` in Studio's log and the expected Meadowbrook pixels. The tests stay `#[ignore]` so a plain workspace run on a machine without Mesa does not fail. A job of its own keeps the editor build off the GPU job's disk.
+    - The Linux `Format, Clippy, Tests & License Audit` job now runs two more checks, on Node 22 on hosted runners:
+        - `node --test tools/performance_verify/browser_report.test.mjs`;
+        - `cargo test -p engine_render -p engine_core --features profiling --lib`, which includes the `gpu_timing.rs` sample-ordering tests.
+    - Proved locally first, with the exact step commands through `report-test-failure.py`:
+        - Both GL tests passed, one test each with exit 0. Studio logged `GPU backend: Gl (llvmpipe (LLVM 22.1.2, 256 bits))` and saved both screenshots.
+        - The Node test passed 3 of 3. The `profiling` library tests passed 107 and 203.
+        - Clippy for `engine_render` and `engine_core` with `profiling` passed with `-D warnings`, matching CI's `RUSTFLAGS`.
+    - Limits:
+        - The hosted image has an older Mesa than the LLVM 22.1.2 llvmpipe here. The pixel probes allow small sRGB rounding differences, and only the first hosted run shows whether they hold there.
+        - Nothing is claimed for CI until that run reports.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
