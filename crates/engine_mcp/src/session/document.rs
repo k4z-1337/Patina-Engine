@@ -198,6 +198,13 @@ impl Session {
                 "dirty":history.is_dirty() || files.as_ref().is_some_and(|f| f.has_map_drafts()),"revision":current.to_string(),"origin":history.origin().to_string(),"tier":Tier::Write}),
             );
         }
+        // Flush the real outgoing history before a lender or exchange can replace it.
+        if !dry_run
+            && let Some(feed) = &mut self.events
+            && feed.collect(history).is_none()
+        {
+            self.events = None;
+        }
         let dirty = history.is_dirty();
         let gesture = history.has_live_gesture();
         self.check_lease(true)?;
@@ -305,6 +312,11 @@ impl Session {
             None => commit()?.1,
         };
         if !dry_run {
+            if let Some(feed) = &mut self.events
+                && feed.switched(&self.actor, &to, next.revision).is_none()
+            {
+                self.events = None;
+            }
             self.retries.clear();
             self.playtest.clear();
             self.ai.clear();

@@ -376,6 +376,7 @@ struct Retry {
     result: Value,
 }
 mod document;
+mod events;
 mod lease;
 pub(crate) use lease::Heartbeats;
 mod project_files;
@@ -399,6 +400,7 @@ pub struct Session {
     disk: Disk,
     writer: Option<LockGuard>,
     audit: VecDeque<Value>,
+    events: Option<events::Feed>,
     execute: bool,
     /// The calling client's grant, within the session's own (see `Host::set_grant`).
     grant: crate::Permissions,
@@ -651,6 +653,7 @@ impl Session {
             disk,
             writer,
             audit: VecDeque::new(),
+            events: None,
             execute: permissions.execute,
             grant: crate::Permissions {
                 write: true,
@@ -1321,9 +1324,9 @@ impl Session {
         match name {
             "session_lease" => self.lease_command(args),
             "session_info" => {
-                let _: Empty = arguments(args)?;
+                let events = self.poll_events(args)?;
                 Ok(
-                    json!({"scene":self.scene_path(),"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty() || self.lent_map_drafts,"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu}),
+                    json!({"scene":self.scene_path(),"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty() || self.lent_map_drafts,"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu,"events":events}),
                 )
             }
             "scene_properties" => {
