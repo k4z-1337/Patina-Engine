@@ -64,6 +64,10 @@ pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
         id: "session.lease.break",
         description: "Ends the observed map lease without transferring ownership. The map and its undo history stay unchanged.",
     },
+    DestructiveCommand {
+        id: "sound_loop.discard",
+        description: "Discards unsaved loop points and the hosted draft's own recovery copy. A clean draft without an owned copy stays open. The saved track and metadata stay unchanged.",
+    },
 ];
 
 /// What destructive command `id` does, for Studio and docs: `None` when `id` is not destructive.

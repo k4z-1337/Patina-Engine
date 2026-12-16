@@ -209,12 +209,28 @@ pub(super) fn json(root: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
     json_checked(root, name).map_err(|e| e.message)
 }
 pub(super) fn json_checked(root: &Path, name: &str) -> Result<Option<Vec<u8>>, ReadError> {
+    read_optional_checked(root, name, engine_sprite_import::MAX_RECIPE_BYTES)
+}
+/// Only an absent leaf is optional. A missing parent is a resolution error.
+pub(super) fn read_optional_checked(
+    root: &Path,
+    name: &str,
+    max: usize,
+) -> Result<Option<Vec<u8>>, ReadError> {
     let (path, metadata) = locate(root, name)?;
     let Some(checked) = metadata else {
+        // A NotFound lookup can also mean an intermediate component isn't a directory.
+        if !path.parent().is_some_and(Path::is_dir) {
+            return Err(ReadError::new(
+                ReadKind::BadPath,
+                name,
+                format!("inaccessible parent directory for {name}"),
+            ));
+        }
         return Ok(None);
     };
     let (file, _) = open_verified(&path, name, checked)?;
-    read_bounded(file, name, engine_sprite_import::MAX_RECIPE_BYTES).map(Some)
+    read_bounded(file, name, max).map(Some)
 }
 pub(super) fn lock(root: &Path) -> Result<fs::File, String> {
     let lock = fs::OpenOptions::new()
@@ -286,6 +302,8 @@ mod tests {
         let absent = json_checked(root, "absent/a.json").unwrap_err();
         assert_eq!(absent.kind, ReadKind::Missing);
         assert_eq!(absent.asset, "absent/a.json");
+        fs::write(root.join("file"), b"regular file").unwrap();
+        assert!(json_checked(root, "file/a.json").is_err());
         for name in ["../art.png", "folder", "/outside.png"] {
             let error = read_checked(root, name, 2).unwrap_err();
             assert_eq!(error.kind, ReadKind::BadPath);

@@ -1,10 +1,148 @@
 //! Small per-tab loop edits. Decoded PCM lives only in the visible preview.
-use engine_scene::document::{autosave_path_for, read_draft_recovery, write_replacement};
+use engine_core::digest::sha256_bytes;
+use engine_scene::document::{
+    MAX_DRAFT_RECOVERY_BYTES, autosave_path_for, read_draft_recovery, write_replacement,
+};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The loop tabs held by an editor, keyed by project-relative sound path.
-pub type LoopDrafts = std::collections::BTreeMap<String, LoopDraft>;
+/// Open loop tabs and the last discarded range for each recently closed sound.
+/// Reopening reads the track anew. Neither audio nor metadata stays in this history.
+#[derive(Clone, Default)]
+pub struct LoopDrafts {
+    open: BTreeMap<String, LoopDraft>,
+    discarded: VecDeque<Discarded>,
+}
+
+#[derive(Clone)]
+struct Discarded {
+    sound: String,
+    range: [u64; 2],
+    frames: u64,
+    baseline: String,
+}
+
+impl std::ops::Deref for LoopDrafts {
+    type Target = BTreeMap<String, LoopDraft>;
+    fn deref(&self) -> &Self::Target {
+        &self.open
+    }
+}
+
+impl std::ops::DerefMut for LoopDrafts {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.open
+    }
+}
+
+/// Shared Studio refusal and MCP diagnostic for a hosted loop discard.
+#[derive(Debug)]
+pub struct DiscardError {
+    pub code: &'static str,
+    pub path: String,
+    pub message: &'static str,
+    pub expected: String,
+    pub actual: String,
+    pub hint: &'static str,
+}
+
+impl std::fmt::Display for DiscardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (`{}`). {}", self.message, self.path, self.hint)
+    }
+}
+
+impl std::error::Error for DiscardError {}
+
+impl DiscardError {
+    fn unavailable(path: &str, message: &'static str, actual: impl ToString) -> Self {
+        Self {
+            code: "sound_loop_recovery_unavailable",
+            path: path.to_owned(),
+            message,
+            expected:
+                "a readable, removable regular file or an absent file in an accessible directory"
+                    .into(),
+            actual: actual.to_string(),
+            hint: "Check the recovery path and directory permissions. Preserve any other file before retrying.",
+        }
+    }
+}
+
+impl LoopDrafts {
+    pub fn clear(&mut self) {
+        self.open.clear();
+        self.discarded.clear();
+    }
+
+    /// A pending Undo belongs to the moved track, never a replacement at its old path.
+    pub fn relocate_discard(&mut self, old: &str, new: &str) {
+        self.forget_discard(new);
+        if let Some(step) = self.discarded.iter_mut().find(|step| step.sound == old) {
+            new.clone_into(&mut step.sound);
+        }
+    }
+
+    pub fn forget_discard(&mut self, sound: &str) {
+        self.discarded.retain(|step| step.sound != sound);
+    }
+
+    /// Both the tab and the agent open drafts here. Offer Undo after a discard
+    /// only on the same baseline and never over a newly recovered draft.
+    pub fn open(
+        &mut self,
+        sound: &str,
+        make: impl FnOnce() -> LoopDraft,
+    ) -> (&mut LoopDraft, bool) {
+        let mut recovered = false;
+        let held = self.open.entry(sound.to_owned()).or_insert_with(|| {
+            let mut draft = make();
+            recovered = draft.recover();
+            if let Some(i) = self.discarded.iter().position(|d| d.sound == draft.sound)
+                && let Some(old) = self.discarded.remove(i)
+                && !recovered
+                && old.frames == draft.frames
+                && old.baseline == super::revision(draft.original())
+            {
+                draft.undo.push_back(old.range);
+            }
+            draft
+        });
+        (held, recovered)
+    }
+
+    /// Return whether discard would close the draft, even for a preview.
+    /// A clean draft with no owned recovery keeps its revision and history.
+    pub fn discard(&mut self, sound: &str, dry_run: bool) -> Result<bool, DiscardError> {
+        let draft = self.open.get_mut(sound).ok_or_else(|| DiscardError {
+            code: "sound_loop_not_open",
+            path: sound.to_owned(),
+            message: "Loop draft is not open",
+            expected: "open".into(),
+            actual: "closed".into(),
+            hint: "Open the sound or use sound_loop read first.",
+        })?;
+        let changed = draft.dirty() || draft.recovery_written.is_some();
+        draft.clear_recovery(dry_run)?;
+        if changed && !dry_run {
+            if draft.dirty() {
+                if self.discarded.len() == 128 {
+                    self.discarded.pop_front();
+                }
+                self.discarded.push_back(Discarded {
+                    sound: sound.to_owned(),
+                    range: draft.range,
+                    frames: draft.frames,
+                    baseline: super::revision(draft.original()),
+                });
+            }
+            draft.discard();
+            self.open.remove(sound);
+        }
+        Ok(changed)
+    }
+}
 
 /// Unsaved loop tabs in stable project path order.
 pub fn unsaved(
@@ -41,8 +179,8 @@ pub struct LoopDraft {
     /// The project and the track's path in it, from which the metadata is read as export reads it.
     root: std::path::PathBuf,
     sound: String,
-    /// Whether this draft owns a recovery copy it loaded or wrote.
-    recovery_written: bool,
+    /// Only retire the exact recovery copy this draft wrote or took over.
+    recovery_written: Option<[u8; 32]>,
 }
 
 /// Unsaved loop points in a crash-recovery file, in sample frames.
@@ -56,7 +194,7 @@ impl LoopDraft {
     /// A preview owns no recovery file, even when undo reaches the saved range.
     pub fn preview(&self) -> Self {
         Self {
-            recovery_written: false,
+            recovery_written: None,
             ..self.clone()
         }
     }
@@ -109,7 +247,7 @@ impl LoopDraft {
             sidecar: root.join(sound).with_added_extension("meta.json"),
             root: root.to_path_buf(),
             sound: sound.to_owned(),
-            recovery_written: false,
+            recovery_written: None,
         }
     }
     /// Write the unsaved loop points as a crash-recovery file next to the audio metadata.
@@ -123,21 +261,80 @@ impl LoopDraft {
             f.write_all(text.as_bytes())
         })
         .map_err(|e| e.to_string())?;
-        self.recovery_written = true;
+        self.recovery_written = Some(sha256_bytes(text.as_bytes()));
         Ok(())
     }
-    /// Remove the crash-recovery file this draft wrote, if any.
+    /// Best-effort cleanup after a save or close. A later draft may own the path.
     pub fn forget_recovery(&mut self) {
-        if std::mem::take(&mut self.recovery_written) {
-            let _ = std::fs::remove_file(autosave_path_for(&self.sidecar));
+        let _ = self.clear_recovery(false);
+        self.recovery_written = None;
+    }
+    fn clear_recovery(&mut self, dry_run: bool) -> Result<(), DiscardError> {
+        use super::super::files::{ReadKind, read_optional_checked};
+        let Some(owned) = self.recovery_written else {
+            return Ok(());
+        };
+        // Build the relative name before joining the root, keeping project separators
+        // even on Windows with a verbatim root.
+        let sidecar = std::path::Path::new(&self.sound).with_added_extension("meta.json");
+        let path = autosave_path_for(&sidecar);
+        let relative = path.to_string_lossy();
+        let limit = usize::try_from(MAX_DRAFT_RECOVERY_BYTES).map_err(|_| {
+            DiscardError::unavailable(
+                &relative,
+                "Cannot address the recovery read limit",
+                MAX_DRAFT_RECOVERY_BYTES,
+            )
+        })?;
+        let root = self.root.canonicalize().map_err(|e| {
+            DiscardError::unavailable(&relative, "Cannot resolve the project directory", e)
+        })?;
+        let copy = read_optional_checked(&root, &relative, limit).map_err(|e| {
+            let (message, reason) = match e.kind {
+                ReadKind::Missing => ("Recovery directory is missing", "missing_parent"),
+                ReadKind::BadPath => ("Invalid recovery path or file type", "invalid_path"),
+                ReadKind::Changed => (
+                    "Recovery file changed during the read",
+                    "changed_during_read",
+                ),
+                ReadKind::TooLarge => ("Recovery file exceeds the read limit", "too_large"),
+                ReadKind::Unreadable => ("Cannot read the recovery file", e.message.as_str()),
+            };
+            DiscardError::unavailable(&relative, message, reason)
+        })?;
+        if let Some(bytes) = copy {
+            let actual = sha256_bytes(&bytes);
+            if actual != owned {
+                let hex = |digest: [u8; 32]| -> String {
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+                };
+                return Err(DiscardError {
+                    code: "sound_loop_recovery_conflict",
+                    path: relative.into_owned(),
+                    message: "Loop recovery copy changed on disk",
+                    expected: hex(owned),
+                    actual: hex(actual),
+                    hint: "Preserve the replacement by moving it aside, then retry discard.",
+                });
+            }
+            if !dry_run {
+                std::fs::remove_file(root.join(&path)).map_err(|e| {
+                    DiscardError::unavailable(&relative, "Cannot remove the recovery file", e)
+                })?;
+            }
         }
+        if !dry_run {
+            self.recovery_written = None;
+        }
+        Ok(())
     }
     /// Take back loop points that were unsaved when Studio stopped, if a recovery file newer
     /// than the metadata holds a valid loop for this track. Returns whether it did.
     pub fn recover(&mut self) -> bool {
-        let Some(r) = read_draft_recovery(&self.sidecar, &self.sidecar)
-            .and_then(|text| serde_json::from_str::<LoopRecovery>(&text).ok())
-        else {
+        let Some(text) = read_draft_recovery(&self.sidecar, &self.sidecar) else {
+            return false;
+        };
+        let Ok(r) = serde_json::from_str::<LoopRecovery>(&text) else {
             return false;
         };
         let range = [r.loop_start_samples, r.loop_end_samples];
@@ -145,13 +342,13 @@ impl LoopDraft {
             return false;
         }
         self.change(range, None, false);
-        self.recovery_written = true;
+        self.recovery_written = Some(sha256_bytes(text.as_bytes()));
         true
     }
     /// On a newly opened draft, whether it took over a recovery copy.
     /// Later autosaves also set this flag until the copy is retired.
     pub fn recovered(&self) -> bool {
-        self.recovery_written
+        self.recovery_written.is_some()
     }
     pub fn dirty(&self) -> bool {
         self.range != self.saved
@@ -248,5 +445,174 @@ impl LoopDraft {
         self.saved = self.range;
         self.editing = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LoopDraft, LoopDrafts};
+    use std::path::Path;
+
+    fn discard_range(drafts: &mut LoopDrafts, root: &Path, sound: &str) {
+        let (draft, _) = drafts.open(sound, || LoopDraft::new([0, 8], 8, None, root, sound));
+        draft.set([1, 6]).unwrap();
+        drafts.discard(sound, false).unwrap();
+    }
+
+    #[test]
+    fn clean_discard_keeps_undo_and_leaves_unowned_recovery_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        discard_range(&mut drafts, dir.path(), "bell.wav");
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav")
+        });
+        let revision = draft.revision();
+        let copy = dir.path().join("bell.wav.meta.json.autosave.json");
+        std::fs::write(&copy, b"someone else's copy").unwrap();
+        for dry_run in [true, false] {
+            assert!(!drafts.discard("bell.wav", dry_run).unwrap());
+            let held = drafts.get("bell.wav").expect("clean draft stays open");
+            assert_eq!(held.revision(), revision);
+            assert_eq!(held.history(), (1, 0));
+            assert_eq!(std::fs::read(&copy).unwrap(), b"someone else's copy");
+        }
+        let held = drafts.get_mut("bell.wav").unwrap();
+        assert!(held.undo().is_some());
+        assert_eq!(held.range(), [1, 6]);
+    }
+
+    #[test]
+    fn clean_discard_still_checks_owned_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav")
+        });
+        // Studio autosaves only dirty drafts, but the shared API can write a clean range.
+        draft.write_recovery().unwrap();
+        assert!(!draft.dirty());
+        let revision = draft.revision();
+        let copy = dir.path().join("bell.wav.meta.json.autosave.json");
+        let owned = std::fs::read(&copy).unwrap();
+        std::fs::write(&copy, b"replacement").unwrap();
+        for dry_run in [true, false] {
+            let error = drafts.discard("bell.wav", dry_run).unwrap_err();
+            assert_eq!(error.code, "sound_loop_recovery_conflict");
+            assert_eq!(drafts["bell.wav"].revision(), revision);
+            assert_eq!(std::fs::read(&copy).unwrap(), b"replacement");
+        }
+        std::fs::write(&copy, &owned).unwrap();
+        assert!(drafts.discard("bell.wav", true).unwrap());
+        assert_eq!(std::fs::read(&copy).unwrap(), owned);
+        assert!(drafts.discard("bell.wav", false).unwrap());
+        assert!(!copy.exists());
+        assert!(!drafts.contains_key("bell.wav"));
+    }
+
+    #[test]
+    fn discard_refuses_an_unresolvable_project_without_forgetting_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, &root, "bell.wav")
+        });
+        draft.set([1, 6]).unwrap();
+        draft.write_recovery().unwrap();
+        let revision = draft.revision();
+        let copy = root.join("bell.wav.meta.json.autosave.json");
+        let bytes = std::fs::read(&copy).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        for dry_run in [true, false] {
+            let error = drafts.discard("bell.wav", dry_run).unwrap_err();
+            assert_eq!(error.code, "sound_loop_recovery_unavailable");
+            assert_eq!(error.path, "bell.wav.meta.json.autosave.json");
+            assert_eq!(drafts["bell.wav"].revision(), revision);
+        }
+        std::fs::rename(&moved, &root).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        drafts.discard("bell.wav", false).unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_refuses_an_unreadable_recovery_without_losing_ownership() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav")
+        });
+        draft.set([1, 6]).unwrap();
+        draft.write_recovery().unwrap();
+        let copy = dir.path().join("bell.wav.meta.json.autosave.json");
+        let bytes = fs::read(&copy).unwrap();
+        let permissions = fs::metadata(&copy).unwrap().permissions();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner can still read mode 000.
+        if fs::File::open(&copy).is_err() {
+            for dry_run in [true, false] {
+                let error = drafts.discard("bell.wav", dry_run).unwrap_err();
+                assert_eq!(error.code, "sound_loop_recovery_unavailable");
+                assert_eq!(error.path, "bell.wav.meta.json.autosave.json");
+                assert_eq!(drafts["bell.wav"].range(), [1, 6]);
+            }
+        }
+        fs::set_permissions(&copy, permissions).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        drafts.discard("bell.wav", false).unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn discard_undo_never_overrides_new_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let make = || LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav");
+        discard_range(&mut drafts, dir.path(), "bell.wav");
+        let mut newer = make();
+        newer.set([2, 7]).unwrap();
+        newer.write_recovery().unwrap();
+
+        let (draft, recovered) = drafts.open("bell.wav", make);
+        assert!(recovered);
+        assert_eq!(draft.range(), [2, 7]);
+        assert!(draft.undo().is_some());
+        assert_eq!(draft.range(), [0, 8]);
+        assert!(draft.undo().is_none());
+    }
+
+    #[test]
+    fn discard_undo_requires_matching_frame_count_even_if_range_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        discard_range(&mut drafts, dir.path(), "bell.wav");
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 9], 9, None, dir.path(), "bell.wav")
+        });
+        assert!(draft.undo().is_none());
+        assert_eq!(draft.range(), [0, 9]);
+    }
+
+    #[test]
+    fn discard_undo_keeps_only_the_latest_128_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        for i in 0..=128_u32 {
+            discard_range(&mut drafts, dir.path(), &format!("{i}.wav"));
+        }
+        for i in 0..=128_u32 {
+            let sound = format!("{i}.wav");
+            let (draft, _) = drafts.open(&sound, || {
+                LoopDraft::new([0, 8], 8, None, dir.path(), &sound)
+            });
+            assert_eq!(draft.undo().is_some(), i != 0, "{sound}");
+            assert_eq!(draft.range(), if i == 0 { [0, 8] } else { [1, 6] });
+        }
     }
 }

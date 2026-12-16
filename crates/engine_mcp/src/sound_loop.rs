@@ -32,6 +32,7 @@ enum Op {
     Undo,
     Redo,
     Save,
+    Discard,
 }
 
 #[derive(Deserialize)]
@@ -68,8 +69,8 @@ fn required<'a, T>(value: Option<&'a T>, name: &str) -> Result<&'a T, Value> {
 }
 
 impl Loops {
-    /// Runs one `sound_loop` call on the project at `root`. Returns the result and, for a change
-    /// written to disk, the label to record in the audit log.
+    /// Runs one `sound_loop` call on the project at `root`. Returns the result and, for a
+    /// committed change, the label to record in the audit log.
     pub(crate) fn call(
         &mut self,
         root: &Path,
@@ -90,11 +91,11 @@ impl Loops {
             return lent(drafts, root, a);
         }
         match a.op {
-            Op::Save | Op::Redo => Err(failure(
+            Op::Save | Op::Redo | Op::Discard => Err(failure(
                 "sound_loop_not_hosted",
                 "This session saves each set immediately",
                 "op",
-                "Use read, set or undo. Separate save and redo require a host lending loop drafts.",
+                "Use read, set or undo. Separate save, redo and discard require Studio to host the draft.",
             )),
             Op::Read => {
                 let path = required(a.path.as_ref(), "path")?;
@@ -182,11 +183,8 @@ fn lent(
     let path = required(a.path.as_ref(), "path")?;
     if matches!(a.op, Op::Read) {
         let track = sound_loop::read(root, path).map_err(|e| refused(e, "path"))?;
-        let mut recovered = false;
-        let d = drafts.entry(path.clone()).or_insert_with(|| {
-            let mut d = sound_loop::LoopDraft::from_track(&track, root, path);
-            recovered = d.recover();
-            d
+        let (d, recovered) = drafts.open(path, || {
+            sound_loop::LoopDraft::from_track(&track, root, path)
         });
         let sound = &track.sound;
         let mut result = view(path, d);
@@ -229,7 +227,7 @@ fn lent(
     let before = held.range();
     let old_revision = held.revision();
     let mut preview;
-    let draft = if a.dry_run {
+    let draft = if a.dry_run && !matches!(a.op, Op::Discard) {
         preview = held.preview();
         &mut preview
     } else {
@@ -269,6 +267,20 @@ fn lent(
             .map_err(|e| refused(e, "path"))?;
             "Save"
         }
+        Op::Discard => {
+            let changed = drafts.discard(path, a.dry_run).map_err(|error| {
+                let mut err = failure(error.code, error.message, &error.path, error.hint);
+                err["expected"] = json!(error.expected);
+                err["actual"] = json!(error.actual);
+                err
+            })?;
+            let discarded = changed && !a.dry_run;
+            return Ok((
+                json!({"path":path,"before":before,"draft":!discarded,"changed":changed,
+                    "dry_run":a.dry_run,"discarded":discarded}),
+                discarded.then(|| format!("Discard loop points · {path}")),
+            ));
+        }
         Op::Read => return Ok((view(path, draft), None)),
     };
     let changed = old_revision != draft.revision() || matches!(a.op, Op::Save);
@@ -297,7 +309,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         name: "sound_loop",
         description: "Read or edit loops.",
         access: Access::PreviewOrWrite,
-        input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo","redo","save"]},"path":{"type":"string"},
+        input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo","redo","save","discard"]},"path":{"type":"string"},
             "loop":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
             "expected_revision":{"type":"string"},"dry_run":{"type":"boolean"}},
             "required":["op"],"additionalProperties":false}),

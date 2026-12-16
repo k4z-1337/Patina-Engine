@@ -178,21 +178,23 @@ impl MediaPreview {
         };
         let project = project.clone();
         let path = project.join(relative);
-        if self.path.as_ref() != Some(&path) {
+        // A hosted discard can close the draft while this tab stays visible.
+        if self.path.as_ref() != Some(&path)
+            || (matches!(&self.loaded, Some(Ok(Media::Sound(_))))
+                && !studio.loop_drafts.contains_key(relative))
+        {
             self.loaded = Some(if kind == ProjectItemKind::Sound {
-                LoopPanel::load(&project, relative).map(|(s, mut draft)| {
-                    if !studio.loop_drafts.contains_key(relative) {
-                        if draft.recover() {
-                            studio.log(
-                                crate::state::LogLevel::Warn,
-                                format!(
-                                    "Recovered unsaved loop points for `{relative}` from their \
+                LoopPanel::load(&project, relative).map(|(s, draft)| {
+                    let (_, recovered) = studio.loop_drafts.open(relative, || draft);
+                    if recovered {
+                        studio.log(
+                            crate::state::LogLevel::Warn,
+                            format!(
+                                "Recovered unsaved loop points for `{relative}` from their \
                                      autosave. Save to keep them, or discard to return to the \
                                      file on disk."
-                                ),
-                            );
-                        }
-                        studio.loop_drafts.insert(relative.to_owned(), draft);
+                            ),
+                        );
                     }
                     Media::Sound(Box::new(s))
                 })
@@ -265,6 +267,140 @@ mod tests {
         assert_eq!(studio.loop_drafts[rel].range(), [0, 4]);
         studio.trash_project_file(rel).unwrap();
         assert!(!src.exists());
+    }
+
+    #[test]
+    fn discard_refuses_changed_loop_recovery_and_keeps_the_close_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = track(root, None);
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        studio.open_project_directory(root).unwrap();
+        studio.open_project_file(rel);
+        let index = studio.files.active_tab;
+        let (_, mut draft) = LoopPanel::load(root, rel).unwrap();
+        draft.set([1, 3]).unwrap();
+        let revision = draft.revision();
+        studio.loop_drafts.insert(rel.into(), draft);
+        studio.tick_autosave(61.0);
+        let metadata = Path::new(rel).with_added_extension("meta.json");
+        let recovery = engine_scene::document::autosave_path_for(&metadata);
+        let replacement = r#"{"loop_start_samples":2,"loop_end_samples":4}"#;
+        let path = root.join(&recovery);
+        assert_ne!(fs::read_to_string(&path).unwrap(), replacement);
+        studio.request_close_tab(index);
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(index));
+        fs::write(&path, replacement).unwrap();
+        studio.force_discard_and_close_tab(index);
+
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(index));
+        assert_eq!(studio.files.active_tab, index);
+        assert_eq!(studio.files.open_tabs[index].canonical_path(), rel);
+        assert!(studio.is_project_path_dirty(rel));
+        let held = &studio.loop_drafts[rel];
+        assert_eq!(held.revision(), revision);
+        assert_eq!(held.range(), [1, 3]);
+        assert_eq!(held.history(), (1, 0));
+        assert_eq!(fs::read_to_string(path).unwrap(), replacement);
+        assert!(!root.join(metadata).exists());
+        let banner = studio.last_error_banner.as_deref().unwrap();
+        assert!(banner.contains(recovery.to_str().unwrap()), "{banner}");
+        assert!(banner.contains("Preserve the replacement"), "{banner}");
+    }
+
+    #[test]
+    fn a_visible_loop_reopens_after_discard_and_undo_checks_the_saved_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = track(root, None);
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        studio.open_project_directory(root).unwrap();
+        studio.open_project_file(rel);
+        let mut preview = MediaPreview::default();
+        let ctx = egui::Context::default();
+        let mut show = |studio: &mut StudioState| {
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                preview.show(ui, studio, rel, ProjectItemKind::Sound, 0.0);
+            });
+            out.textures_delta.clear();
+        };
+        show(&mut studio);
+        studio
+            .loop_drafts
+            .get_mut(rel)
+            .unwrap()
+            .set([1, 3])
+            .unwrap();
+        studio.loop_drafts.discard(rel, false).unwrap();
+        assert!(!studio.loop_drafts.contains_key(rel));
+        show(&mut studio);
+        assert_eq!(studio.loop_drafts[rel].range(), [0, 4]);
+        studio.undo().unwrap();
+        assert_eq!(studio.loop_drafts[rel].range(), [1, 3]);
+
+        let index = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == rel)
+            .unwrap();
+        studio.force_discard_and_close_tab(index);
+        assert!(!studio.loop_drafts.contains_key(rel));
+        fs::write(
+            root.join(rel).with_added_extension("meta.json"),
+            r#"{"volume_db":-2}"#,
+        )
+        .unwrap();
+        studio.open_project_file(rel);
+        show(&mut studio);
+        assert_eq!(studio.loop_drafts[rel].history(), (0, 0));
+    }
+
+    #[test]
+    fn discard_undo_follows_a_rename_and_never_transfers_to_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = track(root, None);
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        studio.open_project_directory(root).unwrap();
+        let reopen = |studio: &mut StudioState, path: &str| {
+            studio
+                .loop_drafts
+                .open(path, || LoopPanel::load(root, path).unwrap().1);
+        };
+        reopen(&mut studio, rel);
+        studio
+            .loop_drafts
+            .get_mut(rel)
+            .unwrap()
+            .set([1, 3])
+            .unwrap();
+        studio.loop_drafts.discard(rel, false).unwrap();
+        let moved = studio.rename_project_file(rel, "chime").unwrap();
+        track(root, None);
+        reopen(&mut studio, rel);
+        assert_eq!(studio.loop_drafts[rel].history(), (0, 0));
+        reopen(&mut studio, &moved);
+        let draft = studio.loop_drafts.get_mut(&moved).unwrap();
+        assert!(draft.undo().is_some());
+        assert_eq!(draft.range(), [1, 3]);
+        studio.loop_drafts.discard(&moved, false).unwrap();
+        studio.trash_project_file(&moved).unwrap();
+        fs::copy(root.join(rel), root.join(&moved)).unwrap();
+        reopen(&mut studio, &moved);
+        assert_eq!(studio.loop_drafts[&moved].history(), (0, 0));
     }
 
     #[test]
