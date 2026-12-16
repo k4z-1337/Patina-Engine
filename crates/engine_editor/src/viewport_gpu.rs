@@ -8,6 +8,8 @@
 //! - `WgpuViewportRenderer` (dual-grid 4-corner Wang autotiling, external project tilesets/sprites/props
 //!   with Aseprite JSON frame-0 & slice-pivot parity, Y-sorted draw layers, and non-character missing-asset pins).
 
+#[cfg(test)]
+mod grid_tests;
 mod imported;
 mod surfaces;
 use std::collections::{HashMap, HashSet};
@@ -1715,7 +1717,7 @@ impl WgpuViewportRenderer {
             studio.camera.center_world
         };
 
-        let (min_tx, max_tx, min_ty, max_ty) = if is_iso {
+        let (view_min, view_max) = if is_iso {
             let corners = [
                 studio.camera.screen_to_world(Vec2::ZERO, vp_size, ts),
                 studio
@@ -1733,21 +1735,41 @@ impl WgpuViewportRenderer {
                 max_l = max_l.max(*c);
             }
             (
-                ((min_l.x / ts).floor() as i32 - 2).max(-64),
-                ((max_l.x / ts).ceil() as i32 + 2).min(64),
-                ((min_l.y / ts).floor() as i32 - 2).max(-64),
-                ((max_l.y / ts).ceil() as i32 + 2).min(64),
+                (min_l / ts)
+                    .floor()
+                    .as_ivec2()
+                    .saturating_sub(IVec2::splat(2)),
+                (max_l / ts)
+                    .ceil()
+                    .as_ivec2()
+                    .saturating_add(IVec2::splat(2)),
             )
         } else {
             let half_world = (vp_size * 0.5) / zoom + Vec2::splat(ts * 2.0);
             let world_min = active_cam_center - half_world;
             let world_max = active_cam_center + half_world;
             (
-                (world_min.x / ts).floor() as i32 - 1,
-                (world_max.x / ts).ceil() as i32 + 1,
-                (world_min.y / ts).floor() as i32 - 1,
-                (world_max.y / ts).ceil() as i32 + 1,
+                (world_min / ts)
+                    .floor()
+                    .as_ivec2()
+                    .saturating_sub(IVec2::ONE),
+                (world_max / ts)
+                    .ceil()
+                    .as_ivec2()
+                    .saturating_add(IVec2::ONE),
             )
+        };
+        // Preserve the tile art's existing iso window. Grid lines must follow
+        // the camera even when the visible cells lie outside that window.
+        let (min_tx, max_tx, min_ty, max_ty) = if is_iso {
+            (
+                view_min.x.max(-64),
+                view_max.x.min(64),
+                view_min.y.max(-64),
+                view_max.y.min(64),
+            )
+        } else {
+            (view_min.x, view_max.x, view_min.y, view_max.y)
         };
 
         let tile_box_at = |logical_min: Vec2| -> (Vec2, Vec2, f32) {
@@ -2073,11 +2095,20 @@ impl WgpuViewportRenderer {
         }
 
         // 4. Crisp tile grid lines over the map bounds (Edit mode).
-        let (map_min, map_max) = studio.painted_map_tile_bounds();
-        let gmin_x = map_min.x.max(min_tx);
-        let gmax_x = (map_max.x + 1).min(max_tx);
-        let gmin_y = map_min.y.max(min_ty);
-        let gmax_y = (map_max.y + 1).min(max_ty);
+        let IVec2 {
+            x: gmin_x,
+            y: gmin_y,
+        } = map_min.max(view_min);
+        // Diamonds cover cells. The flat grid also draws their outer edge.
+        let last = if is_iso {
+            map_max
+        } else {
+            map_max.saturating_add(IVec2::ONE)
+        };
+        let IVec2 {
+            x: gmax_x,
+            y: gmax_y,
+        } = last.min(view_max);
 
         if !hide_editor_chrome
             && studio.camera.show_grid
@@ -2106,8 +2137,8 @@ impl WgpuViewportRenderer {
             }
         } else if !hide_editor_chrome && studio.camera.show_grid && studio.pie.is_none() && is_iso {
             let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
-            for ty in map_min.y..=map_max.y {
-                for tx in map_min.x..=map_max.x {
+            for ty in gmin_y..=gmax_y {
+                for tx in gmin_x..=gmax_x {
                     let (bmin, bsize, _) = tile_box(tx, ty);
                     self.push_solid_rect_shaped(bmin, bsize, grid_col, 2.0);
                 }
