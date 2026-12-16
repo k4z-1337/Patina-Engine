@@ -27,7 +27,10 @@ save = ["dep:engine_save"]
 # The composed starter art atlas (PNG decode and encode); Studio and export, not games.
 starter-art = ["dep:png"]
 # Studio's project Files tree and its file operations, shared by Studio and MCP; not games.
-project-files = ["serde_json/raw_value"]
+project-files = ["serde_json/raw_value", "dep:same-file"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+same-file = { version = "1", optional = true }
 
 [dependencies]
 engine_physics_rapier2d = { workspace = true, optional = true }

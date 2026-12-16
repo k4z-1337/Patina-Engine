@@ -1680,6 +1680,7 @@ dependencies = [
  "engine_upgrade",
  "glam 0.34.3",
  "png",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

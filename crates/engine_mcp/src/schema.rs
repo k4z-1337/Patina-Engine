@@ -104,7 +104,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "project_file_edit",
         "scripts",
-        "Preview and apply list every companion in scripts. Undo owns created_scripts and keeps reused_scripts. If project.references.map_unreadable or project.references.map_unparseable blocks Undo, repair or restore the scene in map and retry Undo.",
+        "Preview and apply list every companion in scripts. Undo owns created_scripts and keeps reused_scripts. Undo and rollback try to remove only empty folders created by this action. If project.references.map_unreadable or project.references.map_unparseable blocks Undo, repair or restore the scene in map and retry Undo.",
     ),
     (
         "project_files",

@@ -583,3 +583,26 @@ fn unreadable_map_identifies_what_blocks_undo_and_preserves_the_action() {
     edit(&mut c, json!({"op":"undo"}), false, true);
     assert_eq!(tree(root), before);
 }
+
+#[test]
+fn undo_only_removes_the_companion_folder_when_created_and_still_empty() {
+    let dir = project();
+    let root = dir.path();
+    let folder = root.join("behaviors");
+    fs::rename(&folder, root.join("saved")).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let sample = json!({"op":"sample", "template":"trial_courtyard"});
+    for already_exists in [false, true] {
+        if already_exists {
+            fs::create_dir(&folder).unwrap();
+        }
+        edit(&mut c, sample.clone(), true, true);
+        assert_eq!(folder.exists(), already_exists);
+        edit(&mut c, sample.clone(), false, true);
+        edit(&mut c, json!({"op":"undo"}), true, true);
+        assert!(folder.join("steward_trial.pscript").is_file());
+        edit(&mut c, json!({"op":"undo"}), false, true);
+        assert_eq!(folder.exists(), already_exists);
+        assert!(root.join("saved/guide.pscript").is_file());
+    }
+}

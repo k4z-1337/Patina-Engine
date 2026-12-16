@@ -239,6 +239,8 @@ pub enum FileUndoRecord {
         rel_path: String,
         /// Exact text for each file owned by this action, map first.
         files: Vec<(String, String)>,
+        /// Parent folders created by this action, in creation order.
+        folders: Vec<crate::file_ops::maps::CreatedFolder>,
     },
     /// Undo creating a new `.pscript` file.
     Created {
