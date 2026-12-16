@@ -854,11 +854,28 @@ fn gpu_m6_sky_dome_diurnal_dawn_noon_dusk_night_cloud_cover_early_z_and_blend_or
             full_frame_ms,
             base_no_sky_ms
         );
-        assert!(
-            sky_dome_ms < 4.0,
-            "1920x1080 early-Z sky3d.wgsl pass exceeded 4.0 ms budget on {:?}: sky_ms={sky_dome_ms:.3} (full={full_frame_ms:.3}, base={base_no_sky_ms:.3})",
-            renderer.gpu().backend()
-        );
+        // The 4.0 ms budget is a hardware claim. A software rasterizer (Mesa llvmpipe, lavapipe)
+        // runs this whole frame at the speed of the machine it shares: hosted CI's base frame is
+        // about 29 ms against about 4.5 ms on Homebase, and its sky pass about 4.1 ms against 0.5,
+        // so there the budget measured the runner. On a CPU adapter the pass must instead stay
+        // under SOFTWARE_SKY_SHARE of the base frame: about 0.10 to 0.14 with the occluder, and
+        // about 0.69 with the occluder moved behind the camera (measured on lavapipe), so losing
+        // the occlusion still fails.
+        const SOFTWARE_SKY_SHARE: f64 = 0.3;
+        let device_type = renderer.gpu().adapter.get_info().device_type;
+        if device_type == wgpu::DeviceType::Cpu {
+            assert!(
+                sky_dome_ms < SOFTWARE_SKY_SHARE * base_no_sky_ms,
+                "1920x1080 early-Z sky3d.wgsl pass cost more than {SOFTWARE_SKY_SHARE} of the base frame on software {:?}: sky_ms={sky_dome_ms:.3} (full={full_frame_ms:.3}, base={base_no_sky_ms:.3})",
+                renderer.gpu().backend()
+            );
+        } else {
+            assert!(
+                sky_dome_ms < 4.0,
+                "1920x1080 early-Z sky3d.wgsl pass exceeded 4.0 ms budget on {:?}: sky_ms={sky_dome_ms:.3} (full={full_frame_ms:.3}, base={base_no_sky_ms:.3})",
+                renderer.gpu().backend()
+            );
+        }
     }
 }
 
