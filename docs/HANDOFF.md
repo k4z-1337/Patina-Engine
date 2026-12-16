@@ -10731,3 +10731,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — codex-loop-redo-clear
+
+- Item 361, test only from `3579612`. On an eight-frame sound, setting [1, 6] and undoing leaves a playable Redo. Changing only the sidecar to [2, 7] and reloading correctly clears that step. The new draft test calls Redo directly, then checks Undo restores [0, 8] and a fresh Redo returns to the clean [2, 7].
+- Temporarily removing only the changed-range `next.redo.clear()` made the new test restore [1, 6]. All 11 earlier draft tests still passed. Restored the reset and verified the only source change is the test. README and its linked reload guidance verified unaffected.
+- All 12 draft tests and all 46 sprite library tests passed on Linux with `import-authoring,sound-loop`. Formatting and strict Clippy passed on Rust 1.98.1 and 1.100.1 for native all targets, Windows MSVC tests and the browser Wasm library. Windows and browser checks were compile-only. The draft is native-only. A separate WASI library check was blocked by `winit` 0.30.13 rejecting that target. No consumer changes or hosted CI run. Left unmerged for review.
