@@ -24,6 +24,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The workspace test step below depends on this wrapper's timeouts and cleanup. Its tests
+      # fork, signal process groups and lock files, so they run on Linux only. The network
+      # verification and release bundle suites are offline: they mock every command, open no
+      # sockets and write only to temporary folders. The step limit also stops a suite that hangs.
+      - name: Test the Python tools (test wrapper, network verification, release bundles)
+        timeout-minutes: 3
+        run: |
+          python3 -W error .github/scripts/test_report_test_failure.py
+          python3 -W error -B -m unittest discover -s tools/net_verify -p 'test_*.py'
+          python3 -W error -B -m unittest discover -s tools/release_bundle -p 'test_*.py'
+
       - name: Install system dependencies (Linux windowing, audio & D-Bus daemon)
         if: runner.environment == 'github-hosted'
         run: |

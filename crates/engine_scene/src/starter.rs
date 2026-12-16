@@ -749,7 +749,9 @@ pub fn painted_bounds_px(doc: &crate::SceneDocument) -> Option<(glam::Vec2, glam
         .filter_map(crate::TileLayerDoc::painted_tile_bounds)
         .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))?;
     let ts = doc.tile_size.max(1) as f32;
-    Some((min.as_vec2() * ts, (max + glam::IVec2::ONE).as_vec2() * ts))
+    // The far edge of a tile at `i32::MAX` is one past the `i32` range, so widen first.
+    let end = (max.as_i64vec2() + glam::I64Vec2::ONE).as_vec2();
+    Some((min.as_vec2() * ts, end * ts))
 }
 
 /// Centre a camera of half-size `half_view` on `target`, kept inside `bounds` (world pixels).

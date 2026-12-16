@@ -23,6 +23,39 @@ fn debugger_scene() -> SceneDocument {
     doc
 }
 
+/// The debugger's capture of `doc`, from a fresh write-and-execute session.
+fn capture_sha(doc: &SceneDocument) -> Value {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    doc.save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data_root.path());
+    let mut c = Client::launch(cmd);
+    c.call("debug_session", json!({"op": "start", "hz": 20}), true);
+    let captured = c.call(
+        "debug_session",
+        json!({"op": "capture", "entity": "1"}),
+        true,
+    );
+    captured["sha256"].clone()
+}
+
+#[test]
+fn a_chunk_no_tile_coordinate_reaches_draws_nothing_in_a_capture() {
+    let plain = debugger_scene();
+    let mut far = plain.clone();
+    let mut cells = vec![0; 256];
+    cells[0] = 1;
+    // One past the last chunk a tile coordinate writes; `load_map` checks only its length.
+    far.layer_mut("Ground")
+        .unwrap()
+        .chunks
+        .insert("134217728,0".into(), cells);
+    assert_eq!(capture_sha(&far), capture_sha(&plain));
+}
+
 #[test]
 fn debugger_session_controls_pins_zip_export_and_fix_replay_work_over_stdio() {
     let root = tempfile::tempdir().unwrap();

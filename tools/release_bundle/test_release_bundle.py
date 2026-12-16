@@ -112,6 +112,21 @@ class ReleaseBundleTests(unittest.TestCase):
         new_digest = hashlib.sha256(next_build.read_bytes()).hexdigest()
         self.verify_unchanged(next_build, "--expected-sha256", new_digest)
 
+    def test_output_inside_input_is_refused_and_writes_nothing(self):
+        # A bundle written into its own input would be packed into the next release.
+        cases = [(self.root, self.root / "meadow.zip"),
+                 (self.root, self.root / "assets" / "meadow.zip")]
+        if os.name != "nt":
+            # A link to the input is refused as well: links are never followed.
+            alias = self.work / "alias"
+            alias.symlink_to(self.root, target_is_directory=True)
+            cases += [(self.root, alias / "meadow.zip"), (alias, self.root / "meadow.zip")]
+        before = sorted(p.relative_to(self.root) for p in self.root.rglob("*"))
+        for root, output in cases:
+            with self.subTest(root=root.name, output=output.relative_to(self.work)):
+                self.pack(root=root, output=output, success=False)
+                self.assertEqual(sorted(p.relative_to(self.root) for p in self.root.rglob("*")), before)
+
     def test_entry_must_exist_inside_input(self):
         outside = self.work / "outside.html"
         outside.write_bytes(b"external")
