@@ -80,3 +80,36 @@ fn a_tool_s_full_description_is_found_by_docs_search() {
         "tools/list stays within its budget"
     );
 }
+
+#[test]
+fn document_open_is_discoverable_within_writer_budget() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("Docs", 16)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::with_permissions(root.path(), true, true);
+    let listed = c.rpc("tools/list", json!({}));
+    let size = serde_json::to_vec(&listed).unwrap().len();
+    println!("full tools/list response {size} bytes");
+    assert!(size < 32768);
+    let edit = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "project_file_edit")
+        .unwrap();
+    assert!(
+        edit["inputSchema"]["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("open"))
+    );
+    let found = c.call("docs_search", json!({"query":"document.open"}), true);
+    assert!(
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "project_file_edit")
+    );
+}

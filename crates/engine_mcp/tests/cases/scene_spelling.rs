@@ -347,3 +347,174 @@ fn other_scene_paths_open_as_before() {
         root.join(MAIN).to_string_lossy()
     );
 }
+
+#[test]
+fn document_open_preview_alias_and_invalid_targets_leave_the_binding_intact() {
+    let p = project();
+    let root = p.path();
+    let mut c = super::Client::launch(super::command(root, MAIN, false));
+    let open = |path: &str, dry_run: bool| json!({"op":"open","expected_revision":"0","path":path,"dry_run":dry_run});
+    let before = c.call("session_info", json!({}), true);
+    let preview = c.call("project_file_edit", open(SECOND, true), true);
+    assert_eq!(preview["changed"], true);
+    assert_eq!(preview["scene"], SECOND);
+    assert_eq!(
+        c.call("project_file_edit", open(SECOND, false), false)["code"],
+        "permission_denied"
+    );
+    assert_eq!(c.call("session_info", json!({}), true), before);
+    drop(c);
+    let mut c = super::Client::launch(super::command(root, MAIN, true));
+    let before = c.call("session_info", json!({}), true);
+    let alias = c.call(
+        "project_file_edit",
+        open("scenes/./meadowbrook.scene.json", false),
+        true,
+    );
+    assert_eq!(alias["changed"], false);
+    assert_eq!(alias["revision"], "0");
+    assert_eq!(alias["scene"], MAIN);
+    let bytes = std::fs::read(root.join(MAIN)).unwrap();
+    let recovery = std::fs::read(root.join(copy_of(SECOND))).unwrap();
+    std::fs::write(root.join(SECOND), b"{").unwrap();
+    for path in [
+        SECOND,
+        "../outside.scene.json",
+        "scenes",
+        "patina.project.json",
+    ] {
+        let err = c.call("project_file_edit", open(path, false), false);
+        assert_eq!(err["code"], "document_invalid", "{err}");
+        assert!(!err.to_string().contains(root.to_str().unwrap()));
+    }
+    std::fs::File::create(root.join(SECOND))
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        c.call("project_file_edit", open(SECOND, true), false)["code"],
+        "document_invalid"
+    );
+    assert_eq!(c.call("session_info", json!({}), true), before);
+    assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), bytes);
+    assert_eq!(std::fs::read(root.join(copy_of(SECOND))).unwrap(), recovery);
+}
+
+#[cfg(unix)]
+#[test]
+fn document_open_resolves_aliases_and_refuses_escape() {
+    let p = project();
+    let other = project();
+    let root = p.path();
+    let alias = "scenes/alias.scene.json";
+    std::os::unix::fs::symlink(root.join(MAIN), root.join(alias)).unwrap();
+    let mut c = super::Client::launch(super::command(root, MAIN, true));
+    let args = json!({"op":"open","path":alias,"expected_revision":"0","dry_run":false});
+    assert_eq!(
+        c.call("project_file_edit", args.clone(), true)["changed"],
+        false
+    );
+    std::fs::remove_file(root.join(alias)).unwrap();
+    std::os::unix::fs::symlink(other.path().join(SECOND), root.join(alias)).unwrap();
+    assert_eq!(
+        c.call("project_file_edit", args, false)["code"],
+        "document_invalid"
+    );
+    assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+}
+
+#[cfg(unix)]
+#[test]
+fn document_open_refuses_ambiguous_project_keys() {
+    let p = project();
+    let root = p.path();
+    let bad = r"scenes\second.scene.json";
+    std::fs::copy(root.join(SECOND), root.join(bad)).unwrap();
+    let mut c = super::Client::launch(super::command(root, MAIN, true));
+    let args = json!({"op":"open","path":bad,"expected_revision":"0","dry_run":false});
+    assert_eq!(
+        c.call("project_file_edit", args, false)["code"],
+        "document_invalid"
+    );
+    assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+}
+
+#[test]
+fn document_open_preserves_a_running_pair_until_explicit_stop() {
+    let root = tempfile::tempdir().unwrap();
+    for name in ["map.scene.json", "other.scene.json"] {
+        SceneDocument::new_template(name, 16)
+            .save_to_path(&root.path().join(name))
+            .unwrap();
+    }
+    let mut c = super::Client::with_permissions(root.path(), true, true);
+    let pair = |revision: &str, op: &str| json!({"op":"pair","commands":[{"op":op}],"expected_revision":revision,"dry_run":false});
+    c.call("net_preset", pair("0", "start"), true);
+    let read = json!({"op":"pair_status"});
+    let status = c.call("net_preset", read.clone(), true);
+    let open =
+        |dry| json!({"op":"open","path":"other.scene.json","expected_revision":"0","dry_run":dry});
+    for dry in [true, false] {
+        assert_eq!(
+            c.call("project_file_edit", open(dry), false)["code"],
+            "document_busy"
+        );
+        assert_eq!(c.call("net_preset", read.clone(), true), status);
+    }
+    c.call("net_preset", pair("1", "stop"), true);
+    c.call("project_file_edit", open(false), true);
+    assert_eq!(c.call("net_preset", read, true)["revision"], "0");
+}
+
+#[test]
+fn document_open_recovery_save_and_undo_follow_only_the_target() {
+    let p = project();
+    let root = p.path();
+    let original =
+        [MAIN.to_owned(), copy_of(MAIN)].map(|path| std::fs::read(root.join(path)).unwrap());
+    let mut c = super::Client::launch(super::command(root, MAIN, true));
+    let opened = c.call(
+        "project_file_edit",
+        json!({"op":"open","path":SECOND,"expected_revision":"0","dry_run":false}),
+        true,
+    );
+    let info = c.call("session_info", json!({}), true);
+    assert_eq!(info["recovery"], opened["recovery"]);
+    assert_eq!(info["recovery"]["copy"], copy_of(SECOND));
+    assert_eq!(info["recovery"]["offered"], true);
+    let recover = c.call(
+        "scene_recover",
+        json!({"expected_revision":opened["revision"],"dry_run":false}),
+        true,
+    );
+    let undone = c.call(
+        "undo",
+        json!({"expected_revision":recover["revision"]}),
+        true,
+    );
+    let redone = c.call(
+        "redo",
+        json!({"expected_revision":undone["revision"]}),
+        true,
+    );
+    c.call(
+        "scene_save",
+        json!({"expected_revision":redone["revision"]}),
+        true,
+    );
+    assert_eq!(name_on_disk(root, SECOND), "Recovered");
+    assert!(!root.join(copy_of(SECOND)).exists());
+    assert_eq!(
+        original,
+        [MAIN.to_owned(), copy_of(MAIN)].map(|path| std::fs::read(root.join(path)).unwrap())
+    );
+    assert!(engine_scene::project::take_writer_lock(root).is_err());
+    let back = c.call(
+        "project_file_edit",
+        json!({"op":"open","path":MAIN,
+        "expected_revision":redone["revision"],"dry_run":false}),
+        true,
+    );
+    assert_eq!(back["recovery"]["copy"], copy_of(MAIN));
+    assert_eq!(c.call("history_list", json!({}), true)["undo_count"], 0);
+}

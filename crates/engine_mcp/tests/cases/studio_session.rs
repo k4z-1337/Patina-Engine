@@ -260,6 +260,103 @@ fn scenario_a_a_person_and_an_agent_share_one_map() {
 }
 
 #[test]
+fn document_open_refuses_busy_or_dirty_studio_without_changing_either_map() {
+    const NORTH: &str = "scenes/north.scene.json";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let files = || [MAIN, NORTH].map(|p| std::fs::read(root.join(p)).unwrap());
+    let disk = files();
+    let before = studio.undo.revision();
+    let open = |c: &mut super::Client, code: &str| {
+        let expected = revision(c);
+        let out = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,"expected_revision":expected,"dry_run":false}),
+            false,
+        );
+        assert_eq!(out["code"], code, "{out}");
+        assert_eq!(revision(c), expected);
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+    };
+    let g = studio.start_gesture();
+    let (c, ()) = agent(&mut studio, c, |c| open(c, "document_busy"));
+    studio.undo.end_gesture(g);
+    studio.start_play().unwrap();
+    let (c, ()) = agent(&mut studio, c, |c| open(c, "document_busy"));
+    assert!(studio.pie.is_some());
+    studio.stop_play();
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let held = c.call(
+            "session_lease",
+            json!({"op":"acquire","dry_run":false}),
+            true,
+        );
+        open(c, "lease_held");
+        c.call(
+            "session_lease",
+            json!({"op":"release","lease_id":held["lease"]["lease_id"],
+            "dry_run":false}),
+            true,
+        );
+    });
+    assert_eq!(studio.undo.revision(), before);
+    assert_eq!(files(), disk);
+    drag(&mut studio, [96.0, 96.0]);
+    let dirty = studio.doc.clone();
+    let (c, ()) = agent(&mut studio, c, |c| open(c, "document_dirty"));
+    assert_eq!(studio.doc, dirty);
+    assert_eq!(files(), disk);
+    studio.undo().unwrap();
+    // A refusal must not replace North's remembered baseline with the external edit.
+    let mut external = studio.doc.clone();
+    external.name = "Changed outside Studio".to_owned();
+    external.save_to_path(&root.join(NORTH)).unwrap();
+    let changed = files();
+    assert_ne!(changed, disk);
+    let (c, ()) = agent(&mut studio, c, |c| {
+        open(c, "external_change");
+        open(c, "external_change");
+    });
+    assert_eq!(files(), changed);
+    assert_eq!(studio.sharing_status().unwrap().map, MAIN);
+    std::fs::write(root.join(NORTH), &disk[1]).unwrap();
+    let (_c, opened) = agent(&mut studio, c, |c| {
+        let expected = revision(c);
+        c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,
+            "expected_revision":expected,"dry_run":false}),
+            true,
+        )
+    });
+    assert_eq!(opened["scene"], NORTH);
+    assert_eq!(files(), disk);
+}
+
+#[test]
+fn document_open_refuses_another_attached_bridge_even_if_it_only_reads() {
+    let (_p, s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let mut cmd = super::command(&root, MAIN, false);
+    cmd.env(engine_session::SESSION_DIR_ENV, s.path().join("s"));
+    let reader = pump_while(&mut studio, || super::Client::launch_as(cmd, "observer"));
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let expected = revision(c);
+        let out = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":"scenes/north.scene.json",
+            "expected_revision":expected,"dry_run":false}),
+            false,
+        );
+        assert_eq!(out["code"], "document_busy", "{out}");
+        assert_eq!(revision(c), expected);
+    });
+    let (_reader, info) = agent(&mut studio, reader, |c| {
+        c.call("session_info", json!({}), true)
+    });
+    assert_eq!(info["scene"], MAIN);
+    assert_eq!(studio.sharing_status().unwrap().map, MAIN);
+}
+
+#[test]
 fn hosted_map_lease_protects_active_and_parked_studio_edits() {
     use engine_editor::state::CommandAction;
     const NORTH: &str = "scenes/north.scene.json";
@@ -604,7 +701,18 @@ fn attached_agent_reads_animator_drafts_by_map_when_entity_ids_match() {
     edit(&mut studio, "jump");
     studio.open_project_file(MAIN);
     edit(&mut studio, "wave");
-    let (c, listed) = agent(&mut studio, c, read);
+    let (c, listed) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["dirty"], true);
+        let denied = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,
+            "expected_revision":info["revision"],"dry_run":true}),
+            false,
+        );
+        assert_eq!(denied["code"], "document_dirty");
+        read(c)
+    });
     assert_eq!(listed.as_array().unwrap().len(), 2);
     studio.discard_unsaved_drafts();
     let (_c, listed) = agent(&mut studio, c, read);

@@ -3099,6 +3099,9 @@ pub(crate) fn settle_gestures(
     // map, say).
     if ui_state.active_pointer_group.is_none() && ui_state.focus_group.is_none() {
         studio.undo.end_all_gestures();
+        for tab in studio.parked_maps.values_mut() {
+            tab.undo.end_all_gestures();
+        }
     }
 }
 
@@ -3658,6 +3661,19 @@ fn draw_sharing_row(ui: &mut Ui, studio: &mut StudioState) {
                     format!(" · {}", agents.join(", "))
                 };
                 ui.label(RichText::new(format!("Sharing {}{who}", s.map)).small());
+                if history.origin() != studio.undo.origin() {
+                    let id = ("document.open", history.origin(), history.revision(), studio.undo.origin());
+                    let expected = history.revision().to_string();
+                    let path = studio.current_map_path();
+                    ui.push_id(id, |ui| {
+                        if ui.small_button("Share this map instead")
+                            .on_hover_text(format!("Switch sharing to {path} and keep the current view."))
+                            .clicked()
+                        {
+                            let _ = studio.share_map_instead(&path, &expected, false);
+                        }
+                    });
+                }
             }
             None => {
                 ui.label(RichText::new("Not shared with agents").small().weak());
@@ -11057,6 +11073,42 @@ mod map_history_panel_tests {
         assert!(shared(&header(&studio)));
         studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
         assert!(!shared(&header(&studio)));
+    }
+
+    #[test]
+    fn document_open_switches_sharing_only_after_the_person_clicks() {
+        let project = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let original = studio.current_map_path();
+        let other = "scenes/second.scene.json";
+        std::fs::copy(&studio.scene_path, project.path().join(other)).unwrap();
+        studio.files.register_map_entry(other);
+        studio
+            .start_sharing(Some(&sessions.path().join("s")), std::sync::Arc::new(|| {}))
+            .unwrap();
+        studio.open_project_file(other);
+        let active = studio.undo.origin();
+        assert_eq!(studio.sharing_status().unwrap().map, original);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut time = 0.0;
+        let nodes = click(&ctx, &mut studio, &mut time, "Share this map instead", 0);
+        assert_eq!(studio.sharing_status().unwrap().map, other);
+        assert_eq!(studio.undo.origin(), active);
+        assert!(
+            nodes
+                .iter()
+                .any(|(name, _)| name == &format!("Sharing {other}"))
+        );
+        assert!(
+            !nodes
+                .iter()
+                .any(|(name, _)| name == "Share this map instead")
+        );
     }
 
     #[test]

@@ -593,6 +593,153 @@ fn file_edit(c: &mut Client, op: Value, ok: bool) -> Value {
     c.call("project_file_edit", args, ok)
 }
 
+#[test]
+fn document_open_lends_the_parked_history_without_changing_the_viewport() {
+    let (_p, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    studio.open_project_file(NORTH);
+    let cell = [40, 40];
+    for value in [3, 5] {
+        studio
+            .paint_specific_tile_at("Ground", IVec2::from(cell), value, None)
+            .unwrap();
+    }
+    studio.undo().unwrap();
+    let north = (studio.undo.origin(), studio.undo.revision());
+    let recovery = studio.doc.write_autosave(&root.join(NORTH)).unwrap();
+    let files =
+        || [root.join(MAIN), root.join(NORTH), recovery.clone()].map(|p| std::fs::read(p).unwrap());
+    let disk = files();
+    studio.open_project_file(MAIN);
+    let tabs = studio.files.open_tabs.clone();
+    let active = studio.files.active_tab;
+    let main = studio.undo.revision();
+    let doc = studio.doc.clone();
+    let (c, opened_revision) = agent(&mut studio, c, |c| {
+        let expected = revision(c);
+        assert_eq!(expected, main.to_string());
+        let open =
+            |dry| json!({"op":"open","path":NORTH,"expected_revision":expected,"dry_run":dry});
+        let preview = c.call("project_file_edit", open(true), true);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(revision(c), expected);
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+        let opened = c.call("project_file_edit", open(false), true);
+        assert_eq!(opened["scene"], NORTH);
+        assert_eq!(opened["dirty"], true);
+        assert_eq!(opened["changed"], true);
+        assert_ne!(opened["revision"], north.1.to_string());
+        assert_eq!(revision(c), opened["revision"]);
+        assert_eq!(
+            paint(c, cell, 7, &expected, false)["code"],
+            "revision_conflict"
+        );
+        assert_eq!(
+            paint(c, cell, 7, &json!(north.1.to_string()), false)["code"],
+            "revision_conflict"
+        );
+        opened["revision"].clone()
+    });
+    assert_eq!(studio.sharing_status().unwrap().map, NORTH);
+    assert_eq!(studio.files.open_tabs, tabs);
+    assert_eq!(studio.files.active_tab, active);
+    assert_eq!(studio.doc, doc);
+    assert_eq!(studio.undo.revision(), main);
+    assert_eq!(files(), disk);
+    studio.open_project_file(NORTH);
+    assert_eq!(studio.undo.origin(), north.0);
+    assert_eq!(studio.undo.revision().to_string(), opened_revision);
+    assert_eq!(tile(&studio, cell), 3);
+    studio.redo().unwrap();
+    assert_eq!(tile(&studio, cell), 5);
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let expected = revision(c);
+        paint(c, cell, 7, &expected, true);
+    });
+    assert_eq!(tile(&studio, cell), 7);
+    let mut cmd = command(&root, NORTH, false);
+    cmd.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    let joined = pump_while(&mut studio, || {
+        Client::launch(cmd).call("session_info", json!({}), true)
+    });
+    assert_eq!(joined["hosted_by"], "studio");
+    assert_eq!(joined["scene"], NORTH);
+    assert_eq!(files(), disk);
+}
+
+#[test]
+fn document_open_parks_a_new_map_and_fences_queued_requests() {
+    use std::io::BufRead;
+    const THIRD: &str = "scenes/third.scene.json";
+    let (_p, _s, root, mut studio, mut c) = studio_sharing_meadowbrook_with(|root| {
+        std::fs::copy(root.join(MAIN), root.join(THIRD)).unwrap();
+    });
+    let disk = std::fs::read(root.join(THIRD)).unwrap();
+    let tabs = studio.files.open_tabs.clone();
+    let before = studio.undo.revision();
+    let doc = studio.doc.clone();
+    let expected = before.to_string();
+    let first = c.id + 1;
+    for (tool, args) in [
+        (
+            "project_file_edit",
+            json!({"op":"open","path":THIRD,"expected_revision":expected,"dry_run":false}),
+        ),
+        ("session_info", json!({})),
+        ("history_list", json!({})),
+    ] {
+        c.id += 1;
+        c.send(&json!({"jsonrpc":"2.0","id":c.id,"method":"tools/call",
+            "params":{"name":tool,"arguments":args}}));
+    }
+    let (c, replies) = agent(&mut studio, c, |c| {
+        (first..=c.id)
+            .map(|id| {
+                let mut line = String::new();
+                c.output.read_line(&mut line).unwrap();
+                let reply: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["id"], id);
+                if id != first && reply["error"]["data"]["code"] == "document_changed" {
+                    return None;
+                }
+                let data = &reply["result"]["structuredContent"];
+                if id != first && reply["result"]["isError"] == true {
+                    assert_eq!(data["code"], "document_changed", "{reply}");
+                    return None;
+                }
+                assert_eq!(reply["result"]["isError"], false, "{reply}");
+                Some(data.clone())
+            })
+            .collect::<Vec<_>>()
+    });
+    let opened = replies[0].as_ref().unwrap();
+    assert_eq!(opened["scene"], THIRD);
+    // A frame may enter the host queue on either side of the switch. Frames
+    // admitted under A must be refused, those admitted under B must see B.
+    if let Some(info) = &replies[1] {
+        assert_eq!(info["scene"], THIRD);
+    }
+    if let Some(history) = &replies[2] {
+        assert_eq!(history["revision"], opened["revision"]);
+    }
+    assert_ne!(opened["revision"], expected);
+    assert_eq!(&studio.files.open_tabs[..tabs.len()], tabs.as_slice());
+    assert_eq!(
+        studio.files.open_tabs.last().unwrap().canonical_path(),
+        THIRD
+    );
+    let (_c, _) = agent(&mut studio, c, |c| {
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], THIRD);
+        assert_eq!(revision(c), opened["revision"]);
+        paint(c, [40, 40], 5, &opened["revision"], true)
+    });
+    assert_eq!(studio.undo.revision(), before);
+    assert_eq!(studio.doc, doc);
+    assert_eq!(studio.scene_path, root.join(MAIN));
+    assert_eq!(std::fs::read(root.join(THIRD)).unwrap(), disk);
+    studio.open_project_file(THIRD);
+    assert_eq!(tile(&studio, [40, 40]), 5);
+}
+
 /// Rowan's script in `map` as Studio holds it, and who made the map's newest entry; switches
 /// tabs to read a map in another tab, and back.
 fn rowan(studio: &mut StudioState, map: &str) -> (String, Option<String>) {

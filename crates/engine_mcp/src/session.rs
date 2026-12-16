@@ -375,6 +375,7 @@ struct Retry {
     args: Value,
     result: Value,
 }
+mod document;
 mod lease;
 pub(crate) use lease::Heartbeats;
 mod project_files;
@@ -423,6 +424,11 @@ pub struct Session {
     lease: lease::LeaseState,
     /// Last move awaiting publication by the shared host.
     moved: Option<String>,
+    binding: Option<crate::shared::Binding>,
+    retained: Option<Box<document::Retained>>,
+    /// Snapshot for session_info only. Cleared when handing the map back.
+    pub(crate) lent_map_drafts: bool,
+    pub(crate) opened_target: Option<(String, u64)>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
 }
@@ -661,6 +667,10 @@ impl Session {
             present: None,
             lease: Default::default(),
             moved: None,
+            retained: None,
+            binding: None,
+            opened_target: None,
+            lent_map_drafts: false,
             host_gpu: None,
         }
     }
@@ -678,6 +688,7 @@ impl Session {
             return;
         };
         // Also runs when a malformed or interrupted request never consumed its snapshot.
+        self.lent_map_drafts = false;
         animators.clear();
         std::mem::swap(&mut self.doc, map.doc);
         std::mem::swap(&mut self.history, map.history);
@@ -1014,6 +1025,9 @@ impl Session {
         args: Value,
         files: Option<&mut dyn crate::embed::LentFiles>,
     ) -> ToolResult {
+        if name == "project_file_edit" && args.get("op").and_then(Value::as_str) == Some("open") {
+            return self.open_document(args, files);
+        }
         if let Some(files) = files {
             if name != "project_file_edit" || !matches!(self.disk, Disk::Lent { lent: false, .. }) {
                 return Err(failure(
@@ -1299,7 +1313,7 @@ impl Session {
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu}),
+                    json!({"scene":self.scene_path(),"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty() || self.lent_map_drafts,"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu}),
                 )
             }
             "scene_properties" => {

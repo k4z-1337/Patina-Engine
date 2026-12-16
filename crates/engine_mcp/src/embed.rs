@@ -75,11 +75,45 @@ pub struct HostGpu {
     pub adapter: String,
 }
 
+/// A validated, saved map. Compare these bytes with held baselines before
+/// committing. Keep any existing live document and its history.
+pub struct MapTarget<'a> {
+    pub path: &'a Path,
+    pub relative: &'a str,
+    pub doc: SceneDocument,
+    pub bytes: &'a [u8],
+    pub outgoing: &'a [u8],
+}
+
+/// The history the next pump should lend. Preview uses only the dirty flag.
+pub struct OpenedMap {
+    pub origin: u64,
+    pub revision: u64,
+    pub dirty: bool,
+}
+
 /// What a program lends, between lends of its map, for an agent's file action.
 pub trait LentFiles {
+    /// Return the original absolute spelling of a held target, including aliases.
+    fn held_map(&self, _path: &Path) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Between lends, verify both baselines and prepare the destination. On
+    /// success the current lend still belongs to the outgoing map until pump returns.
+    fn open_map(&mut self, _target: MapTarget<'_>, _dry_run: bool) -> Result<OpenedMap, Value> {
+        Err(crate::session::hosted_by_studio(
+            "project_file_edit",
+            "This host lends only one map.",
+        ))
+    }
+
     /// The program's project, as its own Files panel changes it: its file list, and the maps,
     /// scripts and prefabs it holds open.
     fn files(&mut self) -> &mut dyn ProjectFileHost;
+    /// Unapplied edits outside the hosted map's history, such as animator drafts.
+    fn has_map_drafts(&self) -> bool {
+        false
+    }
     /// The hosted map's history.
     fn history(&self) -> &UndoStack;
     /// Where the program holds the hosted map now, project-relative and `/`-separated; `None`
@@ -139,6 +173,9 @@ pub struct PumpReport {
     /// An agent renamed or moved the hosted map; it is now here (project-relative), and the
     /// session follows it.
     pub moved_to: Option<String>,
+    /// Switch after processing this report for the old history. Contains the
+    /// new project-relative path and history origin.
+    pub opened: Option<(String, u64)>,
 }
 
 /// Why [`EmbeddedHost::start`] could not host. The writer lock is handed back.
@@ -154,6 +191,31 @@ pub struct EmbeddedHost {
 }
 
 impl EmbeddedHost {
+    /// Share a different saved map through the same command as a bridge.
+    pub fn open_map(
+        &mut self,
+        files: &mut dyn LentFiles,
+        path: &str,
+        expected_revision: &str,
+        dry_run: bool,
+    ) -> Result<Value, Value> {
+        let session = self.host.session_mut().ok_or_else(|| {
+            crate::session::failure(
+                "document_changed",
+                "Sharing stopped",
+                "session",
+                "Start sharing the map.",
+            )
+        })?;
+        session.studio_open(
+            self.hub.studio_binding(),
+            files,
+            json!({
+                "op":"open", "path":path, "expected_revision":expected_revision, "dry_run":dry_run
+            }),
+        )
+    }
+
     /// Current map lease as seen by the person, matching session_info.lease.
     pub fn lease_info(&mut self) -> Value {
         self.host
@@ -270,10 +332,7 @@ impl EmbeddedHost {
             Ok(e) => e,
             Err(why) => return Err(fail(why, writer)),
         };
-        let admission = Admission {
-            scene: std::sync::Mutex::new(session.scene_path()),
-            grant: permissions,
-        };
+        let admission = Admission::new(session.scene_path(), permissions);
         session.adopt_writer(Some(writer));
         Ok(Self {
             hub: Hub::start(endpoint, admission, wake),
@@ -306,6 +365,12 @@ impl EmbeddedHost {
     /// as one request.
     pub fn pump_with(&mut self, lender: &mut dyn Lender, budget: Duration, max: u32) -> PumpReport {
         let start = Instant::now();
+        if lender.shared_map().is_none() {
+            return PumpReport {
+                closed: true,
+                ..PumpReport::default()
+            };
+        }
         let Some((mut report, sides)) = self.begin(&lender.lend()) else {
             return PumpReport {
                 closed: true,
@@ -322,16 +387,40 @@ impl EmbeddedHost {
                 break;
             };
             match kind {
-                LenderCall::FileEdit => {
+                LenderCall::FileEdit { opening } => {
                     // The session preflights the agent by connection before any file
                     // changes. The next lend reinstalls the person's guard.
-                    lender.lend().history.set_lease_guard(None);
+                    if !opening {
+                        lender.lend().history.set_lease_guard(None);
+                    }
                     let files: &mut dyn LentFiles = lender;
                     self.hub.handle_with(event, &mut self.host, Some(files));
+                    if lender.shared_map().is_none() {
+                        report.closed = true;
+                        report.answered = report.answered.saturating_add(1);
+                        return report;
+                    }
+                    if let Some(opened) =
+                        self.host.session_mut().and_then(|s| s.opened_target.take())
+                    {
+                        report.opened = Some(opened);
+                        report.more = true;
+                        report.answered = report.answered.saturating_add(1);
+                        break;
+                    }
                     if let Some(moved) = self.host.session_mut().and_then(Session::take_moved) {
                         self.hub.hosted_map_moved(&moved);
                         report.moved_to = Some(moved);
                     }
+                }
+                LenderCall::SessionInfo => {
+                    let dirty = lender.has_map_drafts();
+                    with_lent(&mut self.host, &mut lender.lend(), |host| {
+                        if let Some(session) = host.session_mut() {
+                            session.lent_map_drafts = dirty;
+                        }
+                        self.hub.handle(event, host);
+                    });
                 }
                 LenderCall::UnsavedDrafts => {
                     // Read every map while the program has them all, then lend
@@ -464,13 +553,14 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
 }
 
 enum LenderCall {
-    FileEdit,
+    FileEdit { opening: bool },
+    SessionInfo,
     UnsavedDrafts,
 }
 
 /// Calls that need the program's other maps as well as the one it hosts.
 fn lender_call(event: &Event) -> Option<LenderCall> {
-    let Event::Frame(_, frame) = event else {
+    let Event::Frame(_, frame, _) = event else {
         return None;
     };
     let request = serde_json::from_slice::<serde_json::Value>(frame).ok()?;
@@ -478,7 +568,10 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         return None;
     }
     match request["params"]["name"].as_str()? {
-        "project_file_edit" => Some(LenderCall::FileEdit),
+        "project_file_edit" => Some(LenderCall::FileEdit {
+            opening: request["params"]["arguments"]["op"] == "open",
+        }),
+        "session_info" => Some(LenderCall::SessionInfo),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
         _ => None,
     }

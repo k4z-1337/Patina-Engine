@@ -14,7 +14,7 @@ use crate::{
     Permissions,
     project::Host,
     protocol::{self, Server},
-    session::Heartbeats,
+    session::{Heartbeats, failure},
 };
 use engine_scene::ComponentRegistry;
 use engine_session::{
@@ -101,8 +101,9 @@ pub(crate) enum Event {
         grant: Permissions,
         credits: Arc<Credits>,
         receipts: Arc<Heartbeats>,
+        attachment: Attachment,
     },
-    Frame(u64, Vec<u8>),
+    Frame(u64, Vec<u8>, u64),
     /// The reader already recorded the receipt, even if this wake has to wait.
     Heartbeat,
     /// The client sent its last frame: once everything before is answered, its connection
@@ -114,21 +115,115 @@ pub(crate) enum Event {
 
 /// What every connection is checked against before it is welcomed.
 pub(crate) struct Admission {
-    /// The hosted map, project-relative; it follows the map when an agent renames or moves
-    /// it ([`Hub::hosted_map_moved`]).
-    pub(crate) scene: Mutex<String>,
-    pub(crate) grant: Permissions,
+    state: Mutex<Hosted>,
+    grant: Permissions,
+}
+
+struct Hosted {
+    scene: String,
+    generation: u64,
+    attached: BTreeSet<u64>,
+}
+
+/// Reserve before writing Welcome. Transfer the reservation through the queue to the
+/// owner, so failed handshakes, uninitialized clients and disconnects all count correctly.
+pub(crate) struct Attachment {
+    admission: Arc<Admission>,
+    id: u64,
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        lock(&self.admission.state).attached.remove(&self.id);
+    }
+}
+
+/// The document a frame was queued against. Only the owner can switch documents.
+#[derive(Clone)]
+pub(crate) struct Binding {
+    admission: Arc<Admission>,
+    generation: u64,
+    caller: Option<u64>,
+}
+
+impl Binding {
+    fn check(&self, hosted: &Hosted) -> Result<(), Value> {
+        if hosted.generation != self.generation {
+            let mut error = failure(
+                "document_changed",
+                "The host changed documents after this request was queued",
+                &hosted.scene,
+                "Read session_info and retry against the current document.",
+            );
+            error["expected"] = json!(self.generation.to_string());
+            error["actual"] = json!(hosted.generation.to_string());
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_current(&self) -> Result<(), Value> {
+        self.check(&lock(&self.admission.state))
+    }
+
+    /// The caller prepares the document before entering here. Commit only in memory
+    /// while admission is locked and publish the new path before another hello can pass.
+    pub(crate) fn switch<T>(
+        &self,
+        dry_run: bool,
+        action: impl FnOnce() -> Result<(String, T), Value>,
+    ) -> Result<T, Value> {
+        let mut hosted = lock(&self.admission.state);
+        self.check(&hosted)?;
+        let exclusive = match self.caller {
+            Some(id) => hosted.attached.len() == 1 && hosted.attached.contains(&id),
+            None => hosted.attached.is_empty(),
+        };
+        if !exclusive {
+            let mut error = failure(
+                "document_busy",
+                "Other clients are attached to the shared map",
+                &hosted.scene,
+                "Disconnect the other clients before opening another map.",
+            );
+            error["expected"] = json!("exclusive access");
+            error["actual"] = json!("shared access");
+            return Err(error);
+        }
+        let next = hosted.generation.checked_add(1).ok_or_else(|| {
+            failure(
+                "document_generation_exhausted",
+                "No document generations remain",
+                &hosted.scene,
+                "Restart the shared host.",
+            )
+        })?;
+        let (scene, result) = action()?;
+        if !dry_run {
+            hosted.scene = scene;
+            hosted.generation = next;
+        }
+        Ok(result)
+    }
 }
 
 impl Admission {
-    fn scene(&self) -> String {
-        self.scene
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+    pub(crate) fn new(scene: String, grant: Permissions) -> Self {
+        Self {
+            state: Mutex::new(Hosted {
+                scene,
+                generation: 0,
+                attached: BTreeSet::new(),
+            }),
+            grant,
+        }
     }
 
-    fn admit(&self, hello: &Hello) -> Result<Permissions, SessionError> {
+    fn admit(
+        self: &Arc<Self>,
+        id: u64,
+        hello: &Hello,
+    ) -> Result<(Permissions, Welcome, Attachment), SessionError> {
         if hello.write && !self.grant.write || hello.execute && !self.grant.execute {
             return Err(SessionError::new(
                 "session_grant_refused",
@@ -143,20 +238,35 @@ impl Admission {
                 "Start the host with that flag too, or launch the client without it.",
             ));
         }
-        let hosted = self.scene();
+        let mut hosted = lock(&self.state);
         if let Some(scene) = &hello.scene
-            && normalize(scene) != hosted
+            && normalize(scene) != hosted.scene
         {
             return Err(SessionError::new(
                 "session_scene_mismatch",
-                format!("This project's shared session holds {hosted}, not {scene}"),
+                format!(
+                    "This project's shared session holds {}, not {scene}",
+                    hosted.scene
+                ),
                 "Launch the client without --scene, or with the map the host holds.",
             ));
         }
-        Ok(Permissions {
+        let grant = Permissions {
             write: hello.write,
             execute: hello.execute,
-        })
+        };
+        let welcome = Welcome {
+            scene: hosted.scene.clone(),
+        };
+        hosted.attached.insert(id);
+        Ok((
+            grant,
+            welcome,
+            Attachment {
+                admission: Arc::clone(self),
+                id,
+            },
+        ))
     }
 }
 
@@ -208,10 +318,7 @@ pub fn host_session(
     );
     let hub = Hub::start(
         endpoint,
-        Admission {
-            scene: Mutex::new(scene),
-            grant: permissions,
-        },
+        Admission::new(scene, permissions),
         Arc::new(|| {}),
     );
     {
@@ -381,11 +488,15 @@ impl Hub {
     /// The hosted map is now `scene` (project-relative): clients that join from now on are
     /// checked against it and told it.
     pub(crate) fn hosted_map_moved(&self, scene: &str) {
-        *self
-            .admission
-            .scene
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = scene.to_owned();
+        lock(&self.admission.state).scene = scene.to_owned();
+    }
+
+    pub(crate) fn studio_binding(&self) -> Binding {
+        Binding {
+            admission: Arc::clone(&self.admission),
+            generation: lock(&self.admission.state).generation,
+            caller: None,
+        }
     }
 
     pub(crate) fn stopper(&self) -> Stopper {
@@ -443,6 +554,7 @@ impl Hub {
                 grant,
                 credits,
                 receipts,
+                attachment,
             } => {
                 let (answers, queue) = mpsc::sync_channel::<Option<Value>>(ANSWER_QUEUE);
                 let written = Arc::clone(&credits);
@@ -484,10 +596,11 @@ impl Hub {
                         control,
                         credits,
                         receipts,
+                        _attachment: attachment,
                     },
                 );
             }
-            Event::Frame(id, frame) => {
+            Event::Frame(id, frame, generation) => {
                 // Who is connected now, for `session_info.session`: every client that has
                 // named itself, in the order they connected.
                 host.set_present(
@@ -506,17 +619,24 @@ impl Hub {
                     return true;
                 };
                 let named = client.server.client().is_some();
+                let before = lock(&self.admission.state).generation;
                 let response = {
                     struct Caller<'a>(&'a mut Host);
                     impl Drop for Caller<'_> {
                         fn drop(&mut self) {
                             if let Some(session) = self.0.session_mut() {
+                                session.set_binding(None);
                                 session.set_connection(None);
                             }
                         }
                     }
                     if let Some(session) = host.session_mut() {
                         session.set_connection(Some((id, &client.receipts)));
+                        session.set_binding(Some(Binding {
+                            admission: Arc::clone(&self.admission),
+                            generation,
+                            caller: Some(id),
+                        }));
                     }
                     let caller = Caller(host);
                     protocol::respond_with(&mut client.server, caller.0, &frame, files)
@@ -527,7 +647,13 @@ impl Hub {
                     && !session.is_lent()
                     && let Some(scene) = session.take_moved()
                 {
-                    *lock(&self.admission.scene) = scene;
+                    lock(&self.admission.state).scene = scene;
+                }
+                if before != lock(&self.admission.state).generation {
+                    // A successful switch has just this caller. Invalidate old gesture
+                    // recipients even if the same map is opened again later.
+                    client.notices = Arc::default();
+                    client.joined_at = host.session_mut().map_or(0, |s| s.map_revision());
                 }
                 if !named {
                     unique_name(clients, id);
@@ -663,6 +789,7 @@ struct Client {
     control: Stream,
     credits: Arc<Credits>,
     receipts: Arc<Heartbeats>,
+    _attachment: Attachment,
 }
 
 /// Welcomes one client after checking its hello, then hands its frames to the host until it
@@ -671,15 +798,13 @@ fn connection(
     mut incoming: Incoming,
     id: u64,
     tx: &ToHost,
-    admission: &Admission,
+    admission: &Arc<Admission>,
     connections: &Mutex<Connections>,
 ) {
-    let grant = match incoming.hello().and_then(|h| admission.admit(&h)) {
-        Ok(grant) => grant,
+    let (grant, welcome, attachment) = match incoming.hello().and_then(|h| admission.admit(id, &h))
+    {
+        Ok(admitted) => admitted,
         Err(why) => return incoming.refuse(&why),
-    };
-    let welcome = Welcome {
-        scene: admission.scene(),
     };
     let Ok(stream) = incoming.welcome(&welcome) else {
         return;
@@ -703,6 +828,7 @@ fn connection(
         grant,
         credits: Arc::clone(&credits),
         receipts: Arc::clone(&receipts),
+        attachment,
     };
     if tx.send(open).is_err() {
         return;
@@ -717,11 +843,13 @@ fn connection(
             receipts.receive();
             Event::Heartbeat
         } else {
+            // A wait for credits or space in the owner's queue may span an open.
+            let generation = lock(&admission.state).generation;
             // Waits while this client has its share of frames unanswered.
             if !credits.acquire() {
                 break;
             }
-            Event::Frame(id, std::mem::take(&mut frame))
+            Event::Frame(id, std::mem::take(&mut frame), generation)
         };
         if tx.send(event).is_err() {
             return;
@@ -989,13 +1117,13 @@ mod tests {
         let counted = Arc::clone(&wakes);
         let hub = Hub::start(
             Endpoint::bind_in(sessions, root).unwrap(),
-            Admission {
-                scene: Mutex::new("scenes/a.scene.json".into()),
-                grant: Permissions {
+            Admission::new(
+                "scenes/a.scene.json".into(),
+                Permissions {
                     write: true,
                     execute: false,
                 },
-            },
+            ),
             Arc::new(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
             }),
@@ -1097,7 +1225,7 @@ mod tests {
         hub.close();
     }
 
-    fn acquire_on_stream(sessions: &Path, root: &Path) -> Stream {
+    fn initialize_on_stream(sessions: &Path, root: &Path) -> Stream {
         let request = Request {
             write: true,
             ..Request::default()
@@ -1113,6 +1241,11 @@ mod tests {
             &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         )
         .unwrap();
+        stream
+    }
+
+    fn acquire_on_stream(sessions: &Path, root: &Path) -> Stream {
+        let mut stream = initialize_on_stream(sessions, root);
         write_line(
             &mut stream,
             &json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
@@ -1120,6 +1253,161 @@ mod tests {
         )
         .unwrap();
         stream
+    }
+
+    #[test]
+    fn document_open_and_an_explicit_join_cannot_both_take_the_old_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let (hub, _) = hub(&sessions, &root);
+        let binding = hub.studio_binding();
+        // Race the old target's explicit hello against publication. Keep the
+        // stream alive on success, even if the owner has not seen Event::Open.
+        let (joined, switched) = {
+            let gate = std::sync::Barrier::new(2);
+            thread::scope(|race| {
+                let join = race.spawn(|| {
+                    gate.wait();
+                    engine_session::attach_in(
+                        &sessions,
+                        &root,
+                        &Request {
+                            scene: Some("scenes/a.scene.json".into()),
+                            ..Request::default()
+                        },
+                    )
+                });
+                gate.wait();
+                let switch = binding.switch(false, || Ok(("scenes/b.scene.json".into(), ())));
+                (join.join().unwrap(), switch)
+            })
+        };
+        match joined {
+            Ok(Some((_stream, welcome))) => {
+                assert_eq!(welcome.scene, "scenes/a.scene.json");
+                assert_eq!(switched.unwrap_err()["code"], "document_busy");
+            }
+            Err(error) => {
+                assert_eq!(error.code, "session_scene_mismatch");
+                switched.unwrap();
+            }
+            Ok(None) => panic!("host disappeared during admission"),
+        }
+        hub.close();
+    }
+
+    #[test]
+    fn document_open_reserves_welcomed_clients_until_the_owner_retires_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let studio = hub.studio_binding();
+        let (mut stream, welcome) =
+            engine_session::attach_in(&sessions, &root, &Request::default())
+                .unwrap()
+                .unwrap();
+        assert_eq!(welcome.scene, "scenes/a.scene.json");
+        // The reader has greeted the client. The owner hasn't seen any events yet.
+        let open = next_event(&hub);
+        assert!(matches!(open, Event::Open { .. }));
+        let change = || Ok(("scenes/b.scene.json".to_owned(), ()));
+        assert_eq!(
+            studio.switch(false, change).unwrap_err()["code"],
+            "document_busy"
+        );
+        hub.handle(open, &mut host);
+        stream.write_all(END_OF_INPUT).unwrap();
+        let end = next_event(&hub);
+        assert!(matches!(end, Event::End(_)));
+        assert_eq!(
+            studio.switch(false, change).unwrap_err()["code"],
+            "document_busy"
+        );
+        hub.handle(end, &mut host);
+        studio.switch(true, change).unwrap();
+        studio.check_current().unwrap();
+        studio.switch(false, change).unwrap();
+        assert_eq!(
+            studio.check_current().unwrap_err()["code"],
+            "document_changed"
+        );
+        let (_, welcome) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(welcome.scene, "scenes/b.scene.json");
+        hub.close();
+    }
+
+    #[test]
+    fn document_open_rejects_queued_tools_and_retires_gesture_recipients() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        std::fs::copy(
+            root.join("scenes/a.scene.json"),
+            root.join("scenes/b.scene.json"),
+        )
+        .unwrap();
+        let (mut hub, _) = hub(&sessions, &root);
+        let mut stream = BufReader::new(initialize_on_stream(&sessions, &root));
+        let reply = |stream: &mut BufReader<Stream>, id: u32| {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], id);
+            response["result"].clone()
+        };
+        for _ in 0..3 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        reply(&mut stream, 0);
+        let old = Arc::downgrade(&hub.clients.values().next().unwrap().notices);
+        let send = |stream: &mut BufReader<Stream>, id: u32, name: &str, arguments: Value| {
+            write_line(
+                stream.get_mut(),
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}}),
+            )
+            .unwrap();
+        };
+        send(
+            &mut stream,
+            1,
+            "project_file_edit",
+            json!({"op":"open","path":"scenes/b.scene.json",
+            "expected_revision":"0","dry_run":false}),
+        );
+        let acquire = json!({"op":"acquire","dry_run":false});
+        send(&mut stream, 2, "session_lease", acquire.clone());
+        send(&mut stream, 3, "project_upgrade", json!({}));
+        // All three frames must already have been read before the switch.
+        let events = [next_event(&hub), next_event(&hub), next_event(&hub)];
+        for event in events {
+            hub.handle(event, &mut host);
+        }
+        let opened = reply(&mut stream, 1);
+        assert_eq!(
+            opened["structuredContent"]["scene"], "scenes/b.scene.json",
+            "{opened}"
+        );
+        assert!(old.upgrade().is_none());
+        for id in [2, 3] {
+            let rejected = reply(&mut stream, id);
+            assert_eq!(rejected["isError"], true);
+            assert_eq!(
+                rejected["structuredContent"]["code"], "document_changed",
+                "{rejected}"
+            );
+        }
+        assert!(host.session_mut().unwrap().lease_info().is_null());
+        send(&mut stream, 4, "session_lease", acquire);
+        hub.handle(next_event(&hub), &mut host);
+        assert_eq!(
+            reply(&mut stream, 4)["structuredContent"]["lease"]["path"],
+            "scenes/b.scene.json"
+        );
+        hub.close();
     }
 
     #[test]
@@ -1296,7 +1584,7 @@ mod tests {
         while let Some(event) = hub.try_recv() {
             match event {
                 Event::Open { .. } => opened = true,
-                Event::Frame(_, f) => got.push(String::from_utf8(f).unwrap()),
+                Event::Frame(_, f, _) => got.push(String::from_utf8(f).unwrap()),
                 _ => {}
             }
         }

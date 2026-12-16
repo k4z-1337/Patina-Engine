@@ -29,6 +29,11 @@ All notable changes to the engine repository are documented in this file.
 
 - Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
 
+### Switching the shared map
+
+- `project_file_edit` gains `op: "open"` (`document.open`). A writer switches the session to another saved map in the same project after saving the outgoing map, stopping Play, finishing gestures and releasing any lease. Readers can preview. In a shared session the writer must be the only attached agent. Opening the previous map returns to its history; a headless host keeps one return history and refuses a third map. Requests queued before a switch fail with `document_changed`.
+- Studio's Undo History offers **Share this map instead** for the map being viewed, through the same command, once no agent is attached.
+
 ### Shared map leases
 
 - Studio Undo History and MCP `session_lease` can acquire, release or explicitly break an optional lease on the shared map. `session_info.lease` is null when unleased. `lease_held` identifies the holder when a write is refused. Breaking a lease adds `session.lease.break` to the descriptive destructive tier under the existing write grant.

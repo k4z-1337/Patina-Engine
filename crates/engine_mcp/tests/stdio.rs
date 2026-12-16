@@ -569,3 +569,6 @@ mod tile_fill;
 
 #[path = "cases/scene_spelling.rs"]
 mod scene_spelling;
+
+#[path = "cases/document_history.rs"]
+mod document_history;

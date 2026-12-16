@@ -289,6 +289,7 @@ impl Host {
             && let Some(s) = self.session_mut()
         {
             s.check_lease(true)?;
+            s.check_retained_upgrade()?;
         }
         // Applying or restoring an upgrade ends the session and reopens the map from disk,
         // which would take the map from under the program lending it. Reading the plan, the

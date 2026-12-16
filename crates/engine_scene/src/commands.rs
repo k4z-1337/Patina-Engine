@@ -1209,10 +1209,9 @@ impl<D> UndoStack<D> {
     #[must_use]
     pub fn continuing(mut self) -> Self {
         // Past `u64::MAX` the start stays there, and the next edit is refused as exhausted.
-        self.revision = REVISION_HIGH_WATER
-            .load(Ordering::Relaxed)
-            .saturating_add(1);
-        REVISION_HIGH_WATER.fetch_max(self.revision, Ordering::Relaxed);
+        if self.rebind_revision().is_err() {
+            self.revision = u64::MAX;
+        }
         self.origin = self.revision;
         self
     }
@@ -1222,6 +1221,30 @@ impl<D> UndoStack<D> {
     /// replaced (the map reloaded or discarded) even when its file is the same.
     pub fn origin(&self) -> u64 {
         self.origin
+    }
+
+    /// Commit a switch to this history. Its revision advances above every revision
+    /// previously issued in this process, keeping its origin, saved state, entries and
+    /// change log intact. Call only after the switch has passed all preflight checks.
+    ///
+    /// # Errors
+    /// If the revision counter is exhausted, the history stays unchanged.
+    pub fn rebind_revision(&mut self) -> Result<u64, SceneSdkError> {
+        self.rebind_above(&REVISION_HIGH_WATER)
+    }
+
+    fn rebind_above(&mut self, high_water: &AtomicU64) -> Result<u64, SceneSdkError> {
+        let previous = high_water
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |r| r.checked_add(1))
+            .map_err(|_| SceneSdkError::Io("Scene revision exhausted".into()))?;
+        // A successful update checked this exact increment and returned the old value.
+        self.revision = previous + 1;
+        Ok(self.revision)
+    }
+
+    /// Whether any drag, stroke or field edit is still watching this history.
+    pub fn has_live_gesture(&self) -> bool {
+        !self.gestures.is_empty()
     }
 
     /// Starts checking the person's gesture `gesture` (a drag, a stroke, typing in a field)
@@ -2163,6 +2186,73 @@ mod tests {
         assert!(next.revision() > fresh.revision());
         paint(&mut next, &mut doc, 5);
         assert!(UndoStack::<SceneDocument>::new().continuing().revision() > next.revision());
+    }
+
+    #[test]
+    fn rebinding_advances_revision_without_replacing_history() {
+        let registry = ComponentRegistry::new();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Held", 32);
+        let mut history = UndoStack::new().continuing();
+        let origin = history.origin();
+        history.set_actor("studio");
+        for tile in [1, 2] {
+            history
+                .execute(
+                    &mut doc,
+                    &registry,
+                    &prefabs,
+                    PaintTileCommand::single("Ground", IVec2::ZERO, tile, None),
+                )
+                .unwrap();
+            if tile == 1 {
+                history.mark_saved();
+            }
+        }
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        let undone = history.newest_redo_by("studio").unwrap();
+        let kept = history.newest_undo_by("studio").unwrap();
+        let other: UndoStack = UndoStack::new().continuing();
+        let revision = history.rebind_revision().unwrap();
+        assert!(revision > other.revision());
+        assert_eq!(history.revision(), revision);
+        assert_eq!(history.origin(), origin);
+        assert_eq!(history.log().len(), 3);
+        assert_eq!(history.newest_undo_by("studio"), Some(kept));
+        assert_eq!(history.newest_redo_by("studio"), Some(undone));
+        assert!(!history.is_dirty());
+        history.redo(&mut doc, &registry, &prefabs).unwrap();
+        assert!(history.is_dirty());
+        assert_eq!(history.newest_undo_by("studio"), Some(undone));
+        assert_eq!(
+            history.log().next_back().unwrap().actor.as_deref(),
+            Some("studio")
+        );
+    }
+
+    #[test]
+    fn exhausted_rebind_leaves_the_history_unchanged() {
+        let mut history: UndoStack = UndoStack::new();
+        let high_water = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(history.rebind_above(&high_water).unwrap(), u64::MAX);
+        let mut other: UndoStack = UndoStack::new().continuing();
+        let revision = other.revision();
+        assert!(other.rebind_above(&high_water).is_err());
+        assert_eq!(high_water.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(other.revision(), revision);
+        assert_eq!(other.origin(), revision);
+    }
+
+    #[test]
+    fn gestures_stay_live_until_the_last_one_ends() {
+        let mut history: UndoStack = UndoStack::new();
+        assert!(!history.has_live_gesture());
+        history.watch_gesture(1);
+        history.watch_gesture(2);
+        history.end_gesture(1);
+        assert!(history.has_live_gesture());
+        history.end_all_gestures();
+        assert!(!history.has_live_gesture());
     }
 
     /// A new edit drops its actor's own redo and what builds on it, but not what that redo

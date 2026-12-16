@@ -1029,6 +1029,16 @@ impl KnownMapFiles {
         }
     }
 
+    /// Compare bytes already read by the caller with the held map's baseline, without
+    /// reading the contents again or updating the baseline. Resolve the path as it exists
+    /// now. A missing or unknown file cannot establish that the held map is current.
+    pub fn matches_bytes(&self, path: &Path, bytes: &[u8]) -> bool {
+        path.canonicalize()
+            .ok()
+            .and_then(|key| self.digests.get(&key))
+            .is_some_and(|known| *known == Self::digest(bytes))
+    }
+
     /// Refuses saving over map file `path` when this host read, wrote or picked it and it holds
     /// another map now: another host saved it since (or made it, where there was none). A file
     /// this host does not know, or one that is gone, is not refused.
@@ -1228,6 +1238,44 @@ pub fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod disk_tests {
     use super::*;
+
+    #[test]
+    fn matching_bytes_requires_a_live_known_path_and_keeps_the_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.scene.json");
+        let mut known = KnownMapFiles::default();
+        SceneDocument::new_template("A", 16)
+            .save_to_path(&path)
+            .unwrap();
+        let mut first = std::fs::read(&path).unwrap();
+        assert!(!known.matches_bytes(&path, &first));
+        known.remember(&path, &first);
+        first.extend_from_slice(b"\n");
+        assert!(known.matches_bytes(&path, &first));
+        let other = dir.path().join("b.scene.json");
+        std::fs::write(&other, &first).unwrap();
+        assert!(!known.matches_bytes(&other, &first));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.scene.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(known.matches_bytes(&link, &first));
+        }
+        SceneDocument::new_template("Changed", 16)
+            .save_to_path(&path)
+            .unwrap();
+        assert!(!known.matches_bytes(&path, &std::fs::read(&path).unwrap()));
+        assert!(
+            known.matches_bytes(&path, &first),
+            "compares the supplied bytes"
+        );
+        assert!(
+            known.check(&path).is_err(),
+            "did not adopt the external edit"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(!known.matches_bytes(&path, &first));
+    }
 
     /// What `KnownMapFiles` refuses: only a file it read or wrote that holds another map now. A
     /// file it never knew, one that is gone, another layout of the same map, and the same file
