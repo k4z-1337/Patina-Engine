@@ -10425,4 +10425,6 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 
 ## Codex branch · codex-download-layout
 
-Unmerged from e46ddb4. Checking the third-party notices in the desktop download against both native tools and the three bundled browser players.
+Unmerged from e46ddb4. The bundle collects third-party notices from locked host and Wasm metadata with the required features of all three players, deduplicated by Cargo package ID. Archive verification checks the browser crates and their license files.
+
+The regression failed on the old host-only inventory. Offline Linux verification retained all 389 host entries and included 14 more from the Wasm graph. All 12 distribution tests passed. No release was made.

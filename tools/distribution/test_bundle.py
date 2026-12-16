@@ -177,6 +177,9 @@ class ReleaseTests(unittest.TestCase):
                 if args[0] == "rustc":
                     return "host: x86_64-unknown-linux-gnu\n"
                 self.assertIn("--locked", args)
+                features = args[args.index("--features") + 1].split(",")
+                for feature in ("engine/scene", "engine/dynamic-physics", "engine/destruction-2d"):
+                    self.assertIn(feature, features)
                 target = args[args.index("--filter-platform") + 1]
                 names = web if target == "wasm32-unknown-unknown" else host
                 return json.dumps({"packages": [

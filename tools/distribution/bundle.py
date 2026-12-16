@@ -76,11 +76,10 @@ def version_notes(tag, manifest, changelog):
     return notes.strip() + "\n"
 
 
-def workspace_data(sdk, full=False):
+def workspace_data(sdk, *, target=None, features=()):
     args = ["cargo", "metadata", "--locked", "--format-version", "1"]
-    if full:
-        host = subprocess.check_output(["rustc", "-vV"], text=True)
-        args += ["--filter-platform", re.search(r"(?m)^host: (.+)$", host)[1].strip()]
+    if target:
+        args += ["--filter-platform", target, "--features", ",".join(features)]
     else:
         args += ["--no-deps"]
     return json.loads(subprocess.check_output(args, cwd=sdk))
@@ -110,13 +109,30 @@ def copy_sdk(sdk):
                 shutil.copy2(ROOT / name, dest)
 
 
+def notice_packages():
+    # Keep workspace defaults for Studio and the tools. Like xtask, read the
+    # player examples' required features from their manifest.
+    with (ROOT / "crates/engine/Cargo.toml").open("rb") as source:
+        examples = {e["name"]: e for e in tomllib.load(source)["example"]}
+    features = sorted({
+        "engine/" + feature
+        for player in ("authored_scene", "authored_scene_dynamics", "authored_scene_destruction")
+        for feature in examples[player]["required-features"]
+    })
+    rustc = subprocess.check_output(["rustc", "-vV"], text=True)
+    host = re.search(r"(?m)^host: (.+)$", rustc)[1].strip()
+    packages = {}
+    for target in (host, "wasm32-unknown-unknown"):
+        data = workspace_data(ROOT, target=target, features=features)
+        packages.update((p["id"], p) for p in data["packages"] if p["source"])
+    return [packages[key] for key in sorted(packages)]
+
+
 def copy_notices(dest):
     """Include license declarations and the publisher's accompanying license/notice files."""
     dest.mkdir()
     entries = []
-    for package in sorted(workspace_data(ROOT, full=True)["packages"], key=lambda p: p["id"]):
-        if not package["source"]:
-            continue
+    for package in notice_packages():
         name = f'{package["name"]}-{package["version"]}'
         source = Path(package["manifest_path"]).parent
         names = [p for p in source.iterdir() if p.name.upper().startswith(("LICENSE", "LICENCE", "COPYING", "NOTICE"))]
@@ -397,6 +413,22 @@ def verify_meadowbrook(bundle, where, suffix):
     print(f"Exported Meadowbrook for web and {host} and played the standalone game: {smoke.strip()}")
 
 
+def verify_notices(directory):
+    """Check actual browser dependencies after extraction, independent of the host graph."""
+    entries = json.loads((directory / "crates.json").read_text(encoding="utf-8"))
+    crates = {entry["crate"] for entry in entries}
+    if len(crates) != len(entries):
+        raise ValueError("duplicate third-party notice entries")
+    for name in ("console_error_panic_hook", "console_log", "js-sys", "wasm-bindgen", "web-sys"):
+        versions = [crate for crate in crates if crate.rsplit("-", 1)[0] == name]
+        if not versions:
+            raise ValueError(f"missing browser dependency notice for {name}")
+        for crate in versions:
+            for license_file in ("LICENSE-APACHE", "LICENSE-MIT"):
+                if not (directory / crate / license_file).read_bytes():
+                    raise ValueError(f"empty {license_file} for {crate}")
+
+
 def verify(tag, archives, scratch, render):
     archive = archives / archive_name(tag)
     check_archive(archive)
@@ -414,6 +446,7 @@ def verify(tag, archives, scratch, render):
             raise ValueError("extracted bundle version mismatch")
         if platform.system() == "Darwin":
             subprocess.run(["codesign", "--verify", "--strict", bundle / "Patina Studio.app"], check=True)
+        verify_notices(bundle / "third-party")
         sdk = bundle / "sdk"
         workspace_data(sdk)
         suffix = ".exe" if os.name == "nt" else ""
