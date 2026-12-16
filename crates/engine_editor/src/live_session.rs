@@ -713,9 +713,7 @@ impl StudioState {
             if recovered {
                 self.adopt_replaced_map();
             }
-            if let Some(sel) = self.selected_entity
-                && !self.doc.entities.contains_key(&sel)
-            {
+            if self.active_primary_removed() {
                 self.secondary_selection.clear();
                 self.selected_entity = None;
             }
@@ -1001,5 +999,65 @@ impl Lender for SharedMap<'_> {
             loop_drafts: &mut s.loop_drafts,
             scene_path: &s.scene_path,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_scene::command_bus::SceneEdit;
+
+    // Sample at the same boundary as a second client's session_info, after the
+    // first lend but before after_foreign_change. No timing dependency on the
+    // frame budget or on when two clients' requests reach the host.
+    fn active_selection_between_lends(undo_creation: bool) {
+        let mut studio = StudioState::new_with_sample();
+        let other = *studio.doc.entities.keys().next().unwrap();
+        let primary = studio
+            .place_prefab_at("npc.villager", glam::Vec2::ZERO)
+            .unwrap();
+        studio.select_entity(Some(other), false);
+        studio.select_entity(Some(primary), true);
+        let origin = studio.undo.origin();
+        let mut map = SharedMap {
+            studio: &mut studio,
+            origin,
+        };
+        assert_eq!(json!(map.selection())["total"], 2);
+        {
+            let lent = map.lend();
+            lent.history.set_actor("stdio:writer");
+            if undo_creation {
+                assert!(
+                    lent.history
+                        .undo(lent.doc, lent.registry, lent.prefabs)
+                        .unwrap()
+                        .is_some()
+                );
+            } else {
+                SceneEdit::DeleteEntity { entity: primary }
+                    .execute(lent.history, lent.doc, lent.registry, lent.prefabs, None)
+                    .unwrap();
+            }
+            assert!(!lent.doc.entities.contains_key(&primary));
+            assert!(lent.doc.entities.contains_key(&other));
+        }
+        assert_eq!(
+            json!(map.selection()),
+            json!({"ids":[],"total":0,"truncated":false})
+        );
+        // Reading must not itself clear Studio's selection.
+        assert_eq!(map.studio.selected_entity, Some(primary));
+        assert!(map.studio.secondary_selection.contains(&other));
+    }
+
+    #[test]
+    fn selection_presence_between_lends_after_delete() {
+        active_selection_between_lends(false);
+    }
+
+    #[test]
+    fn selection_presence_between_lends_after_undo_creation() {
+        active_selection_between_lends(true);
     }
 }

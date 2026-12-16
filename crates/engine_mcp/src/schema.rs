@@ -144,7 +144,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "session_info",
         "selection",
-        "Studio's read-only entity selection for the shared map, even in a background tab. ids contains up to 64 decimal strings, primary first then others in numeric order. total counts all live selected entities. truncated means some IDs were omitted. Empty ids means none selected. Null means no selection provider, including headless sessions. Read again for changes. Selection does not advance the revision or event cursor.",
+        "Studio's read-only entity selection for the shared map. ids contains up to 64 decimal strings, primary first if still present, then others in numeric order. Removing the primary clears the active tab's selection. A background tab keeps surviving IDs. total counts all live selected entities. truncated means some IDs were omitted. Empty ids means none selected. Null means no selection provider, including headless sessions. Read again for changes. Selection does not advance the revision or event cursor.",
     ),
     (
         "session_info",

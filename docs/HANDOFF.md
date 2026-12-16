@@ -10656,3 +10656,13 @@ Measured full stdio responses in bytes on Linux, before and after, with identica
 | Open | 27,103 → 26,872 | 30,917 → 30,633 | 28,936 → 28,698 | 32,746 → 32,455 |
 
 All eight responses matched after removing only top-level tool descriptions. The longer indexed help is unchanged. All recorded search phrases passed, and querying the 96 distinct words in the old summaries still found every corresponding tool (187 pairs). Unrecorded queries for exact old sentences may differ. All 558 MCP tests, strict all-target MCP Clippy, formatting and the tooling boundary check passed. README verified unaffected.
+
+## Codex branch `codex-session-selection-nits` (from `ae00431`)
+
+On the active tab, Studio clears the whole selection after an agent removes the primary. A `session_info` read earlier in that same pump could still report the surviving secondary IDs. Parked tabs have a different rule and keep their surviving IDs.
+
+The read and Studio’s end-of-pump cleanup now use the same check for a removed primary. Reading leaves Studio’s actual selection alone. `docs_search` says the primary comes first if still present. A parked tab keeps its remaining IDs in numeric order without promoting one. No protocol change. README verified unaffected.
+
+Two tests on the previous code returned the surviving ID instead of an empty selection after Delete and Undo of creation. They sample the real lender between the command and cleanup, independent of scheduling. Separate stdio tests exercise an attached writer and a read-only observer after cleanup. A parked-tab test checks the remaining IDs before and after reactivation. All nine selection cases passed five additional runs.
+
+Linux passed 561 MCP tests, 186 serial editor library tests and 15 two-map tab tests. One installed-player test stayed ignored. Workspace formatting, strict native all-target and wasm32 library Clippy for both crates, and the tooling boundary passed. The indexed selection text grew by 86 bytes. All eight `tools/list` sizes stayed identical to the table above, largest 32,455 bytes with 313 spare. No hosted CI or Windows or macOS runtime checks ran.

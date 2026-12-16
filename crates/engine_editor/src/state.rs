@@ -1274,10 +1274,25 @@ pub struct BehaviorCard {
 pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
 
 impl StudioState {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn active_primary_removed(&self) -> bool {
+        self.selected_entity
+            .is_some_and(|id| !self.doc.entities.contains_key(&id))
+    }
+
     /// Read the shared tab by history identity without changing the visible map.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn selection_for(&self, origin: u64) -> Option<engine_mcp::embed::MapSelection> {
         let (doc, primary, secondary) = if self.undo.origin() == origin {
+            // A read between lends precedes after_foreign_change. Report the
+            // same empty group without mutating Studio during a read.
+            if self.active_primary_removed() {
+                return Some(engine_mcp::embed::MapSelection::new(
+                    &self.doc,
+                    None,
+                    &BTreeSet::new(),
+                ));
+            }
             (&self.doc, self.selected_entity, &self.secondary_selection)
         } else {
             let tab = self

@@ -1802,3 +1802,93 @@ fn selection_presence_bounds_the_list_and_preserves_large_primary_ids() {
         json!({"ids":ids,"total":65,"truncated":true})
     );
 }
+
+fn active_selection_after_removal(undo_creation: bool) {
+    let (_p, sessions, root, mut studio, writer) = studio_sharing_meadowbrook();
+    let mut cmd = super::command(&root, MAIN, false);
+    cmd.env(engine_session::SESSION_DIR_ENV, sessions.path().join("s"));
+    let reader = pump_while(&mut studio, || super::Client::launch_as(cmd, "observer"));
+    let (writer, created) = agent(&mut studio, writer, |c| {
+        let expected = revision(c);
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":expected,"dry_run":false,
+            "label":"Spawn","edits":[{"op":"entity.spawn","position":[48,32]}]}),
+            true,
+        )
+    });
+    let id = &created["created_entities"][0];
+    let primary = SceneEntityId(id.as_str().unwrap().parse().unwrap());
+    studio.select_entity(Some(SceneEntityId(1)), false);
+    studio.select_entity(Some(primary), true);
+    let read = |c: &mut super::Client| c.call("session_info", json!({}), true);
+    let (reader, before) = agent(&mut studio, reader, read);
+    assert_eq!(before["permission"], "read");
+    assert_eq!(
+        before["selection"],
+        json!({"ids":[id,"1"],"total":2,"truncated":false})
+    );
+    let (_writer, removed) = agent(&mut studio, writer, |c| {
+        if undo_creation {
+            let undo = c.call(
+                "undo",
+                json!({"expected_revision":created["revision"],"entry":created["entry"]}),
+                true,
+            );
+            assert_eq!(undo["entry"], created["entry"]);
+            undo
+        } else {
+            c.call(
+                "transaction_apply",
+                json!({"expected_revision":created["revision"],
+                "label":"Delete","dry_run":false,"edits":[{"op":"entity.delete","entity":id}]}),
+                true,
+            )
+        }
+    });
+    assert!(!studio.doc.entities.contains_key(&primary));
+    assert!(studio.doc.entities.contains_key(&SceneEntityId(1)));
+    assert_eq!(studio.selected_entity, None);
+    assert!(studio.selected_entities().is_empty());
+    let (_reader, after) = agent(&mut studio, reader, read);
+    assert_eq!(after["revision"], removed["revision"]);
+    assert_eq!(
+        after["selection"],
+        json!({"ids":[],"total":0,"truncated":false})
+    );
+}
+
+#[test]
+fn selection_presence_active_primary_deleted_by_agent() {
+    active_selection_after_removal(false);
+}
+
+#[test]
+fn selection_presence_active_primary_creation_undone_by_agent() {
+    active_selection_after_removal(true);
+}
+
+#[test]
+fn selection_presence_parked_primary_removal_keeps_other_ids_without_promoting_one() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    studio.select_entity(Some(SceneEntityId(2)), false);
+    studio.select_entity(Some(SceneEntityId(1)), true);
+    studio.select_entity(Some(SceneEntityId(3)), true);
+    studio.open_project_file("scenes/north.scene.json");
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["selection"]["ids"], json!(["3", "1", "2"]));
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":info["revision"],
+            "label":"Delete","dry_run":false,"edits":[{"op":"entity.delete","entity":"3"}]}),
+            true,
+        );
+    });
+    let read = |c: &mut super::Client| c.call("session_info", json!({}), true)["selection"].clone();
+    let (c, parked) = agent(&mut studio, c, read);
+    assert_eq!(parked, json!({"ids":["1","2"],"total":2,"truncated":false}));
+    studio.open_project_file(MAIN);
+    assert_eq!(studio.selected_entity, None);
+    assert_eq!(agent(&mut studio, c, read).1, parked);
+}

@@ -496,7 +496,12 @@ fn selection_presence_is_documented_as_output_only() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|m| m["tool"] == "session_info" && m["output"] == "selection"),
+            .any(|m| m["tool"] == "session_info"
+                && m["output"] == "selection"
+                && m["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("primary first if still present")),
         "{found}"
     );
 }
