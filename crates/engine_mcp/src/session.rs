@@ -431,6 +431,8 @@ pub struct Session {
     retained: Option<Box<document::Retained>>,
     /// Snapshot for session_info only. Cleared when handing the map back.
     pub(crate) lent_map_drafts: bool,
+    /// Open-tab check for one loop reload. A map-only lender cannot confirm this.
+    pub(crate) lent_loop_tab: Option<bool>,
     pub(crate) opened_target: Option<(String, u64)>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
@@ -681,6 +683,7 @@ impl Session {
             binding: None,
             opened_target: None,
             lent_map_drafts: false,
+            lent_loop_tab: None,
             host_gpu: None,
         }
     }
@@ -699,6 +702,7 @@ impl Session {
         };
         // Also runs when a malformed or interrupted request never consumed its snapshot.
         self.lent_map_drafts = false;
+        self.lent_loop_tab = None;
         animators.clear();
         std::mem::swap(&mut self.doc, map.doc);
         std::mem::swap(&mut self.history, map.history);
@@ -1278,10 +1282,16 @@ impl Session {
         if name == "sound_loop" {
             let writable = self.writable();
             let hosted = self.is_lent().then_some(&mut self.loop_drafts);
-            let discard = args["op"] == "discard";
-            let (mut result, label) = self.loops.call(&self.root, args, writable, hosted)?;
-            let tier = if discard {
-                let tier = engine_scene::tier::of_change("sound_loop.discard");
+            let command = match args["op"].as_str() {
+                Some("discard") => Some("sound_loop.discard"),
+                Some("reload") => Some("sound_loop.reload"),
+                _ => None,
+            };
+            let (mut result, label) =
+                self.loops
+                    .call(&self.root, args, writable, hosted, self.lent_loop_tab)?;
+            let tier = if let Some(command) = command {
+                let tier = engine_scene::tier::of_change(command);
                 result["tier"] = json!(tier);
                 tier
             } else {

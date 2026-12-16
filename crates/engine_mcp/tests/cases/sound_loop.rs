@@ -151,7 +151,7 @@ fn loop_points_set_over_mcp_are_the_ones_studio_opens_and_undo_restores_them() {
 }
 
 #[test]
-fn standalone_discard_refuses_preview_and_commit_and_preserves_the_last_save() {
+fn standalone_discard_and_reload_refuse_preview_and_commit_and_preserve_the_last_save() {
     let (_p, root) = project(Some(VOLUME));
     let mut c = open(&root, true);
     let first = read(&mut c, true);
@@ -163,14 +163,16 @@ fn standalone_discard_refuses_preview_and_commit_and_preserves_the_last_save() {
         true,
     );
     let saved = side(&root).unwrap();
-    for dry_run in [true, false] {
-        let refused = c.call(
-            "sound_loop",
-            json!({"op": "discard", "path": TRACK, "expected_revision": done["revision"], "dry_run": dry_run}),
-            false,
-        );
-        assert_eq!(refused["code"], "sound_loop_not_hosted", "{refused}");
-        assert_eq!(side(&root).unwrap(), saved);
+    for op in ["discard", "reload"] {
+        for dry_run in [true, false] {
+            let refused = c.call(
+                "sound_loop",
+                json!({"op": op, "path": TRACK, "expected_revision": done["revision"], "dry_run": dry_run}),
+                false,
+            );
+            assert_eq!(refused["code"], "sound_loop_not_hosted", "{refused}");
+            assert_eq!(side(&root).unwrap(), saved);
+        }
     }
     c.call("sound_loop", json!({"op": "undo"}), true);
     assert_eq!(side(&root).as_deref(), Some(VOLUME.as_bytes()));

@@ -23,6 +23,7 @@ const MOVED: &[(&str, &str)] = &[
     ("session_info", "session scope"),
     ("session_lease", "lease_held"),
     ("sound_loop", "sample frames"),
+    ("sound_loop", "sound_loop.reload"),
     ("sprite_import_stage", "ordered project pngs"),
     ("transaction_apply", "idempotency key"),
 ];
@@ -36,6 +37,13 @@ fn a_tool_s_full_description_is_found_by_docs_search() {
     let mut c = Client::with_permissions(root.path(), true, true);
     let listed = c.rpc("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
+    let sound = tools.iter().find(|t| t["name"] == "sound_loop").unwrap();
+    assert!(
+        sound["inputSchema"]["properties"]["op"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reload"))
+    );
     let lease = tools.iter().find(|t| t["name"] == "session_lease").unwrap();
     let input = &lease["inputSchema"];
     assert_eq!(input["required"], json!(["op", "dry_run"]));

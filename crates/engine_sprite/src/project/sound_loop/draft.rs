@@ -3,6 +3,7 @@ use engine_core::digest::sha256_bytes;
 use engine_scene::document::{
     MAX_DRAFT_RECOVERY_BYTES, autosave_path_for, read_draft_recovery, write_replacement,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,9 +43,9 @@ impl std::ops::DerefMut for LoopDrafts {
     }
 }
 
-/// Shared Studio refusal and MCP diagnostic for a hosted loop discard.
+/// Shared Studio refusal and MCP diagnostic for a hosted loop draft.
 #[derive(Debug)]
-pub struct DiscardError {
+pub struct LoopDraftError {
     pub code: &'static str,
     pub path: String,
     pub message: &'static str,
@@ -53,15 +54,18 @@ pub struct DiscardError {
     pub hint: &'static str,
 }
 
-impl std::fmt::Display for DiscardError {
+impl std::fmt::Display for LoopDraftError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} (`{}`). {}", self.message, self.path, self.hint)
     }
 }
 
-impl std::error::Error for DiscardError {}
+impl std::error::Error for LoopDraftError {}
 
-impl DiscardError {
+/// Original name for discard callers.
+pub type DiscardError = LoopDraftError;
+
+impl LoopDraftError {
     fn unavailable(path: &str, message: &'static str, actual: impl ToString) -> Self {
         Self {
             code: "sound_loop_recovery_unavailable",
@@ -276,6 +280,71 @@ impl LoopDraft {
             recovery_written: None,
         }
     }
+
+    /// Adopt the saved loop after the host confirms the sound has no open tab.
+    /// This never opens, claims or removes a recovery copy.
+    /// As with prefab reload, Undo edits the range against the *new* disk baseline.
+    /// A preview returns the projected draft at the caller's current revision.
+    pub fn reload(&mut self, dry_run: bool) -> Result<(Cow<'_, Self>, bool), LoopDraftError> {
+        if self.dirty() {
+            return Err(LoopDraftError {
+                code: "sound_loop_dirty",
+                path: self.sound.clone(),
+                message: "The loop has unsaved edits",
+                expected: "saved loop points".into(),
+                actual: "unsaved loop points".into(),
+                hint: "Review with sound_loop read. Save to keep edits or explicitly discard them before reopening.",
+            });
+        }
+        if self.recovered() {
+            return Err(LoopDraftError {
+                code: "sound_loop_recovery_owned",
+                path: self.recovery_path().to_string_lossy().into_owned(),
+                message: "The loop draft owns a recovery copy",
+                expected: "no owned recovery copy".into(),
+                actual: "owned recovery copy".into(),
+                hint: "Review the copy. Use sound_loop discard to check and remove it, then read again.",
+            });
+        }
+        let track = super::read(&self.root, &self.sound).map_err(|reason| LoopDraftError {
+            code: "sound_loop_refused",
+            path: self.sound.clone(),
+            message: "Cannot reload the saved loop",
+            expected: "a readable track and valid loop metadata".into(),
+            actual: reason,
+            hint: "Check the track and its .meta.json file, then retry reload. The draft is unchanged.",
+        })?;
+        let range = track.range();
+        let frames = track.sound.frames();
+        // Seconds in an unchanged sidecar can resolve differently at a new sample rate.
+        if self.range == range && self.frames == frames && self.original == track.metadata {
+            return Ok((Cow::Borrowed(self), false));
+        }
+        // Only a preview needs a copy. No fallible work remains.
+        let mut preview = dry_run.then(|| self.clone());
+        let next = preview.as_mut().unwrap_or(self);
+        if !dry_run {
+            next.revision = next_revision();
+        }
+        if frames != next.frames {
+            // Older steps may exceed a replacement recording's bounds.
+            next.undo.clear();
+            next.redo.clear();
+        }
+        if next.range != range {
+            if super::check(next.range, frames).is_ok() {
+                next.push_undo();
+            }
+            next.redo.clear();
+        }
+        next.editing = None;
+        next.range = range;
+        next.saved = range;
+        next.frames = frames;
+        next.original = track.metadata;
+        Ok((preview.map_or(Cow::Borrowed(self), Cow::Owned), true))
+    }
+
     /// Write the unsaved loop points as a crash-recovery file next to the audio metadata.
     pub fn write_recovery(&mut self) -> Result<(), String> {
         let body = LoopRecovery {
@@ -295,15 +364,17 @@ impl LoopDraft {
         let _ = self.clear_recovery(false);
         self.recovery_written = None;
     }
+    fn recovery_path(&self) -> std::path::PathBuf {
+        // Keep project separators even on Windows with a verbatim root.
+        let sidecar = std::path::Path::new(&self.sound).with_added_extension("meta.json");
+        autosave_path_for(&sidecar)
+    }
     fn clear_recovery(&mut self, dry_run: bool) -> Result<(), DiscardError> {
         use super::super::files::{ReadKind, read_optional_checked};
         let Some(owned) = self.recovery_written else {
             return Ok(());
         };
-        // Build the relative name before joining the root, keeping project separators
-        // even on Windows with a verbatim root.
-        let sidecar = std::path::Path::new(&self.sound).with_added_extension("meta.json");
-        let path = autosave_path_for(&sidecar);
+        let path = self.recovery_path();
         let relative = path.to_string_lossy();
         let limit = usize::try_from(MAX_DRAFT_RECOVERY_BYTES).map_err(|_| {
             DiscardError::unavailable(
@@ -406,15 +477,18 @@ impl LoopDraft {
             return;
         }
         if endpoint.is_none() || self.editing != endpoint {
-            if self.undo.len() == 128 {
-                self.undo.pop_front();
-            }
-            self.undo.push_back(self.range);
+            self.push_undo();
         }
         self.redo.clear();
         self.range = range;
         self.editing = endpoint.filter(|_| dragging);
         self.changed();
+    }
+    fn push_undo(&mut self) {
+        if self.undo.len() == 128 {
+            self.undo.pop_front();
+        }
+        self.undo.push_back(self.range);
     }
     pub fn finish_drag(&mut self) {
         self.editing = None;
@@ -483,6 +557,70 @@ mod tests {
         let (draft, _) = drafts.open(sound, || LoopDraft::new([0, 8], 8, None, root, sound));
         draft.set([1, 6]).unwrap();
         drafts.discard(sound, false).unwrap();
+    }
+
+    #[test]
+    fn reload_tracks_frame_bounds_and_keeps_only_playable_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sound = "bell.wav";
+        let path = root.join(sound);
+        let mut draft = LoopDraft::new([0, 8], 8, None, &root, sound);
+        draft.set([1, 7]).unwrap();
+        draft.undo().unwrap();
+        let revision = draft.revision();
+
+        std::fs::write(&path, engine_audio::encode_wav(&[0.; 4], 1, 8000)).unwrap();
+        let (preview, changed) = draft.reload(true).unwrap();
+        assert!(changed);
+        assert_eq!(preview.range(), [0, 4]);
+        assert_eq!(preview.history(), (0, 0));
+        assert_eq!(draft.revision(), revision);
+        assert_eq!(draft.history(), (0, 1));
+        assert!(draft.reload(false).unwrap().1);
+        assert_ne!(draft.revision(), revision);
+        assert_eq!(draft.range(), [0, 4]);
+        assert!(draft.undo().is_none() && draft.redo().is_none());
+        assert!(draft.set([1, 5]).is_err());
+
+        std::fs::write(&path, engine_audio::encode_wav(&[0.; 10], 1, 8000)).unwrap();
+        assert!(draft.reload(false).unwrap().1);
+        draft.undo().unwrap();
+        assert_eq!(draft.range(), [0, 4]);
+        draft.redo().unwrap();
+        assert_eq!(draft.saved_range(), [0, 10]);
+        draft.set([1, 9]).unwrap();
+    }
+
+    #[test]
+    fn metadata_only_reload_keeps_history_and_updates_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sound = "bell.wav";
+        std::fs::write(
+            root.join(sound),
+            engine_audio::encode_wav(&[0.; 8], 1, 8000),
+        )
+        .unwrap();
+        let mut draft = LoopDraft::new([0, 8], 8, None, &root, sound);
+        draft.set([1, 6]).unwrap();
+        draft.undo().unwrap();
+        let old = draft.revision();
+        let side = root.join("bell.wav.meta.json");
+        std::fs::write(&side, r#"{"extra":42}"#).unwrap();
+        assert!(draft.reload(false).unwrap().1);
+        assert_ne!(draft.revision(), old);
+        let fresh = draft.revision();
+        assert!(!draft.reload(false).unwrap().1);
+        assert_eq!(draft.revision(), fresh);
+        assert_eq!(draft.history(), (0, 1));
+        draft.redo().unwrap();
+        draft.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&side).unwrap()).unwrap();
+        assert_eq!(saved["extra"], 42);
+        assert_eq!(saved["loop_start_samples"], 1);
+        assert_eq!(saved["loop_end_samples"], 6);
     }
 
     #[test]

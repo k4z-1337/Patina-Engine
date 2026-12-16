@@ -4,6 +4,10 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Sound loops
+
+- Hosted `sound_loop` accepts `reload` for a clean draft without an open Studio tab or owned recovery copy. Rust hosts can use `EmbeddedHost::pump_with` to supply tab state. `PumpReport` literals need `loop_reloads` or `..Default::default()`. The existing `DiscardError` name remains available as an alias for `LoopDraftError`.
+
 ### Map creation
 
 - Map creation previews and applies report `created_scripts` (owned by Undo) and `reused_scripts` (kept) next to `scripts`. Undo and rollback remove only the empty folders the action itself created. If another map cannot be read or parsed while Undo checks companion use, Undo keeps every file and names the blocking map (`project.references.map_unreadable` / `map_unparseable`, with `map`). `FileUndoRecord::CreatedMap` gains a `folders` field, and `file_ops::maps::create_with_report` returns the split.

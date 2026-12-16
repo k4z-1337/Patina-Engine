@@ -6,7 +6,7 @@
 //! them.
 mod draft;
 use super::export;
-pub use draft::{DiscardError, LoopDraft, LoopDrafts, unsaved};
+pub use draft::{DiscardError, LoopDraft, LoopDraftError, LoopDrafts, unsaved};
 use engine_assets::{AUDIO_LOOP_META_VERSION, AudioFormat, AudioLoopMeta};
 use engine_audio::{Sound, decode_audio};
 use std::path::Path;

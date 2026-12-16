@@ -208,6 +208,8 @@ pub struct PumpReport {
     pub revision_after: u64,
     /// An agent saved the map.
     pub saved: bool,
+    /// Each committed loop reload and its new saved baseline, in request order.
+    pub loop_reloads: Vec<(String, u64, [u64; 2])>,
     /// The changes agents made, oldest first.
     pub foreign: Vec<ForeignChange>,
     /// Every path an agent's change touched during the pump: of the entries agents made, and
@@ -465,6 +467,31 @@ impl EmbeddedHost {
                 LenderCall::Viewport => {
                     self.hub.handle_with(event, &mut self.host, Some(lender));
                 }
+                LenderCall::ReloadLoop(path) => {
+                    // Only Studio knows about hidden as well as visible sound tabs.
+                    // Check between lends, after any Files actions in this pump.
+                    let tabbed = lender
+                        .files()
+                        .files()
+                        .open_tabs
+                        .iter()
+                        .any(|tab| tab.canonical_path() == path);
+                    let mut lent = lender.lend();
+                    let revision = lent.loop_drafts.get(&path).map(|d| d.revision());
+                    with_lent(&mut self.host, &mut lent, |host| {
+                        if let Some(session) = host.session_mut() {
+                            session.lent_loop_tab = Some(tabbed);
+                        }
+                        self.hub.handle(event, host);
+                    });
+                    if let Some(draft) = lent.loop_drafts.get(&path)
+                        && Some(draft.revision()) != revision
+                    {
+                        report
+                            .loop_reloads
+                            .push((path, draft.revision(), draft.saved_range()));
+                    }
+                }
                 LenderCall::SessionInfo => {
                     let dirty = lender.has_map_drafts();
                     with_lent(&mut self.host, &mut lender.lend(), |host| {
@@ -606,6 +633,7 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
 
 enum LenderCall {
     FileEdit { opening: bool },
+    ReloadLoop(String),
     SessionInfo,
     Viewport,
     UnsavedDrafts,
@@ -624,6 +652,9 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         "project_file_edit" => Some(LenderCall::FileEdit {
             opening: request["params"]["arguments"]["op"] == "open",
         }),
+        "sound_loop" if request["params"]["arguments"]["op"] == "reload" => Some(
+            LenderCall::ReloadLoop(request["params"]["arguments"]["path"].as_str()?.to_owned()),
+        ),
         "session_info" => Some(LenderCall::SessionInfo),
         "viewport" => Some(LenderCall::Viewport),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),

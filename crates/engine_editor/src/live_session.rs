@@ -461,7 +461,7 @@ impl StudioState {
         }
         let scripts = self.script_revisions();
         let prefabs = self.prefab_revisions();
-        let loops = self.loop_revisions();
+        let mut loops = self.loop_revisions();
         let origin = sharing.origin;
         let active = self.undo.origin() == origin;
         let report = sharing.host.pump_with(
@@ -497,6 +497,15 @@ impl StudioState {
         self.after_foreign_change(&report, active);
         self.after_foreign_scripts(&scripts);
         self.after_foreign_prefabs(&prefabs);
+        // Compare later edits with the freshly loaded baseline. Otherwise a
+        // reload in this pump looks like a save, even when no file was written.
+        for (path, revision, saved) in &report.loop_reloads {
+            self.log(
+                LogLevel::Info,
+                format!("An agent reloaded loop points for `{path}`."),
+            );
+            loops.0.insert(path.clone(), (*revision, *saved));
+        }
         self.after_foreign_loops(&loops);
         Some(report)
     }

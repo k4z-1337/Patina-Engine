@@ -203,6 +203,20 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
         assert_eq!(c.call("session_info", json!({}), true)["scene"], MAP);
     });
 
+    // This lender has no tab list. Never assume a held sound is tabless.
+    std::fs::write(root.join("bell.wav"), super::sound_loop::wav(8)).unwrap();
+    let (c, (), _) = agent(&mut host, &mut lender, c, |c| {
+        let draft = c.call("sound_loop", json!({"op":"read","path":"bell.wav"}), true);
+        for dry_run in [true, false] {
+            let err = c.call(
+                "sound_loop",
+                json!({"op":"reload","path":"bell.wav","expected_revision":draft["revision"],"dry_run":dry_run}),
+                false,
+            );
+            assert_eq!(err["code"], "sound_loop_tabs_unavailable", "{err}");
+        }
+    });
+
     // A bare map lender has no camera. Never fall back to a detached headless view.
     let original = lender.doc.clone();
     let saved = std::fs::read(&lender.path).unwrap();

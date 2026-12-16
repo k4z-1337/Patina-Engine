@@ -33,6 +33,7 @@ enum Op {
     Redo,
     Save,
     Discard,
+    Reload,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +78,7 @@ impl Loops {
         args: Value,
         writable: bool,
         hosted: Option<&mut sound_loop::LoopDrafts>,
+        tabbed: Option<bool>,
     ) -> Result<(Value, Option<String>), Value> {
         let a: Args = crate::session::arguments(args)?;
         if !a.dry_run && !matches!(a.op, Op::Read) && !writable {
@@ -88,14 +90,14 @@ impl Loops {
             ));
         }
         if let Some(drafts) = hosted {
-            return lent(drafts, root, a);
+            return lent(drafts, root, a, tabbed);
         }
         match a.op {
-            Op::Save | Op::Redo | Op::Discard => Err(failure(
+            Op::Save | Op::Redo | Op::Discard | Op::Reload => Err(failure(
                 "sound_loop_not_hosted",
                 "This session saves each set immediately",
                 "op",
-                "Use read, set or undo. Separate save, redo and discard require Studio to host the draft.",
+                "Use read for the current file, set or undo. Separate save, redo, discard and reload require Studio to host the draft.",
             )),
             Op::Read => {
                 let path = required(a.path.as_ref(), "path")?;
@@ -174,11 +176,19 @@ impl Loops {
     }
 }
 
+fn draft_error(error: sound_loop::LoopDraftError) -> Value {
+    let mut err = failure(error.code, error.message, &error.path, error.hint);
+    err["expected"] = json!(error.expected);
+    err["actual"] = json!(error.actual);
+    err
+}
+
 /// Hosted edits live in the tab. Only an explicit save writes the sidecar.
 fn lent(
     drafts: &mut sound_loop::LoopDrafts,
     root: &Path,
     a: Args,
+    tabbed: Option<bool>,
 ) -> Result<(Value, Option<String>), Value> {
     let path = required(a.path.as_ref(), "path")?;
     if matches!(a.op, Op::Read) {
@@ -226,8 +236,9 @@ fn lent(
     }
     let before = held.range();
     let old_revision = held.revision();
+    // Reload and discard need the real recovery ownership, even during preview.
     let mut preview;
-    let draft = if a.dry_run && !matches!(a.op, Op::Discard) {
+    let draft = if a.dry_run && !matches!(a.op, Op::Discard | Op::Reload) {
         preview = held.preview();
         &mut preview
     } else {
@@ -268,17 +279,47 @@ fn lent(
             "Save"
         }
         Op::Discard => {
-            let changed = drafts.discard(path, a.dry_run).map_err(|error| {
-                let mut err = failure(error.code, error.message, &error.path, error.hint);
-                err["expected"] = json!(error.expected);
-                err["actual"] = json!(error.actual);
-                err
-            })?;
+            let changed = drafts.discard(path, a.dry_run).map_err(draft_error)?;
             let discarded = changed && !a.dry_run;
             return Ok((
                 json!({"path":path,"before":before,"draft":!discarded,"changed":changed,
                     "dry_run":a.dry_run,"discarded":discarded}),
                 discarded.then(|| format!("Discard loop points · {path}")),
+            ));
+        }
+        Op::Reload => {
+            if tabbed != Some(false) {
+                let (code, actual, hint) = if tabbed.is_some() {
+                    (
+                        "file_open_in_studio",
+                        "open sound tab",
+                        "Review the sound in Studio, close its tab and use sound_loop read to reopen from disk.",
+                    )
+                } else {
+                    (
+                        "sound_loop_tabs_unavailable",
+                        "unknown tab state",
+                        "Use a Studio host that lends its project files to check for open tabs.",
+                    )
+                };
+                let mut err = failure(
+                    code,
+                    format!("Reload needs a tabless draft for `{path}`"),
+                    path,
+                    hint,
+                );
+                err["expected"] = json!("no open sound tab");
+                err["actual"] = json!(actual);
+                return Err(err);
+            }
+            let (projected, changed) = draft.reload(a.dry_run).map_err(draft_error)?;
+            let mut result = view(path, &projected);
+            result["before"] = json!(before);
+            result["dry_run"] = json!(a.dry_run);
+            result["changed"] = json!(changed);
+            return Ok((
+                result,
+                (!a.dry_run && changed).then(|| format!("Reload loop points · {path}")),
             ));
         }
         Op::Read => return Ok((view(path, draft), None)),
@@ -307,9 +348,9 @@ fn view(path: &str, d: &sound_loop::LoopDraft) -> Value {
 pub(crate) fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "sound_loop",
-        description: "Read or edit loops.",
+        description: "Loop points.",
         access: Access::PreviewOrWrite,
-        input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo","redo","save","discard"]},"path":{"type":"string"},
+        input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo","redo","save","discard","reload"]},"path":{"type":"string"},
             "loop":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},
             "expected_revision":{"type":"string"},"dry_run":{"type":"boolean"}},
             "required":["op"],"additionalProperties":false}),
