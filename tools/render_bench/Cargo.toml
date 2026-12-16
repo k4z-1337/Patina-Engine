@@ -5,16 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Head-to-head measuring harness: the current engine_render renderer against the lean engine_gpu_2d renderer on identical generated scenes. A tool only; never linked into a game or the Wasm build."
+description = "Measuring harness for the engine_render 2D renderer on generated scenes and the real Meadowbrook template. A tool only; never linked into a game or the Wasm build."
 
 [lints]
 workspace = true
 
 [features]
 default = []
-# Each renderer has its own binary and feature, so each binary links one renderer only.
+# The renderer binary has its own feature, so the suite and tools link no renderer.
 current = ["dep:engine_render", "dep:engine_core", "dep:engine_assets", "dep:glam"]
-lean = ["dep:engine_gpu", "dep:engine_gpu_2d"]
 # The current renderer with timestamp queries: `engine_render` asks for them only with its
 # `profiling` feature, which also runs its own frame timer. Packaged as
 # `render-bench-current-timed`, used only for GPU-timed runs.
@@ -30,11 +29,6 @@ path = "src/bin/current.rs"
 required-features = ["current"]
 
 [[bin]]
-name = "render-bench-lean"
-path = "src/bin/lean.rs"
-required-features = ["lean"]
-
-[[bin]]
 name = "render-bench-extract-meadowbrook"
 path = "src/bin/extract_meadowbrook.rs"
 required-features = ["meadowbrook"]
@@ -43,11 +37,6 @@ required-features = ["meadowbrook"]
 name = "render-bench-wasm-probe-current"
 path = "src/bin/wasm_probe_current.rs"
 required-features = ["current"]
-
-[[bin]]
-name = "render-bench-wasm-probe-lean"
-path = "src/bin/wasm_probe_lean.rs"
-required-features = ["lean"]
 
 [[bin]]
 name = "render-bench-size"
@@ -74,8 +63,6 @@ engine_render = { workspace = true, optional = true }
 engine_core = { workspace = true, optional = true }
 engine_assets = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
-engine_gpu = { workspace = true, optional = true, features = ["raw-wgpu"] }
-engine_gpu_2d = { workspace = true, optional = true }
 engine = { path = "../../crates/engine", optional = true, default-features = false, features = ["scene", "script", "sprites", "tilemap"] }
 engine_scene = { workspace = true, optional = true, features = ["starter-art"] }
 wasm-bindgen-cli-support = { workspace = true, optional = true }

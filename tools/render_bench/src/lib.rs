@@ -1,16 +1,17 @@
-//! Head-to-head measuring harness for Patina's two 2D renderers (hub #2970).
+//! Measuring harness for Patina's 2D renderer (hub #2970).
 //!
-//! The current renderer (`engine_render`, used by games, examples and the exported player) and
-//! the lean one (`engine_gpu_2d`, standalone, not wired in) each draw the same generated
-//! [`scene`] offscreen, in their own process (`render-bench-current`, `render-bench-lean`). Each
-//! run reports its environment, startup, per-frame CPU submit time and wall time to an idle
+//! The renderer (`engine_render`, used by games, examples and the exported player) draws a
+//! generated [`scene`] or the real Meadowbrook template offscreen, in its own process
+//! (`render-bench-current`). It once ran head to head against a second, lean renderer; that
+//! renderer was removed and the comparison is a historical record (`docs/renderer-head-to-head.md`).
+//! Each run reports its environment, startup, per-frame CPU submit time and wall time to an idle
 //! device, heap allocations per frame (Rust's allocator only), draw calls, memory and a capture
 //! of the last frame; [`compare`] diffs two captures. After the capture it renders frames back
 //! to back, two in flight, for the sustained frame time, timed on the GPU by [`gpu_time`]
 //! markers when asked. `render-bench-suite` runs it all on one machine and packs the results
 //! ([`suite`]).
 //!
-//! What it does not do: it changes neither renderer, it never ships in a game or the Wasm
+//! What it does not do: it changes no renderer, it never ships in a game or the Wasm
 //! build, and on a software rasterizer (Mesa lavapipe or llvmpipe, SwiftShader) its GPU-side
 //! times are CPU times of that rasterizer, never real-hardware frame times.
 #![cfg(not(target_family = "wasm"))]
@@ -26,8 +27,6 @@ pub mod suite;
 
 #[cfg(feature = "current")]
 pub mod current;
-#[cfg(feature = "lean")]
-pub mod lean;
 #[cfg(feature = "meadowbrook")]
 pub mod meadowbrook;
 
@@ -42,7 +41,7 @@ use scene::Scene;
 
 /// One renderer, driven frame by frame on one scene.
 pub trait Bench: Sized {
-    /// `"current"` or `"lean"`.
+    /// The renderer's name in reports (`"current"`).
     const RENDERER: &'static str;
 
     /// Creates the device (timed on its own in [`StartupReport::device_ns`]), asking for GPU
@@ -112,7 +111,7 @@ pub struct Options {
 pub const FRAMES_IN_FLIGHT: u32 = 2;
 
 /// Exit code of a renderer binary whose renderer refused the scene through its own typed
-/// capacity error (lean's image slots, for example). A refusal is a result, not a failure; any
+/// capacity error. A refusal is a result, not a failure; any
 /// other error (device, poll, readback, scene file) exits 1 and is a harness failure.
 pub const EXIT_SCENE_REFUSED: u8 = 6;
 

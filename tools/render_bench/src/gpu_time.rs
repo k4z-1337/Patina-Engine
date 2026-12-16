@@ -1,6 +1,6 @@
-//! GPU time from timestamp markers the harness owns, the same for both renderers.
+//! GPU time from timestamp markers the harness owns, independent of the renderer.
 //!
-//! Neither renderer is changed: before each frame the harness submits an empty compute pass
+//! The renderer is not changed: before each frame the harness submits an empty compute pass
 //! that writes a begin timestamp, and after it one that writes an end timestamp. The span
 //! between them is read once, after the last frame, so reading never stalls a frame. What the
 //! span means is in [`crate::report::GpuTimeReport`].

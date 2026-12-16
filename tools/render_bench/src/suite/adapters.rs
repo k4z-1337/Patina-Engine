@@ -1,7 +1,7 @@
-//! Adapter proof: which GPUs each backend offers, which one both renderers will take, and
+//! Adapter proof: which GPUs each backend offers, which one the renderer will take, and
 //! whether that is the GPU the run is meant to measure.
 //!
-//! Neither renderer can be pointed at an adapter: both ask wgpu for the high-performance
+//! The renderer cannot be pointed at an adapter: it asks wgpu for the high-performance
 //! adapter of the backend `WGPU_BACKEND` names, with no surface and no fallback. The suite asks
 //! the same question first, judges the answer before any benchmark, and then checks that every
 //! run reports that same adapter.
@@ -84,7 +84,7 @@ pub struct BackendProof {
     pub backend: String,
     /// Every adapter the backend lists.
     pub adapters: Vec<AdapterRecord>,
-    /// The adapter both renderers will take, if any.
+    /// The adapter the renderer will take, if any.
     pub selected: Option<AdapterRecord>,
     /// `None` when the run may go ahead; otherwise why it must not.
     pub refusal: Option<String>,
@@ -123,7 +123,7 @@ pub fn backend_flag(name: &str) -> Result<wgpu::Backends, String> {
 /// An unknown backend name.
 pub fn probe(backend: &str) -> Result<(Vec<AdapterRecord>, Option<AdapterRecord>), String> {
     let flag = backend_flag(backend)?;
-    // As both renderers build theirs: from the environment, here with the backend fixed.
+    // As the renderer builds its own: from the environment, here with the backend fixed.
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     desc.backends = flag;
     let instance = wgpu::Instance::new(desc);
@@ -217,7 +217,7 @@ pub fn judge(
             .is_some_and(|e| chosen.name.to_lowercase().contains(&e.to_lowercase()));
         if !named {
             return Some(format!(
-                "{backend}: this machine has {} discrete GPUs and wgpu picks one by its own preference; it would take {}. Neither renderer can be pointed at another. Adapters listed:\n{}\nIf that is the GPU to measure, say so with --expect-adapter \"<part of its name>\"; otherwise leave this backend out.",
+                "{backend}: this machine has {} discrete GPUs and wgpu picks one by its own preference; it would take {}. The renderer cannot be pointed at another. Adapters listed:\n{}\nIf that is the GPU to measure, say so with --expect-adapter \"<part of its name>\"; otherwise leave this backend out.",
                 discrete.len(),
                 chosen.line(),
                 list()

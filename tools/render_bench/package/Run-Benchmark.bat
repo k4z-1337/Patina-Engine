@@ -1,5 +1,5 @@
 @echo off
-rem Patina renderer head-to-head: the full run. Double-click this file.
+rem Patina 2D renderer benchmark: the full run. Double-click this file.
 setlocal
 cd /d "%~dp0"
 rem The run stops before benchmarking unless the GPU's name contains this text.
@@ -11,8 +11,8 @@ if not exist "render-bench-suite.exe" (
   pause
   exit /b 9009
 )
-echo Patina renderer head-to-head, full run.
-echo It measures the current and lean 2D renderers on this PC's GPU, on DX12 and Vulkan.
+echo Patina 2D renderer benchmark, full run.
+echo It measures Patina's 2D renderer on this PC's GPU, on DX12 and Vulkan.
 echo The window shows the minutes left; it has never been timed on a real GPU (a guess: 15 to 60 minutes).
 echo Please close other programs and leave the PC alone until it finishes.
 echo Nothing is uploaded. The results stay in the "results" folder next to this file.

@@ -1,18 +1,16 @@
-//! The benchmark smoke CI runs on Mesa (lavapipe and llvmpipe): both renderers draw scenes in
-//! this process for a few frames. No timing is judged here, only that each runs and what it
+//! The benchmark smoke CI runs on Mesa (lavapipe and llvmpipe): the 2D renderer draws scenes
+//! in this process for a few frames. No timing is judged here, only that it runs and what it
 //! draws: software rendering proves no real-GPU frame time.
 //!
 //! Needs a GPU (`ENGINE_GPU_TESTS=1`) and one test thread (Mesa's software drivers have
 //! crashed when run side by side in parallel threads; HANDOFF item 156).
-#![cfg(all(not(target_family = "wasm"), feature = "current", feature = "lean"))]
+#![cfg(all(not(target_family = "wasm"), feature = "current"))]
 
 use std::time::Instant;
 
 use render_bench::current::Current;
-use render_bench::lean::Lean;
 use render_bench::report::Report;
 use render_bench::{Bench, Options, run};
-
 /// `scene` is a generated scene's name, or `file:DIR` for a scene file.
 fn options(scene: &str, table_mode: &str, presorted: bool) -> Options {
     let source = match scene.strip_prefix("file:") {
@@ -57,90 +55,50 @@ fn current(scene: &str, presorted: bool) -> Report {
     report
 }
 
-fn lean(scene: &str, table_mode: &str, presorted: bool) -> Result<Report, String> {
-    let report = run::<Lean>(&options(scene, table_mode, presorted), Instant::now())?;
-    expect_backend(&report);
-    Ok(report)
-}
-
-/// Given sprites in the current renderer's draw order, both renderers draw the same pixels on
-/// each scene, in both lean table modes; each draws every sprite.
+/// The renderer draws every sprite of each generated scene, as generated and presorted, and
+/// the order it is handed them in does not change its pixels.
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn both_renderers_draw_the_same_pixels_from_presorted_sprites() {
+fn current_draws_every_sprite_of_each_scene() {
     for scene in [
         "sprites-10k",
         "textures-31",
+        "textures-256",
         "tilemap",
         "text-glyphs",
         "lights-64",
+        "lights-300",
         "ui-hud",
     ] {
-        let reference = current(scene, true);
+        let generated = current(scene, false);
         assert_eq!(
-            reference.frames.sprites_drawn, reference.scene.sprites,
+            generated.frames.sprites_drawn, generated.scene.sprites,
             "{scene}"
         );
-        for mode in ["native", "bounded"] {
-            let other = lean(scene, mode, true).expect("lean renderer");
-            assert_eq!(
-                other.frames.sprites_drawn, reference.scene.sprites,
-                "{scene} {mode}"
-            );
-            assert_eq!(
-                other.capture_fnv1a64, reference.capture_fnv1a64,
-                "{scene} {mode}: lean's pixels differ from the current renderer's"
-            );
-        }
+        let presorted = current(scene, true);
+        assert_eq!(
+            presorted.capture_fnv1a64, generated.capture_fnv1a64,
+            "{scene}: the renderer sorts its sprites itself"
+        );
     }
 }
 
-/// Recorded difference (hub #2970): handed sprites as generated, lean breaks ties between equal
-/// feet by submission order where the current renderer breaks them by image, so overlapping
-/// sprites of different images draw in another order and the pixels differ.
-#[test]
-#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn as_generated_ties_draw_in_another_order_in_lean() {
-    let reference = current("sprites-10k", false);
-    let other = lean("sprites-10k", "native", false).expect("lean renderer");
-    assert_eq!(other.frames.sprites_drawn, reference.frames.sprites_drawn);
-    assert_ne!(other.capture_fnv1a64, reference.capture_fnv1a64);
-}
-
-/// Recorded difference (hub #2970): lean's PostLights take at most 256 lights a frame and drop
-/// the rest without a word, where the current renderer draws every light.
-#[test]
-#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn lights_beyond_256_are_dropped_by_lean_only() {
-    let reference = current("lights-300", true);
-    let other = lean("lights-300", "native", true).expect("lean renderer");
-    assert_ne!(other.capture_fnv1a64, reference.capture_fnv1a64);
-}
-
 /// The real Meadowbrook template's first frame, extracted by the engine as the exported player
-/// would draw it: both renderers draw the same pixels in both lean table modes, as extracted.
+/// would draw it, through the neutral scene file.
 #[cfg(feature = "meadowbrook")]
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn both_renderers_draw_meadowbrook_alike() {
+fn current_draws_the_extracted_meadowbrook_scene() {
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("render_bench_meadowbrook");
     let scene = render_bench::meadowbrook::extract().expect("Meadowbrook extract");
     assert!(scene.sprites.len() > 300, "{}", scene.sprites.len());
     render_bench::scene_file::save(&scene, &dir).expect("scene file");
-    let source = format!("file:{}", dir.display());
-    let reference = current(&source, false);
+    let reference = current(&format!("file:{}", dir.display()), false);
     assert!(
         reference.frames.sprites_drawn > 60,
         "{}",
         reference.frames.sprites_drawn
     );
-    for mode in ["native", "bounded"] {
-        let other = lean(&source, mode, false).expect("lean renderer");
-        assert_eq!(
-            other.capture_fnv1a64, reference.capture_fnv1a64,
-            "meadowbrook {mode}: lean's pixels differ from the current renderer's"
-        );
-    }
 }
 
 /// One frame drawn and read back.
@@ -150,40 +108,21 @@ fn draw<B: Bench>(bench: &mut B) -> Vec<u8> {
     bench.capture().expect("capture")
 }
 
-/// Both renderers, resized to half size and back as a window is: they agree at each size, and
-/// each draws the frame it drew before the resize.
+/// The renderer, resized to half size and back as a window is, draws the frame it drew before
+/// the resize.
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn both_renderers_agree_through_a_resize_and_back() {
+fn current_draws_the_same_frame_through_a_resize_and_back() {
     let options = options("tilemap", "native", true);
     let mut scene = render_bench::scene::build("tilemap").expect("known scene");
     scene.presort();
-    let mut old =
+    let mut renderer =
         Current::new(Current::device(false).expect("device"), &scene, &options).expect("current");
-    let mut new = Lean::new(Lean::device(false).expect("device"), &scene, &options).expect("lean");
-    let before = (draw(&mut old), draw(&mut new));
-    assert!(before.0 == before.1, "before the resize");
-    old.resize(640, 360).expect("current resize");
-    new.resize(640, 360).expect("lean resize");
-    let half = (draw(&mut old), draw(&mut new));
-    assert_eq!(half.0.len(), 640 * 360 * 4);
-    assert!(half.0 == half.1, "at half size");
-    old.resize(1280, 720).expect("current resize");
-    new.resize(1280, 720).expect("lean resize");
-    let after = (draw(&mut old), draw(&mut new));
-    assert!(
-        after.0 == before.0 && after.1 == before.1,
-        "back at full size"
-    );
-    let lit = render_bench::scene::build("lights-64").expect("known scene");
-    let mut lit_new =
-        Lean::new(Lean::device(false).expect("device"), &lit, &options).expect("lean");
-    assert!(
-        lit_new
-            .resize(640, 360)
-            .unwrap_err()
-            .contains("sprite-only")
-    );
+    let before = draw(&mut renderer);
+    renderer.resize(640, 360).expect("resize");
+    assert_eq!(draw(&mut renderer).len(), 640 * 360 * 4);
+    renderer.resize(1280, 720).expect("resize");
+    assert!(draw(&mut renderer) == before, "back at full size");
 }
 
 /// Exercise a forced wgpu device loss with real textures, UI and lighting.
@@ -206,40 +145,12 @@ fn current_recovers_a_lost_device_to_the_same_pixels() {
     }
 }
 
+/// The pipelined frames run with two in flight. The renderer, built here without
+/// `timestamps`, is never asked for GPU time and says so; asked anyway, it refuses and names the
+/// timed binary.
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn lean_recovers_a_lost_device_to_the_same_pixels() {
-    let options = options("textures-31", "native", true);
-    let mut scene = render_bench::scene::build("textures-31").expect("known scene");
-    scene.presort();
-    let reference = draw(
-        &mut Current::new(Current::device(false).expect("device"), &scene, &options)
-            .expect("current"),
-    );
-    let mut lean = Lean::new(Lean::device(false).expect("device"), &scene, &options).expect("lean");
-    let before = draw(&mut lean);
-    lean.lose_and_recover_device().expect("recovery");
-    let after = draw(&mut lean);
-    assert!(before == reference && after == before);
-}
-
-/// The lean `Renderer2d` has 31 usable texture slots: 256 images are refused when registered,
-/// with the reason, while the current renderer draws them.
-#[test]
-#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn more_images_than_lean_slots_are_refused_by_lean_only() {
-    let reference = current("textures-256", false);
-    assert_eq!(reference.frames.sprites_drawn, 4096);
-    let error = lean("textures-256", "native", false).unwrap_err();
-    assert!(error.contains("registering image 31 of 256"), "{error}");
-}
-
-/// The pipelined frames run with two in flight on both renderers. Lean, asked for timestamps,
-/// times them on the GPU where the backend grants timestamp queries and says why not where it
-/// does not; the current renderer, built here without `timestamps`, is never asked and says so.
-#[test]
-#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
-fn pipelined_frames_run_and_gpu_time_is_measured_or_explained() {
+fn pipelined_frames_run_and_missing_gpu_time_is_explained() {
     let args = |timestamps: bool| {
         let mut a = vec![
             "--scene",
@@ -271,23 +182,6 @@ fn pipelined_frames_run_and_gpu_time_is_measured_or_explained() {
     // Without the `timestamps` feature the current renderer refuses to pretend.
     let refused = run::<Current>(&args(true), Instant::now()).expect_err("no timestamps");
     assert!(refused.contains("render-bench-current-timed"), "{refused}");
-
-    let lean = run::<Lean>(&args(true), Instant::now()).expect("lean renderer");
-    assert_eq!(lean.pipelined.expect("pipelined frames").frames, 6);
-    assert!(lean.gpu_time.requested);
-    match lean.gpu_time.frame_span_ns {
-        Some(span) => {
-            assert!(span.p50 > 0 && span.p50 <= span.max);
-            assert_eq!(lean.gpu_time.unavailable, None);
-        }
-        None => assert!(lean.gpu_time.unavailable.is_some()),
-    }
-    let limits = lean.limits.expect("lean declares its limits");
-    assert_eq!(
-        (limits.post_lights, limits.lit_instances, limits.ui_quads),
-        (256, 65_536, 65_536)
-    );
-    assert_eq!(lean.environment.vendor_id, current.environment.vendor_id);
 }
 
 /// Compare complete readbacks on ordinary (unsorted) input. Include one more

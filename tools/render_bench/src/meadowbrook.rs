@@ -3,8 +3,8 @@
 //! player), then the current renderer's own extract (`extract_sprites`, then
 //! `extract_tilemaps`) at the player's 320x180 view.
 //!
-//! The camera is rounded to whole pixels and the view moved to the origin, so both renderers
-//! draw the same texels at scale 1. The player's 3x upscale, its banner text and its animation
+//! The camera is rounded to whole pixels and the view moved to the origin, so the renderer
+//! draws the texels at scale 1. The player's 3x upscale, its banner text and its animation
 //! are not part of the frame (the text-glyphs scene covers bitmap text).
 
 use engine::core::{Resources, Transform, ViewportConfig, World};

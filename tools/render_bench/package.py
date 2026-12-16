@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Builds the renderer head-to-head package: one folder (and a zip of it) that runs the whole
-comparison on a machine with no Rust toolchain.
+"""Builds the 2D renderer benchmark package: one folder (and a zip of it) that runs the whole
+benchmark on a machine with no Rust toolchain.
 
     python3 tools/render_bench/package.py --out DIR [--platform windows-x86_64]
 
 The folder holds the suite and renderer binaries, the pre-extracted Meadowbrook scene, the
 launch scripts, README.txt, the licenses and SHA256SUMS.txt. It builds each binary in turn
-(each renderer binary with its own features) and prints the package zip's SHA-256 last.
+(the renderer binary with its own features) and prints the package zip's SHA-256 last.
 """
 
 import argparse
@@ -26,7 +26,6 @@ EXE = ".exe" if os.name == "nt" else ""
 BUILDS = [
     ("timestamps", "render-bench-current", "render-bench-current-timed"),
     ("current", "render-bench-current", "render-bench-current"),
-    ("lean", "render-bench-lean", "render-bench-lean"),
     ("", "render-bench-suite", "render-bench-suite"),
     ("meadowbrook", "render-bench-extract-meadowbrook", None),
 ]
@@ -105,7 +104,7 @@ def main():
         shutil.copy2(os.path.join(ROOT, licence), os.path.join(pkg, licence))
     commit = commit_id()
     with open(os.path.join(pkg, "BUILD.txt"), "w", newline="\n") as f:
-        f.write(f"Patina renderer head-to-head package\nplatform: {args.platform}\ncommit: {commit}\n")
+        f.write(f"Patina 2D renderer benchmark package\nplatform: {args.platform}\ncommit: {commit}\n")
 
     files = []
     for base, _, names in os.walk(pkg):

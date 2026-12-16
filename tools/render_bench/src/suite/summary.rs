@@ -1,16 +1,14 @@
 //! `summary.md` and `summary.json`: medians across runs with their spread, the adapter proof,
-//! pixel parity, and every refusal and cap the runs met, as results rather than failures. No
-//! run is singled out as the best; no threshold decides a winner.
+//! and every refusal the runs met, as results rather than failures. No run is singled out as
+//! the best.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
 
 use serde::Serialize;
 use serde_json::Value;
 
 use super::{Entry, Log, Outcome, SuiteOptions, VARIANTS, gib, ms, selected};
-use crate::compare;
 
 /// The median, smallest and largest of one measurement across runs.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -157,12 +155,6 @@ pub struct Row {
     pub capture_hashes: Vec<String>,
     /// The scene as the report describes it.
     pub scene_summary: Option<Value>,
-    /// Limits the renderer declares.
-    pub limits: Option<Value>,
-    /// Pixels against the current renderer, as generated.
-    pub diff_vs_current: Option<Value>,
-    /// Pixels against the current renderer, both handed presorted sprites.
-    pub presorted_diff_vs_current: Option<Value>,
 }
 
 fn row(o: &Outcome, backend: &str, scene: &str, variant: &str) -> Row {
@@ -201,7 +193,6 @@ fn row(o: &Outcome, backend: &str, scene: &str, variant: &str) -> Row {
     let harness_failures = timing
         .iter()
         .chain(timed.iter())
-        .chain(of("presorted").iter())
         .filter(|e| !e.ok() && !(refused.is_some() && e.refused()))
         .map(|e| {
             format!(
@@ -254,34 +245,11 @@ fn row(o: &Outcome, backend: &str, scene: &str, variant: &str) -> Row {
         gpu_invalid_frames,
         capture_hashes: hashes,
         scene_summary: first.map(|r| r["scene"].clone()),
-        limits: first.and_then(|r| (!r["limits"].is_null()).then(|| r["limits"].clone())),
-        diff_vs_current: None,
-        presorted_diff_vs_current: None,
     }
 }
 
 fn count(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-/// Diffs capture `b` against `a`, writing the diff image to `out`.
-fn diff(a: &Path, b: &Path, out: &Path) -> Option<Value> {
-    if !a.is_file() || !b.is_file() {
-        return None;
-    }
-    let result = (|| -> Result<Value, String> {
-        let (wa, ha, pa) = compare::read_png(&a.display().to_string())?;
-        let (wb, hb, pb) = compare::read_png(&b.display().to_string())?;
-        if (wa, ha) != (wb, hb) {
-            return Err(format!("sizes differ: {wa}x{ha} and {wb}x{hb}"));
-        }
-        let (d, image) = compare::diff(wa, ha, &pa, &pb)?;
-        if d.differing_pixels > 0 {
-            compare::write_png(&out.display().to_string(), wa, ha, &image)?;
-        }
-        serde_json::to_value(d).map_err(|e| e.to_string())
-    })();
-    Some(result.unwrap_or_else(Value::String))
 }
 
 fn spread_ms(row: &Row, name: &str) -> String {
@@ -296,19 +264,7 @@ fn median(row: &Row, name: &str) -> Option<u64> {
     row.metrics.get(name).copied().flatten().map(|s| s.median)
 }
 
-fn pixels(d: Option<&Value>) -> String {
-    match d {
-        None => "-".to_owned(),
-        Some(Value::String(e)) => format!("not compared: {e}"),
-        Some(v) => match v["differing_pixels"].as_u64() {
-            Some(0) => "same".to_owned(),
-            Some(n) => format!("{n} px differ (max {})", v["max_channel_diff"]),
-            None => "-".to_owned(),
-        },
-    }
-}
-
-/// Writes `summary.json`, `summary.md` and the diff images into the results folder.
+/// Writes `summary.json` and `summary.md` into the results folder.
 ///
 /// # Errors
 /// When a file cannot be written.
@@ -318,27 +274,7 @@ pub fn write(o: &SuiteOptions, outcome: &Outcome, log: &mut Log) -> Result<(), S
     for proof in &outcome.proofs {
         for scene in &o.scenes {
             for v in &VARIANTS {
-                let mut r = row(outcome, &proof.backend, scene, v.name);
-                if v.name != "current" {
-                    let cap = |prefix: &str, variant: &str| {
-                        dir.join("captures")
-                            .join(format!("{prefix}{}-{scene}-{variant}.png", proof.backend))
-                    };
-                    r.diff_vs_current = diff(
-                        &cap("", "current"),
-                        &cap("", v.name),
-                        &dir.join("diffs")
-                            .join(format!("{}-{scene}-{}.png", proof.backend, v.name)),
-                    );
-                    r.presorted_diff_vs_current = diff(
-                        &cap("presorted-", "current"),
-                        &cap("presorted-", v.name),
-                        &dir.join("diffs").join(format!(
-                            "presorted-{}-{scene}-{}.png",
-                            proof.backend, v.name
-                        )),
-                    );
-                }
+                let r = row(outcome, &proof.backend, scene, v.name);
                 if r.timing.1 > 0 || r.gpu_timed.1 > 0 {
                     rows.push(r);
                 }
@@ -364,22 +300,10 @@ pub fn write(o: &SuiteOptions, outcome: &Outcome, log: &mut Log) -> Result<(), S
         log.line(line);
     }
     log.line(&format!(
-        "(the full summary, with method, caps and caveats, is {})",
+        "(the full summary, with method, refusals and caveats, is {})",
         dir.join("summary.md").display()
     ));
     Ok(())
-}
-
-fn ratio(lean: Option<u64>, current: Option<u64>) -> String {
-    match (lean, current) {
-        (Some(l), Some(c)) if c > 0 => {
-            // Display only.
-            #[allow(clippy::cast_precision_loss)]
-            let r = l as f64 / c as f64;
-            format!("{r:.2}x")
-        }
-        _ => "-".to_owned(),
-    }
 }
 
 fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
@@ -388,10 +312,10 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or(Value::Null);
     let mut s = String::new();
-    let _ = writeln!(s, "# Patina renderer head-to-head: results\n");
+    let _ = writeln!(s, "# Patina 2D renderer benchmark: results\n");
     let _ = writeln!(
         s,
-        "Current renderer (`engine_render`) against lean (`engine_gpu_2d`), offscreen and uncapped. Each number is the **median of every finished run**; the spread (min to max) of each is in `summary.json`. No run is picked as the best, and no threshold names a winner.\n"
+        "The 2D renderer (`engine_render`), offscreen and uncapped. Each number is the **median of every finished run**; the spread (min to max) of each is in `summary.json`. No run is picked as the best.\n"
     );
     if let Some(why) = &outcome.stopped {
         let _ = writeln!(s, "**The suite stopped early:**\n\n```\n{why}\n```\n");
@@ -468,17 +392,14 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
         );
         let _ = writeln!(
             s,
-            "| scene | variant | runs ok | CPU submit p50 / p95 | wall to idle p50 / p95 | pipelined p50 / p95 | GPU span p50 / p95 | draws | allocs/frame | main to first frame | RSS MiB | GPU alloc MiB | pixels vs current | presorted |"
+            "| scene | variant | runs ok | CPU submit p50 / p95 | wall to idle p50 / p95 | pipelined p50 / p95 | GPU span p50 / p95 | draws | allocs/frame | main to first frame | RSS MiB | GPU alloc MiB |"
         );
-        let _ = writeln!(
-            s,
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
-        );
+        let _ = writeln!(s, "|---|---|---|---|---|---|---|---|---|---|---|---|");
         for r in &these {
             if let Some(why) = &r.refused {
                 let _ = writeln!(
                     s,
-                    "| {} | {} | refused | **refused:** {} |||||||||||",
+                    "| {} | {} | refused | **refused:** {} |||||||||",
                     r.scene, r.variant, why
                 );
                 continue;
@@ -497,7 +418,7 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
             };
             let _ = writeln!(
                 s,
-                "| {} | {} | {}/{} | {} / {} | {} / {} | {} / {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {}/{} | {} / {} | {} / {} | {} / {} | {} | {} | {} | {} | {} | {} |",
                 r.scene,
                 r.variant,
                 r.timing.0,
@@ -514,16 +435,6 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
                 spread_ms(r, "main_to_first_frame_ns"),
                 mib("rss_bytes"),
                 mib("gpu_allocated_bytes"),
-                if r.variant == "current" {
-                    "-".to_owned()
-                } else {
-                    pixels(r.diff_vs_current.as_ref())
-                },
-                if r.variant == "current" {
-                    "-".to_owned()
-                } else {
-                    pixels(r.presorted_diff_vs_current.as_ref())
-                },
             );
         }
         let mut reasons: Vec<&str> = these
@@ -543,90 +454,17 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
                 r.scene, r.variant, r.gpu_invalid_frames
             );
         }
-        let _ = writeln!(
-            s,
-            "\nLean against current, medians (below 1.00x: lean took less time):\n"
-        );
-        let _ = writeln!(
-            s,
-            "| scene | variant | CPU submit p50 | pipelined p50 | GPU span p50 |"
-        );
-        let _ = writeln!(s, "|---|---|---|---|---|");
-        for scene in &o.scenes {
-            let find = |v: &str| these.iter().find(|r| &r.scene == scene && r.variant == v);
-            let Some(current) = find("current") else {
-                continue;
-            };
-            for v in ["lean-native", "lean-bounded"] {
-                let Some(lean) = find(v) else { continue };
-                if lean.refused.is_some() || current.refused.is_some() {
-                    let _ = writeln!(s, "| {scene} | {v} | refused ||| ");
-                    continue;
-                }
-                let _ = writeln!(
-                    s,
-                    "| {scene} | {v} | {} | {} | {} |",
-                    ratio(
-                        median(lean, "cpu_submit_p50_ns"),
-                        median(current, "cpu_submit_p50_ns")
-                    ),
-                    ratio(
-                        median(lean, "pipelined_interval_p50_ns"),
-                        median(current, "pipelined_interval_p50_ns")
-                    ),
-                    ratio(
-                        median(lean, "gpu_span_p50_ns"),
-                        median(current, "gpu_span_p50_ns")
-                    ),
-                );
-            }
-        }
     }
 
-    let _ = writeln!(s, "\n## Caps and refusals (results, not failures)\n");
+    let _ = writeln!(
+        s,
+        "\n## Refusals and varied output (results, not failures)\n"
+    );
     let mut caps = Vec::new();
     for r in rows {
         if let Some(why) = &r.refused {
             caps.push(format!(
                 "- **{} / {} / {}: refused.** {why}",
-                r.backend, r.scene, r.variant
-            ));
-        }
-        let scene = r.scene_summary.as_ref();
-        if let (Some(limits), Some(scene)) = (r.limits.as_ref(), scene) {
-            let pairs = [
-                ("lights", "post_lights", "lights past its post-lights cap"),
-                ("ui_quads", "ui_quads", "UI quads past its UI cap"),
-            ];
-            for (have, cap, what) in pairs {
-                if let (Some(n), Some(c)) = (scene[have].as_u64(), limits[cap].as_u64())
-                    && n > c
-                {
-                    caps.push(format!(
-                        "- **{} / {} / {}: silent cap.** The scene has {n} {have}; lean draws {c} and drops the {} {what} without an error. Pixels vs current: {}.",
-                        r.backend,
-                        r.scene,
-                        r.variant,
-                        n - c,
-                        pixels(r.diff_vs_current.as_ref())
-                    ));
-                }
-            }
-        }
-        if r.variant != "current"
-            && let (Some(a), Some(p)) = (
-                r.diff_vs_current
-                    .as_ref()
-                    .and_then(|d| d["differing_pixels"].as_u64()),
-                r.presorted_diff_vs_current
-                    .as_ref()
-                    .and_then(|d| d["differing_pixels"].as_u64()),
-            )
-            && a > 0
-            && p == 0
-        {
-            caps.push(format!(
-                "- **{} / {} / {}: tie order.** {a} px differ as generated and none when both get presorted sprites: lean breaks equal-foot ties another way.",
                 r.backend, r.scene, r.variant
             ));
         }
@@ -639,12 +477,6 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
                 r.capture_hashes.len()
             ));
         }
-    }
-    if let Some(limits) = rows.iter().find_map(|r| r.limits.as_ref()) {
-        caps.push(format!(
-            "- **Not exercised here:** lean's lit-sprite cap ({} instances) and UI cap ({} quads) drop work past them without an error. No scene in this suite reaches them; they are read in lean's code.",
-            limits["lit_instances"], limits["ui_quads"]
-        ));
     }
     if outcome.entries.is_empty() {
         caps.push("- No run was made.".to_owned());
@@ -685,26 +517,12 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
     let _ = writeln!(s, "\n## Method\n");
     let _ = writeln!(
         s,
-        "- **Runs:** {} timing run(s) and {} GPU-timed run(s) of each variant, each its own process, interleaved (every variant runs before the next round). {} warm-up frames, then {} measured frames ({} on sprites-100k), then {} pipelined frames.{}",
-        o.runs,
-        o.gpu_runs,
-        o.warmup,
-        o.frames,
-        o.frames_100k,
-        o.pipelined_frames,
-        if o.presorted {
-            " One presorted run of each, for pixel parity only."
-        } else {
-            ""
-        }
+        "- **Runs:** {} timing run(s) and {} GPU-timed run(s) of each scene, each its own process. {} warm-up frames, then {} measured frames ({} on sprites-100k), then {} pipelined frames.",
+        o.runs, o.gpu_runs, o.warmup, o.frames, o.frames_100k, o.pipelined_frames,
     );
     let _ = writeln!(
         s,
-        "- **Variants:** `current`; `lean-native` (lean's best table mode on this adapter); `lean-bounded` (one draw per texture run, as the current renderer batches)."
-    );
-    let _ = writeln!(
-        s,
-        "- **GPU span:** before each pipelined frame the harness submits an empty compute pass that writes a timestamp, and after it another. When the GPU is the bottleneck the span is the frame's GPU time; when the CPU is, it also counts time the GPU waited for the frame, so it is an upper bound. The GPU-timed runs are separate processes: lean asks its device for timestamp queries, and `render-bench-current-timed` is the current renderer built with `engine_render`'s `profiling` feature (the only way it asks for them), which also runs its own small frame timer. Their CPU numbers are not used. GL offers no timestamps."
+        "- **GPU span:** before each pipelined frame the harness submits an empty compute pass that writes a timestamp, and after it another. When the GPU is the bottleneck the span is the frame's GPU time; when the CPU is, it also counts time the GPU waited for the frame, so it is an upper bound. The GPU-timed runs are separate processes: `render-bench-current-timed` is the renderer built with `engine_render`'s `profiling` feature (the only way it asks for them), which also runs its own small frame timer. Their CPU numbers are not used. GL offers no timestamps."
     );
     let _ = writeln!(
         s,
@@ -712,7 +530,7 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
     );
     let _ = writeln!(
         s,
-        "- **Pixels:** the last frame of the first timing run, compared with the current renderer's; a diff image is in `diffs/` wherever pixels differ."
+        "- **Captures:** the last frame of the first timing run of each scene is in `captures/`; a scene whose runs drew different frames is listed under Refusals and varied output."
     );
     let _ = writeln!(s, "\n## Caveats\n");
     let _ = writeln!(
@@ -733,12 +551,12 @@ fn markdown(o: &SuiteOptions, outcome: &Outcome, rows: &[Row]) -> String {
     );
     let _ = writeln!(
         s,
-        "- Harness changes for this package (hub #2979), none inside either renderer: the pipelined loop and the timestamp markers are new measurements, taken after the existing ones and the capture, so the earlier numbers keep their meaning; reports now carry the adapter's vendor and device IDs, the OS, and Windows memory and CPU names; the Meadowbrook scene ships pre-extracted, as the extractor reads it from a source checkout."
+        "- Harness changes for this package (hub #2979), none inside the renderer: the pipelined loop and the timestamp markers are new measurements, taken after the existing ones and the capture, so the earlier numbers keep their meaning; reports now carry the adapter's vendor and device IDs, the OS, and Windows memory and CPU names; the Meadowbrook scene ships pre-extracted, as the extractor reads it from a source checkout."
     );
     let _ = writeln!(s, "\n## Files\n");
     let _ = writeln!(
         s,
-        "`summary.md` (this), `summary.json` (every median with its spread), `raw.json` (every process, command, exit status and report), `raw/` (each report), `adapters.json`, `machine.json`, `options.json`, `captures/`, `diffs/`, `logs/` (each process's error output), `suite.log` (what the screen showed)."
+        "`summary.md` (this), `summary.json` (every median with its spread), `raw.json` (every process, command, exit status and report), `raw/` (each report), `adapters.json`, `machine.json`, `options.json`, `captures/`, `logs/` (each process's error output), `suite.log` (what the screen showed)."
     );
     s
 }

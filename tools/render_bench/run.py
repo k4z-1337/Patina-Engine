@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Runs the head-to-head benchmark: every scene, renderer variant and backend, several
-interleaved processes each, and keeps every raw report.
+"""Runs the 2D renderer benchmark: every scene and backend, several processes each, and keeps
+every raw report.
 
     python3 tools/render_bench/run.py --out DIR [--runs 5] [--frames 300] [--warmup 60]
         [--backends vulkan,gl] [--scenes a,b] [--bin-dir target/release]
 
 Writes DIR/raw.json (every report, with its load average and exit status), DIR/summary.json
-(medians across runs) and DIR/summary.md, and the last frame of each first run as a PNG with a
-diff of each lean capture against the current one. Build first:
+(medians across runs) and DIR/summary.md, and the last frame of each first run as a PNG. Build first:
 
     cargo build --release -p render_bench --features current --bin render-bench-current
-    cargo build --release -p render_bench --features lean --bin render-bench-lean
-    cargo build --release -p render_bench --bin render-bench-compare
     cargo build --release -p render_bench --features meadowbrook --bin render-bench-extract-meadowbrook
 
 The meadowbrook scene is the real template's first frame, extracted by the engine into
@@ -31,8 +28,6 @@ import sys
 SCENES = ["meadowbrook", "sprites-10k", "sprites-100k", "textures-31", "textures-256", "tilemap", "text-glyphs", "lights-64", "lights-300", "ui-hud"]
 VARIANTS = [
     ("current", "render-bench-current", []),
-    ("lean-native", "render-bench-lean", ["--table-mode", "native"]),
-    ("lean-bounded", "render-bench-lean", ["--table-mode", "bounded"]),
 ]
 BACKEND_ENV = {
     "vulkan": {
@@ -122,12 +117,11 @@ def main():
     for backend in args.backends.split(","):
         for scene in args.scenes.split(","):
             for run in range(args.runs):
-                # Interleaved: each run goes through every variant before the next run.
                 for name, binary, extra in VARIANTS:
                     capture = None
                     if run == 0:
                         capture = os.path.join(args.out, f"{backend}-{scene}-{name}.png")
-                        # A capture left by an earlier invocation must never be diffed as this one's.
+                        # A capture left by an earlier invocation must never pass as this one's.
                         if os.path.exists(capture):
                             os.remove(capture)
                     entry = run_one(args.bin_dir, binary, extra, scene, backend, args, capture)
@@ -142,11 +136,6 @@ def main():
     summary = []
     for backend in args.backends.split(","):
         for scene in args.scenes.split(","):
-            current_png = os.path.join(args.out, f"{backend}-{scene}-current.png")
-            first_ok = {
-                e["variant"] for e in raw
-                if (e["backend"], e["scene"], e["run"]) == (backend, scene, 0) and e["exit"] == 0
-            }
             for name, _, _ in VARIANTS:
                 runs = [e for e in raw if (e["backend"], e["scene"], e["variant"]) == (backend, scene, name)]
                 ok = [e["report"] for e in runs if e["exit"] == 0]
@@ -165,14 +154,6 @@ def main():
                         else:
                             row[key] = statistics.median(values)
                             row[key + ".spread"] = [min(values), max(values)]
-                    png = os.path.join(args.out, f"{backend}-{scene}-{name}.png")
-                    if name != "current" and {name, "current"} <= first_ok and os.path.exists(png) and os.path.exists(current_png):
-                        diff_png = os.path.join(args.out, f"{backend}-{scene}-{name}-diff.png")
-                        proc = subprocess.run(
-                            [os.path.join(args.bin_dir, "render-bench-compare"), current_png, png, diff_png],
-                            capture_output=True, text=True,
-                        )
-                        row["diff_vs_current"] = json.loads(proc.stdout) if proc.returncode == 0 else proc.stderr.strip()
                 summary.append(row)
     with open(os.path.join(args.out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
@@ -180,15 +161,13 @@ def main():
     ms = lambda ns: "-" if ns is None else f"{ns / 1e6:.3f}"
     mib = lambda b: "-" if b is None else f"{b / 1048576:.1f}"
     lines = [
-        "| backend | scene | variant | CPU submit p50/p95 ms | wall-to-idle p50/p95 ms | draws | allocs/frame | main to first frame ms | RSS / peak MiB | GPU alloc MiB | diff vs current |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
+        "| backend | scene | variant | CPU submit p50/p95 ms | wall-to-idle p50/p95 ms | draws | allocs/frame | main to first frame ms | RSS / peak MiB | GPU alloc MiB |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in summary:
         if "refused" in row:
-            lines.append(f"| {row['backend']} | {row['scene']} | {row['variant']} | refused: {row['refused']} |||||||||")
+            lines.append(f"| {row['backend']} | {row['scene']} | {row['variant']} | refused: {row['refused']} ||||||||")
             continue
-        d = row.get("diff_vs_current")
-        diff = "-" if d is None else (d if isinstance(d, str) else f"{d['differing_pixels']} px, max {d['max_channel_diff']}")
         lines.append(
             f"| {row['backend']} | {row['scene']} | {row['variant']} | "
             f"{ms(row['frames.cpu_submit_ns.p50'])} / {ms(row['frames.cpu_submit_ns.p95'])} | "
@@ -196,7 +175,7 @@ def main():
             f"{row['frames.draw_calls']:.0f} | {row['frames.heap_allocations.p50']:.0f} | "
             f"{ms(row['startup.main_to_first_frame_ns'])} | "
             f"{mib(row['memory.rss_bytes'])} / {mib(row['memory.peak_rss_bytes'])} | "
-            f"{mib(row['memory.gpu_allocated_bytes'])} | {diff} |"
+            f"{mib(row['memory.gpu_allocated_bytes'])} |"
         )
     with open(os.path.join(args.out, "summary.md"), "w") as f:
         f.write("\n".join(lines) + "\n")

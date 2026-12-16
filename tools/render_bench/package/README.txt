@@ -1,10 +1,9 @@
-PATINA RENDERER HEAD-TO-HEAD
+PATINA 2D RENDERER BENCHMARK
 ============================
 
-This package measures Patina's two 2D renderers on your GPU: the current one (engine_render,
-which games use today) and the lean one (engine_gpu_2d). They draw the same scenes, offscreen
-and uncapped, and the package writes down how long each frame takes, what each draws, and
-anything either one refuses or leaves out. It needs no Rust, no install, no account and no
+This package measures Patina's 2D renderer (engine_render, which games use) on your GPU. It
+draws a set of scenes offscreen and uncapped, and writes down how long each frame takes, what
+it draws, and anything it refuses. It needs no Rust, no install, no account and no
 admin rights. It sends nothing anywhere and opens no network port.
 
 
@@ -49,7 +48,7 @@ WHAT IT CHECKS BEFORE MEASURING
 -------------------------------
 
 For each backend (DX12 and Vulkan on Windows; Vulkan and GL on Linux) it lists every adapter
-wgpu offers and the one both renderers will take, with its vendor and device IDs and driver.
+wgpu offers and the one the renderer will take, with its vendor and device IDs and driver.
 It stops before measuring, and says why, if that adapter:
   - is a software rasterizer (such as Microsoft Basic Render Driver or llvmpipe);
   - is an integrated GPU while a discrete GPU is present;
@@ -63,39 +62,33 @@ WHAT IT MEASURES
 ----------------
 
 Scenes: the Meadowbrook template's first frame; 10,000 and 100,000 sprites; 31 and 256
-textures; a tilemap; text glyphs; 64 and 300 lights; a UI HUD. Renderers: current, lean
-(native table mode) and lean (bounded table mode). Each runs as its own process, 5 times,
-interleaved, after 60 warm-up frames, plus 3 GPU-timed runs and one presorted run for pixel
-parity.
+textures; a tilemap; text glyphs; 64 and 300 lights; a UI HUD. Each runs as its own process,
+5 times, after 60 warm-up frames, plus 3 GPU-timed runs.
 
 Per frame: CPU time to record and submit; time until the GPU is idle; the sustained frame
 time with 2 frames in flight; GPU time from timestamp queries where the backend has them (DX12
 and Vulkan; GL has none, and the summary says so); draw calls; heap allocations; startup;
-memory; and the last frame's pixels compared between renderers.
+memory; and a capture of the last frame.
 
-Refusals and caps are results, not failures. Known ones: lean refuses a 32nd texture (so
-"textures-256" is refused); lean draws only 256 lights and drops the rest without an error
-("lights-300"); lean's 65,536 lit-sprite and UI-quad caps are not reached by these scenes;
-and lean breaks ties between sprites at the same depth in another order, so some pixels
-differ. The summary lists every one it meets.
+A refusal of a scene by the renderer is a result, not a failure; the summary lists any it
+meets, and any scene whose runs drew different frames.
 
 
 THE RESULTS
 -----------
 
 results\patina-render-bench-<date-time>\    one folder per run
-  summary.md        the plain summary: machine, adapters, tables, caps, method, caveats
+  summary.md        the plain summary: machine, adapters, tables, refusals, method, caveats
   summary.json      every median with its spread (min to max)
   raw.json, raw\    every process: command, exit status, full report
   adapters.json     the adapter proof
   machine.json      OS, CPU, memory, power plan and Windows power mode
   nvidia-smi-*.txt  GPU clocks and temperature before and after, if NVIDIA's tool is installed
-  captures\, diffs\ the last frames and their differences
+  captures\         the last frames
   logs\, suite.log  every process's messages and the screen output
 results\patina-render-bench-<date-time>.zip   the same folder, zipped: send this one
 
-Numbers are medians over all finished runs. No run is picked as the best, and no threshold
-names a winner.
+Numbers are medians over all finished runs. No run is picked as the best.
 
 
 CAVEATS
@@ -105,8 +98,8 @@ CAVEATS
 - Power plan, clocks, heat, other programs and the driver version all change the numbers.
   The power plan, the Windows power mode and nvidia-smi readings are recorded; Windows
   background load is not.
-- GPU time comes from timestamp passes the harness places around each frame, the same way
-  for both renderers. When the CPU is the bottleneck it includes time the GPU waited, so it
+- GPU time comes from timestamp passes the harness places around each frame, independent of
+  the renderer. When the CPU is the bottleneck it includes time the GPU waited, so it
   is an upper bound on the GPU's work.
 - Heap allocations count Rust's allocator only, not the driver's.
 

@@ -1,5 +1,5 @@
 //! A [`Scene`] on disk, so a scene made elsewhere (the real Meadowbrook template, through the
-//! engine's own extract) reaches both renderers byte for byte: `DIR/scene.json` and one PNG per
+//! engine's own extract) reaches the renderer binary byte for byte: `DIR/scene.json` and one PNG per
 //! image. A benchmark fixture, not a project format: it is rewritten whenever it is extracted.
 
 use std::path::Path;
@@ -222,7 +222,7 @@ pub fn load(dir: impl AsRef<Path>) -> Result<Scene, String> {
 
 /// Turns the current renderer's own extract into a neutral scene, placing each sprite exactly
 /// where `engine_render` packs it (`pack_sprite_instance`: pivot, snap) less `origin`, the
-/// view's top-left. The sort key becomes its dense rank (`sort_y`), so both renderers order
+/// view's top-left. The sort key becomes its dense rank (`sort_y`), so the harness orders
 /// sprites as `engine_render` does, ties excepted. Refuses, naming the sprite, anything the
 /// neutral scene cannot carry: scaling, rotation, flips, tints, palettes, masks and sorting
 /// groups.

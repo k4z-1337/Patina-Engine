@@ -1,5 +1,5 @@
 //! Writes the real Meadowbrook template's first frame ([`render_bench::meadowbrook`]) as a
-//! neutral scene file both renderers load with `--scene-file`.
+//! neutral scene file the renderer binary loads with `--scene-file`.
 //!
 //! ```text
 //! render-bench-extract-meadowbrook OUT_DIR

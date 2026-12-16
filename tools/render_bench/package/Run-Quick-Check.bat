@@ -1,5 +1,5 @@
 @echo off
-rem Patina renderer head-to-head: a check of a few minutes that everything runs. Not the real numbers.
+rem Patina 2D renderer benchmark: a check of a few minutes that everything runs. Not the real numbers.
 setlocal
 cd /d "%~dp0"
 set "EXPECT=5080"

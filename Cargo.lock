@@ -4330,8 +4330,6 @@ dependencies = [
  "engine",
  "engine_assets",
  "engine_core",
- "engine_gpu",
- "engine_gpu_2d",
  "engine_render",
  "engine_scene",
  "flate2",

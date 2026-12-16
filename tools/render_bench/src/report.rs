@@ -15,7 +15,7 @@ pub const HARNESS_VERSION: u32 = 2;
 pub struct Report {
     /// [`HARNESS_VERSION`].
     pub harness_version: u32,
-    /// `"current"` or `"lean"`.
+    /// The renderer's name (`"current"`; older reports also hold `"lean"`).
     pub renderer: String,
     /// Requested texture mode. `native` follows adapter support and scene
     /// eligibility. `bounded` forces one draw per texture run.
@@ -38,7 +38,8 @@ pub struct Report {
     pub pipelined: Option<PipelinedReport>,
     /// GPU time of the pipelined frames, from timestamp markers the harness submits around each.
     pub gpu_time: GpuTimeReport,
-    /// Limits the renderer itself declares, where it has them (lean).
+    /// Limits the renderer itself declares, where it has them. The current renderer declares
+    /// none; reports from the removed lean renderer carried its caps here.
     pub limits: Option<RendererLimits>,
 }
 
@@ -174,10 +175,9 @@ pub fn cpu_model() -> String {
 pub struct StartupReport {
     /// Instance, adapter and device.
     pub device_ns: u64,
-    /// The renderer's creation (`Bench::new`). Lean uploads the scene's images here; the
-    /// current renderer uploads them lazily inside its first frame. The split between this
-    /// and `first_frame_ns` is therefore not comparable across renderers: compare
-    /// `main_to_first_frame_ns`.
+    /// The renderer's creation (`Bench::new`). The current renderer uploads the scene's images
+    /// lazily inside its first frame, so most upload time lands in `first_frame_ns`;
+    /// `main_to_first_frame_ns` covers both.
     pub renderer_and_upload_ns: u64,
     /// The first frame, to an idle device.
     pub first_frame_ns: u64,
@@ -219,7 +219,8 @@ pub struct MemoryReport {
     pub gpu_allocated_bytes: Option<u64>,
     /// Bytes reserved in its memory blocks.
     pub gpu_reserved_bytes: Option<u64>,
-    /// The renderer's own estimate of its live GPU bytes, where it keeps one (lean).
+    /// The renderer's own estimate of its live GPU bytes, where it keeps one (the removed lean
+    /// renderer did; the current renderer does not).
     pub renderer_estimate_bytes: Option<u64>,
 }
 

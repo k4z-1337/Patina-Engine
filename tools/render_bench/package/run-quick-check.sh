@@ -1,7 +1,7 @@
 #!/bin/sh
-# Patina renderer head-to-head: a check of a few minutes that everything runs. Not the real numbers.
+# Patina 2D renderer benchmark: a check of a few minutes that everything runs. Not the real numbers.
 cd "$(dirname "$0")" || exit 2
-chmod +x render-bench-suite render-bench-current render-bench-current-timed render-bench-lean 2>/dev/null
+chmod +x render-bench-suite render-bench-current render-bench-current-timed 2>/dev/null
 EXPECT="${EXPECT-5080}"
 ./render-bench-suite --quick --expect-adapter "$EXPECT" "$@"
 code=$?

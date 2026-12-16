@@ -1,6 +1,6 @@
 //! Wasm size probe for the current renderer (hub #2970): what a game that draws sprites with
-//! `engine_render` links, the renderer and its device layer, with the same `wgpu` and
-//! `wasm-bindgen` glue as the lean probe. Built for its size only, never run:
+//! `engine_render` links, the renderer and its device layer, with `wgpu` and the
+//! `wasm-bindgen` glue. Built for its size only, never run:
 //!
 //! ```text
 //! cargo build -p render_bench --features current --bin render-bench-wasm-probe-current \

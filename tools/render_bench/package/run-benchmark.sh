@@ -1,10 +1,10 @@
 #!/bin/sh
-# Patina renderer head-to-head: the full run, on Vulkan and GL.
+# Patina 2D renderer benchmark: the full run, on Vulkan and GL.
 # EXPECT is text the GPU's name must contain (default 5080); EXPECT= drops only the name check.
 cd "$(dirname "$0")" || exit 2
-chmod +x render-bench-suite render-bench-current render-bench-current-timed render-bench-lean 2>/dev/null
+chmod +x render-bench-suite render-bench-current render-bench-current-timed 2>/dev/null
 EXPECT="${EXPECT-5080}"
-echo "Patina renderer head-to-head, full run. Never timed on a real GPU (a guess: 15 to 60 minutes)."
+echo "Patina 2D renderer benchmark, full run. Never timed on a real GPU (a guess: 15 to 60 minutes)."
 echo "Close other programs and leave the machine alone. Nothing is uploaded; the results stay in ./results."
 ./render-bench-suite --expect-adapter "$EXPECT" "$@"
 code=$?

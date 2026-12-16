@@ -1,9 +1,9 @@
-//! `render-bench-suite`: the whole head-to-head on one machine, for someone with no toolchain.
+//! `render-bench-suite`: the whole 2D renderer benchmark on one machine, for someone with no
+//! toolchain.
 //!
 //! It reads the machine, proves the adapter on each backend before anything runs, then runs
-//! every scene on every renderer variant in its own process (interleaved, repeated, warmed
-//! up), a separate set of GPU-timed runs, and one presorted run for pixel parity. Each run is
-//! checked to have used the proven adapter. Every raw report, capture, diff and log is kept in
+//! every scene in its own process (repeated, warmed up) and a separate set of GPU-timed runs.
+//! Each run is checked to have used the proven adapter. Every raw report, capture, diff and log is kept in
 //! one results folder, summarised in `summary.md` and zipped; the zip's path is printed last.
 //! Nothing is uploaded, and no port is opened.
 
@@ -38,7 +38,7 @@ pub const SCENES: [&str; 10] = [
 
 /// A renderer variant: its name, its binary, its GPU-timed binary and extra arguments.
 pub struct Variant {
-    /// `current`, `lean-native` or `lean-bounded`.
+    /// `current`.
     pub name: &'static str,
     /// The binary of the timing runs.
     pub binary: &'static str,
@@ -49,26 +49,12 @@ pub struct Variant {
 }
 
 /// The variants, as `run.py`.
-pub const VARIANTS: [Variant; 3] = [
-    Variant {
-        name: "current",
-        binary: "render-bench-current",
-        timed_binary: "render-bench-current-timed",
-        args: &[],
-    },
-    Variant {
-        name: "lean-native",
-        binary: "render-bench-lean",
-        timed_binary: "render-bench-lean",
-        args: &["--table-mode", "native"],
-    },
-    Variant {
-        name: "lean-bounded",
-        binary: "render-bench-lean",
-        timed_binary: "render-bench-lean",
-        args: &["--table-mode", "bounded"],
-    },
-];
+pub const VARIANTS: [Variant; 1] = [Variant {
+    name: "current",
+    binary: "render-bench-current",
+    timed_binary: "render-bench-current-timed",
+    args: &[],
+}];
 
 /// Exit status when the adapter proof refuses the run.
 pub const EXIT_ADAPTER_REFUSED: u8 = 3;
@@ -105,8 +91,6 @@ pub struct SuiteOptions {
     pub warmup: u32,
     /// Pipelined frames.
     pub pipelined_frames: u32,
-    /// Run the presorted parity pass.
-    pub presorted: bool,
     /// [`Judgement::expect`].
     pub expect_adapter: Option<String>,
     /// [`Judgement::allow_software`].
@@ -118,7 +102,7 @@ pub struct SuiteOptions {
 }
 
 const USAGE: &str = "render-bench-suite [--out DIR] [--backends dx12,vulkan] [--scenes a,b] [--runs N] [--gpu-runs N]
-  [--frames N] [--frames-100k N] [--warmup N] [--pipelined-frames N] [--quick] [--no-presorted]
+  [--frames N] [--frames-100k N] [--warmup N] [--pipelined-frames N] [--quick]
   [--expect-adapter TEXT] [--allow-software] [--allow-integrated] [--adapters-only] [--bin-dir DIR]";
 
 fn default_backends() -> Vec<String> {
@@ -162,7 +146,6 @@ impl SuiteOptions {
             frames_100k: 100,
             warmup: 60,
             pipelined_frames: 300,
-            presorted: true,
             expect_adapter: None,
             allow_software: false,
             allow_integrated: false,
@@ -189,7 +172,6 @@ impl SuiteOptions {
                     (o.runs, o.gpu_runs, o.frames, o.frames_100k, o.warmup) = (1, 1, 30, 10, 10);
                     o.pipelined_frames = 30;
                 }
-                "--no-presorted" => o.presorted = false,
                 "--expect-adapter" => {
                     let text = value()?;
                     o.expect_adapter = (!text.trim().is_empty()).then(|| text.trim().to_owned());
@@ -240,7 +222,7 @@ impl SuiteOptions {
 /// One process the suite ran.
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry {
-    /// `timing`, `gpu-time` or `presorted`.
+    /// `timing` or `gpu-time`.
     pub kind: String,
     /// Backend asked for.
     pub backend: String,
@@ -357,7 +339,6 @@ fn run_one(o: &SuiteOptions, dir: &Path, meadowbrook: &Path, job: &Job<'_>) -> E
         args.extend(["--scene".to_owned(), job.scene.to_owned()]);
     }
     let (frames, warmup, pipelined) = match job.kind {
-        "presorted" => (5, 2, 0),
         "gpu-time" => (10, o.warmup, o.pipelined_frames),
         _ if job.scene == "sprites-100k" => (o.frames_100k, o.warmup, o.pipelined_frames),
         _ => (o.frames, o.warmup, o.pipelined_frames),
@@ -373,9 +354,6 @@ fn run_one(o: &SuiteOptions, dir: &Path, meadowbrook: &Path, job: &Job<'_>) -> E
         report_path.display().to_string(),
     ]);
     args.extend(job.variant.args.iter().map(|s| (*s).to_owned()));
-    if job.kind == "presorted" {
-        args.push("--presorted".to_owned());
-    }
     if timed {
         args.push("--gpu-timestamps".to_owned());
     }
@@ -520,7 +498,7 @@ pub fn main() -> ExitCode {
 /// Proves the adapters, then runs every job. Never returns early without the proof and the
 /// entries so far, so a stopped suite still leaves evidence.
 pub fn run(o: &SuiteOptions, dir: &Path, log: &mut Log) -> Outcome {
-    log.line("Patina renderer head-to-head: current (engine_render) against lean (engine_gpu_2d).");
+    log.line("Patina 2D renderer benchmark (engine_render).");
     log.line("Offscreen, uncapped, no vsync. Nothing is uploaded and no network is used.");
     log.line("");
     let machine = machine::Machine::read();
@@ -544,7 +522,7 @@ pub fn run(o: &SuiteOptions, dir: &Path, log: &mut Log) -> Outcome {
         stopped: None,
     };
     log.line("");
-    log.line("Adapter proof (the adapter both renderers will take on each backend):");
+    log.line("Adapter proof (the adapter the renderer will take on each backend):");
     for proof in &outcome.proofs {
         log.line(&format!("  {}:", proof.backend));
         for a in &proof.adapters {
@@ -641,16 +619,14 @@ pub fn run(o: &SuiteOptions, dir: &Path, log: &mut Log) -> Outcome {
         dir.join("meadowbrook-scene")
     };
 
-    let per_scene = o.runs + o.gpu_runs + u32::from(o.presorted);
+    let per_scene = o.runs + o.gpu_runs;
     let total = u64::from(per_scene)
-        * 3
-        * u64::try_from(scenes.len() * o.backends.len()).unwrap_or(u64::MAX);
+        * u64::try_from(VARIANTS.len() * scenes.len() * o.backends.len()).unwrap_or(u64::MAX);
     log.line("");
     log.line(&format!(
-        "Running {total} processes: {} timing runs, {} GPU-timed runs{} of each of 3 variants, on {} scenes and {} backends.",
+        "Running {total} processes: {} timing runs and {} GPU-timed runs on {} scenes and {} backends.",
         o.runs,
         o.gpu_runs,
-        if o.presorted { " and 1 presorted parity run" } else { "" },
         scenes.len(),
         o.backends.len()
     ));
@@ -689,21 +665,6 @@ pub fn run(o: &SuiteOptions, dir: &Path, log: &mut Log) -> Outcome {
                         variant,
                         run,
                         capture: None,
-                    });
-                }
-            }
-            if o.presorted {
-                for variant in &VARIANTS {
-                    jobs.push(Job {
-                        kind: "presorted",
-                        backend,
-                        scene,
-                        variant,
-                        run: 0,
-                        capture: Some(
-                            dir.join("captures")
-                                .join(format!("presorted-{backend}-{scene}-{}.png", variant.name)),
-                        ),
                     });
                 }
             }

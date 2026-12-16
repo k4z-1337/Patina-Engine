@@ -238,10 +238,10 @@ jobs:
       - name: Lean GPU correctness suites (engine_gpu, engine_gpu_2d, engine_gpu_3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_gpu -p engine_gpu_2d -p engine_gpu_3d --all-features -- --test-threads=1
 
-      # Pixel parity of the current and lean 2D renderers on the same scenes, Meadowbrook
-      # included. A smoke only: software rendering judges no frame time (hub #2970).
-      - name: Renderer head-to-head smoke (tools/render_bench)
-        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p render_bench --features current,lean,meadowbrook -- --test-threads=1
+      # The 2D renderer through the benchmark harness on its scenes, Meadowbrook included. A
+      # smoke only: software rendering judges no frame time (hub #2970).
+      - name: Renderer benchmark smoke (tools/render_bench)
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p render_bench --features current,meadowbrook -- --test-threads=1
 
       - name: Check modern glyph pixels against the independently rasterized silhouette
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_text --features modern-text --test gpu_text --test modern_atlas --test modern_shaping -- --test-threads=1

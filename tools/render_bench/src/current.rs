@@ -1,8 +1,8 @@
 //! The current renderer, `engine_render`, as games, examples and the exported player use it:
 //! extracted sprites and view in, `Renderer::render_to_external` into an offscreen target.
 //!
-//! The sprite list is built once and handed in every frame, as the lean side's is: the ECS
-//! extract that fills it in a game is not part of either measurement.
+//! The sprite list is built once and handed in every frame: the ECS extract that fills it in a
+//! game is not part of the measurement.
 
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{Color, RenderLayer, Resources, ScalingMode, ViewportConfig};

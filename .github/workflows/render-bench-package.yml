@@ -1,8 +1,8 @@
-# Builds the renderer head-to-head package (tools/render_bench/package.py) for Windows and
+# Builds the 2D renderer benchmark package (tools/render_bench/package.py) for Windows and
 # Linux, smoke-tests it on the hosted runners' software rasterizers, and keeps each package as
 # a downloadable artifact. Hosted runners have no GPU: these smokes prove the package runs,
 # refuses a software rasterizer by default and writes its results zip. They judge no timing.
-name: Renderer head-to-head package
+name: Renderer benchmark package
 
 on:
   push:
@@ -108,9 +108,9 @@ jobs:
           assert len(zips) == 1, zips
           assert zipfile.ZipFile(zips[0]).testzip() is None
           summary = open(glob.glob("../smoke-run/*/summary.md")[0], encoding="utf-8").read()
-          for expected in ["refused.** render-bench (lean): refused the scene: registering image 31", "silent cap", "tie order"]:
-              assert expected in summary, expected
+          assert "None met." in summary, "a refusal or varied output"
           rows = json.load(open(glob.glob("../smoke-run/*/summary.json")[0]))["rows"]
+          assert rows and all(r["variant"] == "current" and r["refused"] is None for r in rows), rows
           spans = [r for r in rows if r["backend"] == "vulkan" and r["metrics"].get("gpu_span_p50_ns")]
           assert spans, "no GPU span on lavapipe"
           assert all(r["harness_failures"] == [] for r in rows), [r["harness_failures"] for r in rows]

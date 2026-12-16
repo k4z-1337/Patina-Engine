@@ -35,8 +35,8 @@ pub struct Sprite {
     pub id: u64,
 }
 
-/// A point light drawn additively over the frame (the current renderer's `PostLights` look
-/// pass; lean's `apply_post_lights_2d`), at full global intensity.
+/// A point light drawn additively over the frame (the renderer's `PostLights` look
+/// pass), at full global intensity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Light {
     /// Centre in world pixels (whole numbers).
@@ -45,12 +45,12 @@ pub struct Light {
     pub radius: u32,
     /// Discrete falloff bands.
     pub bands: u32,
-    /// Additive colour, 0..=255 per channel (`/ 255` for each renderer).
+    /// Additive colour, 0..=255 per channel (`/ 255` in the renderer).
     pub color: [u8; 3],
 }
 
-/// A UI quad, drawn after the world at UI scale 1 in painter's order (the current renderer's
-/// UI pass; lean's `UiLayer2dPass`).
+/// A UI quad, drawn after the world at UI scale 1 in painter's order (the renderer's
+/// UI pass).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiQuad {
     /// Index into [`Scene::images`], or `None` for a solid fill.
@@ -117,30 +117,21 @@ pub const SCENES: &[(&str, &str)] = &[
         "sprites-100k",
         "100,000 16x16 sprites from 8 images over 1280x720, y-sorted",
     ),
-    (
-        "textures-31",
-        "4,096 sprites from 31 images (the lean Renderer2d's usable texture slots)",
-    ),
-    (
-        "textures-256",
-        "4,096 sprites from 256 images (beyond the lean Renderer2d's 31 slots)",
-    ),
+    ("textures-31", "4,096 sprites from 31 images"),
+    ("textures-256", "4,096 sprites from 256 images"),
     (
         "tilemap",
         "a 1280x720 map of 16x16 tiles from one 256x256 atlas: a full ground layer and 30% decor",
     ),
     (
         "text-glyphs",
-        "pixel text as glyph sprites (both renderers' bitmap-text path): 8x8 glyphs from one 128x48 font atlas, a screen of paragraphs",
+        "pixel text as glyph sprites (the bitmap-text path): 8x8 glyphs from one 128x48 font atlas, a screen of paragraphs",
     ),
     (
         "lights-64",
         "the tilemap with 64 additive point lights (radius 24 to 120, 4 bands)",
     ),
-    (
-        "lights-300",
-        "the tilemap with 300 additive point lights (beyond lean's 256-light PostLights cap)",
-    ),
+    ("lights-300", "the tilemap with 300 additive point lights"),
     (
         "ui-hud",
         "the tilemap under a HUD: 24 translucent panels, 300 icons at 1x and 2x, 4,000 glyphs of text",
