@@ -22,6 +22,124 @@ fn runtime(artifact: &CompiledBehavior) -> ScriptRuntime {
 }
 
 #[test]
+fn reusing_an_old_parameter_name_keeps_the_checkpoint_restorable() {
+    // A scene still uses "speed" after its parameter was renamed. A different
+    // parameter now has that name, but keeps its own stable ID.
+    let lamp = compiled(
+        "lamp.pscript",
+        r#"object Lamp
+  @id("speed")
+  param amount: Int = 1
+  @id("enabled")
+  param speed: Bool = false
+end
+"#,
+    );
+    let original = compiled(
+        "lamp.pscript",
+        "object Lamp\n  param speed: Int = 1\n  param enabled: Bool = false\nend\n",
+    );
+    let overrides = BTreeMap::from([("speed".into(), ScriptValue::Int(7))]);
+    let mut live = runtime(&original);
+    live.spawn_instance(5, &original.asset_id, overrides.clone())
+        .unwrap();
+    live.hot_reload_behavior(lamp.clone()).unwrap();
+
+    let mut rt = runtime(&lamp);
+    rt.spawn_instance(5, &lamp.asset_id, overrides).unwrap();
+    let mut restored = runtime(&lamp);
+    restored.restore(rt.checkpoint()).unwrap();
+    let params = &restored.instances()[&5].params;
+    assert_eq!(params["speed"], ScriptValue::Int(7));
+    assert_eq!(params["enabled"], ScriptValue::Bool(false));
+    assert_eq!(params, &live.instances()[&5].params);
+}
+
+#[test]
+fn a_stable_parameter_id_wins_even_when_the_other_name_sorts_first() {
+    use engine_script::scene_play::param_problems;
+    use serde_json::json;
+
+    let lamp = compiled(
+        "lamp.pscript",
+        r#"object Lamp
+  @id("speed")
+  param velocity: Int = 1
+  @id("enabled")
+  param speed: Bool = false
+end
+"#,
+    );
+    let mut rt = runtime(&lamp);
+    let valid = json!({"speed": 7, "enabled": true, "velocity": 3});
+    assert!(param_problems(&lamp, valid.as_object().unwrap()).is_empty());
+    rt.spawn_instance(
+        5,
+        &lamp.asset_id,
+        BTreeMap::from([
+            ("speed".into(), ScriptValue::Int(7)),
+            ("enabled".into(), ScriptValue::Bool(true)),
+            ("velocity".into(), ScriptValue::Int(3)),
+        ]),
+    )
+    .unwrap();
+    let before = rt.checkpoint();
+    assert_eq!(before.instances[&5].params["speed"], ScriptValue::Int(7));
+    assert_eq!(
+        before.instances[&5].params["enabled"],
+        ScriptValue::Bool(true)
+    );
+    let invalid = json!({"speed": true});
+    let problems = param_problems(&lamp, invalid.as_object().unwrap());
+    assert_eq!(problems.len(), 1);
+    let error = rt
+        .spawn_instance(
+            5,
+            &lamp.asset_id,
+            BTreeMap::from([("speed".into(), ScriptValue::Bool(true))]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        problems[0].refusal(5, &lamp.asset_id),
+        format!("Entity 5: {error}")
+    );
+    assert!(error.contains("expected `Int`"), "{error}");
+    assert_eq!(rt.checkpoint(), before);
+    runtime(&lamp).restore(before).unwrap();
+}
+
+#[test]
+fn one_override_does_not_silently_change_two_integer_parameters() {
+    let lamp = compiled(
+        "lamp.pscript",
+        r#"object Lamp
+  @id("speed")
+  param amount: Int = 1
+  @id("interval")
+  param speed: Int = 2
+end
+"#,
+    );
+    let mut rt = runtime(&lamp);
+    // The new name is still usable as an alias. Supplying both keys for
+    // the same field keeps the existing stable-ID precedence.
+    for (keys, expected) in [
+        (vec![("amount", 3)], 3),
+        (vec![("speed", 7)], 7),
+        (vec![("speed", 7), ("amount", 3)], 7),
+    ] {
+        let overrides = keys
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), ScriptValue::Int(v)))
+            .collect();
+        rt.spawn_instance(5, &lamp.asset_id, overrides).unwrap();
+        let params = &rt.instances()[&5].params;
+        assert_eq!(params["speed"], ScriptValue::Int(expected));
+        assert_eq!(params["interval"], ScriptValue::Int(2));
+    }
+}
+
+#[test]
 fn restore_refuses_a_checkpoint_missing_declared_state_or_params() {
     let lamp = compiled(
         "behaviors/lamp.pscript",

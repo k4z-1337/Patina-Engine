@@ -10673,3 +10673,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-script-robustness` (from `61c42f3`)
+
+After a script renamed a parameter but kept `@id("speed")`, another parameter could use the name `speed` with its own ID. An override for `speed` then wrote both fields. Two integers silently took the same value. With an integer and a boolean, a fresh checkpoint failed to restore, or validation refused the integer depending on which name sorted first.
+
+Validation and spawning now resolve each override to one field by stable ID, falling back to the authored name. When both keys address the same field, both values are checked and the explicit ID wins. Fresh instances agree with hot reload. The checkpoint format and restore checks are unchanged. This prevents new bad writes and does not repair already corrupted values.
+
+Three regressions failed before the fix. All 147 native script tests with drafts and 139 Wasmtime tests passed, including the sort orders, override refusals, hot reload and checkpoint round trip.
