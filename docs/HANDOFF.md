@@ -10160,7 +10160,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
           | 2 cores with SMT (`taskset -c 0,1,8,9`) | 22.5, 23.6 ms | 6.6, 6.9 ms | 16.7, 18.5 ms | 5.0, 5.1 ms |
           | 16 threads | 10.3, 10.3 ms | 6.3, 4.9 ms | | |
 
-        - These are software-rasterizer times on this host. The hosted CI effect is unproven until the hosted 2D frame budgets job runs.
+        - These are software-rasterizer times on this host.
+        - Hosted result: on `48180c7`, the 2D frame budgets workflow failed echo_quarry, navigation_town and town_day at GPU p95 82–97 ms against 66.667 ms. On `ad71113`, with this change and item 312 and no limit changed, all four scenes passed (run 49709031128). The hosted p95 values are in the run's artifacts, which need admin rights. Passing runs produce no public annotation.
         - The [renderer comparison](renderer-head-to-head.md) timings predate this change and were not re-measured.
     - Gates:
         - Format check passes.
