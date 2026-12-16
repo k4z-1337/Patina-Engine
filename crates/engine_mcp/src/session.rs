@@ -420,6 +420,8 @@ pub struct Session {
     /// connected; `None` when it serves one client of its own (`--stdio`).
     present: Option<Vec<Present>>,
     lease: lease::LeaseState,
+    /// Last move awaiting publication by the shared host.
+    moved: Option<String>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
 }
@@ -445,8 +447,6 @@ enum Disk {
         animators: Vec<UnsavedDraft>,
         /// A save landed during the current lend.
         saved: bool,
-        /// An agent's file action moved the map here (project-relative).
-        moved: Option<String>,
     },
 }
 
@@ -595,7 +595,6 @@ impl Session {
                 lent: false,
                 animators: Vec::new(),
                 saved: false,
-                moved: None,
             },
             None,
             permissions,
@@ -660,6 +659,7 @@ impl Session {
             file_warnings: Vec::new(),
             present: None,
             lease: Default::default(),
+            moved: None,
             host_gpu: None,
         }
     }
@@ -720,23 +720,22 @@ impl Session {
         &self.opened
     }
 
-    /// An agent renamed or moved the lent map to `relative` through the lending program: this
-    /// session follows it, and the next pump reports it ([`Self::take_moved`]).
+    /// Follow a successful move in either host. Lease acquisition and save
+    /// recheck the identity of the file through its new spelling.
     pub(crate) fn hosted_map_moved(&mut self, relative: &str) {
         self.relative = PathBuf::from(relative);
         self.opened = self.root.join(relative);
-        self.path = self.opened.clone();
-        if let Disk::Lent { moved, .. } = &mut self.disk {
-            *moved = Some(relative.to_owned());
-        }
+        self.path = self
+            .opened
+            .canonicalize()
+            .ok()
+            .filter(|p| p.starts_with(&self.root))
+            .unwrap_or_else(|| self.opened.clone());
+        self.moved = Some(relative.to_owned());
     }
 
-    /// Where the lent map moved since the last ask, project-relative.
     pub(crate) fn take_moved(&mut self) -> Option<String> {
-        match &mut self.disk {
-            Disk::Lent { moved, .. } => moved.take(),
-            Disk::Baseline(_) => None,
-        }
+        self.moved.take()
     }
 
     /// Whether another program holds this session's map ([`Self::lent`]).

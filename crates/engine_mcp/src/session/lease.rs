@@ -278,8 +278,20 @@ impl Session {
     pub(crate) fn sync_lease(&mut self, history: &mut UndoStack) {
         self.lease.studio_revision = history.revision();
         self.expire_lease();
-        history.set_lease_guard(self.lease.held.as_ref().filter(|h| h.owner.is_some()).map(|h|
-            (Arc::downgrade(&h.live),h.until,format!("{} is leased by {}. Wait for release or break the lease in Undo History.", self.scene_path(), h.actor))));
+        let guard = self
+            .lease
+            .held
+            .as_ref()
+            .filter(|h| h.owner.is_some())
+            .map(|h| {
+                let reason = format!(
+                    "{} is leased by {}. Wait for release or break the lease in Undo History.",
+                    self.scene_path(),
+                    h.actor
+                );
+                (Arc::downgrade(&h.live), h.until, reason)
+            });
+        history.set_lease_guard(guard);
     }
 }
 

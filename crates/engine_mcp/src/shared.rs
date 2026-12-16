@@ -516,6 +516,14 @@ impl Hub {
                     let caller = Caller(host);
                     protocol::respond_with(&mut client.server, caller.0, &frame, files)
                 };
+                // Studio follows a move between lends in pump_with. The headless
+                // host must also publish its new scene before returning success.
+                if let Some(session) = host.session_mut()
+                    && !session.is_lent()
+                    && let Some(scene) = session.take_moved()
+                {
+                    *lock(&self.admission.scene) = scene;
+                }
                 if !named {
                     unique_name(clients, id);
                 }

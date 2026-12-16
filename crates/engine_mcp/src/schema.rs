@@ -163,6 +163,22 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 /// finds the rest here, returned as the hit's `details`.
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
+        "session_info",
+        "Inspect session scope, permission, lease, revision and recovery copy.",
+    ),
+    (
+        "history_list",
+        "Recent audited actions; undo and redo entries with ID, actor and touched paths.",
+    ),
+    (
+        "scene_recover",
+        "Studio's Recover Crash Autosave, as one undoable entry. Supports dry_run.",
+    ),
+    (
+        "scene_save",
+        "Persist this revision to the launched scene with an atomic replacement and external-change check.",
+    ),
+    (
         "session_lease",
         "Optionally reserve the saved map shared by Studio or patina-mcp --host. Read session_info.lease first. Use acquire without lease_id. Repeating acquire on the same connection keeps its ID. Release by the holder and explicit break by any writer require the observed decimal lease_id. Acquire and release are writes. Break is destructive (session.lease.break) and leaves the map unleased. Set dry_run to true to preview, even read-only. The result gives the current lease, tier and dry_run. Other connections can still read and preview. On lease_held check path, holder, lease_id and expires_in_ms. Wait for release or review the holder before breaking. On lease_changed read session_info again. A standalone session returns lease_unavailable. The bridge sends a heartbeat every 10 seconds. Disconnect or 30 seconds without renewal ends the lease. Transitions appear in history_list actions and leave the map, revision and undo history unchanged. Edits still require the current revision.",
     ),
@@ -488,7 +504,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "session_info",
-            description: "Inspect session scope, permission, lease, revision and recovery copy.",
+            description: "Read map, grants, revision, lease and recovery.",
             access: Access::Read,
             input: none.clone(),
         },
@@ -617,7 +633,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "history_list",
-            description: "Recent audited actions; undo and redo entries with ID, actor and touched paths.",
+            description: "Read audit, undo and redo by entry and actor.",
             access: Access::Read,
             input: none,
         },
@@ -635,7 +651,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_recover",
-            description: "Studio's Recover Crash Autosave, as one undoable entry. Supports dry_run.",
+            description: "Preview or recover the map autosave.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"}}),
@@ -644,7 +660,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_save",
-            description: "Persist this revision to the launched scene with an atomic replacement and external-change check.",
+            description: "Save atomically if revision and file still match.",
             access: Access::Write,
             input: revision,
         },

@@ -4,14 +4,14 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Studio animator drafts
+
+- Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
+
 ### Shared map leases
 
 - Studio Undo History and MCP `session_lease` can acquire, release or explicitly break an optional lease on the shared map. `session_info.lease` is null when unleased. `lease_held` identifies the holder when a write is refused. Breaking a lease adds `session.lease.break` to the descriptive destructive tier under the existing write grant.
 - Map files, history entries and standalone editing are unchanged. A bridge or host restart releases the old connection's lease. Restart both sides together for heartbeat support.
-
-### Studio animator drafts
-
-- Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
 
 ### Export diagnostics
 

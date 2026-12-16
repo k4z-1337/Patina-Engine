@@ -806,6 +806,51 @@ fn lease_guards_file_rewrites_and_recovery_without_blocking_disjoint_files() {
 }
 
 #[test]
+fn lease_follows_the_hosted_map_after_release_and_rename() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
+    let first = acquire(&mut a);
+    a.call(
+        "session_lease",
+        json!({"op":"release","lease_id":first["lease_id"],"dry_run":false}),
+        true,
+    );
+    let rev = revision(&mut a);
+    let moved = a.call(
+        "project_file_edit",
+        json!({"op":"rename","path":MAP,"new_name":"village",
+        "expected_revision":rev,"dry_run":false}),
+        true,
+    );
+    let path = "scenes/village.scene.json";
+    assert_eq!(moved["scene"], path);
+    let next = a.call(
+        "session_lease",
+        json!({"op":"acquire","dry_run":false}),
+        true,
+    )["lease"]
+        .clone();
+    assert_eq!(next["path"], path);
+    assert_ne!(first["lease_id"], next["lease_id"]);
+    let mut join = command(root, path, true);
+    join.env(SESSION_DIR_ENV, &sessions);
+    let mut b = Client::launch_as(join, "agent-b");
+    assert_eq!(lease(&mut b)["path"], path);
+    let undo = a.call(
+        "project_file_edit",
+        json!({"op":"undo","expected_revision":rev,"dry_run":false}),
+        false,
+    );
+    assert_eq!(undo["code"], "lease_held");
+    assert_eq!(undo["path"], path);
+    assert!(root.join(path).is_file());
+}
+
+#[test]
 fn lease_blocks_upgrade_and_restore_and_keeps_ids_distinct_across_reopen() {
     use super::rename_references::tree;
     let project = super::project_upgrade::preview_meadowbrook();

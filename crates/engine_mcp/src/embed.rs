@@ -497,6 +497,10 @@ pub fn lease_file_impact(
     let root = host.files().project_root.clone();
     let affects = |rel: &str| {
         let rel = rel.trim().replace('\\', "/");
+        if engine_scene::project_path::validate_rel(&rel).is_err() {
+            // Leave invalid spellings to the normal Files validator.
+            return false;
+        }
         Path::new(map).starts_with(&rel)
             || root.as_ref().is_some_and(|root| {
                 let path = root.join(&rel);

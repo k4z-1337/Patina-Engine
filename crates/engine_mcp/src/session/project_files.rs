@@ -253,8 +253,7 @@ impl ProjectFileHost for Session {
         #[cfg(not(target_family = "wasm"))]
         self.prefabs.relocate_project_prefab(old, new);
         if kind == ProjectItemKind::MapScene && self.active_map() == old {
-            self.relative = new.into();
-            self.path = self.root.join(new);
+            self.hosted_map_moved(new);
         }
         let map = self.active_map();
         let Some(restrict) = file_ops::restriction(restrict, &map) else {
