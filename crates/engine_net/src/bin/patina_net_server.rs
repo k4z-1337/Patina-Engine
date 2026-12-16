@@ -10,6 +10,9 @@
 //! A partial recording is reported on stderr. Export requires at least one retained frame
 //! and an active journal through the last completed tick.
 //!
+//! `--ticket-file PATH` admits only listed players over QUIC and WebTransport. Without this
+//! option the local development authenticator accepts everyone. See docs/networking.md.
+//!
 //! `--ws-fallback-bind` adds the degraded WebSocket fallback. It admits browsers only from
 //! `--ws-origin` pages (repeatable; defaults to the `--webtransport-origin` list) and refuses
 //! others with `403`. Native clients send no `Origin` and are admitted unless
@@ -45,6 +48,8 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
+    mod ticket_file;
+
     use engine_net::dev_cert::generate_browser_dev_certificate;
     use engine_net::{
         CertSha256Pin, DedicatedServerHost, MAX_DATAGRAM_BYTES, MultiTransportAdapter,
@@ -226,6 +231,7 @@ mod native {
         dev_browser_cert: bool,
         cert_der: Option<PathBuf>,
         key_der: Option<PathBuf>,
+        ticket_file: Option<PathBuf>,
         webtransport_path: Option<String>,
         webtransport_origins: Vec<String>,
         ws_origins: Vec<String>,
@@ -234,7 +240,7 @@ mod native {
         export_replay: Option<PathBuf>,
     }
 
-    fn parse_args() -> Result<CliArgs, String> {
+    fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         let mut out = CliArgs {
             bind: "127.0.0.1:0".into(),
             ws_fallback_bind: None,
@@ -246,6 +252,7 @@ mod native {
             dev_browser_cert: false,
             cert_der: None,
             key_der: None,
+            ticket_file: None,
             webtransport_path: None,
             webtransport_origins: Vec::new(),
             ws_origins: Vec::new(),
@@ -253,7 +260,11 @@ mod native {
             max_ticks: 0,
             export_replay: None,
         };
-        let args: Vec<String> = std::env::args().skip(1).collect();
+        // A missing value on another flag must never swallow the admission option
+        // and silently start the development authenticator.
+        if args.iter().any(|arg| arg.starts_with("--ticket-file=")) {
+            return Err("use --ticket-file PATH as two arguments".into());
+        }
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
@@ -334,6 +345,17 @@ mod native {
                         args.get(i).ok_or("missing value after --key-der")?,
                     ));
                 }
+                "--ticket-file" => {
+                    if out.ticket_file.is_some() {
+                        return Err("specify --ticket-file only once".into());
+                    }
+                    i += 1;
+                    let path = args
+                        .get(i)
+                        .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                        .ok_or("missing path after --ticket-file")?;
+                    out.ticket_file = Some(PathBuf::from(path));
+                }
                 "--max-ticks" => {
                     i += 1;
                     let raw = args.get(i).ok_or("missing value after --max-ticks")?;
@@ -349,7 +371,38 @@ mod native {
                 }
                 other => return Err(format!("unknown argument `{other}`")),
             }
+            if args[i] == "--ticket-file" {
+                return Err("missing value before --ticket-file".into());
+            }
             i += 1;
+        }
+        if out.ticket_file.is_some() {
+            // This WS listener speaks plaintext even when a proxy terminates TLS.
+            if out.ws_fallback_bind.is_some() {
+                return Err(
+                    "--ticket-file requires QUIC or WebTransport. Remove --ws-fallback-bind."
+                        .into(),
+                );
+            }
+            // The built-in test key is public. Only use it for local fixtures.
+            if out.dev_loopback_cert
+                && !out
+                    .bind
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|a| a.ip().is_loopback())
+            {
+                return Err(
+                    "--ticket-file with --dev-loopback-cert requires a loopback --bind".into(),
+                );
+            }
+            // A replay must never replace the ticket file, even through a link.
+            // Check again atomically at shutdown when we create it.
+            if let Some(path) = &out.export_replay
+                && !std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err("--ticket-file requires a new --export-replay destination".into());
+            }
         }
         if out.webtransport_path.is_some() && out.webtransport_origins.is_empty() {
             return Err(
@@ -445,7 +498,12 @@ mod native {
     }
 
     pub(super) fn run() -> Result<(), String> {
-        let args = parse_args()?;
+        let args = parse_args(&std::env::args().skip(1).collect::<Vec<_>>())?;
+        let tickets = args
+            .ticket_file
+            .as_deref()
+            .map(ticket_file::Tickets::load)
+            .transpose()?;
         let preset = Net::from_slug(&args.preset)
             .ok_or_else(|| format!("unknown preset `{}`", args.preset))?
             .dedicated();
@@ -527,6 +585,12 @@ mod native {
             cert_pin: pin,
         };
         let mut host = DedicatedServerHost::new("patina-dedicated-server", preset);
+        let authenticator = if let Some(tickets) = tickets {
+            host = host.with_authenticator(Box::new(tickets));
+            "ticket_file"
+        } else {
+            "allow_all_local_dev"
+        };
         if let Some(why) = host.refusal_reason() {
             return Err(why.to_owned());
         }
@@ -573,8 +637,7 @@ mod native {
                 "content_hash": format!("{:016x}", target.content_hash),
                 "mode_id": target.mode_id,
             },
-            // This binary has no game authenticator: every ticket is admitted.
-            "authenticator": "allow_all_local_dev",
+            "authenticator": authenticator,
             "allow_unencrypted": host.preset.allow_unencrypted_transport,
         });
         println!("{ready}");
@@ -634,6 +697,7 @@ mod native {
         finish_replay(
             &host,
             args.export_replay.as_deref(),
+            args.ticket_file.is_some(),
             std::io::stderr().lock(),
         )
     }
@@ -641,6 +705,7 @@ mod native {
     fn finish_replay(
         host: &DedicatedServerHost,
         path: Option<&Path>,
+        create_new: bool,
         mut warnings: impl Write,
     ) -> Result<(), String> {
         let status = host.journal_status();
@@ -669,8 +734,13 @@ mod native {
                 .map_err(|e| format!("replay export refused: {e}"))?
                 .to_json_string()
                 .map_err(|e| format!("failed serializing replay journal: {e}"))?;
-            std::fs::write(replay_path, json_str)
-                .map_err(|e| format!("failed writing replay journal: {e}"))?;
+            if create_new {
+                std::fs::File::create_new(replay_path)
+                    .and_then(|mut file| file.write_all(json_str.as_bytes()))
+            } else {
+                std::fs::write(replay_path, json_str)
+            }
+            .map_err(|e| format!("failed writing replay journal: {e}"))?;
         }
         Ok(())
     }

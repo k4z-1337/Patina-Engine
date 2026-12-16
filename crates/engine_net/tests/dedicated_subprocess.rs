@@ -249,6 +249,196 @@ fn spawn_with_cert(cert: &str, extra: &[&str]) -> (Server, serde_json::Value) {
     (child, ready)
 }
 
+mod ticket_file {
+    use super::*;
+    use engine_net::{PeerId, PlayerId, RejectCode, ServerMetricsSnapshot};
+    use serde_json::Value;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn random<const N: usize>() -> [u8; N] {
+        let mut bytes = [0; N];
+        getrandom::getrandom(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        for byte in bytes {
+            write!(text, "{byte:02x}").unwrap();
+        }
+        text
+    }
+
+    struct TicketFile(PathBuf);
+
+    impl TicketFile {
+        fn new(player: PlayerId, ticket: &[u8]) -> Self {
+            let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("tickets-{}", hex(&random::<16>())));
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&path).unwrap();
+            let guard = Self(path);
+            writeln!(file, "{}\t{}", player.0, hex(ticket)).unwrap();
+            guard
+        }
+    }
+
+    impl Drop for TicketFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn connect(ready: &Value) -> QuicClientAdapter {
+        let invite = PinnedInviteCode::parse_uri(ready["invite_uri"].as_str().unwrap()).unwrap();
+        QuicClientAdapter::connect(QuicClientConfig {
+            server_addr: invite.addr,
+            server_name: invite.server_name,
+            pinned_cert_sha256: invite.cert_pin,
+            max_datagram_bytes: MAX_DATAGRAM_BYTES,
+        })
+        .unwrap()
+    }
+
+    /// Require a live welcome and an authoritative snapshot for that player's avatar.
+    fn admitted(ready: &Value, session: &mut SessionClient) -> (QuicClientAdapter, u64) {
+        let mut client = connect(ready);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        loop {
+            session.poll(&mut client, 0, &mut events);
+            for event in events.drain(..) {
+                match event {
+                    SessionEvent::Welcomed { .. } => {}
+                    SessionEvent::Rejected { .. } | SessionEvent::Disconnected { .. } => {
+                        panic!("expected admission")
+                    }
+                    SessionEvent::State { tick, payload } => {
+                        assert!(session.is_active());
+                        let player = session.session().player_id.unwrap();
+                        let entity = session.session().controlled_entity.unwrap();
+                        let snapshot = SnapshotDelta::decode(&payload).unwrap();
+                        if snapshot
+                            .upserts
+                            .iter()
+                            .any(|s| s.id == entity && s.owner == Some(player))
+                        {
+                            return (client, tick);
+                        }
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "no owned avatar snapshot");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn refused(ready: &Value, ticket: Vec<u8>) {
+        let mut client = connect(ready);
+        let mut session = SessionClient::new(session_target(ready), ticket, random());
+        let mut events = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut rejected = false;
+        loop {
+            session.poll(&mut client, 0, &mut events);
+            for event in events.drain(..) {
+                match event {
+                    SessionEvent::Rejected { code, detail } => {
+                        assert_eq!(code, Some(RejectCode::AuthRefused));
+                        assert!(detail == "Ticket not accepted.");
+                        rejected = true;
+                    }
+                    SessionEvent::Disconnected { .. } => {
+                        // SessionClient recovers the rejection from the close if it arrived first.
+                        assert!(rejected && !session.is_active());
+                        return;
+                    }
+                    _ => panic!("unlisted ticket was admitted"),
+                }
+            }
+            assert!(Instant::now() < deadline, "no disconnect after refusal");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn pinned_quic_refuses_unlisted_tickets_and_resumes_the_listed_player() {
+        let player = PlayerId(9_007_199_254_740_993);
+        let ticket = random::<32>();
+        let mut unknown = ticket;
+        unknown[31] ^= 1;
+        {
+            // The same unlisted ticket is admitted by the explicit local development default.
+            let (_server, ready) = spawn_unbounded(&[]);
+            assert!(ready["authenticator"] == "allow_all_local_dev");
+            let mut control =
+                SessionClient::new(session_target(&ready), unknown.to_vec(), random());
+            admitted(&ready, &mut control);
+        }
+
+        let file = TicketFile::new(player, &ticket);
+        let (_server, ready) = spawn_unbounded(&["--ticket-file", file.0.to_str().unwrap()]);
+        assert!(ready["authenticator"] == "ticket_file");
+        assert!(!ready.to_string().contains(&hex(&ticket)));
+        refused(&ready, unknown.to_vec());
+        refused(&ready, Vec::new());
+        let target = session_target(&ready);
+        let mut first = SessionClient::new(target, ticket.to_vec(), random());
+        let (mut client, tick) = admitted(&ready, &mut first);
+        let first = first.session();
+        assert_eq!(first.player_id, Some(player));
+        assert_eq!(first.replication_epoch, 1);
+        let secret = first.resume_secret.unwrap();
+        let addr = ready["metrics_addr"].as_str().unwrap();
+        let metrics = |path| {
+            let response = http_get(addr, path);
+            assert!(response.starts_with("HTTP/1.1 200 OK"));
+            for value in [hex(&ticket), hex(&unknown), hex(&secret)] {
+                assert!(!response.contains(&value));
+            }
+            response
+        };
+        let wait_peers = |count| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let response = metrics("/metrics.json");
+                let body = response.split_once("\r\n\r\n").unwrap().1;
+                let snapshot: ServerMetricsSnapshot = serde_json::from_str(body).unwrap();
+                if snapshot.active_peers == count {
+                    return snapshot.per_peer;
+                }
+                assert!(Instant::now() < deadline, "expected {count} active peers");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        assert_eq!(wait_peers(1)[0].player_id, player.0);
+        assert!(metrics("/metrics").contains("patina_net_active_peers 1"));
+        client.disconnect(PeerId(1), "leaving");
+        // The server creates the resume record only once it observes the disconnect.
+        assert!(wait_peers(0).is_empty());
+        let mut resumed = SessionClient::resuming(target, secret, random());
+        let (_connection, next_tick) = admitted(&ready, &mut resumed);
+        let resumed = resumed.session();
+        assert!(next_tick > tick);
+        assert_eq!(resumed.player_id, Some(player));
+        assert_eq!(resumed.session_id.unwrap(), first.session_id.unwrap());
+        assert_eq!(resumed.replication_epoch, 2);
+        assert!(resumed.resume_secret.is_some_and(|next| next != secret));
+        assert_ne!(resumed.controlled_entity, first.controlled_entity);
+        let peers = wait_peers(1);
+        assert_eq!(peers[0].player_id, player.0);
+        assert_eq!(peers[0].entity_id, resumed.controlled_entity.unwrap().0);
+    }
+}
+
 #[cfg(unix)]
 fn wait_exit(child: &mut std::process::Child, within: Duration) -> std::process::ExitStatus {
     let deadline = Instant::now() + within;
