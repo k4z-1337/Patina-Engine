@@ -16,6 +16,7 @@ const MOVED: &[(&str, &str)] = &[
     ("playtest_bot_run", "jammed gate"),
     ("project_file_edit", "re-points every map"),
     ("project_file_edit", "only attached agent"),
+    ("project_file_edit", "file_open_in_studio"),
     ("project_upgrade", "plan_id"),
     ("scene_export", "even read-only"),
     ("scene_recover", "recover crash autosave"),
