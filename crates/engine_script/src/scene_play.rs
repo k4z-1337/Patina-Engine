@@ -102,7 +102,8 @@ pub fn param_problems(
 /// `patina.behavior`, resolved through its prefab, has a script `behavior` returns: the host's
 /// compiled copy (Studio: the one its Play registers; MCP: the project file, compiled as export
 /// compiles it). A script it does not return is missing or does not compile, which is reported
-/// already; a `params` that is not an object is reported by the component's validation.
+/// already. An invalid `params` shape is reported by the component's validation.
+/// After the refusals, warn once per shadowed name in each script with a valid attachment.
 pub fn param_validation<'a>(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
@@ -112,9 +113,11 @@ pub fn param_validation<'a>(
 ) {
     use crate::runtime::OverrideError;
     use engine_scene::preview::{
-        ProblemParameter, ProblemSeverity, SCRIPT_PARAM_INVALID, SCRIPT_PARAM_UNKNOWN,
-        ValidationProblem,
+        ProblemParameter, ProblemSeverity, SCRIPT_PARAM_INVALID, SCRIPT_PARAM_SHADOWED,
+        SCRIPT_PARAM_UNKNOWN, ValidationProblem,
     };
+    let empty = serde_json::Map::new();
+    let mut attached = BTreeMap::new();
     let default = registry.get("patina.behavior").and_then(|d| {
         (d.default_json)()
             .get("asset")
@@ -127,8 +130,10 @@ pub fn param_validation<'a>(
         let Some(component) = resolved.get("patina.behavior") else {
             continue;
         };
-        let Some(Value::Object(params)) = component.get("params") else {
-            continue;
+        let params = match component.get("params") {
+            Some(Value::Object(params)) => params,
+            None | Some(Value::Null) => &empty,
+            Some(_) => continue,
         };
         let asset = match component.get("asset") {
             Some(Value::String(asset)) => asset.clone(),
@@ -141,7 +146,16 @@ pub fn param_validation<'a>(
         let Some(compiled) = behavior(&asset) else {
             continue;
         };
-        for p in param_problems(compiled, params) {
+        let refused = param_problems(compiled, params);
+        if refused.is_empty() {
+            // The name collision belongs to the script. Focus the first valid
+            // attachment even if the script is shared by many prefab instances.
+            if compiled.params.len() > 1 {
+                attached.entry(asset).or_insert((id, compiled));
+            }
+            continue;
+        }
+        for p in refused {
             let name = &p.name;
             let (code, message, expected, got) = match &p.fault {
                 ParamFault::NotAValue(e) => (
@@ -193,6 +207,34 @@ pub fn param_validation<'a>(
                     expected,
                     got,
                 }),
+                material: None,
+                size: None,
+                finding: None,
+            });
+        }
+    }
+    // Compiled parameters are keyed by authored name, including inherited fields.
+    // Only a renamed parameter can own a stable ID matching another field's name.
+    for (asset, (id, compiled)) in attached {
+        for owner in compiled.params.values() {
+            if owner.stable_id == owner.authored_name {
+                continue;
+            }
+            let Some(field) = compiled.params.get(&owner.stable_id) else {
+                continue;
+            };
+            out.push(ValidationProblem {
+                severity: ProblemSeverity::Warning,
+                code: Some(SCRIPT_PARAM_SHADOWED),
+                entity: Some(id),
+                asset_ref: Some(asset.clone()),
+                message: format!(
+                    "In `{asset}`, the override key `{name}` selects `{}` by stable ID. To override the parameter named `{name}`, use its own stable ID `{}`.",
+                    owner.authored_name, field.stable_id, name = field.authored_name
+                ),
+                diagnostic: None,
+                parameter: None,
+                asset_kind: None,
                 material: None,
                 size: None,
                 finding: None,

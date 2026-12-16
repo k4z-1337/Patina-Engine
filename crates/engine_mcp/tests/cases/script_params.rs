@@ -17,6 +17,18 @@ use std::path::Path;
 /// The guide, with two parameters it says.
 const PARAMS: &str = "object Guide\n  param greeting: Text = \"Welcome!\"\n  param visits: Int = 0\n\n  on interact(player)\n    say greeting to player\n  end\nend\n";
 
+const RENAMED: &str = r#"object Guide
+  @id("greeting")
+  param welcome: Text = "Welcome!"
+  @id("visits")
+  param greeting: Int = 0
+
+  on interact(player)
+    say welcome to player
+  end
+end
+"#;
+
 fn edit_json(root: &Path, rel: &str, edit: impl FnOnce(&mut Value)) {
     let mut v: Value =
         serde_json::from_str(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap();
@@ -50,6 +62,115 @@ fn rowan_says(s: &mut StudioState) -> String {
     let said = s.interact_with_entity_in_play(SceneEntityId(2)).unwrap().1;
     s.stop_play();
     said
+}
+
+/// Rowan and the prefab instance share this script. The reused name merits one
+/// warning, and the old stable ID still wins over the renamed field's alias.
+#[test]
+fn a_reused_parameter_name_warns_once_without_blocking_play_or_export() {
+    let params = json!({"greeting":"Hi!", "welcome":"Alias", "visits":3});
+    let (_p, root) = with_params(params.clone());
+    std::fs::write(root.join(GUIDE), RENAMED).unwrap();
+    let mut c = open(&root, true);
+    let report = c.call("scene_validate", json!({}), true);
+    assert_eq!(report["errors"], 0, "{report}");
+    assert_eq!(report["warnings"], 1, "{report}");
+    let problems = report["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    let p = &problems[0];
+    assert_eq!(p["code"], "scene.script_param_shadowed");
+    assert_eq!(p["severity"], "warning");
+    assert_eq!(p["asset_ref"], GUIDE);
+    assert!(p.get("fix").is_none());
+    let message = p["message"].as_str().unwrap();
+    for name in ["`greeting`", "`visits`", "`welcome`"] {
+        assert!(message.contains(name), "{message}");
+    }
+    let help = c.call(
+        "docs_search",
+        json!({"query":"scene.script_param_shadowed"}),
+        true,
+    );
+    assert!(
+        help["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "scene_validate"
+                && m["details"].as_str().unwrap().contains("stable ID"))
+    );
+    let mut s = studio(&root);
+    assert_eq!(&studio_problems(&s), problems);
+    assert_eq!(rowan_says(&mut s), "Hi!");
+    drop(s);
+    let plan = c.call(
+        "scene_export",
+        json!({"expected_revision":"0", "target":"web", "dry_run":true}),
+        true,
+    );
+    assert!(plan.get("scripts").is_some(), "{plan}");
+    let output = c.call(
+        "scene_export",
+        json!({"expected_revision":"0", "target":"web", "dry_run":false}),
+        true,
+    );
+    let dir = root.join(output["directory"].as_str().unwrap());
+    let game: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    assert_eq!(game["scripts"][GUIDE], RENAMED);
+    assert_eq!(
+        game["scene"]["entities"]["2"]["components"]["patina.behavior"]["params"],
+        params
+    );
+}
+
+#[test]
+fn a_refused_alias_still_reports_only_the_type_error() {
+    // The alias is checked even when the explicit ID wins. Keep only Rowan's attachment.
+    let (_p, root) = with_params(json!({"greeting":"Hi!", "welcome":3}));
+    edit_json(&root, MAIN, |map| {
+        map["entities"].as_object_mut().unwrap().remove("12");
+    });
+    std::fs::write(root.join(GUIDE), RENAMED).unwrap();
+    let mut c = open(&root, true);
+    let problems = mcp_problems(&mut c);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["code"], SCRIPT_PARAM_INVALID);
+    assert_eq!(problems[0]["parameter"]["name"], "welcome");
+    let mut s = studio(&root);
+    assert_eq!(studio_problems(&s), problems);
+    assert!(s.start_play().is_err());
+    assert!(export_error(&mut c).unwrap().contains("`welcome`"));
+}
+
+#[test]
+fn the_warning_follows_the_shared_script_draft_even_without_overrides() {
+    use super::studio_hosts::{agent, studio_sharing_meadowbrook};
+    let (_p, _sessions, root, mut s, c) = studio_sharing_meadowbrook();
+    let saved = std::fs::read(root.join(GUIDE)).unwrap();
+    let (c, (edited, problems)) = agent(&mut s, c, |c| {
+        let read = c.call("script_read", json!({"path":GUIDE}), true);
+        let mut args = json!({"path":GUIDE, "expected_revision":read["draft"]["revision"],
+            "op":"text", "text":RENAMED, "dry_run":true});
+        c.call("script_edit", args.clone(), true);
+        assert!(mcp_problems(c).is_empty());
+        args["dry_run"] = json!(false);
+        let edited = c.call("script_edit", args, true);
+        (edited, mcp_problems(c))
+    });
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0]["code"], "scene.script_param_shadowed");
+    assert_eq!(studio_problems(&s), problems);
+    agent(&mut s, c, |c| {
+        c.call(
+            "script_edit",
+            json!({"path":GUIDE, "op":"undo", "expected_revision":edited["revision"], "dry_run":false}),
+            true,
+        );
+        assert!(mcp_problems(c).is_empty());
+    });
+    assert!(studio_problems(&s).is_empty());
+    assert_eq!(std::fs::read(root.join(GUIDE)).unwrap(), saved);
 }
 
 /// MCP discovers, sets, reads and undoes `params`; Studio has the same field and command; Play

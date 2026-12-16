@@ -44,7 +44,13 @@ Attach an asset through a proposed registered component, `patina.behavior`, with
 }
 ```
 
-Parameter overrides are the registered `params` field: an object of bool, whole number or text values by parameter name, such as `"params": {"greeting": "Hi there!"}`. Studio's Inspector and MCP's `component.set` author it through the shared commands. Play, export and validation judge each override by one rule (`engine_script::runtime::check_override`, the rule `spawn_instance` applies): it must name a parameter the script declares, with a value of its type. Validation reports a refused override as `scene.script_param_unknown` or `scene.script_param_invalid`, with the entity, the script and the parameter.
+### Parameter overrides
+
+Studio's Inspector and MCP's `component.set` edit the registered `patina.behavior.params` object through the shared commands. Its values are booleans, whole numbers or text. Each key selects a parameter by stable ID first, then by authored name. If both keys select the same parameter, both values must match its type and the stable ID wins.
+
+For example, suppose `speed` was renamed to `velocity` and kept `@id("speed")`. A new parameter named `speed` has `@id("enabled")`. In `"params": {"speed": 7, "enabled": true}`, the first key sets `velocity` and the second sets the new `speed` parameter.
+
+Studio's Problems panel and MCP's `scene_validate` report `scene.script_param_shadowed` once per reused name in an attached script, even before you add an override. The warning names both parameters and the stable ID to use. Play and export still work. No value is rewritten. An unknown key or a value of the wrong type still blocks Play and export with `scene.script_param_unknown` or `scene.script_param_invalid` on the affected entity.
 
 Use the current `EntityRecord.components` and prefab overrides. Resolve scene references through `SceneEntityId` and the instantiated scene mapping. Persist stable authoring IDs and asset references. ECS handles, operating-system paths and process-specific type IDs stay inside their own runtime. Validate that the referenced behavior exists, compiles, and matches any exposed parameters before export.
 

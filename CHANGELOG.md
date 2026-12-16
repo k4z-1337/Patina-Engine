@@ -81,6 +81,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Editor and MCP
 
+- Studio and MCP scene validation warn when a parameter name selects a different parameter by stable ID. Rust clients can match `engine_scene::preview::SCRIPT_PARAM_SHADOWED` (`scene.script_param_shadowed`). The warning gives the key to use and leaves Play and export available.
+
 - MCP `session_info` can poll map changes in Studio and headless sessions. Call it with `{}` for a snapshot, then pass `events.epoch` and `events.cursor` as `epoch` and `since`. The host keeps the latest 16 committed edits, undos, redos and map switches in memory. A non-null `events.gap` means refresh the map from a new snapshot.
 
 - A Preview 1 project opens in Studio with an offer to upgrade it (File > Project upgrade…), and MCP offers the same `project_upgrade`: a report first, then a backup, the upgrade and a restore. A material saved or upgraded by this version records a version, so Preview 1 no longer opens it.
