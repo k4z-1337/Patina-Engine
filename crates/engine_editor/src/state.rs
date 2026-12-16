@@ -403,7 +403,8 @@ pub struct LivePieRuntime {
     pub player_entity: Entity,
     /// Per-NPC patrol origin & current direction (`+1.0` or `-1.0`).
     npc_patrols: HashMap<Entity, NpcPatrolState>,
-    /// Authoring camera center saved at Play start and restored on Stop.
+    /// Projected camera center at Play start. Stop projects the saved logical
+    /// center into the current view, which may use a different projection.
     pub saved_camera_center: Vec2,
     saved_logical_center: Vec2,
     /// Authoring selection saved at Play start and restored on Stop.
@@ -1265,10 +1266,14 @@ pub struct BehaviorCard {
 pub const EDITABLE_LIBRARY_COPY: &str = "behaviors/dialogue_kit_local.pscript";
 
 impl StudioState {
-    // The scene-local entity IDs of an unrelated map must not inherit these drafts.
+    // A replacement map starts with a fresh view as well as a fresh document.
     fn reset_map_history(&mut self, saved: bool) {
-        self.undo = studio_history(saved);
+        self.reset_document_history(saved);
         self.view.reset();
+    }
+
+    fn reset_document_history(&mut self, saved: bool) {
+        self.undo = studio_history(saved);
         #[cfg(not(target_family = "wasm"))]
         {
             self.animator_drafts = Default::default();
@@ -6807,7 +6812,8 @@ end
         }
         self.doc = saved;
         self.play_pair = Default::default();
-        self.reset_map_history(true);
+        // Discard restores this same map. Its independent view history survives.
+        self.reset_document_history(true);
         self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
@@ -8028,6 +8034,49 @@ mod studio_history_tests {
         studio
             .set_entity_property(id, "engine.transform", "xy", json!([3.0, 4.0]), None)
             .unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn discard_parked_map_keeps_both_views_until_the_tab_is_closed() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let first = studio.current_map_path();
+        let saved = studio.doc.clone();
+        let other = "scenes/other.scene.json";
+        SceneDocument::new_template("Other", 32)
+            .save_to_path(&project.path().join(other))
+            .unwrap();
+        studio.files.register_map_entry(other);
+        studio
+            .set_projection(GridProjection::Isometric2to1)
+            .unwrap();
+        studio.pan_camera(Vec2::new(32., -16.));
+        let view = studio.view_status().unwrap();
+        let center = studio.camera_center();
+        edit(&mut studio);
+        assert!(studio.undo.is_dirty());
+        studio.open_project_file(other);
+        assert_eq!(studio.current_map_path(), other);
+        studio.set_camera_center(Vec2::new(-120., 80.)).unwrap();
+        let foreground = studio.view_status().unwrap();
+
+        // This is the Discard step of force_discard_and_close_tab, before
+        // closing the tab intentionally drops its in-memory view.
+        studio
+            .with_map_document(&first, StudioState::discard_map_document)
+            .unwrap();
+        assert_eq!(studio.current_map_path(), other);
+        assert_eq!(studio.view_status().unwrap(), foreground);
+        studio.activate_map_document(&first).unwrap();
+        assert_eq!(studio.doc, saved);
+        assert!(!studio.undo.is_dirty());
+        assert_eq!(studio.view_status().unwrap(), view);
+        assert_eq!(studio.camera_center(), center);
+        assert!(!studio.pending_fit_to_map);
     }
 
     /// Every way Studio starts a map's history afresh records Studio's entries as `studio`,

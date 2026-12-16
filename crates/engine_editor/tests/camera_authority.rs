@@ -67,3 +67,52 @@ fn stop_projects_the_saved_authoring_center_in_the_current_view() {
     assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
     assert_eq!(studio.camera().center_world, Vec2::new(64., 16.));
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn discard_reverts_map_edits_but_keeps_the_same_view_and_projection_history() {
+    use engine_scene::viewport::ViewportOp;
+
+    let project = tempfile::tempdir().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio
+        .bootstrap_and_open_sample_project(project.path())
+        .unwrap();
+    // A script tab lets us close the only map tab while its map stays in the viewport.
+    studio.open_project_file("behaviors/guide.pscript");
+    studio.open_project_file("scenes/meadowbrook.scene.json");
+    let map = studio.files.active_tab;
+    let saved = studio.doc.clone();
+    let path = studio.scene_path.clone();
+    studio
+        .set_projection(GridProjection::Isometric2to1)
+        .unwrap();
+    let center = Vec2::new(96., -32.);
+    studio.set_camera_center(center).unwrap();
+    let view = studio.view_status().unwrap();
+    assert!(view.can_undo);
+    studio
+        .paint_specific_tile_at("Ground", glam::IVec2::new(42, -9), 4, None)
+        .unwrap();
+    assert!(studio.undo.is_dirty());
+    studio.request_close_tab(map);
+    assert_eq!(studio.files.pending_close_dirty_tab, Some(map));
+    studio.force_discard_and_close_tab(map);
+
+    assert_eq!(studio.files.open_tabs.len(), 1);
+    assert_eq!(studio.scene_path, path);
+    assert_eq!(studio.doc, saved);
+    assert!(!studio.undo.is_dirty());
+    assert_eq!(studio.view_revision(), view.revision);
+    assert_eq!(studio.view_status().unwrap(), view);
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
+    assert_eq!(studio.camera_center(), center);
+    assert_eq!(studio.camera().center_world, Vec2::new(64., 16.));
+    assert!(!studio.pending_fit_to_map);
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], view.revision, false)
+        .unwrap();
+    assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    assert_eq!(studio.camera().center_world, center);
+    assert!(!studio.undo.is_dirty());
+}
