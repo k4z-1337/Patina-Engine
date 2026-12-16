@@ -1,4 +1,5 @@
 {
   "jsonVersion":"1.5.3",
+  "levels":[],
   "defs":{"tilesets":[{"uid":1,"identifier":"Quarry","tileGridSize":8,"pxWid":16,"pxHei":8,"__cWid":2,"customData":[{"tileId":0,"data":"{\"footstep\":\"gravel\"}"},{"tileId":1,"data":"{\"footstep\":\"wood\"}"}]}]}
 }

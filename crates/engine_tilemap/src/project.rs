@@ -9,7 +9,7 @@
 //! `visible` and `__pxTotalOffsetX/Y`, and level `fieldInstances`.
 //!
 //! Levels saved as separate files (`externalLevels`) keep `external_rel_path` and no layers;
-//! the legacy `intGrid` array (pre-`intGridCsv`) is not read.
+//! IntGrid layers require a complete `intGridCsv`. Re-export legacy `intGrid` maps in LDtk.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -417,6 +417,7 @@ pub struct Level {
 impl Level {
     /// Attaches layers from a matching standalone LDtk level, preserving the position
     /// computed by the owning project (including its linear world layout).
+    /// If any layer fails to load, the entire level is left unchanged.
     pub fn load_external_layers(&mut self, json: &str) -> Result<(), LdtkError> {
         let raw: RawLevel = serde_json::from_str(json).map_err(|err| LdtkError(err.to_string()))?;
         if self.iid != raw.iid
@@ -575,10 +576,13 @@ impl LdtkProject {
         let layout = raw.world_layout.as_deref().unwrap_or("Free");
         let mut worlds = Vec::new();
         if raw.worlds.is_empty() {
+            let levels = raw.levels.ok_or_else(|| {
+                LdtkError("missing levels: provide levels or worlds with levels".into())
+            })?;
             worlds.push(LdtkWorld {
                 identifier: "World".to_owned(),
                 iid: raw.iid.clone(),
-                levels: convert_levels(raw.levels, layout)?,
+                levels: convert_levels(levels, layout)?,
             });
         } else {
             for w in raw.worlds {
@@ -738,6 +742,16 @@ fn convert_levels(raw: Vec<RawLevel>, layout: &str) -> Result<Vec<Level>, LdtkEr
             }
             _ => IVec2::new(l.world_x, l.world_y),
         };
+        let external = l
+            .external_rel_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty());
+        if l.layer_instances.is_none() && !external {
+            return Err(LdtkError(format!(
+                "missing layerInstances for {}: provide layers or an externalRelPath",
+                l.identifier
+            )));
+        }
         let mut layers = Vec::new();
         for layer in l.layer_instances.unwrap_or_default() {
             layers.push(convert_layer(layer, world_position)?);
@@ -760,6 +774,19 @@ fn convert_levels(raw: Vec<RawLevel>, layout: &str) -> Result<Vec<Level>, LdtkEr
 
 fn convert_layer(l: RawLayer, level_position: IVec2) -> Result<Layer, LdtkError> {
     let kind = LayerKind::parse(&l.kind)?;
+    if kind == LayerKind::IntGrid {
+        // Two u32 dimensions multiply exactly in u64, even on 32-bit targets.
+        let expected = u64::from(l.c_wid) * u64::from(l.c_hei);
+        if u64::try_from(l.int_grid_csv.len()) != Ok(expected) {
+            return Err(LdtkError(format!(
+                "{}.intGridCsv: expected {expected} cells ({} x {}), got {}. Re-export the level in LDtk.",
+                l.identifier,
+                l.c_wid,
+                l.c_hei,
+                l.int_grid_csv.len()
+            )));
+        }
+    }
     let offset = IVec2::new(l.px_total_offset_x, l.px_total_offset_y);
     let origin = (level_position + offset).as_vec2();
     let raw_tiles = if kind == LayerKind::Tiles {
@@ -973,7 +1000,6 @@ struct RawWorld {
     iid: String,
     #[serde(rename = "worldLayout", default)]
     world_layout: Option<String>,
-    #[serde(default)]
     levels: Vec<RawLevel>,
 }
 
@@ -1055,8 +1081,15 @@ struct RawProject {
     world_layout: Option<String>,
     #[serde(default)]
     defs: RawDefs,
-    #[serde(default)]
-    levels: Vec<RawLevel>,
+    #[serde(default, deserialize_with = "present_levels")]
+    levels: Option<Vec<RawLevel>>,
     #[serde(default)]
     worlds: Vec<RawWorld>,
+}
+
+// Multi-world files can omit top-level levels. An explicit null is still invalid.
+fn present_levels<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<RawLevel>>, D::Error> {
+    Vec::deserialize(de).map(Some)
 }
