@@ -7094,7 +7094,7 @@ end
                 if self.loop_drafts.contains_key(&rel_path)
                     && let Err(error) = self.loop_drafts.discard(&rel_path, false)
                 {
-                    self.last_error_banner = Some(error);
+                    self.last_error_banner = Some(error.to_string());
                     return;
                 }
             }

@@ -1215,6 +1215,98 @@ fn trash_refuses_an_unsaved_hosted_sound_loop_without_an_open_tab() {
 }
 
 #[test]
+fn loop_discard_refuses_a_non_file_recovery() {
+    check_unavailable_loop_recovery(false);
+}
+
+#[test]
+fn loop_discard_refuses_an_unresolvable_recovery_parent() {
+    check_unavailable_loop_recovery(true);
+}
+
+fn check_unavailable_loop_recovery(missing_parent: bool) {
+    use std::fs;
+    const TRACK: &str = "sounds/bell.wav";
+    const COPY: &str = "sounds/bell.wav.meta.json.autosave.json";
+    let wav = super::sound_loop::wav(8);
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook_with(|root| {
+        fs::create_dir_all(root.join("sounds")).unwrap();
+        fs::write(root.join(TRACK), &wav).unwrap();
+        fs::write(root.join(TRACK).with_added_extension("meta.json"), "{}").unwrap();
+    });
+    let read = |c: &mut Client| c.call("sound_loop", json!({"op":"read","path":TRACK}), true);
+    let (c, edited) = agent(&mut studio, c, |c| {
+        let first = read(c);
+        c.call(
+            "sound_loop",
+            json!({"op":"set","path":TRACK,"loop":[1,6],
+            "expected_revision":first["revision"]}),
+            true,
+        );
+        read(c)
+    });
+    studio.tick_autosave(61.0);
+    let copy = root.join(COPY);
+    let bytes = fs::read(&copy).unwrap();
+    let moved = root.join("moved");
+    let sounds = root.join("sounds");
+    if missing_parent {
+        fs::rename(&sounds, &moved).unwrap();
+    } else {
+        fs::rename(&copy, &moved).unwrap();
+        fs::create_dir(&copy).unwrap();
+    }
+    let discard = |c: &mut Client, dry_run: bool, ok: bool| {
+        c.call(
+            "sound_loop",
+            json!({"op":"discard","path":TRACK,
+                "expected_revision":edited["revision"],"dry_run":dry_run}),
+            ok,
+        )
+    };
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let history = c.call("history_list", json!({}), true);
+        for dry in [true, false] {
+            let err = discard(c, dry, false);
+            assert_eq!(err["code"], "sound_loop_recovery_unavailable", "{err}");
+            assert_eq!(err["path"], COPY);
+            assert_eq!(
+                err["actual"],
+                if missing_parent {
+                    "missing_parent"
+                } else {
+                    "invalid_path"
+                }
+            );
+            assert!(err["expected"].as_str().unwrap().contains("regular file"));
+            assert!(err["hint"].as_str().unwrap().contains("recovery"));
+        }
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    });
+    assert!(studio.is_project_path_dirty(TRACK));
+    if missing_parent {
+        assert!(!sounds.exists());
+        fs::rename(&moved, &sounds).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        fs::remove_file(&copy).unwrap();
+    } else {
+        fs::remove_dir(&copy).unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), bytes);
+        fs::rename(&moved, &copy).unwrap();
+    }
+    agent(&mut studio, c, |c| {
+        assert_eq!(read(c), edited);
+        assert_eq!(discard(c, false, true)["discarded"], true);
+    });
+    assert_eq!(fs::read(root.join(TRACK)).unwrap(), wav);
+    assert_eq!(
+        fs::read(root.join(TRACK).with_added_extension("meta.json")).unwrap(),
+        b"{}"
+    );
+    assert!(!copy.exists());
+}
+
+#[test]
 fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
     const TRACK: &str = "sounds/bell.wav";
     const META: &str = r#"{"volume_db":-2,"extra":42}"#;
@@ -1294,6 +1386,18 @@ fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
         for dry in [true, false] {
             let err = discard(c, &edited, dry, false);
             assert_eq!(err["code"], "sound_loop_recovery_conflict");
+            assert_eq!(err["path"], "sounds/bell.wav.meta.json.autosave.json");
+            assert_eq!(err["expected"], engine_core::digest::sha256_hex(&bytes));
+            assert_eq!(
+                err["actual"],
+                engine_core::digest::sha256_hex(b"replacement")
+            );
+            assert!(
+                err["hint"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Preserve the replacement")
+            );
         }
         assert_eq!(read(c), edited);
         assert_eq!(c.call("history_list", json!({}), true), history);

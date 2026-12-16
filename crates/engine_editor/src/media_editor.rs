@@ -270,6 +270,49 @@ mod tests {
     }
 
     #[test]
+    fn discard_refuses_changed_loop_recovery_and_keeps_the_close_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rel = track(root, None);
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .doc
+            .save_to_path(&root.join("scenes/meadowbrook.scene.json"))
+            .unwrap();
+        studio.open_project_directory(root).unwrap();
+        studio.open_project_file(rel);
+        let index = studio.files.active_tab;
+        let (_, mut draft) = LoopPanel::load(root, rel).unwrap();
+        draft.set([1, 3]).unwrap();
+        let revision = draft.revision();
+        studio.loop_drafts.insert(rel.into(), draft);
+        studio.tick_autosave(61.0);
+        let metadata = Path::new(rel).with_added_extension("meta.json");
+        let recovery = engine_scene::document::autosave_path_for(&metadata);
+        let replacement = r#"{"loop_start_samples":2,"loop_end_samples":4}"#;
+        let path = root.join(&recovery);
+        assert_ne!(fs::read_to_string(&path).unwrap(), replacement);
+        studio.request_close_tab(index);
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(index));
+        fs::write(&path, replacement).unwrap();
+        studio.force_discard_and_close_tab(index);
+
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(index));
+        assert_eq!(studio.files.active_tab, index);
+        assert_eq!(studio.files.open_tabs[index].canonical_path(), rel);
+        assert!(studio.is_project_path_dirty(rel));
+        let held = &studio.loop_drafts[rel];
+        assert_eq!(held.revision(), revision);
+        assert_eq!(held.range(), [1, 3]);
+        assert_eq!(held.history(), (1, 0));
+        assert_eq!(fs::read_to_string(path).unwrap(), replacement);
+        assert!(!root.join(metadata).exists());
+        let banner = studio.last_error_banner.as_deref().unwrap();
+        assert!(banner.contains(recovery.to_str().unwrap()), "{banner}");
+        assert!(banner.contains("Preserve the replacement"), "{banner}");
+    }
+
+    #[test]
     fn a_visible_loop_reopens_after_discard_and_undo_checks_the_saved_baseline() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

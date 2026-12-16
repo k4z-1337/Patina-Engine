@@ -36,6 +36,40 @@ impl std::ops::DerefMut for LoopDrafts {
     }
 }
 
+/// Shared Studio refusal and MCP diagnostic for a hosted loop discard.
+#[derive(Debug)]
+pub struct DiscardError {
+    pub code: &'static str,
+    pub path: String,
+    pub message: &'static str,
+    pub expected: String,
+    pub actual: String,
+    pub hint: &'static str,
+}
+
+impl std::fmt::Display for DiscardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (`{}`). {}", self.message, self.path, self.hint)
+    }
+}
+
+impl std::error::Error for DiscardError {}
+
+impl DiscardError {
+    fn unavailable(path: &str, message: &'static str, actual: impl ToString) -> Self {
+        Self {
+            code: "sound_loop_recovery_unavailable",
+            path: path.to_owned(),
+            message,
+            expected:
+                "a readable, removable regular file or an absent file in an accessible directory"
+                    .into(),
+            actual: actual.to_string(),
+            hint: "Check the recovery path and directory permissions. Preserve any other file before retrying.",
+        }
+    }
+}
+
 impl LoopDrafts {
     pub fn clear(&mut self) {
         self.open.clear();
@@ -80,8 +114,15 @@ impl LoopDrafts {
 
     /// Close a shared draft after checking its recovery copy. Keep one inverse
     /// for the next open, bounded like the loop tab's own undo stack.
-    pub fn discard(&mut self, sound: &str, dry_run: bool) -> Result<(), String> {
-        let draft = self.open.get_mut(sound).ok_or("Loop draft is not open")?;
+    pub fn discard(&mut self, sound: &str, dry_run: bool) -> Result<(), DiscardError> {
+        let draft = self.open.get_mut(sound).ok_or_else(|| DiscardError {
+            code: "sound_loop_not_open",
+            path: sound.to_owned(),
+            message: "Loop draft is not open",
+            expected: "open".into(),
+            actual: "closed".into(),
+            hint: "Open the sound or use sound_loop read first.",
+        })?;
         draft.clear_recovery(dry_run)?;
         if !dry_run {
             if draft.dirty() {
@@ -227,35 +268,59 @@ impl LoopDraft {
         let _ = self.clear_recovery(false);
         self.recovery_written = None;
     }
-    fn clear_recovery(&mut self, dry_run: bool) -> Result<(), String> {
-        use super::super::files::{ReadKind, read_checked};
+    fn clear_recovery(&mut self, dry_run: bool) -> Result<(), DiscardError> {
+        use super::super::files::{ReadKind, read_optional_checked};
         let Some(owned) = self.recovery_written else {
             return Ok(());
         };
-        let path = autosave_path_for(&self.sidecar);
-        let relative = path
-            .strip_prefix(&self.root)
-            .ok()
-            .and_then(|p| p.to_str())
-            .ok_or("Invalid loop recovery path")?;
-        // A verbatim Windows root can turn joined project separators into backslashes.
-        #[cfg(windows)]
-        let portable = relative.replace('\\', "/");
-        #[cfg(windows)]
-        let relative = portable.as_str();
-        let limit = usize::try_from(MAX_DRAFT_RECOVERY_BYTES)
-            .map_err(|_| "Loop recovery limit exceeds addressable memory")?;
-        let root = self.root.canonicalize().map_err(|e| e.to_string())?;
-        match read_checked(&root, relative, limit) {
-            Err(e) if e.kind == ReadKind::Missing => {}
-            Err(e) => return Err(e.message),
-            Ok(bytes) if sha256_bytes(&bytes) != owned => {
-                return Err(format!("Loop recovery copy changed on disk: {relative}"));
+        // Build the relative name before joining the root, keeping project separators
+        // even on Windows with a verbatim root.
+        let sidecar = std::path::Path::new(&self.sound).with_added_extension("meta.json");
+        let path = autosave_path_for(&sidecar);
+        let relative = path.to_string_lossy();
+        let limit = usize::try_from(MAX_DRAFT_RECOVERY_BYTES).map_err(|_| {
+            DiscardError::unavailable(
+                &relative,
+                "Cannot address the recovery read limit",
+                MAX_DRAFT_RECOVERY_BYTES,
+            )
+        })?;
+        let root = self.root.canonicalize().map_err(|e| {
+            DiscardError::unavailable(&relative, "Cannot resolve the project directory", e)
+        })?;
+        let copy = read_optional_checked(&root, &relative, limit).map_err(|e| {
+            let (message, reason) = match e.kind {
+                ReadKind::Missing => ("Recovery directory is missing", "missing_parent"),
+                ReadKind::BadPath => ("Invalid recovery path or file type", "invalid_path"),
+                ReadKind::Changed => (
+                    "Recovery file changed during the read",
+                    "changed_during_read",
+                ),
+                ReadKind::TooLarge => ("Recovery file exceeds the read limit", "too_large"),
+                ReadKind::Unreadable => ("Cannot read the recovery file", e.message.as_str()),
+            };
+            DiscardError::unavailable(&relative, message, reason)
+        })?;
+        if let Some(bytes) = copy {
+            let actual = sha256_bytes(&bytes);
+            if actual != owned {
+                let hex = |digest: [u8; 32]| -> String {
+                    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+                };
+                return Err(DiscardError {
+                    code: "sound_loop_recovery_conflict",
+                    path: relative.into_owned(),
+                    message: "Loop recovery copy changed on disk",
+                    expected: hex(owned),
+                    actual: hex(actual),
+                    hint: "Preserve the replacement by moving it aside, then retry discard.",
+                });
             }
-            Ok(_) if !dry_run => {
-                std::fs::remove_file(root.join(relative)).map_err(|e| e.to_string())?
+            if !dry_run {
+                std::fs::remove_file(root.join(&path)).map_err(|e| {
+                    DiscardError::unavailable(&relative, "Cannot remove the recovery file", e)
+                })?;
             }
-            Ok(_) => {}
         }
         if !dry_run {
             self.recovery_written = None;
@@ -386,6 +451,65 @@ mod tests {
         let (draft, _) = drafts.open(sound, || LoopDraft::new([0, 8], 8, None, root, sound));
         draft.set([1, 6]).unwrap();
         drafts.discard(sound, false).unwrap();
+    }
+
+    #[test]
+    fn discard_refuses_an_unresolvable_project_without_forgetting_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir(&root).unwrap();
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, &root, "bell.wav")
+        });
+        draft.set([1, 6]).unwrap();
+        draft.write_recovery().unwrap();
+        let revision = draft.revision();
+        let copy = root.join("bell.wav.meta.json.autosave.json");
+        let bytes = std::fs::read(&copy).unwrap();
+        std::fs::rename(&root, &moved).unwrap();
+        for dry_run in [true, false] {
+            let error = drafts.discard("bell.wav", dry_run).unwrap_err();
+            assert_eq!(error.code, "sound_loop_recovery_unavailable");
+            assert_eq!(error.path, "bell.wav.meta.json.autosave.json");
+            assert_eq!(drafts["bell.wav"].revision(), revision);
+        }
+        std::fs::rename(&moved, &root).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        drafts.discard("bell.wav", false).unwrap();
+        assert!(!copy.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_refuses_an_unreadable_recovery_without_losing_ownership() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open("bell.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "bell.wav")
+        });
+        draft.set([1, 6]).unwrap();
+        draft.write_recovery().unwrap();
+        let copy = dir.path().join("bell.wav.meta.json.autosave.json");
+        let bytes = fs::read(&copy).unwrap();
+        let permissions = fs::metadata(&copy).unwrap().permissions();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged test runner can still read mode 000.
+        if fs::File::open(&copy).is_err() {
+            for dry_run in [true, false] {
+                let error = drafts.discard("bell.wav", dry_run).unwrap_err();
+                assert_eq!(error.code, "sound_loop_recovery_unavailable");
+                assert_eq!(error.path, "bell.wav.meta.json.autosave.json");
+                assert_eq!(drafts["bell.wav"].range(), [1, 6]);
+            }
+        }
+        fs::set_permissions(&copy, permissions).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        drafts.discard("bell.wav", false).unwrap();
+        assert!(!copy.exists());
     }
 
     #[test]

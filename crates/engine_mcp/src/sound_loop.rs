@@ -268,13 +268,10 @@ fn lent(
             "Save"
         }
         Op::Discard => {
-            drafts.discard(path, a.dry_run).map_err(|message| {
-                let mut err = failure(
-                    "sound_loop_recovery_conflict", message, path,
-                    "Check the recovery file and its permissions. Preserve any replacement separately before retrying."
-                );
-                err["expected"] = json!("unchanged owned recovery copy or no file");
-                err["actual"] = json!("changed or inaccessible recovery copy");
+            drafts.discard(path, a.dry_run).map_err(|error| {
+                let mut err = failure(error.code, error.message, &error.path, error.hint);
+                err["expected"] = json!(error.expected);
+                err["actual"] = json!(error.actual);
                 err
             })?;
             return Ok((
