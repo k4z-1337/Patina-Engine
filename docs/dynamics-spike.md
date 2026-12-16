@@ -10,7 +10,7 @@ The scene registry exposes `engine.rigid_body_2d` and `engine.joint_2d` in Studi
 
 The physics world exposes sorted contact/sensor pairs and enter/exit events, raycasts, impulses, surface changes and kinematic targets through Patina types. Rapier 0.36.1 uses its single-threaded enhanced-determinism implementation. The default game dependency graph and Wasm exports exclude the solver. Patina Studio (`View → Physics gizmos`) renders rotated box/circle colliders (color-coded by dynamic/kinematic/fixed/sensor), Edit-mode velocity vectors, and hinge-joint anchor tethers/rings (flagging missing or misaligned endpoints), and steps an isolated 60 Hz `DynamicsWorld` during Play-In-Editor (`F5`) without mutating the authored scene. MCP's isolated `debug_session` runs the same fixed-tick solver, streams `dynamic_contact` events, reports `dynamics_issues`, renders matching collider/hinge gizmos into `capture` PNGs, and verifies deterministic `DBG-*` pin replays over stdio. [Rapier determinism](https://rapier.rs/docs/user_guides/rust/determinism/)
 
-## Exported games (hub #2977)
+## Exported games
 
 Studio's **File → Export game…** and MCP's `scene_export` call the same `preflight_export` and `export_scene`. A scene with an authored `engine.rigid_body_2d` or `engine.joint_2d` and no destructibles exports with the **dynamics player**, `authored_scene_dynamics`: the plain player's code built with `dynamic-physics`. A scene with destructibles keeps the destruction player, which steps authored bodies in the same solver. Every other scene keeps the plain `authored_scene` player, which carries no solver: with its features, `cargo tree` shows no rapier on native or `wasm32`, and the browser workflow checks that.
 

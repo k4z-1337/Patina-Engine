@@ -8277,7 +8277,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - the harness at 32-bit (it is native-only; its digests are fixed-width).
     - **Next, after Peter's review of this gate:** the ranked 2D slice from #2972 stays named and is not started.
 
-186. **Dynamic physics in exported games (hub #2977).** A scene with authored rigid bodies (`engine.rigid_body_2d`) or hinge joints (`engine.joint_2d`) now exports from Studio and MCP and steps in the game as in Studio's Play. Details are in [dynamics](dynamics-spike.md#exported-games-hub-2977).
+186. **Dynamic physics in exported games (hub #2977).** A scene with authored rigid bodies (`engine.rigid_body_2d`) or hinge joints (`engine.joint_2d`) now exports from Studio and MCP and steps in the game as in Studio's Play. Details are in [dynamics](dynamics-spike.md#exported-games).
     - **Reproduced first:** testdata's crate yard (`testdata/dynamics/yard`: a fixed floor, two crates, a ball, and a bob on a hinge from a fixed pin) played in Studio, while `scene_export` refused it: "Scene entity 2 uses engine.rigid_body_2d, which needs a game-specific engine entry point." The reproduction is now `dynamics_export::a_scene_with_bodies_and_a_hinge_plays_in_studio_and_exports_from_studio_and_mcp_alike`.
     - **One export path, three players:**
       - `export.rs` picks the player from what the scene needs (`Player`: plain, dynamics, destruction), for Studio's Export window and MCP's `scene_export` alike.
