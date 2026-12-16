@@ -32,9 +32,10 @@ pub const SESSION_DIR_ENV: &str = "PATINA_SESSION_DIR";
 /// The record's `format`, and the version this build writes and reads.
 pub const RECORD_FORMAT: &str = "patina.session_record";
 pub const RECORD_VERSION: u32 = 1;
-/// The handshake version this build speaks. Version 2: the challenge-and-proof handshake, and
-/// the client's end-of-input line ([`END_OF_INPUT`]).
-pub const HANDSHAKE_VERSION: u32 = 2;
+/// Version 3 adds the bridge's lease heartbeat control line. A version 2 host would
+/// parse it as an invalid request and a version 2 bridge would never renew a lease.
+/// Both sides still use version 2's challenge and proof and [`END_OF_INPUT`] line.
+pub const HANDSHAKE_VERSION: u32 = 3;
 /// The line a client sends after its last frame. The host answers everything before it, then
 /// closes the connection: the end of input a pipe cannot signal by half-closing. It is not
 /// JSON, so no MCP frame is ever this line.
@@ -968,6 +969,34 @@ pub fn attach_in(
     }
 }
 
+/// Neither older client speaks the lease heartbeat. Refuse its hello before writing
+/// a challenge, including for v2 which has exactly the same hello shape as v3.
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn another_handshake_version_is_named() {
+    for hello in [
+        serde_json::json!({"version":1,"token":"0".repeat(64),"write":false,"execute":false,"scene":null}),
+        serde_json::json!({"version":2,"challenge":new_challenge().unwrap(),"write":false,"execute":false,"scene":null}),
+    ] {
+        let mut input = Vec::new();
+        write_line(&mut input, &hello).unwrap();
+        let mut stream = io::Cursor::new(input.clone());
+        let err = host_handshake(&mut stream, &new_token().unwrap()).unwrap_err();
+        assert_eq!(
+            stream.into_inner(),
+            input,
+            "refuse before sending a challenge"
+        );
+        assert_eq!(err.code, "session_handshake_failed");
+        assert!(
+            err.message
+                .contains(&format!("version {}", hello["version"])),
+            "{err}"
+        );
+        assert!(err.message.contains("this host 3"), "{err}");
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1010,6 +1039,7 @@ mod tests {
                 let server = s.spawn(|| {
                     let mut incoming = host.accept().unwrap();
                     let hello = incoming.hello().unwrap();
+                    assert_eq!(hello.version, 3, "both sides speak the heartbeat protocol");
                     assert!(hello.write && !hello.execute);
                     let mut stream = incoming
                         .welcome(&Welcome {
@@ -1235,18 +1265,24 @@ mod tests {
         });
     }
 
-    /// A client of another handshake version is told so.
+    /// An older host's version refusal must reach the client without a fallback.
     #[test]
-    fn another_handshake_version_is_named() {
+    fn client_surfaces_a_v2_hosts_handshake_refusal() {
         let (mut a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
-        write_line(
-            &mut a,
-            &serde_json::json!({"version": 1, "token": "0".repeat(64), "write": false, "execute": false, "scene": null}),
-        )
-        .unwrap();
-        let err = host_handshake(&mut b, &new_token().unwrap()).unwrap_err();
+        let refusal = serde_json::json!({"ok":false,"code":"session_handshake_failed",
+            "message":"The client speaks session handshake version 3, this host 2",
+            "hint":"Use the same Patina build as the host."});
+        write_line(&mut b, &refusal).unwrap();
+        let Err(Unanswered::Refused(err)) =
+            client_handshake(&mut a, &new_token().unwrap(), &Request::default())
+        else {
+            panic!("the client must report the refusal");
+        };
+        let hello: Hello = serde_json::from_slice(&read_line(&mut b).unwrap()).unwrap();
+        assert_eq!(hello.version, 3);
         assert_eq!(err.code, "session_handshake_failed");
-        assert!(err.message.contains("version 1"), "{err}");
+        assert_eq!(err.message, refusal["message"]);
+        assert_eq!(err.hint, refusal["hint"]);
     }
 
     /// Closing the endpoint ends an accept that is waiting, refuses later ones, and withdraws

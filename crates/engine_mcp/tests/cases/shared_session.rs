@@ -971,8 +971,10 @@ fn lease_ends_on_graceful_eof_before_pending_replies_are_drained() {
     assert_eq!(lease(&mut b)["lease_id"], mine["lease_id"]);
 }
 
-// A Unix socket can lose only its answer direction while the request stream stays open.
-#[cfg(unix)]
+// Linux reports a failed peer write after SHUT_RD. Other systems may discard the
+// answer successfully or close both directions. The host's injected writer failure
+// test in shared.rs covers the disconnect path on all supported transports.
+#[cfg(target_os = "linux")]
 #[test]
 fn lease_ends_on_broken_answer_writer_without_request_eof() {
     let project = meadowbrook_copy();
