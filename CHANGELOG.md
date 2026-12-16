@@ -53,6 +53,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Shared map leases
 
+- A host keeps reading a connection's heartbeats while one of its requests waits for queue space or an answer credit. A second blocked request on the same connection can still delay later heartbeats.
+
 - Studio Undo History and MCP `session_lease` can acquire, release or explicitly break an optional lease on the shared map. `session_info.lease` is null when unleased. `lease_held` identifies the holder when a write is refused. Breaking a lease adds `session.lease.break` to the descriptive destructive tier under the existing write grant.
 - The local session handshake now uses version 3 for lease heartbeats. Older bridges and hosts cannot attach across versions. Update and restart Studio or the headless host and all `patina-mcp` bridges together. Restarting either side releases that connection's lease. Session records, map files, history entries and standalone editing are unchanged.
 
@@ -74,6 +76,8 @@ All notable changes to the engine repository are documented in this file.
 - Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.
 
 ### Editor and MCP
+
+- MCP `session_info` can poll map changes in Studio and headless sessions. Call it with `{}` for a snapshot, then pass `events.epoch` and `events.cursor` as `epoch` and `since`. The host keeps the latest 16 committed edits, undos, redos and map switches in memory. A non-null `events.gap` means refresh the map from a new snapshot.
 
 - A Preview 1 project opens in Studio with an offer to upgrade it (File > Project upgrade…), and MCP offers the same `project_upgrade`: a report first, then a backup, the upgrade and a restore. A material saved or upgraded by this version records a version, so Preview 1 no longer opens it.
 
