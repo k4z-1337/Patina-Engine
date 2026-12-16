@@ -86,9 +86,11 @@ Use `code` to choose a response. The `path` locates the problem, and `entity` (a
 | Scene, prefab or component | `export_nothing_to_draw`, `export_prefab_resolution`, `export_component_unsupported`, `export_component_unavailable`, `export_component_invalid` |
 | Project and source files | `export_project_unreadable`, `export_asset_missing`, `export_asset_bad_path` (including symlinks), `export_asset_unreadable`, `export_asset_too_large`, `export_asset_changed` |
 | Authored content | `export_sprite_invalid`, `export_clip_missing`, `export_material_invalid`, `export_script_encoding`, `export_script_compile` |
-| Bundle names and limits | `export_path_reserved`, `export_file_count`, `export_scene_too_large`, `export_too_large` |
+| Bundle names and limits | `export_path_reserved`, `export_file_count` (source file cap), `export_count_limit` (a count exceeds `u32`), `export_scene_too_large`, `export_too_large` |
 | Target and installed player | `unsupported_target`, `player_unavailable`, `export_player_unreadable`, `export_player_invalid`, `export_player_mismatch` |
 | Publishing | `export_destination`, `export_previous_modified`, `export_write_failed` |
+| Shared exporter | `internal` (report the serialization or platform error with its message) |
+| Studio only | `export_project_required` (open a project folder), `export_worker_unavailable` (Studio could not start the background job), `export_worker_stopped` (the job ended without returning a result) |
 
 Physics and destruction checks retain their own finding codes and paths. MCP permission and revision checks still run before export. A player, source file or destination can change after a successful check. If an existing export was modified, preserve those changes before retrying.
 

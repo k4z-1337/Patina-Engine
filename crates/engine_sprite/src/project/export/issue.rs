@@ -262,3 +262,87 @@ impl ExportIssue {
         .values(format!("at most {} {what}", u32::MAX), "count exceeds u32")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ExportIssue,
+        files::{ReadError, ReadKind},
+    };
+    use crate::project::OpenError;
+
+    fn file_issue(kind: ReadKind, limit: Option<u64>) -> Box<ExportIssue> {
+        let mut error = ReadError::new(kind, "art/hero.png", "source read diagnostic");
+        error.limit = limit;
+        ExportIssue::file(error)
+    }
+
+    #[test]
+    fn changed_read_reports_the_changed_asset() {
+        let issue = file_issue(ReadKind::Changed, None);
+        assert_eq!(issue.code, "export_asset_changed");
+        assert_eq!(issue.asset.as_deref(), Some("art/hero.png"));
+        assert_eq!(issue.path, "assets/art/hero.png");
+        assert_eq!(issue.expected, "unchanged source file");
+        assert_eq!(issue.got, "source changed during export");
+        assert_eq!(issue.message, "source read diagnostic");
+    }
+
+    #[test]
+    fn oversized_read_reports_the_exact_limit_when_supplied() {
+        for (limit, expected) in [
+            (Some(4_294_967_297), "at most 4294967297 bytes"),
+            (None, "a file within the import limit"),
+        ] {
+            let issue = file_issue(ReadKind::TooLarge, limit);
+            assert_eq!(issue.code, "export_asset_too_large");
+            assert_eq!(issue.asset.as_deref(), Some("art/hero.png"));
+            assert_eq!(issue.path, "assets/art/hero.png");
+            assert_eq!(issue.expected, expected);
+            assert_eq!(issue.got, "over the limit");
+        }
+    }
+
+    #[test]
+    fn sprite_guide_lists_the_fixed_codes_from_these_constructors() {
+        let guide = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/sprite-import.md"
+        ));
+        let rows = guide
+            .lines()
+            .skip_while(|line| *line != "## Export issues")
+            .skip(1)
+            .take_while(|line| !line.starts_with("## "))
+            .filter(|line| line.starts_with('|'));
+        // Host callers supply their own codes to new(). Exercise the fixed codes here.
+        let issues = [
+            ExportIssue::unsupported_target("target"),
+            ExportIssue::player_unavailable("player".into()),
+            ExportIssue::component(1, "component", "invalid"),
+            file_issue(ReadKind::Missing, None),
+            file_issue(ReadKind::BadPath, None),
+            file_issue(ReadKind::TooLarge, None),
+            file_issue(ReadKind::Unreadable, None),
+            file_issue(ReadKind::Changed, None),
+            ExportIssue::project(std::io::Error::other("project")),
+            ExportIssue::too_big(),
+            ExportIssue::destination("destination"),
+            ExportIssue::write("file", "write"),
+            ExportIssue::player("player"),
+            ExportIssue::invalid_sprite("asset", OpenError::Sprite("invalid".into())),
+            ExportIssue::internal("serialization"),
+            ExportIssue::reserved("asset", "reserved"),
+            ExportIssue::count("entities"),
+        ];
+        let missing: Vec<_> = issues
+            .iter()
+            .map(|issue| issue.code)
+            .filter(|code| {
+                let token = format!("`{code}`");
+                !rows.clone().any(|row| row.contains(&token))
+            })
+            .collect();
+        assert!(missing.is_empty(), "undocumented export codes: {missing:?}");
+    }
+}
