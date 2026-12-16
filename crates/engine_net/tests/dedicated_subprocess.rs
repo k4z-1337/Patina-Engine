@@ -385,6 +385,130 @@ mod ticket_file {
         }
     }
 
+    const STDERR_LIMIT: u64 = 64 * 1024;
+
+    struct StderrCapture {
+        bytes: Vec<u8>,
+        total: u64,
+    }
+
+    // Bound what we keep, but always drain through EOF. Closing the read
+    // end early can break a server write or leave it blocked on a full pipe.
+    fn read_stderr(mut stderr: impl Read) -> std::io::Result<StderrCapture> {
+        let mut bytes = Vec::new();
+        stderr.by_ref().take(STDERR_LIMIT).read_to_end(&mut bytes)?;
+        let discarded = std::io::copy(&mut stderr, &mut std::io::sink())?;
+        let total = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|kept| kept.checked_add(discarded))
+            .ok_or_else(|| std::io::Error::other("stderr length overflow"))?;
+        Ok(StderrCapture { bytes, total })
+    }
+
+    fn capture_stderr(
+        stderr: impl Read + Send + 'static,
+    ) -> std::sync::mpsc::Receiver<std::io::Result<StderrCapture>> {
+        let (send, capture) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = send.send(read_stderr(stderr));
+        });
+        capture
+    }
+
+    // Every passing run checks the complete stream. Never format captured
+    // bytes or credentials in a failure, even when the server is too noisy.
+    fn check_stderr(
+        capture: std::sync::mpsc::Receiver<std::io::Result<StderrCapture>>,
+        secrets: &[&[u8]],
+    ) {
+        let stderr = capture
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server stderr did not close")
+            .expect("read server stderr");
+        assert!(
+            stderr.total <= STDERR_LIMIT,
+            "server stderr truncated ({} bytes total, {} retained, limit {STDERR_LIMIT})",
+            stderr.total,
+            stderr.bytes.len()
+        );
+        for &value in secrets {
+            let encoded = hex(value);
+            assert!(!stderr.bytes.windows(value.len()).any(|w| w == value));
+            assert!(
+                !stderr
+                    .bytes
+                    .windows(encoded.len())
+                    .any(|w| w.eq_ignore_ascii_case(encoded.as_bytes()))
+            );
+        }
+    }
+
+    #[test]
+    fn stderr_capture_counts_exact_and_oversized_streams() {
+        for size in [
+            0,
+            STDERR_LIMIT - 1,
+            STDERR_LIMIT,
+            STDERR_LIMIT + 1,
+            STDERR_LIMIT * 4,
+        ] {
+            let capture = read_stderr(std::io::repeat(0).take(size)).unwrap();
+            assert_eq!(capture.total, size);
+            assert_eq!(
+                u64::try_from(capture.bytes.len()).unwrap(),
+                size.min(STDERR_LIMIT)
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "server stderr truncated (65537 bytes total, 65536 retained, limit 65536)"
+    )]
+    fn stderr_capture_rejects_even_one_discarded_byte() {
+        let capture = capture_stderr(std::io::repeat(0).take(STDERR_LIMIT + 1));
+        check_stderr(capture, &[]);
+    }
+
+    #[test]
+    fn stderr_capture_keeps_the_pipe_open_until_eof() {
+        oversized_stderr_pipe(false);
+    }
+
+    #[test]
+    fn stderr_capture_drains_even_with_another_reader_open() {
+        oversized_stderr_pipe(true);
+    }
+
+    fn oversized_stderr_pipe(duplicate: bool) {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        // A duplicate keeps writes blocked instead of returning BrokenPipe
+        // if the capture thread exits before the writer has finished.
+        let guard = duplicate.then(|| reader.try_clone().unwrap());
+        let capture = capture_stderr(reader);
+        let (send, done) = std::sync::mpsc::sync_channel(1);
+        let size = STDERR_LIMIT * 64;
+        std::thread::spawn(move || {
+            let result = std::io::copy(&mut std::io::repeat(0).take(size), &mut writer);
+            drop(writer);
+            let _ = send.send(result);
+        });
+        let result = done.recv_timeout(Duration::from_secs(3));
+        drop(guard);
+        assert_eq!(
+            result
+                .expect("stderr writer blocked")
+                .expect("stderr pipe closed early"),
+            size
+        );
+        let capture = capture
+            .recv_timeout(Duration::from_secs(3))
+            .expect("stderr did not drain")
+            .unwrap();
+        assert_eq!(capture.total, size);
+        assert_eq!(u64::try_from(capture.bytes.len()).unwrap(), STDERR_LIMIT);
+    }
+
     #[test]
     fn pinned_quic_refuses_unlisted_tickets_and_resumes_the_listed_player() {
         let player = PlayerId(9_007_199_254_740_993);
@@ -393,11 +517,16 @@ mod ticket_file {
         unknown[31] ^= 1;
         {
             // The same unlisted ticket is admitted by the explicit local development default.
-            let (_server, ready) = spawn_unbounded(&[]);
+            let mut server = spawn_server("--dev-loopback-cert", &[], Stdio::piped());
+            let capture = capture_stderr(server.stderr.take().unwrap());
+            let ready = read_ready(&mut server);
             assert!(ready["authenticator"] == "allow_all_local_dev");
             let mut control =
                 SessionClient::new(session_target(&ready), unknown.to_vec(), random());
             admitted(&ready, &mut control);
+            let control_secret = control.session().resume_secret.unwrap();
+            drop(server);
+            check_stderr(capture, &[&unknown, &control_secret]);
         }
 
         let file = TicketFile::new(player, &ticket);
@@ -407,16 +536,7 @@ mod ticket_file {
             Stdio::piped(),
         );
         // Drain from startup through the final resume so a full pipe cannot stall the server.
-        let stderr = server.stderr.take().unwrap();
-        let (send, capture) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let result = stderr
-                .take(64 * 1024 + 1)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes);
-            let _ = send.send(result);
-        });
+        let capture = capture_stderr(server.stderr.take().unwrap());
         let ready = read_ready(&mut server);
         assert!(ready["authenticator"] == "ticket_file");
         assert!(!ready.to_string().contains(&hex(&ticket)));
@@ -470,24 +590,8 @@ mod ticket_file {
         assert_eq!(peers[0].entity_id, resumed.controlled_entity.unwrap().0);
 
         drop(server); // Kill and reap before waiting for EOF on the child's pipe.
-        let stderr = capture
-            .recv_timeout(Duration::from_secs(5))
-            .expect("server stderr did not close")
-            .expect("read server stderr");
-        assert!(
-            stderr.len() <= 64 * 1024,
-            "unexpected volume of server diagnostics"
-        );
         let next_secret = resumed.resume_secret.unwrap();
-        for value in [&ticket[..], &unknown, &secret, &next_secret] {
-            let encoded = hex(value);
-            assert!(!stderr.windows(value.len()).any(|w| w == value));
-            assert!(
-                !stderr
-                    .windows(encoded.len())
-                    .any(|w| w.eq_ignore_ascii_case(encoded.as_bytes()))
-            );
-        }
+        check_stderr(capture, &[&ticket, &unknown, &secret, &next_secret]);
     }
 }
 
