@@ -1480,7 +1480,7 @@ pub fn describe_undo(files: &ProjectExplorerState) -> Option<String> {
 /// again once the conflict is resolved. Returns a summary, or `None` with nothing to undo.
 pub fn undo<H: ProjectFileHost + ?Sized>(host: &mut H) -> Result<Option<String>, SceneSdkError> {
     #[cfg(not(target_family = "wasm"))]
-    maps::check_undo(host)?;
+    maps::check_undo(host).inspect_err(|e| host.refused(e.to_string()))?;
     let kind = match host.files().file_undo_stack.last() {
         Some(FileUndoRecord::Trashed { entry, .. }) => entry.kind,
         Some(FileUndoRecord::RenamedOrMoved { new_rel, .. }) => host
@@ -2097,6 +2097,26 @@ mod tests {
             banners: Vec::new(),
         };
         (dir, root, host)
+    }
+
+    #[test]
+    fn created_map_duplicate_companion_is_a_bad_argument_inside_the_project() {
+        let (_dir, root, mut host) = project_with_map(&map_text());
+        let map = "scenes/cabin.scene.json";
+        let doc = SceneDocument::new_template("Cabin", 32);
+        let scripts = [(OLD, "starter"), ("behaviors/A.pscript", "starter")];
+        for dry in [true, false] {
+            let error = maps::create(&mut host, map, &doc, &scripts, dry).unwrap_err();
+            let SceneSdkError::MapFile(issue) = error else {
+                panic!("{error}")
+            };
+            assert_eq!(issue.code, "invalid_arguments");
+            assert_eq!(issue.path, scripts[1].0);
+            assert_eq!(issue.expected, "a unique companion path");
+            assert!(!root.join(map).exists());
+            assert!(!root.join(OLD).exists());
+            assert!(describe_undo(host.files()).is_none());
+        }
     }
 
     #[test]

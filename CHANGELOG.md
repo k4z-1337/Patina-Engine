@@ -7,7 +7,7 @@ All notable changes to the engine repository are documented in this file.
 ### Map creation
 
 - MCP writers can create a blank map, use one of Studio's eight templates or import an LDtk level with `project_file_edit`. A reader can preview the destination. These actions leave the current map open and share Studio's file undo. Existing project formats are unchanged.
-- Native Rust hosts matching `FileUndoRecord` exhaustively should handle `CreatedMap` and delegate undo to `file_ops::undo`. Hosts keeping a separate return history can implement `ProjectFileHost::retained_map`. Existing Studio builder and template imports still work.
+- Rust hosts with `project-files` enabled should handle `FileUndoRecord::CreatedMap` and `SceneSdkError::MapFile` in exhaustive matches on non-Wasm targets (`#[cfg(not(target_family = "wasm"))]`). Delegate undo to `file_ops::undo`. Hosts keeping a separate return history can implement `ProjectFileHost::retained_map`. Existing Studio builder and template imports still work.
 
 ### Rendering
 
