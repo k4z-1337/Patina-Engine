@@ -435,8 +435,50 @@ fn clients_with_the_same_name_stay_apart() {
     assert_eq!(xy(&mut b, &entity), json!([10.0, 0.0]));
 }
 
-/// ADR-0014's Scenario B, steps 2 to 8 with agent A in Studio's place (the lease step is Phase
-/// 3). B's edit planned at an older revision is refused naming the map and A's entry, and
+fn lease(c: &mut Client) -> Value {
+    c.call("session_info", json!({}), true)
+        .get("lease").expect("session_info reports the lease").clone()
+}
+
+fn acquire(c: &mut Client) -> Value {
+    let result = c.call("session_lease", json!({"op":"acquire","dry_run":false}), true);
+    assert_eq!(result["tier"], "write");
+    assert_eq!(result["dry_run"], false);
+    let held = &result["lease"];
+    assert_eq!(held["path"], MAP);
+    assert_eq!(held["mine"], true);
+    let id = held["lease_id"].as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(held["lease_id"], id.to_string());
+    assert!((1..=30_000).contains(&held["expires_in_ms"].as_u64().unwrap()));
+    held.clone()
+}
+
+fn assert_held(error: &Value, held: &Value) {
+    assert_eq!(error["code"], "lease_held", "{error}");
+    assert_eq!(error["path"], MAP);
+    assert_eq!(error["holder"], held["holder"]);
+    assert_eq!(error["lease_id"], held["lease_id"]);
+    assert!((1..=30_000).contains(&error["expires_in_ms"].as_u64().unwrap()));
+    for field in ["message", "expected", "actual", "hint"] {
+        assert!(error[field].as_str().is_some_and(|s| !s.is_empty()), "{error}");
+    }
+}
+
+/// A closed bridge must free its lease well before its thirty-second TTL.
+fn wait_for_release(c: &mut Client) {
+    let start = Instant::now();
+    loop {
+        let held = lease(c);
+        if held.is_null() {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "still leased: {held}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// ADR-0014's Scenario B with agent A in Studio's place. The first edits need no lease.
+/// B's edit planned at an older revision is refused naming the map and A's entry, and
 /// changes nothing; B re-reads, dry-runs and commits; A undoes B's edit by its ID and B undoes
 /// A's; the session log names each change; the host's save is the document, with no
 /// `external_change`. Revisions near `u64::MAX` are refused plainly.
@@ -552,6 +594,44 @@ fn scenario_b_two_agents() {
     );
     let r = revision(&mut b);
     b.call("scene_save", json!({"expected_revision": r}), true);
+
+    // The saved map still has both redo entries. A lease is separate from that history.
+    let before = b.call("history_list", json!({}), true);
+    assert_eq!(before["redo_count"], 2);
+    let bytes = std::fs::read(root.join(MAP)).unwrap();
+    let held = acquire(&mut a);
+    assert_eq!(held["holder"], "stdio:agent-a");
+    let other = lease(&mut b);
+    assert_eq!(other["mine"], false);
+    assert_eq!(other["lease_id"], held["lease_id"]);
+    assert_eq!(xy(&mut b, &entity), original);
+    b.call(
+        "transaction_apply",
+        json!({"expected_revision":r,"label":"Preview","dry_run":true,"edits":[
+            {"op":"component.set","entity":entity,"component":"engine.transform",
+                "field":"xy","value":[8.0,8.0]}]}),
+        true,
+    );
+    assert_held(&set_xy(&mut b, &entity, [8.0, 8.0], &r, false), &held);
+    for (tool, args) in [
+        ("session_lease", json!({"op":"acquire","dry_run":false})),
+        ("redo", json!({"expected_revision":r,"entry":h1})),
+        ("scene_save", json!({"expected_revision":r})),
+    ] {
+        assert_held(&b.call(tool, args, false), &held);
+    }
+    drop(a); // Client::drop kills the real bridge without sending an end-of-input frame.
+    wait_for_release(&mut b);
+    let mine = acquire(&mut b);
+    assert_eq!(mine["holder"], "stdio:agent-b");
+    assert_ne!(mine["lease_id"], held["lease_id"]);
+    let after = b.call("history_list", json!({}), true);
+    for key in ["revision", "entries", "redo_entries", "changes", "undo_count", "redo_count"] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    assert_eq!(b.call("session_info", json!({}), true)["dirty"], false);
+    assert_eq!(xy(&mut b, &entity), original);
+    assert_eq!(std::fs::read(root.join(MAP)).unwrap(), bytes);
 }
 
 /// A client's input that ends without a final newline, or holds lines the host answers with a

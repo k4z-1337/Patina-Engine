@@ -260,6 +260,70 @@ fn scenario_a_a_person_and_an_agent_share_one_map() {
 }
 
 #[test]
+fn hosted_map_lease_protects_active_and_parked_studio_edits() {
+    use engine_editor::state::CommandAction;
+    const NORTH: &str = "scenes/north.scene.json";
+    const GUIDE: &str = "behaviors/guide.pscript";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let files = || [MAIN, NORTH, GUIDE].map(|p| std::fs::read(root.join(p)).unwrap());
+    let disk = files();
+    let first = drag(&mut studio, [96.0, 96.0]);
+    drag(&mut studio, [64.0, 64.0]);
+    studio.undo().unwrap();
+    let before = studio.doc.clone();
+    let revision = studio.undo.revision();
+    // A gesture already in progress must check the lease on every update.
+    let g = studio.start_gesture();
+    let (c, lease) = agent(&mut studio, c, |c| {
+        c.call("session_lease", json!({"op":"acquire","dry_run":false}), true)["lease"].clone()
+    });
+    assert_eq!(lease["path"], MAIN);
+    assert_eq!(lease["mine"], true);
+    let holder = lease["holder"].as_str().unwrap();
+    assert!(
+        studio
+            .move_entity_to(SceneEntityId(2), glam::Vec2::splat(48.0), Some(g))
+            .is_err()
+    );
+    studio.undo.end_gesture(g);
+    for action in [CommandAction::Undo, CommandAction::Redo, CommandAction::SaveScene] {
+        studio.last_error_banner = None;
+        studio.execute_command_action(action);
+        assert!(studio.last_error_banner.as_deref().unwrap().contains(holder));
+    }
+    studio.request_map_history_step(first, true);
+    assert!(studio.last_error_banner.as_deref().unwrap().contains(holder));
+    assert!(studio.save_scene().is_err());
+    let copy = root.join("scenes/copy.scene.json");
+    assert!(studio.save_scene_to(&copy).is_err());
+    assert!(!copy.exists());
+    assert!(studio.open_scene_from(&root.join(MAIN)).is_err());
+    assert_eq!(studio.doc, before);
+
+    // The other tab is editable, but Save All must refuse before saving either.
+    studio.open_project_file(NORTH);
+    drag(&mut studio, [32.0, 32.0]);
+    studio.execute_command_action(CommandAction::SaveAll);
+    assert!(studio.last_error_banner.as_deref().unwrap().contains(holder));
+    assert!(studio.is_project_path_dirty(NORTH));
+    assert!(studio.rename_project_file(GUIDE, "mentor").is_err());
+    assert!(studio.rename_project_file(MAIN, "village").is_err());
+    assert!(studio.trash_project_file(MAIN).is_err());
+    assert!(studio.files.file_undo_stack.is_empty());
+    assert_eq!(files(), disk);
+    studio.open_project_file(MAIN);
+    assert_eq!(studio.doc, before);
+    assert_eq!(studio.undo.revision(), revision);
+    assert_eq!((studio.undo.undo_len(), studio.undo.redo_len()), (1, 1));
+    assert!(studio.undo.is_dirty());
+    let (_c, _) = agent(&mut studio, c, |c| {
+        c.call("session_lease", json!({"op":"release","lease_id":lease["lease_id"],"dry_run":false}), true)
+    });
+    studio.redo().unwrap();
+    assert_eq!(xy(&studio, 2), json!([64.0, 64.0]));
+}
+
+#[test]
 fn attached_agent_reads_animator_drafts_by_map_when_entity_ids_match() {
     use engine_core::animator::Definition;
     use engine_editor::StudioState;

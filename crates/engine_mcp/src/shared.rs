@@ -854,6 +854,69 @@ mod tests {
         }
     }
 
+    fn lease_host(root: &Path) -> Host {
+        std::fs::create_dir(root.join("scenes")).unwrap();
+        let map = Path::new("scenes/a.scene.json");
+        let doc = engine_scene::SceneDocument::new_template("A", 32);
+        std::fs::write(root.join(map), doc.to_json_pretty().unwrap()).unwrap();
+        let grant = Permissions {
+            write: true,
+            execute: false,
+        };
+        Host::lent(crate::session::Session::lent(root, map, grant).unwrap(), grant)
+    }
+
+    fn next_event(hub: &Hub) -> Event {
+        hub.events.recv_timeout(Duration::from_secs(3)).expect("owner was not notified")
+    }
+
+    #[test]
+    fn lease_connection_ends_before_orderly_reply_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let (mut stream, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap().unwrap();
+        stream.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n").unwrap();
+        stream.write_all(END_OF_INPUT).unwrap();
+        for _ in 0..3 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        assert!(hub.clients.is_empty(), "End must retire the connection at once");
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 7);
+        hub.close();
+    }
+
+    #[test]
+    fn lease_broken_writer_notifies_owner_while_the_reader_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let (mut client, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap().unwrap();
+        let mut open = next_event(&hub);
+        let Event::Open { writer, .. } = &mut open else { panic!("expected Open") };
+        // A separate, closed answer stream leaves the real request reader blocked on
+        // the next frame even on Windows, where shutting down one end closes both.
+        let other = dir.path().join("other");
+        let (sink, _) = self::hub(&other, &root);
+        let (broken, _) = engine_session::attach_in(&other, &root, &Request::default())
+            .unwrap().unwrap();
+        broken.shutdown(Shutdown::Write).unwrap();
+        *writer = broken;
+        hub.handle(open, &mut host);
+        client.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n").unwrap();
+        hub.handle(next_event(&hub), &mut host);
+        hub.handle(next_event(&hub), &mut host);
+        assert!(hub.clients.is_empty(), "failed writer kept its connection");
+        hub.close();
+        sink.close();
+    }
+
     /// A burst of frames wakes the owner once, not once a frame; they arrive in the order the
     /// client sent them; and once the owner finds the queue empty, the next frame wakes it
     /// again.

@@ -525,7 +525,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 - The ADR-0012 SDK re-evaluation happens here.
 - Scenario A passes, and only then does MCP-4 change status. (Done in HANDOFF item 235: Scenario A passed headless in Linux CI, and MCP-4 is now "Partly implemented". Windows CI has passed it since c40d16e, HANDOFF item 272; macOS CI has not reached it.)
 
-**3. Leases, presence, scopes and approvals.** MCP document-open comes first.
+**3. Leases, presence, scopes and approvals.** Peter approved one sequencing exception (hub #3268). Close Scenario B first with an optional lease on the one saved map the host already has open. MCP document-open follows and must precede multi-map leases. The host uses a canonical path, a 30-second TTL and a 10-second heartbeat. Studio and MCP writers can explicitly break the observed lease with the audited destructive command `session.lease.break`.
 
 **4. Rebase, journal and the remaining document kinds.**
 
