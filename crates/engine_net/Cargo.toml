@@ -13,7 +13,7 @@ workspace = true
 default = []
 # Native-only encrypted QUIC + TLS 1.3 wire adapter (quarantines tokio/quinn/rustls inside
 # `quic_adapter.rs`; never compiled into Wasm or required by offline/single-player builds).
-quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:ring", "dep:subtle", "dep:web-transport-proto", "dep:bytes", "dep:url"]
+quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:ring", "dep:subtle", "dep:web-transport-proto", "dep:bytes", "dep:url", "rustix/fs"]
 # Test-only server behaviour for transport checks (a stream that stalls mid-message). Enabled
 # only by `net_echo` and tests; never enable it in a game or server build.
 test-hooks = ["quic", "quinn/__rustls-post-quantum-test"]

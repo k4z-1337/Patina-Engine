@@ -13,14 +13,45 @@ const MIN_TICKET_BYTES: usize = 16;
 /// Keep only fixed-size digests in the live table. Deliberately no Debug or Serialize.
 pub(super) struct Tickets(Vec<(PlayerId, Digest)>);
 
+#[cfg(unix)]
+fn open_roster(path: &Path) -> std::io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    // A FIFO with no writer would block before we could inspect its handle.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    Ok(open(path, flags, Mode::empty())?.into())
+}
+
+#[cfg(not(unix))]
+fn open_roster(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow opening a directory so it gets the same regular-file diagnostic.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.read(true).open(path)
+}
+
 impl Tickets {
     pub(super) fn load(path: &Path) -> Result<Self, String> {
-        // Reject special files before opening a pipe could block startup.
-        let metadata = fs::metadata(path).map_err(|e| format!("cannot open --ticket-file: {e}"))?;
+        let file = open_roster(path).map_err(|e| format!("cannot open --ticket-file: {e}"))?;
+        Self::read_roster(file)
+    }
+
+    fn read_roster(file: fs::File) -> Result<Self, String> {
+        // The directory entry can change. Judge and read the same open file.
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("cannot inspect --ticket-file: {e}"))?;
         if !metadata.is_file() {
             return Err("--ticket-file must name a regular file".into());
         }
-        let file = fs::File::open(path).map_err(|e| format!("cannot open --ticket-file: {e}"))?;
+        if metadata.len() > MAX_FILE_BYTES {
+            return Err(format!("--ticket-file exceeds {MAX_FILE_BYTES} bytes"));
+        }
+        // Keep the read bounded even if the file grows after inspection.
         let mut bytes = Vec::new();
         file.take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
@@ -118,6 +149,40 @@ impl Authenticator for Tickets {
 mod tests {
     use super::*;
     use engine_net::{NET_API_VERSION, PeerId, SessionMessage, TransportSecurity};
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_opened_nonblocking_before_inspection() {
+        use rustix::fs::{OFlags, fcntl_getfl};
+        let file = open_roster(Path::new("/dev/null")).unwrap();
+        assert!(fcntl_getfl(&file).unwrap().contains(OFlags::NONBLOCK));
+        assert!(Tickets::read_roster(file).is_err_and(|e| e.contains("regular file")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_path_after_open_does_not_redirect_the_roster() {
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("patina-roster-{}", u64::from_le_bytes(nonce)));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("roster");
+        let replacement = dir.join("next");
+        let ticket = "ab".repeat(MIN_TICKET_BYTES);
+        fs::write(&path, format!("1\t{ticket}\n")).unwrap();
+        fs::write(&replacement, format!("2\t{ticket}\n")).unwrap();
+
+        // Swap equal-length files exactly between the production open and handle inspection.
+        let opened = open_roster(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let original = Tickets::read_roster(opened);
+        let current = Tickets::load(&path);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let bytes = [0xab; MIN_TICKET_BYTES];
+        assert_eq!(original.unwrap().verify(&bytes, &facts()), Ok(PlayerId(1)));
+        assert_eq!(current.unwrap().verify(&bytes, &facts()), Ok(PlayerId(2)));
+    }
 
     fn facts() -> ConnectionFacts {
         ConnectionFacts {

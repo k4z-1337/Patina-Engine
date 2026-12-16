@@ -160,7 +160,15 @@ fn ticket_mode_replay_cannot_replace_a_file_created_after_startup() {
     let out = Output::new();
     finish_replay(&host, Some(&out.0), true, &mut Vec::new()).unwrap();
     assert_eq!(out.exported_ticks(), [1]);
+    let original = fs::read(&out.0).unwrap();
     host.step(&mut server, 32);
-    assert!(finish_replay(&host, Some(&out.0), true, &mut Vec::new()).is_err());
-    assert_eq!(out.exported_ticks(), [1]);
+    // Match this platform's diagnostic without depending on its language or OS error number.
+    let collision = fs::File::create_new(&out.0).unwrap_err();
+    assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+    let error = finish_replay(&host, Some(&out.0), true, &mut Vec::new()).unwrap_err();
+    assert_eq!(error, format!("failed writing replay journal: {collision}"));
+    assert_eq!(fs::read(&out.0).unwrap(), original);
+    let fresh = Output::new();
+    finish_replay(&host, Some(&fresh.0), true, &mut Vec::new()).unwrap();
+    assert_eq!(fresh.exported_ticks(), [1, 2]);
 }

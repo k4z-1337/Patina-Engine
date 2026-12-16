@@ -10513,3 +10513,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-ticket-handle` (from `ebce41f`)
+
+Item 300 follow-up. The standalone server opens the roster once and checks the type and length on that handle. The 1 MiB read limit and length comparison still apply if the file changes during the read. This does not detect in-place edits of the same length. Unix uses a nonblocking open through the existing `rustix` dependency's `fs` feature. Windows allows a directory handle so startup can issue the regular-file refusal. Admission, ticket format and wire behavior are unchanged.
+
+The Unix descriptor test failed on the original blocking open. A separate test replaces the path with an equal-length roster between open and inspection and checks both player IDs. A writerless FIFO must be refused within five seconds. The replay test checks the platform's existing-file error and the original bytes, then exports to a fresh path. The live QUIC test checks stderr for raw and hex ticket and resume material through refusal, admission and resume.
+
+Linux `engine_net` with QUIC passed 198 library, binary and integration tests with four ignored and the soak test excluded. Formatting, strict native all-target Clippy and browser Wasm library and binary Clippy passed. The Windows MSVC library check with `rustix/fs` and the separate Rust check of the Windows open helper passed. The full QUIC cross-check stopped in `aws-lc-sys` because this Linux host lacks `windows.h`. Windows and macOS runtime checks remain for CI.
