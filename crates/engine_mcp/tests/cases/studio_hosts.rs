@@ -1306,6 +1306,234 @@ fn check_unavailable_loop_recovery(missing_parent: bool) {
     assert!(!copy.exists());
 }
 
+const BELL: &str = "sounds/bell.wav";
+
+fn prepare_bell(root: &Path) {
+    std::fs::create_dir_all(root.join("sounds")).unwrap();
+    std::fs::write(root.join(BELL), super::sound_loop::wav(8)).unwrap();
+}
+
+fn read_bell(c: &mut Client) -> Value {
+    c.call("sound_loop", json!({"op":"read","path":BELL}), true)
+}
+
+fn reload_bell(c: &mut Client, draft: &Value, dry_run: bool, ok: bool) -> Value {
+    c.call(
+        "sound_loop",
+        json!({"op":"reload","path":BELL,"expected_revision":draft["revision"],"dry_run":dry_run}),
+        ok,
+    )
+}
+
+#[test]
+fn clean_tabless_loop_reloads_external_edits() {
+    use std::fs;
+    const META: &str = r#"{"loop_start_samples":2,"loop_end_samples":7,"volume_db":-2}"#;
+    let (_project, sessions, root, mut studio, c) = studio_sharing_meadowbrook_with(prepare_bell);
+    let side = root.join(BELL).with_added_extension("meta.json");
+    let copy = engine_scene::document::autosave_path_for(&side);
+    let (c, initial) = agent(&mut studio, c, |c| {
+        let unopened = reload_bell(c, &json!({"revision":"0"}), true, false);
+        assert_eq!(unopened["code"], "sound_loop_not_open");
+        let initial = read_bell(c);
+        let missing = c.call("sound_loop", json!({"op":"reload","path":BELL}), false);
+        assert_eq!(missing["code"], "missing_argument");
+        assert_eq!(missing["path"], "expected_revision");
+        assert_eq!(initial["loop"], json!([0, 8]));
+        fs::write(&side, META).unwrap();
+        assert_eq!(read_bell(c), initial);
+        let discard = c.call(
+            "sound_loop",
+            json!({"op":"discard","path":BELL,"expected_revision":initial["revision"]}),
+            true,
+        );
+        assert_eq!(discard["changed"], false);
+        assert_eq!(read_bell(c), initial);
+        initial
+    });
+
+    // A valid recovery that appeared after opening belongs to somebody else.
+    let other = r#"{"loop_start_samples":1,"loop_end_samples":3}"#;
+    fs::write(&copy, other).unwrap();
+    let mut cmd = command(&root, MAIN, false);
+    cmd.env(SESSION_DIR_ENV, sessions.path().join("s"));
+    pump_while(&mut studio, || {
+        let mut reader = Client::launch(cmd);
+        let preview = reload_bell(&mut reader, &initial, true, true);
+        assert_eq!(preview["tier"], "write");
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["changed"], true);
+        assert_eq!(preview["revision"], initial["revision"]);
+        assert_eq!(preview["before"], initial["loop"]);
+        assert_eq!(preview["loop"], json!([2, 7]));
+        assert_eq!(
+            reload_bell(&mut reader, &initial, false, false)["code"],
+            "permission_denied"
+        );
+        assert_eq!(read_bell(&mut reader), initial);
+    });
+    assert_eq!(fs::read_to_string(&copy).unwrap(), other);
+    let (c, fresh) = agent(&mut studio, c, |c| {
+        let reload = reload_bell(c, &initial, false, true);
+        assert_eq!(reload["before"], initial["loop"]);
+        assert_eq!(reload["loop"], json!([2, 7]));
+        assert_eq!(reload["changed"], true);
+        assert_eq!(reload["dry_run"], false);
+        assert_eq!(reload["saved"], true);
+        assert_eq!(reload["undo"], "1");
+        assert_eq!(reload["redo"], "0");
+        assert_ne!(reload["revision"], initial["revision"]);
+        let fresh = read_bell(c);
+        assert_eq!(fresh["loop"], reload["loop"]);
+        assert_eq!(fresh["revision"], reload["revision"]);
+        for dry in [true, false] {
+            let stale = reload_bell(c, &initial, dry, false);
+            assert_eq!(stale["code"], "revision_conflict");
+            assert_eq!(stale["expected"], initial["revision"]);
+            assert_eq!(stale["actual"], fresh["revision"]);
+            assert_eq!(reload_bell(c, &fresh, dry, true)["changed"], false);
+            assert_eq!(read_bell(c), fresh);
+        }
+        let history = c.call("history_list", json!({}), true);
+        let actions = history["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 1, "{history}");
+        assert_eq!(actions[0]["tool"], "sound_loop");
+        assert_eq!(actions[0]["tier"], "write");
+        assert_eq!(actions[0]["label"], format!("Reload loop points · {BELL}"));
+        assert_eq!(actions[0]["actor"], "stdio:test-studio");
+        fresh
+    });
+    let messages: Vec<_> = studio
+        .console
+        .iter()
+        .map(|e| e.text.as_str())
+        .filter(|text| text.contains("loop points"))
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "An agent opened loop points for `sounds/bell.wav`.",
+            "An agent reloaded loop points for `sounds/bell.wav`.",
+        ]
+    );
+    assert_eq!(studio.loop_drafts[BELL].range(), [2, 7]);
+    assert!(!studio.loop_drafts[BELL].recovered());
+
+    // The person can undo in the tab, and the agent can redo on the new saved baseline.
+    studio.open_project_file(BELL);
+    assert!(studio.undo().unwrap().is_some());
+    agent(&mut studio, c, |c| {
+        let undone = read_bell(c);
+        assert_eq!(undone["loop"], initial["loop"]);
+        assert_eq!(undone["saved"], false);
+        assert_ne!(undone["revision"], fresh["revision"]);
+        let redo = c.call(
+            "sound_loop",
+            json!({"op":"redo","path":BELL,"expected_revision":undone["revision"]}),
+            true,
+        );
+        assert_eq!(redo["loop"], fresh["loop"]);
+        assert_eq!(redo["saved"], true);
+    });
+    assert_eq!(fs::read_to_string(&side).unwrap(), META);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), other);
+}
+
+#[test]
+fn loop_reload_refusals_keep_the_draft_history_and_recovery() {
+    use std::fs;
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook_with(prepare_bell);
+    let side = root.join(BELL).with_added_extension("meta.json");
+    let copy = engine_scene::document::autosave_path_for(&side);
+    let refused = |c: &mut Client, draft: &Value, code: &str, hint: &str| {
+        let history = c.call("history_list", json!({}), true);
+        for dry in [true, false] {
+            let err = reload_bell(c, draft, dry, false);
+            assert_eq!(err["code"], code, "{err}");
+            let path = if code == "sound_loop_recovery_owned" {
+                "sounds/bell.wav.meta.json.autosave.json"
+            } else {
+                BELL
+            };
+            assert_eq!(err["path"], path, "{err}");
+            assert!(
+                err["hint"].as_str().unwrap().to_lowercase().contains(hint),
+                "{err}"
+            );
+            assert_ne!(err["expected"], err["actual"], "{err}");
+            if code == "file_open_in_studio" {
+                assert_eq!(err["expected"], "no open sound tab");
+                assert_eq!(err["actual"], "open sound tab");
+            }
+        }
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    };
+    let (c, dirty) = agent(&mut studio, c, |c| {
+        let clean = read_bell(c);
+        fs::write(&side, "{ x").unwrap();
+        refused(c, &clean, "sound_loop_refused", ".meta.json");
+        fs::remove_file(&side).unwrap();
+        assert_eq!(read_bell(c), clean);
+        c.call(
+            "sound_loop",
+            json!({"op":"set","path":BELL,"loop":[1,6],"expected_revision":clean["revision"]}),
+            true,
+        );
+        read_bell(c)
+    });
+    studio.tick_autosave(61.0);
+    let bytes = fs::read(&copy).unwrap();
+    fs::write(&side, r#"{"loop_end_samples":5,"loop_start_samples":2}"#).unwrap();
+    let (c, clean) = agent(&mut studio, c, |c| {
+        refused(c, &dirty, "sound_loop_dirty", "save");
+        assert_eq!(read_bell(c), dirty);
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        c.call(
+            "sound_loop",
+            json!({"op":"undo","path":BELL,"expected_revision":dirty["revision"]}),
+            true,
+        );
+        read_bell(c)
+    });
+    assert!(!copy.exists());
+    // A clean draft may still own a recovery through the shared draft API.
+    studio
+        .loop_drafts
+        .get_mut(BELL)
+        .unwrap()
+        .write_recovery()
+        .unwrap();
+    let owned = fs::read(&copy).unwrap();
+    let (c, ()) = agent(&mut studio, c, |c| {
+        refused(c, &clean, "sound_loop_recovery_owned", "discard");
+        assert_eq!(read_bell(c), clean);
+    });
+    assert_eq!(fs::read(&copy).unwrap(), owned);
+    assert!(studio.loop_drafts[BELL].recovered());
+    let (c, fresh) = agent(&mut studio, c, |c| {
+        c.call(
+            "sound_loop",
+            json!({"op":"discard","path":BELL,"expected_revision":clean["revision"]}),
+            true,
+        );
+        read_bell(c)
+    });
+    assert!(!copy.exists());
+    studio.open_project_file(BELL);
+    studio.open_project_file(MAIN);
+    fs::remove_file(&side).unwrap();
+    agent(&mut studio, c, |c| {
+        refused(c, &fresh, "file_open_in_studio", "close");
+        assert_eq!(read_bell(c), fresh);
+    });
+    assert!(
+        !studio
+            .console
+            .iter()
+            .any(|e| e.text.contains("reloaded loop points"))
+    );
+}
+
 #[test]
 fn clean_loop_discard_preserves_the_revision_history_and_audit() {
     const TRACK: &str = "sounds/bell.wav";

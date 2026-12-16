@@ -72,6 +72,21 @@ To undo a discard, reopen the sound in Studio and use Undo, or call `sound_loop`
 
 During the same session, Undo File Action (`project_file_edit` with `op` set to `undo`) restores a held script's text, saved version and undo and redo history. Use `script_read` for its new revision. Save still compares the file with the version the editor last read or wrote, even if another program changed it before Trash. Closing the project clears the undo history. Files on disk stay in the project’s Trash folder. Save any edits you want to keep before closing the project.
 
+### Reloading a saved loop
+
+While Studio hosts, `sound_loop read` reuses the shared draft. If another program changes the recording or its metadata, preview the saved loop with the draft revision from that read.
+
+```json
+{"op":"reload","path":"sounds/bell.wav","expected_revision":"7","dry_run":true}
+```
+
+A reader can preview. A writer can commit with `dry_run: false` and the same revision. Both calls read the files again. Preview reports the proposed loop and history counts with the current revision. Check `before`, `loop` and `changed`. The command never writes the recording or metadata and never claims or removes recovery files.
+
+- Reload requires a clean draft with no open sound tab. On `file_open_in_studio`, review and close the tab, then use `read`. Background tabs count too. A host that lends only its map cannot check tabs and returns `sound_loop_tabs_unavailable`. In a standalone session use `read` directly.
+- On `sound_loop_dirty`, review edits before deciding to save or discard. On `sound_loop_recovery_owned`, review the recovery copy before using checked discard. A refusal leaves the entire draft in place. If the track or sidecar cannot be loaded, `sound_loop_refused` gives the reason in `actual`.
+- A change to the metadata bytes, frame count or resolved loop gives the draft a new revision. Studio logs the reload and the audit names the writer. Previews, refusals and unchanged reloads leave the revision, history, audit and Console alone.
+- A changed range clears Redo. Undo brings back the previous range as an unsaved edit if it still fits. Redo returns to the saved loop. A different frame count resets older steps. A metadata-only change with the same range and length keeps both history stacks.
+
 ## Delivery and acceptance
 
 1. **Files and tabs (T-35).** A real sample project contains a saved map and a referenced `.pscript` file. From a cold start, open both from Files using only the keyboard, edit the greeting, switch to Map and back, then save and reopen. Check one tab per asset, draft/undo retention, tree filters, dirty markers and restoration of map focus. Run in Simple, Advanced and compact layouts.
