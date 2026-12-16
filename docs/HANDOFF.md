@@ -9928,7 +9928,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
       - Product limit found on the way: on every non-Linux target, the 16 KiB send buffer caps a WebSocket connection at about 16 KiB per round trip. `TCP_NOTSENT_LOWAT` is used only on Linux and Android, because socket2 offers it only there and the crate forbids unsafe code. Two options; nothing changes before Peter's ruling (hub #3238), which waits for the macOS panic messages and a measurement of the 2 ms sleep:
         - (a) a larger send buffer on Apple or every non-Linux target, such as 64 KiB as a named constant. This changes the shedding bound: about 162 against 225 for the server test and about 291 against 400 for the client test, by the reviewer's arithmetic.
         - (b) `TCP_NOTSENT_LOWAT` on Apple through a safe API, which needs socket2 support or a dependency decision.
-      - The client worker also sleeps 2 ms every time it is backlogged. That caps throughput on every platform and is to be measured.
+      - The client worker also sleeps 2 ms every time it is backlogged. Measured on Linux loopback, sending 1100 reliable 60 KiB messages (67.6 MB) to a polling server, three runs each:
+        - With the Linux `TCP_NOTSENT_LOWAT` path, about 2.7 to 3.6 GB/s with the sleep, and 6.2 to 7.1 GB/s with a yield in its place.
+        - With the non-Linux branch forced: Linux doubles a requested `SO_SNDBUF`, so an 8 KiB request gives the 16 KiB macOS would use as given. That measured 49 to 63 MB/s with the sleep and about 1.15 GB/s with a yield. So on that path the sleep costs about twenty times.
+        - Under that forced branch on Linux, both macOS-failing tests pass 10 of 10, and so this does not reproduce them. At about 50 MB/s, 15 MiB takes well under a second, so the slow-server explanation above is weaker than it looked.
+        - The same forced branch fails a test that passes on macOS: `an_unpolled_fallback_client_sheds_datagrams_and_disconnects_on_reliable_overflow` reports "only 1104 datagrams left the server". The emulation is therefore not faithful to XNU.
+        - Nothing in the product was changed for these runs.
 
     Until item 287, cargo stopped at the item 222 binary on macOS. This run is therefore the first time those four binaries ran on macOS since item 209. Whether they failed before is not proven. Linux and Windows pass them. Fixes come one per proven cause. The pushed CI run is the only macOS proof available, because no Mac is available here.
 
