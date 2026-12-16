@@ -10513,3 +10513,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-gpu-timing-loss` (from `ebce41f`)
+
+Item 302 follow-up. Each terminal GPU readback consumes the pending warm-up discard once. A failure preserves completed samples. The [frame-budget receipt](frame-budgets.md#read-a-report) reports mapping, range, reversed-endpoint and conversion losses under `gpu_window.readback_losses` since the last explicit reset, including failed warm-up results observed after reset. A loss-only window reports zero samples and a null p95. A missing phase split can no longer substitute a different duration for the full window's frame p95. The existing Node and Python harnesses forward the whole window. The one pending map, nonblocking poll, capture schedule, sample rules, limits and pass conditions are unchanged.
+
+The profiling timer accepts finite periods from 2⁻⁶⁴ to 10⁹ ns per tick. It scales the exact binary significand in `u128`, rounds offsets once and refuses results outside `u64`. This affects diagnostics only. No rendering, simulation or saved data changed.
+
+Four isolated tests failed against the old outcome and conversion logic. With the fix, 215 renderer library tests with profiling, two synthetic Rust receipt tests and four Node report tests passed. The phase check passed on Mesa llvmpipe Vulkan with three completed samples and GL without timestamp queries. Formatting and strict native and browser Wasm Clippy passed for the renderer and all four profiled examples. No live browser, physical GPU or hosted run.

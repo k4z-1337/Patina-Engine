@@ -316,6 +316,15 @@ impl Renderer {
         self.timer.iter().flat_map(|timer| timer.completed())
     }
 
+    /// Failed readbacks observed since the last timing reset, or zeroes without a GPU timer.
+    #[cfg(feature = "profiling")]
+    pub fn gpu_readback_losses(&self) -> crate::GpuReadbackLosses {
+        self.timer
+            .as_ref()
+            .map(|timer| timer.losses())
+            .unwrap_or_default()
+    }
+
     /// Start a new GPU timing window so a capture that skips warm-up frames measures only later frames.
     #[cfg(feature = "profiling")]
     pub fn reset_gpu_window(&mut self) {
