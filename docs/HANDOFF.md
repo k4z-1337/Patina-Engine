@@ -10749,3 +10749,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-status-truth`
+
+STATUS links the four successful GitHub Actions runs for `4ce36b0`. At 22:12 UTC
+on 16 December, the public API showed Browser 2D and 2D frame budgets had passed
+on `40b0a5f`, with CI and Patina download still running. README verified unaffected.
+Preview 1 remains the only release and predates the newer work on `main`.
+All 24 distribution tests and the diff check passed.
