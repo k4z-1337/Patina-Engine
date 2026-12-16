@@ -24,8 +24,16 @@ const SFX_QUEUE_SECS: f64 = 0.25;
 /// Stingers requested before their sound was decoded are dropped after this long.
 const STINGER_QUEUE_SECS: f64 = 1.0;
 
+// A replacement may switch between resident PCM and a streamed track.
+// Keep both alive until the newest request commits, including across retries.
+#[derive(Default)]
+struct LastGood {
+    clip: Option<Arc<Sound>>,
+    stream: Option<Arc<crate::VorbisMusic>>,
+}
+
 enum SoundSlot {
-    Decoding(u64),
+    Decoding(u64, LastGood),
     OverBudget,
     Ready(Arc<Sound>),
     Failed,
@@ -647,6 +655,9 @@ impl Audio {
 
     /// Per-frame work (run by `AudioPlugin` in `Stage::Update`): decodes newly loaded or
     /// modified sounds, collects finished decodes and starts queued plays.
+    /// Failed replacements log a warning and restore the last playable revision.
+    /// Both clips count toward the PCM cap during replacement. Unloading drops
+    /// the cache and any pending replacement, leaving existing voices alone.
     pub fn update(&mut self, res: &Resources, reader: &mut EventReader<AssetEvent<AudioAsset>>) {
         if let Some(time) = res.get::<Time>() {
             self.clock += f64::from(time.delta_secs());
@@ -672,10 +683,10 @@ impl Audio {
                     AssetEvent::Unloaded(id) => {
                         self.sounds.remove(&id.raw());
                         self.vorbis_music.remove(&id.raw());
+                        self.pending.retain(|play| play.handle.id() != *id);
                     }
                     AssetEvent::Failed { handle, error } => {
-                        log::warn!("engine_audio: audio asset failed to load: {error}");
-                        self.sounds.insert(handle.id().raw(), SoundSlot::Failed);
+                        self.reject_decode(handle.id().raw(), SoundSlot::Failed, error);
                     }
                 }
             }
@@ -699,6 +710,32 @@ impl Audio {
         self.flush_pending();
     }
 
+    fn take_last_good(&mut self, key: u64) -> LastGood {
+        match self.sounds.remove(&key) {
+            Some(SoundSlot::Decoding(_, previous)) => previous,
+            Some(SoundSlot::Ready(clip)) => LastGood {
+                clip: Some(clip),
+                stream: None,
+            },
+            _ => LastGood::default(),
+        }
+    }
+
+    fn reject_decode(&mut self, key: u64, failure: SoundSlot, error: impl fmt::Display) {
+        let previous = self.take_last_good(key);
+        if let Some(stream) = previous.stream {
+            self.vorbis_music.insert(key, stream);
+        }
+        let retained = if previous.clip.is_some() || self.vorbis_music.contains_key(&key) {
+            " Keeping cached audio."
+        } else {
+            ""
+        };
+        log::warn!("engine_audio: rejected audio for asset {key} ({error}).{retained}");
+        self.sounds
+            .insert(key, previous.clip.map_or(failure, SoundSlot::Ready));
+    }
+
     fn request_decode(&mut self, handle: &Handle<AudioAsset>, assets: &AssetServer, force: bool) {
         let key = handle.id().raw();
         if !force && self.sounds.contains_key(&key) {
@@ -706,17 +743,18 @@ impl Audio {
         }
         match assets.get(handle) {
             Some(asset) => {
-                if self.stream_vorbis && asset.format == AudioFormat::OggVorbis {
+                let streaming = self.stream_vorbis && asset.format == AudioFormat::OggVorbis;
+                if streaming {
                     if force || !self.vorbis_music.contains_key(&key) {
                         match crate::VorbisMusic::from_bytes(&asset.bytes, asset.loop_meta.as_ref())
                         {
                             Ok(track) => {
+                                // The new index is valid. Discard one-shot PCM from the old revision.
+                                self.sounds.remove(&key);
                                 self.vorbis_music.insert(key, Arc::new(track));
                             }
                             Err(error) => {
-                                log::warn!("engine_audio: {error}");
-                                self.vorbis_music.remove(&key);
-                                self.sounds.insert(key, SoundSlot::Failed);
+                                self.reject_decode(key, SoundSlot::Failed, error);
                                 return;
                             }
                         }
@@ -726,17 +764,17 @@ impl Audio {
                     if !self.pending.iter().any(|p| {
                         p.handle.id().raw() == key && !matches!(p.kind, PendingKind::Music { .. })
                     }) {
-                        if force {
-                            self.sounds.remove(&key);
-                        }
                         return;
                     }
-                } else {
-                    self.vorbis_music.remove(&key);
+                }
+                let mut previous = self.take_last_good(key);
+                if !streaming && let Some(stream) = self.vorbis_music.remove(&key) {
+                    // Queue cues behind a format change, but retain the old stream on failure.
+                    previous.stream = Some(stream);
                 }
                 self.decode_request = self.decode_request.wrapping_add(1);
                 self.sounds
-                    .insert(key, SoundSlot::Decoding(self.decode_request));
+                    .insert(key, SoundSlot::Decoding(self.decode_request, previous));
                 self.decoder.submit(DecodeJob {
                     key,
                     request: self.decode_request,
@@ -749,8 +787,7 @@ impl Audio {
             }
             None => {
                 if let AssetLoadState::Failed(error) = assets.state(handle) {
-                    log::warn!("engine_audio: audio asset failed to load: {error}");
-                    self.sounds.insert(key, SoundSlot::Failed);
+                    self.reject_decode(key, SoundSlot::Failed, error);
                 }
             }
         }
@@ -758,25 +795,23 @@ impl Audio {
 
     fn collect_decodes(&mut self) {
         for done in self.decoder.drain() {
-            if !matches!(self.sounds.get(&done.key), Some(SoundSlot::Decoding(request)) if *request==done.request)
+            if !matches!(self.sounds.get(&done.key), Some(SoundSlot::Decoding(request, _)) if *request == done.request)
             {
                 continue;
             }
-            let slot = match done.result {
-                Ok(sound) => SoundSlot::Ready(sound),
-                Err(AudioError::PcmBudget) => {
-                    log::warn!(
-                        "engine_audio: decoded PCM cap reached for asset {}",
-                        done.key
-                    );
-                    SoundSlot::OverBudget
+            match done.result {
+                Ok(sound) => {
+                    self.sounds.insert(done.key, SoundSlot::Ready(sound));
                 }
                 Err(error) => {
-                    log::warn!("engine_audio: cannot decode sound: {error}");
-                    SoundSlot::Failed
+                    let failure = if error == AudioError::PcmBudget {
+                        SoundSlot::OverBudget
+                    } else {
+                        SoundSlot::Failed
+                    };
+                    self.reject_decode(done.key, failure, error);
                 }
-            };
-            self.sounds.insert(done.key, slot);
+            }
         }
     }
 
@@ -805,7 +840,7 @@ impl Audio {
                 self.out.send(cmd);
             }
             Some(SoundSlot::Failed) => {}
-            Some(SoundSlot::Decoding(_)) | Some(SoundSlot::OverBudget) | None => {
+            Some(SoundSlot::Decoding(..)) | Some(SoundSlot::OverBudget) | None => {
                 if matches!(self.sounds.get(&key), Some(SoundSlot::OverBudget)) {
                     self.sounds.remove(&key);
                 }
@@ -877,6 +912,7 @@ fn sanitize_or(v: f32, fallback: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    mod reload;
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
@@ -912,7 +948,8 @@ mod tests {
         reader: &mut EventReader<AssetEvent<AudioAsset>>,
         mut done: impl FnMut(&Audio) -> bool,
     ) {
-        let start = Instant::now();
+        // Web decodes inline and has no std::time::Instant or thread sleep.
+        let start = (!cfg!(target_family = "wasm")).then(Instant::now);
         loop {
             server.pump(res);
             let owned = std::mem::replace(server, AssetServer::new(""));
@@ -923,7 +960,10 @@ mod tests {
                 return;
             }
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start
+                    .expect("inline decode must complete in one update")
+                    .elapsed()
+                    < Duration::from_secs(5),
                 "timed out waiting for the decoder"
             );
             std::thread::sleep(Duration::from_millis(2));
