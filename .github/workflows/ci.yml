@@ -95,9 +95,12 @@ jobs:
         run: cargo build --locked --workspace --bins --examples --features debug
 
       - name: Run unit & integration tests
+        # Recent runs took 5:24–7:15. Allow 10 minutes of silence or 25 minutes
+        # overall, then leave 5 minutes for cleanup and reporting before cancellation.
+        timeout-minutes: 30
         run: |
           df -h . | tail -1
-          python3 .github/scripts/report-test-failure.py cargo test --locked --workspace
+          python3 .github/scripts/report-test-failure.py --idle-seconds 600 --total-seconds 1500 cargo test --locked --workspace
 
       - name: Disk left after the tests
         if: always()
