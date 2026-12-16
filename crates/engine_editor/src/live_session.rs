@@ -461,7 +461,7 @@ impl StudioState {
         }
         let scripts = self.script_revisions();
         let prefabs = self.prefab_revisions();
-        let mut loops = self.loop_revisions();
+        let loops = self.loop_revisions();
         let origin = sharing.origin;
         let active = self.undo.origin() == origin;
         let report = sharing.host.pump_with(
@@ -497,16 +497,7 @@ impl StudioState {
         self.after_foreign_change(&report, active);
         self.after_foreign_scripts(&scripts);
         self.after_foreign_prefabs(&prefabs);
-        // Compare later edits with the freshly loaded baseline. Otherwise a
-        // reload in this pump looks like a save, even when no file was written.
-        for (path, revision, saved) in &report.loop_reloads {
-            self.log(
-                LogLevel::Info,
-                format!("An agent reloaded loop points for `{path}`."),
-            );
-            loops.0.insert(path.clone(), (*revision, *saved));
-        }
-        self.after_foreign_loops(&loops);
+        self.after_foreign_loops(loops, &report);
         Some(report)
     }
 
@@ -524,12 +515,30 @@ impl StudioState {
 
     fn after_foreign_loops(
         &mut self,
-        (before, discards): &(BTreeMap<String, (u64, [u64; 2])>, u64),
+        (mut before, discards): (BTreeMap<String, (u64, [u64; 2])>, u64),
+        report: &PumpReport,
     ) {
+        // Loop revisions increase across all drafts. Replay each baseline in
+        // commit order so a reload cannot hide a save earlier in this pump.
+        let mut commits: Vec<_> = report
+            .loop_saves
+            .iter()
+            .map(|entry| (entry, "saved"))
+            .chain(report.loop_reloads.iter().map(|entry| (entry, "reloaded")))
+            .collect();
+        commits.sort_unstable_by_key(|((_, revision, _), _)| *revision);
+        for ((path, revision, saved), action) in commits {
+            self.log(
+                LogLevel::Info,
+                format!("An agent {action} loop points for `{path}`."),
+            );
+            before.insert(path.clone(), (*revision, *saved));
+        }
+
         // A draft an agent discarded and read again in the pump is a new one.
         let discarded: Vec<String> = self
             .loop_drafts
-            .discarded_since(*discards)
+            .discarded_since(discards)
             .map(str::to_owned)
             .collect();
         for path in &discarded {
@@ -1045,7 +1054,7 @@ mod loop_tests {
         let mut studio = StudioState::new_with_sample();
         studio.console.clear();
         studio.loop_drafts.insert(SOUND.into(), draft);
-        studio.after_foreign_loops(&(BTreeMap::new(), 0));
+        studio.after_foreign_loops((BTreeMap::new(), 0), &PumpReport::default());
         studio.console.into_iter().map(|entry| entry.text).collect()
     }
 
@@ -1074,7 +1083,7 @@ mod loop_tests {
         studio.console.clear();
         let before = studio.loop_revisions();
         agent(&mut studio);
-        studio.after_foreign_loops(&before);
+        studio.after_foreign_loops(before, &PumpReport::default());
         studio.console.into_iter().map(|entry| entry.text).collect()
     }
 
@@ -1082,6 +1091,93 @@ mod loop_tests {
         studio
             .loop_drafts
             .open(SOUND, || LoopDraft::new([0, 8], 8, None, root, SOUND));
+    }
+
+    #[test]
+    fn a_save_then_reload_in_one_pump_logs_both_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        let (draft, _) = studio
+            .loop_drafts
+            .open(SOUND, || LoopDraft::new([0, 8], 8, None, &root, SOUND));
+        draft.set([1, 6]).unwrap();
+        let before = studio.loop_revisions();
+        studio.console.clear();
+
+        // A longer recording accepts the save. Only reload adopts its new frame count.
+        std::fs::write(
+            root.join(SOUND),
+            engine_audio::encode_wav(&[0.; 12], 1, 8000),
+        )
+        .unwrap();
+        let draft = studio.loop_drafts.get_mut(SOUND).unwrap();
+        let mut report = PumpReport::default();
+        draft.save().unwrap();
+        report
+            .loop_saves
+            .push((SOUND.into(), draft.revision(), draft.saved_range()));
+        assert!(draft.reload(false).unwrap().1);
+        report
+            .loop_reloads
+            .push((SOUND.into(), draft.revision(), draft.saved_range()));
+        studio.after_foreign_loops(before, &report);
+        let lines: Vec<_> = studio
+            .console
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "An agent saved loop points for `bell.wav`.",
+                "An agent reloaded loop points for `bell.wav`.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reload_then_save_in_one_pump_logs_both_in_revision_order() {
+        // The pump reports saves and reloads in separate lists. Studio replays them by
+        // revision, so a reload followed by an edited save logs each once, reload first.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .loop_drafts
+            .open(SOUND, || LoopDraft::new([0, 8], 8, None, &root, SOUND));
+        let before = studio.loop_revisions();
+        studio.console.clear();
+
+        std::fs::write(
+            root.join(SOUND),
+            engine_audio::encode_wav(&[0.; 12], 1, 8000),
+        )
+        .unwrap();
+        let draft = studio.loop_drafts.get_mut(SOUND).unwrap();
+        let mut report = PumpReport::default();
+        assert!(draft.reload(false).unwrap().1);
+        report
+            .loop_reloads
+            .push((SOUND.into(), draft.revision(), draft.saved_range()));
+        draft.set([1, 6]).unwrap();
+        draft.save().unwrap();
+        report
+            .loop_saves
+            .push((SOUND.into(), draft.revision(), draft.saved_range()));
+        studio.after_foreign_loops(before, &report);
+        let lines: Vec<_> = studio
+            .console
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "An agent reloaded loop points for `bell.wav`.",
+                "An agent saved loop points for `bell.wav`.",
+            ]
+        );
     }
 
     #[test]
@@ -1123,7 +1219,7 @@ mod loop_tests {
         reopen(&mut studio, path);
         studio.console.clear();
         let before = studio.loop_revisions();
-        studio.after_foreign_loops(&before);
+        studio.after_foreign_loops(before, &PumpReport::default());
         assert!(studio.console.is_empty());
         // A clean draft's discard changes nothing, and a closed tab is not a discard.
         let clean = log_pump(path, |studio| {

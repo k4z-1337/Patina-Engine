@@ -1326,6 +1326,52 @@ fn reload_bell(c: &mut Client, draft: &Value, dry_run: bool, ok: bool) -> Value 
 }
 
 #[test]
+fn hosted_loop_reports_only_committed_saves_and_reloads() {
+    let (_p, _s, root, mut studio, mut c) = studio_sharing_meadowbrook_with(prepare_bell);
+    let mut saves = Vec::new();
+    let mut reloads = Vec::new();
+    let (saved, loaded) = thread::scope(|scope| {
+        let requests = scope.spawn(|| {
+            let edit = |c: &mut Client, op: &str, draft: &Value, dry_run, ok| {
+                let mut args = json!({"op":op,"path":BELL,"expected_revision":draft["revision"],"dry_run":dry_run});
+                if op == "set" {
+                    args["loop"] = json!([1,6]);
+                }
+                c.call("sound_loop", args, ok)
+            };
+            let initial = read_bell(&mut c);
+            let changed = edit(&mut c, "set", &initial, false, true);
+            edit(&mut c, "save", &initial, false, false);
+            edit(&mut c, "save", &changed, true, true);
+            let saved = edit(&mut c, "save", &changed, false, true);
+            assert_eq!(reload_bell(&mut c, &saved, false, true)["changed"], false);
+
+            // Undo a second edit to leave a playable Redo on a clean draft.
+            let other = c.call("sound_loop", json!({"op":"set","path":BELL,"loop":[1,7],
+                "expected_revision":saved["revision"],"dry_run":false}), true);
+            let clean = edit(&mut c, "undo", &other, false, true);
+            assert_eq!(clean["redo"], "1");
+            std::fs::write(root.join(BELL).with_added_extension("meta.json"),
+                r#"{"loop_start_samples":2,"loop_end_samples":7}"#).unwrap();
+            reload_bell(&mut c, &clean, true, true);
+            let loaded = reload_bell(&mut c, &clean, false, true);
+            assert_eq!(loaded["redo"], "0");
+            (saved, loaded)
+        });
+        while !requests.is_finished() {
+            let report = studio.pump_shared_session().unwrap();
+            saves.extend(report.loop_saves);
+            reloads.extend(report.loop_reloads);
+            thread::sleep(Duration::from_millis(1));
+        }
+        requests.join().unwrap()
+    });
+    let revision = |draft: &Value| draft["revision"].as_str().unwrap().parse::<u64>().unwrap();
+    assert_eq!(saves, [(BELL.to_owned(), revision(&saved), [1, 6])]);
+    assert_eq!(reloads, [(BELL.to_owned(), revision(&loaded), [2, 7])]);
+}
+
+#[test]
 fn clean_tabless_loop_reloads_external_edits() {
     use std::fs;
     const META: &str = r#"{"loop_start_samples":2,"loop_end_samples":7,"volume_db":-2}"#;

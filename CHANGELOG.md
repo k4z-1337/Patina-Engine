@@ -6,7 +6,7 @@ All notable changes to the engine repository are documented in this file.
 
 ### Sound loops
 
-- Hosted `sound_loop` accepts `reload` for a clean draft without an open Studio tab or owned recovery copy. Rust hosts can use `EmbeddedHost::pump_with` to supply tab state. `PumpReport` literals need `loop_reloads` or `..Default::default()`. The existing `DiscardError` name remains available as an alias for `LoopDraftError`.
+- Hosted `sound_loop` accepts `reload` for a clean draft without an open Studio tab or owned recovery copy. Rust hosts can use `EmbeddedHost::pump_with` to supply tab state. Studio logs a save and a reload in the same pump in commit order. `PumpReport` literals need both `loop_saves` and `loop_reloads`, or `..Default::default()`. The existing `DiscardError` name remains available as an alias for `LoopDraftError`.
 
 ### Map creation
 
