@@ -14,6 +14,7 @@ use crate::{
     Permissions,
     project::Host,
     protocol::{self, Server},
+    session::Heartbeats,
 };
 use engine_scene::ComponentRegistry;
 use engine_session::{
@@ -99,9 +100,11 @@ pub(crate) enum Event {
         control: Stream,
         grant: Permissions,
         credits: Arc<Credits>,
+        receipts: Arc<Heartbeats>,
     },
     Frame(u64, Vec<u8>),
-    Heartbeat(u64, Instant),
+    /// The reader already recorded the receipt, even if this wake has to wait.
+    Heartbeat,
     /// The client sent its last frame: once everything before is answered, its connection
     /// closes.
     End(u64),
@@ -439,6 +442,7 @@ impl Hub {
                 control,
                 grant,
                 credits,
+                receipts,
             } => {
                 let (answers, queue) = mpsc::sync_channel::<Option<Value>>(ANSWER_QUEUE);
                 let written = Arc::clone(&credits);
@@ -479,6 +483,7 @@ impl Hub {
                         answers,
                         control,
                         credits,
+                        receipts,
                     },
                 );
             }
@@ -511,7 +516,7 @@ impl Hub {
                         }
                     }
                     if let Some(session) = host.session_mut() {
-                        session.set_connection(Some(id));
+                        session.set_connection(Some((id, &client.receipts)));
                     }
                     let caller = Caller(host);
                     protocol::respond_with(&mut client.server, caller.0, &frame, files)
@@ -534,13 +539,7 @@ impl Hub {
                     client.credits.release();
                 }
             }
-            Event::Heartbeat(id, received) => {
-                if clients.contains_key(&id)
-                    && let Some(session) = host.session_mut()
-                {
-                    session.lease_heartbeat(id, received);
-                }
-            }
+            Event::Heartbeat => {} // The expiry check above consumed the updated deadline.
             Event::End(id) => {
                 // Retire the connection immediately. Its writer drains earlier answers in
                 // order before closing, including on Windows where disconnect discards them.
@@ -663,6 +662,7 @@ struct Client {
     answers: mpsc::SyncSender<Option<Value>>,
     control: Stream,
     credits: Arc<Credits>,
+    receipts: Arc<Heartbeats>,
 }
 
 /// Welcomes one client after checking its hello, then hands its frames to the host until it
@@ -695,12 +695,14 @@ fn connection(
     // However the connection ends, the hub no longer needs to end it.
     let _registered = Registered(connections, id);
     let credits = Arc::new(Credits::default());
+    let receipts = Arc::new(Heartbeats::default());
     let open = Event::Open {
         id,
         writer,
         control,
         grant,
         credits: Arc::clone(&credits),
+        receipts: Arc::clone(&receipts),
     };
     if tx.send(open).is_err() {
         return;
@@ -712,7 +714,8 @@ fn connection(
         let event = if frame == END_OF_INPUT {
             Event::End(id)
         } else if frame == HEARTBEAT {
-            Event::Heartbeat(id, Instant::now())
+            receipts.receive();
+            Event::Heartbeat
         } else {
             // Waits while this client has its share of frames unanswered.
             if !credits.acquire() {
@@ -1044,7 +1047,6 @@ mod tests {
             .unwrap();
         let (input, mut client) = std::io::pipe().unwrap();
         let (mut replies, output) = std::io::pipe().unwrap();
-        let started = Instant::now();
         let bridge = thread::spawn(move || {
             bridge_with_interval(
                 stream,
@@ -1056,8 +1058,8 @@ mod tests {
         });
         hub.handle(next_event(&hub), &mut host);
         let beat = next_event(&hub);
-        assert!(matches!(beat, Event::Heartbeat(id, at)
-            if hub.clients.contains_key(&id) && at >= started && at <= Instant::now()));
+        assert!(matches!(beat, Event::Heartbeat));
+        assert_eq!(hub.clients.len(), 1);
         hub.handle(beat, &mut host);
         // Neither private frame can be injected by the stdio caller.
         client.write_all(HEARTBEAT).unwrap();
@@ -1095,17 +1097,12 @@ mod tests {
         hub.close();
     }
 
-    #[test]
-    fn lease_connection_ends_before_orderly_reply_drain() {
-        let dir = tempfile::tempdir().unwrap();
-        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
-        let mut host = lease_host(&root);
-        let (mut hub, _) = hub(&sessions, &root);
+    fn acquire_on_stream(sessions: &Path, root: &Path) -> Stream {
         let request = Request {
             write: true,
             ..Request::default()
         };
-        let (mut stream, _) = engine_session::attach_in(&sessions, &root, &request)
+        let (mut stream, _) = engine_session::attach_in(sessions, root, &request)
             .unwrap()
             .unwrap();
         let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
@@ -1122,6 +1119,95 @@ mod tests {
             "params":{"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}}),
         )
         .unwrap();
+        stream
+    }
+
+    #[test]
+    fn lease_reader_renews_through_host_backlog_then_expires_in_studio_and_audit() {
+        use engine_scene::{PrefabRegistry, RecoverMapCommand, SceneDocument, UndoStack};
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        host.session_mut().unwrap().set_lease_time(start);
+        let mut stream = acquire_on_stream(&sessions, &root);
+        for _ in 0..4 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let session = host.session_mut().unwrap();
+        let lease = session.lease_info();
+        assert_eq!(lease["holder"], "stdio:alice");
+        assert_eq!(lease["expires_in_ms"], 30_000);
+        let mut history = UndoStack::new();
+        session.sync_lease(&mut history);
+        let mut doc = SceneDocument::new_template("A", 32);
+        let mut commit = || {
+            history.execute(
+                &mut doc,
+                &ComponentRegistry::with_engine_defaults(),
+                &PrefabRegistry::new(),
+                RecoverMapCommand::new(SceneDocument::new_template("B", 32)),
+            )
+        };
+
+        // Leave even the ping in front of the heartbeats unanswered until the
+        // owner returns. Wait for receipt on the real local transport at each tick.
+        write_line(
+            &mut stream,
+            &json!({"jsonrpc":"2.0","id":8,"method":"ping"}),
+        )
+        .unwrap();
+        let ping = next_event(&hub);
+        assert!(matches!(ping, Event::Frame(..)));
+        let mut queued = Vec::new();
+        for t in [20, 40, 60] {
+            session.set_lease_time(at(t));
+            stream.write_all(HEARTBEAT).unwrap();
+            let beat = next_event(&hub);
+            assert!(matches!(beat, Event::Heartbeat));
+            queued.push(beat);
+        }
+        session.set_lease_time(at(80));
+        assert!(commit().unwrap_err().to_string().contains("stdio:alice"));
+        hub.handle(ping, &mut host);
+        for event in queued {
+            hub.handle(event, &mut host);
+        }
+        let session = host.session_mut().unwrap();
+        let renewed = session.lease_info();
+        assert_eq!(renewed["lease_id"], lease["lease_id"]);
+        assert_eq!(renewed["expires_in_ms"], 10_000);
+        session.set_lease_time(at(90) - Duration::from_nanos(1));
+        assert!(commit().is_err());
+        assert_eq!(session.lease_info()["expires_in_ms"], 1);
+        session.set_lease_time(at(90));
+        // No new lend or owner-side expiry yet. The guard itself must let go.
+        commit().unwrap();
+        assert_eq!(doc.name, "B");
+        stream.write_all(HEARTBEAT).unwrap();
+        hub.handle(next_event(&hub), &mut host);
+        let session = host.session_mut().unwrap();
+        let audit = session.take_audit();
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert_eq!(audit[0]["command"], "session.lease.acquire");
+        assert_eq!(audit[1]["command"], "session.lease.expired");
+        assert_eq!(audit[1]["actor"], "stdio:alice");
+        assert_eq!(audit[1]["lease_id"], lease["lease_id"]);
+        assert_eq!(audit[1]["path"], lease["path"]);
+        assert!(session.lease_info().is_null());
+        assert!(session.take_audit().is_empty());
+        hub.close();
+    }
+
+    #[test]
+    fn lease_connection_ends_before_orderly_reply_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let mut stream = acquire_on_stream(&sessions, &root);
         stream.write_all(END_OF_INPUT).unwrap();
         for _ in 0..4 {
             hub.handle(next_event(&hub), &mut host);
@@ -1173,7 +1259,7 @@ mod tests {
         hub.handle(open, &mut host);
         host.set_actor("alice");
         let session = host.session_mut().unwrap();
-        session.set_connection(Some(id));
+        session.set_connection(Some((id, &hub.clients[&id].receipts)));
         session
             .lease_command(json!({"op":"acquire","dry_run":false}))
             .unwrap();

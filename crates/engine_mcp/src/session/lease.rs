@@ -1,5 +1,6 @@
 //! Transient control of the one canonical, saved map owned by this Session.
-//! Only the owner thread touches this state. Connection IDs never come from RPC.
+//! Only the owner changes leases. Each reader can record receipts for its own
+//! connection, even while the owner is busy. Connection IDs never come from RPC.
 use super::{Session, ToolResult, arguments, decimal, failure};
 use engine_scene::{UndoStack, actor::STUDIO, tier::Tier};
 use serde::Deserialize;
@@ -11,10 +12,67 @@ use std::{
 
 const TTL: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Default)]
+struct Clock {
+    #[cfg(test)]
+    fixed: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Clock {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self.fixed.lock().unwrap() {
+            return now;
+        }
+        Instant::now()
+    }
+}
+
+// One bounded receipt slot per connection. Fold a contiguous chain of timely
+// stamps into the deadline *before* queueing a wake. An earlier queued frame,
+// the end of a long tool call and Studio between lends all see the same time.
+// A gap of one TTL is final, even if the owner hasn't audited expiry yet.
+#[derive(Default)]
+pub(crate) struct Heartbeats(Mutex<Option<Deadline>>);
+
+struct Deadline {
+    clock: Clock,
+    until: Instant,
+}
+
+impl Heartbeats {
+    fn start(&self, clock: Clock) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(Deadline {
+            until: clock.now() + TTL,
+            clock,
+        });
+    }
+
+    pub(crate) fn receive(&self) {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(d) = slot.as_mut() {
+            let received = d.clock.now();
+            if received < d.until {
+                d.until = d.until.max(received + TTL);
+            }
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.as_ref().map_or(Duration::ZERO, |d| {
+            d.until.saturating_duration_since(d.clock.now())
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LeaseState {
     // None is the person between lends. Standalone commands are refused separately.
     caller: Option<u64>,
+    receipts: Option<Arc<Heartbeats>>,
+    clock: Clock,
     held: Option<Held>,
     studio_revision: u64,
 }
@@ -23,14 +81,13 @@ struct Held {
     owner: Option<u64>,
     actor: String,
     generation: u64,
-    since: Instant,
-    until: Instant,
+    receipts: Arc<Heartbeats>,
     live: Arc<()>,
 }
 
 impl Held {
     fn remaining_ms(&self) -> u32 {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let left = self.receipts.remaining();
         // The lifetime is at most 30 seconds. Show a fraction of a millisecond as one.
         u32::try_from(left.as_millis())
             .expect("bounded lease TTL")
@@ -71,31 +128,22 @@ fn next_generation() -> Result<u64, Value> {
 }
 
 impl LeaseState {
-    fn acquire(&mut self, owner: Option<u64>, actor: &str, now: Instant) -> Result<(), Value> {
+    fn acquire(&mut self, actor: &str) -> Result<(), Value> {
+        let generation = next_generation()?;
+        let receipts = self.receipts.clone().unwrap_or_default();
+        receipts.start(self.clock.clone());
         self.held = Some(Held {
-            owner,
+            owner: self.caller,
             actor: actor.to_owned(),
-            generation: next_generation()?,
-            since: now,
-            until: now + TTL,
+            generation,
+            receipts,
             live: Arc::default(),
         });
         Ok(())
     }
 
-    fn expire(&mut self, now: Instant) -> Option<Held> {
-        self.held.take_if(|h| now >= h.until)
-    }
-
-    fn renew(&mut self, owner: Option<u64>, received: Instant, now: Instant) {
-        if let Some(h) = &mut self.held
-            && owner == h.owner
-            && received >= h.since
-            && received <= now
-            && now < h.until
-        {
-            h.until = h.until.max(received + TTL);
-        }
+    fn expire(&mut self) -> Option<Held> {
+        self.held.take_if(|h| h.receipts.remaining().is_zero())
     }
 }
 
@@ -116,8 +164,14 @@ struct Command {
 }
 
 impl Session {
-    pub(crate) fn set_connection(&mut self, caller: Option<u64>) {
-        self.lease.caller = caller;
+    #[cfg(test)]
+    pub(crate) fn set_lease_time(&self, now: Instant) {
+        *self.lease.clock.fixed.lock().unwrap() = Some(now);
+    }
+
+    pub(crate) fn set_connection(&mut self, caller: Option<(u64, &Arc<Heartbeats>)>) {
+        self.lease.caller = caller.map(|(id, _)| id);
+        self.lease.receipts = caller.map(|(_, receipts)| Arc::clone(receipts));
         self.expire_lease();
     }
 
@@ -149,7 +203,7 @@ impl Session {
     }
 
     pub(crate) fn expire_lease(&mut self) {
-        if let Some(expired) = self.lease.expire(Instant::now()) {
+        if let Some(expired) = self.lease.expire() {
             self.audit_lease("expired", &expired.actor, Tier::Write, Some(&expired));
         }
     }
@@ -165,15 +219,13 @@ impl Session {
         }
     }
 
-    pub(crate) fn lease_heartbeat(&mut self, id: u64, received: Instant) {
-        self.expire_lease();
-        self.lease.renew(Some(id), received, Instant::now());
-    }
-
     pub(crate) fn renew_studio_lease(&mut self) {
+        if let Some(h) = &self.lease.held
+            && h.owner.is_none()
+        {
+            h.receipts.receive();
+        }
         self.expire_lease();
-        let now = Instant::now();
-        self.lease.renew(None, now, now);
     }
 
     pub(crate) fn lease_info(&mut self) -> Value {
@@ -265,7 +317,7 @@ impl Session {
                     ));
                 }
                 if self.lease.held.is_none() && !dry_run {
-                    self.lease.acquire(caller, &actor, Instant::now())?;
+                    self.lease.acquire(&actor)?;
                     self.audit_lease("acquire", &actor, tier, None);
                 }
             }
@@ -309,7 +361,12 @@ impl Session {
                     self.scene_path(),
                     h.actor
                 );
-                (Arc::downgrade(&h.live), h.until, reason)
+                let live = Arc::downgrade(&h.live);
+                let receipts = Arc::clone(&h.receipts);
+                engine_scene::commands::LeaseGuard::new(
+                    move || live.upgrade().is_some() && !receipts.remaining().is_zero(),
+                    reason,
+                )
             });
         history.set_lease_guard(guard);
     }
@@ -320,26 +377,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lease_expires_at_deadline_and_stale_heartbeats_cannot_revive_it() {
+    fn timely_heartbeat_counts_after_a_slow_request() {
         let start = Instant::now();
         let mut state = LeaseState::default();
-        let a = Some(42);
-        let b = Some(43);
-        state.acquire(a, "stdio:reused", start).unwrap();
-        let tick = start + Duration::from_secs(10);
-        state.renew(b, tick, tick);
-        assert_eq!(state.held.as_ref().unwrap().until, start + TTL);
-        state.renew(a, tick, tick);
-        let expiry = tick + TTL;
-        assert!(state.expire(expiry - Duration::from_nanos(1)).is_none());
-        state.renew(a, expiry, expiry);
-        let first = state.expire(expiry).unwrap().generation;
-        state.renew(a, expiry, expiry);
-        assert!(state.held.is_none());
-        state.acquire(b, "stdio:reused", expiry).unwrap();
-        state.renew(a, expiry + TTL / 2, expiry + TTL / 2);
-        state.renew(b, tick, expiry);
-        assert!(state.expire(expiry + TTL).unwrap().generation > first);
-        assert!(state.held.is_none());
+        let clock = state.clock.clone();
+        let tick = |at| *clock.fixed.lock().unwrap() = Some(start + Duration::from_secs(at));
+        tick(0);
+        state.acquire("studio").unwrap();
+        let beats = Arc::clone(&state.held.as_ref().unwrap().receipts);
+        tick(20);
+        beats.receive();
+        tick(40);
+        assert!(state.expire().is_none());
+        tick(50);
+        beats.receive();
+        assert!(state.expire().is_some());
+    }
+
+    #[test]
+    fn expired_heartbeats_cannot_revive_a_lease_or_renew_another_owner() {
+        let start = Instant::now();
+        let mut state = LeaseState::default();
+        let clock = state.clock.clone();
+        let tick = |at| *clock.fixed.lock().unwrap() = Some(start + Duration::from_secs(at));
+        tick(0);
+        state.acquire("stdio:reused").unwrap();
+        let old = Arc::clone(&state.held.as_ref().unwrap().receipts);
+        tick(29);
+        assert!(state.expire().is_none());
+        tick(31);
+        old.receive();
+        let first = state.expire().unwrap().generation;
+        state.acquire("stdio:reused").unwrap();
+        tick(50);
+        old.receive();
+        tick(61);
+        assert!(state.expire().unwrap().generation > first);
     }
 }

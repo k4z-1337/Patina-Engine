@@ -1051,6 +1051,24 @@ impl std::fmt::Display for HistoryRefusal {
     }
 }
 
+/// A transient host check. Evaluate it at commit time, since a bridge heartbeat
+/// can extend a lease while the history is parked in a Studio tab.
+#[cfg(not(target_family = "wasm"))]
+pub struct LeaseGuard {
+    active: Box<dyn Fn() -> bool + Send + Sync>,
+    reason: String,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl LeaseGuard {
+    pub fn new(active: impl Fn() -> bool + Send + Sync + 'static, reason: String) -> Self {
+        Self {
+            active: Box::new(active),
+            reason,
+        }
+    }
+}
+
 /// Bounded undo/redo command history tracking save-dirty state (`EDITOR_DESIGN.md` `S7`).
 ///
 /// It is one session log with selective undo (ADR-0014 (g)): any live entry can be undone by
@@ -1075,7 +1093,7 @@ pub struct UndoStack<D = SceneDocument> {
     gestures: BTreeMap<u64, GestureGuard>,
     // Present only while the embedded host has handed a leased map back to Studio.
     #[cfg(not(target_family = "wasm"))]
-    lease_guard: Option<(std::sync::Weak<()>, std::time::Instant, String)>,
+    lease_guard: Option<LeaseGuard>,
 }
 
 /// The most paths a watched gesture keeps of what others changed during it. Past it, the whole
@@ -1401,20 +1419,16 @@ impl<D> UndoStack<D> {
     /// The host installs a transient write refusal while lending the map back to
     /// the person. Dropping the lease or host invalidates the guard immediately.
     #[cfg(not(target_family = "wasm"))]
-    pub fn set_lease_guard(
-        &mut self,
-        guard: Option<(std::sync::Weak<()>, std::time::Instant, String)>,
-    ) {
+    pub fn set_lease_guard(&mut self, guard: Option<LeaseGuard>) {
         self.lease_guard = guard;
     }
 
     pub(crate) fn next_revision(&self) -> Result<u64, SceneSdkError> {
         #[cfg(not(target_family = "wasm"))]
-        if let Some((live, until, reason)) = &self.lease_guard
-            && live.upgrade().is_some()
-            && std::time::Instant::now() < *until
+        if let Some(guard) = &self.lease_guard
+            && (guard.active)()
         {
-            return Err(SceneSdkError::NothingToChange(reason.clone()));
+            return Err(SceneSdkError::NothingToChange(guard.reason.clone()));
         }
         self.preview_revision()
     }

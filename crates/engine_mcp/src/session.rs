@@ -376,6 +376,7 @@ struct Retry {
     result: Value,
 }
 mod lease;
+pub(crate) use lease::Heartbeats;
 mod project_files;
 
 pub struct Session {
