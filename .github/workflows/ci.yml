@@ -24,6 +24,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The workspace test step below depends on this wrapper's timeouts and cleanup. Its tests
+      # fork, signal process groups and lock files, so they run on Linux only. Each case has its
+      # own deadline; the step limit also stops a wrapper that hangs.
+      - name: Test the bounded test wrapper
+        timeout-minutes: 3
+        run: python3 -W error .github/scripts/test_report_test_failure.py
+
       - name: Install system dependencies (Linux windowing, audio & D-Bus daemon)
         if: runner.environment == 'github-hosted'
         run: |
