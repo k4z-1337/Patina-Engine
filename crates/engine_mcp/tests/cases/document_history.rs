@@ -97,6 +97,47 @@ fn document_open_preserves_both_histories_and_refuses_eviction_for_a_third() {
 }
 
 #[test]
+fn document_open_refuses_dirty_or_externally_changed_outgoing_map() {
+    let project = meadowbrook::meadowbrook_copy();
+    let root = project.path();
+    initial().save_to_path(&root.join(B)).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let original = fs::read(root.join(A)).unwrap();
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Paint","dry_run":false,"edits":[paint("Ground")]}),
+        true,
+    );
+    for code in ["document_dirty", "external_change"] {
+        let before = history(&mut c);
+        let disk = tree(root);
+        for dry in [true, false] {
+            let refused = c.call(
+                "project_file_edit",
+                json!({"op":"open","path":B,"expected_revision":before["revision"],"dry_run":dry}),
+                false,
+            );
+            assert_eq!(refused["code"], code, "{refused}");
+            assert_eq!(c.call("session_info", json!({}), true)["scene"], A);
+            assert_eq!(history(&mut c), before);
+            assert_eq!(tree(root), disk);
+        }
+        if code == "document_dirty" {
+            c.call(
+                "undo",
+                json!({"expected_revision":before["revision"]}),
+                true,
+            );
+            initial().save_to_path(&root.join(A)).unwrap();
+        }
+    }
+    fs::write(root.join(A), original).unwrap();
+    let a = history(&mut c);
+    switch(&mut c, B);
+    return_and_redo(&mut c, &a);
+}
+
+#[test]
 fn document_open_rechecks_retained_disk_baseline_without_refreshing_it_on_refusal() {
     let project = meadowbrook::meadowbrook_copy();
     let root = project.path();
@@ -120,6 +161,45 @@ fn document_open_rechecks_retained_disk_baseline_without_refreshing_it_on_refusa
     }
     fs::write(root.join(A), original).unwrap();
     return_and_redo(&mut c, &a);
+}
+
+#[test]
+fn document_open_preserves_file_undo_until_its_renamed_map_is_active_again() {
+    let project = meadowbrook::meadowbrook_copy();
+    let root = project.path();
+    initial().save_to_path(&root.join(B)).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let moved = c.call(
+        "project_file_edit",
+        json!({"op":"rename","path":A,"new_name":"village","expected_revision":"0","dry_run":false}),
+        true,
+    );
+    let village = "scenes/village.scene.json";
+    assert_eq!(moved["scene"], village);
+    let a = parked_redo(&mut c);
+    let before = c.call("project_files", json!({}), true);
+    assert!(!before["undo"].is_null());
+    let disk = tree(root);
+    for dry in [true, false] {
+        let refused = c.call(
+            "project_file_edit",
+            json!({"op":"undo","expected_revision":before["revision"],"dry_run":dry}),
+            false,
+        );
+        assert_eq!(refused["code"], "document_busy");
+        assert_eq!(c.call("project_files", json!({}), true), before);
+        assert_eq!(tree(root), disk);
+    }
+    let rev = switch(&mut c, village);
+    let restored = c.call(
+        "project_file_edit",
+        json!({"op":"undo","expected_revision":rev,"dry_run":false}),
+        true,
+    );
+    assert_eq!(restored["scene"], A);
+    assert!(root.join(A).is_file());
+    assert!(!root.join(village).exists());
+    assert_eq!(history(&mut c)["redo_entries"], a["redo_entries"]);
 }
 
 #[test]
