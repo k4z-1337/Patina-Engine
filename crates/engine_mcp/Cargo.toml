@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 base64 = "0.22"
+getrandom = "0.2"
 png.workspace = true
 engine_core.workspace = true
 engine_debug.workspace = true

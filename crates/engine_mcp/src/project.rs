@@ -347,7 +347,6 @@ impl Host {
                         fresh.archive = archive;
                         fresh.adopt_writer(s.hand_over_writer());
                         fresh.continue_audit(s.take_audit());
-                        fresh.continue_leases(s);
                         value["scene"] = json!(relative.to_string_lossy().replace('\\', "/"));
                         fresh
                     }

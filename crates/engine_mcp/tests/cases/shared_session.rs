@@ -571,6 +571,44 @@ fn lease_contention_has_one_winner_even_with_identical_client_names() {
 }
 
 #[test]
+fn lease_rehost_rejects_stale_break_and_release_by_the_same_actor() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let mut first = host(root, &sessions);
+    let mut old_client = Client::launch_as(client(root, &sessions, true), "agent");
+    let old = acquire(&mut old_client);
+    drop(first.0.stdin.take());
+    assert!(first.0.wait().unwrap().success());
+    assert!(record_in(&sessions).is_none());
+    drop(old_client);
+
+    // A newly attached client can replay a request prepared before the host restarted.
+    let _second = host(root, &sessions);
+    let mut c = Client::launch_as(client(root, &sessions, true), "agent");
+    assert_eq!(lease(&mut c), Value::Null);
+    let fresh = acquire(&mut c);
+    assert_eq!(fresh["holder"], old["holder"]);
+    for op in ["break", "release"] {
+        let refused = c.call(
+            "session_lease",
+            json!({"op":op,"dry_run":false,"lease_id":old["lease_id"]}),
+            false,
+        );
+        assert_eq!(refused["code"], "lease_changed", "{refused}");
+        let current = lease(&mut c);
+        assert_eq!(current["lease_id"], fresh["lease_id"]);
+        assert_eq!(current["mine"], true);
+    }
+    assert_ne!(fresh["lease_id"], old["lease_id"]);
+    assert_lease_audit(
+        &c.call("history_list", json!({}), true),
+        &[("acquire", "stdio:agent", &fresh)],
+    );
+}
+
+#[test]
 fn lease_requires_host_identity_and_canonical_observed_ids() {
     let project = meadowbrook_copy();
     let root = project.path();

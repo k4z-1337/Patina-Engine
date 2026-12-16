@@ -5,7 +5,7 @@ use engine_scene::{UndoStack, actor::STUDIO, tier::Tier};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -13,7 +13,6 @@ const TTL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct LeaseState {
-    generation: u64,
     // None is the person between lends. Standalone commands are refused separately.
     caller: Option<u64>,
     held: Option<Held>,
@@ -39,20 +38,44 @@ impl Held {
     }
 }
 
-impl LeaseState {
-    fn acquire(&mut self, owner: Option<u64>, actor: &str, now: Instant) -> Result<(), Value> {
-        self.generation = self.generation.checked_add(1).ok_or_else(|| {
+// A Studio process can stop and restart sharing many times. Allocate from the
+// same sequence across those hosts and upgrade reopens. A fresh OS nonce on
+// process start keeps an old observed ID from predictably naming a new lease.
+// The external ID stays a canonical decimal u64, never an authentication token.
+fn next_generation() -> Result<u64, Value> {
+    static LAST: Mutex<Option<u64>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let next = if let Some(previous) = *last {
+        previous.checked_add(1).ok_or_else(|| {
             failure(
                 "lease_id_exhausted",
                 "No lease IDs remain",
                 "lease_id",
-                "Restart sharing.",
+                "Restart the hosting application.",
+            )
+        })?
+    } else {
+        let mut bytes = [0; 8];
+        getrandom::getrandom(&mut bytes).map_err(|e| {
+            failure(
+                "lease_unavailable",
+                format!("Could not draw a lease ID: {e}"),
+                "lease_id",
+                "Check the operating system random source and retry.",
             )
         })?;
+        u64::from_le_bytes(bytes)
+    };
+    *last = Some(next);
+    Ok(next)
+}
+
+impl LeaseState {
+    fn acquire(&mut self, owner: Option<u64>, actor: &str, now: Instant) -> Result<(), Value> {
         self.held = Some(Held {
             owner,
             actor: actor.to_owned(),
-            generation: self.generation,
+            generation: next_generation()?,
             since: now,
             until: now + TTL,
             live: Arc::default(),
@@ -93,9 +116,6 @@ struct Command {
 }
 
 impl Session {
-    pub(crate) fn continue_leases(&mut self, old: &Self) {
-        self.lease.generation = old.lease.generation;
-    }
     pub(crate) fn set_connection(&mut self, caller: Option<u64>) {
         self.lease.caller = caller;
         self.expire_lease();
@@ -313,15 +333,13 @@ mod tests {
         let expiry = tick + TTL;
         assert!(state.expire(expiry - Duration::from_nanos(1)).is_none());
         state.renew(a, expiry, expiry);
-        assert_eq!(state.expire(expiry).unwrap().generation, 1);
+        let first = state.expire(expiry).unwrap().generation;
         state.renew(a, expiry, expiry);
         assert!(state.held.is_none());
         state.acquire(b, "stdio:reused", expiry).unwrap();
         state.renew(a, expiry + TTL / 2, expiry + TTL / 2);
         state.renew(b, tick, expiry);
-        assert_eq!(state.expire(expiry + TTL).unwrap().generation, 2);
-        state.generation = u64::MAX;
-        assert!(state.acquire(a, "studio", expiry + TTL).is_err());
+        assert!(state.expire(expiry + TTL).unwrap().generation > first);
         assert!(state.held.is_none());
     }
 }
