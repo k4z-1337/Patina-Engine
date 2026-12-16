@@ -80,6 +80,46 @@ impl LoopDraftError {
     }
 }
 
+/// Move the public entry to a unique sibling before the final ownership check.
+/// A later writer can publish at the original path without losing its file.
+fn remove_claimed_recovery(
+    root: &std::path::Path,
+    relative: &str,
+    verify: impl FnOnce(&str) -> Result<(), DiscardError>,
+) -> Result<(), DiscardError> {
+    use std::fs;
+    let original = root.join(relative);
+    let unavailable = |e| DiscardError::unavailable(relative, "Cannot claim the recovery file", e);
+    let mut claim = tempfile::Builder::new()
+        .prefix(".patina-loop-")
+        .tempfile_in(original.parent().unwrap_or(root))
+        .map_err(unavailable)?
+        .into_temp_path();
+    let claimed = claim
+        .strip_prefix(root)
+        .map_err(|e| DiscardError::unavailable(relative, "Cannot resolve the recovery file", e))?
+        .to_string_lossy()
+        .replace('\\', "/");
+    fs::rename(&original, &claim).map_err(unavailable)?;
+    // From here on the sibling may contain somebody else's work. Neither
+    // unwinding nor a failed restore may remove it through TempPath::drop.
+    claim.disable_cleanup(true);
+    let removed = verify(&claimed).and_then(|()| {
+        fs::remove_file(&claim)
+            .map_err(|e| DiscardError::unavailable(relative, "Cannot remove the recovery file", e))
+    });
+    if let Err(mut error) = removed {
+        if claim.persist_noclobber(&original).is_err() {
+            // If another writer won the name, keep both copies. The reported
+            // path must still identify the bytes we checked.
+            error.path = claimed;
+            error.hint = "Could not restore the recovery copy at its original path. Preserve the reported file and check the original path before retrying.";
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl LoopDrafts {
     pub fn clear(&mut self) {
         self.open.clear();
@@ -370,7 +410,7 @@ impl LoopDraft {
         autosave_path_for(&sidecar)
     }
     fn clear_recovery(&mut self, dry_run: bool) -> Result<(), DiscardError> {
-        use super::super::files::{ReadKind, read_optional_checked};
+        use super::super::files::{ReadError, ReadKind, read_checked, read_optional_checked};
         let Some(owned) = self.recovery_written else {
             return Ok(());
         };
@@ -386,7 +426,7 @@ impl LoopDraft {
         let root = self.root.canonicalize().map_err(|e| {
             DiscardError::unavailable(&relative, "Cannot resolve the project directory", e)
         })?;
-        let copy = read_optional_checked(&root, &relative, limit).map_err(|e| {
+        let read_error = |e: ReadError| {
             let (message, reason) = match e.kind {
                 ReadKind::Missing => ("Recovery directory is missing", "missing_parent"),
                 ReadKind::BadPath => ("Invalid recovery path or file type", "invalid_path"),
@@ -398,25 +438,34 @@ impl LoopDraft {
                 ReadKind::Unreadable => ("Cannot read the recovery file", e.message.as_str()),
             };
             DiscardError::unavailable(&relative, message, reason)
-        })?;
-        if let Some(bytes) = copy {
-            let actual = sha256_bytes(&bytes);
+        };
+        let verify = |bytes: &[u8]| {
+            let actual = sha256_bytes(bytes);
             if actual != owned {
                 let hex = |digest: [u8; 32]| -> String {
                     digest.iter().map(|byte| format!("{byte:02x}")).collect()
                 };
                 return Err(DiscardError {
                     code: "sound_loop_recovery_conflict",
-                    path: relative.into_owned(),
+                    path: relative.to_string(),
                     message: "Loop recovery copy changed on disk",
                     expected: hex(owned),
                     actual: hex(actual),
                     hint: "Preserve the replacement by moving it aside, then retry discard.",
                 });
             }
+            Ok(())
+        };
+        if let Some(bytes) = read_optional_checked(&root, &relative, limit).map_err(read_error)? {
+            verify(&bytes)?;
+            drop(bytes);
             if !dry_run {
-                std::fs::remove_file(root.join(&path)).map_err(|e| {
-                    DiscardError::unavailable(&relative, "Cannot remove the recovery file", e)
+                #[cfg(test)]
+                if let Some(mut writer) = tests::AFTER_RECOVERY_CHECK.take() {
+                    writer.write_recovery().unwrap();
+                }
+                remove_claimed_recovery(&root, &relative, |claimed| {
+                    verify(&read_checked(&root, claimed, limit).map_err(read_error)?)
                 })?;
             }
         }
@@ -552,6 +601,101 @@ impl LoopDraft {
 mod tests {
     use super::{LoopDraft, LoopDrafts};
     use std::path::Path;
+
+    std::thread_local! {
+        pub(super) static AFTER_RECOVERY_CHECK: std::cell::Cell<Option<LoopDraft>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn discard_preserves_a_replacement_published_after_the_digest_check() {
+        use engine_core::digest::sha256_hex;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sound = "bell.wav";
+        let make = || LoopDraft::new([0, 8], 8, None, dir.path(), sound);
+        let mut drafts = LoopDrafts::default();
+        let (draft, _) = drafts.open(sound, make);
+        draft.set([1, 6]).unwrap();
+        draft.write_recovery().unwrap();
+        let revision = draft.revision();
+        let relative = "bell.wav.meta.json.autosave.json";
+        let copy = dir.path().join(relative);
+        let owned = fs::read(&copy).unwrap();
+
+        // Publish through the real atomic writer after preflight, without racing a timer.
+        let mut writer = make();
+        writer.set([2, 7]).unwrap();
+        AFTER_RECOVERY_CHECK.set(Some(writer));
+        assert!(drafts.discard(sound, true).unwrap());
+        assert_eq!(fs::read(&copy).unwrap(), owned);
+        let result = drafts.discard(sound, false);
+        assert!(
+            copy.exists(),
+            "discard removed the other writer's recovery: {result:?}"
+        );
+        let error = result.unwrap_err();
+        let replacement = fs::read(&copy).unwrap();
+        assert_eq!(
+            replacement,
+            br#"{"loop_start_samples":2,"loop_end_samples":7}"#
+        );
+        assert_eq!(error.code, "sound_loop_recovery_conflict");
+        assert_eq!(error.path, relative);
+        assert_eq!(error.expected, sha256_hex(&owned));
+        assert_eq!(error.actual, sha256_hex(&replacement));
+        assert_eq!(drafts.discard_count(), 0);
+        assert_eq!(drafts[sound].revision(), revision);
+        assert_eq!(drafts[sound].range(), [1, 6]);
+        assert_eq!(drafts[sound].history(), (1, 0));
+        assert!(drafts[sound].recovered());
+
+        fs::rename(&copy, dir.path().join("preserved")).unwrap();
+        fs::write(&copy, owned).unwrap();
+        assert!(drafts.discard(sound, false).unwrap());
+        assert!(!copy.exists());
+        let (reopened, _) = drafts.open(sound, make);
+        reopened.undo().unwrap();
+        assert_eq!(reopened.range(), [1, 6]);
+    }
+
+    #[test]
+    fn neither_removal_nor_restoration_overwrites_a_later_publication() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sounds = root.join("sounds");
+        fs::create_dir(&sounds).unwrap();
+        let relative = "sounds/bell.wav.meta.json.autosave.json";
+        let copy = root.join(relative);
+        for owned in [true, false] {
+            fs::write(&copy, b"claimed").unwrap();
+            let result = super::remove_claimed_recovery(&root, relative, |claimed| {
+                assert_eq!(fs::read(root.join(claimed)).unwrap(), b"claimed");
+                fs::write(&copy, b"later").unwrap();
+                if owned {
+                    Ok(())
+                } else {
+                    Err(super::DiscardError::unavailable(
+                        relative,
+                        "Cannot verify copy",
+                        "changed",
+                    ))
+                }
+            });
+            assert_eq!(fs::read(&copy).unwrap(), b"later");
+            if owned {
+                result.unwrap();
+                assert_eq!(fs::read_dir(&sounds).unwrap().count(), 1);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, "sound_loop_recovery_unavailable");
+                assert!(error.path.starts_with("sounds/.patina-loop-"));
+                assert_eq!(fs::read(root.join(&error.path)).unwrap(), b"claimed");
+                assert!(error.to_string().contains(&error.path));
+            }
+        }
+    }
 
     fn discard_range(drafts: &mut LoopDrafts, root: &Path, sound: &str) {
         let (draft, _) = drafts.open(sound, || LoopDraft::new([0, 8], 8, None, root, sound));
