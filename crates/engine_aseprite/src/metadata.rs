@@ -37,6 +37,11 @@ pub enum Property {
     Map(BTreeMap<String, Property>),
     Uuid([u8; 16]),
 }
+/// Decoded-memory charge per property entry: a fixed policy cost, never `size_of`, so user
+/// data is accepted or refused identically on 32- and 64-bit targets. It covers the
+/// in-memory entry on every target this builds for.
+const PROPERTY_ENTRY_COST: usize = 56;
+const _: () = assert!(std::mem::size_of::<(String, Property)>() <= PROPERTY_ENTRY_COST);
 pub(crate) fn read_user(r: &mut Reader<'_>, budget: &mut Budget) -> Result<UserData> {
     let flags = r.u32()?;
     let text = if flags & 1 != 0 {
@@ -75,7 +80,8 @@ fn count(r: &mut Reader<'_>, budget: &mut Budget) -> Result<usize> {
     if n > 65_536 {
         return Err(Error::new("too many user properties"));
     }
-    budget.charge(n * std::mem::size_of::<(String, Property)>())?;
+    // At most 65,536 entries, so the product cannot overflow.
+    budget.charge(n * PROPERTY_ENTRY_COST)?;
     Ok(n)
 }
 fn map(r: &mut Reader<'_>, budget: &mut Budget, depth: u16) -> Result<BTreeMap<String, Property>> {

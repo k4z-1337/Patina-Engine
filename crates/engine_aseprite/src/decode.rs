@@ -5,6 +5,14 @@ const MAX_FILE: usize = 64 << 20;
 const MAX_DECODED: usize = 128 << 20;
 const MAX_CHUNKS: usize = 65_536;
 const MAX_ENTRIES: usize = 65_536;
+/// Decoded-memory charge per palette entry: a fixed policy cost, never `size_of`, so a
+/// document is accepted or refused identically on 32- and 64-bit targets. It covers the
+/// in-memory entry on every target this builds for.
+const PALETTE_ENTRY_COST: usize = 24;
+const _: () = assert!(std::mem::size_of::<PaletteEntry>() <= PALETTE_ENTRY_COST);
+/// Decoded-memory charge per slice key, fixed for the same reason.
+const SLICE_KEY_COST: usize = 52;
+const _: () = assert!(std::mem::size_of::<SliceKey>() <= SLICE_KEY_COST);
 
 pub(crate) struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
@@ -428,7 +436,7 @@ fn parse_chunk(
             if n as usize > MAX_ENTRIES {
                 return Err(Error::new("too many slice keys"));
             }
-            budget.charge(size(&[n as usize, std::mem::size_of::<SliceKey>()])?)?;
+            budget.charge(size(&[n as usize, SLICE_KEY_COST])?)?;
             for _ in 0..n {
                 let frame = r.u32()?;
                 if frame >= u32::from(frame_count)
@@ -563,7 +571,7 @@ fn read_palette(
         name: None,
     };
     if Arc::strong_count(pal) > 1 {
-        budget.charge(size(&[pal.len(), std::mem::size_of::<PaletteEntry>()])?)?;
+        budget.charge(size(&[pal.len(), PALETTE_ENTRY_COST])?)?;
     }
     let entries = Arc::make_mut(pal);
     if kind == 0x2019 {
@@ -575,10 +583,7 @@ fn read_palette(
         }
         r.take(8)?;
         if n > entries.len() {
-            budget.charge(size(&[
-                n - entries.len(),
-                std::mem::size_of::<PaletteEntry>(),
-            ])?)?
+            budget.charge(size(&[n - entries.len(), PALETTE_ENTRY_COST])?)?
         }
         entries.resize(n, default);
         for entry in &mut entries[first..=last] {
