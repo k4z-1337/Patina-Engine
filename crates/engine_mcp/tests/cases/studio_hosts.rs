@@ -484,8 +484,24 @@ fn a_backlog_of_agent_requests_drains_over_several_frames() {
         .unwrap();
     let mut cmd = command(&root, &relative, true);
     cmd.env(SESSION_DIR_ENV, &sessions);
-    let mut c = pump_while(&mut studio, || Client::launch(cmd));
-    while studio.pump_shared_session().is_some_and(|r| r.answered > 0) {}
+    // An empty pump cannot tell us whether notifications/initialized is still
+    // in transit. A reply on the same stream proves Studio processed it.
+    let launch = thread::spawn(move || {
+        let mut c = Client::launch(cmd);
+        assert_eq!(c.rpc("ping", json!({}))["result"], json!({}));
+        c
+    });
+    let startup = std::time::Instant::now();
+    while !launch.is_finished() || studio.shared_session_has_more() {
+        assert!(
+            startup.elapsed() < Duration::from_secs(20),
+            "startup ping or drain stalled, wakes={}",
+            wakes.load(Ordering::SeqCst),
+        );
+        studio.pump_shared_session().unwrap();
+        thread::sleep(Duration::from_millis(1));
+    }
+    let mut c = launch.join().unwrap();
     wakes.store(0, Ordering::SeqCst);
 
     const SENT: u32 = 100;
@@ -495,12 +511,17 @@ fn a_backlog_of_agent_requests_drains_over_several_frames() {
         c.send(&json!({"jsonrpc": "2.0", "id": c.id, "method": "ping"}));
     }
     // Read the answers as they come, so the agent's pipe never fills.
+    let replies = Arc::new(AtomicU32::new(0));
+    let read = Arc::clone(&replies);
     let reader = thread::spawn(move || {
         let ids: Vec<Value> = (0..SENT)
             .map(|_| {
                 let mut line = String::new();
                 std::io::BufRead::read_line(&mut c.output, &mut line).unwrap();
-                serde_json::from_str::<Value>(&line).unwrap()["id"].clone()
+                let reply: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(reply["result"], json!({}), "{reply}");
+                read.fetch_add(1, Ordering::SeqCst);
+                reply["id"].clone()
             })
             .collect();
         (c, ids)
@@ -510,31 +531,46 @@ fn a_backlog_of_agent_requests_drains_over_several_frames() {
         assert!(waited.elapsed() < Duration::from_secs(10), "no wake");
         thread::sleep(Duration::from_millis(1));
     }
-    // Let the whole burst arrive before Studio's next frame.
+    // Let the burst fill the client's in-flight share before the first frame.
     thread::sleep(Duration::from_millis(300));
     assert_eq!(wakes.load(Ordering::SeqCst), 1, "one wake for the burst");
 
+    // PumpReport counts notifications too. Only the reader can tell when
+    // every ping has a reply. Joining sooner can strand the final request.
     let mut pumps = Vec::new();
-    let mut answered = 0;
-    while answered < SENT {
-        assert!(waited.elapsed() < Duration::from_secs(20), "{pumps:?}");
+    let mut frames = 0;
+    while !reader.is_finished() {
+        assert!(
+            waited.elapsed() < Duration::from_secs(20),
+            "frames={frames}, replies={}/{SENT}, wakes={}, nonempty pumps={pumps:?}",
+            replies.load(Ordering::SeqCst),
+            wakes.load(Ordering::SeqCst),
+        );
         let report = studio.pump_shared_session().unwrap();
-        answered += report.answered;
+        if report.answered == 0 {
+            thread::yield_now();
+            continue;
+        }
+        frames += report.answered;
         pumps.push((
             report.answered,
             report.more,
             studio.shared_session_has_more(),
         ));
     }
+    let (_c, ids) = reader.join().unwrap();
+    assert_eq!(frames, SENT, "only the pings: {pumps:?}");
     assert!(
         pumps.iter().all(|(n, ..)| *n <= 32),
         "a frame's share: {pumps:?}"
     );
     assert!(pumps.len() >= 4, "several frames: {pumps:?}");
-    assert_eq!(pumps[0], (32, true, true), "more is waiting: {pumps:?}");
-    // Requests past a client's in-flight share reach Studio as answers are written, and wake it
-    // again only if it had found nothing waiting; the window pumps again while more is waiting.
-    let (_c, ids) = reader.join().unwrap();
+    // The first pump can hit its time budget before its request limit.
+    assert!(pumps[0].1 && pumps[0].2, "initial backlog: {pumps:?}");
+    assert!(
+        pumps.contains(&(32, true, true)),
+        "more is waiting: {pumps:?}"
+    );
     let expected: Vec<Value> = (first..first + SENT).map(Value::from).collect();
     assert_eq!(ids, expected, "every request answered, in order");
 }

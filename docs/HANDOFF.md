@@ -10631,3 +10631,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-studio-hosts-hang` (from `f9c226d`)
+
+The Studio backlog test could stop pumping before its last ping. An empty queue at startup did not mean that `notifications/initialized` had arrived. Studio counts that notification as a processed frame, but it has no reply. Under four-core contention the old loop stopped at 100 frames with 99 replies and joined a reader that needed Studio to handle one more request. A diagnostic pump delivered the missing reply and completed all 100 IDs in order.
+
+The test waits for a ping on the same stream before resetting the wake counter. It keeps pumping until the reader finishes, with deadlines and progress diagnostics. It checks 100 successful replies in order, one initial wake, several frames, the 32-request limit and both backlog flags. The first pump can reach its four-millisecond budget early, so the test requires a full pump during the burst. No host, protocol or scheduling behavior changed.
+
+Linux verification passed 840 exact runs in 12 parallel processes on four CPUs, 15 alone, the 554-test MCP suite, formatting and strict all-target MCP Clippy. The backlog passed all three additional four-core stdio runs. Two passed all 528 tests. One passed 527 and missed the separate loop-points console message at `studio_session.rs:1480`. No hosted or other-platform rerun.
