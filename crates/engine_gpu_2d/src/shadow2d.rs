@@ -475,7 +475,7 @@ pub struct CasterShadow2d {
 
 #[allow(clippy::too_many_arguments)]
 fn build_caster_shadow_common_2d(
-    pos_px: [f32; 2],
+    pos_px: [f64; 2],
     size_px: [f32; 2],
     uv_rect: [f32; 4],
     tint_alpha: f32,
@@ -552,7 +552,9 @@ fn build_caster_shadow_common_2d(
     let sx = f64::from(size_px[0]) / rect_w_f64;
     let sy = f64::from(size_px[1]) / rect_h_f64;
     // Shadows deliberately ignore `sway_shear_x`: use unswayed `pos_px`.
-    let inst_origin = [snap(f64::from(pos_px[0])), snap(f64::from(pos_px[1]))];
+    // Keep the camera-relative delta in f64 until the art grid is chosen.
+    // Narrowing first can round a position just below a half-texel up to the tie.
+    let inst_origin = pos_px.map(snap);
     let (bx0_f64, bx1_f64) = (f64::from(bx0_u), f64::from(bx1_u));
     let (c0, c1) = if flip_x {
         (rect_w_f64 - bx1_f64, rect_w_f64 - bx0_f64)
@@ -683,7 +685,7 @@ pub fn build_caster_shadow_2d(
 ) -> CasterShadow2d {
     let s = &caster.sprite;
     build_caster_shadow_common_2d(
-        s.pos_px,
+        s.pos_px.map(f64::from),
         s.size_px,
         s.uv_rect,
         s.tint[3],
@@ -709,7 +711,7 @@ pub fn build_indexed_caster_shadow_2d(
 ) -> CasterShadow2d {
     let s = &caster.sprite;
     build_caster_shadow_common_2d(
-        s.pos_px,
+        s.pos_px.map(f64::from),
         s.size_px,
         s.uv_rect,
         s.tint[3],
@@ -2547,11 +2549,9 @@ fn prepare_caster_shadow_anchored_2d(
     if !rel_x.is_finite() || !rel_y.is_finite() || rel_x.abs() > 1.0e8 || rel_y.abs() > 1.0e8 {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let pos_anchor = [rel_x as f32, rel_y as f32];
     let palette_row = caster.indexed_palette.map_or(0, |(_, _, r)| r);
     Some(build_caster_shadow_common_2d(
-        pos_anchor,
+        [rel_x, rel_y],
         caster.size_px,
         caster.uv_rect,
         caster.tint_alpha,

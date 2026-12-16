@@ -10425,4 +10425,8 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 
 ## Codex branch · codex-shadow2d-rebase
 
-Investigating 100 km shadow precision from e46ddb4. Checking geometry and camera packing before shader arithmetic, using translated masks to separate input precision from rasterization.
+Unmerged from e46ddb4. The standalone shadow pass and its CPU reference now keep the camera-relative position in f64 until art-grid snapping. A position just below a half-texel used to round up early and shift the mask one pixel. The four integrated quad shaders already receive anchored positions and a fractional camera. Their shader code, public types and file formats are unchanged.
+
+Linux Mesa Vulkan and GL each passed all 290 engine_gpu_2d tests. At ±100,000,000 px with exactly representable inputs, contact, bounded and binding-array RGBA, and indexed masks and resolved frames matched the origin byte for byte. Chromium selected BrowserWebGpu and Gl. The look_shadow_2d and oblique_2d example images matched before and after on both backends. Metal remains unverified.
+
+The public absolute-coordinate CPU builder still stores f32 quad origins. At 100,000,000 px ten contact rows can collapse to two distinct coordinates. A 70 px camera centered there also loses three pixels when its absolute origin is packed into f32. Addressing those boundaries needs a separate camera and input design.
