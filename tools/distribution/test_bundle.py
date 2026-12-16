@@ -161,6 +161,37 @@ class ReleaseTests(unittest.TestCase):
                 ("missing.md", "photo.png", "../../outside.md", "../other.md#missing", "missing-ref.md")
             ])
 
+    def test_notices_cover_native_and_web_players_exactly_once(self):
+        # The version job runs before Cargo downloads the locked sources.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dest = root / "third-party"
+            web = {"console_error_panic_hook", "console_log", "js-sys", "wasm-bindgen", "web-sys"}
+            host = {"native-only"}
+            shared = {"both"}
+            for name in host | web | shared:
+                (root / name).mkdir()
+                (root / name / "LICENSE").write_text(name)
+
+            def metadata(args, **kwargs):
+                if args[0] == "rustc":
+                    return "host: x86_64-unknown-linux-gnu\n"
+                self.assertIn("--locked", args)
+                target = args[args.index("--filter-platform") + 1]
+                names = web if target == "wasm32-unknown-unknown" else host
+                return json.dumps({"packages": [
+                    {"id": name + "@1", "source": "registry", "name": name, "version": "1",
+                     "manifest_path": str(root / name / "Cargo.toml"), "license": "MIT",
+                     "repository": None} for name in sorted(names | shared)
+                ]})
+
+            with patch("bundle.subprocess.check_output", side_effect=metadata):
+                bundle.copy_notices(dest)
+            entries = json.loads((dest / "crates.json").read_text())
+            self.assertCountEqual([p["crate"] for p in entries], [n + "-1" for n in host | web | shared])
+            for name in host | web | shared:
+                self.assertEqual(name, (dest / (name + "-1") / "LICENSE").read_text())
+
     def test_windows_zip_keeps_pre_1980_dependency_notices(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
