@@ -173,7 +173,21 @@ mod native {
         let mut last_tick = net(&app).client.latest_server_tick;
         let mut previous = positions(&app);
         let mut stable = 0;
+        let mut marker = 0_u16;
         loop {
+            // Positions stop changing. Give each subsequent snapshot a distinct
+            // game-defined marker in both avatars' existing replicated flags.
+            // The browser reads these from its ECS independently of the tick label.
+            marker = marker.checked_add(1).ok_or("listen marker exhausted")?;
+            app.resources
+                .get_mut::<ListenServer>()
+                .unwrap()
+                .host
+                .edit_sim(|sim| {
+                    for id in [local, browser] {
+                        sim.replication_mut().entity_mut(id).unwrap().flags = marker;
+                    }
+                });
             advance(&mut app)?;
             if server(&app).peer_count() != 2 || !net(&app).is_connected() {
                 return Err("a player left before the worlds settled".into());
@@ -200,8 +214,12 @@ mod native {
                 stable += 1;
                 // Continue witnessing fresh ticks while the browser samples its world.
                 if stable >= 10 {
+                    for rep in app.world.query::<&Replicated>().iter() {
+                        assert_eq!(rep.flags, marker, "stale host ECS snapshot");
+                    }
                     emit(json!({
                         "event": "settled", "peers": u32::try_from(server(&app).peer_count())?,
+                        "marker": marker,
                         "start": start, "server": truth, "host": seen,
                         "snapshots": net(&app).remote().unwrap().snapshots_applied.to_string(),
                         "serverTick": server(&app).tick.to_string(),

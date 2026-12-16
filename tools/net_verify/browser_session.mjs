@@ -26,6 +26,7 @@ import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
 import {createRequire} from 'node:module';
+import {checkListenSamples} from './listen_samples.mjs';
 
 const require = createRequire(import.meta.url);
 const pwRoot = process.env.PATINA_PLAYWRIGHT_ROOT || path.resolve('target/proxy-browser');
@@ -200,13 +201,17 @@ async function playListen({webtransport_url, cert_sha256, session}) {
             if (moves === 20 && state.connected && globalThis.settledTick &&
                 BigInt(state.serverTick) > BigInt(samples.at(-1)?.serverTick ?? globalThis.settledTick)) {
                 samples.push(state);
-                if (samples.length === 10) return {start, samples};
+                if (samples.length === 10) {
+                    // Keep the connection alive until Node has read the matching host ticks.
+                    globalThis.listenProbe = probe;
+                    return {start, samples};
+                }
             }
             await new Promise(resolve => setTimeout(resolve, 16));
         }
         throw Error('Listen session did not settle: ' + JSON.stringify(state));
     } finally {
-        probe.free();
+        if (!globalThis.listenProbe) probe.free();
     }
 }
 
@@ -234,35 +239,15 @@ async function checkListen(page) {
                 return report;
             }),
         ]);
-        const remote = samples.at(-1);
-        assert.equal(end.peers, 2);
-        assert.notEqual(ready.entity, remote.entity);
-        assert.deepEqual(start, end.start);
-        assert.deepEqual(end.host, end.server);
-        assert.equal(Object.keys(end.server).length, 2);
-        for (const [id, axis] of [[ready.entity, 0], [remote.entity, 1]]) {
-            assert.ok(Number.isInteger(id) && id > 0);
-            assert.ok(end.server[id][axis] > end.start[id][axis], 'avatar did not move');
-            assert.equal(end.server[id][1 - axis], end.start[id][1 - axis]);
-        }
-        let witness = end;
-        for (const state of samples) {
-            while (BigInt(witness.serverTick) < BigInt(state.serverTick)) witness = await next('settled');
-            assert.equal(witness.serverTick, state.serverTick);
-            assert.equal(witness.hostTick, state.serverTick);
-            assert.deepEqual(witness.server, end.server);
-            assert.deepEqual(witness.host, witness.server);
-            assert.equal(state.player, '202');
-            assert.equal(state.entity, remote.entity);
-            assert.equal(state.security, 'encrypted_authenticated');
-            assert.deepEqual(state.world, end.server);
-        }
+        const remote = await checkListenSamples(ready, {start, samples}, end, () => next('settled'));
         assert.equal(child.exitCode, null, 'host exited before verification');
+        assert.equal(child.signalCode, null, 'host was terminated before verification');
         return {hostPlayer: ready.player, hostEntity: ready.entity, ...end, remote,
             matchingServerTicks: samples.map(sample => sample.serverTick)};
     } finally {
         child.kill();
         await closed;
+        if (!page.isClosed()) await page.evaluate(() => globalThis.listenProbe?.free());
     }
 }
 

@@ -786,8 +786,11 @@ Measured with full validation, bounds checking, replay windows, and rate limits 
     connection. The browser uses `NetReplicationPlugin::remote_client` without a fallback.
   - The host moves right and the browser player moves down. The test compares both avatars’
     starting positions and requires both ECS worlds to match the authoritative positions on
-    ten distinct matching server ticks after movement stops. Each browser gets a fresh
-    listener, certificate and origin allowlist.
+    ten distinct, advancing server ticks after movement stops. Each player must arrive
+    exactly, at (60, 0) and (24, 60), so a lost move fails. While settling, the host stamps a
+    fresh marker into both avatars’ replicated flags on each step, and each browser sample
+    must carry the marker the host reported for its tick, so a stale snapshot fails even at
+    rest. Each browser gets a fresh listener, certificate and origin allowlist.
   - Build `net_probe` and run `wasm-bindgen` as in the browser transport check below. With
     Chromium and Firefox installed for the repository’s Playwright version, run
     `cargo build --locked -p engine_net --features quic --example net_listen` then
