@@ -148,6 +148,8 @@ All notable changes to the engine repository are documented in this file.
 ### Distribution
 
 - Tagged releases build one native Studio download per OS. Each bundle includes the SDK, tools, editable project, replay, quickstart and SHA-256 checksum.
+- Downloads keep only Studio and the documents at the top level. `patina-mcp`, `patina-save`, `patina-debug-capture`, `patina-proxy-fit` and `patina-build` move to `tools/`, and the playable Overworld game to `examples/`. On macOS the capture helper is signed inside the Studio app, and `tools/patina-debug-capture` links to it. `tools/patina-build` finds the bundled SDK from any working directory and reports a missing SDK instead of building another workspace.
+- Third-party notices also cover the crates that only the Wasm players use, from locked host and Wasm metadata deduplicated by package ID.
 
 ### Authoring
 

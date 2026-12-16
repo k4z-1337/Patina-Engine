@@ -107,6 +107,13 @@ class ReleaseTests(unittest.TestCase):
         batches = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", guide, re.S)]
         self.assertIn([bundle.STARTER_PREVIEW], batches)
 
+    def test_quickstart_uses_installed_tool_paths(self):
+        guide = (bundle.HERE / "QUICKSTART.md").read_text(encoding="utf-8")
+        for name in ("patina-build", "patina-mcp", "patina-proxy-fit", "patina-save", "patina-debug-capture"):
+            self.assertIn("tools/" + name, guide)
+            self.assertNotIn("./" + name, guide)
+        self.assertIn("examples/overworld", guide)
+
     def test_sdk_includes_starter_files_used_by_workspace_tests(self):
         with tempfile.TemporaryDirectory() as temporary:
             sdk = Path(temporary) / "sdk"
@@ -161,6 +168,44 @@ class ReleaseTests(unittest.TestCase):
                 ("missing.md", "photo.png", "../../outside.md", "../other.md#missing", "missing-ref.md")
             ])
 
+    def test_notices_cover_native_and_web_players_exactly_once(self):
+        # The version job runs before Cargo downloads the locked sources.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dest = root / "third-party"
+            web = {"console_error_panic_hook", "console_log", "js-sys", "wasm-bindgen", "web-sys"}
+            host = {"native-only"}
+            shared = {"both"}
+            for name in host | web | shared:
+                (root / name).mkdir()
+                (root / name / "LICENSE").write_text(name)
+
+            targets = []
+
+            def metadata(args, **kwargs):
+                if args[0] == "rustc":
+                    return "host: aarch64-apple-darwin\n"
+                self.assertIn("--locked", args)
+                features = args[args.index("--features") + 1].split(",")
+                for feature in ("engine/scene", "engine/dynamic-physics", "engine/destruction-2d"):
+                    self.assertIn(feature, features)
+                target = args[args.index("--filter-platform") + 1]
+                targets.append(target)
+                names = web if target == "wasm32-unknown-unknown" else host
+                return json.dumps({"packages": [
+                    {"id": name + "@1", "source": "registry", "name": name, "version": "1",
+                     "manifest_path": str(root / name / "Cargo.toml"), "license": "MIT",
+                     "repository": None} for name in sorted(names | shared)
+                ]})
+
+            with patch("bundle.subprocess.check_output", side_effect=metadata):
+                bundle.copy_notices(dest)
+            self.assertCountEqual(targets, ["aarch64-apple-darwin", "wasm32-unknown-unknown"])
+            entries = json.loads((dest / "crates.json").read_text())
+            self.assertCountEqual([p["crate"] for p in entries], [n + "-1" for n in host | web | shared])
+            for name in host | web | shared:
+                self.assertEqual(name, (dest / (name + "-1") / "LICENSE").read_text())
+
     def test_windows_zip_keeps_pre_1980_dependency_notices(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -182,7 +227,8 @@ class ReleaseTests(unittest.TestCase):
             tag = "v1.2.3-preview.1"
             downloads = work / "downloads"
             suffix = ".exe" if os.name == "nt" else ""
-            for source in bundle.TOOLS:
+            for source in ("patina-studio", "patina-mcp", "patina-save", "patina-debug-capture",
+                           "patina-proxy-fit", "xtask", "examples/overworld"):
                 file = binaries / (source + suffix)
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(source)
@@ -217,7 +263,9 @@ class ReleaseTests(unittest.TestCase):
                     "templates/Meadowbrook/scenes/meadowbrook.scene.json",
                     "templates/Meadowbrook/patina.project.json",
                     "examples/starter-replay/session_journal.jsonl",
-                    *(name + suffix for name in bundle.TOOLS.values()),
+                    "patina-studio" + suffix, "examples/overworld" + suffix,
+                    *("tools/" + name + suffix for name in ("patina-mcp", "patina-save",
+                        "patina-debug-capture", "patina-proxy-fit", "patina-build")),
                     *("player/" + name for name in bundle.PLAYER_FILES),
                     "player/patina-player" + suffix,
                     *("player-dynamics/" + name for name in bundle.DYNAMICS_PLAYER_FILES),
@@ -226,6 +274,13 @@ class ReleaseTests(unittest.TestCase):
                     "player/patina-player-destruction" + suffix,
                 }
                 self.assertTrue({f"{bundle.package_name(tag)}/{name}" for name in required} <= members)
+                # The signing operation is mocked in this fixture, so there is no .app here.
+                roots = {Path(name).parts[1] for name in members if len(Path(name).parts) > 1}
+                self.assertEqual(roots, {
+                    "patina-studio" + suffix, "README.md", "VERSION", "LICENSE-MIT", "LICENSE-APACHE",
+                    "sdk", "tools", "templates", "examples", "third-party",
+                    "player", "player-dynamics", "player-destruction",
+                })
                 (binaries / ("xtask" + suffix)).unlink()
                 with self.assertRaises(FileNotFoundError):
                     bundle.build(tag, binaries, downloads)
@@ -235,19 +290,34 @@ class ReleaseTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX app symlinks")
     def test_macos_launcher_keeps_studio_and_video_helper_together(self):
         with tempfile.TemporaryDirectory() as temporary:
-            stage = Path(temporary)
-            for name in ("patina-studio", "patina-debug-capture"):
-                (stage / name).write_text(name)
+            stage = Path(temporary).resolve()
+            (stage / "tools").mkdir()
+            (stage / "patina-studio").write_text("studio")
+            helper = stage / "tools/patina-debug-capture"
+            helper.write_text("capture")
             with patch("bundle.subprocess.run") as codesign:
                 bundle.assemble_macos_app(stage, "v1.2.3-preview.1")
             contents = stage / "Patina Studio.app" / "Contents"
             info = plistlib.loads((contents / "Info.plist").read_bytes())
             self.assertEqual("1.2.3", info["CFBundleShortVersionString"])
             self.assertEqual("patina-studio", info["CFBundleExecutable"])
-            for name in ("patina-studio", "patina-debug-capture"):
-                self.assertEqual((stage / name).resolve(), contents / "MacOS" / name)
+            self.assertEqual({p.name for p in stage.iterdir()}, {"Patina Studio.app", "patina-studio", "tools"})
+            for link in (stage / "patina-studio", helper):
+                self.assertFalse(link.readlink().is_absolute())
+                self.assertEqual(link.resolve(), contents / "MacOS" / link.name)
+            self.assertEqual(codesign.call_args_list[0].args[0][-1], contents / "MacOS/patina-debug-capture")
+            self.assertEqual(codesign.call_args_list[1].args[0][-1], stage / "Patina Studio.app")
             self.assertEqual("codesign", codesign.call_args.args[0][0])
             self.assertIn("--verify", codesign.call_args.args[0])
+            # The tools/ link climbs one level. Exercise the same extraction policy
+            # as the downloaded tarball after moving the app to a different root.
+            with tempfile.TemporaryDirectory() as output:
+                archive = bundle.archive_payload(stage, Path(output), windows=False)
+                with tarfile.open(archive) as source:
+                    source.extractall(output, filter="data")
+                moved = Path(output) / stage.name
+                self.assertEqual((moved / "tools/patina-debug-capture").read_text(), "capture")
+                self.assertEqual((moved / "patina-studio").read_text(), "studio")
 
 
 if __name__ == "__main__":

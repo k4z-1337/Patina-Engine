@@ -18,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-/// Override the sibling patina-debug-capture executable when installing DebugPinsPlugin.
+/// Override the patina-debug-capture executable when installing DebugPinsPlugin.
 #[derive(Clone, Debug)]
 pub struct RollingCaptureConfig {
     pub helper: PathBuf,
@@ -330,6 +330,30 @@ impl Tap {
         self.submitted.push_back(index);
     }
 }
+
+fn capture_helper(dir: &Path) -> Option<PathBuf> {
+    let name = format!("patina-debug-capture{}", std::env::consts::EXE_SUFFIX);
+    // A macOS app keeps its signed worker beside the executable, as do Cargo builds.
+    [dir.join(&name), dir.join("tools").join(&name)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+#[test]
+fn capture_lookup_checks_the_bundle_and_prefers_the_in_app_worker() {
+    let root = std::env::temp_dir().join(super::generate_comment_id(0));
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("tools")).unwrap();
+    let name = format!("patina-debug-capture{}", std::env::consts::EXE_SUFFIX);
+    let worker = root.join("tools").join(&name);
+    assert_eq!(capture_helper(&root), None);
+    fs::write(&worker, []).unwrap();
+    assert_eq!(capture_helper(&root), Some(worker));
+    fs::write(root.join(&name), []).unwrap();
+    assert_eq!(capture_helper(&root), Some(root.join(name)));
+    fs::remove_dir_all(root).unwrap();
+}
+
 pub(super) fn install(app: &mut App, cfg: &DebugPinsConfig) {
     let helper = app
         .resources
@@ -337,11 +361,7 @@ pub(super) fn install(app: &mut App, cfg: &DebugPinsConfig) {
         .map(|c| c.helper.clone())
         .or_else(|| {
             let exe = std::env::current_exe().ok()?;
-            let file = exe.with_file_name(format!(
-                "patina-debug-capture{}",
-                std::env::consts::EXE_SUFFIX
-            ));
-            file.is_file().then_some(file)
+            capture_helper(exe.parent()?)
         });
     let Some(helper) = helper else {
         return;
