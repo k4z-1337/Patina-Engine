@@ -126,20 +126,19 @@ jobs:
           fi
           python tools/distribution/bundle.py verify --tag "$RELEASE_TAG" --archives downloaded --scratch "$RUNNER_TEMP" "${args[@]}"
 
-  publish:
+  draft:
     needs: [version, package]
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && !github.event.forced
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     concurrency:
       group: patina-release-${{ github.ref }}
       cancel-in-progress: false
-    env:
-      GH_TOKEN: ${{ github.token }}
-      RELEASE_TAG: ${{ needs.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -147,23 +146,8 @@ jobs:
         with:
           pattern: patina-*
           path: bundles
-          merge-multiple: true
-      - name: Publish the verified archives together
-        run: |
-          PYTHONDONTWRITEBYTECODE=1 python tools/distribution/bundle.py notes --tag "$RELEASE_TAG" > release-notes.md
-          version="${RELEASE_TAG#v}"
-          assets=()
-          for pair in linux-x86_64.tar.gz windows-x86_64.zip macos-aarch64.tar.gz; do
-            archive="patina-$version-$pair"
-            (cd bundles && sha256sum -c "$archive.sha256")
-            assets+=("bundles/$archive" "bundles/$archive.sha256")
-          done
-          flags=()
-          if [[ "$version" == *-* ]]; then flags+=(--prerelease); fi
-          if gh release view "$RELEASE_TAG" --json isDraft > existing.json 2>/dev/null; then
-            jq -e '.isDraft' existing.json >/dev/null || { echo 'Release already published'; exit 1; }
-          else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Patina $version" --notes-file release-notes.md "${flags[@]}"
-          fi
-          gh release upload "$RELEASE_TAG" --clobber "${assets[@]}"
-          gh release edit "$RELEASE_TAG" --draft=false "${flags[@]}"
+          merge-multiple: false
+      - name: Prepare and verify the draft for manual review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/distribution/release_guard.py --tag "$GITHUB_REF_NAME" --artifacts bundles
