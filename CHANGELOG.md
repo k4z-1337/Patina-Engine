@@ -35,6 +35,7 @@ All notable changes to the engine repository are documented in this file.
 
 - `project_file_edit` gains `op: "open"` (`document.open`). A writer switches the session to another saved map in the same project after saving the outgoing map, stopping Play, finishing gestures and releasing any lease. Readers can preview. In a shared session the writer must be the only attached agent. Opening the previous map returns to its history; a headless host keeps one return history and refuses a third map. Requests queued before a switch fail with `document_changed`.
 - Studio's Undo History offers **Share this map instead** for the map being viewed, through the same command, once no agent is attached.
+- A preview of another map lists the state a switch clears in `would_reset`; the switch reports `reset` and the destination history's `origin`. Old playtest and AI run IDs stay retired after a switch, and each headless history keeps its own origin. Even a reader's preview of another map needs to be the only attached agent.
 
 ### Shared map leases
 
@@ -152,6 +153,7 @@ All notable changes to the engine repository are documented in this file.
 - A version tag push now stops at a draft release. The workflow refuses a tag that matches a published release, refuses unexpected assets and verifies the three archives and their SHA-256 files after upload. Publishing the draft is a separate manual step.
 - Downloads keep only Studio and the documents at the top level. `patina-mcp`, `patina-save`, `patina-debug-capture`, `patina-proxy-fit` and `patina-build` move to `tools/`, and the playable Overworld game to `examples/`. On macOS the capture helper is signed inside the Studio app, and `tools/patina-debug-capture` links to it. `tools/patina-build` finds the bundled SDK from any working directory and reports a missing SDK instead of building another workspace.
 - Third-party notices also cover the crates that only the Wasm players use, from locked host and Wasm metadata deduplicated by package ID.
+- The browser notice check matches each crate's full name and version, including prereleases, so a sibling crate cannot stand in for a missing one.
 
 ### Authoring
 

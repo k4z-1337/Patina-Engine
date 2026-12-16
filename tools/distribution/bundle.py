@@ -422,7 +422,10 @@ def verify_notices(directory):
     if len(crates) != len(entries):
         raise ValueError("duplicate third-party notice entries")
     for name in ("console_error_panic_hook", "console_log", "js-sys", "wasm-bindgen", "web-sys"):
-        versions = [crate for crate in crates if crate.rsplit("-", 1)[0] == name]
+        # Cargo versions can contain hyphens. A prefix alone also matches sibling
+        # crates such as wasm-bindgen-macro.
+        package = re.compile(re.escape(name) + r"-[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
+        versions = [crate for crate in crates if package.fullmatch(crate)]
         if not versions:
             raise ValueError(f"missing browser dependency notice for {name}")
         for crate in versions:

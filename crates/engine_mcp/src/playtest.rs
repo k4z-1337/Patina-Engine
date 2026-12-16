@@ -25,6 +25,11 @@ pub struct Captures {
 }
 
 impl Captures {
+    /// Discard the previous map's captures without reusing their run IDs.
+    pub(crate) fn clear(&mut self) {
+        self.frames.clear();
+    }
+
     pub fn run(&mut self, args: Value) -> Result<Value, Value> {
         let request: Run = arguments(args)?;
         if !engine_playtest::SCENARIOS.contains(&request.scenario.as_str()) {

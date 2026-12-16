@@ -236,3 +236,72 @@ fn document_open_protects_retained_redo_from_file_actions_and_upgrade() {
     assert_eq!(history(&mut c), before);
     return_and_redo(&mut c, &a);
 }
+
+#[test]
+fn document_open_keeps_a_distinct_origin_for_each_history() {
+    let project = meadowbrook::meadowbrook_copy();
+    initial().save_to_path(&project.path().join(B)).unwrap();
+    let mut c = meadowbrook::open(project.path(), true);
+    let mut open = |path| {
+        let revision = history(&mut c)["revision"].clone();
+        let result = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":path,"expected_revision":revision,"dry_run":false}),
+            true,
+        );
+        result["origin"].as_str().unwrap().parse::<u64>().unwrap()
+    };
+    let first = open(A);
+    let second = open(B);
+    assert_ne!(first, second);
+    assert_eq!(open(A), first);
+    assert_eq!(open(B), second);
+}
+
+#[test]
+fn document_open_reports_resets_only_on_switch_and_retires_old_run_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    for path in ["map.scene.json", "other.scene.json"] {
+        initial().save_to_path(&root.path().join(path)).unwrap();
+    }
+    let mut cmd = super::command(root.path(), "map.scene.json", true);
+    cmd.arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", data.path());
+    let mut c = Client::launch(cmd);
+    let run = json!({"scenario":"trigger-corridor","profile":true});
+    let ai = json!({"role":"guard","ticks":1});
+    let profile = c.call("playtest_bot_run", run.clone(), true);
+    let simulation = c.call("ai_simulate", ai.clone(), true);
+    let page = json!({"run_id":profile["run_id"]});
+    let explain = json!({"run_id":simulation["run_id"],"tick":1});
+    c.call("debug_session", json!({"op":"start"}), true);
+    let open = |path: &str, dry_run| json!({"op":"open","path":path,"expected_revision":"0","dry_run":dry_run});
+    let same = c.call("project_file_edit", open("map.scene.json", false), true);
+    let preview = c.call("project_file_edit", open("other.scene.json", true), true);
+    assert!(same.get("reset").is_none() && preview.get("reset").is_none());
+    c.call("debug_session", json!({"op":"freeze"}), true);
+    c.call("profile_get", page.clone(), true);
+    c.call("ai_explain", explain.clone(), true);
+    let switched = c.call("project_file_edit", open("other.scene.json", false), true);
+    assert_eq!(
+        c.call("debug_session", json!({"op":"stop"}), true)["stopped"],
+        false
+    );
+    for fresh in [false, true] {
+        if fresh {
+            c.call("playtest_bot_run", run.clone(), true);
+            c.call("ai_simulate", ai.clone(), true);
+        }
+        assert_eq!(
+            c.call("profile_get", page.clone(), false)["code"],
+            "no_capture"
+        );
+        assert_eq!(
+            c.call("ai_explain", explain.clone(), false)["code"],
+            "run_not_found"
+        );
+    }
+    assert_eq!(switched["reset"], json!(["debugger", "playtest", "ai"]));
+    assert_eq!(preview["would_reset"], switched["reset"]);
+}
