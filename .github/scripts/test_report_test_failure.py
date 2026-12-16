@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,19 @@ class ReportTestFailure(unittest.TestCase):
         self.assertIn("completed 14", annotation)
         self.assertIn("stalled at 30%25", annotation)
 
+    def test_eof_grace_preserves_late_failure_status(self):
+        # Exit after the one-second deadline but inside the exit grace period.
+        result = self.invoke("""
+            import os, time
+            print("finished output")
+            os.close(1)
+            os.close(2)
+            time.sleep(1.2)
+            os._exit(17)
+        """, "--idle-seconds", "1", "--total-seconds", "8", actions=False)
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "finished output\n")
+
     def test_idle_after_child_closes_output_but_keeps_running(self):
         started = time.monotonic()
         result = self.invoke("""
@@ -84,8 +98,6 @@ class ReportTestFailure(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 5, "waited for the silent child")
 
     def test_idle_after_child_exits_with_output_inherited_by_grandchild(self):
-        import fcntl
-
         # The lock proves the grandchild actually stopped, even if the wrapper
         # simply closes its end of the pipe or reaps only the group leader.
         with tempfile.NamedTemporaryFile() as probe:
@@ -100,14 +112,54 @@ class ReportTestFailure(unittest.TestCase):
                 time.sleep(6)
             """, "--idle-seconds", "1", "--total-seconds", "8")
             self.assertIn("grandchild running", self.timeout_annotation(result, "idle"))
-            deadline = time.monotonic() + 1
-            while True:
-                try:
-                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    self.assertLess(time.monotonic(), deadline, "grandchild still alive")
-                    time.sleep(0.01)
+            self.assert_grandchild_stopped(probe)
+
+    def assert_grandchild_stopped(self, probe):
+        import fcntl
+
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                self.assertLess(time.monotonic(), deadline, "grandchild still alive")
+                time.sleep(0.01)
+
+    def test_cancellation_stops_the_process_group(self):
+        import select
+
+        for sig, status in [(signal.SIGTERM, 143), (signal.SIGINT, 130)]:
+            with self.subTest(signal=sig), tempfile.NamedTemporaryFile() as probe:
+                program = textwrap.dedent(f"""
+                    import fcntl, os, select, signal
+                    if os.fork():
+                        os.wait()
+                        os._exit(0)
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    signal.signal(signal.SIGINT, signal.SIG_IGN)
+                    lock = open({probe.name!r}, 'r')
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    print('ready')
+                    select.select([0], [], [], 15)
+                """)
+                with subprocess.Popen(
+                    [sys.executable, str(WRAPPER), "--idle-seconds", "20",
+                     "--total-seconds", "30", sys.executable, "-u", "-c", program],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                ) as wrapper:
+                    try:
+                        self.assertTrue(select.select([wrapper.stdout], [], [], 5)[0])
+                        self.assertEqual(os.read(wrapper.stdout.fileno(), 64), b"ready\n")
+                        wrapper.send_signal(sig)
+                        self.assertEqual(wrapper.wait(timeout=6), status)
+                        self.assert_grandchild_stopped(probe)
+                    finally:
+                        # EOF frees the fake process tree even if cancellation failed.
+                        wrapper.stdin.close()
+                        if wrapper.poll() is None:
+                            wrapper.kill()
+                            wrapper.wait(timeout=3)
 
     def test_progress_resets_idle_deadline(self):
         result = self.invoke("""

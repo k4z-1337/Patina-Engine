@@ -21,6 +21,9 @@ MAX_BLOCKS = 9
 BLOCK_LINES = 12
 STDOUT_BLOCK = re.compile(r"^---- (.+) stdout ----$")
 TIMEOUT_LINE_CHARS = 400
+# Python retries interrupted system calls. Check for cancellation even when
+# there are no bytes to read or the child has closed its output and is exiting.
+CANCEL_POLL_SECONDS = 0.2
 
 
 def annotate(title, message):
@@ -33,7 +36,7 @@ class TestTimeout(Exception):
     pass
 
 
-def timed_lines(child, limits):
+def timed_lines(child, limits, cancelled):
     # A buffered readline can block forever on a partial line. Count every byte
     # as progress, retaining the normal text stream's UTF-8 and newline handling.
     decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"), True)
@@ -42,6 +45,8 @@ def timed_lines(child, limits):
     with selectors.DefaultSelector() as selector:
         selector.register(child.stdout, selectors.EVENT_READ)
         while True:
+            if cancelled():
+                return
             deadline, reason = min(
                 (last + limits.idle_seconds, f"idle for {limits.idle_seconds}s"),
                 (start + limits.total_seconds, f"total runtime reached {limits.total_seconds}s"),
@@ -53,7 +58,7 @@ def timed_lines(child, limits):
                     partial.seek(max(0, partial.tell() - TIMEOUT_LINE_CHARS))
                     yield partial.read() + "\n"
                 raise TestTimeout(reason)
-            if not selector.select(remaining):
+            if not selector.select(min(remaining, CANCEL_POLL_SECONDS)):
                 continue
             data = os.read(child.stdout.fileno(), 65536)
             last = time.monotonic()
@@ -70,12 +75,19 @@ def timed_lines(child, limits):
         yield partial.getvalue()
     # EOF can precede exit. Conversely, a descendant can hold the pipe open
     # after cargo exits, so don't reap the group leader until we see EOF.
-    try:
-        child.wait(timeout=max(0, deadline - time.monotonic()))
-    except subprocess.TimeoutExpired:
-        if partial.tell():
-            print()
-        raise TestTimeout(reason) from None
+    # Give a process that closed its output just before the deadline one
+    # extra second to report its real exit status. Never reset this on a poll.
+    exit_deadline = deadline + 1
+    while not cancelled():
+        remaining = exit_deadline - time.monotonic()
+        try:
+            child.wait(timeout=max(0, min(remaining, CANCEL_POLL_SECONDS)))
+            return
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= exit_deadline:
+                if partial.tell():
+                    print()
+                raise TestTimeout(reason) from None
 
 
 def stop_group(child):
@@ -93,7 +105,7 @@ def stop_group(child):
         print("Test process did not exit after SIGKILL", file=sys.stderr)
 
 
-def run(argv, limits=None):
+def run(argv, limits=None, cancelled=None):
     tail = collections.deque(maxlen=10)
     slow = collections.deque(maxlen=10)
     binary = ""
@@ -105,7 +117,7 @@ def run(argv, limits=None):
                              text=True, encoding="utf-8", errors="replace",
                              start_new_session=limits is not None)
     try:
-        output = timed_lines(child, limits) if limits else child.stdout
+        output = timed_lines(child, limits, cancelled) if limits else child.stdout
         for line in output:
             print(line, end="", flush=True)
             clean = ANSI.sub("", line).strip()
@@ -156,6 +168,25 @@ def run(argv, limits=None):
     return status
 
 
+def run_timed(limits):
+    # Raising inside Popen, wait or stop_group can strand the isolated process
+    # group. Record the first signal and let run's finally block clean up.
+    received = None
+
+    def cancel(signum, _frame):
+        nonlocal received
+        if received is None:
+            received = signum
+
+    previous = {sig: signal.signal(sig, cancel) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        status = run(limits.command, limits, lambda: received is not None)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 128 + received if received is not None else status
+
+
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="replace")
     if len(sys.argv) > 1 and sys.argv[1] in ("--idle-seconds", "--total-seconds"):
@@ -166,5 +197,5 @@ if __name__ == "__main__":
         args = parser.parse_args()
         if os.name != "posix" or not args.command or min(args.idle_seconds, args.total_seconds) < 1:
             parser.error("timeouts require POSIX, positive limits and a command")
-        sys.exit(run(args.command, args))
+        sys.exit(run_timed(args))
     sys.exit(run(sys.argv[1:]))
