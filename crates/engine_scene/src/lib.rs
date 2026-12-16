@@ -31,6 +31,8 @@ pub mod history_path;
 pub mod ldtk;
 pub mod lights2d;
 mod localized_text;
+#[cfg(feature = "project-files")]
+pub mod map_creation;
 #[cfg(feature = "materials")]
 pub mod material;
 #[cfg(feature = "accessibility")]

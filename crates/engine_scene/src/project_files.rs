@@ -232,6 +232,14 @@ pub struct ScriptReferences {
 /// Reversible file-explorer operation record (`Undo` restores disk file, tree entry, tab, and references).
 #[derive(Debug, Clone)]
 pub enum FileUndoRecord {
+    /// Undo a new map and only the scripts created alongside it.
+    #[cfg(not(target_family = "wasm"))]
+    CreatedMap {
+        /// Project-relative map path.
+        rel_path: String,
+        /// Exact text for each file owned by this action, map first.
+        files: Vec<(String, String)>,
+    },
     /// Undo creating a new `.pscript` file.
     Created {
         /// Canonical project-relative path created.
