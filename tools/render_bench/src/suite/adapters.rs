@@ -188,7 +188,7 @@ pub fn judge(
         && !rules.allow_integrated
     {
         return Some(format!(
-            "{backend}: wgpu would take {}, not the discrete GPU this machine has ({}). The run stops rather than measure the wrong GPU. Adapters listed:\n{}\nOn a laptop, set Windows Graphics settings to High performance for render-bench-current.exe and render-bench-lean.exe (on Linux, use the PRIME offload variables), or pass --allow-integrated to measure it anyway.",
+            "{backend}: wgpu would take {}, not the discrete GPU this machine has ({}). The run stops rather than measure the wrong GPU. Adapters listed:\n{}\nOn a laptop, set Windows Graphics settings to High performance for render-bench-current.exe (on Linux, use the PRIME offload variables), or pass --allow-integrated to measure it anyway.",
             chosen.line(),
             discrete
                 .iter()

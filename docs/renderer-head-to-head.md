@@ -1,5 +1,7 @@
 # The current 2D renderer against the lean one
 
+> **Historical record.** `engine_gpu_2d` and the lean side of `tools/render_bench` were removed in `0836a6e` and `228f9d8` (Goal 5c), after its two good ideas were ported into `engine_render` (see [renderer ports](#renderer-ports)). `engine_render` stays the 2D renderer; `engine_gpu` and `engine_gpu_3d` stay whole. The commands and package below describe the tree at `c94a63f`, the last commit with both renderers. Today `render_bench` and its package measure `engine_render` alone.
+
 Matthew asked for this head-to-head before any lean GPU work goes further (hub #2970). It compares `engine_render`, which games, the examples and the exported player use, with the standalone `engine_gpu_2d` crate, on the same scenes, assets, resolution and settings. Peter scoped it to what this host can prove (hub #2974).
 
 **This host has no real GPU.** Every frame here was drawn by a software rasterizer: Mesa lavapipe for Vulkan and llvmpipe for GL. GPU-side times are CPU times of that rasterizer. Nothing below is a real-hardware speed claim, a performance threshold, or a case for replacing a renderer.
@@ -25,7 +27,7 @@ Matthew asked for this head-to-head before any lean GPU work goes further (hub #
   - more than 256 lights;
   - more than 65,536 lit sprites or UI quads.
 
-The cut and simplify plan is at the end. The lean crates stay in place: deleting them is Matthew's decision.
+The cut and simplify plan is at the end. The lean crates stayed in place until Matthew decided to delete them (hub #2997); `engine_gpu_2d` is now removed.
 
 ## What was compared
 
@@ -97,6 +99,8 @@ The raw reports, summaries and sizes are in [`benchmarks/renderer-head-to-head/`
 
 ## Reproduce
 
+These commands need a checkout of `c94a63f` (`git checkout c94a63f`); the `lean` feature and binaries no longer exist on `main`.
+
 ```sh
 cargo build --release -p render_bench --features current --bin render-bench-current
 cargo build --release -p render_bench --features lean --bin render-bench-lean
@@ -114,6 +118,8 @@ cargo test -p render_bench --features current,lean,meadowbrook -- --test-threads
 ## Run it on a real GPU (hub #2979)
 
 Matthew asked for this comparison on his own RTX 5080 machine, because this host has no GPU. `render-bench-suite` runs the whole comparison on one machine with no Rust toolchain, and `tools/render_bench/package.py` packs it into one folder with launch scripts, a `README.txt`, the licenses and `SHA256SUMS.txt`.
+
+Since the removal, the workflow is named **Renderer benchmark package** and its package runs `engine_render` alone: one variant, no presorted parity run, no lean refusals or pixel comparisons. The rest of this section describes the head-to-head package as built at `c94a63f`.
 
 **Getting the package.** The **Renderer head-to-head package** workflow (`.github/workflows/render-bench-package.yml`) builds a Windows x86_64 and a Linux x86_64 package on every change to the harness or the renderers on `main`, and keeps each as a workflow artifact for 90 days. Download `patina-render-bench-windows-x86_64` from the latest successful run's page (signed in to GitHub). GitHub shows the artifact's SHA-256 digest there, and the run summary lists every file's checksum. To build one instead:
 
@@ -611,7 +617,7 @@ editor command or project format. Full repository CI on these commits, physical 
 Windows DX12, macOS Metal and browsers beyond Chromium remain unverified
 for these commits.
 
-**Item 222 remains open.** macOS Metal run 49497138215 at `eb20dd3`
+**Item 222 remains open** (closed later by removal: the test and the code it covers left with `engine_gpu_2d` in `0836a6e`). macOS Metal run 49497138215 at `eb20dd3`
 failed in `engine_gpu_2d` at
 `hardening_regressions::repro_s45_bug6_fow_weather_water_and_distortion_2d_preserve_subpixel_precision_at_100km`.
 Fog of war and Water2d at +100 km diverged from the origin by up to 168

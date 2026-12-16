@@ -8,7 +8,7 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 ## Download Patina Studio
 
-Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/mclol0/Patina-Engine/releases/tag/v0.1.0-preview.1)
+Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1)
 
 Much of what follows landed on `main` after Preview 1, so the download does not include it. That covers game export, scripts in exported games, destruction, the sprite animator, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, new empty projects, crash recovery for unsaved drafts and upgrading Preview 1 projects. A material saved or upgraded on `main` records a version, so Preview 1 no longer opens it. Preview 1's MCP server covers tile and property edits, materials, bot playtests and scene undo and save; the other agent tools below are also on `main` only. Run from source to use them.
 
@@ -103,21 +103,19 @@ cargo run --locked -p engine --example first_light_3d --features mesh3d         
 
 ## New renderer crates (in progress, not yet wired in)
 
-`main` also carries three standalone graphics crates for Patina's next renderer, built WebGPU-first with a WebGL2 fallback. They are not yet used by the engine's current renderer, Patina Studio or the MCP server, and they are not in Preview 1.
+`main` also carries two standalone graphics crates, built WebGPU-first with a WebGL2 fallback. They are not yet used by the engine's current renderer, Patina Studio or the MCP server, and they are not in Preview 1.
 
 - [`engine_gpu`](crates/engine_gpu/README.md): the GPU device layer, with shader tiers, resource handles, frame capture and a frame profiler (GPU timestamps are opt-in).
-- [`engine_gpu_2d`](crates/engine_gpu_2d/README.md): a 2D and 2.5D renderer with batched sprites, masks, text, 2D lighting and shadows, bloom, and depth-tested 2.5D height meshes that sprites pass in front of and behind.
 - [`engine_gpu_3d`](crates/engine_gpu_3d/README.md): a clustered forward 3D renderer with PBR materials, shadows, `.glb` import, skinning and post-processing.
 
 Each has offscreen proofs you can run:
 
 ```sh
 cargo run --locked -p engine_gpu --example lean_proof
-cargo run --locked -p engine_gpu_2d --example oblique_2d
 cargo run --locked -p engine_gpu_3d --example forward_plus_3d
 ```
 
-The [renderer comparison](docs/renderer-head-to-head.md) covers the same scenes in both renderers, including Meadowbrook. CI builds a benchmark package for Windows and Linux. The published software-rasterizer timings cannot establish hardware GPU performance.
+`engine_render` stays Patina's 2D renderer. A duplicate lean 2D renderer, `engine_gpu_2d`, was removed after the [renderer comparison](docs/renderer-head-to-head.md) found it behind `engine_render` on correctness and capability, with speed inconclusive. Its two good ideas, many-texture batching and device-loss recovery, were ported first. The comparison is kept as a historical record. `tools/render_bench` now benchmarks `engine_render` alone, and CI builds its package for Windows and Linux. The published software-rasterizer timings cannot establish hardware GPU performance.
 
 The 2D renderer rebuilds itself after a GPU device loss. After a forced loss, Chromium WebGPU drew the same frame again and kept responding to input. WebGL2 remains the browser fallback and needs a page reload after a context loss. Embedders that draw into their own targets replace those targets, and any overlay, on the new device.
 
