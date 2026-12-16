@@ -9796,7 +9796,7 @@ impl Renderer2d {
                 self.weather = Some(Weather2dResources::new(gpu, self.camera_bgl)?);
             }
             if let Some(w_res) = self.weather.as_ref() {
-                let wu = w_settings.to_uniform();
+                let wu = w_settings.to_uniform_at_camera(cam_origin_f64);
                 gpu.write_buffer(w_res.ubo, 0, bytemuck::bytes_of(&wu))?;
             }
         }
@@ -12532,6 +12532,13 @@ mod shader_tests {
                     ("snow_rgba", offset_of!(GpuWeather2dUniform, snow_rgba)),
                     ("shaft_rgba", offset_of!(GpuWeather2dUniform, shaft_rgba)),
                     ("mist_rgba", offset_of!(GpuWeather2dUniform, mist_rgba)),
+                    ("cam_mist", offset_of!(GpuWeather2dUniform, cam_mist)),
+                    ("cam_rain", offset_of!(GpuWeather2dUniform, cam_rain)),
+                    ("cam_snow", offset_of!(GpuWeather2dUniform, cam_snow)),
+                    (
+                        "cam_shaft_sway",
+                        offset_of!(GpuWeather2dUniform, cam_shaft_sway),
+                    ),
                 ],
             )
             .unwrap();

@@ -8,13 +8,19 @@
 //!   falling rain streaks, drifting snowflakes/spores, and ground mist) BEFORE 2D Post-FX Bloom and
 //!   `Layer2d::UI` so golden sunbeams feed bloom while HUD overlays stay 100% crisp on top.
 //! - **World-locked camera scrolling:** evaluates every rain streak, snowflake, mist wisp, and sun
-//!   shaft in world pixel space via `Camera2dUniform` so atmospheric layers track camera motion
-//!   cleanly without screen-glued swimming across Vulkan, WebGPU, GL, and WebGL2 (`GLSL ES 3.00`).
+//!   shaft in world pixel space so atmospheric layers track camera motion cleanly without
+//!   screen-glued swimming across Vulkan, WebGPU, GL, and WebGL2 (`GLSL ES 3.00`). Each layer's
+//!   camera phase is wrapped on the CPU in `f64`; the shader adds only camera-relative pixels.
 
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 
-/// Uniform block for [`WEATHER_2D_WGSL`] (`96` bytes, `Pod`).
+/// Uniform block for [`WEATHER_2D_WGSL`] (`176` bytes, `Pod`).
+///
+/// The `cam_*` lanes carry each layer's camera phase, wrapped on the CPU in `f64` by
+/// [`Weather2dSettings::to_uniform_at_camera`]. The shader adds only small camera-relative terms to
+/// them, so no fast-math reassociation (as on Metal) can cancel a large camera term against a
+/// per-pixel term far from the origin.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuWeather2dUniform {
@@ -33,11 +39,85 @@ pub struct GpuWeather2dUniform {
     pub shaft_rgba: [f32; 4],
     /// Ground mist linear RGB + alpha multiplier.
     pub mist_rgba: [f32; 4],
+    /// Mist noise camera phases `[octave0.x, octave0.y, octave1.x, octave1.y]`, each in `[0, 1024)`.
+    pub cam_mist: [f32; 4],
+    /// Rain cell camera phases `[layer0.skew, layer0.y, layer1.skew, layer1.y]`, each in `[0, 1024)`.
+    pub cam_rain: [f32; 4],
+    /// Snow cell camera phases `[layer0.x, layer0.y, layer1.x, layer1.y]`, each in `[0, 1024)`.
+    pub cam_snow: [f32; 4],
+    /// `[shaft projection phase in [0, 1024), snow sway turns in [0, 1), 0, 0]`.
+    pub cam_shaft_sway: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<GpuWeather2dUniform>() == 112);
+    assert!(std::mem::size_of::<GpuWeather2dUniform>() == 176);
 };
+
+/// `v` wrapped into `[0, period)` in `f64`, as the shader's former `wrap1024`/`fract` did in `f32`.
+/// A non-finite input gives 0.
+fn wrap_phase(v: f64, period: f64) -> f32 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    let w = v.rem_euclid(period);
+    // `rem_euclid` can round up to exactly `period` for a tiny negative `v`.
+    let w = if w >= period { 0.0 } else { w };
+    // Bounded to `[0, period)` with `period <= 1024`, so the narrowing keeps ~2^-14 precision.
+    #[allow(clippy::cast_possible_truncation)]
+    let w = w as f32;
+    w
+}
+
+impl GpuWeather2dUniform {
+    /// Fills the `cam_*` lanes from the camera's world origin, reading the already-packed rates
+    /// (wind, cell sizes, shaft direction and frequency) so CPU and shader agree on every factor.
+    fn set_camera_phases(&mut self, camera_origin_world: [f64; 2]) {
+        let fin = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let cx = fin(camera_origin_world[0]);
+        let cy = fin(camera_origin_world[1]);
+        let wind = self.time_wind_rain_snow[1];
+
+        self.cam_mist = [
+            wrap_phase(cx * f64::from(0.025_f32), 1024.0),
+            wrap_phase(cy * f64::from(0.035_f32), 1024.0),
+            wrap_phase(cx * f64::from(0.055_f32), 1024.0),
+            wrap_phase(cy * f64::from(0.065_f32), 1024.0),
+        ];
+
+        // Same `f32` factors as the shader's `eval_rain_layer` calls (speeds 240 and 165).
+        let rain_layer = |inv_cell: f32, speed_y: f32| {
+            let slant = f64::from(wind / speed_y.max(20.0));
+            let inv = f64::from(inv_cell);
+            [
+                wrap_phase((cx - cy * slant) * inv, 1024.0),
+                wrap_phase(cy * inv * f64::from(0.45_f32), 1024.0),
+            ]
+        };
+        let rain_inv = self.fog_scales[2];
+        let [r0x, r0y] = rain_layer(rain_inv, 240.0);
+        let [r1x, r1y] = rain_layer(rain_inv * 1.45, 165.0);
+        self.cam_rain = [r0x, r0y, r1x, r1y];
+
+        let snow_inv = self.fog_scales[3];
+        let snow_inv1 = snow_inv * 1.45;
+        self.cam_snow = [
+            wrap_phase(cx * f64::from(snow_inv), 1024.0),
+            wrap_phase(cy * f64::from(snow_inv), 1024.0),
+            wrap_phase(cx * f64::from(snow_inv1), 1024.0),
+            wrap_phase(cy * f64::from(snow_inv1), 1024.0),
+        ];
+
+        let c_a = f64::from(self.shaft_params[1]);
+        let s_a = f64::from(self.shaft_params[2]);
+        let freq = f64::from(self.shaft_params[3]);
+        self.cam_shaft_sway = [
+            wrap_phase((cx * c_a - cy * s_a) * freq, 1024.0),
+            wrap_phase(cy * (0.06 / std::f64::consts::TAU), 1.0),
+            0.0,
+            0.0,
+        ];
+    }
+}
 
 /// Authoring settings for GPU 2D dynamic weather, drifting ground mist, and volumetric light shafts.
 ///
@@ -173,9 +253,18 @@ impl Weather2dSettings {
                 || active_lane(self.mist_intensity))
     }
 
-    /// Packs authoring settings into the 112-byte [`GpuWeather2dUniform`].
+    /// Packs authoring settings into the 176-byte [`GpuWeather2dUniform`] for a camera at the world
+    /// origin. Use [`Self::to_uniform_at_camera`] when the camera's world origin is known.
     #[must_use]
     pub fn to_uniform(&self) -> GpuWeather2dUniform {
+        self.to_uniform_at_camera([0.0, 0.0])
+    }
+
+    /// Packs authoring settings into the 176-byte [`GpuWeather2dUniform`], with every layer's camera
+    /// phase computed in `f64` from `camera_origin_world` (the camera's top-left world pixel, as
+    /// uploaded in `Camera2dUniform.origin_inv_size.xy`). A non-finite origin coordinate counts as 0.
+    #[must_use]
+    pub fn to_uniform_at_camera(&self, camera_origin_world: [f64; 2]) -> GpuWeather2dUniform {
         let fin = |v: f32, default: f32| {
             let c = if v.is_finite() { v } else { default };
             if c == 0.0 { 0.0 } else { c }
@@ -196,7 +285,7 @@ impl Weather2dSettings {
         if !(0.0..3600.0).contains(&t) || t == 0.0 {
             t = 0.0;
         }
-        GpuWeather2dUniform {
+        let mut u = GpuWeather2dUniform {
             time_wind_rain_snow: [
                 t,
                 clamp_fin(self.wind_px_per_sec, 0.0, -400.0, 400.0),
@@ -239,7 +328,13 @@ impl Weather2dSettings {
                 clamp_fin(self.mist_color[2], 0.0, 0.0, 2.0),
                 clamp_fin(self.mist_color[3], 0.0, 0.0, 1.0),
             ],
-        }
+            cam_mist: [0.0; 4],
+            cam_rain: [0.0; 4],
+            cam_snow: [0.0; 4],
+            cam_shaft_sway: [0.0; 4],
+        };
+        u.set_camera_phases(camera_origin_world);
+        u
     }
 
     /// Deterministic cross-width `u64` FNV-1a digest over all authored settings fields.
@@ -310,6 +405,10 @@ struct GpuWeather2dUniform {
     snow_rgba: vec4<f32>,
     shaft_rgba: vec4<f32>,
     mist_rgba: vec4<f32>,
+    cam_mist: vec4<f32>,
+    cam_rain: vec4<f32>,
+    cam_snow: vec4<f32>,
+    cam_shaft_sway: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: Camera2d;
@@ -319,7 +418,6 @@ struct WeatherVsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) rel_px: vec2<f32>,
-    @location(2) @interpolate(flat) cam_origin: vec2<f32>,
 };
 
 @vertex
@@ -342,12 +440,7 @@ fn vs_weather_2d(@builtin(vertex_index) vid: u32) -> WeatherVsOut {
         uv.x / max(cam.origin_inv_size.z, 1e-6),
         uv.y / max(cam.origin_inv_size.w, 1e-6),
     );
-    out.cam_origin = cam.origin_inv_size.xy;
     return out;
-}
-
-fn wrap1024(v: f32) -> f32 {
-    return v - floor(v * (1.0 / 1024.0)) * 1024.0;
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
@@ -368,7 +461,7 @@ fn value_noise_2d(p: vec2<f32>) -> f32 {
 }
 
 fn eval_rain_layer(
-    cam_o: vec2<f32>,
+    cam_phase: vec2<f32>,
     rel_px: vec2<f32>,
     time: f32,
     wind: f32,
@@ -378,12 +471,10 @@ fn eval_rain_layer(
     intensity: f32,
 ) -> f32 {
     let slant = wind / max(speed_y, 20.0);
-    let cam_skew = wrap1024((cam_o.x - cam_o.y * slant) * inv_cell);
-    let cam_py = wrap1024(cam_o.y * inv_cell * 0.45);
     let rel_skew = (rel_px.x - rel_px.y * slant) * inv_cell;
     let p = vec2<f32>(
-        cam_skew + rel_skew + seed_offset.x,
-        cam_py + (rel_px.y - time * speed_y) * inv_cell * 0.45 + seed_offset.y,
+        cam_phase.x + rel_skew + seed_offset.x,
+        cam_phase.y + (rel_px.y - time * speed_y) * inv_cell * 0.45 + seed_offset.y,
     );
     let cell = floor(p);
     let local = fract(p);
@@ -400,7 +491,8 @@ fn eval_rain_layer(
 }
 
 fn eval_snow_layer(
-    cam_o: vec2<f32>,
+    cam_phase: vec2<f32>,
+    sway_turns: f32,
     rel_px: vec2<f32>,
     time: f32,
     wind: f32,
@@ -409,11 +501,10 @@ fn eval_snow_layer(
     seed_offset: vec2<f32>,
     intensity: f32,
 ) -> f32 {
-    let cam_sway_turns = fract(cam_o.y * (0.06 * 0.15915494));
-    let sway = sin(cam_sway_turns * 6.2831853 + rel_px.y * 0.06 + time * 1.9 + seed_offset.x) * 5.0;
+    let sway = sin(sway_turns * 6.2831853 + rel_px.y * 0.06 + time * 1.9 + seed_offset.x) * 5.0;
     let p = vec2<f32>(
-        wrap1024(cam_o.x * inv_cell) + (rel_px.x - time * wind * 0.45 + sway) * inv_cell + seed_offset.x,
-        wrap1024(cam_o.y * inv_cell) + (rel_px.y - time * speed_y) * inv_cell + seed_offset.y,
+        cam_phase.x + (rel_px.x - time * wind * 0.45 + sway) * inv_cell + seed_offset.x,
+        cam_phase.y + (rel_px.y - time * speed_y) * inv_cell + seed_offset.y,
     );
     let cell = floor(p);
     let local = fract(p);
@@ -429,7 +520,6 @@ fn eval_snow_layer(
 
 @fragment
 fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
-    let cam_o = in.cam_origin;
     let time = w_u.time_wind_rain_snow.x;
     let wind = w_u.time_wind_rain_snow.y;
     let rain_i = w_u.time_wind_rain_snow.z;
@@ -446,12 +536,12 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
         let y_from_bottom = clamp(1.0 - in.uv.y, 0.0, 1.0);
         let v_mask = 1.0 - smoothstep(0.0, h_frac, y_from_bottom);
         let m_p0 = vec2<f32>(
-            wrap1024(cam_o.x * 0.025) + (in.rel_px.x - time * (wind * 0.35 + 8.0)) * 0.025,
-            wrap1024(cam_o.y * 0.035) + in.rel_px.y * 0.035,
+            w_u.cam_mist.x + (in.rel_px.x - time * (wind * 0.35 + 8.0)) * 0.025,
+            w_u.cam_mist.y + in.rel_px.y * 0.035,
         );
         let m_p1 = vec2<f32>(
-            wrap1024(cam_o.x * 0.055) + (in.rel_px.x - time * (wind * 0.18 + 4.0)) * 0.055 + 17.3,
-            wrap1024(cam_o.y * 0.065) + in.rel_px.y * 0.065 + 4.1,
+            w_u.cam_mist.z + (in.rel_px.x - time * (wind * 0.18 + 4.0)) * 0.055 + 17.3,
+            w_u.cam_mist.w + in.rel_px.y * 0.065 + 4.1,
         );
         let n = value_noise_2d(m_p0) * 0.65 + value_noise_2d(m_p1) * 0.35;
         let mist_a = clamp(v_mask * (0.45 + 0.55 * n) * mist_i * w_u.mist_rgba.a, 0.0, 0.85);
@@ -464,8 +554,7 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
         let c_a = w_u.shaft_params.y;
         let s_a = w_u.shaft_params.z;
         let freq = w_u.shaft_params.w;
-        let proj = wrap1024((cam_o.x * c_a - cam_o.y * s_a) * freq)
-            + (in.rel_px.x * c_a - in.rel_px.y * s_a) * freq;
+        let proj = w_u.cam_shaft_sway.x + (in.rel_px.x * c_a - in.rel_px.y * s_a) * freq;
         let b0 = 0.5 + 0.5 * sin(proj * 6.2831853 + time * 0.45);
         let b1 = 0.5 + 0.5 * sin(proj * 10.7 - time * 0.28 + 1.4);
         let beam = pow(clamp(b0 * 0.65 + b1 * 0.35, 0.0, 1.0), 2.2);
@@ -477,8 +566,8 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
     // 3. Two-layer parallax slanted falling rain streaks
     if (rain_i > 0.001) {
         let inv_cell = w_u.fog_scales.z;
-        let r0 = eval_rain_layer(cam_o, in.rel_px, time, wind, inv_cell, 240.0, vec2<f32>(0.0, 0.0), rain_i);
-        let r1 = eval_rain_layer(cam_o, in.rel_px, time, wind, inv_cell * 1.45, 165.0, vec2<f32>(31.4, 17.8), rain_i * 0.85) * 0.65;
+        let r0 = eval_rain_layer(w_u.cam_rain.xy, in.rel_px, time, wind, inv_cell, 240.0, vec2<f32>(0.0, 0.0), rain_i);
+        let r1 = eval_rain_layer(w_u.cam_rain.zw, in.rel_px, time, wind, inv_cell * 1.45, 165.0, vec2<f32>(31.4, 17.8), rain_i * 0.85) * 0.65;
         let rain_a = clamp((r0 + r1) * w_u.rain_rgba.a, 0.0, 0.90);
         out_rgb = out_rgb + w_u.rain_rgba.rgb * rain_a;
         out_a = clamp(out_a + rain_a * 0.55, 0.0, 0.92);
@@ -487,8 +576,8 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
     // 4. Two-layer parallax swaying snowflakes / fireflies / spores
     if (snow_i > 0.001) {
         let inv_cell = w_u.fog_scales.w;
-        let s0 = eval_snow_layer(cam_o, in.rel_px, time, wind, inv_cell, 26.0, vec2<f32>(2.1, 7.4), snow_i);
-        let s1 = eval_snow_layer(cam_o, in.rel_px, time, wind, inv_cell * 1.45, 17.0, vec2<f32>(43.7, 19.2), snow_i * 0.9) * 0.65;
+        let s0 = eval_snow_layer(w_u.cam_snow.xy, w_u.cam_shaft_sway.y, in.rel_px, time, wind, inv_cell, 26.0, vec2<f32>(2.1, 7.4), snow_i);
+        let s1 = eval_snow_layer(w_u.cam_snow.zw, w_u.cam_shaft_sway.y, in.rel_px, time, wind, inv_cell * 1.45, 17.0, vec2<f32>(43.7, 19.2), snow_i * 0.9) * 0.65;
         let snow_a = clamp((s0 + s1) * w_u.snow_rgba.a, 0.0, 0.95);
         out_rgb = out_rgb + w_u.snow_rgba.rgb * snow_a;
         out_a = clamp(out_a + snow_a * 0.80, 0.0, 0.95);
@@ -501,6 +590,133 @@ fn fs_weather_2d(in: WeatherVsOut) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Distance between two phases on a circle of `period`.
+    fn circular_gap(a: f64, b: f64, period: f64) -> f64 {
+        let d = (a - b).rem_euclid(period);
+        d.min(period - d)
+    }
+
+    /// Every camera phase with the rate it advances per world pixel of camera x and y motion.
+    fn phases_with_rates(u: &GpuWeather2dUniform) -> Vec<(f32, f64, f64, f64)> {
+        let wind = u.time_wind_rain_snow[1];
+        let rain = |inv: f32, speed: f32| {
+            let slant = f64::from(wind / speed.max(20.0));
+            (
+                f64::from(inv),
+                -slant * f64::from(inv),
+                f64::from(inv) * f64::from(0.45_f32),
+            )
+        };
+        let (r0x, r0xy, r0y) = rain(u.fog_scales[2], 240.0);
+        let (r1x, r1xy, r1y) = rain(u.fog_scales[2] * 1.45, 165.0);
+        let s0 = f64::from(u.fog_scales[3]);
+        let s1 = f64::from(u.fog_scales[3] * 1.45);
+        let (c_a, s_a, freq) = (
+            f64::from(u.shaft_params[1]),
+            f64::from(u.shaft_params[2]),
+            f64::from(u.shaft_params[3]),
+        );
+        vec![
+            (u.cam_mist[0], f64::from(0.025_f32), 0.0, 1024.0),
+            (u.cam_mist[1], 0.0, f64::from(0.035_f32), 1024.0),
+            (u.cam_mist[2], f64::from(0.055_f32), 0.0, 1024.0),
+            (u.cam_mist[3], 0.0, f64::from(0.065_f32), 1024.0),
+            (u.cam_rain[0], r0x, r0xy, 1024.0),
+            (u.cam_rain[1], 0.0, r0y, 1024.0),
+            (u.cam_rain[2], r1x, r1xy, 1024.0),
+            (u.cam_rain[3], 0.0, r1y, 1024.0),
+            (u.cam_snow[0], s0, 0.0, 1024.0),
+            (u.cam_snow[1], 0.0, s0, 1024.0),
+            (u.cam_snow[2], s1, 0.0, 1024.0),
+            (u.cam_snow[3], 0.0, s1, 1024.0),
+            (u.cam_shaft_sway[0], c_a * freq, -s_a * freq, 1024.0),
+            (u.cam_shaft_sway[1], 0.0, 0.06 / std::f64::consts::TAU, 1.0),
+        ]
+    }
+
+    #[test]
+    fn camera_phases_track_small_camera_moves_exactly_at_100_km() {
+        let base = [100_000_000.0_f64, 100_000_000.0_f64];
+        let moved = [base[0] + 7.0, base[1] - 5.0];
+        for preset in [
+            Weather2dSettings::rain_storm(0.25),
+            Weather2dSettings::snowfall(0.25),
+            Weather2dSettings::forest_sunbeams(0.25),
+            Weather2dSettings::moonlit_mist(0.25),
+        ] {
+            let a = preset.to_uniform_at_camera(base);
+            let b = preset.to_uniform_at_camera(moved);
+            assert_eq!(a.time_wind_rain_snow, b.time_wind_rain_snow);
+            for ((pa, rx, ry, period), (pb, ..)) in
+                phases_with_rates(&a).into_iter().zip(phases_with_rates(&b))
+            {
+                assert!(
+                    (0.0..period).contains(&f64::from(pa)),
+                    "{pa} outside [0, {period})"
+                );
+                let want = (f64::from(pa) + 7.0 * rx - 5.0 * ry).rem_euclid(period);
+                let gap = circular_gap(f64::from(pb), want, period);
+                assert!(
+                    gap < 2e-4,
+                    "phase moved by {gap} too much or too little at 100 km"
+                );
+            }
+        }
+
+        // The old shader formed these phases in `f32` from the `f32` camera origin. At 100 km that
+        // loses the move entirely in at least one lane, which is why this test can fail.
+        let u = Weather2dSettings::rain_storm(0.25).to_uniform();
+        #[allow(clippy::cast_possible_truncation)]
+        let f32_phase = |c: f64| {
+            let v = (c as f32) * u.fog_scales[2];
+            v - (v * (1.0 / 1024.0)).floor() * 1024.0
+        };
+        let f32_move = f64::from(f32_phase(base[0] + 7.0) - f32_phase(base[0]));
+        let exact_move = 7.0 * f64::from(u.fog_scales[2]);
+        assert!(
+            (f32_move - exact_move).abs() > 0.05,
+            "f32 phases unexpectedly kept a 7 px move at 100 km"
+        );
+    }
+
+    #[test]
+    fn camera_phases_are_zero_at_the_origin_and_for_non_finite_cameras() {
+        let rain = Weather2dSettings::rain_storm(0.25);
+        assert_eq!(rain.to_uniform(), rain.to_uniform_at_camera([0.0, 0.0]));
+        for cam in [
+            [0.0, 0.0],
+            [f64::NAN, f64::INFINITY],
+            [f64::NEG_INFINITY, -0.0],
+        ] {
+            let u = rain.to_uniform_at_camera(cam);
+            for lane in [u.cam_mist, u.cam_rain, u.cam_snow, u.cam_shaft_sway] {
+                assert_eq!(lane, [0.0; 4], "camera {cam:?}");
+            }
+        }
+        // A tiny negative origin must wrap below 1024, never to it.
+        let u = rain.to_uniform_at_camera([-1e-30, -1e-30]);
+        for lane in [u.cam_mist, u.cam_rain, u.cam_snow] {
+            assert!(lane.iter().all(|v| (0.0..1024.0).contains(v)), "{lane:?}");
+        }
+        assert!((0.0..1.0).contains(&u.cam_shaft_sway[1]));
+    }
+
+    #[test]
+    fn the_weather_shader_never_scales_the_camera_origin() {
+        let fs = WEATHER_2D_WGSL;
+        assert!(
+            !fs.contains("origin_inv_size.xy"),
+            "shader reads the camera origin"
+        );
+        assert!(
+            !fs.contains("wrap1024"),
+            "shader still wraps a camera term itself"
+        );
+        for lane in ["cam_mist", "cam_rain", "cam_snow", "cam_shaft_sway"] {
+            assert!(fs.contains(&format!("w_u.{lane}")), "shader ignores {lane}");
+        }
+    }
 
     #[test]
     fn weather2d_default_is_inactive_and_presets_pack_deterministically() {
