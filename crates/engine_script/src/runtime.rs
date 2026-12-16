@@ -596,7 +596,9 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    /// Spawns a behavior instance with optional parameter overrides (`stable_id -> ScriptValue`).
+    /// Spawns a behavior instance with optional parameter overrides. A key names
+    /// a stable ID first, falling back to an authored name. When both keys are
+    /// supplied for one field, its stable ID takes precedence.
     pub fn spawn_instance(
         &mut self,
         instance_id: u64,
@@ -610,17 +612,19 @@ impl ScriptRuntime {
         for sf in beh.states.values() {
             state.insert(sf.stable_id.clone(), sf.default_value.clone());
         }
-        for (ov_key, ov_val) in &param_overrides {
-            check_override(beh, ov_key, ov_val).map_err(|e| e.message(ov_key, asset_id))?;
-        }
         let mut params = BTreeMap::new();
+        for (key, value) in &param_overrides {
+            let id = checked_override_id(beh, key, value).map_err(|e| e.message(key, asset_id))?;
+            // When both spellings are supplied, the explicit ID wins regardless
+            // of map order. Both values must still pass the type check.
+            if key == id || !param_overrides.contains_key(id) {
+                params.insert(id.to_owned(), value.clone());
+            }
+        }
         for pf in beh.params.values() {
-            let val = param_overrides
-                .get(&pf.stable_id)
-                .or_else(|| param_overrides.get(&pf.authored_name))
-                .cloned()
-                .unwrap_or_else(|| pf.default_value.clone());
-            params.insert(pf.stable_id.clone(), val);
+            params
+                .entry(pf.stable_id.clone())
+                .or_insert_with(|| pf.default_value.clone());
         }
         self.instances.insert(
             instance_id,
@@ -2090,21 +2094,32 @@ impl OverrideError {
     }
 }
 
-/// Whether override `key` = `value` fits `beh`: a parameter it declares, by stable ID or
-/// authored name, of the value's type. The one rule [`ScriptRuntime::spawn_instance`] applies,
+/// Whether override `key` = `value` fits `beh`: a parameter it declares, by stable ID first
+/// and then by authored name, of the value's type. The rule [`ScriptRuntime::spawn_instance`] applies,
 /// so validation can judge an override without starting an instance.
 pub fn check_override(
     beh: &CompiledBehavior,
     key: &str,
     value: &ScriptValue,
 ) -> Result<(), OverrideError> {
+    checked_override_id(beh, key, value).map(|_| ())
+}
+
+// A rename can leave one field's stable ID as another field's authored
+// name. Resolve the stored ID first so a scene override keeps its target.
+fn checked_override_id<'a>(
+    beh: &'a CompiledBehavior,
+    key: &str,
+    value: &ScriptValue,
+) -> Result<&'a str, OverrideError> {
     let pf = beh
         .params
         .values()
-        .find(|p| p.stable_id == key || p.authored_name == key)
+        .find(|p| p.stable_id == key)
+        .or_else(|| beh.params.get(key))
         .ok_or(OverrideError::Unknown)?;
     if value.script_type() == pf.ty {
-        Ok(())
+        Ok(&pf.stable_id)
     } else {
         Err(OverrideError::WrongType {
             got: value.script_type(),
