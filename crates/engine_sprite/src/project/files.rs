@@ -219,6 +219,8 @@ pub(super) fn read_optional_checked(
 ) -> Result<Option<Vec<u8>>, ReadError> {
     let (path, metadata) = locate(root, name)?;
     let Some(checked) = metadata else {
+        #[cfg(test)]
+        tests::after_missing_leaf();
         // A NotFound lookup can also mean an intermediate component isn't a directory.
         if !path.parent().is_some_and(Path::is_dir) {
             return Err(ReadError::new(
@@ -270,6 +272,37 @@ pub(super) fn save(
 mod tests {
     use super::*;
     use crate::project::{OpenError, SpriteDocument};
+
+    std::thread_local! {
+        static REPLACE_PARENT: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn after_missing_leaf() {
+        if let Some(parent) = REPLACE_PARENT.take() {
+            fs::remove_dir(&parent).unwrap();
+            fs::write(parent, b"replacement").unwrap();
+        }
+    }
+
+    #[test]
+    fn open_refuses_a_parent_replaced_after_the_missing_leaf_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("folder");
+        fs::create_dir(&parent).unwrap();
+        let recipe = "folder/a.sprite.json";
+        SpriteDocument::open(dir.path(), recipe).unwrap();
+
+        // A pre-existing file parent fails earlier in locate on Linux.
+        REPLACE_PARENT.set(Some(parent.clone()));
+        let Err(message) = SpriteDocument::open(dir.path(), recipe) else {
+            panic!("accepted a missing recipe under a regular file");
+        };
+        assert_eq!(
+            message,
+            format!("inaccessible parent directory for {recipe}")
+        );
+        assert_eq!(fs::read(parent).unwrap(), b"replacement");
+    }
 
     #[test]
     fn read_and_measure_report_the_same_limit_and_keep_the_editor_message() {

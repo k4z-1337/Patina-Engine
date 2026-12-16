@@ -10749,3 +10749,19 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-files-parent-guard-test` (item 353)
+
+On Linux a regular file in the parent position already fails in `locate`.
+The new test calls `SpriteDocument::open` with an absent recipe. After the
+missing-leaf lookup, a one-shot thread-local test hook replaces the empty
+parent directory with a regular file. The shared `read_optional_checked`
+guard refuses the open and leaves the replacement intact.
+
+Temporarily weakening `Path::is_dir` to `Path::exists` made only the new
+test fail. With the guard restored, all 76 sprite tests passed on Linux with
+`import-authoring,sound-loop`. All seven file tests also passed five repeat
+runs with seven test threads. Formatting and strict Clippy passed on 1.98.1
+and 1.100.1 (native all targets and the wasm32-unknown-unknown library).
+The tests cross-checked for Windows MSVC on 1.98.1 without a Windows runtime
+run. README verified unaffected. No change to production behavior.
