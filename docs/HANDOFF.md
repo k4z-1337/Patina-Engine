@@ -10025,6 +10025,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Diagnostics (test-only): the slow-server and stalled-server tests now report the send and receive buffer sizes `getsockopt` gives on both sockets, sampled while stalled and at failure, together with the elapsed time and the bytes delivered.
         - On Linux, forced to fail, each socket reports a 4 MiB send buffer, which `TCP_NOTSENT_LOWAT` leaves uncapped. The client's receive buffer is 128 KiB. The server's receive buffer was 150 KB while stalled and 390 to 706 KB at failure. The stall test delivered 262 stale states (314,400 bytes).
         - The macOS numbers arrive with the next macOS CI run.
+        - Correction (hub #3326): on macOS the stalled-server test runs with default receive buffering, which reports 408,192 bytes. Only the wait tests' `socket_pair` requests a 4 KiB receive buffer. STATUS.md had said the stall test requested 4 KiB.
     - Not changed, per the ruling: `SO_RCVBUF` on accepted sockets, the 400-state bound and `SO_SNDBUF`. The stall test may still fail on macOS. The buffer ruling waits for its numbers.
     - Limits:
         - Nothing is claimed fixed on macOS until its CI runs there.
