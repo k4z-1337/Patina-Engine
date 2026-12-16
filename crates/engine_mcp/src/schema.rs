@@ -143,6 +143,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "session_info",
+        "events",
+        "Read session_info with no arguments for a snapshot and starting cursor. Poll with epoch=events.epoch and since=events.cursor (decimal) together. Up to 16 committed edit, undo, redo and document.open entries follow in cursor order. Polling never consumes them. If gap is truncated, epoch_changed or ahead, refresh map state and use the new snapshot cursor. Events live only in memory for this session.",
+    ),
+    (
+        "session_info",
         "hosted_by",
         "\"studio\" when Studio hosts the map and lends it to agents between frames; null otherwise.",
     ),
@@ -627,9 +632,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "session_info",
-            description: "Read map and grants.",
+            description: "Read map. Poll with epoch and decimal since.",
             access: Access::Read,
-            input: none.clone(),
+            input: {
+                let mut schema = object(json!({"since":string(),"epoch":string()}), &[]);
+                schema["dependentRequired"] = json!({"since":["epoch"],"epoch":["since"]});
+                schema
+            },
         },
         Tool {
             name: "session_lease",

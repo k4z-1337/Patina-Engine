@@ -1566,3 +1566,123 @@ fn hosted_loop_recovery_survives_failed_saves() {
     assert_eq!(metadata["loop_end_samples"], 7);
     assert!(!copy.exists());
 }
+
+#[test]
+fn event_cursor_includes_studio_commits_between_lends_and_reports_a_gap() {
+    let (_p, _s, _root, mut studio, c) = studio_sharing_meadowbrook();
+    let (c, start) = agent(&mut studio, c, |c| {
+        c.call("session_info", json!({}), true)["events"].clone()
+    });
+    let since = |v: &Value| json!({"since":v["cursor"],"epoch":v["epoch"]});
+    let entry = drag(&mut studio, [96.0, 96.0]);
+    let rev = studio.undo.revision();
+    let (c, seen) = agent(&mut studio, c, |c| {
+        let feed = c.call("session_info", since(&start), true)["events"].clone();
+        assert_eq!(feed["entries"][0]["actor"], "studio");
+        assert_eq!(feed["entries"][0]["entry"], entry.to_string());
+        assert_eq!(feed["entries"][0]["revision"], rev.to_string());
+        assert_eq!(feed["cursor"], "1");
+        c.call(
+            "transaction_apply",
+            set_xy(&json!(rev.to_string()), [110.0, 80.0], true),
+            true,
+        );
+        assert_eq!(
+            c.call("session_info", since(&feed), true)["events"]["entries"],
+            json!([])
+        );
+        c.call(
+            "transaction_apply",
+            set_xy(&json!(rev.to_string()), [110.0, 80.0], false),
+            true,
+        );
+        feed
+    });
+    let (c, current) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", since(&seen), true);
+        assert_eq!(info["events"]["entries"][0]["actor"], info["actor"]);
+        info["events"].clone()
+    });
+    for n in 0..=engine_scene::commands::LOG_LIMIT {
+        drag(&mut studio, [if n % 2 == 0 { 112.0 } else { 128.0 }, 80.0]);
+    }
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let feed = c.call("session_info", since(&current), true)["events"].clone();
+        assert_eq!(feed["gap"], "truncated");
+        assert_eq!(feed["entries"].as_array().unwrap().len(), 16);
+        assert_eq!(feed["entries"][15]["cursor"], feed["cursor"]);
+        assert_eq!(
+            feed["cursor"],
+            (u64::try_from(engine_scene::commands::LOG_LIMIT).unwrap() + 3).to_string()
+        );
+        let refreshed = c.call("session_info", since(&feed), true);
+        assert_eq!(refreshed["events"]["entries"], json!([]));
+        assert!(refreshed["events"]["gap"].is_null());
+    });
+}
+
+#[test]
+fn event_cursor_clips_merged_drags_and_skips_the_destination_tabs_old_history() {
+    const NORTH: &str = "scenes/north.scene.json";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let (c, start) = agent(&mut studio, c, |c| {
+        c.call("session_info", json!({}), true)["events"].clone()
+    });
+    let gesture = studio.start_gesture();
+    let move_to = |studio: &mut engine_editor::StudioState, x| {
+        studio
+            .move_entity_to(SceneEntityId(2), glam::Vec2::new(x, 64.0), Some(gesture))
+            .unwrap();
+    };
+    move_to(&mut studio, 96.0);
+    let (c, mid) = agent(&mut studio, c, |c| {
+        c.call(
+            "session_info",
+            json!({"epoch":start["epoch"],"since":start["cursor"]}),
+            true,
+        )["events"]
+            .clone()
+    });
+    move_to(&mut studio, 112.0);
+    move_to(&mut studio, 128.0);
+    studio.undo.end_gesture(gesture);
+    studio.save_scene().unwrap();
+    let outgoing = studio.undo.revision();
+    studio.open_project_file(NORTH);
+    let parked = drag(&mut studio, [144.0, 80.0]);
+    studio.open_project_file(MAIN);
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let opened = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,
+            "expected_revision":outgoing.to_string(),"dry_run":false}),
+            true,
+        );
+        let edit = c.call(
+            "transaction_apply",
+            set_xy(&opened["revision"], [160.0, 96.0], false),
+            true,
+        );
+        let events = c.call(
+            "session_info",
+            json!({"epoch":mid["epoch"],"since":mid["cursor"]}),
+            true,
+        )["events"]
+            .clone();
+        assert_eq!(events["cursor"], "5");
+        assert!(events["gap"].is_null());
+        let entries = events["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 4);
+        for row in &entries[..2] {
+            assert_eq!(row["actor"], "studio");
+            assert_eq!(row["entry"], mid["entries"][0]["entry"]);
+        }
+        assert_eq!(entries[1]["revision"], outgoing.to_string());
+        assert_eq!(entries[2]["kind"], "document.open");
+        assert_eq!(entries[2]["revision"], opened["revision"]);
+        assert_eq!(entries[2]["scene"], NORTH);
+        assert_eq!(entries[3]["entry"], edit["entry"]);
+        assert_ne!(entries[3]["entry"], parked.to_string());
+        assert!(!events.to_string().contains(root.to_str().unwrap()));
+    });
+}

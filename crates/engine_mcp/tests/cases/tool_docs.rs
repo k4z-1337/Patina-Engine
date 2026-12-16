@@ -435,3 +435,53 @@ fn docs_search_keeps_every_original_summary_and_field_description() {
         );
     }
 }
+
+#[test]
+fn event_cursor_is_discoverable_and_validates_both_fields() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = discovery_client(root.path(), false, false, false);
+    let listed = c.rpc("tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let schema = &tools.iter().find(|t| t["name"] == "session_info").unwrap()["inputSchema"];
+    for field in ["epoch", "since"] {
+        assert_eq!(schema["properties"][field]["type"], "string");
+    }
+    assert_eq!(
+        schema["dependentRequired"],
+        json!({"since":["epoch"],"epoch":["since"]})
+    );
+    let found = c.call("docs_search", json!({"query":"epoch_changed"}), true);
+    assert!(
+        found["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "session_info" && m["output"] == "events")
+    );
+    let start = c.call("session_info", json!({}), true)["events"].clone();
+    let epoch = &start["epoch"];
+    for bad in [
+        json!({"since":"0"}),
+        json!({"epoch":epoch}),
+        json!({"epoch":null,"since":"0"}),
+        json!({"epoch":"short","since":"0"}),
+        json!({"epoch":epoch,"since":0}),
+        json!({"epoch":epoch,"since":"0","limit":5}),
+    ] {
+        let error = c.call("session_info", bad, false);
+        assert_eq!(error["code"], "invalid_arguments");
+    }
+    for bad in ["", "-1", "00", "18446744073709551616"] {
+        let error = c.call("session_info", json!({"epoch":epoch,"since":bad}), false);
+        assert_eq!(error["code"], "invalid_id");
+        assert_eq!(error["path"], "since");
+    }
+    let ahead = c.call(
+        "session_info",
+        json!({"epoch":epoch,"since":u64::MAX.to_string()}),
+        true,
+    );
+    assert_eq!(ahead["events"]["gap"], "ahead");
+    assert_eq!(ahead["events"]["entries"], json!([]));
+    assert_eq!(c.call("session_info", json!({}), true)["events"], start);
+}

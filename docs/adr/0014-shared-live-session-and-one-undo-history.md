@@ -203,7 +203,7 @@ They cross only through files.
 ADR-0012 is "Accepted 2026-12-10 for the first headless editing slice of MCP-0" (`docs/adr/0012-local-scene-command-transport.md:3`). Its open points:
 
 - It asks for an SDK re-evaluation "when adding server notifications, cancellation and attached Studio sessions" (`:11`).
-- It says live cross-client undo "needs a shared running Studio session", and it leaves durable audit and persistent event cursors open (`:48`). No event cursor exists today.
+- It says live cross-client undo "needs a shared running Studio session", and it leaves durable audit and persistent event cursors open (`:48`). At the time of that assessment there was no event cursor. See [Polling map changes](#polling-map-changes).
 
 Elsewhere:
 
@@ -273,7 +273,7 @@ A human in Studio and agents over MCP cannot edit one project live:
   - a reviewed crate;
   - accepting the default ACL plus the token.
 - **The token** is a same-user guard, not authentication of people. (Item 210: it never crosses the connection. Host and client each prove it with an HMAC over the other's challenge, so a process that takes a dead host's endpoint is refused.)
-- **Change feed.** No event cursor exists today; this ADR adds one. Agents poll it first. Per ADR-0012:11, attaching Studio sessions (Phase 2) is when the MCP SDK must be re-evaluated, not later.
+- **Change feed.** Agents [poll the in-memory change feed](#polling-map-changes) first. Per ADR-0012:11, attaching Studio sessions (Phase 2) is when the MCP SDK must be re-evaluated, not later.
 
 ### (b) Leases
 
@@ -611,8 +611,24 @@ A local bridge with write permission can switch maps only while it is the sole a
 
 Studio offers **Share this map instead** in Undo History when viewing a different map. This uses the same command and requires all bridges to disconnect first. An attached writer may choose a saved map in the same project while sharing is enabled. Studio keeps the viewport and tab selection. It lends the actual held destination, including pending edits, or opens it in a background tab. The outgoing pump report belongs to the old history. The destination origin is installed before the next pump. A host that lends only one map refuses switching.
 
+### Polling map changes
+
+On the `codex-session-event-cursor` branch, the first `session_info` snapshot establishes a baseline for the session. It does not replay earlier edits. Call with `{}` to get the current `events.epoch` and `events.cursor` with an empty `entries` list. Pass both values back on the next call. For example, given the corresponding values from a snapshot, the arguments would be
+
+```json
+{"epoch":"900fd59a2cfb4f8f5f16deab87b3e513","since":"7"}
+```
+
+The read requires no write grant. Each response gives a new position in `events`. Keep the epoch and cursor together. A poll with the current position has an empty list. Reads are independent and never consume another client’s events. A bridge can disconnect and resume polling while the hosting session lives. Restarting a host, restarting sharing in Studio or reopening the session for an upgrade creates a fresh random 128-bit epoch. This public identifier grants no access.
+
+The host retains at most 16 events. Each has a decimal string `cursor`, a decimal map `revision`, an `actor` and a `kind`. A committed `edit`, `undo` or `redo` carries the history `entry` ID. Each revision of a merged gesture keeps the same entry ID. For touched paths still available in history, look up the entry in `history_list`. A `document.open` event names the new project-relative `scene`. Switching counts once, including when returning to a previous map. The destination’s earlier history is excluded. Use `revision` for optimistic edits, since a switch can advance it by more than one. Previews, refusals, saves, lease changes and view changes without a map revision do not advance the cursor.
+
+When `events.gap` is null, `events.entries` contains all events after `since` in cursor order. A `truncated` gap returns the retained suffix only. An `epoch_changed` gap or an `ahead` cursor returns no entries. After any gap, take a new snapshot, refresh the map and resume from that snapshot’s position. A missing switch may have changed which map an edit belongs to.
+
+The feed lives in the host session and uses the same committed log for both Studio and headless maps. It reads the bounded tail before switching and when polling. No map copies, document contents, absolute file paths or session credentials are added to events. The handshake and saved formats are unchanged.
+
 Still outstanding on this branch:
-- an event cursor;
+- live feed display in Studio, notifications and persistent event cursors;
 - other document leases, selection or activity presence, scopes, proposals or approvals;
 - path-level conflict detection (`conflict_path` only reports where a refused edit met the newer change);
 - a durable edit journal or audit;

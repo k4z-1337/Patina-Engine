@@ -1204,6 +1204,7 @@ fn lease_blocks_upgrade_and_restore_and_keeps_ids_distinct_across_reopen() {
     let _host = host(root, &sessions);
     let mut a = Client::launch_as(client(root, &sessions, true), "agent-a");
     let mut b = Client::launch_as(client(root, &sessions, true), "agent-b");
+    let start = a.call("session_info", json!({}), true)["events"].clone();
     let held = acquire(&mut a);
     let original = tree(root);
     let plan = b.call("project_upgrade", json!({"operation":"dry_run"}), true);
@@ -1217,7 +1218,12 @@ fn lease_blocks_upgrade_and_restore_and_keeps_ids_distinct_across_reopen() {
         json!({"op":"release","lease_id":held["lease_id"],"dry_run":false}),
         true,
     );
+    // Neither the lease actions nor refused upgrades are map revisions.
+    assert_eq!(poll(&mut b, &start), start);
     let applied = b.call("project_upgrade", apply, true);
+    let reopened = poll(&mut a, &start);
+    assert_eq!(reopened["gap"], "epoch_changed");
+    assert_eq!(reopened["entries"], json!([]));
     assert!(root.join("patina.project.json").is_file());
     let upgraded = tree(root);
     let next = acquire(&mut a);
@@ -1239,6 +1245,7 @@ fn lease_blocks_upgrade_and_restore_and_keeps_ids_distinct_across_reopen() {
         true,
     );
     b.call("project_upgrade", restore, true);
+    assert_eq!(poll(&mut b, &reopened)["gap"], "epoch_changed");
     assert!(!root.join("patina.project.json").exists());
 }
 
@@ -1689,4 +1696,133 @@ fn a_conflict_names_where_the_edits_met_the_change() {
             "{query}: {hits}"
         );
     }
+}
+
+fn poll(c: &mut Client, previous: &Value) -> Value {
+    c.call(
+        "session_info",
+        json!({"epoch":previous["epoch"],"since":previous["cursor"]}),
+        true,
+    )["events"]
+        .clone()
+}
+
+#[test]
+fn event_cursor_survives_reconnect_and_orders_two_agents_edits_undo_and_redo() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let mut first = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "alice");
+    let mut b = Client::launch_as(client(root, &sessions, true), "bob");
+    let snapshot = a.call("session_info", json!({}), true);
+    let start = &snapshot["events"];
+    assert_eq!(start["cursor"], "0");
+    assert_eq!(poll(&mut b, start), *start);
+    let rev = &snapshot["revision"];
+    let edit = set_xy(&mut a, "2", [320.0, 48.0], rev, true);
+    set_xy(&mut b, "2", [321.0, 48.0], rev, false);
+    let seen = poll(&mut b, start);
+    assert_eq!(seen["cursor"], "1");
+    assert!(seen["gap"].is_null());
+    let event = &seen["entries"][0];
+    assert_eq!(event["kind"], "edit");
+    assert_eq!(event["actor"], "stdio:alice");
+    assert_eq!(event["revision"], edit["revision"]);
+    assert_eq!(event["entry"], edit["entry"]);
+    assert!(event["entry"].is_string());
+    assert_eq!(poll(&mut a, start), seen, "polling never consumes events");
+    // A validated zero move commits no entry and does not advance either clock.
+    let same = b.call(
+        "transaction_apply",
+        json!({"expected_revision":edit["revision"],
+        "label":"Zero move","dry_run":false,
+        "edits":[{"op":"entities.move","entities":["2"],"delta":[0.0,0.0]}]}),
+        true,
+    );
+    assert_eq!(same["revision"], edit["revision"]);
+    assert_eq!(same["applied"], 0);
+    assert_eq!(poll(&mut a, &seen)["entries"], json!([]));
+    let undo = b.call(
+        "undo",
+        json!({"entry":event["entry"],"expected_revision":edit["revision"]}),
+        true,
+    );
+    let redo = b.call(
+        "redo",
+        json!({"entry":event["entry"],"expected_revision":undo["revision"]}),
+        true,
+    );
+    let edited = set_xy(&mut b, "2", [64.0, 48.0], &redo["revision"], true);
+    let after = poll(&mut a, &seen);
+    assert_eq!(after["cursor"], "4");
+    assert_eq!(after["entries"].as_array().unwrap().len(), 3);
+    for (row, (cursor, kind, result)) in after["entries"].as_array().unwrap().iter().zip([
+        ("2", "undo", undo),
+        ("3", "redo", redo),
+        ("4", "edit", edited),
+    ]) {
+        assert_eq!(row["cursor"], cursor);
+        assert_eq!(row["kind"], kind);
+        assert_eq!(row["actor"], "stdio:bob");
+        assert_eq!(row["revision"], result["revision"]);
+        assert_eq!(row["entry"], result["entry"]);
+    }
+    drop(a);
+    drop(b);
+    let mut reader = Client::launch_as(client(root, &sessions, false), "reader");
+    assert_eq!(poll(&mut reader, &seen), after);
+    assert_eq!(poll(&mut reader, &after)["entries"], json!([]));
+    drop(first.0.stdin.take());
+    assert!(first.0.wait().unwrap().success());
+    drop(reader);
+    let _second = host(root, &sessions);
+    let mut reader = Client::launch_as(client(root, &sessions, false), "reader");
+    let reset = poll(&mut reader, start);
+    assert_ne!(reset["epoch"], start["epoch"]);
+    assert_eq!(reset["gap"], "epoch_changed");
+    assert_eq!(reset["entries"], json!([]));
+    assert!(poll(&mut reader, &reset)["gap"].is_null());
+}
+
+#[test]
+fn event_cursor_tracks_only_committed_document_switches() {
+    let project = two_maps();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut c = Client::launch_as(client(root, &sessions, true), "writer");
+    let snap = c.call("session_info", json!({}), true);
+    let start = &snap["events"];
+    for (path, dry) in [(MAP, false), (SECOND, true)] {
+        c.call(
+            "project_file_edit",
+            open_args(path, &snap["revision"], dry),
+            true,
+        );
+        assert_eq!(poll(&mut c, start), *start);
+    }
+    let out = c.call(
+        "project_file_edit",
+        open_args(SECOND, &snap["revision"], false),
+        true,
+    );
+    let back = c.call(
+        "project_file_edit",
+        open_args(MAP, &out["revision"], false),
+        true,
+    );
+    let events = poll(&mut c, start);
+    assert_eq!(events["epoch"], start["epoch"]);
+    assert_eq!(events["cursor"], "2");
+    assert_eq!(
+        events["entries"],
+        json!([
+            {"kind":"document.open","cursor":"1","actor":"stdio:writer","scene":SECOND,"revision":out["revision"]},
+            {"kind":"document.open","cursor":"2","actor":"stdio:writer","scene":MAP,"revision":back["revision"]}
+        ])
+    );
+    assert_eq!(poll(&mut c, &events)["entries"], json!([]));
 }

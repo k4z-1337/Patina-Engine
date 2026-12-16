@@ -10617,3 +10617,13 @@ One additional bounded frame can be in the forwarder per connection. Beats follo
 The final u64 lease ID is issued once and further attempts fail without wrapping. Stopping and restarting sharing in the same Studio rejects stale release and break IDs on preview and apply. Headless shared-map Trash refusals now explain how to stop the host. Studio retains its own guidance.
 
 Linux passed 24 MCP library tests, 40 selected stdio cases and registered component acceptance. Both pressure tests passed 20 additional runs apiece. Formatting and strict MCP Clippy passed. Windows MSVC checked `engine_session` across targets. Missing Windows C headers (`assert.h` in ring) blocked the MCP cross-check before its Rust code compiled. Windows and macOS runtime checks remain open.
+
+## Codex branch `codex-session-event-cursor` (from `dab701e`)
+
+The old `session_info` rejected poll arguments and returned no cursor. The per-map change log coalesces gestures, and the session audit also records actions without map revisions. Neither provided a poll across map switches.
+
+The first `session_info` snapshot starts an in-memory cursor for the session. Read `events.epoch` and `events.cursor`, then send them together as `epoch` and `since`. The host projects the last 16 committed revisions from the real history on a read or before switching. Each merged drag revision uses its original entry ID. A committed `document.open` advances the cursor once and skips the destination’s prior history. Reconnects retain the cursor. A non-null gap requires a fresh snapshot. See [ADR-0014](adr/0014-shared-live-session-and-one-undo-history.md#polling-map-changes).
+
+History entries expose touched paths on demand through `history_list`. The commit log holds IDs only, so polling avoids regenerating potentially large path lists. Undo History has no new feed display. It would require access to the same session between lends, including when the shared map is parked. Notifications, persistence and crash replay remain open. No protocol or project format changed.
+
+Three regressions failed on the previous host. All 554 MCP tests passed on Linux, covering two writers, read-only reconnect, host restart, upgrade and restore, no-op and refused edits, merged gestures, switching to a parked map with pending edits, and an overrun larger than the history log. All eight `tools/list` variants fit below 32,768 bytes. The largest was 32,746 bytes. Strict MCP Clippy, workspace formatting and the tooling boundary check passed. Windows and macOS runtime checks remain open.
