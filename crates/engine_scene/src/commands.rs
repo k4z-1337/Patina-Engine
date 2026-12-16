@@ -1073,6 +1073,9 @@ pub struct UndoStack<D = SceneDocument> {
     log_dropped: u64,
     /// The person's gestures in progress that Studio watches, by gesture ID.
     gestures: BTreeMap<u64, GestureGuard>,
+    // Present only while the embedded host has handed a leased map back to Studio.
+    #[cfg(not(target_family = "wasm"))]
+    lease_guard: Option<(std::sync::Weak<()>, std::time::Instant, String)>,
 }
 
 /// The most paths a watched gesture keeps of what others changed during it. Past it, the whole
@@ -1177,6 +1180,8 @@ impl<D> UndoStack<D> {
             log: std::collections::VecDeque::new(),
             log_dropped: 0,
             gestures: BTreeMap::new(),
+            #[cfg(not(target_family = "wasm"))]
+            lease_guard: None,
         }
     }
 
@@ -1393,7 +1398,28 @@ impl<D> UndoStack<D> {
         take_entry_id(&NEXT_ENTRY_ID)
     }
 
+    /// The host installs a transient write refusal while lending the map back to
+    /// the person. Dropping the lease or host invalidates the guard immediately.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn set_lease_guard(
+        &mut self,
+        guard: Option<(std::sync::Weak<()>, std::time::Instant, String)>,
+    ) {
+        self.lease_guard = guard;
+    }
+
     pub(crate) fn next_revision(&self) -> Result<u64, SceneSdkError> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((live, until, reason)) = &self.lease_guard
+            && live.upgrade().is_some()
+            && std::time::Instant::now() < *until
+        {
+            return Err(SceneSdkError::NothingToChange(reason.clone()));
+        }
+        self.preview_revision()
+    }
+
+    pub(crate) fn preview_revision(&self) -> Result<u64, SceneSdkError> {
         self.revision
             .checked_add(1)
             .ok_or_else(|| SceneSdkError::Io("Scene revision exhausted".into()))
