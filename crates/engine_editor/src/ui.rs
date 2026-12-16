@@ -4640,10 +4640,12 @@ fn draw_viewport_overlays(
     // 3. Map dimensions & 640x360 camera caption below painted bounds (when visible)
     if studio.pie.is_none() {
         let (bmin, bmax) = studio.painted_map_tile_bounds();
-        let w_tiles = (bmax.x - bmin.x + 1).max(1);
-        let h_tiles = (bmax.y - bmin.y + 1).max(1);
+        // Inclusive spans and the far edge can pass the i32 range, so widen first.
+        let (lo, hi) = (bmin.as_i64vec2(), bmax.as_i64vec2());
+        let w_tiles = (hi.x - lo.x + 1).max(1);
+        let h_tiles = (hi.y - lo.y + 1).max(1);
         let bl_px = studio.camera().world_to_screen(
-            Vec2::new(bmin.x as f32 * ts, (bmax.y + 1) as f32 * ts),
+            glam::I64Vec2::new(lo.x, hi.y + 1).as_vec2() * ts,
             vp_px_vec,
             ts,
         );

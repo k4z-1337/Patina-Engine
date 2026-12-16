@@ -645,6 +645,10 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
             let (Ok(cx), Ok(cy)) = (cx_s.parse::<i32>(), cy_s.parse::<i32>()) else {
                 continue;
             };
+            // A chunk past the i32 tile range holds no tile a coordinate reaches.
+            let (Some(bx), Some(by)) = (cx.checked_mul(side), cy.checked_mul(side)) else {
+                continue;
+            };
             for (idx, &val) in cells.iter().enumerate() {
                 if val == 0 {
                     continue;
@@ -652,8 +656,14 @@ fn render_debug_preview(doc: &SceneDocument, sim: Option<&IsolatedSim>, focus: V
                 let Ok(idx_i32) = i32::try_from(idx) else {
                     continue;
                 };
-                let wx = (cx * side + idx_i32 % side) as f32 * ts;
-                let wy = (cy * side + idx_i32 / side) as f32 * ts;
+                let (Some(x), Some(y)) = (
+                    bx.checked_add(idx_i32 % side),
+                    by.checked_add(idx_i32 / side),
+                ) else {
+                    continue;
+                };
+                let wx = x as f32 * ts;
+                let wy = y as f32 * ts;
                 draw_rect(
                     &mut img,
                     Vec2::new(wx, wy) - focus + half,
