@@ -29,7 +29,8 @@ pub const MAX_VISIBILITY_INDICES_2D: u32 = 16_384;
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct VisibilityVertex2d {
-    /// World-space 2D position in logical pixels.
+    /// World-space 2D position in logical pixels. The renderer uploads it relative to the
+    /// camera origin, subtracted in `f64`.
     pub pos_world: [f32; 2],
     /// Normalized radial distance from observer (`0.0` at center, `1.0` at outer sight perimeter).
     pub radial_t: f32,
@@ -45,8 +46,9 @@ pub struct GpuFogOfWar2dUniform {
     pub unexplored_rgba: [f32; 4],
     /// Explored-but-not-currently-visible tint RGB + brightness multiplier (`0.0..=1.0`).
     pub explored_tint_strength: [f32; 4],
-    /// `[grid_origin_x, grid_origin_y, inv_grid_world_w, inv_grid_world_h]`.
-    pub grid_origin_inv_size: [f32; 4],
+    /// `[camera_origin_x - grid_origin_x, camera_origin_y - grid_origin_y, inv_grid_world_w,
+    /// inv_grid_world_h]`. The offset is computed in `f64`, so the shader adds only small values.
+    pub grid_offset_inv_size: [f32; 4],
     /// `[has_explored_grid (0/1), explored_desaturation (0..1), 0.0, 0.0]`.
     pub flags_pad: [f32; 4],
 }
@@ -820,9 +822,22 @@ impl FogOfWar2dSettings {
         }
     }
 
-    /// Packs uniform parameters for [`FOG_OF_WAR_2D_WGSL`].
+    /// Packs uniform parameters for [`FOG_OF_WAR_2D_WGSL`] for a camera whose origin is the world
+    /// origin. The renderer uses [`Self::to_uniform_at_camera`].
     #[must_use]
     pub fn to_uniform(&self, grid: Option<&FogOfWarGrid2d>) -> GpuFogOfWar2dUniform {
+        self.to_uniform_at_camera(grid, [0.0, 0.0])
+    }
+
+    /// Packs uniform parameters for [`FOG_OF_WAR_2D_WGSL`] with the camera's top-left world origin.
+    /// The camera-to-grid offset is subtracted in `f64`, so the shader never cancels two large
+    /// world coordinates.
+    #[must_use]
+    pub fn to_uniform_at_camera(
+        &self,
+        grid: Option<&FogOfWarGrid2d>,
+        camera_origin_world: [f64; 2],
+    ) -> GpuFogOfWar2dUniform {
         let unit = |v: f32, default: f32| {
             let c = if v.is_finite() {
                 v.clamp(0.0, 1.0)
@@ -831,18 +846,22 @@ impl FogOfWar2dSettings {
             };
             if c == 0.0 { 0.0 } else { c }
         };
-        let (grid_origin_inv_size, has_grid) = if let Some(g) = grid {
+        let (grid_offset_inv_size, has_grid) = if let Some(g) = grid {
             let ws = g.world_size_px();
-            let ox = if g.origin_world[0].is_finite() {
-                g.origin_world[0]
-            } else {
-                0.0
+            let offset = |camera: f64, grid_origin: f32| {
+                let camera = if camera.is_finite() { camera } else { 0.0 };
+                let grid_origin = if grid_origin.is_finite() {
+                    f64::from(grid_origin)
+                } else {
+                    0.0
+                };
+                // A camera-to-grid distance in world pixels, rounded to the f32 the shader reads.
+                #[allow(clippy::cast_possible_truncation)]
+                let d = (camera - grid_origin) as f32;
+                if d == 0.0 || !d.is_finite() { 0.0 } else { d }
             };
-            let oy = if g.origin_world[1].is_finite() {
-                g.origin_world[1]
-            } else {
-                0.0
-            };
+            let ox = offset(camera_origin_world[0], g.origin_world[0]);
+            let oy = offset(camera_origin_world[1], g.origin_world[1]);
             let inv_w = if ws[0].is_finite() && ws[0] > 1e-4 {
                 1.0 / ws[0]
             } else {
@@ -870,7 +889,7 @@ impl FogOfWar2dSettings {
                 unit(self.explored_tint[2], 0.85),
                 unit(self.explored_brightness, 0.34),
             ],
-            grid_origin_inv_size,
+            grid_offset_inv_size,
             flags_pad: [has_grid, unit(self.explored_desaturation, 0.60), 0.0, 0.0],
         }
     }
@@ -905,8 +924,10 @@ struct VisVsOut {
 fn vs_visibility_mask(
     @location(0) pos_radial_feather: vec4<f32>,
 ) -> VisVsOut {
-    let nx = (pos_radial_feather.x - cam.origin_inv_size.x) * cam.origin_inv_size.z * 2.0 - 1.0;
-    let ny = 1.0 - (pos_radial_feather.y - cam.origin_inv_size.y) * cam.origin_inv_size.w * 2.0;
+    // Positions arrive camera-relative (subtracted in f64 on the CPU), so no large world
+    // coordinates cancel here under Metal's fast math.
+    let nx = pos_radial_feather.x * cam.origin_inv_size.z * 2.0 - 1.0;
+    let ny = 1.0 - pos_radial_feather.y * cam.origin_inv_size.w * 2.0;
     var out: VisVsOut;
     out.pos = vec4<f32>(nx, ny, 0.0, 1.0);
     out.radial_feather = pos_radial_feather.zw;
@@ -931,7 +952,7 @@ struct Camera2d {
 struct GpuFogOfWar2dUniform {
     unexplored_rgba: vec4<f32>,
     explored_tint_strength: vec4<f32>,
-    grid_origin_inv_size: vec4<f32>,
+    grid_offset_inv_size: vec4<f32>,
     flags_pad: vec4<f32>,
 };
 
@@ -946,7 +967,6 @@ struct FogVsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) rel_px: vec2<f32>,
-    @location(2) @interpolate(flat) cam_origin: vec2<f32>,
 };
 
 @vertex
@@ -969,7 +989,6 @@ fn vs_fog_of_war(@builtin(vertex_index) vid: u32) -> FogVsOut {
         uv.x / max(cam.origin_inv_size.z, 1e-6),
         uv.y / max(cam.origin_inv_size.w, 1e-6),
     );
-    out.cam_origin = cam.origin_inv_size.xy;
     return out;
 }
 
@@ -980,8 +999,9 @@ fn fs_fog_of_war(in: FogVsOut) -> @location(0) vec4<f32> {
 
     var explored: f32 = 0.0;
     if (fog_u.flags_pad.x > 0.5) {
-        let grid_uv = ((in.cam_origin - fog_u.grid_origin_inv_size.xy) + in.rel_px)
-            * fog_u.grid_origin_inv_size.zw;
+        // The camera-to-grid offset is subtracted in f64 on the CPU; Metal's fast math could
+        // reassociate `(camera - grid) + rel` and lose everything below the f32 spacing.
+        let grid_uv = (fog_u.grid_offset_inv_size.xy + in.rel_px) * fog_u.grid_offset_inv_size.zw;
         let in_bounds = grid_uv.x >= 0.0 && grid_uv.x <= 1.0 && grid_uv.y >= 0.0 && grid_uv.y <= 1.0;
         let sampled = textureSampleLevel(
             explored_tex,
@@ -1136,5 +1156,58 @@ mod tests {
             !cone.contains_point_world([10.0, 50.0]),
             "behind observer must be outside directional cone"
         );
+    }
+
+    /// Metal compiles with fast math, which may reassociate `(camera - grid) + rel` into
+    /// `(camera + rel) - grid`. At 100 km that loses everything below the 8 px f32 spacing, so the
+    /// uniform must carry the small camera-to-grid offset, not either world origin.
+    #[test]
+    fn the_fog_uniform_carries_a_small_camera_to_grid_offset_at_100_km() {
+        let settings = FogOfWar2dSettings::default();
+        let grid = FogOfWarGrid2d::new(16, 16, [100_000_000.0, 100_000_000.0], 4.0);
+        let u = settings.to_uniform_at_camera(Some(&grid), [100_000_000.0, 100_000_000.0]);
+        assert_eq!(&u.grid_offset_inv_size[..2], &[0.0, 0.0]);
+        let u = settings.to_uniform_at_camera(Some(&grid), [100_000_024.0, 99_999_992.0]);
+        assert_eq!(&u.grid_offset_inv_size[..2], &[24.0, -8.0]);
+        assert_eq!(&u.grid_offset_inv_size[2..], &[1.0 / 64.0, 1.0 / 64.0]);
+        // The camera-less form is the camera at the world origin.
+        assert_eq!(
+            settings.to_uniform(Some(&grid)),
+            settings.to_uniform_at_camera(Some(&grid), [0.0, 0.0])
+        );
+        assert_eq!(
+            settings.to_uniform(Some(&grid)).grid_offset_inv_size[0],
+            -100_000_000.0
+        );
+    }
+
+    /// The fog, visibility-mask, water and distortion shaders read camera-relative positions and
+    /// must not subtract the camera origin again (see the test above for why).
+    #[test]
+    fn camera_relative_shaders_never_subtract_the_camera_origin() {
+        for (name, src) in [
+            ("fog of war", FOG_OF_WAR_2D_WGSL),
+            ("visibility mask", VISIBILITY_MASK_2D_WGSL),
+            ("water", crate::water::WATER_2D_WGSL),
+            ("distortion", crate::distortion::DISTORTION_2D_WGSL),
+        ] {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for pattern in [
+                "- camera.origin_inv_size.x",
+                "- cam.origin_inv_size.x",
+                "- camera.origin_inv_size.y",
+                "- cam.origin_inv_size.y",
+                "cam_origin",
+            ] {
+                assert!(
+                    !code.contains(pattern),
+                    "{name} shader contains `{pattern}`"
+                );
+            }
+        }
     }
 }

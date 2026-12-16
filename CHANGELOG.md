@@ -9,6 +9,7 @@ All notable changes to the engine repository are documented in this file.
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).
 - `CompositePass::encode` returns the number of draws it recorded (up to 5), and `RenderFrameStats::draw_calls` counts each of them instead of one per composite.
 - With the `profiling` feature, `GpuFrameSample` gains `phase_ns`: the frame split at a timestamp before each `RenderPhase` (`GPU_PHASES` entries). Struct literals of `GpuFrameSample` need the new field. Frame-budget receipts report it as `gpu_window.phases`.
+- `engine_gpu_2d`: fog of war, water, distortion and visibility-mask positions are uploaded relative to the camera, computed in `f64`, so Metal's fast math cannot cancel 100 km coordinates. `GpuFogOfWar2dUniform::grid_origin_inv_size` is renamed `grid_offset_inv_size` and now holds the camera-to-grid offset; `FogOfWar2dSettings::to_uniform_at_camera` takes the camera origin. Code that fills `GpuWater2d`, `GpuDistortion2d` or `VisibilityVertex2d` for these shaders itself must pass camera-relative positions.
 
 ### WebSocket client
 

@@ -9016,6 +9016,7 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 222. **CI: what run 49497138215 (eb20dd3) showed on macOS, for the renderer goal.**
     - The macOS job reached the tests for the first time since item 209 and failed in `engine_gpu_2d`: `hardening_regressions::repro_s45_bug6_fow_weather_water_and_distortion_2d_preserve_subpixel_precision_at_100km` ("FoW + Water2d at +100km diverged from origin due to WGSL f32 world-pos cancellation (max_channel_diff=168)").
     - That crate is the new renderer's, not yet wired into the engine; the test passes on Linux here. It is left for the renderer goal (Goal 5), as the SwiftShader frame-budget failure is, and is named here so it is not mistaken for a Phase 2 regression.
+    - Root cause and fix: item 315.
     - README verified unaffected.
 
 223. **Goal 1, ADR-0014 Phase 2, slice S8: the Undo History panel for a shared map, and the window's wake proven.**
@@ -10281,6 +10282,14 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - Workspace Clippy with `net,debug,steam` passes on 1.98.1 and 1.100.1. `engine_net` Clippy passes with all features, for wasm32 and for `x86_64-pc-windows-msvc`.
         - The distribution checks (11) pass.
     - **Not yet proven on macOS or Windows.** The macOS failure in STATUS.md stays open until macOS CI passes the stall tests on `main`.
+
+315. **Rendering: the new 2D renderer's fog of war, water and distortion read camera-relative positions, for item 222's macOS failure** (Peter, hub #3326). On macOS, `hardening_regressions::repro_s45_bug6_fow_weather_water_and_distortion_2d_preserve_subpixel_precision_at_100km` failed with `max_channel_diff=168`; it passes on Linux.
+    - Cause, from reading the code (it cannot be reproduced on Linux): wgpu-hal 30.0.2 builds Metal libraries with default `MTLCompileOptions` and never turns fast math off, and Metal's default allows reassociation. The fog-of-war fragment shader computed `(camera_origin - grid_origin) + rel_px`, and the water, distortion and visibility-mask vertex shaders `(position - camera_origin) + offset`, each with two coordinates near 1e8. Evaluated as written, the large terms cancel exactly. Reassociated to `(camera_origin + rel_px) - grid_origin`, everything below the f32 spacing at 1e8 (8 px) is lost. Vulkan and GL on Linux evaluate as written. Sprites, shapes, glyphs and meshes were already uploaded camera-relative in f64 (`Sprite2d::packed_gpu_pos_rel_px`) and were never affected.
+    - The fix, in `engine_gpu_2d` only: the renderer uploads water and distortion positions and visibility-mask vertices relative to the camera origin, subtracted in f64 (`camera_relative_px`), and their shaders no longer subtract `camera.origin_inv_size.xy`. `FogOfWar2dSettings::to_uniform_at_camera` computes the camera-to-grid offset in f64; `GpuFogOfWar2dUniform::grid_origin_inv_size` became `grid_offset_inv_size`, and `to_uniform` is the camera at the world origin. No tolerance, threshold or platform `cfg` changed.
+    - Tests: `the_fog_uniform_carries_a_small_camera_to_grid_offset_at_100_km`, `camera_relative_positions_are_exact_small_offsets_at_100_km`, and `camera_relative_shaders_never_subtract_the_camera_origin`, which fails on the previous shaders. On Linux the GPU output must stay byte-identical, since the f64 difference rounds to the same f32 the shader computed.
+    - Not changed: `shadow2d`'s four quad vertex shaders have the same `(origin - camera) + offset` shape but their own anchor-relative packing and no 100 km test; they are named here, not fixed. Weather wraps the camera term on its own before adding the small relative term, so nothing cancels.
+    - Gates: format check; `engine_gpu_2d --all-features` with `ENGINE_GPU_TESTS=1`, one thread, 290 passed on Mesa Vulkan and 290 on GL, including the 100 km test and the live fog-of-war, water, distortion and visibility tests; workspace Clippy with `net,debug,steam` on 1.98.1 and 1.100.1; `engine_gpu_2d` Clippy with all features and for wasm32.
+    - Not yet proven: only macOS CI can show the Metal failure gone. It stays open in STATUS.md until then.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

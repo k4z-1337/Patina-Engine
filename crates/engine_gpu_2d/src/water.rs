@@ -197,7 +197,8 @@ impl Water2dRegion {
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct GpuWater2d {
-    /// `[pos_x, pos_y, width_px, height_px]` in world pixels.
+    /// `[pos_x, pos_y, width_px, height_px]` in world pixels. The renderer uploads `pos` relative
+    /// to the camera origin, subtracted in `f64`.
     pub pos_size: [f32; 4],
     /// Shallow water linear RGBA `[r, g, b, opacity]`.
     pub tint_rgba: [f32; 4],
@@ -255,12 +256,14 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstIn) -> VsOut {
         vec2<f32>(0.0, 1.0),
     );
     let corner = corners[vid];
-    let rel_px = (inst.pos_size.xy - camera.origin_inv_size.xy) + corner * inst.pos_size.zw;
+    // `pos_size.xy` arrives camera-relative (subtracted in f64 on the CPU), so no large world
+    // coordinates cancel here. Metal's fast math may reassociate `(a - b) + c`.
+    let rel_px = inst.pos_size.xy + corner * inst.pos_size.zw;
     let screen_uv = rel_px * camera.origin_inv_size.zw;
     let ndc_x = screen_uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - screen_uv.y * 2.0;
 
-    let shore_uv_y = (inst.pos_size.y - camera.origin_inv_size.y) * camera.origin_inv_size.w;
+    let shore_uv_y = inst.pos_size.y * camera.origin_inv_size.w;
     let amp_uv_x = inst.wave_params.x * camera.origin_inv_size.z;
     let refr_uv_x = inst.fx_params.y * camera.origin_inv_size.z;
 

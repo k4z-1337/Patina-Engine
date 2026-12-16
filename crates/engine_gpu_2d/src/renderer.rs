@@ -420,6 +420,21 @@ impl SpriteFx2d {
     }
 }
 
+/// `v - origin` in `f64`, for positions uploaded camera-relative. Shaders then never subtract
+/// two large world coordinates: Metal compiles with fast math, which may reassociate
+/// `(pos - camera) + offset` into `(pos + offset) - camera` and lose everything below the `f32`
+/// spacing (8 px at 100 km). Non-finite input passes through for the caller's own fallback.
+fn camera_relative_px(v: f32, origin: f64) -> f32 {
+    if !v.is_finite() || !origin.is_finite() {
+        return v;
+    }
+    // Rounds a camera-relative screen-scale distance to the f32 the GPU reads, as
+    // `Sprite2d::packed_gpu_pos_rel_px` does; there is no integer or length here.
+    #[allow(clippy::cast_possible_truncation)]
+    let rel = (f64::from(v) - origin) as f32;
+    rel
+}
+
 /// One sprite draw command submitted to [`Renderer2d::render`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sprite2d {
@@ -9703,7 +9718,12 @@ impl Renderer2d {
             if let Some(water) = self.water.as_ref() {
                 let water_gpu: Vec<GpuWater2d> = water_regions[..water_count_usize]
                     .iter()
-                    .map(Water2dRegion::to_gpu)
+                    .map(|region| {
+                        let mut g = region.to_gpu();
+                        g.pos_size[0] = camera_relative_px(g.pos_size[0], cam_origin_f64[0]);
+                        g.pos_size[1] = camera_relative_px(g.pos_size[1], cam_origin_f64[1]);
+                        g
+                    })
                     .collect();
                 gpu.write_buffer(water.inst_buf, 0, bytemuck::cast_slice(&water_gpu))?;
             }
@@ -9725,7 +9745,12 @@ impl Renderer2d {
             if let Some(dist) = self.distortion.as_ref() {
                 let dist_gpu: Vec<GpuDistortion2d> = distortions[..dist_count_usize]
                     .iter()
-                    .map(Distortion2d::to_gpu)
+                    .map(|lens| {
+                        let mut g = lens.to_gpu();
+                        g.rect[0] = camera_relative_px(g.rect[0], cam_origin_f64[0]);
+                        g.rect[1] = camera_relative_px(g.rect[1], cam_origin_f64[1]);
+                        g
+                    })
                     .collect();
                 gpu.write_buffer(dist.inst_buf, 0, bytemuck::cast_slice(&dist_gpu))?;
             }
@@ -9749,12 +9774,18 @@ impl Renderer2d {
                 for poly in fow_pass.polygons {
                     poly.append_mask_geometry(&mut vis_verts, &mut vis_indices);
                 }
+                for v in &mut vis_verts {
+                    v.pos_world[0] = camera_relative_px(v.pos_world[0], cam_origin_f64[0]);
+                    v.pos_world[1] = camera_relative_px(v.pos_world[1], cam_origin_f64[1]);
+                }
                 if !vis_verts.is_empty() && !vis_indices.is_empty() {
                     gpu.write_buffer(fow_res.vtx_buf, 0, bytemuck::cast_slice(&vis_verts))?;
                     gpu.write_buffer(fow_res.idx_buf, 0, bytemuck::cast_slice(&vis_indices))?;
                     fow_vis_index_count = u32::try_from(vis_indices.len()).unwrap_or(0);
                 }
-                let fog_u = fow_pass.settings.to_uniform(fow_pass.explored_grid);
+                let fog_u = fow_pass
+                    .settings
+                    .to_uniform_at_camera(fow_pass.explored_grid, cam_origin_f64);
                 gpu.write_buffer(fow_res.fog_ubo, 0, bytemuck::bytes_of(&fog_u))?;
             }
         }
@@ -12465,8 +12496,8 @@ mod shader_tests {
                         offset_of!(GpuFogOfWar2dUniform, explored_tint_strength),
                     ),
                     (
-                        "grid_origin_inv_size",
-                        offset_of!(GpuFogOfWar2dUniform, grid_origin_inv_size),
+                        "grid_offset_inv_size",
+                        offset_of!(GpuFogOfWar2dUniform, grid_offset_inv_size),
                     ),
                     ("flags_pad", offset_of!(GpuFogOfWar2dUniform, flags_pad)),
                 ],
@@ -12948,5 +12979,19 @@ mod mask_tests {
         );
         assert_eq!(&canvas[(2 * 4)..(2 * 4 + 4)], &[240, 40, 80, 255]);
         assert_eq!(&canvas[(12 * 4)..(12 * 4 + 4)], &[10, 20, 30, 255]);
+    }
+
+    /// Water, distortion and visibility-mask positions are uploaded camera-relative so their
+    /// shaders never cancel two 100 km coordinates (Metal's fast math may reassociate).
+    #[test]
+    fn camera_relative_positions_are_exact_small_offsets_at_100_km() {
+        let origin = 100_000_000.0_f64;
+        assert_eq!(camera_relative_px(100_000_008.0, origin), 8.0);
+        assert_eq!(camera_relative_px(99_999_992.0, origin), -8.0);
+        assert_eq!(camera_relative_px(100_000_000.0, origin), 0.0);
+        assert_eq!(camera_relative_px(12.5, 0.0), 12.5);
+        assert!(camera_relative_px(f32::NAN, origin).is_nan());
+        assert_eq!(camera_relative_px(f32::INFINITY, origin), f32::INFINITY);
+        assert_eq!(camera_relative_px(3.0, f64::NAN), 3.0);
     }
 }
