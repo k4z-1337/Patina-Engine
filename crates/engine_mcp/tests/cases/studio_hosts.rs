@@ -1477,6 +1477,8 @@ fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
     assert_eq!(std::fs::read(&copy).unwrap(), b"replacement");
     assert_eq!(std::fs::read(root.join(TRACK)).unwrap(), wav);
     assert_eq!(std::fs::read_to_string(&side).unwrap(), META);
+    // Previews, a reader's refusal and recovery conflicts discarded nothing.
+    assert!(!studio.console.iter().any(|e| e.text.contains("discarded")));
     std::fs::write(&copy, bytes).unwrap();
     let (c, ()) = agent(&mut studio, c, |c| {
         let result = discard(c, &edited, false, true);
@@ -1498,6 +1500,15 @@ fn hosted_loop_discard_checks_the_revision_and_leaves_saved_files_alone() {
         assert!(action["actor"].is_string());
     });
     assert!(!studio.is_project_path_dirty(TRACK));
+    let said = |studio: &StudioState, line: &str| studio.console.iter().any(|e| e.text == line);
+    assert!(
+        said(
+            &studio,
+            "An agent discarded loop points for `sounds/bell.wav`."
+        ),
+        "{:?}",
+        studio.console.iter().map(|e| &e.text).collect::<Vec<_>>()
+    );
     assert!(!copy.exists());
     assert_eq!(std::fs::read(root.join(TRACK)).unwrap(), wav);
     assert_eq!(std::fs::read_to_string(&side).unwrap(), META);

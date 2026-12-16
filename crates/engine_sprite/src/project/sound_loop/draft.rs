@@ -13,7 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct LoopDrafts {
     open: BTreeMap<String, LoopDraft>,
     discarded: VecDeque<Discarded>,
+    /// The sounds of the latest committed discards, numbered from one, oldest first.
+    closed: VecDeque<(u64, String)>,
+    closed_count: u64,
 }
+
+/// How many discarded ranges wait for Undo, and how many discards a host can still list.
+const DISCARD_HISTORY: usize = 128;
 
 #[derive(Clone)]
 struct Discarded {
@@ -74,6 +80,21 @@ impl LoopDrafts {
     pub fn clear(&mut self) {
         self.open.clear();
         self.discarded.clear();
+        self.closed.clear();
+    }
+
+    /// How many drafts a committed discard has closed. Pass it to [`Self::discarded_since`].
+    pub fn discard_count(&self) -> u64 {
+        self.closed_count
+    }
+
+    /// The sounds whose drafts a committed discard closed after `count`, oldest first. Only
+    /// the latest 128 are kept, more than one Studio pump can answer.
+    pub fn discarded_since(&self, count: u64) -> impl Iterator<Item = &str> {
+        self.closed
+            .iter()
+            .filter(move |(n, _)| *n > count)
+            .map(|(_, sound)| sound.as_str())
     }
 
     /// A pending Undo belongs to the moved track, never a replacement at its old path.
@@ -127,7 +148,7 @@ impl LoopDrafts {
         draft.clear_recovery(dry_run)?;
         if changed && !dry_run {
             if draft.dirty() {
-                if self.discarded.len() == 128 {
+                if self.discarded.len() == DISCARD_HISTORY {
                     self.discarded.pop_front();
                 }
                 self.discarded.push_back(Discarded {
@@ -139,6 +160,11 @@ impl LoopDrafts {
             }
             draft.discard();
             self.open.remove(sound);
+            if self.closed.len() == DISCARD_HISTORY {
+                self.closed.pop_front();
+            }
+            self.closed_count = self.closed_count.saturating_add(1);
+            self.closed.push_back((self.closed_count, sound.to_owned()));
         }
         Ok(changed)
     }
@@ -614,5 +640,41 @@ mod tests {
             assert_eq!(draft.undo().is_some(), i != 0, "{sound}");
             assert_eq!(draft.range(), if i == 0 { [0, 8] } else { [1, 6] });
         }
+    }
+    #[test]
+    fn a_host_lists_the_drafts_discarded_since_it_looked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drafts = LoopDrafts::default();
+        let since = |drafts: &LoopDrafts, count| -> Vec<String> {
+            drafts.discarded_since(count).map(str::to_owned).collect()
+        };
+        discard_range(&mut drafts, dir.path(), "a.wav");
+        let looked = drafts.discard_count();
+        assert_eq!(looked, 1);
+        // A preview and a clean draft's discard close nothing.
+        let (draft, _) = drafts.open("b.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "b.wav")
+        });
+        draft.set([1, 6]).unwrap();
+        assert!(drafts.discard("b.wav", true).unwrap());
+        drafts.open("c.wav", || {
+            LoopDraft::new([0, 8], 8, None, dir.path(), "c.wav")
+        });
+        assert!(!drafts.discard("c.wav", false).unwrap());
+        assert!(since(&drafts, looked).is_empty());
+        drafts.discard("b.wav", false).unwrap();
+        discard_range(&mut drafts, dir.path(), "a.wav");
+        assert_eq!(since(&drafts, looked), ["b.wav", "a.wav"]);
+        // Only the latest 128 are kept, and the count goes on after a project closes.
+        for i in 0..=128_u32 {
+            discard_range(&mut drafts, dir.path(), &format!("{i}.wav"));
+        }
+        let listed = since(&drafts, 0);
+        assert_eq!(listed.len(), 128);
+        assert_eq!(listed[0], "1.wav");
+        assert_eq!(listed[127], "128.wav");
+        drafts.clear();
+        assert_eq!(drafts.discard_count(), 132);
+        assert!(since(&drafts, 0).is_empty());
     }
 }

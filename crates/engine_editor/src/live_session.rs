@@ -502,17 +502,37 @@ impl StudioState {
     }
 
     // Loop panels read the shared draft each frame. Keep only the revision and
-    // the two saved endpoints here, never the sidecar text or decoded audio.
-    fn loop_revisions(&self) -> BTreeMap<String, (u64, [u64; 2])> {
-        self.loop_drafts
+    // the two saved endpoints here, never the sidecar text or decoded audio,
+    // and how many drafts had been discarded.
+    fn loop_revisions(&self) -> (BTreeMap<String, (u64, [u64; 2])>, u64) {
+        let drafts = self
+            .loop_drafts
             .iter()
             .map(|(path, d)| (path.clone(), (d.revision(), d.saved_range())))
-            .collect()
+            .collect();
+        (drafts, self.loop_drafts.discard_count())
     }
 
-    fn after_foreign_loops(&mut self, before: &BTreeMap<String, (u64, [u64; 2])>) {
-        for (path, (rev, saved)) in self.loop_revisions() {
-            let actions: &[&str] = match before.get(&path) {
+    fn after_foreign_loops(
+        &mut self,
+        (before, discards): &(BTreeMap<String, (u64, [u64; 2])>, u64),
+    ) {
+        // A draft an agent discarded and read again in the pump is a new one.
+        let discarded: Vec<String> = self
+            .loop_drafts
+            .discarded_since(*discards)
+            .map(str::to_owned)
+            .collect();
+        for path in &discarded {
+            self.log(
+                LogLevel::Info,
+                format!("An agent discarded loop points for `{path}`."),
+            );
+        }
+        let (now, _) = self.loop_revisions();
+        for (path, (rev, saved)) in now {
+            let held = before.get(&path).filter(|_| !discarded.contains(&path));
+            let actions: &[&str] = match held {
                 Some((old, _)) if *old == rev => continue,
                 Some((_, old)) if *old != saved => &["saved"],
                 Some(_) => &["edited"],
@@ -1016,7 +1036,7 @@ mod loop_tests {
         let mut studio = StudioState::new_with_sample();
         studio.console.clear();
         studio.loop_drafts.insert(SOUND.into(), draft);
-        studio.after_foreign_loops(&BTreeMap::new());
+        studio.after_foreign_loops(&(BTreeMap::new(), 0));
         studio.console.into_iter().map(|entry| entry.text).collect()
     }
 
@@ -1032,6 +1052,82 @@ mod loop_tests {
                 "An agent opened loop points for `bell.wav`.",
                 "An agent edited loop points for `bell.wav`.",
             ]
+        );
+    }
+
+    /// Runs `agent` as one pump's requests on a Studio holding a dirty draft of [`SOUND`].
+    fn log_pump(root: &std::path::Path, agent: impl FnOnce(&mut StudioState)) -> Vec<String> {
+        let mut studio = StudioState::new_with_sample();
+        let (draft, _) = studio
+            .loop_drafts
+            .open(SOUND, || LoopDraft::new([0, 8], 8, None, root, SOUND));
+        draft.set([1, 6]).unwrap();
+        studio.console.clear();
+        let before = studio.loop_revisions();
+        agent(&mut studio);
+        studio.after_foreign_loops(&before);
+        studio.console.into_iter().map(|entry| entry.text).collect()
+    }
+
+    fn reopen(studio: &mut StudioState, root: &std::path::Path) {
+        studio
+            .loop_drafts
+            .open(SOUND, || LoopDraft::new([0, 8], 8, None, root, SOUND));
+    }
+
+    #[test]
+    fn an_agent_discarding_loop_points_is_logged() {
+        let root = tempfile::tempdir().unwrap();
+        let log = log_pump(root.path(), |studio| {
+            assert!(studio.loop_drafts.discard(SOUND, false).unwrap());
+        });
+        assert_eq!(log, ["An agent discarded loop points for `bell.wav`."]);
+    }
+
+    #[test]
+    fn a_discard_then_read_in_one_pump_is_logged_as_discarded_then_opened() {
+        let root = tempfile::tempdir().unwrap();
+        let log = log_pump(root.path(), |studio| {
+            assert!(studio.loop_drafts.discard(SOUND, false).unwrap());
+            reopen(studio, root.path());
+        });
+        assert_eq!(
+            log,
+            [
+                "An agent discarded loop points for `bell.wav`.",
+                "An agent opened loop points for `bell.wav`.",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_a_discard_in_the_pump_is_logged_as_one() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        // Studio's own discard before the pump is not the agent's.
+        let mut studio = StudioState::new_with_sample();
+        let (draft, _) = studio
+            .loop_drafts
+            .open(SOUND, || LoopDraft::new([0, 8], 8, None, path, SOUND));
+        draft.set([1, 6]).unwrap();
+        studio.loop_drafts.discard(SOUND, false).unwrap();
+        reopen(&mut studio, path);
+        studio.console.clear();
+        let before = studio.loop_revisions();
+        studio.after_foreign_loops(&before);
+        assert!(studio.console.is_empty());
+        // A clean draft's discard changes nothing, and a closed tab is not a discard.
+        let clean = log_pump(path, |studio| {
+            let draft = studio.loop_drafts.get_mut(SOUND).unwrap();
+            draft.set([0, 8]).unwrap();
+            assert!(!studio.loop_drafts.discard(SOUND, false).unwrap());
+        });
+        assert_eq!(clean, ["An agent edited loop points for `bell.wav`."]);
+        assert!(
+            log_pump(path, |studio| {
+                studio.loop_drafts.remove(SOUND);
+            })
+            .is_empty()
         );
     }
 
