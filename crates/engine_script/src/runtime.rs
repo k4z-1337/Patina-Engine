@@ -1020,6 +1020,9 @@ impl ScriptRuntime {
         // 3. Dispatch through `engine_core::jobs::execute_deterministic_handlers` when a `JobPool`
         //    is supplied (`1`, `2`, `4`, or `N` workers), evaluating disjoint instances in parallel
         //    and replaying same-instance conflicts (`guide-trace.json` tick 12!) serially!
+        // Set once the pool has committed this tick's work; if it fails, the work runs on the
+        // serial path below instead of being dropped, with the same result.
+        let mut ran_pooled = false;
         if let Some(job_pool) = pool {
             let mut vstate = VersionedState::new();
             // Each token is an instance's state plus the timers it has queued, so a replayed
@@ -1137,6 +1140,7 @@ impl ScriptRuntime {
                     }
                 },
             ) {
+                ran_pooled = true;
                 if let Ok(guard) = state_store.read() {
                     for (&id, inst_mut) in &mut self.instances {
                         let final_tok = vstate.get(id);
@@ -1156,8 +1160,12 @@ impl ScriptRuntime {
                     );
                 }
             }
-        } else {
-            // Pure single-thread sequential execution
+        }
+        if !ran_pooled {
+            // Single-thread sequential execution, also taken when the pool failed (a worker
+            // panicked or the pool shut down). Nothing the pool evaluated was committed, so this
+            // gives exactly the serial result; a host callback that panics here panics on this
+            // thread, as it does without a pool.
             for item in &work_queue {
                 let target = item.target_id();
                 let prev_state = self

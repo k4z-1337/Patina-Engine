@@ -292,6 +292,16 @@ impl<T> JobHandle<T> {
     }
 }
 
+/// The text of a panic payload (`panic!` with a literal or a formatted message).
+#[cfg(not(target_family = "wasm"))]
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-text panic payload")
+}
+
 #[cfg(not(target_family = "wasm"))]
 struct QueuedJob {
     cancel: JobCancelToken,
@@ -528,13 +538,22 @@ impl JobPool {
                     let outcome = if cancel_for_run.is_cancelled() {
                         Err(JobError::Cancelled)
                     } else {
-                        match task(&cancel_for_run) {
-                            Ok(val) if cancel_for_run.is_cancelled() => {
+                        // A panicking task fails its job: its handle must still be answered (a
+                        // waiter would otherwise block forever) and the worker must survive.
+                        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            task(&cancel_for_run)
+                        }));
+                        match ran {
+                            Ok(Ok(val)) if cancel_for_run.is_cancelled() => {
                                 let _ = val;
                                 Err(JobError::Cancelled)
                             }
-                            Ok(val) => Ok(val),
-                            Err(msg) => Err(JobError::TaskFailed(msg)),
+                            Ok(Ok(val)) => Ok(val),
+                            Ok(Err(msg)) => Err(JobError::TaskFailed(msg)),
+                            Err(payload) => Err(JobError::TaskFailed(format!(
+                                "job panicked: {}",
+                                panic_message(payload.as_ref())
+                            ))),
                         }
                     };
                     if let Ok(mut g) = slot_run.state.lock() {
@@ -1141,5 +1160,37 @@ mod tests {
         assert_eq!(rep_4.conflict_replays, expected_replays);
         assert_eq!(ref_rep.conflict_replays, 0);
         assert_eq!(ref_rep.speculative_evaluations, 0);
+    }
+
+    /// A job that panics on a worker fails its handle with the panic's message, and the worker
+    /// survives to run the next job. Its handle used to be left unanswered, so `wait` blocked
+    /// forever, and the worker thread died with it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_panicking_job_fails_its_handle_and_the_worker_survives() {
+        let pool = JobPool::with_workers(1, 4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let failed = pool
+                .spawn(JobCancelToken::new(), |_| -> Result<u32, String> {
+                    panic!("host bug {}", 7)
+                })
+                .unwrap()
+                .wait();
+            let next = pool
+                .spawn(JobCancelToken::new(), |_| Ok::<u32, String>(5))
+                .unwrap()
+                .wait();
+            let _ = tx.send((failed, next));
+        });
+        let (failed, next) = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("waiting on a panicked job hung");
+        waiter.join().unwrap();
+        assert_eq!(
+            failed,
+            Err(JobError::TaskFailed("job panicked: host bug 7".to_owned()))
+        );
+        assert_eq!(next, Ok(5));
     }
 }

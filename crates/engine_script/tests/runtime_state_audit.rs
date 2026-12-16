@@ -342,3 +342,97 @@ fn host_query_returning_the_wrong_type_is_rejected() {
         .restore(rt.checkpoint())
         .expect("the runtime's own checkpoint must restore");
 }
+
+/// A pooled tick whose worker fails (here a host query that panics off the main thread, as a
+/// host callback with a thread-bound resource would) runs that tick's work on the serial path
+/// instead: the state, cues and diagnostics are the serial run's, and the next tick goes on.
+/// It used to hang forever waiting on the panicked job; with the hang fixed alone, the tick's
+/// intents were silently dropped while the tick still counted as completed.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_failed_pooled_tick_runs_its_work_serially_instead_of_dropping_it() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use engine_core::jobs::JobPool;
+    use engine_script::{
+        AccessFootprint, BehaviorRegistry, InteractionIntent, QueryDescriptor, ScriptRuntime,
+        ScriptType, ScriptValue, compile_pscript,
+    };
+
+    let run = |pooled: bool| {
+        let mut registry = BehaviorRegistry::with_patina_defaults();
+        registry.register_query(QueryDescriptor {
+            id: "game.weight".to_owned(),
+            params: Vec::new(),
+            return_type: ScriptType::Int,
+            label: "Weight".to_owned(),
+            help: "The weight on this plate.".to_owned(),
+            provider: "test.world 0.1".to_owned(),
+            access: AccessFootprint::InstanceOnly,
+            registered_by: "runtime_state_audit".to_owned(),
+        });
+        let src = "object Plate\n  state weight: Int = 0\n  state presses: Int = 0\n\n  on interact(player)\n    set weight = game.weight()\n    set presses = presses + 1\n  end\nend\n";
+        let compiled = compile_pscript("behaviors/plate.pscript", src, &registry);
+        assert!(compiled.is_ok(), "{:?}", compiled.diagnostics);
+        let main = std::thread::current().id();
+        let mut rt = ScriptRuntime::new();
+        rt.register_behavior(compiled.artifact.expect("compiled Plate"));
+        rt.register_query_handler(
+            "game.weight",
+            Arc::new(
+                move |id: u64,
+                      _args: &BTreeMap<String, ScriptValue>|
+                      -> Result<ScriptValue, String> {
+                    assert_eq!(
+                        std::thread::current().id(),
+                        main,
+                        "weighed off the main thread"
+                    );
+                    Ok(ScriptValue::Int(i64::try_from(id).expect("small id") * 10))
+                },
+            ),
+        );
+        rt.register_session("alice", 3);
+        rt.register_session("bea", 4);
+        for id in [7, 8] {
+            rt.spawn_instance(id, "behaviors/plate.pscript", BTreeMap::new())
+                .expect("spawn Plate");
+        }
+        let pool = JobPool::with_workers(2, 16);
+        let mut outcomes = Vec::new();
+        for tick in 1..=2 {
+            let intents = [("alice", 7), ("bea", 8)].map(|(session, target)| InteractionIntent {
+                session: session.to_owned(),
+                sequence: tick,
+                target,
+            });
+            let out = rt.step_tick(tick, &intents, pooled.then_some(&pool));
+            outcomes.push(format!(
+                "{:?} {:?} {:?}",
+                out.dialogue, out.commands, out.diagnostics
+            ));
+        }
+        let state = [7, 8].map(|id| format!("{:?}", rt.instances().get(&id)));
+        (outcomes, state)
+    };
+
+    let serial = run(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Run the pooled ticks here and watch them from another thread: a hang fails the test.
+    let watchdog = std::thread::spawn(move || {
+        if rx.recv_timeout(Duration::from_secs(60)).is_err() {
+            eprintln!("pooled tick hung waiting on a panicked worker");
+            std::process::exit(101);
+        }
+    });
+    let pooled = run(true);
+    let _ = tx.send(());
+    watchdog.join().unwrap();
+    assert_eq!(pooled, serial);
+    assert!(
+        serial.1.iter().all(|s| s.contains("\"presses\": Int(2)")),
+        "{serial:?}"
+    );
+}
