@@ -764,7 +764,7 @@ pub fn evaluate_frame_budget(
 }
 
 /// Visual placement and scaling configuration for [`diagnostics_hud_panel_rgba8`],
-/// [`render_diagnostics_hud_rgba8`], and `engine_gpu_2d::DiagnosticsHudOverlay2d`.
+/// and [`render_diagnostics_hud_rgba8`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HudOverlaySpec {
@@ -853,8 +853,8 @@ const fn glyph_5x7(ch: char) -> [u8; 7] {
 }
 
 /// Rasterizes the standalone `panel_w × panel_h` straight-alpha `RGBA8` diagnostics HUD panel
-/// (`#!(forbid(unsafe_code))`), shared by CPU [`render_diagnostics_hud_rgba8`] and GPU
-/// `engine_gpu_2d::DiagnosticsHudOverlay2d` (`OverlayPass2d` Phase 12).
+/// (`#!(forbid(unsafe_code))`), used by CPU [`render_diagnostics_hud_rgba8`]. (The removed lean
+/// 2D renderer also drew it as a GPU overlay.)
 #[must_use]
 pub fn diagnostics_hud_panel_rgba8(
     snapshot: &GpuDiagnosticsSnapshot,

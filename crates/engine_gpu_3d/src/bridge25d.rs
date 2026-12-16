@@ -192,7 +192,8 @@ impl PixelsPerMeter3d {
     }
 
     /// Builds an exact `+100 km`-safe [`Camera3d`] + [`ProjectionMode3d::Oblique2p5d`] pair aligned
-    /// texel-for-texel and Z-for-Z with `engine_gpu_2d::Lit2dPass`'s internal `SceneTarget` grid
+    /// texel-for-texel and Z-for-Z with the oblique 2D `SceneTarget` grid of the removed lean 2D
+    /// renderer's `Lit2dPass`
     /// (`target_size_texels = [W*D + 2, H*D + 2]`, `target_origin_texels`, `art_zoom`, `density`)
     /// for `ADR-0010` §4.1.1 Route A1 (`Opaque3dRoute2d::ObliqueSharedDepth`).
     #[must_use]
@@ -254,7 +255,8 @@ impl PixelsPerMeter3d {
     }
 
     /// Evaluates the exact WebGPU `[0, 1]` `(Y + H)` oblique NDC depth matching
-    /// `engine_gpu_2d::Lit2dPass` (`@builtin(frag_depth)` and `ObliqueMeshCameraUniform2d`) on a
+    /// the removed lean 2D renderer's `Lit2dPass` (`@builtin(frag_depth)` and
+    /// `ObliqueMeshCameraUniform2d`) on a
     /// `SceneTarget` of `target_size_texels` at `target_origin_texels`, `art_zoom`, and `density`.
     #[must_use]
     pub fn oblique_depth_ndc_for_xyh_px(
@@ -351,7 +353,7 @@ pub fn quat_yup_to_xyh(q_yup: [f32; 4]) -> [f32; 4] {
 
 /// Builds a 3D [`DirectionalLight3d`] from 2D compass `azimuth_deg` (`0°` = north `-Z`,
 /// `90°` = east `+X`, `180°` = south `+Z`, `270°` = west `-X`) and `elevation_deg` above ground,
-/// matching `engine_gpu_2d::light_direction_2d` reflected into `Y`-up `[sin a·cos e, sin e, -cos a·cos e]`
+/// matching the removed lean 2D renderer's `light_direction_2d` reflected into `Y`-up `[sin a·cos e, sin e, -cos a·cos e]`
 /// so 2D sprites and 3D meshes cast ground shadows along the identical screen vector.
 #[must_use]
 pub fn directional_light_from_2d_az_el(
