@@ -113,8 +113,12 @@ fn new_scene_onto_a_taken_target_is_refused_and_its_dialog_stays_open() {
         match taken_by {
             "map" => fs::write(project.path(rel), KEEP).unwrap(),
             "folder" => fs::create_dir(project.path(rel)).unwrap(),
+            // Windows needs a privilege to make a symlink, so the case runs on Unix only.
             "broken link" => {
+                #[cfg(unix)]
                 std::os::unix::fs::symlink(project.path("gone"), project.path(rel)).unwrap();
+                #[cfg(not(unix))]
+                continue;
             }
             _ => {}
         }
