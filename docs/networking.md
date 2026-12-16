@@ -72,18 +72,24 @@ independently selectable behind one versioned, synchronous, sans-I/O public API
          backlog drains (`send` retries the flush first). Reliable frames still wait in the
          bounded 256 KiB write buffer. Without the cap, the kernel's autotuned send buffer took a
          stalled peer's whole 15 s outage of states and delivered them stale afterwards.
-       - **Server receive backlog.** `WsServerAdapter` requests a 16 KiB TCP receive buffer
-         on the listener. TCP can acknowledge states while the game has stopped polling.
-         A smaller receive window pushes back sooner, while the client can still replace
-         queued states. The OS can adjust the request or refuse it with a warning in the
-         server log. Proxies can buffer additional data. Large reliable transfers can take
-         longer to drain, especially on links with a long round trip.
-         On Linux loopback (Ryzen 7 9700X), the server reported 32 KiB for that request.
-         After a stall it drained 257 reliable 60 KiB messages from the client in 242 ms,
-         compared with 259 in 16 ms using the original receive defaults. Forcing both
-         send buffers to report 16 KiB as well gave 694 ms for 257 messages. These are
-         individual test observations under different loads. Throughput on a remote
-         link and macOS runtime performance remain unmeasured.
+       - **Server receive backlog.** `WsServerAdapter` leaves TCP receive buffering to the
+         OS. When one peer uses all 64 reads in a poll, only that batch's newest valid
+         `StateUnreliable` snapshot reaches the game. It keeps its position among the
+         other messages. Shorter batches, prior events, inputs and both reliable lanes
+         keep their original order and contents. Use this lane only for snapshots that
+         supersede earlier ones from the same peer. Valid frames and payload bytes count
+         toward `packets_received` and `bytes_received` even when the server sheds them.
+         Each suppressed snapshot also increments `packets_dropped_stale`. This reduces
+         work for the game after a stall. TCP still carries the bytes.
+       - **Linux loopback measurements** (Ryzen 7 9700X, optimized test profile).
+         In 20 interleaved runs per build, 259 ordered reliable messages of 60 KiB
+         each drained after a stall in a median of 10.28 ms at `48180c7` and 10.24 ms
+         with receiver shedding. In eight paired state-stall runs the newest snapshot
+         arrived 3.3–5.0 ms after polling resumed with default buffering. With a
+         test-only 408,192-byte receive buffer, four runs took 6.6–8.9 ms and four took
+         1.83–1.86 s during TCP retransmissions. The test now waits for the newest
+         snapshot and checks for duplicates for another 300 idle polls, with a five-second
+         deadline from resumption. macOS and Windows runtime verification remains open.
        - **Native client send backlog.** The native `WsClient` uses the server's send limit
          (`bound_unsent_bytes`), and its worker stops handing frames to the socket while a write
          or flush would block. Frames then wait in the send queue, where lane shedding keeps the
