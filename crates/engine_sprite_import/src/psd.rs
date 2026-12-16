@@ -11,7 +11,7 @@ use crate::{MAX_SIDE_WEBGL2, MAX_SOURCE_BYTES};
 use engine_assets::ImageAsset;
 use engine_core::digest::sha256_hex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Hard policy cap on PSD file size (24 MiB, matching `MAX_SOURCE_BYTES`).
 pub const MAX_PSD_BYTES: u64 = MAX_SOURCE_BYTES as u64;
@@ -721,6 +721,7 @@ pub fn decode_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
     } else {
         let mut group_stack: Vec<(String, bool)> = Vec::new();
         let mut key_counts: BTreeMap<String, u32> = BTreeMap::new();
+        let mut issued = BTreeSet::new();
         for (paint_idx, (rec, rgba8)) in raw_records
             .into_iter()
             .zip(decoded_layer_rgba)
@@ -743,13 +744,7 @@ pub fn decode_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
                             group_stack.iter().map(|(k, _)| k.as_str()).collect();
                         format!("{}/{}", prefix.join("/"), rec.name)
                     };
-                    let count = key_counts.entry(base_key.clone()).or_insert(0);
-                    *count += 1;
-                    let key = if *count == 1 {
-                        base_key
-                    } else {
-                        format!("{base_key}#{count}")
-                    };
+                    let key = unique_key(base_key, &mut key_counts, &mut issued);
                     layers.push(PsdLayer {
                         key: key.clone(),
                         name: rec.name,
@@ -777,13 +772,7 @@ pub fn decode_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
                             group_stack.iter().map(|(k, _)| k.as_str()).collect();
                         format!("{}/{}", prefix.join("/"), rec.name)
                     };
-                    let count = key_counts.entry(base_key.clone()).or_insert(0);
-                    *count += 1;
-                    let key = if *count == 1 {
-                        base_key
-                    } else {
-                        format!("{base_key}#{count}")
-                    };
+                    let key = unique_key(base_key, &mut key_counts, &mut issued);
                     layers.push(PsdLayer {
                         key,
                         name: rec.name,
@@ -815,6 +804,27 @@ pub fn decode_psd(bytes: &[u8]) -> Result<PsdDocument, String> {
         color_mode,
         layers,
     })
+}
+
+/// The first layer with a base key keeps it and later ones get `#2`, `#3`, ... A suffix
+/// already taken, for example by a layer literally named `Body#2`, is skipped.
+fn unique_key(
+    base: String,
+    counts: &mut BTreeMap<String, u32>,
+    issued: &mut BTreeSet<String>,
+) -> String {
+    let count = counts.entry(base.clone()).or_insert(0);
+    loop {
+        *count += 1;
+        let key = if *count == 1 {
+            base.clone()
+        } else {
+            format!("{base}#{count}")
+        };
+        if issued.insert(key.clone()) {
+            return key;
+        }
+    }
 }
 
 fn blend_channel(mode: PsdBlendMode, dst: u8, src: u8) -> u8 {
@@ -1442,6 +1452,50 @@ mod tests {
         assert_eq!(&helm_only.rgba8[0..4], &[0, 0, 0, 0]);
         let hi = (2usize) * 4;
         assert_eq!(&helm_only.rgba8[hi..hi + 4], &[40, 180, 240, 255]);
+    }
+
+    #[test]
+    fn a_name_like_a_generated_key_never_shares_it() {
+        // Two `Body` layers get `Body` and `Body#2`. A layer literally named `Body#2`, above
+        // or below them, must still get its own key, or selecting and exporting it by key
+        // returns the other layer's pixels.
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let planes: Vec<Vec<u8>> = colors.iter().map(|c| c.repeat(4)).collect();
+        for names in [["Body#2", "Body", "Body"], ["Body", "Body", "Body#2"]] {
+            let entries: Vec<_> = names
+                .iter()
+                .zip(&planes)
+                .map(|(&name, rgba8)| PsdWriteEntry::Pixel {
+                    name,
+                    left: 0,
+                    top: 0,
+                    width: 2,
+                    height: 2,
+                    opacity: 255,
+                    visible: true,
+                    blend: PsdBlendMode::Normal,
+                    rgba8,
+                })
+                .collect();
+            let doc = decode_psd(&encode_psd_rgba8(2, 2, &entries, true).unwrap()).unwrap();
+            let keys: Vec<_> = doc.layers.iter().map(|l| l.key.as_str()).collect();
+            let unique: std::collections::BTreeSet<_> = keys.iter().collect();
+            assert_eq!(unique.len(), 3, "{names:?} gave keys {keys:?}");
+            for layer in &doc.layers {
+                assert_eq!(
+                    doc.render_layer(&layer.key).unwrap().rgba8[..4],
+                    layer.rgba8[..4]
+                );
+                let picked = doc
+                    .select_pixel_layers(&PsdSourceOptions {
+                        include_hidden: false,
+                        layers: vec![layer.key.clone()],
+                    })
+                    .unwrap();
+                assert_eq!(picked.len(), 1);
+                assert_eq!(picked[0].rgba8, layer.rgba8);
+            }
+        }
     }
 
     #[test]
