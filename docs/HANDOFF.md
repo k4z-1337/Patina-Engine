@@ -10641,3 +10641,18 @@ Each read resolves the shared history’s active or parked tab and filters delet
 Five cases failed on the previous host. They passed on this branch and in five repeat runs, covering a read-only bridge, unchanged event poll, clearing, switching, parked deletion, 64 and 65 selected entities, a primary ID above 2⁵³, headless reads and discovery. All eight `tools/list` sizes were unchanged, at most 32,746 bytes. No tool, input schema, protocol or saved format changed.
 
 Linux passed 558 MCP tests, 284 editor tests including doctests and 24 distribution tests. Three editor tests for installed players and GL stayed ignored. Formatting, the tooling boundary, strict native and wasm32 library Clippy and the wasm32 editor check passed. No Windows or macOS runtime run.
+
+## Codex branch `codex-tools-list-headroom` (from `189e40a`)
+
+The largest `tools/list` response on the selection branch uses 32,746 of 32,768 bytes. Its 62 tool summaries account for 1,127 bytes. The only nested description specifies the project-relative WGSL path.
+
+Short labels remove repeated words from tool names and omit terminal periods. Preview, backup, atomic save, isolated debugging and polling guidance remain explicit. The 62 summaries now use 836 bytes. Reaching 1,024 spare by shortening them alone would leave 125 bytes for all 62. The largest response has 313 bytes spare, which permits 312 more bytes under the strict limit for request ID 2.
+
+Measured full stdio responses in bytes on Linux, before and after, with identical request IDs.
+
+| Save archive | Read | Write | Execute | Write and execute |
+| --- | ---: | ---: | ---: | ---: |
+| Closed | 26,143 → 25,914 | 29,025 → 28,762 | 27,976 → 27,740 | 30,854 → 30,584 |
+| Open | 27,103 → 26,872 | 30,917 → 30,633 | 28,936 → 28,698 | 32,746 → 32,455 |
+
+All eight responses matched after removing only top-level tool descriptions. The longer indexed help is unchanged. All recorded search phrases passed, and querying the 96 distinct words in the old summaries still found every corresponding tool (187 pairs). Unrecorded queries for exact old sentences may differ. All 558 MCP tests, strict all-target MCP Clippy, formatting and the tooling boundary check passed. README verified unaffected.

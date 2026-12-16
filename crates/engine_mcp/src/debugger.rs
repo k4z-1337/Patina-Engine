@@ -65,7 +65,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "debug_session",
-            description: "Debug isolated run.",
+            description: "Debug isolated run",
             access: Access::Execute,
             input: json!({
                 "type": "object",
@@ -105,7 +105,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "debug_pins",
-            description: "Manage DBG pins.",
+            description: "Manage DBG pins",
             access: Access::PreviewOrWrite,
             input: json!({
                 "type": "object",

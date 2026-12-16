@@ -164,13 +164,13 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "ai_simulate",
-            description: "Preview AI.",
+            description: "Preview AI",
             access: Access::Read,
             input: json!({"type":"object","additionalProperties":false,"properties":{"role":{"enum":["guard","resident"]},"ticks":tick,"entity":id,"report":{"enum":["schedules","stuck","events"]}},"required":["role","ticks"]}),
         },
         Tool {
             name: "ai_explain",
-            description: "Inspect AI tick.",
+            description: "Inspect tick",
             access: Access::Read,
             input: json!({"type":"object","additionalProperties":false,"properties":{"run_id":id,"tick":tick},"required":["run_id","tick"]}),
         },

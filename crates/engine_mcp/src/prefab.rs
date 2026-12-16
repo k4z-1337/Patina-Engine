@@ -244,14 +244,14 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "prefab_read",
-            description: "Read prefab draft.",
+            description: "Read draft",
             access: Access::Read,
             input: json!({"type":"object","properties":{"path":{"type":"string"}},
                 "required":["path"],"additionalProperties":false}),
         },
         Tool {
             name: "prefab_edit",
-            description: "Edit or save prefab.",
+            description: "Edit or save",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{
                 "path":{"type":"string"},

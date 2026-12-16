@@ -336,7 +336,7 @@ pub fn tool() -> Tool {
     let command = op_schema();
     Tool {
         name: "net_preset",
-        description: "Test or set presets.",
+        description: "Test or set",
         access: Access::ReadWriteExecute,
         input: json!({
             "type": "object",

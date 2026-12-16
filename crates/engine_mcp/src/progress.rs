@@ -231,31 +231,31 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "save_archive_read",
-            description: "Inspect archive.",
+            description: "Inspect archive",
             access: Access::Read,
             input: empty,
         },
         Tool {
             name: "save_archive_edit",
-            description: "Import or edit label.",
+            description: "Import or edit label",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{"expected_revision":rev,"dry_run":{"type":"boolean"},"label":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"oneOf":[label,import]}}},"additionalProperties":false,"required":["expected_revision","dry_run","label","edits"]}),
         },
         Tool {
             name: "save_archive_undo",
-            description: "Undo archive edit.",
+            description: "Undo edit",
             access: Access::Write,
             input: expected.clone(),
         },
         Tool {
             name: "save_archive_redo",
-            description: "Redo archive edit.",
+            description: "Redo edit",
             access: Access::Write,
             input: expected.clone(),
         },
         Tool {
             name: "save_archive_persist",
-            description: "Export with backup.",
+            description: "Export with backup",
             access: Access::Write,
             input: expected,
         },

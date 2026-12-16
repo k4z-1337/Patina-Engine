@@ -196,7 +196,7 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "sprite_place",
-            description: "Place clip.",
+            description: "Place clip",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"source":path,"sheet":{"type":"string"},"clip":{"type":"string"},"position":position,"expected_revision":rev,"dry_run":{"type":"boolean"}}),
@@ -212,7 +212,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_tilemap",
-            description: "Inspect tilemap.",
+            description: "Read tilemap",
             access: Access::Read,
             input: object(
                 json!({"source":path,"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":256}}),
@@ -221,7 +221,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_place_tilemap",
-            description: "Place tilemap.",
+            description: "Place tilemap",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"source":path,"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"},"position":position,"expected_revision":rev,"dry_run":{"type":"boolean"}}),
@@ -237,7 +237,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_import_stage",
-            description: "Stage import.",
+            description: "Stage import",
             access: Access::Read,
             input: object(
                 json!({"name":{"type":"string"},"paths":{"type":"array","minItems":1,"maxItems":256,"items":path}}),
@@ -246,7 +246,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_bind",
-            description: "Preview or bind.",
+            description: "Preview or bind",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"entity":rev,"source":path,"sheet":{"type":"string"},"clip":{"type":"string"},"expected_revision":rev,"dry_run":{"type":"boolean"}}),
@@ -262,25 +262,25 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_import_schema",
-            description: "Read import schema.",
+            description: "Read schema",
             access: Access::Read,
             input: object(json!({"format":{"enum":["native","png"]}}), vec!["format"]),
         },
         Tool {
             name: "sprite_import_read",
-            description: "Read import settings.",
+            description: "Read settings",
             access: Access::Read,
             input: read.clone(),
         },
         Tool {
             name: "sprite_reimport",
-            description: "Recook sprites.",
+            description: "Recook sprites",
             access: Access::Read,
             input: read,
         },
         Tool {
             name: "sprite_import_edit",
-            description: "Edit import settings.",
+            description: "Edit settings",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"source":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"expected_source_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"edit":{"oneOf":[
@@ -293,7 +293,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "sprite_import_history",
-            description: "Undo, redo or save.",
+            description: "Undo/redo/save",
             access: Access::Write,
             input: object(
                 json!({"source":path,"expected_revision":rev,"operation":{"enum":["undo","redo","persist"]}}),

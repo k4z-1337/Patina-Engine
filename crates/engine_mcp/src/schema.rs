@@ -594,7 +594,7 @@ pub fn tools() -> Vec<Tool> {
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
-            description: "Inspect captures.",
+            description: "Captures",
             access: Access::Read,
             input: object(
                 json!({"id":{"type":"string","pattern":"^DBG-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{6}$"}}),
@@ -603,7 +603,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "animator_sample",
-            description: "Sample animator.",
+            description: "Sample animator",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"definition":{"type":"object"},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0}},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
@@ -612,13 +612,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export_targets",
-            description: "Check host targets.",
+            description: "Check host targets",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "scene_export",
-            description: "Build game.",
+            description: "Build game",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({
@@ -631,13 +631,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export_web",
-            description: "Build web game.",
+            description: "Build web game",
             access: Access::Write,
             input: revision.clone(),
         },
         Tool {
             name: "session_info",
-            description: "Read map. Poll with epoch and decimal since.",
+            description: "Map. Poll with epoch and decimal since",
             access: Access::Read,
             input: {
                 let mut schema = object(json!({"since":string(),"epoch":string()}), &[]);
@@ -647,7 +647,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "session_lease",
-            description: "Manage map lease.",
+            description: "Manage lease",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"op":{"enum":["acquire","release","break"]},"lease_id":decimal(),"dry_run":{"type":"boolean"}}),
@@ -656,13 +656,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_properties",
-            description: "Read metadata schemas.",
+            description: "Metadata schemas",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "project_files",
-            description: "List project files.",
+            description: "List files",
             access: Access::Read,
             input: object(
                 json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
@@ -671,7 +671,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_file_edit",
-            description: "Preview or edit files.",
+            description: "Preview or edit",
             access: Access::PreviewOrWrite,
             input: object(
                 {
@@ -693,19 +693,19 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "script_read",
-            description: "Read file and draft.",
+            description: "File and draft",
             access: Access::Read,
             input: object(json!({"path":string()}), &["path"]),
         },
         Tool {
             name: "scene_validate",
-            description: "List scene problems.",
+            description: "List problems",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "scene_summary",
-            description: "Read layers and IDs.",
+            description: "Layers and IDs",
             access: Access::Read,
             input: object(
                 json!({"after_entity":decimal(),"limit":{"type":"integer","minimum":1,"maximum":256}}),
@@ -714,25 +714,25 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "schema_describe",
-            description: "Inspect components.",
+            description: "Components",
             access: Access::Read,
             input: object(json!({"component":string()}), &[]),
         },
         Tool {
             name: "docs_search",
-            description: "Search live docs.",
+            description: "Live docs",
             access: Access::Read,
             input: object(json!({"query":string()}), &["query"]),
         },
         Tool {
             name: "entity_get",
-            description: "Read overrides.",
+            description: "Overrides",
             access: Access::Read,
             input: object(json!({"entity":decimal()}), &["entity"]),
         },
         Tool {
             name: "timeline_sample",
-            description: "Scrub cutscene.",
+            description: "Scrub cutscene",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"tick":{"type":"integer","minimum":0,"maximum":36000}}),
@@ -741,7 +741,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "nav_path",
-            description: "Find collision path.",
+            description: "Collision path",
             access: Access::Read,
             input: object(
                 json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
@@ -750,13 +750,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "tile_get",
-            description: "Read tile.",
+            description: "Read tile",
             access: Access::Read,
             input: object(json!({"layer":string(),"cell":pair()}), &["layer", "cell"]),
         },
         Tool {
             name: "transaction_apply",
-            description: "Preview or edit map.",
+            description: "Preview or edit map",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
@@ -765,7 +765,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "playtest_bot_run",
-            description: "Run test bot.",
+            description: "Run bot",
             access: Access::Execute,
             input: object(
                 json!({"scenario":{"type":"string","enum":engine_playtest::SCENARIOS},"profile":{"type":"boolean"}}),
@@ -774,7 +774,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "profile_get",
-            description: "Read bot CPU timing.",
+            description: "Bot CPU timing",
             access: Access::Read,
             input: object(
                 json!({"run_id":decimal(),"first_frame":{"type":"integer","minimum":1,"maximum":600},"limit":{"type":"integer","minimum":1,"maximum":16}}),
@@ -783,25 +783,25 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "history_list",
-            description: "Read actor history.",
+            description: "Actor history",
             access: Access::Read,
             input: none,
         },
         Tool {
             name: "undo",
-            description: "Undo scene edits.",
+            description: "Undo scene edits",
             access: Access::Write,
             input: step.clone(),
         },
         Tool {
             name: "redo",
-            description: "Redo scene edits.",
+            description: "Redo scene edits",
             access: Access::Write,
             input: step,
         },
         Tool {
             name: "scene_recover",
-            description: "Recover autosave.",
+            description: "Recover autosave",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"}}),
@@ -810,7 +810,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_save",
-            description: "Save map atomically.",
+            description: "Atomic map save",
             access: Access::Write,
             input: revision,
         },
@@ -837,7 +837,7 @@ pub fn tools() -> Vec<Tool> {
         {"required":["expected_revision","expected_view_revision","dry_run","ops"]}]);
     tools.push(Tool {
         name: "viewport",
-        description: "Read or change the map projection.",
+        description: "Read/set projection",
         access: Access::PreviewOrWrite,
         input,
     });
