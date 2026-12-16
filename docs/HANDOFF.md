@@ -10085,6 +10085,49 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - Gates: `engine_net` tests with all features (145 lib tests, plus the integration suites) pass. Workspace Clippy with `net,debug,steam` and `-D warnings` passes on 1.98.1 and 1.100.1. Clippy for `engine_net` with all targets passes for `x86_64-pc-windows-msvc`, which covers the Windows branch, and for `wasm32-unknown-unknown`. The format check passes.
     - Recorded, not changed: a test of the 2 ms idle bound on Windows. That needs a Windows run.
 
+310. **Performance: the hosted SwiftShader frame-budget misses are genuine time in the composite fragment shader, most of it in code no pixel takes** (hub #3282). This item is evidence only. No budget, limit, sample count, pass condition or code changed.
+    - **Hosted receipts.** These are public annotations from the 2D frame budgets workflow. Logs and artifacts need admin rights.
+        - 5367d90, navigation_town on WebGPU:
+            - 22 samples from 53.3 to 80.0 ms; median about 70 ms, p95 75,594 µs against the 66,667 µs limit.
+            - Readback gaps of 2 to 3 frames; CPU frame p95 7.6 ms.
+            - Every sample is high, so this is a level, not a warmup or outlier shape.
+        - The earlier misses, before per-sample receipts, had p95 between 66,949 and 96,776 µs. Every scene has missed at least once, and all four passed at 550805c:
+            - echo_quarry: 74,039, 77,110, 95,555 and 96,776 µs.
+            - dynamics_depot: 70,664 and 79,013 µs.
+            - navigation_town: 71,124 and 80,502 µs.
+            - town_day: 66,949 µs.
+        - 48180c7: three of four scenes missed with the same level shape. Readback gaps were 2 to 4 frames, and dynamics_depot passed.
+
+          | Scene | Samples | Min (ms) | Median (ms) | Max (ms) | p95 (µs) | CPU p95 (ms) |
+          | --- | --- | --- | --- | --- | --- | --- |
+          | echo_quarry | 22 | 73.6 | 84.8 | 101.7 | 96,820 | 2.1 |
+          | town_day | 20 | 58.8 | 78.4 | 106.1 | 96,780 | 2.0 |
+          | navigation_town | 20 | 45.6 | 64.2 | 82.6 | 82,167 | 6.7 |
+        - echo_quarry's CPU frame p50 is 0.9 ms, yet it misses as badly as navigation_town. The cost does not follow scene content.
+    - **Local reproduction.**
+        - Setup: Chromium 159.0.8154.6, the build CI uses, through the harness's own launch options and Xvfb (`PATINA_SOFTWARE_GPU=1`, `PATINA_HEADED_GPU=1`), on a Ryzen 7 9700X. The page is 960×540 at DPR 1, because the harness sizes every scene's window to twice `[480,270]`.
+        - Load: the host also runs other agents' builds. Each run recorded the load average.
+        - Unpinned (16 threads): GPU p95 16.6 ms.
+        - Pinned to 2 cores with SMT (`taskset -c 0,1,8,9`, approximating a 4-vCPU runner): 25.7 ms.
+        - The hosted ~70 ms is about three times the pinned local figure. A slower hosted CPU (a 4-vCPU EPYC is likely) could explain the gap, but this is not proven here. No hosted run was reproduced exactly.
+    - **Per-phase attribution.**
+        - Method: a temporary, uncommitted build placed a timestamp marker before each `RenderPhase` inside the measured encoder.
+        - Pinned to 2 cores with SMT: CompositeUpscale took 17.3 ms of a 19.9 ms frame median. World2d, with 201 sprites, took 1.5 to 2.3 ms. Lighting, transition, post and UI took under 0.05 ms each.
+        - Composite time scales with canvas area: 3.5, 14.8 and 56 ms at 480×270, 960×540 and 1920×1080.
+    - **What the markers measure.** A standalone WebGPU page in the same browser bracketed one heavy fullscreen draw with the same empty-compute-pass markers. It read 21.5 ms, against 24.9 ms of wall time to map the result. The markers therefore wait for earlier work, and the per-phase figures are not issue times. Rendering a constant fullscreen triangle into the 960×540 canvas texture took 0.83 ms, so writing the canvas is not the cost.
+    - **The hot path is `composite.wgsl` as SwiftShader runs it.** The controls below are uncommitted shader edits, each measured pinned to 2 cores with SMT:
+        - Fragment body replaced by a constant: composite 0.72 ms, frame 3.6 ms.
+        - Constant returned through an early `if` that every pixel takes, with the rest of the shader left in place: 14.7 ms, no faster than the original.
+        - Original with only the fractional sharp-bilinear tail removed. No pixel takes that tail here: the 2× letterbox gives an integer 768×536 aperture. The tail holds 4 taps and 5 `srgb_to_linear`/`linear_to_srgb` calls, 15 scalar `pow`s. Result: 5.6 ms.
+        - Integer path only, with no bars check and no fall-through: composite 3.0 ms, frame median 5.1 ms, budget-window p95 6.9 ms. The original, measured back to back: 17.3, 19.9 and 25.0 ms.
+        - The fall-through cost fits SwiftShader executing code after an early return under an empty lane mask. That mechanism is inferred, not read from SwiftShader's source.
+        - All scenes share this shader and the 960×540 window. That fits the cost being scene-independent on hosted runs.
+    - **Not a measurement or reporting defect.** The receipts, markers, percentile and pairing were all consistent, so nothing was fixed.
+    - **Options for Peter (none taken):**
+        - (a) Choose the composite path on the CPU, where it is uniform per frame. Use one pipeline or entry point for integer nearest and one for sharp-bilinear. Draw the letterbox bars with the pass clear and a scissor to the aperture, so no fragment runs code it will not use. Output must stay byte-identical: composite pixel tests, plus WebGPU and WebGL2 browser image checks. The local estimate is composite 17.3 → about 3 ms when pinned. The hosted effect is unproven until CI runs it.
+        - (b) Make the per-phase markers a permanent part of the `profiling` receipts, reporting only, so hosted runs attribute their own time.
+        - (c) Change nothing. The hosted SwiftShader job then stays red.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
