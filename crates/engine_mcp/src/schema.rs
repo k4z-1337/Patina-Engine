@@ -254,7 +254,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores unsaved prefab edits with the file during this session. Supports dry_run.",
+        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
     ),
     (
         "project_upgrade",

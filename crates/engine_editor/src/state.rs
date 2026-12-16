@@ -7543,6 +7543,14 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         self.current_map_path()
     }
 
+    fn trash_would_lose_edits(&self, rel: &str) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        if self.loop_drafts.get(rel).is_some_and(|draft| draft.dirty()) {
+            return true;
+        }
+        self.parked_maps.get(rel).is_some_and(MapTabState::dirty)
+    }
+
     fn script_source(&self, rel: &str) -> Option<String> {
         self.scripts
             .drafts
@@ -7568,6 +7576,10 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
                     .map(|(path, map)| held(path.clone(), &map.doc)),
             )
             .collect()
+    }
+
+    fn script_drafts(&mut self) -> Option<&mut dyn engine_scene::drafts::ScriptTrash> {
+        Some(&mut self.scripts.drafts)
     }
 
     fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
@@ -7754,6 +7766,27 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         }
         self.refresh_validation();
     }
+}
+
+#[test]
+fn undo_trash_restores_both_sides_of_a_clean_script_history() {
+    let mut studio = StudioState::new_with_sample();
+    let rel = studio.create_project_script("behaviors/lantern").unwrap();
+    let original = studio.scripts.drafts.documents[&rel].source.clone();
+    studio.update_active_script_source("# later edit".into());
+    assert!(studio.undo_script());
+    assert!(!studio.is_project_path_dirty(&rel));
+    let before = studio.scripts.drafts.documents[&rel].draft_rev;
+
+    studio.trash_project_file(&rel).unwrap();
+    studio.undo_file_operation().unwrap();
+    studio.open_project_file(&rel);
+    assert_ne!(studio.scripts.drafts.documents[&rel].draft_rev, before);
+    assert!(!studio.is_project_path_dirty(&rel));
+    assert!(studio.redo_script());
+    assert_eq!(studio.scripts.drafts.documents[&rel].source, "# later edit");
+    assert!(studio.undo_script());
+    assert_eq!(studio.scripts.drafts.documents[&rel].source, original);
 }
 
 #[cfg(test)]

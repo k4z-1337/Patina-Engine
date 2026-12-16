@@ -116,6 +116,22 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             out["recovery"] = json!(recovery);
             out
         }
+        SceneSdkError::FileHasUnsavedEdits { path, kind } => {
+            let hint = match kind {
+                ProjectItemKind::Sound => {
+                    "Use sound_loop read, review the loop points, then use sound_loop save with the returned revision before retrying Trash."
+                }
+                ProjectItemKind::MapScene => {
+                    "Ask the person to save or discard the map edits and close the map in Studio before retrying Trash."
+                }
+                _ => "Save or discard the edits in the host before retrying Trash.",
+            };
+            let mut out = failure("file_has_unsaved_edits", error, path, hint);
+            out["kind"] = json!(kind_name(*kind));
+            out["expected"] = json!("saved");
+            out["actual"] = json!("unsaved");
+            out
+        }
         SceneSdkError::Io(message) => failure(
             "file_operation_refused",
             message,
@@ -206,6 +222,10 @@ impl ProjectFileHost for Session {
             entities: file_ops::script_reference_targets(&self.doc, script),
             disk: None,
         }]
+    }
+
+    fn script_drafts(&mut self) -> Option<&mut dyn engine_scene::drafts::ScriptTrash> {
+        Some(self.scripts.drafts_mut())
     }
 
     fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
@@ -738,6 +758,9 @@ impl ProjectFileHost for AgentFiles<'_> {
     fn active_map(&self) -> String {
         self.inner.active_map()
     }
+    fn trash_would_lose_edits(&self, rel: &str) -> bool {
+        self.inner.trash_would_lose_edits(rel)
+    }
     fn script_source(&self, rel: &str) -> Option<String> {
         self.inner.script_source(rel)
     }
@@ -747,6 +770,10 @@ impl ProjectFileHost for AgentFiles<'_> {
     fn held_maps(&self, script: &str) -> Vec<MapReferences> {
         self.inner.held_maps(script)
     }
+    fn script_drafts(&mut self) -> Option<&mut dyn engine_scene::drafts::ScriptTrash> {
+        self.inner.script_drafts()
+    }
+
     fn prefab_drafts(&mut self) -> Option<&mut engine_scene::drafts::PrefabDrafts> {
         self.inner.prefab_drafts()
     }

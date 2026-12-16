@@ -4,6 +4,12 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Files and Trash
+
+- Studio protects unsaved map and loop edits before Trash. In Studio and MCP, Undo File Action restores a held script's saved text, file checks and edit history. Newly created scripts now start clean after a successful write.
+- Rust callers matching `SceneSdkError` with the `project-files` feature should handle `FileHasUnsavedEdits { path, kind }`. MCP reports `file_has_unsaved_edits` for this refusal.
+- Rust hosts matching `FileUndoRecord::Trashed` should include the new `script` field or use `..`. Hosts with script drafts can implement `ProjectFileHost::script_drafts` to retain them. Text-only hosts keep the existing `script_source` and `restored` callbacks. The `engine_script::drafts::ScriptOnDisk` import still works.
+
 ### Studio animator drafts
 
 - Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.

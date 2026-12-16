@@ -158,6 +158,103 @@ fn file_operations_over_mcp_match_studio_and_undo_the_same_way() {
     assert_eq!(none["summary"], Value::Null);
 }
 
+#[test]
+fn undo_trash_restores_the_script_draft_history_and_save_baseline() {
+    const GUIDE: &str = "behaviors/guide.pscript";
+    let project = meadowbrook_copy();
+    let root = project.path().canonicalize().unwrap();
+    let mut c = open(&root, true);
+    let read = |c: &mut Client| c.call("script_read", json!({"path": GUIDE}), true);
+    let original = read(&mut c);
+    let disk = original["text"].as_str().unwrap();
+    let mine = format!("{disk}\n# Unsaved change\n");
+    let changed = c.call(
+        "script_edit",
+        json!({"path": GUIDE, "expected_revision": original["draft"]["revision"],
+               "dry_run": false, "op": "text", "text": mine}),
+        true,
+    );
+    let before = read(&mut c);
+    assert_eq!(before["draft"]["text"], mine);
+    assert_eq!(before["draft"]["saved"], false);
+    let mut rev = 0;
+    let plan = c.call(
+        "project_file_edit",
+        json!({"expected_revision": "0", "dry_run": true, "op": "trash", "path": GUIDE}),
+        true,
+    );
+    assert_eq!(plan["kept_as_missing"], true);
+    assert_eq!(read(&mut c), before);
+    edit(&mut c, &mut rev, json!({"op": "trash", "path": GUIDE}));
+    assert!(!root.join(GUIDE).exists());
+    edit(&mut c, &mut rev, json!({"op": "undo"}));
+    let restored = read(&mut c);
+    assert_eq!(restored["text"], disk);
+    assert_eq!(restored["draft"]["text"], mine);
+    assert_eq!(restored["draft"]["saved"], false);
+
+    let script = |c: &mut Client, revision: &Value, op: &str| {
+        c.call(
+            "script_edit",
+            json!({"path": GUIDE, "expected_revision": revision, "dry_run": false, "op": op}),
+            true,
+        )
+    };
+    assert_ne!(restored["draft"]["revision"], changed["revision"]);
+    let undone = script(&mut c, &restored["draft"]["revision"], "undo");
+    let clean = read(&mut c);
+    assert_eq!(clean["text"], disk);
+    assert_eq!(clean["draft"]["text"], Value::Null);
+    assert_eq!(clean["draft"]["saved"], true);
+    let redone = script(&mut c, &undone["revision"], "redo");
+    assert_eq!(read(&mut c)["draft"]["text"], mine);
+    let saved = script(&mut c, &redone["revision"], "save");
+    assert_eq!(saved["saved_as"], "written");
+    assert_eq!(std::fs::read_to_string(root.join(GUIDE)).unwrap(), mine);
+}
+
+#[test]
+fn shared_trash_keeps_the_script_baseline_from_before_an_external_edit() {
+    use super::studio_hosts::{agent, revision, studio_sharing_meadowbrook};
+
+    const GUIDE: &str = "behaviors/guide.pscript";
+    let (_project, _sessions, root, mut studio, client) = studio_sharing_meadowbrook();
+    let file = root.join(GUIDE);
+    let (client, _) = agent(&mut studio, client, |c| {
+        let read = c.call("script_read", json!({"path": GUIDE}), true);
+        c.call(
+            "script_edit",
+            json!({"path": GUIDE, "expected_revision": read["draft"]["revision"],
+                   "dry_run": false, "op": "text", "text": "# ours"}),
+            true,
+        )
+    });
+    std::fs::write(&file, "# theirs").unwrap();
+    let (client, _) = agent(&mut studio, client, |c| {
+        let rev = revision(c);
+        c.call(
+            "project_file_edit",
+            json!({"expected_revision": rev, "dry_run": false, "op": "trash", "path": GUIDE}),
+            true,
+        )
+    });
+    assert!(!file.exists());
+    studio.undo_file_operation().unwrap();
+    let restored = &studio.scripts.drafts.documents[GUIDE];
+    assert_eq!(restored.source, "# ours");
+    let rev = restored.draft_rev.to_string();
+    let (_client, refusal) = agent(&mut studio, client, |c| {
+        c.call(
+            "script_edit",
+            json!({"path": GUIDE, "expected_revision": rev, "dry_run": true, "op": "save"}),
+            false,
+        )
+    });
+    assert_eq!(refusal["code"], "script_changed_on_disk");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "# theirs");
+    assert!(studio.is_project_path_dirty(GUIDE));
+}
+
 #[cfg(unix)]
 #[test]
 fn escapes_and_links_out_are_refused_and_scan_notes_are_readable() {
@@ -264,4 +361,8 @@ fn a_read_session_can_list_and_preview_but_not_change_files() {
     assert_eq!(tree(&root), before);
     let found = c.call("docs_search", json!({ "query": "trash" }), true);
     assert!(found.to_string().contains("project_file_edit"), "{found}");
+    assert!(
+        found.to_string().contains("script and prefab edits"),
+        "{found}"
+    );
 }

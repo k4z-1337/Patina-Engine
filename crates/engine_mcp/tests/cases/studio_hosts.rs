@@ -878,6 +878,84 @@ fn an_agent_cannot_remove_what_studio_holds_open() {
     assert!(root.join(&made).exists());
 }
 
+#[test]
+fn trash_refuses_an_unsaved_hosted_sound_loop_without_an_open_tab() {
+    const TRACK: &str = "sounds/bell.wav";
+    let wav = super::sound_loop::wav(8);
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook_with(|root| {
+        std::fs::create_dir_all(root.join("sounds")).unwrap();
+        std::fs::write(root.join(TRACK), &wav).unwrap();
+    });
+    let read = |c: &mut Client| c.call("sound_loop", json!({"op":"read","path":TRACK}), true);
+    let (c, draft) = agent(&mut studio, c, |c| {
+        let opened = read(c);
+        c.call(
+            "sound_loop",
+            json!({"op":"set","path":TRACK,"loop":[1,6],
+                "expected_revision":opened["revision"],"dry_run":false}),
+            true,
+        );
+        read(c)
+    });
+    assert_eq!(draft["saved"], false);
+    assert_eq!(draft["loop"], json!([1, 6]));
+    assert!(
+        studio
+            .files
+            .open_tabs
+            .iter()
+            .all(|t| t.canonical_path() != TRACK)
+    );
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let files = c.call("project_files", json!({}), true);
+        let entry = files["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == TRACK)
+            .unwrap();
+        assert_eq!(entry["kind"], "sound");
+        let history = c.call("history_list", json!({}), true);
+        for dry_run in [true, false] {
+            let refused = c.call(
+                "project_file_edit",
+                json!({"op":"trash","path":TRACK,"expected_revision":files["revision"],
+                    "dry_run":dry_run}),
+                false,
+            );
+            assert_eq!(refused["code"], "file_has_unsaved_edits", "{refused}");
+            assert_eq!(refused["path"], TRACK);
+            assert_eq!(refused["kind"], entry["kind"]);
+            assert!(refused["hint"].as_str().unwrap().contains("sound_loop"));
+            assert!(!refused["message"].as_str().unwrap().contains("in its tab"));
+            assert_eq!(read(c), draft);
+            assert_eq!(c.call("project_files", json!({}), true), files);
+            assert_eq!(c.call("history_list", json!({}), true), history);
+        }
+    });
+    assert!(studio.is_project_path_dirty(TRACK));
+    assert_eq!(studio.loop_drafts[TRACK].history(), (1, 0));
+    assert!(studio.files.file_undo_stack.is_empty());
+    assert_eq!(std::fs::read(root.join(TRACK)).unwrap(), wav);
+    assert!(!root.join(TRACK).with_added_extension("meta.json").exists());
+
+    // Follow the suggested remedy without opening a tab.
+    agent(&mut studio, c, |c| {
+        let saved = c.call(
+            "sound_loop",
+            json!({"op":"save","path":TRACK,"expected_revision":draft["revision"],"dry_run":false}),
+            true,
+        );
+        assert_eq!(saved["saved"], true);
+        let expected = revision(c);
+        c.call(
+            "project_file_edit",
+            json!({"op":"trash","path":TRACK,"expected_revision":expected,"dry_run":true}),
+            true,
+        );
+    });
+}
+
 /// Undoing an agent's rename after the person closed a map it re-pointed: that map is put
 /// back on disk, and the agent is not warned about entities Studio no longer holds.
 #[test]

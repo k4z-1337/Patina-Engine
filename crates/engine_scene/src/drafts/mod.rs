@@ -22,6 +22,65 @@ pub mod prefab;
 #[cfg(feature = "project-files")]
 pub use prefab::{PrefabDraft, PrefabDraftError, PrefabDrafts, PrefabOp};
 
+/// What Studio last found or left in a script's file, so a save does not write over a script
+/// another program or an agent changed there since. In memory only: never saved, sent or hashed
+/// into simulation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ScriptOnDisk {
+    /// Never looked at (a sample or starter draft made without reading the file): its saves are
+    /// not checked.
+    #[default]
+    Unknown,
+    /// No file was there when Studio made the draft (native only: browser Studio has no
+    /// project files to look at).
+    #[cfg(not(target_family = "wasm"))]
+    Absent,
+    /// The file held text of this many bytes with this SHA-256.
+    Text {
+        /// Length in bytes, fixed-width.
+        len: u64,
+        /// SHA-256 of the bytes, hex.
+        sha256: String,
+    },
+}
+
+impl ScriptOnDisk {
+    /// Record the exact bytes of the script that was read or saved.
+    pub fn text(text: &str) -> Self {
+        Self::Text {
+            // A `usize` length always fits `u64` on the targets Patina builds for.
+            len: u64::try_from(text.len()).unwrap_or(u64::MAX),
+            sha256: engine_core::digest::sha256_hex(text.as_bytes()),
+        }
+    }
+}
+
+/// A held script in the session's file undo stack. Leave the compiler and its
+/// derived caches in engine_script, which depends on this crate.
+#[derive(Debug, Clone)]
+pub struct TrashedScript {
+    /// Current text, including unsaved edits.
+    pub source: String,
+    /// Text to return to on Discard.
+    pub saved_source: String,
+    /// Last saved revision, absent for a new file.
+    pub saved_rev: Option<u64>,
+    /// Earlier versions of the draft.
+    pub undo: Vec<String>,
+    /// Later versions of the draft after an undo.
+    pub redo: Vec<String>,
+    /// File contents expected at the next save.
+    pub on_disk: ScriptOnDisk,
+}
+
+/// Transfer a script between the editor and the shared file undo stack.
+pub trait ScriptTrash {
+    /// Called only after the move to Trash succeeded.
+    fn take_for_trash(&mut self, rel: &str) -> Option<Box<TrashedScript>>;
+    /// Called only after the file is back and the path is free of other drafts.
+    fn restore_trashed(&mut self, rel: &str, draft: TrashedScript);
+}
+
 /// One unsaved draft, as Studio's unsaved-changes prompt counts it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

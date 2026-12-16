@@ -47,37 +47,8 @@ fn revisions_exhausted() -> bool {
     NEXT_REVISION.load(Ordering::Relaxed) == u64::MAX
 }
 
-/// What Studio last found or left in a script's file, so a save does not write over a script
-/// another program or an agent changed there since. In memory only: never saved, sent or hashed
-/// into simulation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum ScriptOnDisk {
-    /// Never looked at (a sample or starter draft made without reading the file): its saves are
-    /// not checked.
-    #[default]
-    Unknown,
-    /// No file was there when Studio made the draft (native only: browser Studio has no
-    /// project files to look at).
-    #[cfg(not(target_family = "wasm"))]
-    Absent,
-    /// The file held text of this many bytes with this SHA-256.
-    Text {
-        /// Length in bytes, fixed-width.
-        len: u64,
-        /// SHA-256 of the bytes, hex.
-        sha256: String,
-    },
-}
-
-impl ScriptOnDisk {
-    fn text(text: &str) -> Self {
-        Self::Text {
-            // A `usize` length always fits `u64` on the targets Patina builds for.
-            len: u64::try_from(text.len()).unwrap_or(u64::MAX),
-            sha256: engine_core::digest::sha256_hex(text.as_bytes()),
-        }
-    }
-}
+pub use engine_scene::drafts::ScriptOnDisk;
+use engine_scene::drafts::{ScriptTrash, TrashedScript};
 
 /// Authoring buffer, revision counters, undo history, and live AST/Cards/IR cache for one `.pscript` asset.
 #[derive(Debug, Clone)]
@@ -482,6 +453,34 @@ pub struct ScriptDrafts {
     /// and the held copy had no unsaved edits, for the host to log.
     #[cfg(not(target_family = "wasm"))]
     kept_newer: Vec<String>,
+}
+
+impl ScriptTrash for ScriptDrafts {
+    fn take_for_trash(&mut self, rel: &str) -> Option<Box<TrashedScript>> {
+        let doc = self.documents.remove(rel)?;
+        self.recompile_all_package();
+        Some(Box::new(TrashedScript {
+            source: doc.source,
+            saved_source: doc.saved_source,
+            saved_rev: doc.saved_rev,
+            undo: doc.undo_stack,
+            redo: doc.redo_stack,
+            on_disk: doc.on_disk,
+        }))
+    }
+
+    fn restore_trashed(&mut self, rel: &str, draft: TrashedScript) {
+        // Reopen with a fresh revision and text-box identity. Recompile against today's
+        // package, but never infer a new save baseline from the file at restore time.
+        let mut doc = ScriptDocument::new(rel, draft.source, false, &self.behavior_registry);
+        doc.saved_source = draft.saved_source;
+        doc.saved_rev = draft.saved_rev;
+        doc.undo_stack = draft.undo;
+        doc.redo_stack = draft.redo;
+        doc.on_disk = draft.on_disk;
+        self.documents.insert(rel.to_owned(), doc);
+        self.recompile_all_package();
+    }
 }
 
 impl ScriptDrafts {
@@ -1510,8 +1509,9 @@ impl ScriptDrafts {
     /// Files made script `rel` with `source` (written to disk when `wrote_disk`): hold it, as
     /// both hosts' Files actions do.
     pub fn created(&mut self, rel: &str, source: &str, wrote_disk: bool) {
-        let mut doc =
-            ScriptDocument::new(rel.to_owned(), source, !wrote_disk, &self.behavior_registry);
+        // Creation establishes the original text, even in a memory-only project.
+        // Clearing a written template is an edit against that text.
+        let mut doc = ScriptDocument::new(rel, source, true, &self.behavior_registry);
         if wrote_disk {
             doc.found_on_disk(source);
         }
