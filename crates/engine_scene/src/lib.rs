@@ -70,6 +70,7 @@ pub mod tier;
 pub mod timeline;
 pub mod tween;
 pub mod upgrade;
+pub mod viewport;
 pub use proxy::SceneProxySource;
 
 pub use commands::{

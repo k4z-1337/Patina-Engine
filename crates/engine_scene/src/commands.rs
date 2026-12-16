@@ -1086,6 +1086,8 @@ pub struct UndoStack<D = SceneDocument> {
     revision: u64,
     /// The revision this history started at ([`Self::origin`]).
     origin: u64,
+    /// Private transient histories keep their entry IDs and revision clock local.
+    local: bool,
     actor: Option<Arc<str>>,
     log: std::collections::VecDeque<Change>,
     log_dropped: u64,
@@ -1194,12 +1196,22 @@ impl<D> UndoStack<D> {
             saved: Some(Vec::new()),
             revision: 0,
             origin: 0,
+            local: false,
             actor: None,
             log: std::collections::VecDeque::new(),
             log_dropped: 0,
             gestures: BTreeMap::new(),
             #[cfg(not(target_family = "wasm"))]
             lease_guard: None,
+        }
+    }
+
+    /// For private, per-map view state only. Never lend this as a document stack
+    /// or expose its entry IDs as session-wide document IDs.
+    pub(crate) fn local() -> Self {
+        Self {
+            local: true,
+            ..Self::new()
         }
     }
 
@@ -1230,6 +1242,10 @@ impl<D> UndoStack<D> {
     /// # Errors
     /// If the revision counter is exhausted, the history stays unchanged.
     pub fn rebind_revision(&mut self) -> Result<u64, SceneSdkError> {
+        if self.local {
+            self.revision = self.preview_revision()?;
+            return Ok(self.revision);
+        }
         self.rebind_above(&REVISION_HIGH_WATER)
     }
 
@@ -1423,7 +1439,13 @@ impl<D> UndoStack<D> {
     ) -> Result<(), SceneSdkError> {
         let guarded = self.begin_gesture(gesture)?;
         let revision = self.next_revision()?;
-        let id = take_entry_id(&NEXT_ENTRY_ID)?;
+        // A successful local edit gets its own checked revision as its ID.
+        // Undo and redo only advance that clock, so IDs cannot be reused.
+        let id = if self.local {
+            revision
+        } else {
+            Self::take_entry_id()?
+        };
         command.apply(doc, registry, prefabs)?;
         if guarded && let Err(refused) = self.check_gesture(gesture, &command.touched()) {
             command.undo(doc, registry, prefabs)?;
@@ -1472,8 +1494,7 @@ impl<D> UndoStack<D> {
     }
 
     fn note_moved(&mut self, revision: u64, entry: u64, kind: ChangeKind, moved: Box<[u64]>) {
-        self.revision = revision;
-        REVISION_HIGH_WATER.fetch_max(revision, Ordering::Relaxed);
+        self.advance_revision(revision);
         if self.log.len() == LOG_LIMIT {
             self.log.pop_front();
             self.log_dropped = self.log_dropped.saturating_add(1);
@@ -1488,14 +1509,20 @@ impl<D> UndoStack<D> {
         });
     }
 
+    fn advance_revision(&mut self, revision: u64) {
+        self.revision = revision;
+        if !self.local {
+            REVISION_HIGH_WATER.fetch_max(revision, Ordering::Relaxed);
+        }
+    }
+
     /// Records a drag frame merged into entry `entry` at `revision`: it extends the newest
     /// change when that is this entry's edit by this actor, otherwise it is a change of its own.
     fn note_merged(&mut self, revision: u64, entry: u64) {
         match self.log.back_mut() {
             Some(c) if c.kind == ChangeKind::Edit && c.entry == entry && c.actor == self.actor => {
                 c.revision = revision;
-                self.revision = revision;
-                REVISION_HIGH_WATER.fetch_max(revision, Ordering::Relaxed);
+                self.advance_revision(revision);
             }
             _ => self.note(revision, entry, ChangeKind::Edit),
         }
