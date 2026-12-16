@@ -269,6 +269,12 @@ fn plain_names(path: &Path) -> bool {
 /// the project is opened; the suffix, backslash and colon rules of [`manifest_scene`] are not
 /// applied here.
 pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
+    // A separator or `.` after the file name names no map. Decided from the text, because
+    // the platforms disagree: Windows drops a trailing `.` and opens the file, macOS
+    // realpath(3) passes over a trailing separator, and Linux refuses both.
+    if matches!(rel.rsplit(['/', '\\']).next(), Some("" | ".")) {
+        return None;
+    }
     let rel = Path::new(rel);
     if !plain_names(rel) {
         return None;
@@ -278,9 +284,8 @@ pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
     let real = path.canonicalize().ok()?;
     let folder = path.parent()?.canonicalize().ok()?;
     let inside = real.starts_with(&real_root) && folder.starts_with(&real_root);
-    // A regular file as written, so a separator after the file name is no map (macOS
-    // realpath(3) passes over it); opened as Files spells it, so the map is keyed by the name
-    // Files lists.
+    // A regular file as written, and as resolved; opened as Files spells it, so the map is
+    // keyed by the name Files lists.
     if !(inside && path.is_file() && real.is_file()) {
         return None;
     }
@@ -308,7 +313,19 @@ mod tests {
             default_scene_in(dir.path(), "scenes/a.scene.json"),
             Some(dir.path().join("scenes/a.scene.json"))
         );
-        for rel in ["scenes/a.scene.json/", "scenes/a.scene.json/."] {
+        assert_eq!(
+            default_scene_in(dir.path(), "scenes/./a.scene.json"),
+            Some(dir.path().join("scenes/a.scene.json")),
+            "a `.` between names is skipped"
+        );
+        for rel in [
+            "scenes/a.scene.json/",
+            "scenes/a.scene.json/.",
+            "scenes/a.scene.json/./",
+            "scenes/a.scene.json//",
+            "scenes/a.scene.json\\",
+            "scenes/a.scene.json\\.",
+        ] {
             assert_eq!(default_scene_in(dir.path(), rel), None, "{rel}");
         }
     }
