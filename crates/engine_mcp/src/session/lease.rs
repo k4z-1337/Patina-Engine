@@ -170,9 +170,12 @@ impl Session {
     }
 
     pub(crate) fn set_connection(&mut self, caller: Option<(u64, &Arc<Heartbeats>)>) {
+        // Check before changing the caller in both directions. On entry we
+        // must retire an idle lease first. On return the caller guard still
+        // identifies the synchronous work that kept Studio's pump busy.
+        self.expire_lease();
         self.lease.caller = caller.map(|(id, _)| id);
         self.lease.receipts = caller.map(|(_, receipts)| Arc::clone(receipts));
-        self.expire_lease();
     }
 
     fn audit_lease(&mut self, reason: &str, actor: &str, tier: Tier, ended: Option<&Held>) {
@@ -203,6 +206,18 @@ impl Session {
     }
 
     pub(crate) fn expire_lease(&mut self) {
+        // Answering an agent on Studio's own thread proves the lender is
+        // alive, even if one operation takes longer than the entire TTL.
+        // Only the person's lease gets this proof. A bridge still has to
+        // send its own timely heartbeats.
+        if self.lease.caller.is_some()
+            && self.is_lent()
+            && let Some(h) = &self.lease.held
+            && h.owner.is_none()
+        {
+            h.receipts.start(self.lease.clock.clone());
+            return;
+        }
         if let Some(expired) = self.lease.expire() {
             self.audit_lease("expired", &expired.actor, Tier::Write, Some(&expired));
         }

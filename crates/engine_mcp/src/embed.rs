@@ -625,6 +625,95 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn studio_lease_survives_synchronous_agent_work_but_not_an_idle_timeout() {
+        let dir = project();
+        let mut s = Session::lent(
+            dir.path(),
+            Path::new("scenes/a.scene.json"),
+            Permissions {
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let acquire = json!({"op":"acquire","dry_run":false});
+        let mut history = UndoStack::new();
+        let receipts = Arc::default();
+        s.set_lease_time(start);
+        let lease = s.lease_command(acquire).unwrap()["lease"].clone();
+        assert_eq!(lease["holder"], "studio");
+
+        // Same boundaries as Hub::handle_with, Caller::drop and the return
+        // from a lend. The second request alone lasts more than two TTLs.
+        for (begin, end) in [(9, 34), (43, 108)] {
+            s.set_lease_time(at(begin));
+            s.set_connection(Some((1, &receipts)));
+            s.set_lease_time(at(end));
+            if end == 108 {
+                // A late preflight inside a request must also see the lease.
+                let refusal = s.check_lease(false).unwrap_err();
+                assert_eq!(refusal["code"], "lease_held");
+                assert_eq!(refusal["lease_id"], lease["lease_id"]);
+            }
+            s.set_connection(None);
+            s.sync_lease(&mut history);
+            let after = s.lease_info();
+            assert_eq!(after["lease_id"], lease["lease_id"]);
+            assert_eq!(after["mine"], true);
+            assert_eq!(after["expires_in_ms"], 30_000);
+        }
+        let audit = s.take_audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["command"], "session.lease.acquire");
+
+        // A late request cannot revive a lease already lost while idle.
+        s.set_lease_time(at(138));
+        s.set_connection(Some((1, &receipts)));
+        s.check_lease(false).unwrap();
+        s.set_connection(None);
+        s.renew_studio_lease();
+        assert!(s.lease_info().is_null());
+        let audit = s.take_audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["command"], "session.lease.expired");
+        assert_eq!(audit[0]["lease_id"], lease["lease_id"]);
+    }
+
+    #[test]
+    fn answering_a_request_in_studio_never_renews_a_bridge_lease() {
+        let dir = project();
+        let mut s = Session::lent(
+            dir.path(),
+            Path::new("scenes/a.scene.json"),
+            Permissions {
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        s.adopt_writer(Some(crate::session::take_writer_lock(dir.path()).unwrap()));
+        let start = Instant::now();
+        let receipts = Arc::default();
+        s.set_lease_time(start);
+        s.set_connection(Some((1, &receipts)));
+        s.set_actor("stdio:alice");
+        s.lease_command(json!({"op":"acquire","dry_run":false}))
+            .unwrap();
+        s.set_connection(None);
+        s.set_lease_time(start + Duration::from_secs(9));
+        s.set_connection(Some((1, &receipts)));
+        s.set_lease_time(start + Duration::from_secs(34));
+        s.set_connection(None);
+        assert!(s.lease_info().is_null());
+        let audit = s.take_audit();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[1]["command"], "session.lease.expired");
+        assert_eq!(audit[1]["actor"], "stdio:alice");
+    }
+
     /// A panic while the map is lent hands everything back, with the history's actor `studio`.
     #[test]
     fn a_panic_while_lent_hands_the_map_back() {
