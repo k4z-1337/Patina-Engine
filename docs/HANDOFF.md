@@ -10555,3 +10555,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-studio-screenshot` (from `f5c5542`)
+
+Item 141 follow-up. The README now shows the current Studio with Meadowbrook active, Files open, Brush selected and `guide.pscript` in a second tab. The Files demo attaches the guide in memory, so the unsaved marker is expected. The caption describes the selection because this capture shows no brush footprint.
+
+From the checkout root, run `python3 tools/capture_studio.py` with the native Studio build prerequisites, a headless GPU adapter and FFmpeg. The script builds the locked Studio binary, captures its built-in Files demo in a temporary directory and checks the PNG before replacing the README image. Inspect the map, labels and tabs at README width after each refresh.
+
+Two Linux Vulkan llvmpipe captures on `f5c5542` matched byte for byte at 1184 × 752. Checked the unedited image at full size and 896 pixels wide. The capture check rejected a real Studio frame with the Map panel active instead of Files. The SDK README and guide link test passed. No Studio code changed.
