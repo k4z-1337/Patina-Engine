@@ -167,6 +167,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Authoring
 
+- Scripted camera shakes respect reduced motion: windowed Studio Play and the exported desktop and web player read the OS or browser preference at launch and, when it asks for reduced motion, show no shake and report `script.camera_not_played` ("suppressed by reduced motion"). Script ticks, checkpoints and replay digests are unchanged; an unknown preference, headless Studio and `--smoke-ticks` runs keep full strength. `SceneCamera::with_reduced_motion` takes the host's preference.
+
 - Studio’s Comments dock and `patina-mcp` now share one project-scoped local `DBG-*` world-comment pin store (`engine_debug::debug_pins::store`). Studio supports inline pin editing, `patina-studio --verify-replay` adds `--json` and `--ignore-project-digest`, and `patina-mcp` adds isolated fixed-tick debugger control (`debug_session`: start, freeze, resume, step, step_until region/field/event/tick, rolling replay scrub, ECS/event inspect, annotated frame capture, stop) plus `debug_pins` (list, read, create, edit, allow-listed ZIP export, and deterministic fix replay verification with `first_divergent_tick`, `state_digest`, and `screenshot_diff`) without mutating authored scenes.
 
 - Studio and the local stdio MCP host share tile painting and reflected property edits. The host exposes catalogued schemas, revision-checked transactions, undo/redo and explicit scene saving.

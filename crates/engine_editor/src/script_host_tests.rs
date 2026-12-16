@@ -227,6 +227,50 @@ fn studio_play_and_the_exported_game_play_and_report_a_script_tick_alike() {
     );
 }
 
+#[test]
+fn reduced_motion_suppresses_the_view_kick_without_changing_the_replay() {
+    use engine_debug::replay::{ReplayGame, canonical_digest};
+
+    let run = |preference| {
+        let (mut studio, bell) = belled();
+        studio.play_reduced_motion = preference;
+        studio.start_play().unwrap();
+        studio.interact_with_entity_in_play(bell);
+        let mut digests = Vec::new();
+        let mut offsets = Vec::new();
+        for _ in 0..TICKS {
+            studio.step_play(0.05, glam::Vec2::ZERO);
+            digests.push(canonical_digest(studio.canonical_state().unwrap()).unwrap());
+            let offset = studio.pie.as_ref().unwrap().camera_shake;
+            assert_eq!(
+                studio.camera().center_world,
+                studio.camera_center() + offset
+            );
+            offsets.push(offset);
+        }
+        let reports = &studio.pie.as_ref().unwrap().script_not_played;
+        let suppressed = reports
+            .iter()
+            .filter(|n| n.code == unplayed::CAMERA_NOT_PLAYED)
+            .collect::<Vec<_>>();
+        if preference == Some(true) {
+            assert_eq!(suppressed.len(), 1);
+            assert_eq!(
+                suppressed[0].why,
+                r#"shake preset "tremor" suppressed by reduced motion"#
+            );
+        } else {
+            assert!(suppressed.is_empty());
+        }
+        (digests, offsets)
+    };
+    let (full, shakes) = run(None);
+    assert_eq!(shakes[0], glam::Vec2::new(3., 0.));
+    let (reduced, still) = run(Some(true));
+    assert_eq!(still, [glam::Vec2::ZERO; TICKS]);
+    assert_eq!(reduced, full);
+}
+
 /// A tween on an entity without clips is reported by both hosts, naming entity and clip.
 #[test]
 fn a_tween_without_clips_is_reported_with_its_entity_and_clip() {

@@ -579,7 +579,7 @@ impl BehaviorRegistry {
                 },
             ],
             label: "Shake the camera".to_owned(),
-            help: "Shakes the player's camera with one of the scene's named camera shakes, set in the scene property camera_shakes (Studio's Inspector, or MCP's scene property edits). A name the scene does not have, or a shake sent to anyone but the player, does nothing and is reported. The shake is presentation only and never changes the game. The game limits how often one player's camera can shake and skips extra shakes. The next line of your script runs straight away.".to_owned(),
+            help: "Shakes the player's camera with one of the scene's named camera shakes, set in the scene property camera_shakes (Studio's Inspector, or MCP's scene property edits). A name the scene does not have, or a shake sent to anyone but the player, does nothing and is reported. Windowed Studio Play and exported games suppress shakes when the OS or browser requests reduced motion. The shake moves only the view. The game limits how often one player's camera can shake and skips extra shakes. The next line of your script runs straight away.".to_owned(),
             example_pscript: "object Bell\n  on interact(player)\n    do patina.camera_shake(to: player, preset: \"tremor\")\n    say \"The old bell booms and the ground shudders.\" to player\n  end\nend\n".to_owned(),
             provider: "patina.core 0.1".to_owned(),
             access: AccessFootprint::InstanceOnly,

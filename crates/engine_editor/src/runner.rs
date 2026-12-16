@@ -135,8 +135,12 @@ fn share_on_launch(
     Ok(())
 }
 
-fn initial_studio(options: &StudioLaunchOptions) -> Result<StudioState, String> {
+fn initial_studio(
+    options: &StudioLaunchOptions,
+    reduced_motion: Option<bool>,
+) -> Result<StudioState, String> {
     let mut studio = StudioState::new_with_sample();
+    studio.play_reduced_motion = reduced_motion;
     if let Some(ref proj_dir) = options.initial_project {
         let has_existing_project = proj_dir.join("patina.project.json").exists()
             || proj_dir.join("Maps").is_dir()
@@ -251,7 +255,16 @@ fn initial_studio(options: &StudioLaunchOptions) -> Result<StudioState, String> 
 
 /// Runs the native **Patina Studio** desktop window event loop with native OS `AccessKit` tree support.
 pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
-    let mut studio = initial_studio(&options)?;
+    let use_headless = options.headless
+        || std::env::var("PATINA_HEADLESS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    // Headless captures are independent of the machine running them.
+    let reduced_motion = if use_headless {
+        None
+    } else {
+        engine_platform::prefers_reduced_motion()
+    };
+    let mut studio = initial_studio(&options, reduced_motion)?;
     let keyboard_baseline = if options.run_keyboard_acceptance {
         let ground = studio
             .doc
@@ -292,9 +305,6 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         None
     };
 
-    let use_headless = options.headless
-        || std::env::var("PATINA_HEADLESS")
-            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if use_headless {
         return run_headless_patina_studio(studio, keyboard_baseline, files_keyboard_case, options);
     }
@@ -1810,11 +1820,14 @@ fn run_headless_patina_studio(
 fn viewport_tests_iso_launch_before_play_has_its_own_history() {
     use engine_scene::viewport::ViewportOp;
 
-    let mut studio = initial_studio(&StudioLaunchOptions {
-        start_isometric: true,
-        start_in_play_mode: true,
-        ..Default::default()
-    })
+    let mut studio = initial_studio(
+        &StudioLaunchOptions {
+            start_isometric: true,
+            start_in_play_mode: true,
+            ..Default::default()
+        },
+        None,
+    )
     .unwrap();
     assert!(studio.pie.is_some());
     assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
