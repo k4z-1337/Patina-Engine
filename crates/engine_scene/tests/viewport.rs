@@ -1,0 +1,302 @@
+//! A map has one transient projection history. The host supplies its current
+//! logical center on every call, including when a pan intervenes.
+use engine_scene::{
+    ComponentRegistry, PaintTileCommand, PrefabRegistry, SceneDocument, UndoStack,
+    viewport::{
+        GridProjection::{Isometric2to1, Orthogonal},
+        ViewError, ViewRequest, ViewStatus, Viewport,
+        ViewportOp::{self, Redo, SetProjection, Undo},
+    },
+};
+use glam::{IVec2, Vec2};
+
+const ISO: ViewportOp = SetProjection {
+    projection: Isometric2to1,
+};
+const FLAT: ViewportOp = SetProjection {
+    projection: Orthogonal,
+};
+
+fn run(
+    view: &mut Viewport,
+    ops: &[ViewportOp],
+    center: Vec2,
+    revision: u64,
+    actor: &str,
+    dry_run: bool,
+) -> Result<ViewStatus, ViewError> {
+    view.execute(
+        ViewRequest {
+            ops,
+            logical_center: center,
+            expected_revision: revision,
+            actor,
+            dry_run,
+        },
+        &ComponentRegistry::new(),
+        &PrefabRegistry::new(),
+    )
+}
+
+#[test]
+fn projection_changes_use_the_current_center_even_after_panning() {
+    let mut a = Viewport::default();
+    let b = Viewport::default();
+    let c = Vec2::new(96., -32.);
+    let preview = run(&mut a, &[ISO], c, 0, "studio", true).unwrap();
+    assert_eq!(preview.center_world, Vec2::new(64., 16.));
+    assert_eq!(preview.projection, Isometric2to1);
+    assert_eq!(preview.revision, 0);
+    assert_eq!(a.status(c).unwrap(), b.status(c).unwrap());
+    assert_eq!(a.audit().len(), 0);
+    let applied = run(&mut a, &[ISO], c, 0, "studio", false).unwrap();
+    assert_eq!(applied.center_world, preview.center_world);
+    assert_eq!(applied.revision, 1);
+    let panned = applied
+        .projection
+        .logical_center(Vec2::new(74., 12.))
+        .unwrap();
+    assert_eq!(panned, Vec2::new(98., -50.));
+    let inverse = run(&mut a, &[Undo {}], panned, 1, "stdio:A", true).unwrap();
+    assert_eq!(inverse.center_world, panned);
+    assert!(inverse.can_redo && !inverse.can_undo);
+    assert_eq!(a.revision(), 1);
+    let undone = run(&mut a, &[Undo {}], panned, 1, "stdio:A", false).unwrap();
+    assert_eq!(undone.projection, Orthogonal);
+    assert_eq!(undone.center_world, panned);
+    // Same projection while a redo is available must leave it available.
+    assert_eq!(
+        run(&mut a, &[FLAT], panned, 2, "studio", false).unwrap(),
+        undone
+    );
+    let redo = run(
+        &mut a,
+        &[Redo {}],
+        Vec2::new(-17.5, 3.25),
+        2,
+        "studio",
+        false,
+    )
+    .unwrap();
+    assert_eq!(redo.center_world, Vec2::new(-10.375, -3.5625));
+    assert_eq!(redo.revision, 3);
+    assert_eq!(
+        a.audit().map(|e| e.actor.as_deref()).collect::<Vec<_>>(),
+        [Some("studio"), Some("stdio:A"), Some("studio")]
+    );
+    assert_eq!(b.revision(), 0);
+    assert_eq!(b.status(c).unwrap().projection, Orthogonal);
+}
+
+#[test]
+fn rejection_leaves_view_and_redo_intact() {
+    let mut view = Viewport::default();
+    let c = Vec2::new(1., 2.);
+    run(&mut view, &[ISO], c, 0, "studio", false).unwrap();
+    let before = run(&mut view, &[Undo {}], c, 1, "studio", false).unwrap();
+    let log = view.audit().cloned().collect::<Vec<_>>();
+    for dry in [false, true] {
+        for (ops, center, rev, actor, code) in [
+            (&[FLAT][..], c, 1, "agent", "view_revision_conflict"),
+            (&[ISO], c, 2, " ", "invalid_view_actor"),
+            (&[ISO], c, 2, "agent\n", "invalid_view_actor"),
+            (
+                &[ISO],
+                Vec2::splat(f32::NAN),
+                2,
+                "agent",
+                "invalid_view_center",
+            ),
+            (
+                &[ISO],
+                Vec2::splat(f32::INFINITY),
+                2,
+                "agent",
+                "invalid_view_center",
+            ),
+            (&[ISO, Undo {}], c, 2, "agent", "invalid_view_batch"),
+            (&[], c, 2, "agent", "invalid_view_batch"),
+            (&[Undo {}], c, 2, "agent", "view_history_empty"),
+        ] {
+            let e = run(&mut view, ops, center, rev, actor, dry).unwrap_err();
+            assert_eq!(e.code, code);
+            assert!(
+                !e.path.is_empty()
+                    && !e.expected.is_empty()
+                    && !e.got.is_empty()
+                    && !e.hint.is_empty()
+            );
+            assert_eq!(view.status(c).unwrap(), before);
+            assert!(view.audit().eq(log.iter()));
+        }
+    }
+    assert!(Isometric2to1.logical_center(Vec2::splat(f32::MAX)).is_err());
+    assert_eq!(
+        run(&mut view, &[Redo {}], c, 2, "agent", false)
+            .unwrap()
+            .projection,
+        Isometric2to1
+    );
+}
+
+#[test]
+fn commands_have_a_closed_explicit_spelling() {
+    for (op, text) in [
+        (
+            ISO,
+            r#"{"op":"viewport.set_projection","projection":"isometric_2_to_1"}"#,
+        ),
+        (
+            FLAT,
+            r#"{"op":"viewport.set_projection","projection":"orthogonal"}"#,
+        ),
+        (Undo {}, r#"{"op":"viewport.undo"}"#),
+        (Redo {}, r#"{"op":"viewport.redo"}"#),
+    ] {
+        assert_eq!(op.tier(), engine_scene::tier::Tier::Write);
+        assert_eq!(serde_json::to_string(&op).unwrap(), text);
+        assert_eq!(serde_json::from_str::<ViewportOp>(text).unwrap(), op);
+    }
+    for bad in [
+        r#"{"op":"toggle"}"#,
+        r#"{"op":"viewport.set_projection","projection":{"isometric_2_to_1":null}}"#,
+        r#"{"op":"viewport.set_projection","projection":null}"#,
+        r#"{"op":"viewport.set_projection"}"#,
+        r#"{"op":"viewport.set_projection","projection":{"orthogonal":null}}"#,
+        r#"{"op":"viewport.set_projection","projection":"anything"}"#,
+        r#"{"op":"viewport.undo","extra":true}"#,
+        r#"{"op":"viewport.set_projection","projection":"orthogonal","extra":true}"#,
+    ] {
+        assert!(serde_json::from_str::<ViewportOp>(bad).is_err());
+    }
+}
+
+#[test]
+fn view_edits_never_dirty_the_map_or_consume_scene_history_numbers() {
+    // Only this test in this integration binary touches the scene history.
+    let registry = ComponentRegistry::new();
+    let prefabs = PrefabRegistry::new();
+    let mut doc = SceneDocument::new_template("View", 16);
+    let mut scene = UndoStack::new();
+    let paint = |tile| PaintTileCommand::single("Ground", IVec2::ZERO, tile, None);
+    scene
+        .execute(&mut doc, &registry, &prefabs, paint(1))
+        .unwrap();
+    scene.mark_saved();
+    let id = scene.next_undo_id().unwrap();
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let baseline = UndoStack::<SceneDocument>::new().continuing().revision();
+    let mut view = Viewport::default();
+    for i in 0..8 {
+        run(
+            &mut view,
+            if i % 2 == 0 { &[ISO] } else { &[FLAT] },
+            Vec2::ZERO,
+            i,
+            "agent",
+            false,
+        )
+        .unwrap();
+    }
+    assert_eq!(scene.revision(), 1);
+    assert_eq!(scene.undo_len(), 1);
+    assert_eq!(scene.redo_len(), 0);
+    assert!(!scene.is_dirty());
+    assert_eq!(serde_json::to_vec(&doc).unwrap(), bytes);
+    assert_eq!(
+        UndoStack::<SceneDocument>::new().continuing().revision(),
+        baseline + 1
+    );
+    scene
+        .execute(&mut doc, &registry, &prefabs, paint(2))
+        .unwrap();
+    assert_eq!(scene.next_undo_id(), Some(id + 1));
+}
+
+#[test]
+fn a_batch_commits_once_or_changes_nothing_and_a_new_edit_cuts_redo() {
+    let mut view = Viewport::default();
+    let c = Vec2::new(16_777_216., 0.25);
+    let initial = view.status(c).unwrap();
+    assert_eq!(
+        run(&mut view, &[ISO, FLAT], c, 0, "studio", false).unwrap(),
+        initial
+    );
+    for ops in [&[ISO; 17][..], &[Redo {}, ISO]] {
+        assert_eq!(
+            run(&mut view, ops, c, 0, "studio", false).unwrap_err().code,
+            "invalid_view_batch"
+        );
+    }
+    assert_eq!(
+        run(&mut view, &[ISO], c, 0, &"x".repeat(257), false)
+            .unwrap_err()
+            .code,
+        "invalid_view_actor"
+    );
+    assert_eq!(view.status(c).unwrap(), initial);
+    assert_eq!(view.audit().len(), 0);
+    let projected = run(&mut view, &[ISO, FLAT, ISO], c, 0, "studio", false).unwrap();
+    assert_eq!(projected.revision, 1);
+    assert_eq!(view.audit().len(), 1);
+    assert_eq!(
+        view.status(Vec2::splat(f32::MAX)).unwrap().center_world,
+        Vec2::new(0., f32::MAX / 2.)
+    );
+    let undone = run(&mut view, &[Undo {}], c, 1, "studio", false).unwrap();
+    assert_eq!(undone.center_world, c);
+    assert!(undone.can_redo && !undone.can_undo);
+    assert_eq!(
+        run(&mut view, &[ISO, FLAT], c, 2, "agent", false).unwrap(),
+        undone
+    );
+    let next = run(&mut view, &[ISO; 16], c, 2, &"a".repeat(256), false).unwrap();
+    assert!(!next.can_redo);
+    assert_eq!(
+        run(&mut view, &[Redo {}], c, 3, "studio", false)
+            .unwrap_err()
+            .code,
+        "view_history_empty"
+    );
+    assert_eq!(view.audit().map(|e| e.entry).collect::<Vec<_>>(), [1, 1, 3]);
+}
+
+#[test]
+fn a_full_view_history_still_allows_no_ops_undo_and_redo() {
+    let mut view = Viewport::default();
+    let c = Vec2::ZERO;
+    for revision in 0..4096 {
+        let ops = if revision % 2 == 0 { &[ISO] } else { &[FLAT] };
+        run(&mut view, ops, c, revision, "studio", false).unwrap();
+    }
+    let before = view.status(c).unwrap();
+    assert_eq!(before.revision, 4096);
+    assert_eq!(view.audit().len(), engine_scene::commands::LOG_LIMIT);
+    for preview in [true, false] {
+        assert_eq!(
+            run(&mut view, &[FLAT], c, 4096, "studio", preview).unwrap(),
+            before
+        );
+        assert_eq!(
+            run(&mut view, &[ISO], c, 4096, "studio", preview)
+                .unwrap_err()
+                .code,
+            "view_history_full"
+        );
+        assert_eq!(view.status(c).unwrap(), before);
+    }
+    let undo = run(&mut view, &[Undo {}], c, 4096, "studio", false).unwrap();
+    assert!(undo.can_undo && undo.can_redo);
+    let preview = run(&mut view, &[Redo {}], c, 4097, "agent", true).unwrap();
+    assert_eq!(view.status(c).unwrap(), undo);
+    let after = run(&mut view, &[Redo {}], c, 4097, "agent", false).unwrap();
+    assert_eq!(
+        after,
+        ViewStatus {
+            revision: 4098,
+            ..preview
+        }
+    );
+    assert_eq!(after.projection, before.projection);
+    assert_eq!(view.audit().last().unwrap().entry, 4096);
+}

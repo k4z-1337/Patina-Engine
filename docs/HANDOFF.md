@@ -10471,3 +10471,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-viewport-core` (unmerged, based on ab06a80)
+
+The new `engine_scene::viewport` core gives each held map a transient projection history on the shared command bus. Explicit orthogonal and 2:1 isometric sets, previews, undo and redo use the host's current logical center, so a later pan survives undo. Only the projection goes into history. A private local numbering mode keeps view changes out of scene revisions and entry IDs. No saved data or rendering changed.
+
+Local checks passed for 80 native `engine_scene` tests (one existing ignored measurement), six additional two-player history tests and all six viewport tests under Wasmtime. Formatting, strict native and Wasm Clippy and the `wasm32-unknown-unknown` library check passed.
+
+This is the core only. Studio and MCP still need to share the same per-map instance, guard the map binding and lease, expose discovery and commands, and prove capture. Studio's existing `GridProjection` import is unchanged.
