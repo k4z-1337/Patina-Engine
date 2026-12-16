@@ -256,6 +256,8 @@ impl TileLayerDoc {
     }
 
     /// Computes the inclusive `(min_tile, max_tile)` bounding box across all non-zero painted cells.
+    /// A chunk key that does not parse, or names a chunk outside the `i32` tile range (no tile
+    /// coordinate reaches it, so [`Self::get_tile`] never reads it), adds nothing.
     pub fn painted_tile_bounds(&self) -> Option<(IVec2, IVec2)> {
         let mut bounds: Option<(IVec2, IVec2)> = None;
         for (key, cells) in &self.chunks {
@@ -265,14 +267,26 @@ impl TileLayerDoc {
             let (Ok(cx), Ok(cy)) = (cx_s.parse::<i32>(), cy_s.parse::<i32>()) else {
                 continue;
             };
-            let base = IVec2::new(cx * TILE_CHUNK_SIDE, cy * TILE_CHUNK_SIDE);
+            let (Some(bx), Some(by)) = (
+                cx.checked_mul(TILE_CHUNK_SIDE),
+                cy.checked_mul(TILE_CHUNK_SIDE),
+            ) else {
+                continue;
+            };
             for (idx, &val) in cells.iter().enumerate() {
                 if val == 0 {
                     continue;
                 }
-                let lx = (idx as i32) % TILE_CHUNK_SIDE;
-                let ly = (idx as i32) / TILE_CHUNK_SIDE;
-                let pt = base + IVec2::new(lx, ly);
+                let Ok(idx) = i32::try_from(idx) else {
+                    break;
+                };
+                let (Some(x), Some(y)) = (
+                    bx.checked_add(idx % TILE_CHUNK_SIDE),
+                    by.checked_add(idx / TILE_CHUNK_SIDE),
+                ) else {
+                    continue;
+                };
+                let pt = IVec2::new(x, y);
                 bounds = Some(match bounds {
                     Some((lo, hi)) => (lo.min(pt), hi.max(pt)),
                     None => (pt, pt),
