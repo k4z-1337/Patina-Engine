@@ -169,143 +169,238 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
         "session_info",
-        "Inspect session scope, permission, lease, revision and recovery copy.",
+        "Read map, grants, revision, lease and recovery. Inspect session scope, permission, lease, revision and recovery copy.",
     ),
     (
         "history_list",
-        "Recent audited actions; undo and redo entries with ID, actor and touched paths.",
+        "Read audit, undo and redo by entry and actor. Recent audited actions; undo and redo entries with ID, actor and touched paths.",
     ),
     (
         "scene_recover",
-        "Studio's Recover Crash Autosave, as one undoable entry. Supports dry_run.",
+        "Preview or recover the map autosave. Studio's Recover Crash Autosave, as one undoable entry. Supports dry_run.",
     ),
     (
         "scene_save",
-        "Persist this revision to the launched scene with an atomic replacement and external-change check.",
+        "Save atomically if revision and file still match. Persist this revision to the launched scene with an atomic replacement and external-change check.",
     ),
     (
         "session_lease",
-        "Optionally reserve the saved map shared by Studio or patina-mcp --host. Read session_info.lease first. Use acquire without lease_id. Repeating acquire on the same connection keeps its ID. Release by the holder and explicit break by any writer require the observed decimal lease_id. Acquire and release are writes. Break is destructive (session.lease.break) and leaves the map unleased. Set dry_run to true to preview, even read-only. The result gives the current lease, tier and dry_run. Other connections can still read and preview. On lease_held check path, holder, lease_id and expires_in_ms. Wait for release or review the holder before breaking. On lease_changed read session_info again. A standalone session returns lease_unavailable. The bridge sends a heartbeat every 10 seconds. Synchronous requests keep the Studio holder alive while its pump is busy. Disconnect or 30 seconds without renewal ends the lease. Transitions appear in history_list actions and leave the map, revision and undo history unchanged. Edits still require the current revision.",
+        "Lease a shared map. Release or break needs lease_id. Optionally reserve the saved map shared by Studio or patina-mcp --host. Read session_info.lease first. Use acquire without lease_id. Repeating acquire on the same connection keeps its ID. Release by the holder and explicit break by any writer require the observed decimal lease_id. Acquire and release are writes. Break is destructive (session.lease.break) and leaves the map unleased. Set dry_run to true to preview, even read-only. The result gives the current lease, tier and dry_run. Other connections can still read and preview. On lease_held check path, holder, lease_id and expires_in_ms. Wait for release or review the holder before breaking. On lease_changed read session_info again. A standalone session returns lease_unavailable. The bridge sends a heartbeat every 10 seconds. Synchronous requests keep the Studio holder alive while its pump is busy. Disconnect or 30 seconds without renewal ends the lease. Transitions appear in history_list actions and leave the map, revision and undo history unchanged. Edits still require the current revision.",
     ),
     (
         "debug_pins",
-        "List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
+        "Local DBG-* world-comment pins shared with Studio. List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
     ),
     (
         "material_edit",
-        "Create or replace a 2D material after validating its WGSL hooks for WebGPU and WebGL2. Dry-run returns the before/after.",
+        "Create or replace a 2D material; its WGSL is checked. path: Project-relative .material.json filename. Create or replace a 2D material after validating its WGSL hooks for WebGPU and WebGL2. Dry-run returns the before/after.",
     ),
     (
         "crash_inspect",
-        "List completed crash captures, or supply a debugger ID for fixed ticks, journal digest, build and hashed panic frames.",
+        "List crash captures, or inspect one by debugger ID. List completed crash captures, or supply a debugger ID for fixed ticks, journal digest, build and hashed panic frames.",
     ),
     (
         "material_read",
-        "Read a 2D material, its shader source, definition schema, revision and undo counts. An unused filename opens empty.",
+        "Read a 2D material, its shader and its revision. path: Project-relative .material.json filename. Read a 2D material, its shader source, definition schema, revision and undo counts. An unused filename opens empty.",
     ),
     (
         "sprite_import_edit",
-        "Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
+        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
     ),
     (
         "project_files",
-        "List project files as Studio's Files panel does, with scan notes and the next Undo File Action. Paged by path.",
+        "List project files as Studio's Files panel does. List project files as Studio's Files panel does, with scan notes and the next Undo File Action. Paged by path.",
     ),
     (
         "nav_path",
-        "Find a bounded path over authored collision, costs, blockers and traversal links. Cell coordinates are signed.",
+        "Find a bounded path over authored collision. Find a bounded path over authored collision, costs, blockers and traversal links. Cell coordinates are signed.",
     ),
     (
         "sprite_place",
-        "Place a saved sprite clip on the canvas at world pixel coordinates. Returns the stable scene entity ID.",
+        "Place a saved sprite clip on the canvas. Place a saved sprite clip on the canvas at world pixel coordinates. Returns the stable scene entity ID.",
     ),
     (
         "timeline_sample",
-        "Scrub the selected cutscene to a fixed tick: camera, actors, animation, weather, localized subtitle.",
+        "Scrub the selected cutscene to a fixed tick. Scrub the selected cutscene to a fixed tick: camera, actors, animation, weather, localized subtitle.",
     ),
     (
         "ui_accessibility",
-        "Menu roles, labels, focus, values, captions, contrast and reduced motion after optional UI actions.",
+        "Read UI accessibility after optional UI actions. Menu roles, labels, focus, values, captions, contrast and reduced motion after optional UI actions.",
     ),
     (
         "sprite_reimport",
-        "Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
     ),
     (
         "profile_get",
-        "Read paginated CPU timing and invocation counts for the latest captured bot run in this session.",
+        "Read CPU timing of the latest captured bot run. Read paginated CPU timing and invocation counts for the latest captured bot run in this session.",
     ),
     (
         "prefab_read",
-        "Opens a prefab project_files lists (kind prefab) as Studio's prefab tab does, and returns the draft the session holds: revision (decimal), saved, new_file (made from a built-in prefab, no file yet), undo and redo (step counts), definition (prefab_id, display_name, category, thumbnail, components, and any keys this Patina does not know, kept) and recovered (unsaved edits came back from the prefab's crash-recovery copy, as an undoable edit). Disk is untouched. While Studio hosts the map, these are Studio's own prefab drafts. Refusals: not_a_prefab, path_outside_project, prefab_unreadable, prefab_not_found. On prefab_id_duplicate the error names both paths. Of files sharing a prefab_id, the last in path order supplies the map's defaults; give the other a unique prefab_id and reopen it.",
+        "Open a prefab as Studio's prefab tab does and read its draft. Opens a prefab project_files lists (kind prefab) as Studio's prefab tab does, and returns the draft the session holds: revision (decimal), saved, new_file (made from a built-in prefab, no file yet), undo and redo (step counts), definition (prefab_id, display_name, category, thumbnail, components, and any keys this Patina does not know, kept) and recovered (unsaved edits came back from the prefab's crash-recovery copy, as an undoable edit). Disk is untouched. While Studio hosts the map, these are Studio's own prefab drafts. Refusals: not_a_prefab, path_outside_project, prefab_unreadable, prefab_not_found. On prefab_id_duplicate the error names both paths. Of files sharing a prefab_id, the last in path order supplies the map's defaults; give the other a unique prefab_id and reopen it.",
     ),
     (
         "prefab_edit",
-        "Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
+        "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does. Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
     ),
     (
         "script_edit",
-        "One op on a script draft script_read opened, at the draft's revision (expected_revision), through the edit path Studio's Script view uses; undoable there and here, and checked with dry_run. Ops: text (the whole text, or bytes start..end replaced by text), card_say (a Say card's line: start..end of its literal_span, new text), card_bool (a true/false card: start..end of its value_span, value), card_append (a Say line, text, added to the event group at start..end), quick_fix (the fix of the diagnostic at start..end), add_event (text: a trigger ID or alias from script_read's triggers; an empty handler is added before the object's end, as Studio's Add event trigger menu does), snippet (text: say, if_else or after_ticks, Studio's starter snippets, inserted before the last handler's end), undo, redo, save (writes the file unless it changed since the draft read it; saved_as is written, kept or kept_newer), reload (holds the file's current text as saved; undo brings the draft's back). Spans are byte offsets from the draft's diagnostics and cards. Refusals: script_not_held, revision_conflict, script_span_invalid, script_card_not_found, script_cards_stale, script_no_quick_fix, script_trigger_unknown, script_event_exists, script_object_unterminated, script_snippet_unknown, script_nothing_to_undo, script_nothing_to_redo, script_too_large (256 KiB), script_changed_on_disk, script_unchecked_baseline, script_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one record of the file.",
+        "Edit, undo, save or reload a script read with script_read, as Studio's Script view does. One op on a script draft script_read opened, at the draft's revision (expected_revision), through the edit path Studio's Script view uses; undoable there and here, and checked with dry_run. Ops: text (the whole text, or bytes start..end replaced by text), card_say (a Say card's line: start..end of its literal_span, new text), card_bool (a true/false card: start..end of its value_span, value), card_append (a Say line, text, added to the event group at start..end), quick_fix (the fix of the diagnostic at start..end), add_event (text: a trigger ID or alias from script_read's triggers; an empty handler is added before the object's end, as Studio's Add event trigger menu does), snippet (text: say, if_else or after_ticks, Studio's starter snippets, inserted before the last handler's end), undo, redo, save (writes the file unless it changed since the draft read it; saved_as is written, kept or kept_newer), reload (holds the file's current text as saved; undo brings the draft's back). Spans are byte offsets from the draft's diagnostics and cards. Refusals: script_not_held, revision_conflict, script_span_invalid, script_card_not_found, script_cards_stale, script_no_quick_fix, script_trigger_unknown, script_event_exists, script_object_unterminated, script_snippet_unknown, script_nothing_to_undo, script_nothing_to_redo, script_too_large (256 KiB), script_changed_on_disk, script_unchecked_baseline, script_save_failed. While Studio hosts the map, these are Studio's own drafts: the person and the agent share one revision, one undo and one record of the file.",
     ),
     (
         "script_read",
-        "A script's text as Studio opens it, plus any unsaved crash-recovery source it would load. Refusals use Studio's words. The first read opens the script's draft (a recovered source becomes an unsaved, undoable edit); disk is untouched.",
+        "A script's file text and the draft script_edit changes, as Studio's Script view opens them. A script's text as Studio opens it, plus any unsaved crash-recovery source it would load. Refusals use Studio's words. The first read opens the script's draft (a recovered source becomes an unsaved, undoable edit); disk is untouched.",
     ),
     (
         "unsaved_drafts",
-        "This session's unsaved material, sprite-source, script, prefab and hosted sound_loop drafts (path, revision, text, import settings, prefab definition or loop frame pair). Studio also shares unapplied animator drafts from every open map in the project. Each animator has the owning map's path, entity (decimal string) and definition. Match both path and entity.",
+        "This session's unsaved drafts, as Studio's unsaved-changes prompt reads them. This session's unsaved material, sprite-source, script, prefab and hosted sound_loop drafts (path, revision, text, import settings, prefab definition or loop frame pair). Studio also shares unapplied animator drafts from every open map in the project. Each animator has the owning map's path, entity (decimal string) and definition. Match both path and entity.",
     ),
     (
         "ai_explain",
-        "Inspect an exact tick of a retained run: actions, utility scores, blackboard, sight/hearing/damage memory, weather and position.",
+        "Inspect an exact tick of a retained AI run. Inspect an exact tick of a retained run: actions, utility scores, blackboard, sight/hearing/damage memory, weather and position.",
     ),
     (
         "ai_simulate",
-        "Run the fixed-tick Town Day preview with its guard or resident, or an entity's engine.brain.definition: actions, perception, movement, replay ID.",
+        "Run a fixed-tick AI preview: actions, perception, movement. Run the fixed-tick Town Day preview with its guard or resident, or an entity's engine.brain.definition: actions, perception, movement, replay ID.",
     ),
     (
         "animator_sample",
-        "Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest.",
+        "Replay a sprite animator with tick-scheduled parameters. definition: Optional validated draft animator definition. Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest.",
     ),
     (
         "debug_session",
-        "Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
+        "Drive an isolated fixed-tick debugger; never edits the scene. Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
     ),
     (
         "destruction",
-        "Destructibles, one entity or all. validate: findings. report: supports, weak points, mass, centre, budgets. preview: hits on a sandbox copy; never edits.",
+        "Validate, report or preview destructibles; never edits. Destructibles, one entity or all. validate: findings. report: supports, weak points, mass, centre, budgets. preview: hits on a sandbox copy; never edits.",
     ),
     (
         "net_preset",
-        "List network presets or use set_preset on scene.properties.network_session with --write unless dry_run. Read pair_status for the interactive two-player preview and its command schema. With --execute, call pair with its expected_revision and an atomic commands array. Use op start, input (client 1 or 2 and axis [x,y]), step (ticks) or stop. Send undo or redo alone. dry_run previews the result. Separate checks cover conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, WebSocket fallback, origin guards, fuzz/soak, preflight, replay bisection, Play x2, listen server, schema manifest and dedicated metrics. Socket checks require --execute.",
+        "Network presets, checks and two-player preview. Read pair_status for command schemas. List network presets or use set_preset on scene.properties.network_session with --write unless dry_run. Read pair_status for the interactive two-player preview and its command schema. With --execute, call pair with its expected_revision and an atomic commands array. Use op start, input (client 1 or 2 and axis [x,y]), step (ticks) or stop. Send undo or redo alone. dry_run previews the result. Separate checks cover conformance, replication, rollback/shard, QUIC TLS 1.3, WebTransport, WebSocket fallback, origin guards, fuzz/soak, preflight, replay bisection, Play x2, listen server, schema manifest and dedicated metrics. Socket checks require --execute.",
     ),
     (
         "playtest_bot_run",
-        "Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
+        "Run a registered fixed-tick 2D playtest scene. Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
     ),
     (
         "project_file_edit",
-        "Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
+        "Studio's Files-panel operations. Supports dry_run. Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
     ),
     (
         "project_upgrade",
-        "Upgrade an older Patina project: status, dry_run (report, plan_id), apply a plan (backed up), restore (undo), history, report.",
+        "Upgrade an older Patina project, backed up and undoable. Upgrade an older Patina project: status, dry_run (report, plan_id), apply a plan (backed up), restore (undo), history, report.",
     ),
     (
         "scene_export",
-        "Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only. Studio and MCP return the same ExportIssue on refusal. Use code, path, entity (decimal string), component and asset to locate it. Unavailable context is null. Check expected, got, message and hint. For example, export_asset_missing means restore the file or update its reference. Player availability warnings stay in the plan.",
+        "Export the scene as a standalone web or desktop build. Export the scene and validated assets as a standalone web, linux, windows or macos build. dry_run plans without writing, even read-only. Studio and MCP return the same ExportIssue on refusal. Use code, path, entity (decimal string), component and asset to locate it. Unavailable context is null. Check expected, got, message and hint. For example, export_asset_missing means restore the file or update its reference. Player availability warnings stay in the plan.",
     ),
     (
         "sound_loop",
-        "Studio's loop tab uses sample frames with an exclusive end. Use read with path. While Studio hosts, draft is true. The first read opens the shared draft, including valid recovery as one undoable edit. Use path and expected_revision from read for set (loop pair), undo, redo or save. Only save writes metadata. Use dry_run to preview. A stale revision returns revision_conflict. On sound_loop_refused check the track length and metadata. Outside Studio, set with path, loop and expected_revision writes immediately and undo takes back the latest save. Separate save and redo need lent drafts.",
+        "Read or edit loops. Studio drafts require save. Studio's loop tab uses sample frames with an exclusive end. Use read with path. While Studio hosts, draft is true. The first read opens the shared draft, including valid recovery as one undoable edit. Use path and expected_revision from read for set (loop pair), undo, redo or save. Only save writes metadata. Use dry_run to preview. A stale revision returns revision_conflict. On sound_loop_refused check the track length and metadata. Outside Studio, set with path, loop and expected_revision writes immediately and undo takes back the latest save. Separate save and redo need lent drafts.",
     ),
     (
         "sprite_import_stage",
-        "Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
+        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
     ),
     (
         "transaction_apply",
-        "Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
+        "Preview or commit a labeled, atomic batch of Studio edits. Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
+    ),
+    (
+        "scene_export_targets",
+        "List the export targets (web, windows, macos, linux) and which this host OS can build.",
+    ),
+    (
+        "scene_export_web",
+        "Alias for scene_export with target=\"web\".",
+    ),
+    (
+        "scene_properties",
+        "Read scene metadata and its registered property schemas, including save identity.",
+    ),
+    (
+        "scene_validate",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them.",
+    ),
+    (
+        "scene_summary",
+        "Read the scene name, layer names, entity count and first page of IDs.",
+    ),
+    (
+        "schema_describe",
+        "List registered components or return the authoritative Inspector field schemas of one component.",
+    ),
+    (
+        "docs_search",
+        "Search the live component and property descriptions by substring.",
+    ),
+    (
+        "entity_get",
+        "Read stored component overrides and prefab ID on one scene entity.",
+    ),
+    ("tile_get", "Read a signed tile value at a grid cell."),
+    (
+        "undo",
+        "Undo your newest entry, or entry (any actor's); cascade adds dependents.",
+    ),
+    (
+        "redo",
+        "Redo your newest undone entry, or entry; cascade adds what it needs.",
+    ),
+    (
+        "material_list",
+        "List material assets at the project root and under Materials/ and Assets/.",
+    ),
+    (
+        "material_undo",
+        "Undo a material asset edit. path: Project-relative .material.json filename.",
+    ),
+    (
+        "material_redo",
+        "Redo a material asset edit. path: Project-relative .material.json filename.",
+    ),
+    (
+        "material_persist",
+        "Atomically save the current material definition with an external-change check. path: Project-relative .material.json filename.",
+    ),
+    (
+        "sprite_tilemap",
+        "Inspect a native tilemap's layers, tileset pixels and a bounded page of cells.",
+    ),
+    (
+        "sprite_place_tilemap",
+        "Place a validated native tilemap frame with its authored layer grids on the canvas.",
+    ),
+    (
+        "sprite_bind",
+        "Validate a saved sprite sheet/clip and preview or commit one scene entity binding.",
+    ),
+    (
+        "sprite_import_schema",
+        "Get the complete native Aseprite settings or PNG recipe schema.",
+    ),
+    (
+        "sprite_import_read",
+        "Read authoritative sprite settings and the current revision.",
+    ),
+    (
+        "sprite_import_history",
+        "Undo, redo or atomically persist the current import document.",
+    ),
+    (
+        "save_archive_read",
+        "Inspect the opened progress archive, integrity-checked metadata, snapshot digest and undo history.",
+    ),
+    (
+        "save_archive_edit",
+        "Preview or atomically import a save snapshot and edit its label. save.import file: A .sav file relative to the selected project.",
+    ),
+    ("save_archive_undo", "Undo a save archive transaction."),
+    ("save_archive_redo", "Redo a save archive transaction."),
+    (
+        "save_archive_persist",
+        "Atomically export the current progress to the owner-selected archive and keep the previous copy.",
     ),
 ];
 
@@ -466,7 +561,7 @@ pub fn tools() -> Vec<Tool> {
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
-            description: "List crash captures, or inspect one by debugger ID.",
+            description: "Inspect captures.",
             access: Access::Read,
             input: object(
                 json!({"id":{"type":"string","pattern":"^DBG-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{6}$"}}),
@@ -475,22 +570,22 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "animator_sample",
-            description: "Replay a sprite animator with tick-scheduled parameters.",
+            description: "Sample animator.",
             access: Access::Read,
             input: object(
-                json!({"entity":decimal(),"definition":{"type":"object","description":"Optional validated draft animator definition."},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
+                json!({"entity":decimal(),"definition":{"type":"object"},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
                 &["entity", "ticks"],
             ),
         },
         Tool {
             name: "scene_export_targets",
-            description: "List the export targets (web, windows, macos, linux) and which this host OS can build.",
+            description: "Check host targets.",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "scene_export",
-            description: "Export the scene as a standalone web or desktop build.",
+            description: "Build game.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({
@@ -503,19 +598,19 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_export_web",
-            description: "Alias for scene_export with target=\"web\".",
+            description: "Build web game.",
             access: Access::Write,
             input: revision.clone(),
         },
         Tool {
             name: "session_info",
-            description: "Read map, grants, revision, lease and recovery.",
+            description: "Read map and grants.",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "session_lease",
-            description: "Lease a shared map. Release or break needs lease_id.",
+            description: "Manage map lease.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"op":{"enum":["acquire","release","break"]},"lease_id":decimal(),"dry_run":{"type":"boolean"}}),
@@ -524,13 +619,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_properties",
-            description: "Read scene metadata and its registered property schemas, including save identity.",
+            description: "Read metadata schemas.",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "project_files",
-            description: "List project files as Studio's Files panel does.",
+            description: "List project files.",
             access: Access::Read,
             input: object(
                 json!({"after":string(),"limit":{"type":"integer","minimum":1,"maximum":512}}),
@@ -539,7 +634,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_file_edit",
-            description: "Studio's Files-panel operations. Supports dry_run.",
+            description: "Preview or edit files.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo","open"]},"path":string(),"new_name":string(),"folder":string()}),
@@ -548,19 +643,19 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "script_read",
-            description: "A script's file text and the draft script_edit changes, as Studio's Script view opens them.",
+            description: "Read file and draft.",
             access: Access::Read,
             input: object(json!({"path":string()}), &["path"]),
         },
         Tool {
             name: "scene_validate",
-            description: "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them.",
+            description: "List scene problems.",
             access: Access::Read,
             input: none.clone(),
         },
         Tool {
             name: "scene_summary",
-            description: "Read the scene name, layer names, entity count and first page of IDs.",
+            description: "Read layers and IDs.",
             access: Access::Read,
             input: object(
                 json!({"after_entity":decimal(),"limit":{"type":"integer","minimum":1,"maximum":256}}),
@@ -569,25 +664,25 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "schema_describe",
-            description: "List registered components or return the authoritative Inspector field schemas of one component.",
+            description: "Inspect components.",
             access: Access::Read,
             input: object(json!({"component":string()}), &[]),
         },
         Tool {
             name: "docs_search",
-            description: "Search the live component and property descriptions by substring.",
+            description: "Search live docs.",
             access: Access::Read,
             input: object(json!({"query":string()}), &["query"]),
         },
         Tool {
             name: "entity_get",
-            description: "Read stored component overrides and prefab ID on one scene entity.",
+            description: "Read overrides.",
             access: Access::Read,
             input: object(json!({"entity":decimal()}), &["entity"]),
         },
         Tool {
             name: "timeline_sample",
-            description: "Scrub the selected cutscene to a fixed tick.",
+            description: "Scrub cutscene.",
             access: Access::Read,
             input: object(
                 json!({"entity":decimal(),"tick":{"type":"integer","minimum":0,"maximum":36000}}),
@@ -596,7 +691,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "nav_path",
-            description: "Find a bounded path over authored collision.",
+            description: "Find collision path.",
             access: Access::Read,
             input: object(
                 json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
@@ -605,13 +700,13 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "tile_get",
-            description: "Read a signed tile value at a grid cell.",
+            description: "Read tile.",
             access: Access::Read,
             input: object(json!({"layer":string(),"cell":pair()}), &["layer", "cell"]),
         },
         Tool {
             name: "transaction_apply",
-            description: "Preview or commit a labeled, atomic batch of Studio edits.",
+            description: "Preview or edit map.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
@@ -620,7 +715,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "playtest_bot_run",
-            description: "Run a registered fixed-tick 2D playtest scene.",
+            description: "Run test bot.",
             access: Access::Execute,
             input: object(
                 json!({"scenario":{"type":"string","enum":engine_playtest::SCENARIOS},"profile":{"type":"boolean"}}),
@@ -629,7 +724,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "profile_get",
-            description: "Read CPU timing of the latest captured bot run.",
+            description: "Read bot CPU timing.",
             access: Access::Read,
             input: object(
                 json!({"run_id":decimal(),"first_frame":{"type":"integer","minimum":1,"maximum":600},"limit":{"type":"integer","minimum":1,"maximum":16}}),
@@ -638,25 +733,25 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "history_list",
-            description: "Read audit, undo and redo by entry and actor.",
+            description: "Read actor history.",
             access: Access::Read,
             input: none,
         },
         Tool {
             name: "undo",
-            description: "Undo your newest entry, or entry (any actor's); cascade adds dependents.",
+            description: "Undo scene edits.",
             access: Access::Write,
             input: step.clone(),
         },
         Tool {
             name: "redo",
-            description: "Redo your newest undone entry, or entry; cascade adds what it needs.",
+            description: "Redo scene edits.",
             access: Access::Write,
             input: step,
         },
         Tool {
             name: "scene_recover",
-            description: "Preview or recover the map autosave.",
+            description: "Recover autosave.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"}}),
@@ -665,7 +760,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "scene_save",
-            description: "Save atomically if revision and file still match.",
+            description: "Save map atomically.",
             access: Access::Write,
             input: revision,
         },
@@ -686,6 +781,21 @@ pub fn tools() -> Vec<Tool> {
 
 #[cfg(test)]
 mod tier_tests {
+    #[test]
+    fn each_tool_has_one_searchable_description() {
+        let mut tools = super::tools();
+        tools.extend(crate::progress::tools());
+        let mut names = std::collections::BTreeSet::new();
+        for &(name, details) in super::TOOL_DOCS {
+            assert!(names.insert(name), "duplicate help for {name}");
+            assert!(!details.trim().is_empty(), "empty help for {name}");
+        }
+        for tool in tools {
+            assert!(names.remove(tool.name), "missing help for {}", tool.name);
+        }
+        assert!(names.is_empty(), "help without a tool: {names:?}");
+    }
+
     /// Every destructive command is reachable through exactly one MCP tool, and every tool's
     /// destructive commands are on the shared list: neither can drift from the other.
     #[test]

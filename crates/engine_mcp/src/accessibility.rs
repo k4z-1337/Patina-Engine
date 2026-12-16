@@ -58,7 +58,7 @@ pub fn tool() -> Tool {
       {"type":"object","properties":{"action":{"const":"set_value"},"value":{"type":"string"}},"additionalProperties":false,"required":["action","value"]}]});
     Tool {
         name: "ui_accessibility",
-        description: "Read UI accessibility after optional UI actions.",
+        description: "Inspect or drive UI.",
         access: Access::Read,
         input: json!({"type":"object","additionalProperties":false,"properties":{"actions":{"type":"array","maxItems":256,"items":{"type":"object","properties":{"target":{"type":"string"},"input":cmd},"additionalProperties":false,"required":["target","input"]}},"text_scale":{"type":"integer","minimum":1,"maximum":8},"reduced_motion":{"type":"boolean"},"high_contrast":{"type":"boolean"}}}),
     }

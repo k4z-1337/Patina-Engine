@@ -295,7 +295,7 @@ fn view(path: &str, d: &sound_loop::LoopDraft) -> Value {
 pub(crate) fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "sound_loop",
-        description: "Read or edit loops. Studio drafts require save.",
+        description: "Read or edit loops.",
         access: Access::PreviewOrWrite,
         input: json!({"type":"object","properties":{"op":{"enum":["read","set","undo","redo","save"]},"path":{"type":"string"},
             "loop":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2},

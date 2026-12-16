@@ -131,49 +131,49 @@ impl Materials {
     }
 }
 pub fn tools() -> Vec<Tool> {
-    let path = json!({"type":"string","description":"Project-relative .material.json filename."});
+    let path = json!({"type":"string"});
     let rev = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
     let expected = json!({"type":"object","properties":{"path":path,"expected_revision":rev},"required":["path","expected_revision"],"additionalProperties":false});
     vec![
         Tool {
             name: "material_list",
-            description: "List material assets at the project root and under Materials/ and Assets/.",
+            description: "List materials.",
             access: Access::Read,
             input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
         Tool {
             name: "material_read",
-            description: "Read a 2D material, its shader and its revision.",
+            description: "Read material.",
             access: Access::Read,
             input: json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false}),
         },
         Tool {
             name: "material_edit",
-            description: "Create or replace a 2D material; its WGSL is checked.",
+            description: "Create or edit.",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{"path":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"edit":{"type":"object","properties":{"op":{"const":"material.replace"},"definition":definition_schema()},"required":["op","definition"],"additionalProperties":false}},"required":["path","expected_revision","dry_run","edit"],"additionalProperties":false}),
         },
         Tool {
             name: "material_undo",
-            description: "Undo a material asset edit.",
+            description: "Undo material edit.",
             access: Access::Write,
             input: expected.clone(),
         },
         Tool {
             name: "material_redo",
-            description: "Redo a material asset edit.",
+            description: "Redo material edit.",
             access: Access::Write,
             input: expected.clone(),
         },
         Tool {
             name: "unsaved_drafts",
-            description: "This session's unsaved drafts, as Studio's unsaved-changes prompt reads them.",
+            description: "Read unsaved drafts.",
             access: Access::Read,
             input: json!({"type":"object","properties":{},"additionalProperties":false}),
         },
         Tool {
             name: "material_persist",
-            description: "Atomically save the current material definition with an external-change check.",
+            description: "Save material.",
             access: Access::Write,
             input: expected,
         },

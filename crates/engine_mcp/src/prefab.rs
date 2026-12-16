@@ -244,14 +244,14 @@ pub fn tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "prefab_read",
-            description: "Open a prefab as Studio's prefab tab does and read its draft.",
+            description: "Read prefab draft.",
             access: Access::Read,
             input: json!({"type":"object","properties":{"path":{"type":"string"}},
                 "required":["path"],"additionalProperties":false}),
         },
         Tool {
             name: "prefab_edit",
-            description: "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does.",
+            description: "Edit or save prefab.",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{
                 "path":{"type":"string"},

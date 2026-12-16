@@ -53,7 +53,7 @@ fn lookup_failure(e: LookupError) -> Value {
 pub(crate) fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "destruction",
-        description: "Validate, report or preview destructibles; never edits.",
+        description: "Preview destruction.",
         access: Access::Read,
         input: json!({"type":"object","properties":{
             "operation":{"enum":["validate","report","preview"]},
