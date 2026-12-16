@@ -398,8 +398,22 @@ struct QuadInstance {
     uv_max: [f32; 2],
     tint: [f32; 4],
     // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline; [1] = rotation in
-    // radians about the quad's centre (y down), 0 for none.
+    // radians about the quad's centre (y down), 0 for none. [2] = camera-relative position for flat grid lines only.
     shape_flags: [f32; 4],
+}
+
+// Beyond the signed tile domain there is no neighbor. In particular a
+// singleton on the last row/column still contributes its own corner.
+fn wang_mask(x: i32, y: i32, painted: impl Fn(IVec2) -> bool) -> usize {
+    let right = x.checked_add(1);
+    let below = y.checked_add(1);
+    let tl = painted(IVec2::new(x, y));
+    let tr = right.is_some_and(|r| painted(IVec2::new(r, y)));
+    let bl = below.is_some_and(|b| painted(IVec2::new(x, b)));
+    let br = right
+        .zip(below)
+        .is_some_and(|(r, b)| painted(IVec2::new(r, b)));
+    (usize::from(tl) << 3) | (usize::from(tr) << 2) | (usize::from(bl) << 1) | usize::from(br)
 }
 
 const VIEWPORT_WGSL: &str = r#"
@@ -455,7 +469,8 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
         let k = cos(turn);
         world_pos = mid + vec2<f32>(d.x * k - d.y * s, d.x * s + d.y * k);
     }
-    let screen_px = round((world_pos - u_view.camera_center) * u_view.zoom_scale + u_view.viewport_size * 0.5);
+    let relative = select(world_pos - u_view.camera_center, world_pos, inst.shape_flags.z == 1.0);
+    let screen_px = round(relative * u_view.zoom_scale + u_view.viewport_size * 0.5);
     let ndc = vec2<f32>(
         (screen_px.x / u_view.viewport_size.x) * 2.0 - 1.0,
         1.0 - (screen_px.y / u_view.viewport_size.y) * 2.0,
@@ -1807,10 +1822,11 @@ impl WgpuViewportRenderer {
 
         // 2. Render visible Ground and Decor tile layers (with seamless 4-corner Wang autotiling or external 1x atlas!).
         let (map_min, map_max) = studio.painted_map_tile_bounds();
-        let wang_min_x = (min_tx - 1).max(map_min.x);
-        let wang_max_x = max_tx.min((map_max.x - 1).max(map_min.x));
-        let wang_min_y = (min_ty - 1).max(map_min.y);
-        let wang_max_y = max_ty.min((map_max.y - 1).max(map_min.y));
+        // A Wang quad samples the next row and column as well as its origin.
+        let wang_min_x = min_tx.saturating_sub(1).max(map_min.x);
+        let wang_max_x = max_tx.min(map_max.x.saturating_sub(1).max(map_min.x));
+        let wang_min_y = min_ty.saturating_sub(1).max(map_min.y);
+        let wang_max_y = max_ty.min(map_max.y.saturating_sub(1).max(map_min.y));
 
         let ground_visible = studio
             .layer_visibility
@@ -1880,11 +1896,7 @@ impl WgpuViewportRenderer {
                 if uses_studio_wang {
                     for ty in wang_min_y..=wang_max_y {
                         for tx in wang_min_x..=wang_max_x {
-                            let tl = usize::from(ground.get_tile(IVec2::new(tx, ty)) == 3);
-                            let tr = usize::from(ground.get_tile(IVec2::new(tx + 1, ty)) == 3);
-                            let bl = usize::from(ground.get_tile(IVec2::new(tx, ty + 1)) == 3);
-                            let br = usize::from(ground.get_tile(IVec2::new(tx + 1, ty + 1)) == 3);
-                            let mask = (tl << 3) | (tr << 2) | (bl << 1) | br;
+                            let mask = wang_mask(tx, ty, |cell| ground.get_tile(cell) == 3);
                             if mask == 0 {
                                 continue;
                             }
@@ -1952,11 +1964,7 @@ impl WgpuViewportRenderer {
             } else {
                 for ty in wang_min_y..=wang_max_y {
                     for tx in wang_min_x..=wang_max_x {
-                        let tl = usize::from(decor.get_tile(IVec2::new(tx, ty)) == 2);
-                        let tr = usize::from(decor.get_tile(IVec2::new(tx + 1, ty)) == 2);
-                        let bl = usize::from(decor.get_tile(IVec2::new(tx, ty + 1)) == 2);
-                        let br = usize::from(decor.get_tile(IVec2::new(tx + 1, ty + 1)) == 2);
-                        let mask = (tl << 3) | (tr << 2) | (bl << 1) | br;
+                        let mask = wang_mask(tx, ty, |cell| decor.get_tile(cell) == 2);
                         if mask == 0 {
                             continue;
                         }
@@ -2095,52 +2103,56 @@ impl WgpuViewportRenderer {
         }
 
         // 4. Crisp tile grid lines over the map bounds (Edit mode).
-        let IVec2 {
-            x: gmin_x,
-            y: gmin_y,
-        } = map_min.max(view_min);
-        // Diamonds cover cells. The flat grid also draws their outer edge.
-        let last = if is_iso {
-            map_max
-        } else {
-            map_max.saturating_add(IVec2::ONE)
-        };
-        let IVec2 {
-            x: gmax_x,
-            y: gmax_y,
-        } = last.min(view_max);
-
-        if !hide_editor_chrome
-            && studio.camera.show_grid
-            && studio.pie.is_none()
-            && !is_iso
-            && gmin_x <= gmax_x
-            && gmin_y <= gmax_y
-        {
-            let line_w = (1.0 / zoom).max(0.5);
-            let grid_col = srgb_u8_to_linear([24, 52, 28, 48]);
-            for tx in gmin_x..=gmax_x {
-                let x = tx as f32 * ts;
-                self.push_solid_rect(
-                    Vec2::new(x, gmin_y as f32 * ts),
-                    Vec2::new(line_w, (gmax_y - gmin_y) as f32 * ts),
-                    grid_col,
-                );
-            }
-            for ty in gmin_y..=gmax_y {
-                let y = ty as f32 * ts;
-                self.push_solid_rect(
-                    Vec2::new(gmin_x as f32 * ts, y),
-                    Vec2::new((gmax_x - gmin_x) as f32 * ts, line_w),
-                    grid_col,
-                );
-            }
-        } else if !hide_editor_chrome && studio.camera.show_grid && studio.pie.is_none() && is_iso {
-            let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
-            for ty in gmin_y..=gmax_y {
-                for tx in gmin_x..=gmax_x {
-                    let (bmin, bsize, _) = tile_box(tx, ty);
-                    self.push_solid_rect_shaped(bmin, bsize, grid_col, 2.0);
+        if !hide_editor_chrome && studio.camera.show_grid && studio.pie.is_none() {
+            if is_iso {
+                let first = map_min.max(view_min);
+                let last = map_max.min(view_max);
+                let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
+                for ty in first.y..=last.y {
+                    for tx in first.x..=last.x {
+                        let (bmin, bsize, _) = tile_box(tx, ty);
+                        self.push_solid_rect_shaped(bmin, bsize, grid_col, 2.0);
+                    }
+                }
+            } else {
+                // At i32::MAX even a whole tile disappears if its world
+                // position is rounded to f32 before subtracting the camera.
+                // Match the flat view's three guard cells in wider arithmetic.
+                let center = active_cam_center.as_dvec2();
+                let tile = f64::from(ts);
+                let half = vp_size.as_dvec2() * 0.5 / f64::from(zoom);
+                let pad = glam::DVec2::splat(3.);
+                let first = map_min
+                    .as_i64vec2()
+                    .max((((center - half) / tile).floor() - pad).as_i64vec2());
+                let outer = map_max.as_i64vec2() + glam::I64Vec2::ONE;
+                let last = outer.min((((center + half) / tile).ceil() + pad).as_i64vec2());
+                if first.cmple(last).all() {
+                    // The intersection bounds all coordinates to i32::MIN
+                    // through i32::MAX + 1, exactly representable in f64.
+                    let span = ((last - first).as_dvec2() * tile).as_vec2();
+                    let line_w = (1.0 / zoom).max(0.5);
+                    let grid_col = srgb_u8_to_linear([24, 52, 28, 48]);
+                    let start = self.instances.len();
+                    for x in first.x..=last.x {
+                        let at = glam::I64Vec2::new(x, first.y);
+                        self.push_solid_rect(
+                            (at.as_dvec2() * tile - center).as_vec2(),
+                            Vec2::new(line_w, span.y),
+                            grid_col,
+                        );
+                    }
+                    for y in first.y..=last.y {
+                        let at = glam::I64Vec2::new(first.x, y);
+                        self.push_solid_rect(
+                            (at.as_dvec2() * tile - center).as_vec2(),
+                            Vec2::new(span.x, line_w),
+                            grid_col,
+                        );
+                    }
+                    for line in &mut self.instances[start..] {
+                        line.shape_flags[2] = 1.0;
+                    }
                 }
             }
         }

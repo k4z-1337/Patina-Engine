@@ -100,6 +100,7 @@ fn grid_work_is_bounded_by_the_view_and_follows_the_camera() {
             studio.camera.show_grid = false;
             let off = shot(&gpu, &mut renderer, &studio);
             let baseline = renderer.instances.len();
+            assert!(renderer.instances.iter().all(|q| q.shape_flags[2] == 0.0));
             studio.camera.show_grid = true;
             let on = shot(&gpu, &mut renderer, &studio);
             assert!(off != on, "missing grid at {center} (iso {iso})");
@@ -107,6 +108,10 @@ fn grid_work_is_bounded_by_the_view_and_follows_the_camera() {
                 reference.get_or_insert_with(|| on.clone()) == &on,
                 "grid drift at {center} span {span} (iso {iso})"
             );
+            for quad in &renderer.instances {
+                let flat_line = !iso && quad.tint == srgb_u8_to_linear([24, 52, 28, 48]);
+                assert_eq!(quad.shape_flags[2], if flat_line { 1. } else { 0. });
+            }
             counts.push(renderer.instances.len() - baseline);
         }
         // Inverse diamond corners at 1x reach ±680 world pixels, rounded
@@ -114,4 +119,76 @@ fn grid_work_is_bounded_by_the_view_and_follows_the_camera() {
         let expected = if iso { 49 * 49 } else { 27 + 19 };
         assert_eq!(counts, [expected; 3], "iso {iso}");
     }
+}
+
+#[test]
+fn flat_grid_draws_both_edges_of_the_final_column_and_row() {
+    let Some(gpu) = adapter() else { return };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    for (tile, left, top) in [
+        (IVec2::new(i32::MAX, 0), 288, 180),
+        (IVec2::new(0, i32::MAX), 320, 148),
+        (IVec2::new(i32::MIN, 0), 320, 180),
+        (IVec2::new(0, i32::MIN), 320, 180),
+    ] {
+        let mut studio = map();
+        studio
+            .paint_specific_tile_at("Ground", tile, 1, None)
+            .unwrap();
+        // At 2^31 the nearest f32 to MAX is one past the tile. The camera
+        // therefore falls on its right or bottom edge, not its start.
+        studio.camera.center_world = tile.as_vec2() * 32.;
+        studio.camera.show_grid = false;
+        let off = shot(&gpu, &mut renderer, &studio);
+        studio.camera.show_grid = true;
+        let on = shot(&gpu, &mut renderer, &studio);
+        for (x, y) in [
+            (left + 16, top),
+            (left + 16, top + 32),
+            (left, top + 16),
+            (left + 32, top + 16),
+        ] {
+            let i: usize = (y * 640 + x) * 4;
+            assert_ne!(&off[i..i + 4], &on[i..i + 4], "{tile:?} edge at ({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn singleton_wang_anchors_survive_both_signed_limits() {
+    let Some(gpu) = adapter() else { return };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    for n in [i32::MIN, i32::MAX] {
+        let mut studio = map();
+        let tile = IVec2::splat(n);
+        studio
+            .paint_specific_tile_at("Ground", tile, 3, None)
+            .unwrap();
+        // Include the offscreen singleton and then frame it to exercise both subtractions.
+        let _ = shot(&gpu, &mut renderer, &studio);
+        studio.camera.center_world = tile.as_vec2() * 32.;
+        let _ = shot(&gpu, &mut renderer, &studio);
+        let uv = AtlasUv::from_rect(engine_scene::starter::path_variant_rect(
+            PATH_WANG_BY_CORNERS[8],
+        ));
+        assert_eq!(
+            renderer
+                .instances
+                .iter()
+                .filter(|q| q.uv_min == uv.min && q.uv_max == uv.max)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn wang_neighbors_never_wrap_across_the_map() {
+    let max = i32::MAX;
+    assert_eq!(wang_mask(max, max, |_| true), 8);
+    assert_eq!(wang_mask(max, 0, |_| true), 10);
+    assert_eq!(wang_mask(0, max, |_| true), 12);
+    assert_eq!(wang_mask(i32::MIN, i32::MIN, |_| true), 15);
 }
