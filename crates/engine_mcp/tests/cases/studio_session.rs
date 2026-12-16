@@ -357,7 +357,6 @@ fn hosted_map_lease_protects_active_and_parked_studio_edits() {
     assert!(studio.is_project_path_dirty(MAIN));
     assert!(studio.rename_project_file(GUIDE, "mentor").is_err());
     assert!(studio.rename_project_file(MAIN, "village").is_err());
-    assert!(studio.trash_project_file(MAIN).is_err());
     assert!(studio.files.file_undo_stack.is_empty());
     assert_eq!(files(), disk);
     studio.open_project_file(MAIN);
@@ -374,6 +373,76 @@ fn hosted_map_lease_protects_active_and_parked_studio_edits() {
     });
     studio.redo().unwrap();
     assert_eq!(xy(&studio, 2), json!([64.0, 64.0]));
+}
+
+#[test]
+fn hosted_map_lease_release_cannot_make_a_clean_shared_map_trashable() {
+    const NORTH: &str = "scenes/north.scene.json";
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let bytes = std::fs::read(root.join(MAIN)).unwrap();
+    let rev = studio.undo.revision().to_string();
+    studio.open_project_file(NORTH);
+    assert!(studio.scene_path.ends_with(NORTH));
+    assert!(!studio.is_project_path_dirty(MAIN));
+    let (mut c, held) = agent(&mut studio, c, |c| {
+        c.call(
+            "session_lease",
+            json!({"op":"acquire","dry_run":false}),
+            true,
+        )["lease"]
+            .clone()
+    });
+    for leased in [true, false] {
+        if !leased {
+            (c, _) = agent(&mut studio, c, |c| {
+                c.call(
+                    "session_lease",
+                    json!({"op":"release","lease_id":held["lease_id"],"dry_run":false}),
+                    true,
+                )
+            });
+        }
+        (c, _) = agent(&mut studio, c, |c| {
+            for path in [MAIN, "scenes"] {
+                for dry_run in [true, false] {
+                    let refusal = c.call(
+                        "project_file_edit",
+                        json!({
+                            "op":"trash","path":path,"expected_revision":rev,"dry_run":dry_run
+                        }),
+                        false,
+                    );
+                    assert_eq!(refusal["code"], "file_is_shared_map", "{refusal}");
+                    assert_eq!(refusal["path"], "path");
+                    assert!(refusal["message"].as_str().unwrap().contains(MAIN));
+                    assert!(refusal["hint"].as_str().unwrap().contains("stop sharing"));
+                }
+            }
+            assert_eq!(revision(c), rev);
+        });
+        for path in [MAIN, "scenes"] {
+            let refusal = studio.trash_project_file(path).unwrap_err().to_string();
+            assert!(
+                refusal.contains(MAIN) && refusal.contains("Stop sharing"),
+                "{refusal}"
+            );
+            assert!(
+                studio
+                    .last_error_banner
+                    .as_deref()
+                    .unwrap()
+                    .contains("Stop sharing")
+            );
+        }
+        assert_eq!(studio.lease_info().is_null(), !leased);
+        assert_eq!(studio.sharing_status().unwrap().map, MAIN);
+        assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), bytes);
+        assert!(studio.files.file_undo_stack.is_empty());
+    }
+    // The map really can be trashed once it is no longer shared.
+    studio.stop_sharing();
+    studio.trash_project_file(MAIN).unwrap();
+    assert!(!root.join(MAIN).exists());
 }
 
 #[test]

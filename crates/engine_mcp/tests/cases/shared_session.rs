@@ -754,6 +754,16 @@ fn lease_guards_file_rewrites_and_recovery_without_blocking_disjoint_files() {
     let history = b.call("history_list", json!({}), true);
     let rev = &history["revision"];
     let files = b.call("project_files", json!({}), true);
+    for path in [MAP, "scenes"] {
+        for dry_run in [true, false] {
+            let denial = b.call(
+                "project_file_edit",
+                json!({"op":"trash","path":path,"expected_revision":rev,"dry_run":dry_run}),
+                false,
+            );
+            assert_eq!(denial["code"], "file_is_shared_map", "{denial}");
+        }
+    }
     let guide = b.call("entity_get", json!({"entity":"2"}), true);
     assert_eq!(
         guide["components"]["patina.behavior"]["asset"],

@@ -7362,7 +7362,14 @@ end
     pub fn trash_project_file(&mut self, rel_path: &str) -> Result<(), SceneSdkError> {
         let norm = rel_path.trim().replace('\\', "/");
         #[cfg(not(target_family = "wasm"))]
-        self.check_file_lease(Some(&norm), None)?;
+        if let Some(shared) = self.sharing_status()
+            && engine_mcp::embed::lease_file_impact(self, &shared.map, Some(&norm), None).is_some()
+        {
+            return Err(self.map_change_error(format!(
+                "Cannot trash the shared map `{}`. Stop sharing it first.",
+                shared.map
+            )));
+        }
         engine_scene::file_ops::trash(self, rel_path)?;
         self.last_error_banner = None;
         self.refresh_validation();
