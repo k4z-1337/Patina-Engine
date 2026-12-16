@@ -1137,6 +1137,56 @@ fn an_agent_cannot_remove_what_studio_holds_open() {
 }
 
 #[test]
+fn trash_refuses_a_dirty_map_open_in_studio() {
+    let (_project, _sessions, root, mut studio, mut c) = studio_sharing_meadowbrook();
+    // The shared map has its own refusal. Edit the person's other open map.
+    studio.open_project_file(NORTH);
+    studio
+        .paint_specific_tile_at("Ground", IVec2::new(40, 40), 3, None)
+        .unwrap();
+    assert!(studio.is_project_path_dirty(NORTH));
+    let recovery = studio.doc.write_autosave(&root.join(NORTH)).unwrap();
+    let files =
+        || [root.join(MAIN), root.join(NORTH), recovery.clone()].map(|p| std::fs::read(p).unwrap());
+    let disk = files();
+    let draft = studio.doc.clone();
+    let history = (studio.undo.revision(), studio.undo.undo_len());
+    let tabs = studio.files.open_tabs.clone();
+    let active = studio.files.active_tab;
+
+    for dry_run in [true, false] {
+        (c, ()) = agent(&mut studio, c, |c| {
+            let files = c.call("project_files", json!({}), true);
+            let history = c.call("history_list", json!({}), true);
+            let refused = c.call(
+                "project_file_edit",
+                json!({"op":"trash","path":NORTH,"expected_revision":files["revision"],
+                    "dry_run":dry_run}),
+                false,
+            );
+            assert_eq!(refused["code"], "file_open_in_studio", "{refused}");
+            assert_eq!(refused["path"], "path");
+            assert!(refused["message"].as_str().unwrap().contains(NORTH));
+            assert_eq!(
+                refused["hint"],
+                "Ask the person to save and close that tab first, or choose another file."
+            );
+            assert!(refused.get("kind").is_none());
+            assert_eq!(c.call("project_files", json!({}), true), files);
+            assert_eq!(c.call("history_list", json!({}), true), history);
+        });
+        assert_eq!(studio.sharing_status().unwrap().map, MAIN);
+        assert_eq!(studio.doc, draft);
+        assert_eq!((studio.undo.revision(), studio.undo.undo_len()), history);
+        assert!(studio.is_project_path_dirty(NORTH));
+        assert_eq!(studio.files.open_tabs, tabs);
+        assert_eq!(studio.files.active_tab, active);
+        assert!(studio.files.file_undo_stack.is_empty());
+        assert_eq!(files(), disk);
+    }
+}
+
+#[test]
 fn trash_refuses_an_unsaved_hosted_sound_loop_without_an_open_tab() {
     const TRACK: &str = "sounds/bell.wav";
     let wav = super::sound_loop::wav(8);

@@ -10757,3 +10757,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-trash-map-refusal` (item 307)
+
+While Studio shared Meadowbrook, Trash preview and commit over MCP both refused a dirty `scenes/north.scene.json` with `file_open_in_studio`. The reply names the file in the message, sets `path` to the argument name `"path"`, omits `kind` and asks the person to save and close the tab. A new stdio test checks both refusals and verifies the draft, tabs, revisions, history, both saved maps and the recovery copy stay intact.
+
+Corrected `project_file_edit` in `docs_search` and tested lookup by that code. The shared map gets `file_is_shared_map`. An unsaved sound loop without a tab gets `file_has_unsaved_edits` with its file path and kind. Refusal behavior and the tool list are unchanged.
+
+All 568 MCP tests passed. The largest of eight `tools/list` responses was 32,757 of 32,768 bytes. Formatting and strict MCP Clippy passed on Rust 1.98.1 and 1.100.1. README already describes the tabless sound refusal correctly.
