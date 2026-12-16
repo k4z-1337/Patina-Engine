@@ -6,6 +6,11 @@
 // (textureLoad), so each texel becomes an exact S x S block on every backend. On fractional
 // small-window viewports, 4-tap sharp-bilinear via textureLoad keeps flat pixel interiors
 // crisp while anti-aliasing only the 1-pixel seam between source texels (WebGPU + WebGL2 safe).
+//
+// Each case is its own entry point, which `CompositePass` picks on the CPU and scissors: the
+// bars outside the aperture, then the aperture with the integer or the sharp-bilinear path.
+// One shader holding every case cost a software rasterizer (SwiftShader) the work of the
+// cases no pixel took, about 15 ms of a 960x540 frame on two cores (HANDOFF item 310).
 
 struct CompositeUniform {
     surface_size: vec2<f32>,
@@ -49,34 +54,42 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     return select(hi, lo, clamped <= vec3<f32>(0.0031308));
 }
 
+// Letterbox bars: every output pixel outside the aperture (`CompositePass` scissors the draw).
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_bars(in: VertexOutput) -> @location(0) vec4<f32> {
+    var bar = params.bar_color.rgb;
+    if (params.srgb_output != 0u) {
+        bar = srgb_to_linear(bar);
+    }
+    return vec4<f32>(bar, 1.0);
+}
+
+// Inside the aperture when `dst_size == logical_size * scale` for a positive `scale`.
+@fragment
+fn fs_integer(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = vec2<i32>(floor(in.pixel));
     let d = p - params.dst_origin;
-    if (any(d < vec2<i32>(0)) || any(d >= params.dst_size)) {
-        var bar = params.bar_color.rgb;
-        if (params.srgb_output != 0u) {
-            bar = srgb_to_linear(bar);
-        }
-        return vec4<f32>(bar, 1.0);
+    let size = vec2<i32>(textureDimensions(scene));
+    let texel = clamp(
+        (d + params.shift) / params.scale + vec2<i32>(1),
+        vec2<i32>(0),
+        size - vec2<i32>(1),
+    );
+    var color = textureLoad(scene, texel, 0).rgb;
+    if (params.srgb_output != 0u) {
+        // The hardware re-encodes linear -> sRGB on write, giving back the exact source bytes.
+        color = srgb_to_linear(color);
     }
+    return vec4<f32>(color, 1.0);
+}
 
+// Inside the aperture otherwise: 4-tap sharp-bilinear.
+@fragment
+fn fs_sharp(in: VertexOutput) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(floor(in.pixel));
+    let d = p - params.dst_origin;
     let size = vec2<i32>(textureDimensions(scene));
     let logical_size = max(size - vec2<i32>(2), vec2<i32>(1));
-    if (params.scale > 0 && all(params.dst_size == logical_size * params.scale)) {
-        let texel = clamp(
-            (d + params.shift) / params.scale + vec2<i32>(1),
-            vec2<i32>(0),
-            size - vec2<i32>(1),
-        );
-        var color = textureLoad(scene, texel, 0).rgb;
-        if (params.srgb_output != 0u) {
-            // The hardware re-encodes linear -> sRGB on write, giving back the exact source bytes.
-            color = srgb_to_linear(color);
-        }
-        return vec4<f32>(color, 1.0);
-    }
-
     let raw_scale_xy = max(
         vec2<f32>(params.dst_size) / vec2<f32>(logical_size),
         vec2<f32>(0.0001),

@@ -96,7 +96,9 @@ fn composite_shader_is_valid_and_webgl2_translatable() {
         include_str!("shaders/composite.wgsl"),
         &[
             (naga::ShaderStage::Vertex, "vs_main"),
-            (naga::ShaderStage::Fragment, "fs_main"),
+            (naga::ShaderStage::Fragment, "fs_bars"),
+            (naga::ShaderStage::Fragment, "fs_integer"),
+            (naga::ShaderStage::Fragment, "fs_sharp"),
         ],
     );
 }

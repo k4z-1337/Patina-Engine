@@ -1159,8 +1159,7 @@ impl Renderer {
                     } else {
                         output
                     };
-                    self.composites[ci].encode(&mut encoder, target);
-                    draw_calls += 1;
+                    draw_calls += self.composites[ci].encode(&mut encoder, target);
                 }
                 RenderPhase::Transition => {
                     let flash_enabled = !viewport.reduced_motion

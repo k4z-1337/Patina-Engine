@@ -10124,9 +10124,53 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - All scenes share this shader and the 960×540 window. That fits the cost being scene-independent on hosted runs.
     - **Not a measurement or reporting defect.** The receipts, markers, percentile and pairing were all consistent, so nothing was fixed.
     - **Options for Peter (none taken):**
-        - (a) Choose the composite path on the CPU, where it is uniform per frame. Use one pipeline or entry point for integer nearest and one for sharp-bilinear. Draw the letterbox bars with the pass clear and a scissor to the aperture, so no fragment runs code it will not use. Output must stay byte-identical: composite pixel tests, plus WebGPU and WebGL2 browser image checks. The local estimate is composite 17.3 → about 3 ms when pinned. The hosted effect is unproven until CI runs it.
+        - (a) Taken in item 311 (Peter's #3286). Choose the composite path on the CPU, where it is uniform per frame. Use one pipeline or entry point for integer nearest and one for sharp-bilinear. Draw the letterbox bars with the pass clear and a scissor to the aperture, so no fragment runs code it will not use. Output must stay byte-identical: composite pixel tests, plus WebGPU and WebGL2 browser image checks. The local estimate is composite 17.3 → about 3 ms when pinned. The hosted effect is unproven until CI runs it.
         - (b) Make the per-phase markers a permanent part of the `profiling` receipts, reporting only, so hosted runs attribute their own time.
         - (c) Change nothing. The hosted SwiftShader job then stays red.
+
+311. **Rendering: the composite runs only the code each pixel needs** (Peter's #3286, option (a) of item 310). This is a bounded `engine_render` composite slice. It does not touch `engine_gpu_2d`, item 222, any budget, limit, sample count or pass condition.
+    - **The change.**
+        - `composite.wgsl` now has three fragment entry points:
+            - `fs_bars`: the old bar code.
+            - `fs_integer`: the integer-nearest path.
+            - `fs_sharp`: the sharp-bilinear path.
+          Each keeps the old expressions verbatim.
+        - `CompositePass` builds one pipeline for each. `CompositeDraws::plan` picks the path on the CPU with the shader's old test: `scale > 0 && dst_size == logical_size * scale`, where `logical_size = max(scene texture size - 2, 1)`, using wrapping i32 as WGSL does.
+        - The pass still clears to the bar colour. It then draws up to four bar rectangles around the aperture, and the aperture with its path. Every draw is scissored, within the zoom scissor of `set_scissor` when one is set.
+        - Rectangles are clamped to the attachment's real size, read from `TextureView::texture()`.
+    - **Bars are drawn by a shader, not by the pass clear.** The old shader writes bars with alpha 1 and with its own sRGB maths. The clear uses the bar colour's alpha, and outside a zoom scissor the clear already is the band. A bars-only entry point keeps every bar byte identical by construction, and only bar pixels run it.
+    - **API change.** `CompositePass::encode` returns the number of draws it recorded: 0 before `prepare`, otherwise up to 5. The renderer adds that number to `RenderFrameStats::draw_calls` instead of a fixed 1. A letterboxed frame therefore counts up to four more draws. navigation_town's receipt at 960×540, for example, rises from 202 draws to 206.
+    - **Byte identity.**
+        - `tests/gpu_composite_split.rs` compares every output byte of the new pass with a reference pipeline. The reference is built from `tests/fixtures/composite_before_split.wgsl`, a byte-for-byte copy of the shader before this change.
+        - Coverage:
+            - All four output formats.
+            - 18 cases: integer with bars on every side, an exact fit, an aperture past every edge, shifts, sharp-bilinear with bars, sub-texel frac in one or both axes, empty and off-output apertures, and five scissors (across bars and aperture, inside a bar, inside the aperture, past the output, empty).
+            - 54 bar colours: one translucent, the rest sweeping sRGB levels.
+        - The clear differs from the bar colour, so a missing bar draw fails the test.
+        - Passes on Mesa Vulkan (lavapipe) and GL (llvmpipe).
+        - Controls, each failing the test: shortening the aperture by one pixel, swapping integer and sharp (caught by the shifted case), dropping the bars.
+        - A CPU test checks 7,140 configurations of origins, sizes and scissors on an 11×7 output. Every scissored pixel is drawn exactly once, by the aperture exactly where the old shader's bounds test held.
+        - The existing pinned SHA-256 composite goldens (`gpu_2d_cross_build_pin`, including the 1.5× sharp-bilinear output) and the exact composite readback tests still pass on both backends.
+    - **Browser checks.** Chromium 159 on SwiftShader ran the CI verifiers for echo_quarry, dynamics_depot, town_day, oblique_world2d and sprite_masks. Each passed on WebGPU and on WebGL2, with the selected backend asserted. The sprite_masks device-loss check passed.
+    - **Local timing.**
+        - Setup: the official harness, navigation_town on WebGPU SwiftShader at 960×540, profiled builds before and after, alternated A B A B. Load average was about 10 from other work on the host.
+
+          | Pinning | Before p95 | After p95 | Before median | After median |
+          | --- | --- | --- | --- | --- |
+          | 2 cores with SMT (`taskset -c 0,1,8,9`) | 22.5, 23.6 ms | 6.6, 6.9 ms | 16.7, 18.5 ms | 5.0, 5.1 ms |
+          | 16 threads | 10.3, 10.3 ms | 6.3, 4.9 ms | | |
+
+        - These are software-rasterizer times on this host. The hosted CI effect is unproven until the hosted 2D frame budgets job runs.
+        - The [renderer comparison](renderer-head-to-head.md) timings predate this change and were not re-measured.
+    - Gates:
+        - Format check passes.
+        - `engine_render` library tests: 201, and 205 with `profiling`.
+        - CI's GPU suites (`engine_render`, `engine_ui`, `engine_text`, `engine_tilemap` with `materials`): 365 passed with 1 ignored, on both Mesa Vulkan and GL.
+        - `area_streaming`: 5 on each backend.
+        - The `mesh3d` cross-build and 3D pins: 32 on each backend.
+        - Workspace Clippy with `net,debug,steam` and `-D warnings` passes on 1.98.1 and 1.100.1.
+        - `engine_render` Clippy passes with `profiling,materials,mesh3d`, and on wasm32 with `profiling`.
+        - The distribution suite passes.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

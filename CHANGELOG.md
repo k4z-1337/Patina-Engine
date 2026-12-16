@@ -4,6 +4,11 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Rendering
+
+- The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).
+- `CompositePass::encode` returns the number of draws it recorded (up to 5), and `RenderFrameStats::draw_calls` counts each of them instead of one per composite.
+
 ### WebSocket client
 
 - `WsClient::send_binary` refuses a payload larger than `ws_adapter::MAX_WS_SEND_PAYLOAD_BYTES` with the new `WsError::PayloadTooLarge { size, cap }`, queueing nothing. Exhaustive matches on `WsError` need the new variant.

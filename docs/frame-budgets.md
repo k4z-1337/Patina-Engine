@@ -35,4 +35,6 @@ Measured on Homebase on December 11, after the GPU window started skipping warm-
 
 Before the fix, the WebGPU GPU window could still hold the first frames' shader compilation; Navigation Town then measured 31.020 ms.
 
+On December 16 the composite stopped running every upscale path for every pixel; the table above predates that. Pinned to two cores with SMT under the same harness, Navigation Town's WebGPU GPU p95 fell from 22.5–23.6 ms to 6.6–6.9 ms. On SwiftShader, before the change, the composite took most of a 960×540 frame, and most of that cost was in code no pixel took. Hosted runners have measured higher than this host, and their effect is shown only when the hosted job runs.
+
 These software-adapter measurements provide a repeatable regression baseline. Representative desktop and physical mobile timing remain separate acceptance gates.
