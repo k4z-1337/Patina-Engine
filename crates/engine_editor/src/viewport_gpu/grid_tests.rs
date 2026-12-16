@@ -1,24 +1,6 @@
 use super::*;
 use engine_render::{GpuContext, read_texture_rgba8};
 
-fn adapter() -> Option<GpuContext> {
-    let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
-    let Ok(gpu) = GpuContext::new_headless_blocking(&Default::default()) else {
-        assert!(
-            expected.is_none(),
-            "required adapter unavailable: {expected:?}"
-        );
-        eprintln!("skipped: no GPU adapter");
-        return None;
-    };
-    let info = gpu.adapter.get_info();
-    eprintln!("grid: {:?} {}", info.backend, info.name);
-    if let Some(expected) = expected {
-        assert_eq!(format!("{:?}", info.backend).to_lowercase(), expected);
-    }
-    Some(gpu)
-}
-
 fn shot(gpu: &GpuContext, renderer: &mut WgpuViewportRenderer, studio: &StudioState) -> Vec<u8> {
     let (texture, scene, render_view, egui_view) =
         create_viewport_texture_and_views(&gpu.device, 640, 360);
@@ -50,7 +32,7 @@ fn map() -> StudioState {
 
 #[test]
 fn grid_outer_edge_at_last_signed_tile_is_clipped() {
-    let Some(gpu) = adapter() else {
+    let Some((_guard, gpu)) = test_gpu() else {
         return;
     };
     let mut renderer =
@@ -73,7 +55,7 @@ fn grid_outer_edge_at_last_signed_tile_is_clipped() {
 
 #[test]
 fn grid_work_is_bounded_by_the_view_and_follows_the_camera() {
-    let Some(gpu) = adapter() else {
+    let Some((_guard, gpu)) = test_gpu() else {
         return;
     };
     let mut renderer =
@@ -123,7 +105,9 @@ fn grid_work_is_bounded_by_the_view_and_follows_the_camera() {
 
 #[test]
 fn flat_grid_draws_both_edges_of_the_final_column_and_row() {
-    let Some(gpu) = adapter() else { return };
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
     let mut renderer =
         WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
     for (tile, left, top) in [
@@ -157,7 +141,9 @@ fn flat_grid_draws_both_edges_of_the_final_column_and_row() {
 
 #[test]
 fn singleton_wang_anchors_survive_both_signed_limits() {
-    let Some(gpu) = adapter() else { return };
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
     let mut renderer =
         WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
     for n in [i32::MIN, i32::MAX] {

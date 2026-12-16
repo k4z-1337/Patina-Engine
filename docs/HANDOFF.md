@@ -10555,3 +10555,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-editor-gpu-crash` (from `f5c5542`)
+
+Item 331 follow-up. The four grid, two external PNG and three glow device tests now share a process-local lock from before headless context creation through teardown. Each still creates its own device and checks the requested backend when `PATINA_EXPECT_GPU_BACKEND` is set. The seven CPU-only viewport tests and the rest of the library can still run in parallel. Pixel assertions are unchanged.
+
+On Linux llvmpipe (LLVM 22.1.2), run `WGPU_BACKEND=vulkan PATINA_EXPECT_GPU_BACKEND=vulkan cargo test --locked -p engine_editor --lib viewport_gpu:: -- --test-threads=16 --nocapture`. Omit `viewport_gpu::` for the full library. Before the change, SIGSEGV interrupted 3 of 12 viewport runs and 2 of 8 full runs. All seven CPU-only tests had completed in each isolated failure. Serializing only context creation still crashed in 1 of 24 viewport runs and 9 of 12 full runs.
+
+With the lock held through drop, all 24 parallel Vulkan viewport runs and 12 full runs passed (16 tests per viewport run, 183 passed and one existing ignore per full run). Each configuration also passed six serial Vulkan and six parallel surfaceless software GL viewport runs. All nine devices reported the requested backend in each final run. Forcing Vulkan while requiring GL failed the external texture test as expected. These bounded runs support isolating overlapping device lifetimes in the test process. The exact fault remains unknown. No production driver or renderer change was made.

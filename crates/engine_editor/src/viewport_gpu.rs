@@ -3669,6 +3669,33 @@ fn srgb_u8_to_linear([r, g, b, a]: [u8; 4]) -> [f32; 4] {
     ]
 }
 
+#[cfg(test)]
+fn test_gpu() -> Option<(
+    std::sync::MutexGuard<'static, ()>,
+    engine_render::GpuContext,
+)> {
+    // Overlapping headless contexts intermittently fault on software Vulkan, even
+    // with serialized creation. Bind the guard first so it drops after the GPU
+    // and all resources created by the test. Each test still gets a fresh device.
+    static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = DEVICE.lock().unwrap_or_else(|err| err.into_inner());
+    let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
+        assert!(
+            expected.is_none(),
+            "required adapter unavailable: {expected:?}"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return None;
+    };
+    let info = gpu.adapter.get_info();
+    eprintln!("viewport: {:?} {}", info.backend, info.name);
+    if let Some(expected) = expected {
+        assert_eq!(format!("{:?}", info.backend).to_lowercase(), expected);
+    }
+    Some((guard, gpu))
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod external_png_tests {
     use super::*;
@@ -3709,8 +3736,7 @@ mod external_png_tests {
 
     #[test]
     fn external_textures_follow_the_files_and_the_open_project() {
-        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
-            eprintln!("skipped: no GPU adapter");
+        let Some((_guard, gpu)) = test_gpu() else {
             return;
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
@@ -3763,8 +3789,7 @@ mod external_png_tests {
     #[test]
     fn a_collapsing_wall_adds_no_draws_to_studios_play_frame() {
         use engine_destruction::{journal::DamageKind, preset::gates};
-        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
-            eprintln!("skipped: no GPU adapter");
+        let Some((_guard, gpu)) = test_gpu() else {
             return;
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
@@ -3919,8 +3944,7 @@ mod glow_tests {
     /// path. Skipped without a GPU adapter.
     #[test]
     fn the_scene_gets_its_own_texture_only_where_the_adapter_cannot_view_one_as_srgb() {
-        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
-            eprintln!("skipped: no GPU adapter");
+        let Some((_guard, gpu)) = test_gpu() else {
             return;
         };
         let backend = gpu.adapter.get_info().backend;
@@ -3944,8 +3968,7 @@ mod glow_tests {
     /// Play. Skipped without a GPU adapter.
     #[test]
     fn the_viewport_glows_with_the_games_point_and_spot_lights() {
-        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
-            eprintln!("skipped: no GPU adapter");
+        let Some((_guard, gpu)) = test_gpu() else {
             return;
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
@@ -4076,8 +4099,7 @@ mod glow_tests {
     /// `light_glow` about `logical_to_view` of its position. Skipped without a GPU adapter.
     #[test]
     fn the_isometric_view_glows_at_each_lights_projected_position() {
-        let Ok(gpu) = engine_render::GpuContext::new_headless_blocking(&Default::default()) else {
-            eprintln!("skipped: no GPU adapter");
+        let Some((_guard, gpu)) = test_gpu() else {
             return;
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
