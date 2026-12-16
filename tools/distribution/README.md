@@ -2,6 +2,8 @@
 
 Each version ships one archive for Windows x86-64, Linux x86-64 and macOS Apple Silicon. Each contains Patina Studio, MCP, the editor video helper, the export and light-proxy tools, a playable native game, an editable Studio project, a recorded play session, the SDK workspace, license notices and a quickstart.
 
+These packaging and release instructions require a Git checkout. The bundled SDK includes this guide for reference and omits the packaging scripts. To use an extracted download, follow the README at the top of the archive.
+
 ## Prepare a release
 
 Update the workspace version in `Cargo.toml` and add a matching `## [version]` section to `CHANGELOG.md`. A prerelease such as `v0.1.0-preview.1` may use the base workspace version `0.1.0` and the `[Unreleased]` notes until its own section is ready.
