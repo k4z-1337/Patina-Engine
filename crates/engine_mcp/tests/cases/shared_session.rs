@@ -78,6 +78,139 @@ fn set_xy(c: &mut Client, entity: &str, xy: [f32; 2], expected: &Value, ok: bool
     )
 }
 
+const SECOND: &str = "scenes/second.scene.json";
+
+fn two_maps() -> tempfile::TempDir {
+    let project = meadowbrook_copy();
+    std::fs::copy(project.path().join(MAP), project.path().join(SECOND)).unwrap();
+    project
+}
+
+fn open_args(path: &str, revision: &Value, dry_run: bool) -> Value {
+    json!({"op":"open","path":path,"expected_revision":revision,"dry_run":dry_run})
+}
+
+#[test]
+fn document_open_round_trip_invalidates_old_revisions_and_transaction_retries() {
+    let project = two_maps();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut a = Client::launch_as(client(root, &sessions, true), "writer");
+    let original = xy(&mut a, "2");
+    let r0 = revision(&mut a);
+    let edit = json!({"expected_revision":r0,"idempotency_key":"first-move","label":"Move",
+        "dry_run":false,"edits":[{"op":"component.set","entity":"2",
+        "component":"engine.transform","field":"xy","value":[14.0,8.0]}]});
+    let receipt = a.call("transaction_apply", edit.clone(), true);
+    assert_eq!(a.call("transaction_apply", edit.clone(), true), receipt);
+    let r1 = revision(&mut a);
+    a.call("scene_save", json!({"expected_revision":r1}), true);
+
+    let same = a.call(
+        "project_file_edit",
+        open_args("./scenes/./meadowbrook.scene.json", &r1, false),
+        true,
+    );
+    assert_eq!(same["changed"], false);
+    assert_eq!(same["revision"], r1);
+    let mut current = r1.clone();
+    for (path, previous, expected) in [(SECOND, MAP, original), (MAP, SECOND, json!([14.0, 8.0]))] {
+        let opened = a.call("project_file_edit", open_args(path, &current, false), true);
+        assert_eq!(opened["scene"], path);
+        assert_eq!(opened["changed"], true);
+        assert_eq!(opened["dirty"], false);
+        assert_eq!(opened["dry_run"], false);
+        let next = revision(&mut a);
+        assert_eq!(opened["revision"], next);
+        assert_ne!(next, current);
+        assert_ne!(next, r0);
+        assert_ne!(next, r1);
+        let stale = a.call("transaction_apply", edit.clone(), false);
+        assert_eq!(stale["code"], "revision_conflict", "{stale}");
+        assert_eq!(
+            set_xy(&mut a, "2", [1.0, 1.0], &current, false)["code"],
+            "revision_conflict"
+        );
+        assert_eq!(xy(&mut a, "2"), expected);
+        assert_eq!(revision(&mut a), next);
+        current = next;
+
+        // Success has already changed which explicit --scene can join.
+        let out = command(root, previous, false)
+            .env(SESSION_DIR_ENV, &sessions)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("session_scene_mismatch"));
+    }
+    let mut b = Client::launch_as(client(root, &sessions, false), "reader");
+    assert_eq!(revision(&mut b), current);
+    assert_eq!(xy(&mut b, "2"), json!([14.0, 8.0]));
+}
+
+#[test]
+fn document_open_requires_a_sole_writer_even_before_another_bridge_initializes() {
+    let project = two_maps();
+    let root = project.path();
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    let _host = host(root, &sessions);
+    let mut reader = Client::launch_as(client(root, &sessions, false), "reader");
+    let rev = revision(&mut reader);
+    let preview = reader.call("project_file_edit", open_args(SECOND, &rev, true), true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(reader.call("session_info", json!({}), true)["scene"], MAP);
+    let open = open_args(SECOND, &rev, false);
+    let denied = reader.call("project_file_edit", open.clone(), false);
+    assert_eq!(denied["code"], "permission_denied");
+    let mut writer = Client::launch_as(client(root, &sessions, true), "writer");
+    let busy = writer.call("project_file_edit", open.clone(), false);
+    assert_eq!(busy["code"], "document_busy", "{busy}");
+    drop(reader);
+    let until = Instant::now() + Duration::from_secs(10);
+    while writer.call("session_info", json!({}), true)["session"]["actors"]
+        .as_array()
+        .unwrap()
+        .len()
+        != 1
+    {
+        assert!(Instant::now() < until, "reader did not disconnect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let held = acquire(&mut writer);
+    assert_held(
+        &writer.call("project_file_edit", open.clone(), false),
+        &held,
+    );
+    assert_eq!(lease(&mut writer)["lease_id"], held["lease_id"]);
+    writer.call(
+        "session_lease",
+        json!({"op":"release","lease_id":held["lease_id"],"dry_run":false}),
+        true,
+    );
+
+    let (mut unnamed, _) = engine_session::attach_in(
+        &sessions,
+        &root.canonicalize().unwrap(),
+        &engine_session::Request::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let busy = writer.call("project_file_edit", open.clone(), false);
+    assert_eq!(busy["code"], "document_busy", "{busy}");
+    assert_eq!(writer.call("session_info", json!({}), true)["scene"], MAP);
+    unnamed.write_all(engine_session::END_OF_INPUT).unwrap();
+    let mut line = String::new();
+    assert_eq!(BufReader::new(unnamed).read_line(&mut line).unwrap(), 0);
+    assert_eq!(
+        writer.call("project_file_edit", open, true)["scene"],
+        SECOND
+    );
+}
+
 #[test]
 fn two_agents_share_one_map_and_one_history() {
     let project = meadowbrook_copy();

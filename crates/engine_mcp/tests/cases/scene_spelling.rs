@@ -347,3 +347,78 @@ fn other_scene_paths_open_as_before() {
         root.join(MAIN).to_string_lossy()
     );
 }
+
+#[test]
+fn document_open_preview_alias_and_invalid_targets_leave_the_binding_intact() {
+    let p = project();
+    let root = p.path();
+    let mut c = super::Client::launch(super::command(root, MAIN, false));
+    let open = |path: &str, dry_run: bool| json!({"op":"open","expected_revision":"0","path":path,"dry_run":dry_run});
+    let before = c.call("session_info", json!({}), true);
+    let preview = c.call("project_file_edit", open(SECOND, true), true);
+    assert_eq!(preview["changed"], true);
+    assert_eq!(preview["scene"], SECOND);
+    assert_eq!(
+        c.call("project_file_edit", open(SECOND, false), false)["code"],
+        "permission_denied"
+    );
+    assert_eq!(c.call("session_info", json!({}), true), before);
+    drop(c);
+    let mut c = super::Client::launch(super::command(root, MAIN, true));
+    let before = c.call("session_info", json!({}), true);
+    let alias = c.call(
+        "project_file_edit",
+        open("scenes/./meadowbrook.scene.json", false),
+        true,
+    );
+    assert_eq!(alias["changed"], false);
+    assert_eq!(alias["revision"], "0");
+    assert_eq!(alias["scene"], MAIN);
+    let bytes = std::fs::read(root.join(MAIN)).unwrap();
+    let recovery = std::fs::read(root.join(copy_of(SECOND))).unwrap();
+    std::fs::write(root.join(SECOND), b"{").unwrap();
+    for path in [
+        SECOND,
+        "../outside.scene.json",
+        "scenes",
+        "patina.project.json",
+    ] {
+        let err = c.call("project_file_edit", open(path, false), false);
+        assert_eq!(err["code"], "document_invalid", "{err}");
+        assert!(!err.to_string().contains(root.to_str().unwrap()));
+    }
+    std::fs::File::create(root.join(SECOND))
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    assert_eq!(
+        c.call("project_file_edit", open(SECOND, true), false)["code"],
+        "document_invalid"
+    );
+    assert_eq!(c.call("session_info", json!({}), true), before);
+    assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), bytes);
+    assert_eq!(std::fs::read(root.join(copy_of(SECOND))).unwrap(), recovery);
+}
+
+#[cfg(unix)]
+#[test]
+fn document_open_resolves_aliases_and_refuses_escape() {
+    let p = project();
+    let other = project();
+    let root = p.path();
+    let alias = "scenes/alias.scene.json";
+    std::os::unix::fs::symlink(root.join(MAIN), root.join(alias)).unwrap();
+    let mut c = super::Client::launch(super::command(root, MAIN, true));
+    let args = json!({"op":"open","path":alias,"expected_revision":"0","dry_run":false});
+    assert_eq!(
+        c.call("project_file_edit", args.clone(), true)["changed"],
+        false
+    );
+    std::fs::remove_file(root.join(alias)).unwrap();
+    std::os::unix::fs::symlink(other.path().join(SECOND), root.join(alias)).unwrap();
+    assert_eq!(
+        c.call("project_file_edit", args, false)["code"],
+        "document_invalid"
+    );
+    assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+}

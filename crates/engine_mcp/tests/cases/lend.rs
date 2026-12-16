@@ -183,6 +183,26 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
     let (c, _) = pump_while(&mut host, &mut lender, || Client::launch(cmd));
     assert!(wakes.load(Ordering::SeqCst) > 0, "the program was woken");
 
+    // A plain pump lends one document only. A switch cannot leave that lender
+    // answering requests about a different map or saving over the other file.
+    let other = "second.scene.json";
+    SceneDocument::new_template("Second", 16)
+        .save_to_path(&root.join(other))
+        .unwrap();
+    let other_bytes = std::fs::read(root.join(other)).unwrap();
+    let (c, (), _) = agent(&mut host, &mut lender, c, |c| {
+        let expected = revision(c);
+        let refused = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":other,
+            "expected_revision":expected,"dry_run":false}),
+            false,
+        );
+        assert_eq!(refused["code"], "session_hosted_by_studio", "{refused}");
+        assert_eq!(revision(c), expected);
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], MAP);
+    });
+
     // 1. The agent's edit lands in the lender's own document and history.
     let before = lender.history.revision();
     let (c, (tools, applied), reports) = agent(&mut host, &mut lender, c, |c| {
@@ -195,6 +215,7 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
     });
     assert!(tools < 32768, "tools/list stays within its budget: {tools}");
     assert_eq!(lender.tile(2), 7);
+    assert_eq!(std::fs::read(root.join(other)).unwrap(), other_bytes);
     assert_eq!(applied["revision"], lender.history.revision().to_string());
     let entry = lender.history.entries().last().unwrap();
     assert_eq!(entry.actor, Some("stdio:test-studio"));
