@@ -13,6 +13,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Rendering
 
+- If Vulkan, Metal or Direct3D 12 fail to start, Studio's window and headless capture can use OpenGL on Windows and Linux, with a driver that meets wgpu's default device limits. Drivers without compute and storage buffers, typically older than OpenGL 4.3, are still refused. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares.
+
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).
 - `CompositePass::encode` returns the number of draws it recorded (up to 5), and `RenderFrameStats::draw_calls` counts each of them instead of one per composite.
 - With the `profiling` feature, `GpuFrameSample` gains `phase_ns`: the frame split at a timestamp before each `RenderPhase` (`GPU_PHASES` entries). Struct literals of `GpuFrameSample` need the new field. Frame-budget receipts report it as `gpu_window.phases`.
@@ -72,6 +74,10 @@ All notable changes to the engine repository are documented in this file.
 - Dedicated server replay journals use version 4 on the first checkpoint patch. Versions 1 through 3 still load and replay. Rust consumers matching `ReplayEvent` should handle `Patch { delta }` and use the replay verifier to reconstruct state. `REPLAY_JOURNAL_FORMAT_VERSION` names the newest readable version. A journal without patches can still be version 3.
 
 ### Editor and MCP
+
+- A Preview 1 project opens in Studio with an offer to upgrade it (File > Project upgrade…), and MCP offers the same `project_upgrade`: a report first, then a backup, the upgrade and a restore. A material saved or upgraded by this version records a version, so Preview 1 no longer opens it.
+
+- Studio recovers unsaved maps and drafts after a crash.
 
 - Studio's isometric view now draws point and spot light glow, in edit and in Play. Each light keeps the flat glow unskewed at its projected position, as sprites do. This is an authoring schematic, not the game's look, because games have no isometric view.
 
@@ -141,6 +147,41 @@ All notable changes to the engine repository are documented in this file.
 - Games can load native Aseprite artwork with indexed palette switching, playback and desktop hot reload. PNG recipes retain stable frame and clip IDs across slicing and reimport. The Aseprite Desk exercises both paths.
 - Echo Quarry mixes synchronized music stems and stingers, raycast-based wall filtering, room echoes, weather ambience and footsteps. Games can read the audio sample clock and protect priority voices.
 
+### Distribution
+
+- A version tag push now stops at a draft release. The workflow refuses a tag that matches a published release, refuses unexpected assets and verifies the three archives and their SHA-256 files after upload. Publishing the draft is a separate manual step.
+- Downloads keep only Studio and the documents at the top level. `patina-mcp`, `patina-save`, `patina-debug-capture`, `patina-proxy-fit` and `patina-build` move to `tools/`, and the playable Overworld game to `examples/`. On macOS the capture helper is signed inside the Studio app, and `tools/patina-debug-capture` links to it. `tools/patina-build` finds the bundled SDK from any working directory and reports a missing SDK instead of building another workspace.
+- Third-party notices also cover the crates that only the Wasm players use, from locked host and Wasm metadata deduplicated by package ID.
+- The browser notice check matches each crate's full name and version, including prereleases, so a sibling crate cannot stand in for a missing one.
+
+### Authoring
+
+- Studio and MCP can make 2D structures destructible, then check and preview them. They break when a script hits them in Play and in exported games, and an agent can hit them in a debug session. Rust games enable the `destruction-2d` feature, off by default. 3D destruction is groundwork only.
+
+- Scripted camera shakes respect reduced motion: windowed Studio Play and the exported desktop and web player read the OS or browser preference at launch and, when it asks for reduced motion, show no shake and report `script.camera_not_played` ("suppressed by reduced motion"). Script ticks, checkpoints and replay digests are unchanged; an unknown preference, headless Studio and `--smoke-ticks` runs keep full strength. `SceneCamera::with_reduced_motion` takes the host's preference.
+
+- Studio’s Comments dock and `patina-mcp` now share one project-scoped local `DBG-*` world-comment pin store (`engine_debug::debug_pins::store`). Studio supports inline pin editing, `patina-studio --verify-replay` adds `--json` and `--ignore-project-digest`, and `patina-mcp` adds isolated fixed-tick debugger control (`debug_session`: start, freeze, resume, step, step_until region/field/event/tick, rolling replay scrub, ECS/event inspect, annotated frame capture, stop) plus `debug_pins` (list, read, create, edit, allow-listed ZIP export, and deterministic fix replay verification with `first_divergent_tick`, `state_digest`, and `screenshot_diff`) without mutating authored scenes.
+
+### Fixed
+
+- Chromium WebTransport sessions no longer drop 5 s after their first reliable message. Chromium opens its QPACK streams lazily, so they arrived empty and the server stopped them. Networking also fixes: datagram floods no longer evict connection or reliable events; WebSocket sends are bounded and never duplicated on retry; a WebTransport CONNECT stream has a byte budget; dropped clients release their sockets and browser objects; and reordered UDP inputs replay identically.
+
+- LDtk import refuses a file whose grid sizes or positions overflow (`ldtk_out_of_range`). A hostile or corrupt file used to crash Studio, or move tiles and entities in release builds.
+
+- New Scene, the starter sample and templates, and LDtk import refuse when a file already sits at the map's path (`scene_target_exists`). They used to take the path, and the next save replaced that map. A refused New Scene keeps its dialog open.
+
+- Patina Script lists at most 200 problems per file, then one `PS0003` that counts the rest. A file of junk used to report one problem per character (262,145 for 256 KiB), all returned by MCP `script_read`.
+
+- Patina Script refuses a second `verb` with the same name (PS0101) and an `extends` whose parent name two files declare (PS0107, naming both files); a module name or `import` picks one. Both used to drop code silently.
+
+- A script tick on a worker pool no longer hangs when a host query panics on a worker, and no longer drops that tick's intents and timers when the pool fails: the work runs on the serial path with the same result. A panicking pool job now fails its handle instead of leaving it unanswered.
+
+- Save Scene As and New Scene refuse a target that resolves, through a file link or a path outside the project, to a map open in another tab with unsaved edits. They used to overwrite that map's file.
+
+## [0.1.0-preview.1] - 2026-12-10
+
+### Runtime
+
 - Retained menus and world text support OpenType shaping, font fallback and bounded raster or MSDF glyph atlases. The Lending Counter supports English, Japanese and Arabic with editable player names at two text sizes.
 - Harbor Menu supports native AccessKit and browser accessibility actions, switch and keyboard navigation, IME composition, captions and saved player preferences.
 
@@ -162,34 +203,12 @@ All notable changes to the engine repository are documented in this file.
 ### Distribution
 
 - Tagged releases build one native Studio download per OS. Each bundle includes the SDK, tools, editable project, replay, quickstart and SHA-256 checksum.
-- A version tag push now stops at a draft release. The workflow refuses a tag that matches a published release, refuses unexpected assets and verifies the three archives and their SHA-256 files after upload. Publishing the draft is a separate manual step.
-- Downloads keep only Studio and the documents at the top level. `patina-mcp`, `patina-save`, `patina-debug-capture`, `patina-proxy-fit` and `patina-build` move to `tools/`, and the playable Overworld game to `examples/`. On macOS the capture helper is signed inside the Studio app, and `tools/patina-debug-capture` links to it. `tools/patina-build` finds the bundled SDK from any working directory and reports a missing SDK instead of building another workspace.
-- Third-party notices also cover the crates that only the Wasm players use, from locked host and Wasm metadata deduplicated by package ID.
-- The browser notice check matches each crate's full name and version, including prereleases, so a sibling crate cannot stand in for a missing one.
 
 ### Authoring
-
-- Scripted camera shakes respect reduced motion: windowed Studio Play and the exported desktop and web player read the OS or browser preference at launch and, when it asks for reduced motion, show no shake and report `script.camera_not_played` ("suppressed by reduced motion"). Script ticks, checkpoints and replay digests are unchanged; an unknown preference, headless Studio and `--smoke-ticks` runs keep full strength. `SceneCamera::with_reduced_motion` takes the host's preference.
-
-- Studio’s Comments dock and `patina-mcp` now share one project-scoped local `DBG-*` world-comment pin store (`engine_debug::debug_pins::store`). Studio supports inline pin editing, `patina-studio --verify-replay` adds `--json` and `--ignore-project-digest`, and `patina-mcp` adds isolated fixed-tick debugger control (`debug_session`: start, freeze, resume, step, step_until region/field/event/tick, rolling replay scrub, ECS/event inspect, annotated frame capture, stop) plus `debug_pins` (list, read, create, edit, allow-listed ZIP export, and deterministic fix replay verification with `first_divergent_tick`, `state_digest`, and `screenshot_diff`) without mutating authored scenes.
 
 - Studio and the local stdio MCP host share tile painting and reflected property edits. The host exposes catalogued schemas, revision-checked transactions, undo/redo and explicit scene saving.
 
 ### Fixed
-
-- Chromium WebTransport sessions no longer drop 5 s after their first reliable message. Chromium opens its QPACK streams lazily, so they arrived empty and the server stopped them. Networking also fixes: datagram floods no longer evict connection or reliable events; WebSocket sends are bounded and never duplicated on retry; a WebTransport CONNECT stream has a byte budget; dropped clients release their sockets and browser objects; and reordered UDP inputs replay identically.
-
-- LDtk import refuses a file whose grid sizes or positions overflow (`ldtk_out_of_range`). A hostile or corrupt file used to crash Studio, or move tiles and entities in release builds.
-
-- New Scene, the starter sample and templates, and LDtk import refuse when a file already sits at the map's path (`scene_target_exists`). They used to take the path, and the next save replaced that map. A refused New Scene keeps its dialog open.
-
-- Patina Script lists at most 200 problems per file, then one `PS0003` that counts the rest. A file of junk used to report one problem per character (262,145 for 256 KiB), all returned by MCP `script_read`.
-
-- Patina Script refuses a second `verb` with the same name (PS0101) and an `extends` whose parent name two files declare (PS0107, naming both files); a module name or `import` picks one. Both used to drop code silently.
-
-- A script tick on a worker pool no longer hangs when a host query panics on a worker, and no longer drops that tick's intents and timers when the pool fails: the work runs on the serial path with the same result. A panicking pool job now fails its handle instead of leaving it unanswered.
-
-- Save Scene As and New Scene refuse a target that resolves, through a file link or a path outside the project, to a map open in another tab with unsaved edits. They used to overwrite that map's file.
 
 - Studio routes undo to the active prefab, script or sound tab. Renaming or moving a sprite or sound preserves its companion metadata. A stationary pointer no longer resets the keyboard paint cursor. A failed replay journal creation preserves existing session data and can be retried.
 
