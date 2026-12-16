@@ -170,6 +170,14 @@ fn every_grant_and_archive_combination_fits_one_tools_list_response() {
 // break a substring search even when a paraphrase has the same meaning.
 const ORIGINAL_HELP: &[(&str, &str)] = &[
     (
+        "animator_sample",
+        "Optional [x,y,width,height] crop. At most 65536 pixels.",
+    ),
+    (
+        "destruction",
+        "kind (melee|bullet|explosive|impact|debris|{custom:n}), amount J, position/direction [x,y,z] m, piece, source",
+    ),
+    (
         "crash_inspect",
         "List crash captures, or inspect one by debugger ID.",
     ),

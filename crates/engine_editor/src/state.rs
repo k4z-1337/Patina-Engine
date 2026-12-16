@@ -6359,16 +6359,20 @@ end
                     .as_ref()
                     .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
                 let doc = self.known_maps.load(&path)?;
-                let referenced = self.referenced_scripts(&doc);
-                let root = self
-                    .files
-                    .project_root
-                    .clone()
-                    .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&path));
-                self.scripts.load_missing_drafts_from(&root, &referenced);
                 MapTabState::new(doc, path)
             }
         };
+        // An agent can open a new map in a background tab before Studio has
+        // loaded its scripts. Fill only gaps and keep all existing drafts.
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let referenced = self.referenced_scripts(&next.doc);
+            let root =
+                self.files.project_root.clone().unwrap_or_else(|| {
+                    ScriptWorkspaceState::project_root_for_scene(&next.scene_path)
+                });
+            self.scripts.load_missing_drafts_from(&root, &referenced);
+        }
         if self.pie.is_some() {
             self.stop_play();
         }

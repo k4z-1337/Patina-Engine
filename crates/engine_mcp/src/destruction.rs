@@ -58,8 +58,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         input: json!({"type":"object","properties":{
             "operation":{"enum":["validate","report","preview"]},
             "entity":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
-            "hits":{"type":"array","maxItems":MAX_PREVIEW_HITS,"items":{"type":"object","required":["kind","amount","position"]},
-                "description":"kind (melee|bullet|explosive|impact|debris|{custom:n}), amount J, position/direction [x,y,z] m, piece, source"}},
+            "hits":{"type":"array","maxItems":MAX_PREVIEW_HITS,"items":{"type":"object","required":["kind","amount","position"]}}},
             "required":["operation"],"additionalProperties":false}),
     }]
 }

@@ -3,8 +3,11 @@
 //! Files panel runs; this session is the host, holding the open map and its undo stack.
 use super::{Session, ToolResult, arguments, failure};
 use crate::embed::LentFiles;
+mod maps;
 use engine_scene::SceneSdkError;
 use engine_scene::file_ops::{self, ProjectFileHost};
+use engine_scene::map_creation::MapCreation;
+use engine_scene::project_files::FileUndoRecord;
 use engine_scene::project_files::{
     MapReferences, ProjectExplorerState, ProjectItemKind, ScriptReferences,
 };
@@ -36,6 +39,8 @@ struct List {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 enum Op {
+    #[serde(skip)]
+    Map(MapCreation),
     Create,
     Rename,
     Move,
@@ -54,6 +59,42 @@ struct Edit {
     folder: Option<String>,
 }
 
+impl Edit {
+    fn parse(args: Value) -> Result<Self, Value> {
+        if !args["op"]
+            .as_str()
+            .is_some_and(|op| MapCreation::OPS.contains(&op))
+        {
+            return arguments(args);
+        }
+        #[derive(Deserialize)]
+        struct NewMap {
+            expected_revision: String,
+            dry_run: bool,
+            #[serde(flatten)]
+            source: MapCreation,
+        }
+        let map: NewMap = arguments(args)?;
+        Ok(Self {
+            expected_revision: map.expected_revision,
+            dry_run: map.dry_run,
+            op: Op::Map(map.source),
+            path: None,
+            new_name: None,
+            folder: None,
+        })
+    }
+
+    fn changes_map_files(&self, files: &ProjectExplorerState) -> bool {
+        matches!(self.op, Op::Map(_))
+            || matches!(self.op, Op::Undo)
+                && matches!(
+                    files.file_undo_stack.last(),
+                    Some(FileUndoRecord::CreatedMap { .. })
+                )
+    }
+}
+
 fn kind_name(kind: ProjectItemKind) -> &'static str {
     match kind {
         ProjectItemKind::Folder => "folder",
@@ -70,6 +111,34 @@ fn kind_name(kind: ProjectItemKind) -> &'static str {
 /// A refused or failed operation, with the argument it concerns.
 fn refusal(error: &SceneSdkError, path: &str) -> Value {
     match error {
+        SceneSdkError::MapTargetExists { path } => {
+            let mut out = failure(
+                SceneSdkError::MAP_TARGET_EXISTS,
+                error,
+                path,
+                "Choose a different map name, or open the existing map.",
+            );
+            out["expected"] = json!("unused path");
+            out["actual"] = json!("occupied");
+            out
+        }
+        SceneSdkError::LdtkOutOfRange {
+            level,
+            field,
+            value,
+        } => {
+            let mut out = failure(
+                SceneSdkError::LDTK_OUT_OF_RANGE,
+                error,
+                path,
+                "Reduce the grid size or coordinates in the LDtk source and retry.",
+            );
+            out["level"] = json!(level);
+            out["field"] = json!(field);
+            out["expected"] = json!("size or position representable as i32");
+            out["actual"] = json!(value);
+            out
+        }
         SceneSdkError::ValidationFailed {
             component, reason, ..
         } if component == "project" => failure(
@@ -212,10 +281,17 @@ impl ProjectFileHost for Session {
     }
 
     fn has_dependents(&self, rel: &str) -> bool {
-        !file_ops::script_dependents(&self.doc, &self.registry, &self.prefabs, rel).is_empty()
+        self.retained_uses_script(rel)
+            || !file_ops::script_dependents(&self.doc, &self.registry, &self.prefabs, rel)
+                .is_empty()
     }
 
-    // MCP holds one map, the open one; every other map is on disk.
+    fn retained_map(&self) -> Option<String> {
+        self.retained_path()
+    }
+
+    // Reference rewrites operate on the active document. A retained history
+    // is protected separately by file_impact and the creation preflight.
     fn held_maps(&self, script: &str) -> Vec<MapReferences> {
         vec![MapReferences {
             map: self.active_map(),
@@ -510,6 +586,7 @@ impl Session {
             .map(|n| json!({"code": n.code, "path": n.rel_path, "detail": n.detail}))
             .collect();
         Ok(json!({
+            "map_creation": engine_scene::ComponentRegistry::map_creation_schema(),
             "entries": entries,
             "next_after": next_after,
             "scan_notes": notes,
@@ -519,11 +596,14 @@ impl Session {
     }
 
     pub(super) fn project_file_edit(&mut self, args: Value) -> ToolResult {
-        let a: Edit = arguments(args)?;
+        let a = Edit::parse(args)?;
         if !a.dry_run {
             self.require_writer()?;
         }
         self.require_revision(&a.expected_revision)?;
+        if !a.dry_run && a.changes_map_files(&self.files) {
+            self.check_lease(false)?;
+        }
         // A retained map has a real history, even though it is no longer lent
         // to the Files command. Never rewrite it behind that history's back.
         if let Some(map) = self.retained_path() {
@@ -566,20 +646,24 @@ impl Session {
         args: Value,
         files: &mut dyn LentFiles,
     ) -> ToolResult {
-        let a: Edit = arguments(args)?;
+        let a = Edit::parse(args)?;
         if !a.dry_run {
             self.require_writer()?;
         }
         self.require_revision_in(files.history(), &a.expected_revision)?;
+        if !a.dry_run && a.changes_map_files(files.files().files()) {
+            self.check_lease(false)?;
+        }
         let open_map = self.active_map();
         // What the action would take out of the project: a trashed file or folder, or the
         // script an Undo File Action of its creation deletes.
         let removes = match a.op {
             Op::Trash => a.path.as_deref().map(|p| p.trim().replace('\\', "/")),
             Op::Undo => match files.files().files().file_undo_stack.last() {
-                Some(engine_scene::project_files::FileUndoRecord::Created { rel_path, .. }) => {
-                    Some(rel_path.clone())
-                }
+                Some(
+                    FileUndoRecord::Created { rel_path, .. }
+                    | FileUndoRecord::CreatedMap { rel_path, .. },
+                ) => Some(rel_path.clone()),
                 _ => None,
             },
             _ => None,
@@ -652,7 +736,9 @@ impl Session {
         warnings: Vec<Value>,
         revision: u64,
     ) -> Value {
-        let tier = if matches!(a.op, Op::Trash) {
+        let tier = if let Op::Map(command) = &a.op {
+            command.tier()
+        } else if matches!(a.op, Op::Trash) {
             engine_scene::tier::of_change("file.trash")
         } else {
             engine_scene::tier::Tier::Write
@@ -664,6 +750,12 @@ impl Session {
         out["revision"] = json!(revision.to_string());
         if !a.dry_run {
             self.record_at(revision, "project_file_edit", label, tier);
+            if let Op::Map(command) = &a.op
+                && let Some(entry) = self.audit.back_mut()
+            {
+                entry["command"] = json!(command.id());
+                entry["path"] = out["path"].clone();
+            }
         }
         out.take()
     }
@@ -686,7 +778,7 @@ fn file_impact(host: &mut dyn ProjectFileHost, map: &str, a: &Edit) -> Result<Op
     use crate::embed::lease_file_impact;
     match a.op {
         // Trash of the shared map is always refused by check_shared_trash.
-        Op::Create | Op::Trash => Ok(None),
+        Op::Create | Op::Trash | Op::Map(_) => Ok(None),
         Op::Undo => Ok(lease_file_impact(host, map, None, None)),
         Op::Rename | Op::Move => {
             let old = required(a.path.as_ref(), "path")?;
@@ -710,6 +802,7 @@ fn file_action<H: ProjectFileHost + ?Sized>(
     open_map: &str,
 ) -> Result<(&'static str, Value), Value> {
     Ok(match a.op {
+        Op::Map(ref command) => maps::create(host, command, a.dry_run)?,
         Op::Create => {
             let path = required(a.path.as_ref(), "path")?;
             let norm = file_ops::new_script_path(path).map_err(|e| refusal(&e, "path"))?;
@@ -778,6 +871,7 @@ fn file_action<H: ProjectFileHost + ?Sized>(
         }
         Op::Undo => {
             let summary = if a.dry_run {
+                file_ops::maps::check_undo(host).map_err(|e| refusal(&e, "op"))?;
                 file_ops::describe_undo(host.files())
             } else {
                 file_ops::undo(host).map_err(|e| refusal(&e, "op"))?
@@ -814,6 +908,9 @@ impl ProjectFileHost for AgentFiles<'_> {
     }
     fn active_map(&self) -> String {
         self.inner.active_map()
+    }
+    fn retained_map(&self) -> Option<String> {
+        self.inner.retained_map()
     }
     fn trash_would_lose_edits(&self, rel: &str) -> bool {
         self.inner.trash_would_lose_edits(rel)

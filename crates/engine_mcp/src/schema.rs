@@ -98,6 +98,16 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
 pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "project_file_edit",
+        "path",
+        "New Scene, sample and LDtk import report the destination path, command ID and companion scripts. The active scene and its revision stay unchanged.",
+    ),
+    (
+        "project_files",
+        "map_creation",
+        "Input schemas and template names for new_scene, sample and import_ldtk. Add dry_run and expected_revision to the selected command.",
+    ),
+    (
+        "project_file_edit",
         "scene",
         "document.open returns the target scene, changed, dry_run, dirty and decimal revision. Preview keeps the current revision. For a different map, would_reset (preview) or reset (switch) lists debugger, playtest and AI state cleared on switch. A committed open reports the history origin as a decimal string. After a switch read session_info for recovery, lease and the new revision. Reopening the same map changes nothing.",
     ),
@@ -265,7 +275,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "animator_sample",
-        "Replay a sprite animator with tick-scheduled parameters. definition: Optional validated draft animator definition. Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest.",
+        "Replay a sprite animator with tick-scheduled parameters. definition: Optional validated draft animator definition. Replay a sprite animator from its project source with tick-scheduled parameters: state, transition, frame events, pixel digest. region Optional [x,y,width,height] crop. At most 65536 pixels.",
     ),
     (
         "debug_session",
@@ -273,7 +283,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "destruction",
-        "Validate, report or preview destructibles; never edits. Destructibles, one entity or all. validate: findings. report: supports, weak points, mass, centre, budgets. preview: hits on a sandbox copy; never edits.",
+        "Validate, report or preview destructibles; never edits. Destructibles, one entity or all. validate: findings. report: supports, weak points, mass, centre, budgets. preview: hits on a sandbox copy; never edits. hits kind (melee|bullet|explosive|impact|debris|{custom:n}), amount J, position/direction [x,y,z] m, piece, source",
     ),
     (
         "net_preset",
@@ -285,7 +295,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Studio's Files-panel operations. Supports dry_run. Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
+        "Studio's Files-panel operations. Supports dry_run. Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run. Use new_scene (file.new_scene) with new_name and optional tile_size (16 to 256 px, default 32), sample (file.sample) with template from project_files.map_creation, or import_ldtk (file.import_ldtk) with project-relative .ldtk path and optional level identifier. Oversized LDtk coordinates and grids return ldtk_out_of_range. Each creates a saved map without switching. Preview the path first. Existing destinations are refused (scene_target_exists). Matching scripts are reused. Undo removes only unchanged files created together. Use open separately.",
     ),
     (
         "project_upgrade",
@@ -419,6 +429,10 @@ pub fn tool_hit(tool: &Tool, needle: &str) -> Option<Value> {
         .into_iter()
         .flatten()
         .any(|v| v.to_lowercase().contains(needle))
+        || (tool.name == "project_file_edit"
+            && engine_scene::starter::maps::Sample::ALL
+                .iter()
+                .any(|sample| sample.slug().contains(needle)))
         || named_values(&tool.input)
             .iter()
             .any(|v| v.to_lowercase().contains(needle));
@@ -573,7 +587,7 @@ pub fn tools() -> Vec<Tool> {
             description: "Sample animator.",
             access: Access::Read,
             input: object(
-                json!({"entity":decimal(),"definition":{"type":"object"},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0},"description":"Optional [x,y,width,height] crop. At most 65536 pixels."},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
+                json!({"entity":decimal(),"definition":{"type":"object"},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0}},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
                 &["entity", "ticks"],
             ),
         },
@@ -637,7 +651,20 @@ pub fn tools() -> Vec<Tool> {
             description: "Preview or edit files.",
             access: Access::PreviewOrWrite,
             input: object(
-                json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo","open"]},"path":string(),"new_name":string(),"folder":string()}),
+                {
+                    let mut fields = engine_scene::ComponentRegistry::map_creation_fields();
+                    let ops: Vec<_> = ["create", "rename", "move", "trash", "undo", "open"]
+                        .into_iter()
+                        .chain(engine_scene::map_creation::MapCreation::OPS)
+                        .collect();
+                    fields["expected_revision"] = decimal();
+                    fields["dry_run"] = json!({"type":"boolean"});
+                    fields["op"] = json!({"enum":ops});
+                    for name in ["path", "new_name", "folder"] {
+                        fields[name] = string();
+                    }
+                    fields
+                },
                 &["expected_revision", "dry_run", "op"],
             ),
         },

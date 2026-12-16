@@ -1,0 +1,399 @@
+//! Map creation saves a new file. Only an explicit Open changes the shared document.
+use super::{Client, StudioState, meadowbrook, rename_references::tree};
+use engine_scene::SceneDocument;
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+const MAIN: &str = "scenes/meadowbrook.scene.json";
+const BLANK: &str = "scenes/north_bank.scene.json";
+const SAMPLE: &str = "scenes/meadowbrook_sample.scene.json";
+const IMPORTED: &str = "scenes/canal_reach.scene.json";
+const SOURCE: &str = "levels.ldtk";
+const LDTK: &str = r#"{"levels":[{"identifier":"First"},{"identifier":"Canal_Reach",
+    "worldX":32,"layerInstances":[{"__identifier":"Ground","__type":"Tiles",
+    "__gridSize":16,"gridTiles":[{"px":[16,0],"t":3}]}]}]}"#;
+
+fn project() -> tempfile::TempDir {
+    let dir = meadowbrook::meadowbrook_copy();
+    fs::write(dir.path().join(SOURCE), LDTK).unwrap();
+    fs::write(
+        dir.path().join("behaviors/guide.pscript"),
+        engine_script::TALKING_CHARACTER_TEMPLATE,
+    )
+    .unwrap();
+    dir
+}
+
+fn cases() -> [(&'static str, Value); 3] {
+    [
+        (
+            BLANK,
+            json!({"op":"new_scene","new_name":"North Bank","tile_size":32}),
+        ),
+        (
+            SAMPLE,
+            json!({"op":"sample","template":"meadowbrook_sample"}),
+        ),
+        (
+            IMPORTED,
+            json!({"op":"import_ldtk","path":SOURCE,"level":"Canal_Reach"}),
+        ),
+    ]
+}
+
+fn edit(c: &mut Client, mut args: Value, dry: bool, ok: bool) -> Value {
+    args["expected_revision"] = c.call("history_list", json!({}), true)["revision"].clone();
+    args["dry_run"] = json!(dry);
+    c.call("project_file_edit", args, ok)
+}
+
+fn files(c: &mut Client) -> Value {
+    c.call("project_files", json!({}), true)
+}
+
+fn create(c: &mut Client, root: &Path, op: Value, target: &str) {
+    let before = tree(root);
+    let listing = files(c);
+    let history = c.call("history_list", json!({}), true);
+    for dry in [true, false] {
+        let result = edit(c, op.clone(), dry, true);
+        assert_eq!(result["path"], target);
+        assert_eq!(result["scene"], MAIN);
+        assert_eq!(result["dry_run"], dry);
+        assert_eq!(result["tier"], "write");
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], MAIN);
+        let after = c.call("history_list", json!({}), true);
+        if dry {
+            assert_eq!(after, history);
+            assert_eq!(files(c), listing);
+            assert_eq!(tree(root), before);
+        } else {
+            for key in ["revision", "entries", "redo_entries"] {
+                assert_eq!(after[key], history[key]);
+            }
+            let audit = after["actions"].as_array().unwrap().last().unwrap();
+            assert_eq!(audit["actor"], after["you"]);
+            assert_eq!(audit["tool"], "project_file_edit");
+            assert_eq!(audit["tier"], "write");
+            assert_eq!(
+                audit["command"],
+                format!("file.{}", op["op"].as_str().unwrap())
+            );
+            assert_eq!(audit["path"], target);
+        }
+    }
+    assert!(root.join(target).is_file());
+    assert_eq!(fs::read(root.join(MAIN)).unwrap(), before[MAIN]);
+    let saved = files(c);
+    assert!(!saved["undo"].is_null());
+    assert!(
+        saved["entries"].as_array().unwrap().iter().any(|row| {
+            row["path"] == target && row["kind"] == "map" && row["missing"] == false
+        })
+    );
+}
+
+#[test]
+fn created_maps_match_studio_and_undo_cannot_remove_active_or_retained_maps() {
+    for (target, op) in cases() {
+        let dir = project();
+        let root = dir.path();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(root).unwrap();
+        match target {
+            BLANK => studio.new_blank_scene("North Bank", 32),
+            SAMPLE => studio.open_sample_scene(),
+            IMPORTED => studio
+                .import_ldtk_from(&root.join(SOURCE), Some("Canal_Reach"))
+                .unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(studio.scene_path.ends_with(target));
+        let mut c = meadowbrook::open(root, true);
+        create(&mut c, root, op, target);
+        assert_eq!(
+            SceneDocument::load_from_path(&root.join(target)).unwrap(),
+            studio.doc
+        );
+        for path in [target, MAIN] {
+            let opened = edit(&mut c, json!({"op":"open","path":path}), false, true);
+            assert_eq!(opened["scene"], path);
+            assert_eq!(opened["changed"], true);
+            assert_eq!(opened["dirty"], false);
+            let disk = tree(root);
+            let listing = files(&mut c);
+            assert!(!listing["undo"].is_null());
+            for dry in [true, false] {
+                let error = edit(&mut c, json!({"op":"undo"}), dry, false);
+                if path == MAIN {
+                    assert_eq!(error["code"], "document_busy");
+                }
+                assert_eq!(files(&mut c), listing);
+                assert_eq!(tree(root), disk);
+            }
+        }
+    }
+}
+
+fn occupied(c: &mut Client, root: &Path, op: &Value) {
+    let disk = tree(root);
+    let listing = files(c);
+    for dry in [true, false] {
+        let error = edit(c, op.clone(), dry, false);
+        assert_eq!(error["code"], "scene_target_exists", "{error}");
+        assert_eq!(tree(root), disk);
+        assert_eq!(files(c), listing);
+    }
+}
+
+#[test]
+fn file_folder_or_broken_link_at_any_target_refuses_creation() {
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    for (target, op) in cases() {
+        let path = root.join(target);
+        fs::write(&path, b"keep this").unwrap();
+        occupied(&mut c, root, &op);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        occupied(&mut c, root, &op);
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("missing", &path).unwrap();
+            occupied(&mut c, root, &op);
+            assert_eq!(fs::read_link(&path).unwrap(), Path::new("missing"));
+            assert!(!path.exists());
+        }
+    }
+}
+
+#[test]
+fn hostile_ldtk_coordinates_refuse_preview_and_commit_before_writing() {
+    let dir = project();
+    let root = dir.path();
+    let mut data: Value = serde_json::from_str(LDTK).unwrap();
+    data["levels"][1]["worldX"] = json!(i32::MAX);
+    fs::write(root.join(SOURCE), data.to_string()).unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let disk = tree(root);
+    let listing = files(&mut c);
+    for dry in [true, false] {
+        let error = edit(
+            &mut c,
+            json!({"op":"import_ldtk","path":SOURCE,"level":"Canal_Reach"}),
+            dry,
+            false,
+        );
+        assert_eq!(error["code"], "ldtk_out_of_range", "{error}");
+        assert_eq!(tree(root), disk);
+        assert_eq!(files(&mut c), listing);
+    }
+}
+
+#[test]
+fn read_only_clients_can_discover_and_preview_each_creator() {
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, false);
+    let tools = c.rpc("tools/list", json!({}));
+    let schema = &tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "project_file_edit")
+        .unwrap()["inputSchema"];
+    let disk = tree(root);
+    for (target, op) in cases() {
+        assert!(schema.to_string().contains(op["op"].as_str().unwrap()));
+        assert_eq!(edit(&mut c, op.clone(), true, true)["path"], target);
+        assert_eq!(edit(&mut c, op, false, false)["code"], "permission_denied");
+        assert_eq!(tree(root), disk);
+    }
+}
+
+#[test]
+fn undo_checks_the_created_bytes_and_preserves_the_record_after_refusal() {
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    for (target, op) in cases() {
+        let original = tree(root);
+        create(&mut c, root, op, target);
+        let path = root.join(target);
+        let saved = fs::read(&path).unwrap();
+        let listing = files(&mut c);
+        fs::write(&path, b"external changes").unwrap();
+        let changed = tree(root);
+        edit(&mut c, json!({"op":"undo"}), false, false);
+        assert_eq!(tree(root), changed);
+        assert_eq!(files(&mut c), listing);
+        fs::write(&path, saved).unwrap();
+        let before = tree(root);
+        edit(&mut c, json!({"op":"undo"}), true, true);
+        assert_eq!(files(&mut c), listing);
+        assert_eq!(tree(root), before);
+        edit(&mut c, json!({"op":"undo"}), false, true);
+        assert_eq!(tree(root), original);
+        assert!(files(&mut c)["undo"].is_null());
+    }
+}
+
+#[test]
+fn every_other_creator_template_matches_studio_and_undo_restores_the_project() {
+    type Open = fn(&mut StudioState);
+    let templates: [(&str, Open); 6] = [
+        ("approach_road", StudioState::open_approach_template_scene),
+        ("supply_waystation", StudioState::open_supply_template_scene),
+        ("roster_gate", StudioState::open_roster_template_scene),
+        ("reconnect_digest", StudioState::open_digest_template_scene),
+        (
+            "errand_notice_board",
+            StudioState::open_errand_notice_board_scene,
+        ),
+        ("practice_trial", StudioState::open_practice_trial_scene),
+    ];
+    for (slug, open) in templates {
+        let dir = project();
+        let root = dir.path();
+        let map = format!("scenes/{slug}.scene.json");
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(root).unwrap();
+        open(&mut studio);
+        assert!(studio.scene_path.ends_with(&map));
+        let mut c = meadowbrook::open(root, true);
+        let before = tree(root);
+        create(&mut c, root, json!({"op":"sample","template":slug}), &map);
+        assert_eq!(
+            SceneDocument::load_from_path(&root.join(&map)).unwrap(),
+            studio.doc
+        );
+
+        // Studio's actual script drafts are the authority for the companion files.
+        let mut expected = before.clone();
+        expected.insert(map.clone(), fs::read(root.join(&map)).unwrap());
+        let assets: Vec<_> = studio
+            .doc
+            .entities
+            .values()
+            .filter_map(|e| e.components.get("patina.behavior")?["asset"].as_str())
+            .collect();
+        assert_eq!(assets.len(), 2, "{slug}");
+        for asset in assets {
+            let script = &studio.scripts.drafts.documents[asset];
+            expected.insert(asset.to_owned(), script.source.as_bytes().to_vec());
+        }
+        assert_eq!(tree(root), expected, "{slug}");
+        edit(&mut c, json!({"op":"undo"}), true, true);
+        assert_eq!(tree(root), expected, "{slug}");
+        edit(&mut c, json!({"op":"undo"}), false, true);
+        assert_eq!(tree(root), before, "{slug}");
+        assert!(files(&mut c)["undo"].is_null());
+    }
+}
+
+#[test]
+fn trial_template_reuses_only_identical_scripts_and_undo_removes_only_its_own() {
+    let dir = project();
+    let root = dir.path();
+    let map = "scenes/trial_courtyard.scene.json";
+    let steward = root.join("behaviors/steward_trial.pscript");
+    let ledger = root.join("behaviors/milestone_ledger.pscript");
+    let op = json!({"op":"sample","template":"trial_courtyard"});
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    studio.open_trial_template_scene();
+    assert!(studio.scene_path.ends_with(map));
+    fs::write(&ledger, "# existing project work\n").unwrap();
+    let mut c = meadowbrook::open(root, true);
+    let existing = tree(root);
+    for dry in [true, false] {
+        edit(&mut c, op.clone(), dry, false);
+        assert_eq!(tree(root), existing);
+    }
+    fs::write(&ledger, engine_script::MILESTONE_LEDGER_TEMPLATE).unwrap();
+    let original = tree(root);
+    create(&mut c, root, op, map);
+    assert_eq!(
+        SceneDocument::load_from_path(&root.join(map)).unwrap(),
+        studio.doc
+    );
+    assert_eq!(
+        fs::read_to_string(&steward).unwrap(),
+        engine_script::STEWARD_TRIAL_TEMPLATE
+    );
+    assert_eq!(
+        fs::read_to_string(&ledger).unwrap(),
+        engine_script::MILESTONE_LEDGER_TEMPLATE
+    );
+    fs::write(&steward, b"changed after creation").unwrap();
+    let changed = tree(root);
+    edit(&mut c, json!({"op":"undo"}), false, false);
+    assert_eq!(tree(root), changed);
+    fs::write(&steward, engine_script::STEWARD_TRIAL_TEMPLATE).unwrap();
+    edit(&mut c, json!({"op":"undo"}), false, true);
+    assert_eq!(tree(root), original);
+}
+
+#[test]
+fn catalog_and_docs_explain_the_commands_and_only_matching_fields_are_accepted() {
+    let dir = project();
+    let root = dir.path();
+    let mut c = meadowbrook::open(root, true);
+    let before = tree(root);
+    let listing = files(&mut c);
+    let fields = &listing["map_creation"]["properties"];
+    assert_eq!(fields["tile_size"]["default"], 32);
+    assert_eq!(
+        fields["template"]["enum"],
+        json!([
+            "meadowbrook_sample",
+            "trial_courtyard",
+            "approach_road",
+            "supply_waystation",
+            "roster_gate",
+            "reconnect_digest",
+            "errand_notice_board",
+            "practice_trial"
+        ])
+    );
+    for query in [
+        "file.new_scene",
+        "file.sample",
+        "file.import_ldtk",
+        "practice_trial",
+        "ldtk_out_of_range",
+    ] {
+        let matches = c.call("docs_search", json!({"query":query}), true);
+        assert!(
+            matches["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool"] == "project_file_edit"),
+            "{query}"
+        );
+    }
+    for bad in [
+        json!({"op":"new_scene","new_name":"Tiny","tile_size":15}),
+        json!({"op":"new_scene","new_name":"Big","tile_size":257}),
+        json!({"op":"new_scene","new_name":"Elsewhere","path":MAIN}),
+        json!({"op":"sample","template":"unknown"}),
+        json!({"op":"sample","template":{"practice_trial":null}}),
+        json!({"op":"sample","template":"practice_trial","level":"First"}),
+        json!({"op":"import_ldtk","path":SOURCE,"level":null}),
+        json!({"op":"import_ldtk","path":SOURCE,"tile_size":32}),
+    ] {
+        for dry in [true, false] {
+            assert_eq!(
+                edit(&mut c, bad.clone(), dry, false)["code"],
+                "invalid_arguments",
+                "{bad}"
+            );
+        }
+    }
+    assert_eq!(files(&mut c), listing);
+    assert_eq!(tree(root), before);
+}

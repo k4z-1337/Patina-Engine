@@ -572,3 +572,8 @@ mod scene_spelling;
 
 #[path = "cases/document_history.rs"]
 mod document_history;
+
+#[path = "cases/create_map.rs"]
+mod create_map;
+#[path = "cases/host_create_map.rs"]
+mod host_create_map;

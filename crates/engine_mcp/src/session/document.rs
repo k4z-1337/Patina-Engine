@@ -97,6 +97,18 @@ impl Session {
         self.binding.as_ref().map_or(Ok(()), Binding::check_current)
     }
 
+    pub(super) fn retained_uses_script(&self, script: &str) -> bool {
+        self.retained.as_ref().is_some_and(|m| {
+            !engine_scene::file_ops::script_dependents(
+                &m.doc,
+                &self.registry,
+                &self.prefabs,
+                script,
+            )
+            .is_empty()
+        })
+    }
+
     pub(super) fn retained_path(&self) -> Option<String> {
         self.retained
             .as_ref()
