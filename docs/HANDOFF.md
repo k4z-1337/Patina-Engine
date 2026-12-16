@@ -10710,3 +10710,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch — codex-audio-robustness
+
+- On `c862588`, `engine_audio::encode_wav` panicked on stereo PCM16 at 1,073,741,824 Hz and emitted an invalid header at 32,768 channels. Both regressions failed before the fix. The encoder checks frame alignment, byte rate, complete frames and RIFF size before reserving output. Unrepresentable requests return the existing empty vector. Valid files, zero defaults, PCM budgets and Studio/MCP sound loops are unchanged. README verified unaffected.
+- Native tests passed with the device feature off (34), defaults (34) and all features (39). Coverage includes the largest representable rates, the next rate, channel boundaries and synthetic RIFF sizes near 2^32. Four WAV tests passed in Node on `wasm32-unknown-unknown`. WASI compilation stops at unsupported `winit`. Formatting and strict native and browser Wasm Clippy passed with Rust 1.98.1 and 1.100.1.
+- Separate finding left for review under the one-cluster scope. Replacing a ready WAV or streamed Ogg with its first 12 bytes made `Audio::is_music_ready` false after the failed reload. This branch changes only the encoder.

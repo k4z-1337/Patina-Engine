@@ -217,11 +217,26 @@ fn decode_ogg(bytes: &[u8], max_samples: usize) -> Result<Sound, AudioError> {
     Ok(Sound::from_samples(samples, channels.min(2), rate))
 }
 
+// Check the on-disk fields before hound computes them or we allocate the output.
+fn pcm16_wav_size(samples: u64, channels: u16, sample_rate: u32) -> Option<u64> {
+    let block_align = channels.checked_mul(2)?;
+    sample_rate.checked_mul(u32::from(block_align))?;
+    if samples.checked_rem(u64::from(channels))? != 0 {
+        return None;
+    }
+    // Hound uses WAVEFORMATEXTENSIBLE above stereo. RIFF excludes the first
+    // eight bytes from its size field, but the output buffer includes them.
+    let header = if channels <= 2 { 44 } else { 68 };
+    let size = samples.checked_mul(2)?.checked_add(header)?;
+    u32::try_from(size - 8).ok()?;
+    Some(size)
+}
+
 /// Encodes interleaved `f32` samples (clamped to `[-1, 1]`) as a 16-bit PCM WAV file in memory.
 ///
 /// Handy for procedural sounds: wrap the bytes in an `AudioAsset` with `AudioFormat::Wav` and
-/// insert it into the `AssetServer`. A `channels` of `0` is treated as mono; returns an empty
-/// vector only if the encoder rejects the stream.
+/// insert it into the `AssetServer`. Zero channels and zero sample rate default to mono and 1 Hz.
+/// Returns an empty vector for incomplete frames, values outside WAV limits or encoding failure.
 pub fn encode_wav(samples: &[f32], channels: u16, sample_rate: u32) -> Vec<u8> {
     let spec = hound::WavSpec {
         channels: channels.max(1),
@@ -229,7 +244,20 @@ pub fn encode_wav(samples: &[f32], channels: u16, sample_rate: u32) -> Vec<u8> {
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut cursor = Cursor::new(Vec::with_capacity(44 + samples.len() * 2));
+    let Some(size) = u64::try_from(samples.len())
+        .ok()
+        .and_then(|count| pcm16_wav_size(count, spec.channels, spec.sample_rate))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+    else {
+        log::warn!("engine_audio: incomplete PCM16 frames or WAV header fields out of range");
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        log::warn!("engine_audio: cannot reserve {size} bytes for WAV output");
+        return Vec::new();
+    }
+    let mut cursor = Cursor::new(bytes);
     let result = (|| -> Result<(), hound::Error> {
         let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
         for &s in samples {
@@ -250,6 +278,19 @@ pub fn encode_wav(samples: &[f32], channels: u16, sample_rate: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn riff_size_limit_includes_the_format_header() {
+        for channels in [1u16, 2, 3, 6] {
+            let header = u64::try_from(encode_wav(&[], channels, 48_000).len()).unwrap();
+            let stride = u64::from(channels);
+            let frames = (u64::from(u32::MAX) + 8 - header) / (2 * stride);
+            let size = |frames| pcm16_wav_size(frames * stride, channels, 48_000);
+            assert_eq!(size(frames), Some(header + frames * stride * 2));
+            assert_eq!(size(frames + 1), None);
+        }
+        assert_eq!(pcm16_wav_size(u64::MAX, 1, 1), None);
+    }
 
     fn sine(frames: usize, rate: u32) -> Vec<f32> {
         (0..frames)
