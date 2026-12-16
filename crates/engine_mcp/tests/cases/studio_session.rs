@@ -357,6 +357,95 @@ fn document_open_refuses_another_attached_bridge_even_if_it_only_reads() {
 }
 
 #[test]
+fn hosted_viewport_respects_live_gestures_and_the_writers_map_lease() {
+    use engine_editor::{CommandAction, GridProjection};
+    let (_p, sessions, root, mut studio, owner) = studio_sharing_meadowbrook();
+    let mut cmd = super::command(&root, MAIN, true);
+    cmd.env(engine_session::SESSION_DIR_ENV, sessions.path().join("s"));
+    let other = pump_while(&mut studio, || super::Client::launch_as(cmd, "second"));
+    let disk = std::fs::read(root.join(MAIN)).unwrap();
+    let doc = studio.doc.clone();
+    let initial = studio.undo.revision();
+    let set = |dry_run| {
+        json!({
+            "expected_revision":initial.to_string(),"expected_view_revision":"0","dry_run":dry_run,
+            "ops":[{"op":"viewport.set_projection","projection":"isometric_2_to_1"}]
+        })
+    };
+    let gesture = studio.start_gesture();
+    let (owner, flat) = agent(&mut studio, owner, |c| {
+        let flat = c.call("viewport", json!({}), true);
+        assert_eq!(flat["scene"], MAIN);
+        assert!(!flat["display"].is_null());
+        assert_eq!(
+            c.call("viewport", set(true), true)["projection"],
+            "isometric_2_to_1"
+        );
+        assert_eq!(
+            c.call("viewport", set(false), false)["code"],
+            "document_busy"
+        );
+        assert_eq!(c.call("viewport", json!({}), true), flat);
+        flat
+    });
+    assert!(studio.undo.has_live_gesture());
+    studio.undo.end_gesture(gesture);
+    let acquire = json!({"op":"acquire","dry_run":false});
+    let (owner, lease) = agent(&mut studio, owner, |c| {
+        c.call("session_lease", acquire.clone(), true)["lease"].clone()
+    });
+    studio.execute_command_action(CommandAction::ToggleProjection);
+    assert!(
+        studio
+            .last_error_banner
+            .as_deref()
+            .unwrap()
+            .contains(lease["holder"].as_str().unwrap())
+    );
+    assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    let (other, ()) = agent(&mut studio, other, |c| {
+        assert_eq!(
+            c.call("viewport", set(true), true)["projection"],
+            "isometric_2_to_1"
+        );
+        let refused = c.call("viewport", set(false), false);
+        assert_eq!(refused["code"], "lease_held");
+        assert_eq!(refused["lease_id"], lease["lease_id"]);
+        assert_eq!(c.call("viewport", json!({}), true), flat);
+    });
+    let (_owner, ()) = agent(&mut studio, owner, |c| {
+        c.call(
+            "session_lease",
+            json!({"op":"release","lease_id":lease["lease_id"],"dry_run":false}),
+            true,
+        );
+    });
+    let (other, ()) = agent(&mut studio, other, |c| {
+        c.call("session_lease", acquire, true);
+        let changed = c.call("viewport", set(false), true);
+        assert_eq!(changed["view_revision"], "1");
+        assert_eq!(changed["audit"][0]["actor"], "stdio:second");
+    });
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
+    drop(other);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !studio.lease_info().is_null() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "lease survived disconnect"
+        );
+        studio.pump_shared_session();
+        std::thread::yield_now();
+    }
+    studio.set_projection(GridProjection::Orthogonal).unwrap();
+    assert_eq!(studio.view_revision(), 2);
+    assert_eq!(studio.undo.revision(), initial);
+    assert!(!studio.undo.is_dirty());
+    assert_eq!(studio.doc, doc);
+    assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), disk);
+}
+
+#[test]
 fn hosted_map_lease_protects_active_and_parked_studio_edits() {
     use engine_editor::state::CommandAction;
     const NORTH: &str = "scenes/north.scene.json";

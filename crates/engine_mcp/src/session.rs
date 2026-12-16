@@ -1036,7 +1036,7 @@ impl Session {
             return self.open_document(args, files);
         }
         if name == "viewport" {
-            return self.viewport(args);
+            return self.viewport(args, files);
         }
         if let Some(files) = files {
             if name != "project_file_edit" || !matches!(self.disk, Disk::Lent { lent: false, .. }) {

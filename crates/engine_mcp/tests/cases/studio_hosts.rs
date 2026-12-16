@@ -594,6 +594,75 @@ fn file_edit(c: &mut Client, op: Value, ok: bool) -> Value {
 }
 
 #[test]
+fn hosted_viewport_rebinds_to_the_shared_map_after_rename_and_round_trip() {
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let files = || [MAIN, NORTH].map(|path| std::fs::read(root.join(path)).unwrap());
+    let disk = files();
+    studio
+        .set_camera_center(glam::Vec2::new(96., -32.))
+        .unwrap();
+    studio.execute_command_action(CommandAction::ToggleProjection);
+    let doc = studio.doc.clone();
+    let active = studio.files.active_tab;
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let read = |c: &mut Client| c.call("viewport", json!({}), true);
+        let a = read(c);
+        assert_eq!(a["scene"], MAIN);
+        assert_eq!(a["center_world"], json!([64., 16.]));
+        let stale = json!({"expected_revision":a["revision"],"expected_view_revision":a["view_revision"],
+            "dry_run":false,"ops":[{"op":"viewport.undo"}]});
+        file_edit(
+            c,
+            json!({"op":"rename","path":MAIN,"new_name":"town"}),
+            true,
+        );
+        let renamed = read(c);
+        assert_eq!(renamed["scene"], "scenes/town.scene.json");
+        assert_eq!(renamed["audit"], a["audit"]);
+        file_edit(c, json!({"op":"undo"}), true);
+        assert_eq!(read(c)["scene"], MAIN);
+        let north = file_edit(c, json!({"op":"open","path":NORTH}), true);
+        let b = read(c);
+        assert_eq!(b["scene"], NORTH);
+        assert_eq!(b["revision"], north["revision"]);
+        assert_eq!(b["projection"], "orthogonal");
+        assert_eq!(b["view_revision"], "0");
+        assert!(!b["display"].is_null());
+        assert_eq!(
+            c.call("viewport", stale.clone(), false)["code"],
+            "revision_conflict"
+        );
+        assert_eq!(read(c), b);
+        let back = file_edit(c, json!({"op":"open","path":MAIN}), true);
+        let again = read(c);
+        assert_eq!(again["revision"], back["revision"]);
+        assert_ne!(again["revision"], a["revision"]);
+        for key in [
+            "scene",
+            "origin",
+            "projection",
+            "logical_center",
+            "center_world",
+            "view_revision",
+            "audit",
+        ] {
+            assert_eq!(again[key], a[key], "{key}");
+        }
+        assert_eq!(
+            c.call("viewport", stale, false)["code"],
+            "revision_conflict"
+        );
+        assert_eq!(read(c), again);
+    });
+    assert_eq!(studio.files.active_tab, active);
+    assert_eq!(studio.camera_center(), glam::Vec2::new(96., -32.));
+    assert_eq!(studio.view_revision(), 1);
+    assert_eq!(studio.doc, doc);
+    assert!(!studio.undo.is_dirty());
+    assert_eq!(files(), disk);
+}
+
+#[test]
 fn document_open_lends_the_parked_history_without_changing_the_viewport() {
     let (_p, sessions, root, mut studio, c) = studio_sharing_meadowbrook();
     studio.open_project_file(NORTH);
@@ -686,6 +755,7 @@ fn document_open_parks_a_new_map_and_fences_queued_requests() {
         ),
         ("session_info", json!({})),
         ("history_list", json!({})),
+        ("viewport", json!({})),
     ] {
         c.id += 1;
         c.send(&json!({"jsonrpc":"2.0","id":c.id,"method":"tools/call",
@@ -720,6 +790,11 @@ fn document_open_parks_a_new_map_and_fences_queued_requests() {
     }
     if let Some(history) = &replies[2] {
         assert_eq!(history["revision"], opened["revision"]);
+    }
+    if let Some(view) = &replies[3] {
+        assert_eq!(view["scene"], THIRD);
+        assert_eq!(view["revision"], opened["revision"]);
+        assert_eq!(view["view_revision"], "0");
     }
     assert_ne!(opened["revision"], expected);
     assert_eq!(&studio.files.open_tabs[..tabs.len()], tabs.as_slice());

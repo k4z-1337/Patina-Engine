@@ -140,6 +140,50 @@ impl StudioState {
 
 #[cfg(not(target_family = "wasm"))]
 impl StudioState {
+    /// The session already checked the connection's lease, scene revision and
+    /// gesture against this origin. Do not change focus or use Studio's actor.
+    pub(crate) fn lend_view(
+        &mut self,
+        origin: u64,
+        edit: Option<engine_mcp::embed::ViewEdit<'_>>,
+    ) -> Result<engine_mcp::embed::LentView<'_>, ViewError> {
+        let (view, playing, shake) = if self.undo.origin() == origin {
+            let shake = self.camera_shake();
+            (&mut self.view, self.pie.is_some(), shake)
+        } else {
+            let tab = self
+                .parked_maps
+                .values_mut()
+                .find(|tab| tab.undo.origin() == origin)
+                .ok_or_else(|| ViewError {
+                    code: "viewport_unavailable",
+                    path: "origin",
+                    expected: "the shared map still open".into(),
+                    got: origin.to_string(),
+                    hint: "Reconnect to the map Studio is sharing.",
+                })?;
+            (&mut tab.view, false, Vec2::ZERO)
+        };
+        let status = match edit {
+            Some(edit) => view.apply(
+                edit.request(view.logical),
+                &self.registry,
+                &self.prefabs,
+                shake,
+            )?,
+            None => view.history.status(view.logical)?,
+        };
+        Ok(engine_mcp::embed::LentView {
+            history: &view.history,
+            status,
+            logical_center: view.logical,
+            shake,
+            zoom: view.camera.scale(),
+            scale: view.camera.effective_px_scale(),
+            playing,
+        })
+    }
+
     pub(crate) fn pan_camera(&mut self, projected_delta: Vec2) {
         match self.camera().projection.logical_center(projected_delta) {
             Ok(delta) => self.focus_camera(self.camera_center() + delta),
