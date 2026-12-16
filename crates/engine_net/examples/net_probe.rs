@@ -285,11 +285,13 @@ mod probe {
                 .remote()
                 .ok_or_else(|| to_js("missing remote session"))?;
             let world = Object::new();
+            let markers = Object::new();
             for (rep, tf) in self.app.world.query::<(&Replicated, &Transform)>().iter() {
                 let xy = Array::new();
                 xy.push(&JsValue::from(tf.position.x));
                 xy.push(&JsValue::from(tf.position.y));
                 set(&world, &rep.id.0.to_string(), &xy.into());
+                set(&markers, &rep.id.0.to_string(), &rep.flags.into());
             }
             let out = Object::new();
             set(&out, "connected", &net.is_connected().into());
@@ -304,6 +306,7 @@ mod probe {
                 &net.controlled_entity.map_or(JsValue::NULL, |e| e.0.into()),
             );
             set(&out, "world", &world.into());
+            set(&out, "markers", &markers.into());
             set(
                 &out,
                 "snapshots",
