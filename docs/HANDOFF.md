@@ -10471,3 +10471,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-wasi-script` (unmerged, based on ab06a80)
+
+The existing Wasmtime job selects the default-feature library and integration tests for `engine_script` in place of the single `tween_scene` target.
+
+Local Wasmtime 51.0.1 ran `cargo test --locked -p engine_script --target wasm32-wasip1 --lib --tests`. All 18 library tests and 113 integration tests passed across the library and 21 integration targets. Each target ran once, including `tween_scene`. No tests were ignored or filtered. The workflow YAML parsed locally. Hosted results remain unverified.
