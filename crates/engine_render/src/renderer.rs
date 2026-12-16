@@ -310,6 +310,12 @@ impl Renderer {
         self.timer.as_ref()?.p95_ns()
     }
 
+    /// Up to 60 samples in readback order from the same window as [`Self::gpu_p95_ns`].
+    #[cfg(feature = "profiling")]
+    pub fn gpu_samples(&self) -> impl Iterator<Item = &crate::GpuFrameSample> {
+        self.timer.iter().flat_map(|timer| timer.completed())
+    }
+
     /// Start a new GPU timing window so a capture that skips warm-up frames measures only later frames.
     #[cfg(feature = "profiling")]
     pub fn reset_gpu_window(&mut self) {
@@ -967,16 +973,19 @@ impl Renderer {
                 label: Some("engine_render_frame"),
             });
         #[cfg(feature = "profiling")]
+        let app_frame = res
+            .get::<engine_core::Time>()
+            .map(engine_core::Time::frame_count);
+        #[cfg(feature = "profiling")]
         let measure = {
             #[cfg(feature = "mesh3d")]
             let world2d = !route_a2;
             #[cfg(not(feature = "mesh3d"))]
             let world2d = true;
             world2d
-                && self
-                    .timer
-                    .as_mut()
-                    .is_some_and(|t| t.begin(&self.gpu.device, &self.gpu.queue, &mut encoder))
+                && self.timer.as_mut().is_some_and(|t| {
+                    t.begin(&self.gpu.device, &self.gpu.queue, &mut encoder, app_frame)
+                })
         };
 
         #[cfg(feature = "materials")]
@@ -1234,7 +1243,7 @@ impl Renderer {
         }
         #[cfg(feature = "profiling")]
         if measure && let Some(t) = &mut self.timer {
-            t.submitted();
+            t.submitted(app_frame);
         }
 
         RenderFrameStats {

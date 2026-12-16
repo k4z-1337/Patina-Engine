@@ -157,6 +157,8 @@ pub use extract::{
 };
 pub use fog::{fog_density_cpu, fog_noise_value};
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
+#[cfg(feature = "profiling")]
+pub use gpu_timing::GpuFrameSample;
 pub use grade::{
     GRADE_LUT_DEFAULT_SIZE, GRADE_LUT_MAX_SIZE, grade_apply, grade_lut_from_fn, grade_lut_identity,
     grade_lut_lookup, grade_lut_node, grade_lut_size, meadow_day_rgb,
