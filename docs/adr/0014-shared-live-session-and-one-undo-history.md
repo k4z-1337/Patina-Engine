@@ -290,8 +290,8 @@ Duration options: a TTL renewed by heartbeat, or held until released.
 - Leases are optional and advisory. The host enforces them for writes by others, and they never block reads.
 - Use document granularity, with an optional entity-ID list later.
 - **Lease keys.** A lease is keyed by the document's canonical path, not by `plain_rel`. `plain_rel` resolves no links (`crates/engine_scene/src/project_path.rs:74-79`), so one file could otherwise be leased under two spellings. MCP already keeps the canonical `path` apart from `opened` (`session.rs:181-185`, `:384-395`), and Studio has `written_map_key` (`state.rs:5426-5472`).
-- **Ending a lease.** A lease ends on release, on disconnect, or when its TTL lapses without renewal. The bridge renews it while connected. The TTL is Peter's call (suggested 30 s).
-- **Breaking a lease.** A human in Studio can always break one, and the break is audited.
+- **Ending a lease.** A lease ends on release, on disconnect, or when its TTL lapses without renewal. The bridge renews it while connected. The TTL is 30 seconds, renewed every 10 seconds (Peter, #3268).
+- **Breaking a lease.** Studio and MCP writers can explicitly break the observed lease by ID. The break is audited and leaves the map free.
 - **Revision checks still apply.** An edit without a lease still passes the revision checks in (d).
 - **Where leases matter most.** They matter most for what cannot merge:
   - script text and prefab snapshots;
@@ -525,7 +525,7 @@ The test is headless: no window and no GPU. It runs under `cargo test -p engine_
 - The ADR-0012 SDK re-evaluation happens here.
 - Scenario A passes, and only then does MCP-4 change status. (Done in HANDOFF item 235: Scenario A passed headless in Linux CI, and MCP-4 is now "Partly implemented". Windows CI has passed it since c40d16e, HANDOFF item 272; macOS CI has not reached it.)
 
-**3. Leases, presence, scopes and approvals.** MCP document-open comes first.
+**3. Leases, presence, scopes and approvals.** Peter approved one sequencing exception (hub #3268). Close Scenario B first with an optional lease on the one saved map the host already has open. MCP document-open follows and must precede multi-map leases. The host uses a canonical path, a 30-second TTL and a 10-second heartbeat. Studio and MCP writers can explicitly break the observed lease with the audited destructive command `session.lease.break`.
 
 **4. Rebase, journal and the remaining document kinds.**
 
@@ -599,15 +599,16 @@ What exists, by phase:
 - **Loop drafts.** Studio lends its per-track loop drafts alongside scripts and prefabs. A hosted `sound_loop read` opens the draft, including valid crash recovery, and returns `draft: true`. Either side can undo an edit by the other. A decimal draft revision guards each change. Only save writes metadata, after checking the original bytes and the current track bounds. Standalone MCP keeps immediate saves with sidecar hash revisions and its own undo list.
 - **Phase 2, in progress** (items 212–235): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; the `engine_mcp::embed` lend mode; and Studio hosts the session for its open map (`--share` and a Command Palette command), with one registry construction for both hosts; and the Undo History panel shows the sharing, names the agents, filters to Studio's own entries and shares or stops (item 223); and agents' file actions run against Studio's own project, the session following the shared map through renames (item 224); and Studio's own gestures carry a base: a drag, stroke or Inspector typing stops when it reaches a path an agent changed after it began (item 227); and `session_info.session` names who shares the map, and a revision conflict names where the refused edits met the newer change (`conflict_path`) (item 228); Scenario A passes locally (item 229); Studio lends its unsaved material and sprite drafts, with loop drafts still separate at item 230; Scenario A passes headless in Linux CI, so MCP-4 is "Partly implemented" (item 235). macOS and Windows CI have not reached Scenario A yet: macOS stops at item 222's Metal test first, and Windows stopped at a named-pipe test fixed in item 234.
 
-None of these exist yet:
+- **Phase 3 lease, merged** (hub #3268; HANDOFF item 313). Its heartbeat raised the local session handshake to version 3. Older bridges and hosts are refused at the handshake, before any challenge, and never fall back silently. While Studio answers a synchronous agent request, Studio's own lease stays alive. One optional lease per saved hosted map. The session owns the canonical map key. It exposes the relative path only. An agent's connection ID, independent of its display name, or Studio itself owns the lease. Every new acquisition gets a fresh decimal generation. Explicit release or break needs that observed generation. Orderly end of input retires the holder before the reply queue drains. A failed writer also notifies the owner, even with a blocked reader. Host expiry uses monotonic time. Reacquisition never restores a dead connection. The bounded action audit records transitions separately from map history. Scenario B now includes killing the holder.
+
+Still outstanding on this branch:
 - an event cursor;
-- leases, selection or activity presence, scopes, proposals or approvals (output-only `session_info.session.actors` exists);
+- other document leases, selection or activity presence, scopes, proposals or approvals;
 - path-level conflict detection (`conflict_path` only reports where a refused edit met the newer change);
 - a durable edit journal or audit;
 - host-crash replay.
 
 Peter's acceptance at the top settles the Windows pipe (the default ACL plus the token) and the destructive-command list. Still undecided:
 
-- the lease TTL;
 - the history cap;
 - whether prefab and script editing join the command layer before or after Phase 2.

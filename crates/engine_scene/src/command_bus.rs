@@ -701,7 +701,11 @@ impl SceneTransaction<'_> {
         {
             return Err(TransactionError::InvalidBatch);
         }
-        let revision = history.next_revision()?;
+        let revision = if dry_run {
+            history.preview_revision()?
+        } else {
+            history.next_revision()?
+        };
         let mut staged = doc.clone();
         #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
         crate::material::project::validate_bindings(doc, self.edits, registry, prefabs)

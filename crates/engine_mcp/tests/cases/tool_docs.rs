@@ -11,11 +11,16 @@ const MOVED: &[(&str, &str)] = &[
     ("animator_sample", "pixel digest"),
     ("debug_session", "cpu_schematic_2d"),
     ("destruction", "weak points"),
+    ("history_list", "touched paths"),
     ("net_preset", "origin guards"),
     ("playtest_bot_run", "jammed gate"),
     ("project_file_edit", "re-points every map"),
     ("project_upgrade", "plan_id"),
     ("scene_export", "even read-only"),
+    ("scene_recover", "recover crash autosave"),
+    ("scene_save", "external-change check"),
+    ("session_info", "session scope"),
+    ("session_lease", "lease_held"),
     ("sound_loop", "sample frames"),
     ("sprite_import_stage", "ordered project pngs"),
     ("transaction_apply", "idempotency key"),
@@ -30,6 +35,24 @@ fn a_tool_s_full_description_is_found_by_docs_search() {
     let mut c = Client::with_permissions(root.path(), true, true);
     let listed = c.rpc("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
+    let lease = tools.iter().find(|t| t["name"] == "session_lease").unwrap();
+    let input = &lease["inputSchema"];
+    assert_eq!(input["required"], json!(["op", "dry_run"]));
+    assert_eq!(
+        input["properties"]["op"]["enum"],
+        json!(["acquire", "release", "break"])
+    );
+    assert_eq!(input["properties"]["lease_id"]["type"], "string");
+    assert_eq!(input["properties"]["dry_run"]["type"], "boolean");
+    assert_eq!(input["additionalProperties"], false);
+    let found = c.call("docs_search", json!({"query":"expires_in_ms"}), true);
+    assert!(found["matches"].as_array().unwrap().iter().any(|m| {
+        m["tool"] == "session_info"
+            && m["output"] == "lease"
+            && m["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("lease_id"))
+    }));
     for (tool, phrase) in MOVED {
         let entry = tools
             .iter()

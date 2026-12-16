@@ -273,8 +273,7 @@ impl ProjectFileHost for Session {
         #[cfg(not(target_family = "wasm"))]
         self.prefabs.relocate_project_prefab(old, new);
         if kind == ProjectItemKind::MapScene && self.active_map() == old {
-            self.relative = new.into();
-            self.path = self.root.join(new);
+            self.hosted_map_moved(new);
         }
         let map = self.active_map();
         let Some(restrict) = file_ops::restriction(restrict, &map) else {
@@ -525,8 +524,16 @@ impl Session {
             self.require_writer()?;
         }
         self.require_revision(&a.expected_revision)?;
-        self.file_warnings.clear();
         let open_map = self.active_map();
+        if matches!(a.op, Op::Trash) && (self.present.is_some() || self.is_lent()) {
+            check_shared_trash(self, &open_map, required(a.path.as_ref(), "path")?)?;
+        } else if !a.dry_run
+            && !self.lease_info().is_null()
+            && let Some(replacing) = file_impact(self, &open_map, &a)?
+        {
+            self.check_lease(replacing)?;
+        }
+        self.file_warnings.clear();
         let (label, mut out) = file_action(self, &a, &open_map)?;
         let warnings = std::mem::take(&mut self.file_warnings);
         let revision = self.history.revision();
@@ -566,14 +573,7 @@ impl Session {
                     || p.strip_prefix(removed.as_str())
                         .is_some_and(|rest| rest.starts_with('/'))
             };
-            if within(&open_map) {
-                return Err(failure(
-                    "file_is_shared_map",
-                    format!("`{open_map}` is the map this session shares; it cannot be trashed"),
-                    "path",
-                    "Ask the person to stop sharing it first, or trash another file.",
-                ));
-            }
+            check_shared_trash(files.files(), &open_map, &removed)?;
             // Studio would close the tab, and with it anything unsaved there; the person's own
             // Trash asks first, an agent cannot.
             let open = files
@@ -593,6 +593,12 @@ impl Session {
                     "Ask the person to save and close that tab first, or choose another file.",
                 ));
             }
+        }
+        if !a.dry_run
+            && !self.lease_info().is_null()
+            && let Some(replacing) = file_impact(files.files(), &open_map, &a)?
+        {
+            self.check_lease(replacing)?;
         }
         let guard = ActorGuard(files);
         guard.0.set_actor(&self.actor);
@@ -642,6 +648,39 @@ impl Session {
             self.record_at(revision, "project_file_edit", label, tier);
         }
         out.take()
+    }
+}
+
+/// Removing the shared map or a containing folder stays forbidden after a lease ends.
+fn check_shared_trash(host: &mut dyn ProjectFileHost, map: &str, path: &str) -> Result<(), Value> {
+    if crate::embed::lease_file_impact(host, map, Some(path), None).is_some() {
+        return Err(failure(
+            "file_is_shared_map",
+            format!("The shared map `{map}` cannot be trashed while sharing is active."),
+            "path",
+            "Ask the person to stop sharing it first, or trash another file.",
+        ));
+    }
+    Ok(())
+}
+
+fn file_impact(host: &mut dyn ProjectFileHost, map: &str, a: &Edit) -> Result<Option<bool>, Value> {
+    use crate::embed::lease_file_impact;
+    match a.op {
+        // Trash of the shared map is always refused by check_shared_trash.
+        Op::Create | Op::Trash => Ok(None),
+        Op::Undo => Ok(lease_file_impact(host, map, None, None)),
+        Op::Rename | Op::Move => {
+            let old = required(a.path.as_ref(), "path")?;
+            let new = if matches!(a.op, Op::Rename) {
+                file_ops::rename_target(old, required(a.new_name.as_ref(), "new_name")?)
+                    .map_err(|e| refusal(&e, "new_name"))?
+            } else {
+                file_ops::move_target(old, required(a.folder.as_ref(), "folder")?)
+                    .map_err(|e| refusal(&e, "folder"))?
+            };
+            Ok(lease_file_impact(host, map, Some(old), Some(&new)))
+        }
     }
 }
 

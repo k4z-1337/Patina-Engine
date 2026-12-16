@@ -1747,6 +1747,8 @@ impl StudioState {
         level_identifier: Option<&str>,
     ) -> Result<(), SceneSdkError> {
         let imported = SceneDocument::from_ldtk_json(ldtk_json, level_identifier)?;
+        #[cfg(not(target_family = "wasm"))]
+        self.check_active_lease(None, true)?;
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -1969,6 +1971,7 @@ impl StudioState {
             return Ok(());
         };
         if pending == PendingDestructiveAction::RecoverAutosave {
+            self.check_active_lease(None, false)?;
             let recovered = self.read_recovery()?;
             self.apply_map_animators()?;
             // Both revisions must survive a crash between saving this work and adopting recovery.
@@ -1982,6 +1985,9 @@ impl StudioState {
             // The working map is what is on disk now, so undoing the recovery leaves it clean.
             self.undo.mark_saved();
             return self.install_recovery(recovered);
+        }
+        if pending != PendingDestructiveAction::CloseWindow {
+            self.check_shared_lease(true)?;
         }
         if let Err(err) = self.save_all_documents() {
             let msg = format!(
@@ -2002,6 +2008,13 @@ impl StudioState {
         let Some(StudioModal::UnsavedChangesPrompt { pending }) = self.modal.clone() else {
             return Ok(());
         };
+        #[cfg(not(target_family = "wasm"))]
+        if !matches!(
+            pending,
+            PendingDestructiveAction::CloseWindow | PendingDestructiveAction::RecoverAutosave
+        ) {
+            self.check_shared_lease(true)?;
+        }
         #[cfg(not(target_family = "wasm"))]
         if let PendingDestructiveAction::OpenScene { path } = &pending {
             // Validate the replacement before discarding the project drafts named in this prompt.
@@ -2748,6 +2761,9 @@ impl StudioState {
             .project_root
             .as_ref()
             .map_or_else(|| PathBuf::from(rel), |root| root.join(rel));
+        if self.check_active_lease(Some(&target), true).is_err() {
+            return false;
+        }
         if let Err(err) = self.ensure_map_target_available(&target) {
             self.last_error_banner = Some(err.to_string());
             return false;
@@ -2918,6 +2934,15 @@ impl StudioState {
         Ok(())
     }
 
+    /// Check before staging an edit (including creating a script for a new behavior).
+    /// A rejected drag or keyboard action also needs a visible reason.
+    pub(crate) fn guard_map_edit(&mut self, action: &str) -> Result<(), SceneSdkError> {
+        self.guard_not_playing(action)?;
+        #[cfg(not(target_family = "wasm"))]
+        self.check_active_lease(None, false)?;
+        Ok(())
+    }
+
     /// Converts world-space coordinates to tile grid coordinates `(tx, ty)`.
     pub fn world_to_tile(&self, world_pos: Vec2) -> IVec2 {
         let ts = self.doc.tile_size.max(1) as f32;
@@ -2950,7 +2975,7 @@ impl StudioState {
 
     /// Bind the active visual layer to an atlas relative to the saved scene.
     pub fn set_layer_tileset(&mut self, path: &str) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Set tileset")?;
+        self.guard_map_edit("Set tileset")?;
         let name = self.active_layer.clone();
         self.guard_layer_writable(&name)?;
         // What a person types is tidied first; the spelling itself is the shared check MCP's
@@ -3017,7 +3042,7 @@ impl StudioState {
                 stroke_group,
             );
         }
-        self.guard_not_playing("Paint Tile")?;
+        self.guard_map_edit("Paint Tile")?;
         self.guard_layer_writable(&layer_name)?;
         let Some(layer) = self.doc.layer(&layer_name) else {
             return Err(SceneSdkError::UnknownLayer(layer_name));
@@ -3071,7 +3096,7 @@ impl StudioState {
         tile_id: i32,
         stroke_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Paint Tile")?;
+        self.guard_map_edit("Paint Tile")?;
         self.guard_layer_writable(layer_name)?;
         let existing = self
             .doc
@@ -3122,7 +3147,7 @@ impl StudioState {
     /// Flood-fills from `start_coord` on the active layer with the selected tile, as the shared
     /// `tile.fill` edit ([`engine_scene::flood_fill_cells`]: 4-connected, within a 32 × 32 window).
     pub fn flood_fill_at(&mut self, start_coord: IVec2) -> Result<usize, SceneSdkError> {
-        self.guard_not_playing("Flood Fill")?;
+        self.guard_map_edit("Flood Fill")?;
         let layer_name = self.active_layer.clone();
         self.guard_layer_writable(&layer_name)?;
         let Some(layer) = self.doc.layer(&layer_name) else {
@@ -3182,7 +3207,7 @@ impl StudioState {
         prefab_id: &str,
         world_pos: Vec2,
     ) -> Result<SceneEntityId, SceneSdkError> {
-        self.guard_not_playing("Place Prefab")?;
+        self.guard_map_edit("Place Prefab")?;
         let snapped = self.snap_world_pos(world_pos);
         // The ID the placement takes, read from the map without changing it.
         let id = self.doc.next_placement_id()?;
@@ -3224,7 +3249,7 @@ impl StudioState {
         world_pos: Vec2,
         drag_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Move Entity")?;
+        self.guard_map_edit("Move Entity")?;
         let snapped = self.snap_world_pos(world_pos);
         if !self.secondary_selection.is_empty() && self.selected_entities().contains(&entity_id) {
             let current = extract_xy(&self.resolve_effective_components(entity_id)?);
@@ -3343,6 +3368,8 @@ impl StudioState {
             return Ok(());
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        self.check_active_lease(None, false)?;
         let edit = SceneEdit::Set {
             entity: entity_id,
             component: component_id.to_owned(),
@@ -3385,7 +3412,7 @@ impl StudioState {
     /// undoable entry, as MCP's `transaction_apply` runs it. Returns how many paths it rewrote;
     /// paths it cannot change stay in the Problems list.
     pub fn use_slash_in_asset_paths(&mut self) -> Result<usize, String> {
-        self.guard_not_playing(engine_scene::asset_paths::LABEL)
+        self.guard_map_edit(engine_scene::asset_paths::LABEL)
             .map_err(|e| e.to_string())?;
         let edits = [SceneEdit::UseSlashInAssetPaths {}];
         let transaction = engine_scene::command_bus::SceneTransaction {
@@ -3426,7 +3453,7 @@ impl StudioState {
         field: &str,
         value: Option<Value>,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Edit scene property")?;
+        self.guard_map_edit("Edit scene property")?;
         let edit = match value {
             Some(value) => SceneEdit::SetSceneProperty {
                 field: field.to_owned(),
@@ -3479,7 +3506,7 @@ impl StudioState {
 
     /// Deletes the currently selected entity through `DeleteEntityCommand`.
     pub fn delete_selected_entity(&mut self) -> Result<Option<SceneEntityId>, SceneSdkError> {
-        self.guard_not_playing("Delete Entity")?;
+        self.guard_map_edit("Delete Entity")?;
         let Some(id) = self.selected_entity else {
             return Ok(None);
         };
@@ -3646,7 +3673,7 @@ impl StudioState {
         id: u64,
         cascade: bool,
     ) -> Result<Vec<String>, engine_scene::HistoryRefusal> {
-        self.guard_not_playing("Undo")
+        self.guard_map_edit("Undo")
             .map_err(engine_scene::HistoryRefusal::Failed)?;
         let labels =
             self.undo
@@ -3665,7 +3692,7 @@ impl StudioState {
         id: u64,
         cascade: bool,
     ) -> Result<Vec<String>, engine_scene::HistoryRefusal> {
-        self.guard_not_playing("Redo")
+        self.guard_map_edit("Redo")
             .map_err(engine_scene::HistoryRefusal::Failed)?;
         let labels =
             self.undo
@@ -3814,6 +3841,7 @@ impl StudioState {
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
         // Spelled before the write, with the folders it makes judged as they will resolve.
         let spelled = self.save_as_spelling(path);
+        self.check_active_lease(Some(&spelled), false)?;
         if let Err(err) = self.ensure_map_target_available(&spelled) {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
@@ -3900,6 +3928,17 @@ impl StudioState {
             // map closes it (`install_loaded_scene`).
             self.modal = None;
             return Ok(());
+        }
+        if discard_edits
+            || self
+                .files
+                .project_root
+                .as_ref()
+                .is_some_and(|root| !path.starts_with(root))
+        {
+            self.check_shared_lease(true)?;
+        } else {
+            self.check_active_lease(Some(&spelled), true)?;
         }
         let loaded = match self.known_maps.load(path) {
             Ok(d) => d,
@@ -4092,6 +4131,7 @@ impl StudioState {
     /// was.
     #[cfg(not(target_family = "wasm"))]
     pub fn recover_autosave(&mut self) -> Result<(), SceneSdkError> {
+        self.check_active_lease(None, false)?;
         let recovered = self.read_recovery()?;
         self.install_recovery(recovered)
     }
@@ -5416,7 +5456,7 @@ impl StudioState {
         template: BehaviorTemplateKind,
         reuse_default_path: bool,
     ) -> Result<String, SceneSdkError> {
-        self.guard_not_playing("Attach Behavior")?;
+        self.guard_map_edit("Attach Behavior")?;
         let slug_opt = if reuse_default_path {
             None
         } else {
@@ -5467,7 +5507,7 @@ impl StudioState {
         entity_id: SceneEntityId,
         asset_path: &str,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Attach Existing Behavior")?;
+        self.guard_map_edit("Attach Existing Behavior")?;
         self.set_behavior(entity_id, Some(asset_path))?;
         self.scripts.owner_entity = Some(entity_id);
         self.scripts.active_script = Some(asset_path.to_owned());
@@ -5481,7 +5521,7 @@ impl StudioState {
         &mut self,
         entity_id: SceneEntityId,
     ) -> Result<(), SceneSdkError> {
-        self.guard_not_playing("Remove Behavior")?;
+        self.guard_map_edit("Remove Behavior")?;
         self.set_behavior(entity_id, None)?;
         self.refresh_validation();
         Ok(())
@@ -6317,14 +6357,39 @@ end
     #[cfg(not(target_family = "wasm"))]
     pub fn save_unsaved_drafts(&mut self) -> Result<(), String> {
         self.guard_animator_saves().map_err(|e| e.to_string())?;
-        self.material_drafts.save_unsaved()?;
-        self.sprite_drafts.save_unsaved()?;
+        // Save & Continue saves these drafts before it calls confirm_save_and_continue.
+        // Check the pending action before writing even an unrelated panel's first draft.
+        if let Some(StudioModal::UnsavedChangesPrompt { pending }) = &self.modal {
+            match pending {
+                PendingDestructiveAction::CloseWindow => {
+                    for path in self.dirty_map_paths() {
+                        self.check_tab_lease(&path, false)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                PendingDestructiveAction::RecoverAutosave => {
+                    self.check_active_lease(None, false)
+                        .map_err(|e| e.to_string())?;
+                }
+                _ => self.check_shared_lease(true).map_err(|e| e.to_string())?,
+            }
+        }
         let paths: Vec<_> = self
             .parked_maps
             .iter()
             .filter(|(_, tab)| tab.animator_drafts.is_dirty())
             .map(|(path, _)| path.clone())
             .collect();
+        if self.animator_drafts.is_dirty() {
+            self.check_active_lease(None, false)
+                .map_err(|e| e.to_string())?;
+        }
+        for path in &paths {
+            self.check_tab_lease(path, false)
+                .map_err(|e| e.to_string())?;
+        }
+        self.material_drafts.save_unsaved()?;
+        self.sprite_drafts.save_unsaved()?;
         for path in paths {
             self.with_map_document(&path, Self::apply_map_animators)
                 .map_err(|e| format!("{path}: {e}"))?;
@@ -6631,6 +6696,10 @@ end
             return;
         }
         let rel = self.files.open_tabs[tab_index].canonical_path().to_owned();
+        #[cfg(not(target_family = "wasm"))]
+        if self.check_tab_lease(&rel, true).is_err() {
+            return;
+        }
         if self.is_project_path_dirty(&rel) {
             self.last_error_banner = None;
             self.files.pending_close_dirty_tab = Some(tab_index);
@@ -6740,6 +6809,7 @@ end
     fn save_document(&mut self, tab: &OpenTabKind) -> Result<(), SceneSdkError> {
         match tab {
             OpenTabKind::MapScene { rel_path } => {
+                self.check_tab_lease(rel_path, false)?;
                 if self
                     .parked_maps
                     .get(rel_path)
@@ -6782,12 +6852,6 @@ end
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
         self.guard_animator_saves()?;
         let active = self.current_map_path();
-        for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
-            draft.save().map_err(SceneSdkError::Io)?;
-        }
-        for path in self.prefab_drafts.unsaved() {
-            self.save_prefab_draft(&path)?;
-        }
         let mut dirty_maps = self.dirty_map_paths();
         if !self.scene_path.try_exists().map_err(|e| {
             SceneSdkError::Io(format!(
@@ -6797,6 +6861,15 @@ end
         })? && !dirty_maps.contains(&active)
         {
             dirty_maps.push(active);
+        }
+        for path in &dirty_maps {
+            self.check_tab_lease(path, false)?;
+        }
+        for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
+            draft.save().map_err(SceneSdkError::Io)?;
+        }
+        for path in self.prefab_drafts.unsaved() {
+            self.save_prefab_draft(&path)?;
         }
         let mut required = self.referenced_scripts(&self.doc);
         for path in dirty_maps {
@@ -6820,6 +6893,8 @@ end
         let Some(tab) = self.files.open_tabs.get(tab_index).cloned() else {
             return Ok(());
         };
+        #[cfg(not(target_family = "wasm"))]
+        self.check_tab_lease(tab.canonical_path(), true)?;
         #[cfg(not(target_family = "wasm"))]
         let result = self.save_document(&tab);
         #[cfg(target_family = "wasm")]
@@ -6857,6 +6932,9 @@ end
             }
             #[cfg(not(target_family = "wasm"))]
             Some(OpenTabKind::MapScene { rel_path }) => {
+                if self.check_tab_lease(&rel_path, true).is_err() {
+                    return;
+                }
                 if let Err(err) = self.with_map_document(&rel_path, Self::discard_map_document) {
                     self.last_error_banner = Some(err.to_string());
                     return;
@@ -6940,6 +7018,7 @@ end
         &mut self,
         project_dir: &Path,
     ) -> Result<(), SceneSdkError> {
+        self.check_shared_lease(true)?;
         let scenes_dir = project_dir.join("scenes");
         let behaviors_dir = project_dir.join("behaviors");
         std::fs::create_dir_all(&scenes_dir).map_err(|e| SceneSdkError::Io(e.to_string()))?;
@@ -7061,6 +7140,7 @@ end
                 "Save or discard the current project's edits before opening another project.",
             ));
         }
+        self.check_shared_lease(true)?;
         let loaded = self.known_maps.load(&scene_to_open)?;
         self.clear_project_documents();
         // A new project starts with its own asset catalog. Legacy sample projects list the
@@ -7232,6 +7312,8 @@ end
         if old_norm == new_norm {
             return Ok(new_norm);
         }
+        #[cfg(not(target_family = "wasm"))]
+        self.check_file_lease(Some(&old_norm), Some(&new_norm))?;
         engine_scene::file_ops::rename_or_move(self, &old_norm, &new_norm)?;
         self.last_error_banner = None;
         self.log(
@@ -7278,8 +7360,17 @@ end
 
     /// Moves `rel_path` to recoverable Trash (`studio-project-files.md` §3), preserving undo state!
     pub fn trash_project_file(&mut self, rel_path: &str) -> Result<(), SceneSdkError> {
-        engine_scene::file_ops::trash(self, rel_path)?;
         let norm = rel_path.trim().replace('\\', "/");
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(shared) = self.sharing_status()
+            && engine_mcp::embed::lease_file_impact(self, &shared.map, Some(&norm), None).is_some()
+        {
+            return Err(self.map_change_error(format!(
+                "Cannot trash the shared map `{}`. Stop sharing it first.",
+                shared.map
+            )));
+        }
+        engine_scene::file_ops::trash(self, rel_path)?;
         self.last_error_banner = None;
         self.refresh_validation();
         self.log(
@@ -7291,6 +7382,8 @@ end
 
     /// Undoes the most recent File Explorer operation (`Created`, `RenamedOrMoved`, or `Trashed`).
     pub fn undo_file_operation(&mut self) -> Result<Option<String>, SceneSdkError> {
+        #[cfg(not(target_family = "wasm"))]
+        self.check_file_lease(None, None)?;
         let summary = engine_scene::file_ops::undo(self)?;
         if let Some(summary) = &summary {
             self.log(LogLevel::Info, summary);

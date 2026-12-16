@@ -24,6 +24,11 @@ All notable changes to the engine repository are documented in this file.
 
 - Unapplied animator edits follow their map across tabs and appear in hosted MCP `unsaved_drafts`. Use the owning map's `path` together with `entity` to identify a draft. Rust callers matching `UnsavedDraft::Animator` should bind `path` or use `..`. Pass the map path to `AnimatorDrafts::read_unsaved` or call `StudioState::unsaved_drafts`. Custom Studio lenders can supply `Lender::unsaved_animators`. Saved scene files are unchanged.
 
+### Shared map leases
+
+- Studio Undo History and MCP `session_lease` can acquire, release or explicitly break an optional lease on the shared map. `session_info.lease` is null when unleased. `lease_held` identifies the holder when a write is refused. Breaking a lease adds `session.lease.break` to the descriptive destructive tier under the existing write grant.
+- The local session handshake now uses version 3 for lease heartbeats. Older bridges and hosts cannot attach across versions. Update and restart Studio or the headless host and all `patina-mcp` bridges together. Restarting either side releases that connection's lease. Session records, map files, history entries and standalone editing are unchanged.
+
 ### Export diagnostics
 
 - Studio and MCP `scene_export` share [structured export issues](docs/sprite-import.md#export-issues). Clients checking for `export_error` should handle the specific `code` and use the supplied location fields. Successful plans and receipts are unchanged.
@@ -55,7 +60,7 @@ All notable changes to the engine repository are documented in this file.
 - While Studio hosts, MCP `sound_loop` shares Studio's unsaved edits, undo, redo, recovery and save. On `draft: true` from `read`, pass `path` and `expected_revision` on changes and use `save` to write. Standalone saves and the sidecar format are unchanged. A save checks that the loop still fits the track on disk.
 - Rust hosts constructing `LentMap` supply `loop_drafts` from their own `engine_sprite::project::sound_loop::LoopDrafts`. Handle `UnsavedDraft::SoundLoop` in exhaustive matches.
 
-- Added the shared live session (ADR-0014 Phases 1–2, proven in Linux CI). Several agents can share one map through `patina-mcp --host`, or Studio can share its open map with agents (`--share`, or Share Map with Agents). There is one document and one undo history, with an actor on every entry and undo by entry ID across actors. Revision conflicts name who changed the map and where (`conflict_path`). The person's drag, brush stroke or typing stops at an agent's change. Agents run their file actions through Studio's Files code, and Studio's unsaved material and sprite drafts are shared. `session_info.session` lists who shares the map. MCP-4 is partly implemented: leases, scoped access and approvals remain.
+- Added the shared live session (ADR-0014 Phases 1–2, proven in Linux CI). Several agents can share one map through `patina-mcp --host`, or Studio can share its open map with agents (`--share`, or Share Map with Agents). There is one document and one undo history, with an actor on every entry and undo by entry ID across actors. Revision conflicts name who changed the map and where (`conflict_path`). The person's drag, brush stroke or typing stops at an agent's change. Agents run their file actions through Studio's Files code, and Studio's unsaved material and sprite drafts are shared. `session_info.session` lists who shares the map. MCP-4 is partly implemented. Multi-map leases, scoped access and approvals remain.
 
 ### Runtime
 

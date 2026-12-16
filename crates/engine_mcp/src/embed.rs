@@ -27,6 +27,7 @@ use engine_scene::{
     document::KnownMapFiles, file_ops::ProjectFileHost, project::LockGuard,
 };
 use engine_session::{Endpoint, SessionError};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     path::Path,
@@ -153,6 +154,57 @@ pub struct EmbeddedHost {
 }
 
 impl EmbeddedHost {
+    /// Current map lease as seen by the person, matching session_info.lease.
+    pub fn lease_info(&mut self) -> Value {
+        self.host
+            .session_mut()
+            .map_or(Value::Null, Session::lease_info)
+    }
+
+    /// Dispatch the same lease command as an attached writer, as the person.
+    pub fn lease_command(
+        &mut self,
+        op: &str,
+        lease_id: Option<&str>,
+        dry_run: bool,
+    ) -> Result<Value, Value> {
+        let s = self.host.session_mut().ok_or_else(|| {
+            crate::session::failure(
+                "lease_unavailable",
+                "Sharing stopped",
+                "session",
+                "Start sharing the map.",
+            )
+        })?;
+        let mut args = json!({"op":op,"dry_run":dry_run});
+        if let Some(id) = lease_id {
+            args["lease_id"] = json!(id);
+        }
+        s.lease_command(args)
+    }
+
+    /// Preflight a change to the hosted map. Even its holder must release before replacement.
+    pub fn check_lease(&mut self, replacing: bool) -> Result<(), Value> {
+        if let Some(s) = self.host.session_mut() {
+            s.check_lease(replacing)?;
+        }
+        Ok(())
+    }
+
+    /// Refresh the person's write guard and the revision used for the lease audit.
+    pub fn sync_lease(&mut self, history: &mut UndoStack) {
+        if let Some(s) = self.host.session_mut() {
+            s.sync_lease(history);
+        }
+    }
+
+    /// The live Studio pump renews only the person's own lease.
+    pub fn renew_studio_lease(&mut self) {
+        if let Some(s) = self.host.session_mut() {
+            s.renew_studio_lease();
+        }
+    }
+
     /// Names the GPU the program draws with, for `session_info.host_gpu`. Call it again
     /// whenever the program changes device; until called, `host_gpu` is null.
     pub fn set_host_gpu(&mut self, gpu: HostGpu) {
@@ -271,6 +323,9 @@ impl EmbeddedHost {
             };
             match kind {
                 LenderCall::FileEdit => {
+                    // The session preflights the agent by connection before any file
+                    // changes. The next lend reinstalls the person's guard.
+                    lender.lend().history.set_lease_guard(None);
                     let files: &mut dyn LentFiles = lender;
                     self.hub.handle_with(event, &mut self.host, Some(files));
                     if let Some(moved) = self.host.session_mut().and_then(Session::take_moved) {
@@ -370,6 +425,7 @@ impl EmbeddedHost {
     /// Stops hosting: agents are disconnected (each request still waiting is answered
     /// `session_host_gone`), the endpoint is withdrawn, and the writer lock is handed back.
     pub fn stop(mut self) -> Option<LockGuard> {
+        self.hub.disconnect_all(&mut self.host);
         let writer = self.host.session_mut().and_then(Session::take_writer);
         self.hub.close();
         writer
@@ -396,9 +452,13 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
             // The session names each request's client on the lent history; the program's own
             // edits after the lend are the program's.
             self.lent.history.set_actor(engine_scene::actor::STUDIO);
+            if let Some(s) = self.host.session_mut() {
+                s.sync_lease(self.lent.history);
+            }
         }
     }
     let mut lend = Lend { host, lent };
+    lend.lent.history.set_lease_guard(None);
     lend.swap();
     f(lend.host)
 }
@@ -424,7 +484,69 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
     }
 }
 
-/// Whether `a` and `b` name the same file: the same spelling, or the same file resolved.
+/// Impact of a Files action on the leased map. A move supplies both paths,
+/// Trash just the source and Undo neither. Some(true) changes map identity,
+/// Some(false) rewrites references and None leaves this map alone.
+pub fn lease_file_impact(
+    host: &mut dyn ProjectFileHost,
+    map: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Option<bool> {
+    use engine_scene::project_files::FileUndoRecord;
+    let root = host.files().project_root.clone();
+    let affects = |rel: &str| {
+        let rel = rel.trim().replace('\\', "/");
+        if engine_scene::project_path::validate_rel(&rel).is_err() {
+            // Leave invalid spellings to the normal Files validator.
+            return false;
+        }
+        Path::new(map).starts_with(&rel)
+            || root.as_ref().is_some_and(|root| {
+                let path = root.join(&rel);
+                let scene = root.join(map);
+                same_file(&path, &scene)
+                    || matches!((path.canonicalize(),scene.canonicalize()),
+                (Ok(parent),Ok(file)) if file.starts_with(&parent))
+            })
+    };
+    let Some(from) = from else {
+        return match host.files().file_undo_stack.last()? {
+            FileUndoRecord::RenamedOrMoved {
+                old_rel,
+                new_rel,
+                references,
+                recovery,
+                ..
+            } => {
+                if affects(old_rel) || affects(new_rel) {
+                    Some(true)
+                } else {
+                    (references.iter().any(|r| affects(&r.map))
+                        || recovery.iter().any(|r| affects(&r.file)))
+                    .then_some(false)
+                }
+            }
+            FileUndoRecord::Trashed { entry, .. } => affects(&entry.rel_path).then_some(true),
+            FileUndoRecord::Created { .. } => None,
+        };
+    };
+    if affects(from) || to.is_some_and(affects) {
+        return Some(true);
+    }
+    let to = to?;
+    let old = from.trim().replace('\\', "/");
+    // Include recovery copies and held tabs, before the first disk rewrite.
+    // A failed plan cannot prove the operation disjoint.
+    match engine_scene::file_ops::preview_references(host, &old, to) {
+        Ok(plan) => (plan.maps.iter().any(|r| affects(&r.map))
+            || plan.recovery.iter().any(|r| affects(&r.file)))
+        .then_some(false),
+        Err(_) => Some(false),
+    }
+}
+
+/// Match the same spelling or the same resolved file.
 fn same_file(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
@@ -501,6 +623,95 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    #[test]
+    fn studio_lease_survives_synchronous_agent_work_but_not_an_idle_timeout() {
+        let dir = project();
+        let mut s = Session::lent(
+            dir.path(),
+            Path::new("scenes/a.scene.json"),
+            Permissions {
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let acquire = json!({"op":"acquire","dry_run":false});
+        let mut history = UndoStack::new();
+        let receipts = Arc::default();
+        s.set_lease_time(start);
+        let lease = s.lease_command(acquire).unwrap()["lease"].clone();
+        assert_eq!(lease["holder"], "studio");
+
+        // Same boundaries as Hub::handle_with, Caller::drop and the return
+        // from a lend. The second request alone lasts more than two TTLs.
+        for (begin, end) in [(9, 34), (43, 108)] {
+            s.set_lease_time(at(begin));
+            s.set_connection(Some((1, &receipts)));
+            s.set_lease_time(at(end));
+            if end == 108 {
+                // A late preflight inside a request must also see the lease.
+                let refusal = s.check_lease(false).unwrap_err();
+                assert_eq!(refusal["code"], "lease_held");
+                assert_eq!(refusal["lease_id"], lease["lease_id"]);
+            }
+            s.set_connection(None);
+            s.sync_lease(&mut history);
+            let after = s.lease_info();
+            assert_eq!(after["lease_id"], lease["lease_id"]);
+            assert_eq!(after["mine"], true);
+            assert_eq!(after["expires_in_ms"], 30_000);
+        }
+        let audit = s.take_audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["command"], "session.lease.acquire");
+
+        // A late request cannot revive a lease already lost while idle.
+        s.set_lease_time(at(138));
+        s.set_connection(Some((1, &receipts)));
+        s.check_lease(false).unwrap();
+        s.set_connection(None);
+        s.renew_studio_lease();
+        assert!(s.lease_info().is_null());
+        let audit = s.take_audit();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["command"], "session.lease.expired");
+        assert_eq!(audit[0]["lease_id"], lease["lease_id"]);
+    }
+
+    #[test]
+    fn answering_a_request_in_studio_never_renews_a_bridge_lease() {
+        let dir = project();
+        let mut s = Session::lent(
+            dir.path(),
+            Path::new("scenes/a.scene.json"),
+            Permissions {
+                write: true,
+                execute: true,
+            },
+        )
+        .unwrap();
+        s.adopt_writer(Some(crate::session::take_writer_lock(dir.path()).unwrap()));
+        let start = Instant::now();
+        let receipts = Arc::default();
+        s.set_lease_time(start);
+        s.set_connection(Some((1, &receipts)));
+        s.set_actor("stdio:alice");
+        s.lease_command(json!({"op":"acquire","dry_run":false}))
+            .unwrap();
+        s.set_connection(None);
+        s.set_lease_time(start + Duration::from_secs(9));
+        s.set_connection(Some((1, &receipts)));
+        s.set_lease_time(start + Duration::from_secs(34));
+        s.set_connection(None);
+        assert!(s.lease_info().is_null());
+        let audit = s.take_audit();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[1]["command"], "session.lease.expired");
+        assert_eq!(audit[1]["actor"], "stdio:alice");
     }
 
     /// A panic while the map is lent hands everything back, with the history's actor `studio`.

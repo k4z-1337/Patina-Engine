@@ -375,6 +375,8 @@ struct Retry {
     args: Value,
     result: Value,
 }
+mod lease;
+pub(crate) use lease::Heartbeats;
 mod project_files;
 
 pub struct Session {
@@ -418,6 +420,9 @@ pub struct Session {
     /// The agents connected to the shared session this session serves, in the order they
     /// connected; `None` when it serves one client of its own (`--stdio`).
     present: Option<Vec<Present>>,
+    lease: lease::LeaseState,
+    /// Last move awaiting publication by the shared host.
+    moved: Option<String>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
 }
@@ -443,8 +448,6 @@ enum Disk {
         animators: Vec<UnsavedDraft>,
         /// A save landed during the current lend.
         saved: bool,
-        /// An agent's file action moved the map here (project-relative).
-        moved: Option<String>,
     },
 }
 
@@ -593,7 +596,6 @@ impl Session {
                 lent: false,
                 animators: Vec::new(),
                 saved: false,
-                moved: None,
             },
             None,
             permissions,
@@ -657,6 +659,8 @@ impl Session {
             gesture: 0,
             file_warnings: Vec::new(),
             present: None,
+            lease: Default::default(),
+            moved: None,
             host_gpu: None,
         }
     }
@@ -717,23 +721,22 @@ impl Session {
         &self.opened
     }
 
-    /// An agent renamed or moved the lent map to `relative` through the lending program: this
-    /// session follows it, and the next pump reports it ([`Self::take_moved`]).
+    /// Follow a successful move in either host. Lease acquisition and save
+    /// recheck the identity of the file through its new spelling.
     pub(crate) fn hosted_map_moved(&mut self, relative: &str) {
         self.relative = PathBuf::from(relative);
         self.opened = self.root.join(relative);
-        self.path = self.opened.clone();
-        if let Disk::Lent { moved, .. } = &mut self.disk {
-            *moved = Some(relative.to_owned());
-        }
+        self.path = self
+            .opened
+            .canonicalize()
+            .ok()
+            .filter(|p| p.starts_with(&self.root))
+            .unwrap_or_else(|| self.opened.clone());
+        self.moved = Some(relative.to_owned());
     }
 
-    /// Where the lent map moved since the last ask, project-relative.
     pub(crate) fn take_moved(&mut self) -> Option<String> {
-        match &mut self.disk {
-            Disk::Lent { moved, .. } => moved.take(),
-            Disk::Baseline(_) => None,
-        }
+        self.moved.take()
     }
 
     /// Whether another program holds this session's map ([`Self::lent`]).
@@ -1292,10 +1295,11 @@ impl Session {
             );
         }
         match name {
+            "session_lease" => self.lease_command(args),
             "session_info" => {
                 let _: Empty = arguments(args)?;
                 Ok(
-                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu}),
+                    json!({"scene":self.relative,"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty(),"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu}),
                 )
             }
             "scene_properties" => {
@@ -1578,6 +1582,7 @@ impl Session {
             }
             "undo" | "redo" => {
                 let a: HistoryStep = arguments(args)?;
+                self.check_lease(false)?;
                 self.require_revision(&a.expected_revision)?;
                 let undo = name == "undo";
                 // Without an entry: this actor's newest (ADR-0014 (g)), not another's.
@@ -1631,6 +1636,7 @@ impl Session {
             }
             "scene_save" => {
                 let a: Revision = arguments(args)?;
+                self.check_lease(false)?;
                 self.require_revision(&a.expected_revision)?;
                 self.save()
             }
@@ -1642,6 +1648,7 @@ impl Session {
         let a: Transaction = arguments(args.clone())?;
         if !a.dry_run {
             self.require_writer()?;
+            self.check_lease(false)?;
         }
         if let Some(key) = &a.idempotency_key {
             if key.is_empty() || key.len() > 128 {
@@ -1807,6 +1814,7 @@ impl Session {
         let a: Recover = arguments(args)?;
         if !a.dry_run {
             self.require_writer()?;
+            self.check_lease(false)?;
         }
         self.require_revision(&a.expected_revision)?;
         let copy = engine_scene::document::autosave_path_for(&self.relative)

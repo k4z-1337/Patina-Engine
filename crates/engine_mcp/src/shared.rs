@@ -14,6 +14,7 @@ use crate::{
     Permissions,
     project::Host,
     protocol::{self, Server},
+    session::Heartbeats,
 };
 use engine_scene::ComponentRegistry;
 use engine_session::{
@@ -32,7 +33,12 @@ use std::{
         mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
+
+// Private bridge traffic, like END_OF_INPUT. Neither is a valid JSON request.
+const HEARTBEAT: &[u8] = b"\0patina-session-heartbeat\n";
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The most events waiting for the host: a connection that sends faster than the host answers
 /// waits to send more.
@@ -94,8 +100,11 @@ pub(crate) enum Event {
         control: Stream,
         grant: Permissions,
         credits: Arc<Credits>,
+        receipts: Arc<Heartbeats>,
     },
     Frame(u64, Vec<u8>),
+    /// The reader already recorded the receipt, even if this wake has to wait.
+    Heartbeat,
     /// The client sent its last frame: once everything before is answered, its connection
     /// closes.
     End(u64),
@@ -215,7 +224,7 @@ pub fn host_session(
         });
     }
     let mut hub = hub;
-    while let Some(event) = hub.recv() {
+    while let Some(event) = hub.recv(&mut host) {
         if !hub.handle(event, &mut host) {
             break;
         }
@@ -255,6 +264,7 @@ impl Connections {
     fn register(connections: &Mutex<Self>, id: u64, control: Stream) -> bool {
         let mut c = lock(connections);
         if c.closed {
+            drop(c);
             let _ = control.shutdown(Shutdown::Both);
             return false;
         }
@@ -265,7 +275,9 @@ impl Connections {
     fn close(connections: &Mutex<Self>) {
         let mut c = lock(connections);
         c.closed = true;
-        for control in std::mem::take(&mut c.live).into_values() {
+        let streams = std::mem::take(&mut c.live);
+        drop(c);
+        for control in streams.into_values() {
             let _ = control.shutdown(Shutdown::Both);
         }
     }
@@ -337,8 +349,16 @@ impl Hub {
                 let mut next = 0u64;
                 while let Ok(incoming) = endpoint.accept() {
                     // Connection IDs only name connections inside this process.
-                    next = next.wrapping_add(1);
-                    let (id, to_host) = (next, to_host.clone());
+                    let Some(id) = next.checked_add(1) else {
+                        incoming.refuse(&SessionError::new(
+                            "session_connections_exhausted",
+                            "This host has exhausted its connection IDs",
+                            "Restart the shared host.",
+                        ));
+                        continue;
+                    };
+                    next = id;
+                    let to_host = to_host.clone();
                     let admission = Arc::clone(&admitting);
                     let connections = Arc::clone(&connections);
                     thread::spawn(move || {
@@ -372,9 +392,19 @@ impl Hub {
         Stopper(self.to_host.clone())
     }
 
-    /// Waits for the next event. Never `None` while the hub runs: it holds a sender itself.
-    pub(crate) fn recv(&mut self) -> Option<Event> {
-        self.events.recv().ok()
+    /// Wake an idle command-line host to expire a lease even when no client sends a frame.
+    fn recv(&mut self, host: &mut Host) -> Option<Event> {
+        loop {
+            match self.events.recv_timeout(Duration::from_secs(1)) {
+                Ok(event) => return Some(event),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(session) = host.session_mut() {
+                        session.expire_lease();
+                    }
+                }
+            }
+        }
     }
 
     /// The next event if one is waiting. Finding none re-arms the wake, so the next event to
@@ -401,6 +431,9 @@ impl Hub {
         host: &mut Host,
         files: Option<&mut dyn crate::embed::LentFiles>,
     ) -> bool {
+        if let Some(session) = host.session_mut() {
+            session.expire_lease();
+        }
         let clients = &mut self.clients;
         match event {
             Event::Open {
@@ -409,9 +442,11 @@ impl Hub {
                 control,
                 grant,
                 credits,
+                receipts,
             } => {
                 let (answers, queue) = mpsc::sync_channel::<Option<Value>>(ANSWER_QUEUE);
                 let written = Arc::clone(&credits);
+                let to_host = self.to_host.clone();
                 thread::spawn(move || {
                     let mut writer = writer;
                     for answer in queue {
@@ -428,7 +463,11 @@ impl Hub {
                             break;
                         };
                         if write_line(&mut writer, &answer).is_err() {
-                            break;
+                            // The reader may be idle, with no more frames to prompt a check.
+                            written.close();
+                            let _ = writer.shutdown(Shutdown::Both);
+                            let _ = to_host.send(Event::Closed(id));
+                            return;
                         }
                         written.release();
                     }
@@ -444,6 +483,7 @@ impl Hub {
                         answers,
                         control,
                         credits,
+                        receipts,
                     },
                 );
             }
@@ -466,24 +506,62 @@ impl Hub {
                     return true;
                 };
                 let named = client.server.client().is_some();
-                let response = protocol::respond_with(&mut client.server, host, &frame, files);
+                let response = {
+                    struct Caller<'a>(&'a mut Host);
+                    impl Drop for Caller<'_> {
+                        fn drop(&mut self) {
+                            if let Some(session) = self.0.session_mut() {
+                                session.set_connection(None);
+                            }
+                        }
+                    }
+                    if let Some(session) = host.session_mut() {
+                        session.set_connection(Some((id, &client.receipts)));
+                    }
+                    let caller = Caller(host);
+                    protocol::respond_with(&mut client.server, caller.0, &frame, files)
+                };
+                // Studio follows a move between lends in pump_with. The headless
+                // host must also publish its new scene before returning success.
+                if let Some(session) = host.session_mut()
+                    && !session.is_lent()
+                    && let Some(scene) = session.take_moved()
+                {
+                    *lock(&self.admission.scene) = scene;
+                }
                 if !named {
                     unique_name(clients, id);
                 }
                 if let Some(response) = response {
-                    answer(clients, id, Some(response));
+                    answer(clients, host, id, response);
                 } else if let Some(client) = clients.get(&id) {
                     // A notification: nothing will be written for it.
                     client.credits.release();
                 }
             }
-            Event::End(id) => answer(clients, id, None),
-            Event::Closed(id) => {
-                clients.remove(&id);
+            Event::Heartbeat => {} // The expiry check above consumed the updated deadline.
+            Event::End(id) => {
+                // Retire the connection immediately. Its writer drains earlier answers in
+                // order before closing, including on Windows where disconnect discards them.
+                disconnect(clients, host, id, true);
             }
-            Event::Stop => return false,
+            Event::Closed(id) => {
+                disconnect(clients, host, id, false);
+            }
+            Event::Stop => {
+                self.disconnect_all(host);
+                return false;
+            }
         }
         true
+    }
+
+    pub(crate) fn disconnect_all(&mut self, host: &mut Host) {
+        if let Some(session) = host.session_mut() {
+            for &id in self.clients.keys() {
+                session.lease_disconnect(id);
+            }
+        }
     }
 
     /// Stops serving: no new client is accepted, the accepting thread ends, and every
@@ -508,22 +586,33 @@ impl Drop for Hub {
     }
 }
 
-/// Queues `answer` for client `id` (`None`: close once the answers before it are written). The
-/// queue cannot fill: a client has at most [`IN_FLIGHT`] frames unanswered. Were it full, the
+/// Queues `answer` for client `id`. A client has at most [`IN_FLIGHT`] frames unanswered, so
+/// its queue should never fill. Were it full, the
 /// owner would rather disconnect the client than wait on it.
-fn answer(clients: &mut BTreeMap<u64, Client>, id: u64, answer: Option<Value>) {
-    let Some(client) = clients.get_mut(&id) else {
+fn answer(clients: &mut BTreeMap<u64, Client>, host: &mut Host, id: u64, answer: Value) {
+    let Some(client) = clients.get(&id) else {
         return;
     };
-    match client.answers.try_send(answer) {
+    match client.answers.try_send(Some(answer)) {
         Ok(()) => {}
         Err(mpsc::TrySendError::Full(_)) => {
             eprintln!("patina-mcp: a client's answer queue is full; disconnecting it");
-            let _ = client.control.shutdown(Shutdown::Both);
-            clients.remove(&id);
+            disconnect(clients, host, id, false);
         }
         Err(mpsc::TrySendError::Disconnected(_)) => {
-            clients.remove(&id);
+            disconnect(clients, host, id, false);
+        }
+    }
+}
+
+fn disconnect(clients: &mut BTreeMap<u64, Client>, host: &mut Host, id: u64, drain: bool) {
+    if let Some(client) = clients.remove(&id) {
+        if let Some(session) = host.session_mut() {
+            session.lease_disconnect(id);
+        }
+        if !drain || client.answers.try_send(None).is_err() {
+            client.credits.close();
+            let _ = client.control.shutdown(Shutdown::Both);
         }
     }
 }
@@ -573,6 +662,7 @@ struct Client {
     answers: mpsc::SyncSender<Option<Value>>,
     control: Stream,
     credits: Arc<Credits>,
+    receipts: Arc<Heartbeats>,
 }
 
 /// Welcomes one client after checking its hello, then hands its frames to the host until it
@@ -605,12 +695,14 @@ fn connection(
     // However the connection ends, the hub no longer needs to end it.
     let _registered = Registered(connections, id);
     let credits = Arc::new(Credits::default());
+    let receipts = Arc::new(Heartbeats::default());
     let open = Event::Open {
         id,
         writer,
         control,
         grant,
         credits: Arc::clone(&credits),
+        receipts: Arc::clone(&receipts),
     };
     if tx.send(open).is_err() {
         return;
@@ -621,6 +713,9 @@ fn connection(
     while let Ok(true) = protocol::read_frame(&mut reader, &mut frame) {
         let event = if frame == END_OF_INPUT {
             Event::End(id)
+        } else if frame == HEARTBEAT {
+            receipts.receive();
+            Event::Heartbeat
         } else {
             // Waits while this client has its share of frames unanswered.
             if !credits.acquire() {
@@ -687,15 +782,70 @@ pub fn attach(
 /// Reading the client's input or writing its output failed.
 pub fn bridge(
     stream: Stream,
-    mut input: impl BufRead,
+    input: impl BufRead,
     output: impl Write + Send + 'static,
 ) -> Result<(), Box<dyn Error>> {
-    let output = Arc::new(Mutex::new(output));
+    bridge_with_interval(stream, input, output, HEARTBEAT_INTERVAL)
+}
+
+// Only this thread writes to the host. A busy client cannot starve the heartbeat,
+// and a slow write never queues a backlog of missed beats.
+fn send_frames(
+    to_host: &mut impl Write,
+    frames: mpsc::Receiver<Vec<u8>>,
+    interval: Duration,
+) -> io::Result<()> {
+    let mut last = Instant::now();
+    loop {
+        match frames.recv_timeout(interval.saturating_sub(last.elapsed())) {
+            Ok(frame) => {
+                to_host.write_all(&frame)?;
+                if frame == END_OF_INPUT {
+                    return Ok(());
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("bridge input stopped"));
+            }
+        }
+        if last.elapsed() >= interval {
+            to_host.write_all(HEARTBEAT)?;
+            last = Instant::now();
+        }
+    }
+}
+
+fn bridge_with_interval(
+    stream: Stream,
+    mut input: impl BufRead,
+    mut output: impl Write + Send + 'static,
+    interval: Duration,
+) -> Result<(), Box<dyn Error>> {
     let waiting = Arc::new(Mutex::new(Waiting::default()));
-    let mut to_host = stream.try_clone()?;
+    let mut sending = stream.try_clone()?;
+    let control = stream.try_clone()?;
+    let (to_host, frames) = mpsc::sync_channel(1);
+    let sender = thread::spawn(move || {
+        if send_frames(&mut sending, frames, interval).is_err() {
+            let _ = sending.shutdown(Shutdown::Both);
+        }
+    });
+    // The relay and local refusals share one output writer. No state lock is
+    // held over a possibly blocking pipe write in either direction.
+    let (answers, replies) = mpsc::sync_channel::<Vec<u8>>(1);
+    let writer = thread::spawn(move || {
+        for bytes in replies {
+            if let Err(error) = output.write_all(&bytes).and_then(|()| output.flush()) {
+                let _ = control.shutdown(Shutdown::Both);
+                return Err(error);
+            }
+        }
+        Ok(())
+    });
     let from_host = {
-        let (output, waiting) = (Arc::clone(&output), Arc::clone(&waiting));
-        thread::spawn(move || relay_answers(stream, &output, &waiting))
+        let (answers, waiting) = (answers.clone(), Arc::clone(&waiting));
+        thread::spawn(move || relay_answers(stream, &answers, &waiting))
     };
     let mut frame = Vec::new();
     while protocol::read_frame(&mut input, &mut frame)? {
@@ -703,10 +853,10 @@ pub fn bridge(
         if frame.last() != Some(&b'\n') {
             frame.push(b'\n');
         }
-        if frame == END_OF_INPUT {
+        if frame == END_OF_INPUT || frame == HEARTBEAT {
             // Not JSON, so answered here as the host would answer it, never passed on.
-            write_line(
-                &mut *lock(&output),
+            local_answer(
+                &answers,
                 &protocol::error(&Value::Null, -32700, "Parse error"),
             )?;
             continue;
@@ -724,9 +874,9 @@ pub fn bridge(
         };
         if gone {
             if let Some(id) = &id {
-                write_line(&mut *lock(&output), &host_gone(id))?;
+                local_answer(&answers, &host_gone(id))?;
             }
-        } else if to_host.write_all(&frame).is_err() {
+        } else if to_host.send(std::mem::take(&mut frame)).is_err() {
             let mut w = lock(&waiting);
             w.gone = true;
             // Answered here only if the relay has not answered it already.
@@ -734,17 +884,29 @@ pub fn bridge(
                 && w.ids.remove(key)
             {
                 drop(w);
-                write_line(&mut *lock(&output), &host_gone(id))?;
+                local_answer(&answers, &host_gone(id))?;
             }
         }
     }
     // The client is done. A Windows pipe has no half-close for the host to read as the end, so
     // the bridge says so: the host answers everything before, then closes the connection, and
     // the relay ends with the last answer.
-    let _ = to_host.write_all(END_OF_INPUT);
+    let _ = to_host.send(END_OF_INPUT.to_vec());
+    let _ = sender.join();
     let _ = from_host.join();
-    let _ = to_host.shutdown(Shutdown::Both);
+    drop(answers);
+    writer
+        .join()
+        .map_err(|_| io::Error::other("bridge output stopped"))??;
     Ok(())
+}
+
+fn local_answer(answers: &mpsc::SyncSender<Vec<u8>>, value: &Value) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    write_line(&mut bytes, value)?;
+    answers
+        .send(bytes)
+        .map_err(|_| io::Error::other("bridge output closed"))
 }
 
 #[derive(Default)]
@@ -770,7 +932,7 @@ fn answered_id(frame: &[u8]) -> Option<Value> {
     .then(|| id.clone())
 }
 
-fn relay_answers(stream: Stream, output: &Mutex<impl Write>, waiting: &Mutex<Waiting>) {
+fn relay_answers(stream: Stream, answers: &mpsc::SyncSender<Vec<u8>>, waiting: &Mutex<Waiting>) {
     let mut reader = BufReader::new(stream);
     let mut frame = Vec::new();
     // The host's answers are not capped as requests are: a large script or entity is answered
@@ -787,8 +949,7 @@ fn relay_answers(stream: Stream, output: &Mutex<impl Write>, waiting: &Mutex<Wai
         {
             lock(waiting).ids.remove(&id.to_string());
         }
-        let mut out = lock(output);
-        if out.write_all(&frame).and_then(|()| out.flush()).is_err() {
+        if answers.send(std::mem::take(&mut frame)).is_err() {
             lock(waiting).gone = true;
             return;
         }
@@ -799,10 +960,9 @@ fn relay_answers(stream: Stream, output: &Mutex<impl Write>, waiting: &Mutex<Wai
         w.gone = true;
         std::mem::take(&mut w.ids)
     };
-    let mut out = lock(output);
     for id in ids {
         if let Ok(id) = serde_json::from_str::<Value>(&id) {
-            let _ = write_line(&mut *out, &host_gone(&id));
+            let _ = local_answer(answers, &host_gone(&id));
         }
     }
 }
@@ -821,10 +981,7 @@ fn host_gone(id: &Value) -> Value {
 mod tests {
     use super::*;
     use engine_session::Request;
-    use std::{
-        sync::atomic::AtomicU32,
-        time::{Duration, Instant},
-    };
+    use std::sync::atomic::AtomicU32;
 
     /// A hub on a fresh session folder for a project root, counting its wakes.
     fn hub(sessions: &Path, root: &Path) -> (Hub, Arc<AtomicU32>) {
@@ -852,6 +1009,271 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn lease_host(root: &Path) -> Host {
+        std::fs::create_dir(root.join("scenes")).unwrap();
+        let map = Path::new("scenes/a.scene.json");
+        let doc = engine_scene::SceneDocument::new_template("A", 32);
+        std::fs::write(root.join(map), doc.to_json_pretty().unwrap()).unwrap();
+        let grant = Permissions {
+            write: true,
+            execute: false,
+        };
+        Host::open(
+            root,
+            Some(map),
+            None,
+            grant,
+            ComponentRegistry::with_engine_defaults(),
+        )
+        .unwrap()
+    }
+
+    fn next_event(hub: &Hub) -> Event {
+        hub.events
+            .recv_timeout(Duration::from_secs(3))
+            .expect("owner was not notified")
+    }
+
+    #[test]
+    fn lease_idle_bridge_beats_are_private_and_stop_before_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let (stream, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        let (input, mut client) = std::io::pipe().unwrap();
+        let (mut replies, output) = std::io::pipe().unwrap();
+        let bridge = thread::spawn(move || {
+            bridge_with_interval(
+                stream,
+                BufReader::new(input),
+                output,
+                Duration::from_millis(50),
+            )
+            .unwrap();
+        });
+        hub.handle(next_event(&hub), &mut host);
+        let beat = next_event(&hub);
+        assert!(matches!(beat, Event::Heartbeat));
+        assert_eq!(hub.clients.len(), 1);
+        hub.handle(beat, &mut host);
+        // Neither private frame can be injected by the stdio caller.
+        client.write_all(HEARTBEAT).unwrap();
+        client.write_all(END_OF_INPUT).unwrap();
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
+            .unwrap();
+        drop(client);
+        let mut requests = 0;
+        loop {
+            let event = next_event(&hub);
+            let end = matches!(event, Event::End(_));
+            if matches!(event, Event::Frame(..)) {
+                requests += 1;
+            }
+            hub.handle(event, &mut host);
+            if end {
+                break;
+            }
+        }
+        assert_eq!(requests, 1);
+        assert!(matches!(next_event(&hub), Event::Closed(_)));
+        until("bridge exit", || bridge.is_finished());
+        bridge.join().unwrap();
+        let mut bytes = String::new();
+        replies.read_to_string(&mut bytes).unwrap();
+        let answers: Vec<Value> = bytes
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(answers.len(), 3);
+        assert_eq!(answers[0]["error"]["code"], -32700);
+        assert_eq!(answers[1]["error"]["code"], -32700);
+        assert_eq!(answers[2]["id"], 7);
+        hub.close();
+    }
+
+    fn acquire_on_stream(sessions: &Path, root: &Path) -> Stream {
+        let request = Request {
+            write: true,
+            ..Request::default()
+        };
+        let (mut stream, _) = engine_session::attach_in(sessions, root, &request)
+            .unwrap()
+            .unwrap();
+        let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"alice","version":"1"}}});
+        write_line(&mut stream, &init).unwrap();
+        write_line(
+            &mut stream,
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        )
+        .unwrap();
+        write_line(
+            &mut stream,
+            &json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}}),
+        )
+        .unwrap();
+        stream
+    }
+
+    #[test]
+    fn lease_reader_renews_through_host_backlog_then_expires_in_studio_and_audit() {
+        use engine_scene::{PrefabRegistry, RecoverMapCommand, SceneDocument, UndoStack};
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        host.session_mut().unwrap().set_lease_time(start);
+        let mut stream = acquire_on_stream(&sessions, &root);
+        for _ in 0..4 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let session = host.session_mut().unwrap();
+        let lease = session.lease_info();
+        assert_eq!(lease["holder"], "stdio:alice");
+        assert_eq!(lease["expires_in_ms"], 30_000);
+        let mut history = UndoStack::new();
+        session.sync_lease(&mut history);
+        let mut doc = SceneDocument::new_template("A", 32);
+        let mut commit = || {
+            history.execute(
+                &mut doc,
+                &ComponentRegistry::with_engine_defaults(),
+                &PrefabRegistry::new(),
+                RecoverMapCommand::new(SceneDocument::new_template("B", 32)),
+            )
+        };
+
+        // Leave even the ping in front of the heartbeats unanswered until the
+        // owner returns. Wait for receipt on the real local transport at each tick.
+        write_line(
+            &mut stream,
+            &json!({"jsonrpc":"2.0","id":8,"method":"ping"}),
+        )
+        .unwrap();
+        let ping = next_event(&hub);
+        assert!(matches!(ping, Event::Frame(..)));
+        let mut queued = Vec::new();
+        for t in [20, 40, 60] {
+            session.set_lease_time(at(t));
+            stream.write_all(HEARTBEAT).unwrap();
+            let beat = next_event(&hub);
+            assert!(matches!(beat, Event::Heartbeat));
+            queued.push(beat);
+        }
+        session.set_lease_time(at(80));
+        assert!(commit().unwrap_err().to_string().contains("stdio:alice"));
+        hub.handle(ping, &mut host);
+        for event in queued {
+            hub.handle(event, &mut host);
+        }
+        let session = host.session_mut().unwrap();
+        let renewed = session.lease_info();
+        assert_eq!(renewed["lease_id"], lease["lease_id"]);
+        assert_eq!(renewed["expires_in_ms"], 10_000);
+        session.set_lease_time(at(90) - Duration::from_nanos(1));
+        assert!(commit().is_err());
+        assert_eq!(session.lease_info()["expires_in_ms"], 1);
+        session.set_lease_time(at(90));
+        // No new lend or owner-side expiry yet. The guard itself must let go.
+        commit().unwrap();
+        assert_eq!(doc.name, "B");
+        stream.write_all(HEARTBEAT).unwrap();
+        hub.handle(next_event(&hub), &mut host);
+        let session = host.session_mut().unwrap();
+        let audit = session.take_audit();
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert_eq!(audit[0]["command"], "session.lease.acquire");
+        assert_eq!(audit[1]["command"], "session.lease.expired");
+        assert_eq!(audit[1]["actor"], "stdio:alice");
+        assert_eq!(audit[1]["lease_id"], lease["lease_id"]);
+        assert_eq!(audit[1]["path"], lease["path"]);
+        assert!(session.lease_info().is_null());
+        assert!(session.take_audit().is_empty());
+        hub.close();
+    }
+
+    #[test]
+    fn lease_connection_ends_before_orderly_reply_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let mut stream = acquire_on_stream(&sessions, &root);
+        stream.write_all(END_OF_INPUT).unwrap();
+        for _ in 0..4 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let lease = host.session_mut().unwrap().lease_info();
+        assert_eq!(lease["holder"], "stdio:alice");
+        assert_eq!(lease["mine"], false, "dispatch restored caller identity");
+        hub.handle(next_event(&hub), &mut host);
+        assert!(
+            hub.clients.is_empty(),
+            "End must retire the connection at once"
+        );
+        assert!(host.session_mut().unwrap().lease_info().is_null());
+        let mut lines = BufReader::new(stream).lines();
+        for id in [0, 7] {
+            let answer: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(answer["id"], id);
+        }
+        hub.close();
+    }
+
+    #[test]
+    fn lease_broken_writer_notifies_owner_while_the_reader_is_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let request = Request {
+            write: true,
+            ..Request::default()
+        };
+        let (mut client, _) = engine_session::attach_in(&sessions, &root, &request)
+            .unwrap()
+            .unwrap();
+        let mut open = next_event(&hub);
+        let Event::Open { writer, id, .. } = &mut open else {
+            panic!("expected Open")
+        };
+        let id = *id;
+        // A separate, closed answer stream leaves the real request reader blocked on
+        // the next frame even on Windows, where shutting down one end closes both.
+        let other = dir.path().join("other");
+        let (sink, _) = self::hub(&other, &root);
+        let (broken, _) = engine_session::attach_in(&other, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        broken.shutdown(Shutdown::Write).unwrap();
+        *writer = broken;
+        hub.handle(open, &mut host);
+        host.set_actor("alice");
+        let session = host.session_mut().unwrap();
+        session.set_connection(Some((id, &hub.clients[&id].receipts)));
+        session
+            .lease_command(json!({"op":"acquire","dry_run":false}))
+            .unwrap();
+        session.set_connection(None);
+        assert!(!session.lease_info().is_null());
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n")
+            .unwrap();
+        hub.handle(next_event(&hub), &mut host);
+        hub.handle(next_event(&hub), &mut host);
+        assert!(hub.clients.is_empty(), "failed writer kept its connection");
+        assert!(host.session_mut().unwrap().lease_info().is_null());
+        hub.close();
+        sink.close();
     }
 
     /// A burst of frames wakes the owner once, not once a frame; they arrive in the order the

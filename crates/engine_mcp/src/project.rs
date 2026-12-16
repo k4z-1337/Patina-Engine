@@ -281,6 +281,15 @@ impl Host {
     /// its map from disk (its edits were saved first), and an upgrade-only workspace opens the
     /// map the upgraded manifest names.
     fn upgrade(&mut self, args: Value) -> ToolResult {
+        if self.writable()
+            && matches!(
+                args.get("operation").and_then(Value::as_str),
+                Some("apply" | "restore")
+            )
+            && let Some(s) = self.session_mut()
+        {
+            s.check_lease(true)?;
+        }
         // Applying or restoring an upgrade ends the session and reopens the map from disk,
         // which would take the map from under the program lending it. Reading the plan, the
         // report or the history changes nothing and stays open.

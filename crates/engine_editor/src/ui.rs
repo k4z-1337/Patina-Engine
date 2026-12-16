@@ -3643,10 +3643,10 @@ fn draw_sharing_row(ui: &mut Ui, studio: &mut StudioState) {
     ui.horizontal_wrapped(|ui| {
         match &sharing {
             Some(s) => {
-                let mut agents: Vec<String> = studio
-                    .undo
+                let history = studio.shared_history();
+                let mut agents: Vec<String> = history
                     .entries()
-                    .chain(studio.undo.redo_entries())
+                    .chain(history.redo_entries())
                     .filter_map(|e| e.actor.map(str::to_owned))
                     .filter(|a| a != engine_scene::actor::STUDIO)
                     .collect();
@@ -3678,6 +3678,36 @@ fn draw_sharing_row(ui: &mut Ui, studio: &mut StudioState) {
             studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
         }
     });
+    if sharing.is_some() && studio.sharing_status().is_some() {
+        let lease = studio.lease_info();
+        let id = lease["lease_id"].as_str();
+        // Tie the click to the observed lease. A replacement between press and release
+        // must never turn a release into a break or break the next holder's lease.
+        ui.push_id(("session_lease", id), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (op, label) = if let Some(id) = id {
+                    let holder = lease["holder"].as_str().unwrap_or_default();
+                    let seconds = lease["expires_in_ms"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .div_ceil(1000);
+                    ui.small(format!("Lease #{id} · {holder} · {seconds}s remaining"));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_secs(1));
+                    if lease["mine"] == true {
+                        ("release", "Release lease")
+                    } else {
+                        ("break", "Break lease")
+                    }
+                } else {
+                    ("acquire", "Acquire lease")
+                };
+                if ui.small_button(label).clicked() {
+                    let _ = studio.lease_command(op, id, false);
+                }
+            });
+        });
+    }
     ui.separator();
 }
 
@@ -11082,6 +11112,14 @@ mod map_history_panel_tests {
             "{nodes:?}"
         );
         assert!(has(&nodes, &|l| l.ends_with("(studio)")), "{nodes:?}");
+
+        let revision = studio.undo.revision();
+        let nodes = click(&ctx, &mut studio, &mut time, "Acquire lease", 0);
+        assert_eq!(studio.lease_info()["mine"], true);
+        assert!(has(&nodes, &|l| l.contains("· studio ·")), "{nodes:?}");
+        click(&ctx, &mut studio, &mut time, "Release lease", 0);
+        assert!(studio.lease_info().is_null());
+        assert_eq!(studio.undo.revision(), revision);
 
         let nodes = click(&ctx, &mut studio, &mut time, "Stop sharing", 0);
         assert_eq!(studio.sharing_status(), None);

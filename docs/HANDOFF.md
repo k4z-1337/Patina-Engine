@@ -10213,6 +10213,50 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
         - `engine_render` Clippy passes with `profiling,materials,mesh3d` on both toolchains, and on wasm32 with `profiling`.
         - The four profiled frame-budget examples pass Clippy with CI's features on both toolchains.
 
+313. **Shared sessions: one optional lease per saved hosted map** (Codex's `codex-hosted-map-lease`, ADR-0014 Phase 3 lease exception, hub #3268; merged after review). A writer can reserve the one saved map shared by Studio or `patina-mcp --host` with Acquire lease in Undo History or `session_lease`. Release and an explicit, destructive, audited break take the observed decimal `lease_id`. Disconnect or 30 seconds without a heartbeat frees the map. The local session handshake is now version 3, so older bridges and hosts are refused plainly.
+    - **Codex's branch log, as recorded on the branch:**
+        - Started the ADR-0014 Phase 3 exception for Scenario B on the one saved map already shared. The first tests cover bridge death, reply drain and contention, plus active and parked Studio edits. The tests precede implementation. No multi-map switching, scopes, approvals or persistent format changes in this slice.
+        - The original host failed the new Scenario B and Studio calls with unknown tool. Ordered EOF kept a client registered and a failed reply writer left an idle reader connected. The shared host now owns the optional lease and its audit. Studio and the bridge renew it every ten seconds. A known disconnect frees it immediately, with a 30-second expiry for missing heartbeats. The guard covers map commits and history, recovery and saves, affected Files actions, replacement and upgrade, including Studio's parked tab. The current holder can explicitly release. A writer can explicitly break the observed lease without taking ownership. See [ADR-0014](adr/0014-shared-live-session-and-one-undo-history.md#b-leases).
+        - The first checkpoint passed 472 Linux MCP tests including Scenario B, the registry acceptance test and the unchanged schema ceiling, plus 365 Studio and scene tests with four existing ignores. Strict Clippy, formatting and diff checks passed. An idle real bridge renewed its lease. No hosted OS results claimed. MCP document-open remains next for multi-map work.
+        - Follow-up. After release and rename, a headless host used the old map path when checking a fresh lease. Both hosts now track the new canonical key and relative spelling. The regression attaches a second bridge at the new path and verifies that Undo File Action cannot move it back during a lease. The writer and execute `tools/list` response measured 32,552 bytes. Longer descriptions remain in `docs_search`.
+        - Wasmtime passed 64 Studio and scene library tests on `wasm32-wasip1`. Windows MSVC cross-Clippy passed for engine_session and engine_scene with project files. Full Windows editor and MCP checks remain open. This Linux host lacks the Windows C headers for ring and aws-lc-sys. No Windows or macOS runtime checks here.
+        - Final Linux verification passed 473 MCP tests and 365 editor and scene tests with the same four existing ignores. All 11 distribution checks, formatting, strict all-target Clippy on the three affected crates and diff checks passed.
+        - Merge review reopened the lease branch for A–F. Recheck reader receipt time across a blocked host, expiry audit and Studio's deadline, mixed bridge versions, stale IDs after a host restart, shared-map Trash and the Linux-specific half-close test. Investigate the reported parallel Studio test crash separately.
+        - Merge-review fixes. The bridge reader now records every timely heartbeat against its own deadline before queueing a wake. Studio checks that live deadline even between lends. A clock-controlled host test queues a request and three heartbeats, blocks a Studio edit through the last nanosecond, allows it at expiry and checks the single expired audit entry. The local handshake is now v3. Update both sides together. Lease IDs use a process-wide sequence seeded from the OS random source. Rehosting the same map under the same actor refuses stale release and break. Studio and MCP explain that sharing must stop before Trash, including for a clean parked map. Only Linux runs the peer half-close test. The injected writer failure remains cross-platform.
+        - Linux verification passed 477 MCP tests including Scenario B and registry acceptance, 12 session tests and 365 serial editor and scene tests with four existing ignores. With write and execute grants, the 56-tool response was 32,552 bytes. Strict native Clippy passed on 1.98.1 and 1.100.1, along with formatting, the tooling boundary, 11 distribution tests and wasm32 Clippy for editor, scene and script. Wasmtime passed 64 editor and scene library tests.
+        - Open crash. The editor library at 16 test threads hit SIGSEGV once in 20 runs (run 9). The same binary running only `viewport_gpu::` hit it once in 12 parallel runs and three times in 12 with `WGPU_BACKEND=vulkan`. All five device tests were unfinished in the default viewport failure. All 12 serial viewport runs and 12 parallel runs with surfaceless software GL passed. This reproduces the crash without the Place browser or network panel tests. Its cause is unknown.
+        - Further review found that a synchronous agent request could block the person's own heartbeat in Studio. Reproduce the missed renewal with the host clock before changing the dispatch boundary.
+        - The new fake-clock regression lost Studio's lease at second 34 on the previous head. The host now checks idle expiry before entering each request. While Studio is answering, its synchronous work renews only the person's existing lease, including on return. Both the 25-second and 65-second requests preserve the same ID. A request arriving at the idle deadline cannot revive the lease. A bridge without heartbeats still expires during a request. All 479 Linux MCP tests, strict MCP Clippy on both toolchains, formatting, tooling boundary and 11 distribution checks passed. The full-grant tool list remains 32,552 bytes.
+    - **Merge review (Claude, hub #3281, #3297, #3302).**
+        - #3281 found six defects in `bc9e2a6`. Each is verified fixed at `259fed5`:
+            - (A) The SHUT_RD test is Linux-only, with its reason. The injected-writer test still runs on macOS and Windows.
+            - (B, C) A timely heartbeat counts against its own connection's deadline before the host is free. Fake-clock tests drive expiry through the host, the `expired` audit entry and Studio's guard deadline.
+            - (D) The handshake is version 3. v1 and v2 peers are refused before the challenge, and a v3 bridge reports a v2 host's refusal without falling back.
+            - (E) Lease IDs come from a process-wide u64 sequence seeded from the OS random source. Across restarts, uniqueness is probabilistic.
+            - (F) The permanent shared-map Trash refusal comes before the lease check on both hosts.
+        - #3297 found one residual of B. A long synchronous agent request on Studio's thread could expire the person's own lease. `6bc5de7` fixes it: while Studio is answering, only Studio's existing lease is kept alive, and the expiry check still runs on entry. A fake-clock regression lost the lease at second 34 on `259fed5` and keeps it now.
+        - Remaining review nits, not blocking:
+            - Heartbeat wakes share the bounded event queue, so a reader blocked on a full queue or on credits stops stamping beats.
+            - The overflow branch at `u64::MAX` has no test.
+            - No test covers an old lease ID after Studio stops and restarts sharing.
+            - An OS random-source failure reuses `lease_unavailable`.
+            - On a headless host, the `file_is_shared_map` hint says to ask the person.
+            - One lease unit test's name overclaims.
+            - ADR-0014 does not record the mixed-build refusal in Phase 3's own text.
+            - The v2-refusal client test uses synthesized bytes.
+    - **Parallel SIGSEGV in the editor library tests.** Cause unknown, not hidden.
+        - Codex's runs: SIGSEGV in 4 of 24 parallel `viewport_gpu::` runs on the branch, and 0 of 36 on `48180c7`, at unmatched load.
+        - A main-based editor library binary built on Homebase from this checkout, which has never checked out the branch, hit SIGSEGV in 2 of 8 parallel full-library runs on December 16.
+        - On the merged tree, at 16 threads: 0 of 12 default runs and 2 of 12 Vulkan runs hit SIGSEGV.
+        - The crash therefore predates the branch and is not attributed to it. Serial runs have not failed.
+    - Gates on the merged tree:
+        - Format check passes.
+        - `engine_mcp`, all targets including Scenario B and registry acceptance: 482 tests.
+        - `engine_editor`, `engine_scene`, `engine_script` and `engine_session` libraries and tests: 520, with 4 existing ignores.
+        - Workspace Clippy with `net,debug,steam` passes on 1.98.1 and 1.100.1. wasm32 Clippy passes for editor, scene and script.
+        - The tooling boundary and distribution (11) checks pass.
+        - `tools/list` with write and execute grants: 56 tools in 32,552 bytes, under the 32,768 budget.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
