@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {basename,resolve} from 'node:path';
 import {openGame} from '../browser_verify/game.mjs';
+import {budgetSummary,checkBudget} from './browser_report.mjs';
 const [bundle,backend]=process.argv.slice(2);
 const name=basename(resolve(bundle));
 let summary='no report';
@@ -26,15 +27,10 @@ try{
     assert.ok(line,'No completed frame budget capture: '+logs.slice(-3).join('\n'));
     const r=JSON.parse(line.slice(line.indexOf('PATINA_FRAME_BUDGET ')+'PATINA_FRAME_BUDGET '.length));
     r.browser={version:browser.version(),adapter:await adapter()};
-    summary=JSON.stringify({adapter:r.browser.adapter,frame:r.cpu.frame,gpu_frame_ns:r.gpu_frame_ns,gpu_window:r.gpu_window,breaches:r.cpu.breaches});
+    summary=JSON.stringify(budgetSummary(r,name,backend));
     const dir=process.env.PATINA_BROWSER_ARTIFACTS||'target/performance-proof';
     await mkdir(dir,{recursive:true});await writeFile(resolve(dir,name+'-'+backend+'.json'),JSON.stringify(r,null,2)+'\n');
-    assert.equal(r.scene,name);assert.equal(r.cpu.profile,'browser-'+backend);assert.ok(r.frame.draw_calls>0);
-    if (r.gpu_timestamp_available) assert.ok(r.gpu_frame_ns>0, "GPU timestamp never completed");
-    // A sparse window would turn the p95 into the maximum of a few samples, or let two fast samples pass.
-    if (r.gpu_window) assert.ok(r.gpu_window.samples>=10,'too few completed GPU samples: '+JSON.stringify(r.gpu_window));
-    if (r.gpu_window) assert.ok(r.gpu_window.p95_us<=r.gpu_window.limit_us,JSON.stringify(r.gpu_window));
-    if (backend==="webgl2") assert.equal(r.gpu_frame_ns,null);
-    assert.deepEqual(r.cpu.breaches,[]);console.log(JSON.stringify({scene:name,backend,frame:r.cpu.frame,adapter:r.browser.adapter}));
+    checkBudget(r,name,backend);
+    console.log(summary);
 }catch(error){annotate(error);throw error;}
 finally{await browser.close();}

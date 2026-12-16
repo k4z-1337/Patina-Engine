@@ -76,7 +76,7 @@ fn receipt(
                 continue;
             };
             if images.insert(sprite.image.id().raw()) {
-                image_bytes += image.rgba8.len() as u64;
+                image_bytes += u64::try_from(image.rgba8.len()).expect("image length fits u64");
             }
             let (width, height) = sprite
                 .source_rect
@@ -89,9 +89,9 @@ fn receipt(
     #[cfg(feature = "audio")]
     let pcm = resources
         .get::<engine::audio::Audio>()
-        .map(|audio| audio.resident_decoded_bytes());
+        .map(|audio| u64::try_from(audio.resident_decoded_bytes()).expect("audio length fits u64"));
     #[cfg(not(feature = "audio"))]
-    let pcm: Option<usize> = None;
+    let pcm: Option<u64> = None;
     let scene_rgba_bytes = renderer
         .scene_cache_stats()
         .slots
@@ -99,10 +99,30 @@ fn receipt(
         .flatten()
         .map(|size| u64::from(size.x) * u64::from(size.y) * 4)
         .sum::<u64>();
+    // Keep the annotation compact. Index i in each column describes the same
+    // completed readback, in completion order (at most 60 entries).
+    let gpu_window = renderer.gpu_p95_ns().map(|(samples, ns)| {
+        let mut duration_ns = Vec::with_capacity(samples);
+        let mut submitted_frame = Vec::with_capacity(samples);
+        let mut readback_gap_frames = Vec::with_capacity(samples);
+        for sample in renderer.gpu_samples() {
+            duration_ns.push(sample.duration_ns);
+            submitted_frame.push(sample.submitted_frame);
+            readback_gap_frames.push(sample.readback_gap_frames);
+        }
+        json!({
+            "samples": u32::try_from(samples).expect("GPU window is capped at 60 samples"),
+            "p95_us": ns.div_ceil(1000),
+            "limit_us": policy["gpu_p95_us"],
+            "duration_ns": duration_ns,
+            "submitted_frame": submitted_frame,
+            "readback_gap_frames": readback_gap_frames,
+        })
+    });
     json!({
         "version":1, "scene":scene, "adapter":info.name, "backend":backend, "target_os":std::env::consts::OS,
         "cpu":measured, "gpu_frame_ns":renderer.gpu_frame_ns(),
-        "gpu_window":renderer.gpu_p95_ns().map(|(samples,ns)|json!({"samples":samples,"p95_us":ns.div_ceil(1000),"limit_us":policy["gpu_p95_us"]})),
+        "gpu_window":gpu_window,
         "gpu_timestamp_available": renderer.gpu().device.features().contains(engine::render::wgpu::Features::TIMESTAMP_QUERY),
         "frame":{
             "draw_calls":stats.draw_calls, "sprites_drawn":stats.sprites.drawn,"ui_quads":stats.ui.drawn,
