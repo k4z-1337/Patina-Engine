@@ -4,7 +4,7 @@ The local `patina-mcp` host shares the Studio brush and property Inspector comma
 
 The `tween_gatehouse` example runs reflected tween tracks from a script interaction. Native and Wasmtime reproduce the same gate, panel and lantern state across the replay.
 
-**Last updated:** 2026-12-15
+**Last updated:** 2026-12-16
 **Repository:** <https://github.com/mclol0/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
@@ -16,9 +16,9 @@ The Navigation Town bot reaches the exit on tick 360. Jamming the gate fails its
 
 Four playable scenes passed their CPU budgets on native Vulkan and Chromium WebGPU/WebGL2 locally on Homebase; the hosted WebGPU job fails intermittently (see the [handoff](docs/HANDOFF.md)). The eight timestamp-capable captures also passed GPU budgets. Navigation Town drew 201 sprites and measured 3.222 ms desktop CPU p95 and 6.100 ms WebGPU CPU p95. [Measurements and limits](docs/frame-budgets.md)
 
-Open on `main` as of 2026-12-16: CI is not green. On macOS one test binary fails: a Metal precision test in `engine_gpu_2d`. Its fog of war and water part passed on macOS CI after those passes moved to camera-relative uploads; its weather part still failed there. `main` now also computes the weather camera phases on the CPU in `f64`, which is untested on Metal until macOS CI runs it. The `engine_net` WebSocket fallback test, in which a client kept delivering stale states to a stalled server, passed on macOS CI after the server began dropping superseded states when a peer fills its read batch. The earlier `engine_upgrade`, `engine_session` and `engine_mcp` failures there are fixed. Windows CI now passes `engine_scene`'s default-scene test. The [handoff](docs/HANDOFF.md) tracks each failure.
+Open on `main` as of 2026-12-16: every hosted workflow passed on `dd9cd67`: CI on Linux, Windows and macOS, the browser 2D checks, the 2D frame budgets, the renderer head-to-head package and the three-OS download proof. That includes the Metal precision test in `engine_gpu_2d`, whose weather part now computes its camera phases on the CPU in `f64`, and the `engine_net` WebSocket fallback test on macOS. Every workflow that ran on `41a819d` passed too: CI on all three OSes, the browser 2D checks, the frame budgets and the three-OS download proof; the renderer package is triggered only by renderer changes. The [handoff](docs/HANDOFF.md) tracks each run.
 
-The 2D frame budgets workflow had failed on the hosted software GPU's frame-time window. Most of that time was the 2D composite shader on SwiftShader. `main` now runs only the path each pixel needs, and the profiled receipts split GPU time by render phase. With the same limits, all four scenes passed that workflow on `ad71113`. The shared MCP session's end-to-end tests pass in Linux, Windows and macOS CI. Native QUIC's hybrid post-quantum key exchange has an accepted, measured CPU cost: per 54-byte packet, AWS-LC's median is 1.75% lower than Ring's, but its p95 is 23.8% and its p99 21.0% higher. End-to-end tail latency still needs isolated hardware. The duplicated lean 2D renderer is not cut yet; that waits for green CI and its own review. The Preview 1 download predates all of the above and much else on `main`.
+The 2D frame budgets workflow had failed on the hosted software GPU's frame-time window. Most of that time was the 2D composite shader on SwiftShader. `main` now runs only the path each pixel needs, and the profiled receipts split GPU time by render phase. With the same limits, all four scenes passed that workflow on `ad71113`. The shared MCP session's end-to-end tests pass in Linux, Windows and macOS CI. Native QUIC's hybrid post-quantum key exchange has an accepted, measured CPU cost: per 54-byte packet, AWS-LC's median is 1.75% lower than Ring's, but its p95 is 23.8% and its p99 21.0% higher. End-to-end tail latency still needs isolated hardware. The duplicated lean 2D renderer is not cut yet; that waits for its own review. The Preview 1 download predates all of the above and much else on `main`.
 
 ---
 
