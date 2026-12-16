@@ -205,6 +205,115 @@ fn park_animator(studio: &mut StudioState, invalid: bool) -> engine_scene::Scene
 }
 
 #[test]
+#[cfg(unix)]
+fn document_open_reuses_held_aliases_and_studios_project_root_spelling() {
+    use std::os::unix::fs::symlink;
+    const ALIAS: &str = "scenes/alias.scene.json";
+    const THIRD: &str = "scenes/third.scene.json";
+    let project = Project::new();
+    let sessions = tempfile::tempdir().unwrap();
+    let linked = sessions.path().join("linked");
+    symlink(&project.0, &linked).unwrap();
+    symlink(project.0.join(B), project.0.join(ALIAS)).unwrap();
+    fs::copy(project.0.join(A), project.0.join(THIRD)).unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&linked).unwrap();
+    let main = studio.undo.revision().to_string();
+    studio
+        .start_sharing(Some(&sessions.path().join("s")), std::sync::Arc::new(|| {}))
+        .unwrap();
+    studio.open_project_file(B);
+    let cabin = studio.undo.origin();
+    let tile = IVec2::new(42, -9);
+    studio
+        .paint_specific_tile_at("Ground", tile, 5, None)
+        .unwrap();
+    studio.open_project_file(A);
+    let result = studio.share_map_instead(ALIAS, &main, false).unwrap();
+    assert_eq!(result["scene"], B);
+    assert_eq!(result["dirty"], true);
+    assert_eq!(studio.files.open_tabs.len(), 2);
+    studio.open_project_file(B);
+    assert_eq!(studio.scene_path, linked.join(B));
+    assert_eq!(studio.undo.origin(), cabin);
+    assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 5);
+    let rev = studio.undo.revision().to_string();
+    let same = studio.share_map_instead(ALIAS, &rev, false).unwrap();
+    assert_eq!(same["changed"], false);
+    assert_eq!(same["revision"], rev);
+    assert_eq!(studio.sharing_status().unwrap().map, B);
+    studio.undo().unwrap();
+    studio
+        .share_map_instead(THIRD, &studio.undo.revision().to_string(), false)
+        .unwrap();
+    studio.open_project_file(THIRD);
+    assert_eq!(studio.scene_path, linked.join(THIRD));
+    assert_eq!(studio.files.open_tabs.len(), 3);
+    assert!(!studio.pump_shared_session().unwrap().closed);
+}
+
+#[test]
+fn document_open_keeps_the_viewport_and_blocks_an_animator_only_on_the_outgoing_map() {
+    let project = Project::new();
+    let sessions = tempfile::tempdir().unwrap();
+    let mut studio = project.open();
+    studio
+        .start_sharing(Some(&sessions.path().join("s")), std::sync::Arc::new(|| {}))
+        .unwrap();
+    let id = park_animator(&mut studio, false);
+    let disk = project.files();
+    studio.activate_open_tab(tab(&studio, A));
+    let expected = studio.undo.revision().to_string();
+    let main_origin = studio.undo.origin();
+    assert!(!studio.undo.is_dirty());
+    studio.activate_open_tab(tab(&studio, B));
+    let cabin = (studio.undo.origin(), studio.undo.revision());
+    let tabs = studio.files.open_tabs.clone();
+    let active = studio.files.active_tab;
+    for dry_run in [true, false] {
+        let refused = studio.share_map_instead(B, &expected, dry_run).unwrap_err();
+        assert_eq!(refused["code"], "document_dirty", "{refused}");
+        assert_eq!(studio.sharing_status().unwrap().map, A);
+        assert_eq!(studio.files.active_tab, active);
+        assert_eq!(studio.files.open_tabs, tabs);
+        assert_eq!((studio.undo.origin(), studio.undo.revision()), cabin);
+        assert_eq!(project.files(), disk);
+    }
+    studio.activate_open_tab(tab(&studio, A));
+    assert_eq!(studio.undo.origin(), main_origin);
+    assert_eq!(
+        studio.animator_drafts.draft_mut().states["idle"].clip,
+        "walk"
+    );
+    studio.animator_drafts.discard_unsaved();
+    studio.activate_open_tab(tab(&studio, B));
+    studio.selected_entity = Some(id);
+    studio.camera.center_world = Vec2::new(321.0, 123.0);
+    studio.cursor_tile = IVec2::new(11, -2);
+    studio.autosave_timer_secs = 42.0;
+    let preview = studio.share_map_instead(B, &expected, true).unwrap();
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(studio.undo.revision(), cabin.1);
+    assert_eq!(studio.sharing_status().unwrap().map, A);
+    let answer = studio.share_map_instead(B, &expected, false).unwrap();
+    assert_eq!(answer["scene"], B);
+    assert_eq!(answer["revision"], studio.undo.revision().to_string());
+    assert_ne!(studio.undo.revision(), cabin.1);
+    assert_eq!(studio.undo.origin(), cabin.0);
+    assert_eq!(studio.sharing_status().unwrap().map, B);
+    assert_eq!(studio.files.active_tab, active);
+    assert_eq!(studio.files.open_tabs, tabs);
+    assert_eq!(studio.selected_entity, Some(id));
+    assert_eq!(studio.camera.center_world, Vec2::new(321.0, 123.0));
+    assert_eq!(studio.cursor_tile, IVec2::new(11, -2));
+    assert_eq!(studio.autosave_timer_secs, 42.0);
+    assert_eq!(project.files(), disk);
+    studio.request_close_tab(tab(&studio, A));
+    assert!(!studio.pump_shared_session().unwrap().closed);
+    assert_eq!(studio.sharing_status().unwrap().map, B);
+}
+
+#[test]
 fn closing_a_parked_animator_prompts_and_saves_only_its_map() {
     let project = Project::new();
     let mut studio = project.open();

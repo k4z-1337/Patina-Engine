@@ -10425,4 +10425,8 @@ From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR=
 
 ## Codex branch · codex-document-open
 
-In progress from e46ddb4. Testing a single shared saved-map target, guarded switching between lends, and preservation of map history before enabling document.open.
+Unmerged from e46ddb4. ADR-0014 Phase 3 adds `document.open` through `project_file_edit` and **Share this map instead** in Studio. One saved project map at a time. A sole attached writer may switch, or the person can switch once agents disconnect. Preview is readable. Save the outgoing map and animator edits, release the lease and finish Play and gestures first. Studio preserves tabs and focus. A headless host retains one return history and refuses a third target and conflicting file operations. Return by opening the previous map. No project format or session wire change.
+
+Local Linux checks passed for MCP, scene, script and session (774 tests including 483 stdio, one existing ignored measurement), all 15 two-map tab tests and the Studio sharing click test. Full writer and execute `tools/list` measured 32,559 bytes. Formatting, strict native Clippy on 1.98.1 and 1.100.1, Wasm library Clippy for editor, scene and script, tooling boundary and distribution passed.
+
+**Open gate.** The parallel `engine_editor --lib` process exited on SIGSEGV during the full editor run. The five previously observed viewport GPU cases and nine other tests were unfinished. No faulting stack or proven cause. The passing focused checks do not clear that failure. No retry or gate change. Windows and macOS runtime and hosted CI remain unverified on this branch.

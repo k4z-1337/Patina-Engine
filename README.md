@@ -69,6 +69,8 @@ Studio keeps [unapplied animator edits](docs/sprite-animator.md) with their map 
 
 **On the unmerged `codex-document-open` branch**, a writer can switch the session to another saved map in the same project. For a shared session, the writer must be the only attached agent. Read `session_info` for the current revision, then preview with `project_file_edit` and `{"op":"open","path":"scenes/north.scene.json","expected_revision":"0","dry_run":true}`, substituting your path and revision. Readers can preview too. Save outgoing edits, stop Play, finish gestures and release any lease before switching with `dry_run:false`. Opening the previous map again returns to its history. A headless session keeps one return map and refuses a third.
 
+On that branch, Studio's **Share this map instead** in Undo History switches sharing to the map you are viewing once all agents disconnect. Selecting a tab alone leaves sharing unchanged. A sole attached writer can also switch to another saved project map. Studio keeps the current view and reuses any open destination tab, including unsaved edits. A new destination opens in the background. Stop sharing to end this access.
+
 A writer can reserve the one saved map shared by Studio or `patina-mcp --host`. Use **Acquire lease** in Undo History or call `session_lease` with `{"op":"acquire","dry_run":false}`. Everyone can still read and preview. Other writers see `lease_held` with the holder and remaining time. Revisions and disk checks still apply. Editing an unleased map works as before.
 
 The lease heartbeat requires local session handshake version 3. Update and restart the host (Studio or `patina-mcp --host`) and all `--stdio` bridges together. Older versions cannot join.

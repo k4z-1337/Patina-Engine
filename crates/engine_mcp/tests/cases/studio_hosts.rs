@@ -667,7 +667,7 @@ fn document_open_lends_the_parked_history_without_changing_the_viewport() {
 }
 
 #[test]
-fn document_open_parks_a_new_map_and_keeps_queued_edits_on_their_own_history() {
+fn document_open_parks_a_new_map_and_fences_queued_requests() {
     use std::io::BufRead;
     const THIRD: &str = "scenes/third.scene.json";
     let (_p, _s, root, mut studio, mut c) = studio_sharing_meadowbrook_with(|root| {
@@ -698,22 +698,39 @@ fn document_open_parks_a_new_map_and_keeps_queued_edits_on_their_own_history() {
                 c.output.read_line(&mut line).unwrap();
                 let reply: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(reply["id"], id);
+                if id != first && reply["error"]["data"]["code"] == "document_changed" {
+                    return None;
+                }
+                let data = &reply["result"]["structuredContent"];
+                if id != first && reply["result"]["isError"] == true {
+                    assert_eq!(data["code"], "document_changed", "{reply}");
+                    return None;
+                }
                 assert_eq!(reply["result"]["isError"], false, "{reply}");
-                reply["result"]["structuredContent"].clone()
+                Some(data.clone())
             })
             .collect::<Vec<_>>()
     });
-    assert_eq!(replies[0]["scene"], THIRD);
-    assert_eq!(replies[1]["scene"], THIRD);
-    assert_eq!(replies[2]["revision"], replies[0]["revision"]);
-    assert_ne!(replies[0]["revision"], expected);
+    let opened = replies[0].as_ref().unwrap();
+    assert_eq!(opened["scene"], THIRD);
+    // A frame may enter the host queue on either side of the switch. Frames
+    // admitted under A must be refused, those admitted under B must see B.
+    if let Some(info) = &replies[1] {
+        assert_eq!(info["scene"], THIRD);
+    }
+    if let Some(history) = &replies[2] {
+        assert_eq!(history["revision"], opened["revision"]);
+    }
+    assert_ne!(opened["revision"], expected);
     assert_eq!(&studio.files.open_tabs[..tabs.len()], tabs.as_slice());
     assert_eq!(
         studio.files.open_tabs.last().unwrap().canonical_path(),
         THIRD
     );
     let (_c, _) = agent(&mut studio, c, |c| {
-        paint(c, [40, 40], 5, &replies[0]["revision"], true)
+        assert_eq!(c.call("session_info", json!({}), true)["scene"], THIRD);
+        assert_eq!(revision(c), opened["revision"]);
+        paint(c, [40, 40], 5, &opened["revision"], true)
     });
     assert_eq!(studio.undo.revision(), before);
     assert_eq!(studio.doc, doc);

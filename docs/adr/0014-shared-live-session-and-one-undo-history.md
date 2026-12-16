@@ -609,6 +609,8 @@ One session serves one map at a time. Opening an alias of the current map change
 
 A local bridge with write permission can switch maps only while it is the sole attached bridge. A successful hello reserves a place before the welcome, including for an unnamed client. Publication shares that lock. An explicit `--scene` must still match. The host rejects queued calls for an older binding with `document_changed` before looking up retries. A successful switch starts above the process revision high-water mark without changing the identity or entries of the destination history. Project drafts, audit and writer lock stay in the session. Read `session_info` again for the new revision, dirty state and recovery offer.
 
+Studio offers **Share this map instead** in Undo History when viewing a different map. This uses the same command and requires all bridges to disconnect first. An attached writer may choose a saved map in the same project while sharing is enabled. Studio keeps the viewport and tab selection. It lends the actual held destination, including pending edits, or opens it in a background tab. The outgoing pump report belongs to the old history. The destination origin is installed before the next pump. A host that lends only one map refuses switching.
+
 Still outstanding on this branch:
 - an event cursor;
 - other document leases, selection or activity presence, scopes, proposals or approvals;

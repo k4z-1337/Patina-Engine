@@ -13,10 +13,13 @@
 //! Sharing is the person's decision. An agent cannot start or stop it; that is a security
 //! boundary, not a missing tool. Sharing ends when the person stops it, closes the window, or
 //! no longer holds the shared map (another map opened in its place, or its tab closed).
-use crate::state::{LogLevel, StudioState};
+use crate::{
+    project_files::OpenTabKind,
+    state::{LogLevel, MapTabState, StudioState},
+};
 use engine_mcp::{
     Permissions,
-    embed::{EmbeddedHost, Lender, LentFiles, LentMap, PumpReport},
+    embed::{EmbeddedHost, Lender, LentFiles, LentMap, MapTarget, OpenedMap, PumpReport},
 };
 use engine_scene::{ChangeKind, SceneSdkError, UndoStack, file_ops::ProjectFileHost};
 use serde_json::{Value, json};
@@ -35,7 +38,7 @@ const PUMP_MAX: u32 = 32;
 /// The session Studio hosts while it shares.
 pub(crate) struct Sharing {
     host: EmbeddedHost,
-    /// The shared map, as Studio held it when sharing started.
+    /// The shared map, as Studio holds it.
     map: PathBuf,
     /// The origin of the shared map's history ([`engine_scene::UndoStack::origin`]): a map
     /// reloaded or discarded at the same path has a new history, and agents are not editing it.
@@ -257,6 +260,69 @@ impl StudioState {
         )
     }
 
+    /// Point the live session at another map through the same document.open command
+    /// as an attached writer. The viewport and the person's tab selection stay put.
+    pub fn share_map_instead(
+        &mut self,
+        path: &str,
+        expected_revision: &str,
+        dry_run: bool,
+    ) -> Result<Value, Value> {
+        self.end_sharing_if_map_gone();
+        let Some(mut sharing) = self.sharing.take() else {
+            return Err(json!({"code":"session_unavailable","path":"session",
+                "message":"Studio is not sharing a map","hint":"Share a saved map first."}));
+        };
+        let result = sharing.host.open_map(
+            &mut SharedMap {
+                studio: self,
+                origin: sharing.origin,
+            },
+            path,
+            expected_revision,
+            dry_run,
+        );
+        if let Ok(answer) = &result
+            && !dry_run
+            && answer["changed"] == true
+            && let Some(origin) = answer["origin"].as_str().and_then(|s| s.parse().ok())
+            && let Some(relative) = answer["scene"].as_str()
+        {
+            self.retarget_sharing(&mut sharing, relative, origin);
+        }
+        self.sharing = Some(sharing);
+        if let Err(error) = &result {
+            self.last_error_banner = Some(lease_message(error));
+        } else if !dry_run {
+            self.last_error_banner = None;
+        }
+        result
+    }
+
+    fn retarget_sharing(&mut self, sharing: &mut Sharing, relative: &str, origin: u64) {
+        sharing.origin = origin;
+        relative.clone_into(&mut sharing.relative);
+        let (path, history) = if self.undo.origin() == origin {
+            (&self.scene_path, &mut self.undo)
+        } else if let Some(tab) = self
+            .parked_maps
+            .values_mut()
+            .find(|t| t.undo.origin() == origin)
+        {
+            (&tab.scene_path, &mut tab.undo)
+        } else {
+            // Fail closed at the next holds_shared_map check. Never substitute
+            // the history of the map in the viewport for a missing origin.
+            return;
+        };
+        sharing.map = path.clone();
+        sharing.host.sync_lease(history);
+        self.log(
+            LogLevel::Info,
+            format!("Now sharing `{relative}` with agents."),
+        );
+    }
+
     fn history_of(&self, origin: u64) -> &UndoStack {
         if self.undo.origin() == origin {
             return &self.undo;
@@ -412,6 +478,11 @@ impl StudioState {
             if let Some(path) = self.held_path_of(origin) {
                 sharing.map = path;
             }
+        }
+        // This pump's report describes the outgoing history. Only subsequent
+        // requests lend the destination, even when it was already a dirty tab.
+        if let Some((relative, new_origin)) = &report.opened {
+            self.retarget_sharing(&mut sharing, relative, *new_origin);
         }
         self.sharing = Some(sharing);
         let sharing = self.sharing.as_mut()?;
@@ -688,8 +759,175 @@ struct SharedMap<'a> {
 }
 
 impl LentFiles for SharedMap<'_> {
+    fn held_map(&self, path: &Path) -> Option<PathBuf> {
+        let held = std::iter::once(&self.studio.scene_path)
+            .chain(self.studio.parked_maps.values().map(|tab| &tab.scene_path))
+            .find(|held| same_file(held, path))?;
+        // MCP uses an absolute project root. Resolve only that prefix: the
+        // tab's spelling inside it determines where its recovery copy lives.
+        let absolute = self.studio.files.project_root.as_ref().and_then(|root| {
+            Some(
+                root.canonicalize()
+                    .ok()?
+                    .join(held.strip_prefix(root).ok()?),
+            )
+        });
+        Some(absolute.unwrap_or_else(|| held.clone()))
+    }
+
+    fn open_map(&mut self, target: MapTarget<'_>, dry_run: bool) -> Result<OpenedMap, Value> {
+        let studio = &mut *self.studio;
+        let refused = |code: &str, message: &str, hint: &str| {
+            json!({"code":code, "path":"path", "message":message, "hint":hint,
+                "expected":"a saved, idle shared map and an unchanged destination", "actual":message})
+        };
+        if studio.pie.is_some()
+            || studio.play_pair.running()
+            || studio.undo.has_live_gesture()
+            || studio
+                .parked_maps
+                .values()
+                .any(|tab| tab.play_pair.running() || tab.undo.has_live_gesture())
+        {
+            return Err(refused(
+                "document_busy",
+                "Studio is playing or editing a map",
+                "Stop Play and finish the current gesture before changing the shared map.",
+            ));
+        }
+        let (outgoing, dirty) = if studio.undo.origin() == self.origin {
+            (&studio.scene_path, studio.active_map_dirty())
+        } else if let Some(tab) = studio
+            .parked_maps
+            .values()
+            .find(|tab| tab.undo.origin() == self.origin)
+        {
+            (&tab.scene_path, tab.dirty())
+        } else {
+            return Err(refused(
+                "document_busy",
+                "Studio no longer holds the shared map",
+                "Share a saved map and retry.",
+            ));
+        };
+        if dirty {
+            return Err(refused(
+                "document_dirty",
+                "The shared map has unsaved edits",
+                "Save its map and animator edits before switching.",
+            ));
+        }
+        let drift = || {
+            refused(
+                "external_change",
+                "A map has changed on disk",
+                "Review the changes in Studio before switching the shared map.",
+            )
+        };
+        if !studio.known_maps.matches_bytes(outgoing, target.outgoing) {
+            return Err(drift());
+        }
+        let path = studio
+            .files
+            .project_root
+            .as_ref()
+            .ok_or_else(drift)?
+            .join(target.relative);
+        if !same_file(&path, target.path) {
+            return Err(drift());
+        }
+
+        // Reuse the exact spelling chosen by held_map, including a dirty
+        // destination's redo stack, animator drafts and unsaved map contents.
+        let held = if studio.scene_path == path {
+            let dirty = studio.active_map_dirty();
+            Some((&mut studio.undo, dirty))
+        } else {
+            studio
+                .parked_maps
+                .values_mut()
+                .find(|tab| tab.scene_path == path)
+                .map(|tab| {
+                    let dirty = tab.dirty();
+                    (&mut tab.undo, dirty)
+                })
+        };
+        if let Some((history, dirty)) = held {
+            if !studio.known_maps.matches_bytes(target.path, target.bytes) {
+                return Err(drift());
+            }
+            let revision = if dry_run {
+                history.revision()
+            } else {
+                history.rebind_revision().map_err(|e| {
+                    refused(
+                        "revision_exhausted",
+                        &e.to_string(),
+                        "Save your work and restart Studio.",
+                    )
+                })?
+            };
+            return Ok(OpenedMap {
+                origin: history.origin(),
+                revision,
+                dirty,
+            });
+        }
+
+        // A new map joins the tab bar in the background. Never load into a
+        // held tab or take a new baseline during a preview.
+        if studio.parked_maps.contains_key(target.relative)
+            || studio
+                .files
+                .open_tabs
+                .iter()
+                .any(|tab| tab.canonical_path() == target.relative)
+        {
+            return Err(drift());
+        }
+        if dry_run {
+            return Ok(OpenedMap {
+                origin: 0,
+                revision: 0,
+                dirty: false,
+            });
+        }
+        let mut tab = MapTabState::new(target.doc, path);
+        let revision = tab.undo.rebind_revision().map_err(|e| {
+            refused(
+                "revision_exhausted",
+                &e.to_string(),
+                "Save your work and restart Studio.",
+            )
+        })?;
+        let opened = OpenedMap {
+            origin: tab.undo.origin(),
+            revision,
+            dirty: false,
+        };
+        studio.known_maps.remember(target.path, target.bytes);
+        if !studio.files.entries.contains_key(target.relative) {
+            studio.files.register_map_entry(target.relative);
+        }
+        studio.files.open_tabs.push(OpenTabKind::MapScene {
+            rel_path: target.relative.to_owned(),
+        });
+        studio.parked_maps.insert(target.relative.to_owned(), tab);
+        Ok(opened)
+    }
+
     fn files(&mut self) -> &mut dyn ProjectFileHost {
         self.studio
+    }
+
+    fn has_map_drafts(&self) -> bool {
+        if self.studio.undo.origin() == self.origin {
+            return self.studio.animator_drafts.is_dirty();
+        }
+        self.studio
+            .parked_maps
+            .values()
+            .any(|tab| tab.undo.origin() == self.origin && tab.dirty())
     }
 
     fn history(&self) -> &UndoStack {

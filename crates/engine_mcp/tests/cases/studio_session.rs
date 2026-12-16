@@ -701,7 +701,18 @@ fn attached_agent_reads_animator_drafts_by_map_when_entity_ids_match() {
     edit(&mut studio, "jump");
     studio.open_project_file(MAIN);
     edit(&mut studio, "wave");
-    let (c, listed) = agent(&mut studio, c, read);
+    let (c, listed) = agent(&mut studio, c, |c| {
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["dirty"], true);
+        let denied = c.call(
+            "project_file_edit",
+            json!({"op":"open","path":NORTH,
+            "expected_revision":info["revision"],"dry_run":true}),
+            false,
+        );
+        assert_eq!(denied["code"], "document_dirty");
+        read(c)
+    });
     assert_eq!(listed.as_array().unwrap().len(), 2);
     studio.discard_unsaved_drafts();
     let (_c, listed) = agent(&mut studio, c, read);

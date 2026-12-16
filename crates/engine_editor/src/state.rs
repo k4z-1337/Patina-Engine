@@ -961,7 +961,7 @@ pub(crate) struct MapTabState {
 }
 
 impl MapTabState {
-    fn dirty(&self) -> bool {
+    pub(crate) fn dirty(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if self.animator_drafts.is_dirty() {
             return true;
@@ -970,7 +970,7 @@ impl MapTabState {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
+    pub(crate) fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
         Self {
             scene_path,
             selected_entity: doc.entities.keys().next().copied(),
@@ -1278,7 +1278,7 @@ impl StudioState {
         }
     }
 
-    fn active_map_dirty(&self) -> bool {
+    pub(crate) fn active_map_dirty(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if self.animator_drafts.is_dirty() {
             return true;
