@@ -45,6 +45,25 @@ test('an available timestamp must complete and CPU breaches still fail independe
     assert.deepEqual(budgetSummary(r, 'demo', 'webgpu').breaches, ['frame']);
 });
 
+test('losses survive summary forwarding without contributing samples or changing the gate', () => {
+    const losses = {mapping_failed: 1, range_unavailable: 2, reversed_timestamps: 3, invalid_conversion: 4};
+    for (const count of [0, 9, 10]) {
+        const r = report(count, 66667);
+        r.gpu_window.readback_losses = losses;
+        if (!count) {
+            r.gpu_frame_ns = r.gpu_window.p95_us = r.gpu_window.phases = null;
+            assert.throws(() => checkBudget(r, 'demo', 'webgpu'), /never completed/);
+        } else if (count < 10) {
+            assert.throws(() => checkBudget(r, 'demo', 'webgpu'), /too few completed/);
+        } else {
+            checkBudget(r, 'demo', 'webgpu');
+        }
+        const summary = budgetSummary(r, 'demo', 'webgpu');
+        assert.deepEqual(summary.gpu_window.readback_losses, losses);
+        assert.equal(summary.gpu_window.samples, count);
+    }
+});
+
 test('WebGL2 reports no timing window and refuses GPU timestamps', () => {
     const r = report(10, 1000);
     r.backend = 'Gl';

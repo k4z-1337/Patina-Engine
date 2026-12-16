@@ -3,7 +3,8 @@ use engine::{
     core::profiling::{FrameProfiler, budget::CpuBudget},
     prelude::*,
     render::{
-        ExtractedSprites, GPU_PHASES, GpuFrameSample, RenderFrameStats, RenderPhase, Renderer,
+        ExtractedSprites, GPU_PHASES, GpuFrameSample, GpuReadbackLosses, RenderFrameStats,
+        RenderPhase, Renderer,
     },
 };
 use serde_json::{Value, json};
@@ -44,17 +45,16 @@ fn p95(mut values: Vec<u64>) -> Option<u64> {
     values.get(rank).copied()
 }
 
-/// Per-phase GPU time from the markers written before each `RenderPhase`. A phase entry is the
-/// time between two markers, so the split shows where the frame's GPU time fell, not which
-/// pass did the work. `p95_us` is each phase's own p95, so those do not add up to the frame;
-/// `at_frame_p95_ns` is the split of the one sample at the frame p95 and sums to its duration.
-fn phase_report<'a>(samples: impl Iterator<Item = &'a GpuFrameSample>) -> Value {
+/// Each phase has its own p95 over the available splits. For the split at the frame
+/// p95, use the full window's rank even if some frames lack usable interior markers.
+fn phase_report(samples: &[&GpuFrameSample], frame_p95: u64) -> Value {
     let split: Vec<(u64, [u64; GPU_PHASES])> = samples
+        .iter()
         .filter_map(|sample| Some((sample.duration_ns, sample.phase_ns?)))
         .collect();
-    let Some(frame_p95) = p95(split.iter().map(|(ns, _)| *ns).collect()) else {
+    if split.is_empty() {
         return Value::Null;
-    };
+    }
     let at_frame_p95 = split
         .iter()
         .find(|(ns, _)| *ns == frame_p95)
@@ -72,7 +72,37 @@ fn phase_report<'a>(samples: impl Iterator<Item = &'a GpuFrameSample>) -> Value 
     json!({
         "samples": u32::try_from(split.len()).expect("GPU window is capped at 60 samples"),
         "p95_us": p95_us,
-        "at_frame_p95_ns": at_frame_p95_ns,
+        "at_frame_p95_ns": at_frame_p95.map(|_| at_frame_p95_ns),
+    })
+}
+
+// Keep the columns in completion order. Failed readbacks never occupy a sample slot.
+fn gpu_window<'a>(
+    timing: Option<(usize, u64)>,
+    losses: GpuReadbackLosses,
+    samples: impl Iterator<Item = &'a GpuFrameSample>,
+    limit_us: &Value,
+) -> Value {
+    if timing.is_none() && losses == GpuReadbackLosses::default() {
+        return Value::Null;
+    }
+    let count = timing.map_or(0, |(count, _)| count);
+    let samples: Vec<_> = samples.collect();
+    debug_assert_eq!(count, samples.len());
+    json!({
+        "samples": u32::try_from(count).expect("GPU window is capped at 60 samples"),
+        "p95_us": timing.map(|(_, ns)| ns.div_ceil(1000)),
+        "limit_us": limit_us,
+        "readback_losses": {
+            "mapping_failed": losses.mapping_failed,
+            "range_unavailable": losses.range_unavailable,
+            "reversed_timestamps": losses.reversed_timestamps,
+            "invalid_conversion": losses.invalid_conversion,
+        },
+        "duration_ns": samples.iter().map(|s| s.duration_ns).collect::<Vec<_>>(),
+        "submitted_frame": samples.iter().map(|s| s.submitted_frame).collect::<Vec<_>>(),
+        "readback_gap_frames": samples.iter().map(|s| s.readback_gap_frames).collect::<Vec<_>>(),
+        "phases": timing.map(|(_, ns)| phase_report(&samples, ns)),
     })
 }
 
@@ -140,27 +170,12 @@ fn receipt(
         .flatten()
         .map(|size| u64::from(size.x) * u64::from(size.y) * 4)
         .sum::<u64>();
-    // Keep the annotation compact. Index i in each column describes the same
-    // completed readback, in completion order (at most 60 entries).
-    let gpu_window = renderer.gpu_p95_ns().map(|(samples, ns)| {
-        let mut duration_ns = Vec::with_capacity(samples);
-        let mut submitted_frame = Vec::with_capacity(samples);
-        let mut readback_gap_frames = Vec::with_capacity(samples);
-        for sample in renderer.gpu_samples() {
-            duration_ns.push(sample.duration_ns);
-            submitted_frame.push(sample.submitted_frame);
-            readback_gap_frames.push(sample.readback_gap_frames);
-        }
-        json!({
-            "samples": u32::try_from(samples).expect("GPU window is capped at 60 samples"),
-            "p95_us": ns.div_ceil(1000),
-            "limit_us": policy["gpu_p95_us"],
-            "duration_ns": duration_ns,
-            "submitted_frame": submitted_frame,
-            "readback_gap_frames": readback_gap_frames,
-            "phases": phase_report(renderer.gpu_samples()),
-        })
-    });
+    let gpu_window = gpu_window(
+        renderer.gpu_p95_ns(),
+        renderer.gpu_readback_losses(),
+        renderer.gpu_samples(),
+        &policy["gpu_p95_us"],
+    );
     json!({
         "version":1, "scene":scene, "adapter":info.name, "backend":backend, "target_os":std::env::consts::OS,
         "cpu":measured, "gpu_frame_ns":renderer.gpu_frame_ns(),
@@ -175,4 +190,85 @@ fn receipt(
             "proxy_occlusion":renderer.proxy_occlusion_texture_bytes(), "resident_decoded_audio":pcm
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receipt_keeps_losses_separate_from_completed_samples() {
+        let losses = GpuReadbackLosses {
+            mapping_failed: 1,
+            range_unavailable: 2,
+            reversed_timestamps: 3,
+            invalid_conversion: 4,
+        };
+        let expected = json!({
+            "mapping_failed": 1, "range_unavailable": 2,
+            "reversed_timestamps": 3, "invalid_conversion": 4,
+        });
+        let limit = json!(66667);
+        let sample = GpuFrameSample {
+            duration_ns: 1001,
+            phase_ns: None,
+            submitted_frame: Some(87),
+            readback_gap_frames: Some(2),
+        };
+        let report = gpu_window(Some((1, 1001)), losses, [&sample].into_iter(), &limit);
+        assert_eq!(report["readback_losses"], expected);
+        assert_eq!(report["samples"], 1);
+        assert_eq!(report["p95_us"], 2);
+        assert_eq!(report["limit_us"], limit);
+        assert_eq!(report["duration_ns"], json!([1001]));
+        assert_eq!(report["submitted_frame"], json!([87]));
+        assert_eq!(report["readback_gap_frames"], json!([2]));
+
+        let lost = gpu_window(None, losses, std::iter::empty(), &limit);
+        assert_eq!(lost["readback_losses"], expected);
+        assert_eq!(lost["samples"], 0);
+        assert!(lost["p95_us"].is_null());
+        assert_eq!(lost["duration_ns"], json!([]));
+        assert_eq!(lost["submitted_frame"], json!([]));
+        assert_eq!(lost["readback_gap_frames"], json!([]));
+        assert!(lost["phases"].is_null());
+        assert!(gpu_window(None, Default::default(), std::iter::empty(), &limit).is_null());
+    }
+
+    #[test]
+    fn missing_phase_markers_never_move_the_reported_frame_percentile() {
+        let mut samples: Vec<_> = (1..=20)
+            .map(|ns| {
+                let mut phases = [0; GPU_PHASES];
+                phases[0] = ns;
+                GpuFrameSample {
+                    duration_ns: ns,
+                    phase_ns: Some(phases),
+                    submitted_frame: None,
+                    readback_gap_frames: None,
+                }
+            })
+            .collect();
+        samples[0].phase_ns = None;
+        let report = |samples: &[GpuFrameSample]| {
+            gpu_window(
+                Some((20, 19)),
+                Default::default(),
+                samples.iter(),
+                &json!(66667),
+            )
+        };
+        let window = report(&samples);
+        assert_eq!(window["samples"], 20);
+        assert_eq!(window["phases"]["samples"], 19);
+        let split = window["phases"]["at_frame_p95_ns"].as_object().unwrap();
+        assert_eq!(
+            split.values().map(|ns| ns.as_u64().unwrap()).sum::<u64>(),
+            19
+        );
+        samples[18].phase_ns = None;
+        let window = report(&samples);
+        assert_eq!(window["phases"]["samples"], 18);
+        assert!(window["phases"]["at_frame_p95_ns"].is_null());
+    }
 }
