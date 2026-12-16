@@ -1,4 +1,4 @@
-//! Failures shared by export planning and publishing, before any bundle is created.
+//! Asset and scene checks shared by export planning and publishing.
 #![cfg(all(feature = "import-authoring", not(target_family = "wasm")))]
 
 use engine_scene::{ComponentRegistry, EntityRecord, PrefabRegistry, SceneDocument};
@@ -82,6 +82,106 @@ fn refused(root: &Path, doc: &SceneDocument, code: &str) -> ExportIssue {
     assert_eq!(published, plan);
     assert!(!root.join("exports").exists());
     *plan
+}
+
+const BELL: &[u8] = include_bytes!("../../../testdata/timeline/audio/gate-bell.wav");
+
+fn harbor_menu() -> SceneDocument {
+    let mut doc = painted();
+    let menu = include_str!("../../../testdata/accessibility/menu.json");
+    doc.properties.insert(
+        "accessible_menu".into(),
+        serde_json::from_str(menu).unwrap(),
+    );
+    doc.properties
+        .insert("menu_cue_sounds".into(), json!({"bell": "sounds/gate.wav"}));
+    doc
+}
+
+#[test]
+fn menu_cue_sound_and_sidecar_ship_without_an_emitter() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let doc = harbor_menu();
+    let player = web_player();
+    let registry = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::default();
+    fs::create_dir(root.join("sounds")).unwrap();
+    let meta = br#"{"volume_db":-3}"#;
+    fs::write(root.join("sounds/gate.wav"), BELL).unwrap();
+    fs::write(root.join("sounds/gate.wav.meta.json"), meta).unwrap();
+    let target = ExportTarget::Web;
+    let plan = preflight_export(
+        root,
+        Some("scenes"),
+        &doc,
+        &registry,
+        &prefabs,
+        target,
+        Ok(player.path()),
+    )
+    .unwrap();
+    let receipt = export_scene(
+        root,
+        Some("scenes"),
+        &doc,
+        &registry,
+        &prefabs,
+        target,
+        player.path(),
+    )
+    .unwrap();
+    let assets = root
+        .join(receipt["directory"].as_str().unwrap())
+        .join("assets");
+    let payload: serde_json::Value =
+        serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+    assert_eq!(
+        payload["scene"]["properties"]["menu_cue_sounds"]["bell"],
+        "sounds/gate.wav"
+    );
+    for (path, bytes) in [
+        ("sounds/gate.wav", BELL),
+        ("sounds/gate.wav.meta.json", meta.as_slice()),
+    ] {
+        assert_eq!(payload["manifest"]["files"][path], path);
+        assert_eq!(fs::read(assets.join(path)).unwrap(), bytes);
+    }
+    assert_eq!(plan.asset_count, 3); // Starter atlas, sound and sidecar.
+}
+
+#[test]
+fn menu_cue_sound_refusals_name_the_cue_and_asset() {
+    let doc = harbor_menu();
+    let check_cue = |code, asset, recording: Option<&[u8]>| {
+        // Each publication takes a project lock. Start each preflight with a fresh project.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("sounds")).unwrap();
+        if let Some(bytes) = recording {
+            fs::write(root.join("sounds/gate.wav"), bytes).unwrap();
+        }
+        if asset == "sounds/gate.wav.meta.json" {
+            fs::create_dir(root.join(asset)).unwrap();
+        }
+        let issue = refused(root, &doc, code);
+        assert_eq!(issue.path, "scene/properties/menu_cue_sounds/bell");
+        assert_eq!(issue.asset.as_deref(), Some(asset));
+        assert!(issue.message.contains("bell"), "{issue}");
+        assert!(issue.entity.is_none());
+    };
+    check_cue("export_asset_missing", "sounds/gate.wav", None);
+    #[cfg(feature = "sound-loop")]
+    check_cue(
+        "export_menu_sound_invalid",
+        "sounds/gate.wav",
+        Some(b"not a WAV"),
+    );
+    check_cue(
+        "export_asset_bad_path",
+        "sounds/gate.wav.meta.json",
+        Some(BELL),
+    );
 }
 
 #[test]

@@ -7,6 +7,7 @@
 //! to the previous page or closes the menu on its starting page. Arrows or the pad move
 //! focus, and Enter or A presses.
 use engine::{
+    audio::MenuSounds,
     core::GamePause,
     input::{ActionMap, GamepadButtonKind, InputBinding, InputState, KeyCode},
     platform::hold_game_pause,
@@ -23,6 +24,7 @@ use engine::{
 /// The open or closed menu, and the UI events it has read.
 pub(crate) struct GameMenu {
     menu: PauseMenu,
+    sounds: MenuSounds,
     events: EventReader<UiEvent>,
     /// `pause` (Esc, Start) and `back` (a gamepad's B or Back).
     keys: ActionMap,
@@ -35,10 +37,12 @@ pub(crate) fn is_open(res: &Resources) -> bool {
 
 /// Sets up the menu `property` (the scene's `accessible_menu`, if it has one) describes, drawn
 /// with `font` in the scene's colors. A menu that does not read is reported and left out.
-pub(crate) fn install(res: &mut Resources, property: Option<&serde_json::Value>, font: &str) {
-    let Some(property) = property else {
-        return;
-    };
+pub(crate) fn install(
+    res: &mut Resources,
+    property: &serde_json::Value,
+    sounds: MenuSounds,
+    font: &str,
+) {
     let menu = serde_json::from_value::<MenuDef>(property.clone())
         .map_err(|e| e.to_string())
         .and_then(PauseMenu::new);
@@ -74,6 +78,7 @@ pub(crate) fn install(res: &mut Resources, property: Option<&serde_json::Value>,
     );
     res.insert(GameMenu {
         menu,
+        sounds,
         events: EventReader::default(),
         keys,
     });
@@ -109,7 +114,7 @@ pub(crate) fn keys(_: &mut World, res: &mut Resources) {
                 .play
                 .set_menu_answers(game.menu.session().answers().clone());
         }
-        report(res, &game.menu, change);
+        report(res, &mut game, change);
     }
     if game.menu.is_open() != is_open(res) {
         hold_game_pause(res, game.menu.is_open());
@@ -122,6 +127,7 @@ pub(crate) fn pages(_: &mut World, res: &mut Resources) {
     let Some(mut game) = res.remove::<GameMenu>() else {
         return;
     };
+    game.sounds.check(res, not_played);
     let events: Vec<UiEvent> = res
         .events::<UiEvent>()
         .map(|e| game.events.read(e).cloned().collect())
@@ -129,32 +135,40 @@ pub(crate) fn pages(_: &mut World, res: &mut Resources) {
     if let Some(mut tree) = res.remove::<UiTree>() {
         for event in &events {
             let change = game.menu.handle(&mut tree, event);
-            report(res, &game.menu, change);
+            report(res, &mut game, change);
         }
         res.insert(tree);
     }
     res.insert(game);
 }
 
-/// One `PATINA_MENU` line for each change, with the page and the fixed tick the game stands
-/// at, and one `PATINA_MENU_CUE_NOT_PLAYED` line for each caption cue of a page shown: a scene
-/// cannot name the sound a menu cue is yet.
-fn report(res: &Resources, menu: &PauseMenu, change: Option<MenuChange>) {
+/// Play a caption once when its page appears. Closing the menu leaves no cues.
+fn report(res: &mut Resources, game: &mut GameMenu, change: Option<MenuChange>) {
     let Some(change) = change else {
         return;
     };
     let tick = res.get::<Time>().map_or(0, Time::fixed_tick_count);
+    let page = game.menu.page();
     say(&format!(
-        "PATINA_MENU {} page={} fixed_tick={tick}",
-        change.as_str(),
-        menu.page()
+        "PATINA_MENU {} page={page} fixed_tick={tick}",
+        change.as_str()
     ));
-    for cue in menu.cues() {
-        say(&format!(
-            "PATINA_MENU_CUE_NOT_PLAYED cue={cue} page={}: scenes cannot name menu sounds yet",
-            menu.page()
-        ));
+    for cue in game.menu.cues() {
+        if let Err(reason) = game.sounds.play(res, page, cue, |assets, path| {
+            if !assets.manifest().files.contains_key(path) {
+                return Err("sound is missing from the export manifest".into());
+            }
+            Ok(assets.load_audio(path))
+        }) {
+            not_played(page, cue, &reason);
+        }
     }
+}
+
+fn not_played(page: &str, cue: &str, reason: &str) {
+    say(&format!(
+        "PATINA_MENU_CUE_NOT_PLAYED cue={cue} page={page}: {reason}"
+    ));
 }
 
 /// A report line: standard output natively, the browser console on the web.
@@ -198,7 +212,12 @@ fn menu_answer_pair_in_exported_player() {
     let mut res = Resources::new();
     let def =
         serde_json::from_str(include_str!("../../../../testdata/accessibility/menu.json")).unwrap();
-    install(&mut res, Some(&def), "patina-ui");
+    install(
+        &mut res,
+        &def,
+        MenuSounds::new(Ok(Default::default())),
+        "patina-ui",
+    );
     res.insert(UiTree::new());
     let source = include_str!("../../../../testdata/accessibility/menu_answers.pscript");
     let reader = scene_play::Attachment {
@@ -254,4 +273,67 @@ fn menu_answer_pair_in_exported_player() {
         assert!(!is_open(&res));
         assert_eq!(read(&mut res), expected);
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn shown_page_queues_its_menu_cue() {
+    use engine::input::ActiveInputDevice;
+    let mut res = Resources::new();
+    let mut doc = engine::scene_sdk::SceneDocument::new_template("Harbor", 16);
+    doc.properties.insert(
+        "accessible_menu".into(),
+        serde_json::from_str(include_str!("../../../../testdata/accessibility/menu.json")).unwrap(),
+    );
+    doc.properties.get_mut("accessible_menu").unwrap()["start"] = serde_json::json!("ferry");
+    doc.properties.insert(
+        "menu_cue_sounds".into(),
+        serde_json::json!({"bell":"sounds/bell.wav"}),
+    );
+    let mut assets = AssetServer::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/timeline"
+    ));
+    let mut manifest = engine::assets::AssetManifest::default();
+    manifest
+        .files
+        .insert("sounds/bell.wav".into(), "audio/gate-bell.wav".into());
+    res.insert(super::Loading(assets.insert(super::Project {
+        scene: doc,
+        manifest,
+        scripts: Default::default(),
+    })));
+    res.insert(assets);
+    res.insert(engine::audio::Audio::new(engine::audio::AudioSettings {
+        enabled: false,
+        ..Default::default()
+    }));
+    let mut world = World::new();
+    super::load(&mut world, &mut res);
+    res.insert(UiTree::new());
+    let mut input = InputState::default();
+    input.set_binding_state(
+        InputBinding::key(KeyCode::Escape),
+        true,
+        ActiveInputDevice::KeyboardMouse,
+    );
+    res.insert(input);
+    keys(&mut world, &mut res);
+    assert_eq!(res.get::<GameMenu>().unwrap().menu.cues(), ["bell"]);
+    // No additional key press: a frame on the same page and closing it must not replay the sound.
+    pages(&mut world, &mut res);
+    keys(&mut world, &mut res);
+    assert!(!is_open(&res));
+    let mut assets = res.remove::<AssetServer>().unwrap();
+    assets.pump(&mut res);
+    let sound = assets.load_audio("sounds/bell.wav");
+    assert!(
+        assets.get(&sound).is_some(),
+        "the page requested the exported recording"
+    );
+    let audio = res.get_mut::<engine::audio::Audio>().unwrap();
+    assert_eq!(
+        audio.play_sfx(&sound, Default::default()),
+        engine::audio::VoiceId(2)
+    );
 }

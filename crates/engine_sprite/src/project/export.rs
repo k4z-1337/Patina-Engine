@@ -852,6 +852,46 @@ fn attachment_issue(
     issue
 }
 
+/// Menu sounds are scene assets, even without an emitter. Check each distinct recording
+/// once and pin its bytes and any loop sidecar for the same verified copy as other assets.
+fn checked_menu_sounds(root: &Path, doc: &SceneDocument) -> ExportResult<BTreeMap<String, String>> {
+    use engine_scene::menu_cue_sounds::{FIELD, sounds};
+    let invalid = |reason: String| {
+        ExportIssue::new(
+            "export_menu_sound_invalid",
+            format!("scene/properties/{FIELD}"),
+            &reason,
+            "Map the cue to a playable .wav or .ogg file in the project.",
+        )
+        .values("menu cues mapped to playable project sounds", reason)
+    };
+    let mut digests = BTreeMap::new();
+    for (cue, path) in sounds(doc).map_err(invalid)? {
+        if digests.contains_key(&path) {
+            continue;
+        }
+        let at = |mut issue: Box<ExportIssue>| {
+            issue.path = format!("scene/properties/{FIELD}/{cue}");
+            issue.message = format!("Game menu cue {cue:?}: {}", issue.message);
+            issue
+        };
+        let bytes = read_asset(root, &path, MAX_ASSET_FILE_BYTES).map_err(at)?;
+        #[cfg(feature = "sound-loop")]
+        crate::project_checks::check_menu_sound(&path, &bytes)
+            .map_err(|why| at(invalid(format!("{path}: {why}")).asset(&path)))?;
+        let sidecar = sound_sidecar(&path);
+        digests.insert(path, sha256_hex(&bytes));
+        if let Some(meta) = files::json_checked(root, &sidecar)
+            .map_err(ExportIssue::file)
+            .map_err(at)?
+        {
+            digests.insert(sidecar, sha256_hex(&meta));
+        }
+        check_source_count(digests.len())?;
+    }
+    Ok(digests)
+}
+
 /// Validate `doc` for export and collect its files: every check [`export_scene`] makes before
 /// it writes, shared with [`preflight_export`]. `scene_folder` is the project-relative folder of
 /// the scene's file (`""` at the project root), which its layers' tileset paths are relative to,
@@ -865,8 +905,8 @@ fn prepare(
 ) -> ExportResult<Prepared> {
     let root = root.to_owned();
     let mut artwork: u64 = 0;
-    let mut source_paths = Sources::new();
-    let mut verified = BTreeMap::new();
+    let mut verified = checked_menu_sounds(&root, doc)?;
+    let mut source_paths: Sources = verified.keys().map(|path| (path.clone(), None)).collect();
     // A layer with its own tileset is drawn from that image, as Studio draws it: the export
     // carries the image under its project path, and the game's scene names it so.
     let mut tilesets = BTreeMap::new();

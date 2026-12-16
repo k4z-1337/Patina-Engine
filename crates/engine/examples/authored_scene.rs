@@ -184,7 +184,12 @@ fn load(world: &mut World, res: &mut Resources) {
             let scripts = scripts.clone();
             let tile_size = doc.tile_size;
             let shakes = engine::scene_sdk::camera_shakes::profile(doc);
-            let menu = doc.properties.get("accessible_menu").cloned();
+            let menu = doc.properties.get("accessible_menu").map(|value| {
+                (
+                    value.clone(),
+                    engine::scene_sdk::menu_cue_sounds::sounds(doc),
+                )
+            });
             let bounds = starter::painted_bounds_px(doc);
             let manifest = manifest.clone();
             let assets = res.get_mut::<AssetServer>().unwrap();
@@ -222,9 +227,14 @@ fn load(world: &mut World, res: &mut Resources) {
                 res.insert(look);
             }
             res.insert(AudioListener2d::from_xy(center.x, center.y));
-            if menu.is_some() {
+            if let Some((menu, sounds)) = menu {
                 install_font(res);
-                scene_menu::install(res, menu.as_ref(), "patina-ui");
+                scene_menu::install(
+                    res,
+                    &menu,
+                    engine::audio::MenuSounds::new(sounds),
+                    "patina-ui",
+                );
             }
             match attachments {
                 Ok(attachments) if !attachments.is_empty() => {

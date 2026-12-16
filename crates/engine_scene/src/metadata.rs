@@ -27,6 +27,8 @@ pub const FIELDS: &[FieldSpec] = &[
     crate::camera_shakes::PROPERTY,
     #[cfg(feature = "accessibility")]
     crate::menu_access::PROPERTY,
+    #[cfg(feature = "accessibility")]
+    crate::menu_cue_sounds::PROPERTY,
     #[cfg(feature = "terrain")]
     crate::terrain::PROPERTY,
     #[cfg(feature = "nav")]

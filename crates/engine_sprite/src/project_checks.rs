@@ -217,6 +217,95 @@ impl ImportChecks {
     }
 }
 
+/// Read a menu effect with the same file limits as export and the same optional
+/// loop metadata as the player's `AssetServer::load_audio`. Play decodes it on demand.
+///
+/// # Errors
+/// The recording or its sidecar cannot be read inside this project.
+pub fn menu_sound(root: &Path, path: &str) -> Result<engine_assets::AudioAsset, String> {
+    let bytes = export::sound_bytes(root, path)?;
+    let loop_meta = export::sound_sidecar_bytes(root, path)?
+        .and_then(|meta| serde_json::from_slice(&meta).ok());
+    Ok(engine_assets::AudioAsset {
+        path: path.to_owned(),
+        bytes,
+        format: menu_format(path),
+        loop_meta,
+    })
+}
+
+fn menu_format(path: &str) -> engine_assets::AudioFormat {
+    if path.to_ascii_lowercase().ends_with(".wav") {
+        engine_assets::AudioFormat::Wav
+    } else {
+        engine_assets::AudioFormat::OggVorbis
+    }
+}
+
+#[cfg(feature = "sound-loop")]
+pub(crate) fn check_menu_sound(path: &str, bytes: &[u8]) -> Result<(), String> {
+    engine_audio::check_sfx(bytes, menu_format(path)).map_err(|e| e.to_string())
+}
+
+fn menu_sound_problems(
+    root: &Path,
+    doc: &SceneDocument,
+    checks: &mut ImportChecks,
+    out: &mut Vec<ValidationProblem>,
+) {
+    use engine_scene::{
+        menu_cue_sounds::{FIELD, sounds},
+        preview::MENU_SOUND_UNUSABLE,
+    };
+    let mut problem = |at: String, asset: Option<String>, reason: String| {
+        let hint = "Map the cue to a playable WAV or Ogg Vorbis file inside the project.";
+        out.push(ValidationProblem {
+            code: Some(MENU_SOUND_UNUSABLE),
+            severity: ProblemSeverity::Error,
+            message: format!("{reason}. {hint}"),
+            asset_kind: Some(export::AUDIO_ASSET),
+            asset_ref: asset,
+            finding: Some(ProblemFinding {
+                code: MENU_SOUND_UNUSABLE.into(),
+                path: format!("scene/properties/{at}"),
+                expected: "a playable project sound".into(),
+                got: reason,
+                hint: hint.into(),
+            }),
+            diagnostic: None,
+            entity: None,
+            material: None,
+            parameter: None,
+            size: None,
+        });
+    };
+    let mappings = match sounds(doc) {
+        Ok(mappings) => mappings,
+        Err(e) => return problem(FIELD.into(), None, e),
+    };
+    // Several captions can share a recording. Decode it once per pass even during
+    // the settle window, when its stamp cannot yet be reused across passes.
+    let mut checked = BTreeMap::new();
+    for (cue, path) in &mappings {
+        let error = checked.entry(path).or_insert_with(|| {
+            cached(&mut checks.entries, format!("menu\0{path}"), || {
+                let files = stamped(vec![
+                    root.join(path),
+                    root.join(export::sound_sidecar(path)),
+                ]);
+                let result = menu_sound(root, path);
+                #[cfg(feature = "sound-loop")]
+                let result = result.and_then(|asset| check_menu_sound(path, &asset.bytes));
+                (files, result.err())
+            })
+        });
+        if let Some(error) = error {
+            let reason = format!("Game menu cue {cue:?} cannot play `{path}`: {error}");
+            problem(format!("{FIELD}/{cue}"), Some(path.clone()), reason);
+        }
+    }
+}
+
 /// Everything Studio's Problems list shows for `doc`: [`validate_scene`] with `validators`
 /// (Studio passes its registered validators, by default
 /// [`engine_scene::starter::StarterSceneValidator`]), then, when the scene belongs to a project
@@ -492,6 +581,7 @@ pub fn asset_problems(
     out: &mut Vec<ValidationProblem>,
 ) {
     checks.begin(root);
+    menu_sound_problems(root, doc, checks, out);
     // Destructibles stand one after another in scene ID order, as every host stands them.
     #[cfg(feature = "destruction")]
     let mut standing = engine_scene::destruction::SideViewStanding::default();
