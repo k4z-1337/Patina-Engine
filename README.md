@@ -4,7 +4,7 @@ Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the w
 
 Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Several agents can share one live session, with one document and one undo history, through `patina-mcp --host` (below). Studio can also share its open map with agents on the same computer (below). An agent's edit then appears in Studio at once, under the agent's name, in Studio's own Undo History. Ctrl+Z takes back Studio's own edits, and the Undo History panel can undo any entry by its ID, as an agent can. Otherwise, neither Studio nor an agent saves over a map or script the other saved after it was opened; the save is refused and the unsaved edits are kept.
 
-![The Meadowbrook sample open in Patina Studio, with the Files panel, a tile brush on the map and the guide script open in a tab](docs/screenshots/patina-studio-files-map.png)
+![Meadowbrook in Patina Studio with the Files panel open, the Brush tool selected and guide.pscript in a second tab](docs/screenshots/patina-studio-files-map.png)
 
 ## Download Patina Studio
 
