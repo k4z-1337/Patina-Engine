@@ -10607,3 +10607,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-server-stderr-drain` (from `592415f`)
+
+Item 335 follow-up, test harness only. In a bounded pipe test, the old 65,537-byte reader closed the only read handle early and the writer got `BrokenPipe`. With a duplicate read handle still open, the writer timed out after three seconds. These are pipe reproductions. No production server hang was observed.
+
+Both the development control and the ticket-file server now drain stderr through EOF, keeping only 64 KiB. A checked u64 total includes discarded bytes. Even one byte over the limit fails with counts only. A passing run scans all captured bytes for raw and case-insensitive hex credentials. The existing five-second EOF timeout follows server shutdown.
+
+On Linux, all five ticket-file cases passed, including the live QUIC admission and resume test. The four synthetic cases passed 20 more times each, including 4 MiB writes with and without another reader. Strict Clippy for the subprocess test and workspace formatting passed.
