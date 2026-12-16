@@ -150,7 +150,13 @@ impl Server {
                 if !args.is_object() {
                     return Some(error(id, -32602, "Tool arguments must be an object"));
                 }
-                let (is_error, mut data) = match session.call_with(name, access, args, files) {
+                // Reject a queued call before any tool dispatch, including host-level
+                // commands and retries that could otherwise return a cached answer.
+                let result = session
+                    .session_mut()
+                    .map_or(Ok(()), |s| s.check_binding())
+                    .and_then(|()| session.call_with(name, access, args, files));
+                let (is_error, mut data) = match result {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };

@@ -149,6 +149,19 @@ fn document_open_round_trip_invalidates_old_revisions_and_transaction_retries() 
     let mut b = Client::launch_as(client(root, &sessions, false), "reader");
     assert_eq!(revision(&mut b), current);
     assert_eq!(xy(&mut b, "2"), json!([14.0, 8.0]));
+    let history = b.call("history_list", json!({}), true);
+    let opens: Vec<_> = history["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["command"] == "document.open")
+        .collect();
+    assert_eq!(opens.len(), 2, "{history}");
+    for (action, (from, to)) in opens.into_iter().zip([(MAP, SECOND), (SECOND, MAP)]) {
+        assert_eq!(action["actor"], "stdio:writer");
+        assert_eq!(action["from"], from);
+        assert_eq!(action["to"], to);
+    }
 }
 
 #[test]

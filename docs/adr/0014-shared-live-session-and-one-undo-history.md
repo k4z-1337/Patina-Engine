@@ -312,7 +312,7 @@ Duration options: a TTL renewed by heartbeat, or held until released.
 - Expose presence through one MCP read tool (name to be decided, for example `session_presence`) and a Studio panel fed by the same data.
 - Presence is not undoable and not durable.
 
-A prerequisite: an MCP session today holds one map for life and cannot open another. "Open documents" for agents needs a document-open capability first. That is MCP's map-switching gap.
+Agents need a way to open a saved map before the host can report which documents they have open. The Phase 3 document-open work below addresses the single-target case.
 
 ### (d) Conflict detection and resolution
 
@@ -600,6 +600,14 @@ What exists, by phase:
 - **Phase 2, in progress** (items 212–235): Studio's entries carry actor `studio` and its revisions never restart; Studio's Ctrl+Z and redo take its own entries; a drag is one change in the log; Play keeps its map; the hub closes cleanly; the `engine_mcp::embed` lend mode; and Studio hosts the session for its open map (`--share` and a Command Palette command), with one registry construction for both hosts; and the Undo History panel shows the sharing, names the agents, filters to Studio's own entries and shares or stops (item 223); and agents' file actions run against Studio's own project, the session following the shared map through renames (item 224); and Studio's own gestures carry a base: a drag, stroke or Inspector typing stops when it reaches a path an agent changed after it began (item 227); and `session_info.session` names who shares the map, and a revision conflict names where the refused edits met the newer change (`conflict_path`) (item 228); Scenario A passes locally (item 229); Studio lends its unsaved material and sprite drafts, with loop drafts still separate at item 230; Scenario A passes headless in Linux CI, so MCP-4 is "Partly implemented" (item 235). macOS and Windows CI have not reached Scenario A yet: macOS stops at item 222's Metal test first, and Windows stopped at a named-pipe test fixed in item 234.
 
 - **Phase 3 lease, merged** (hub #3268; HANDOFF item 313). Its heartbeat raised the local session handshake to version 3. Older bridges and hosts are refused at the handshake, before any challenge, and never fall back silently. While Studio answers a synchronous agent request, Studio's own lease stays alive. One optional lease per saved hosted map. The session owns the canonical map key. It exposes the relative path only. An agent's connection ID, independent of its display name, or Studio itself owns the lease. Every new acquisition gets a fresh decimal generation. Explicit release or break needs that observed generation. Orderly end of input retires the holder before the reply queue drains. A failed writer also notifies the owner, even with a blocked reader. Host expiry uses monotonic time. Reacquisition never restores a dead connection. The bounded action audit records transitions separately from map history. Scenario B now includes killing the holder.
+
+### Phase 3 document-open on `codex-document-open` (unmerged)
+
+`project_file_edit` with `op: "open"` dispatches `document.open` before file undo. It takes a saved project-relative map path, a decimal `expected_revision` and `dry_run`. A preview requires read permission and runs the same checks without changing the binding. A switch requires write permission. The bounded audit records the actor and both paths. Opening the previous map reverses the switch. It adds no document or file undo entry.
+
+One session serves one map at a time. Opening an alias of the current map changes nothing. To switch, release any lease, save outgoing edits including animator drafts, finish gestures and stop Play. The host validates a regular in-project scene up to 32 MiB and its tile chunks, then rechecks identity and saved bytes. The standalone session retains one clean return history. A third target or an operation that could overwrite that history returns `document_busy`. Upgrades that replace the session wait until this history is no longer held.
+
+A local bridge with write permission can switch maps only while it is the sole attached bridge. A successful hello reserves a place before the welcome, including for an unnamed client. Publication shares that lock. An explicit `--scene` must still match. The host rejects queued calls for an older binding with `document_changed` before looking up retries. A successful switch starts above the process revision high-water mark without changing the identity or entries of the destination history. Project drafts, audit and writer lock stay in the session. Read `session_info` again for the new revision, dirty state and recovery offer.
 
 Still outstanding on this branch:
 - an event cursor;

@@ -524,6 +524,23 @@ impl Session {
             self.require_writer()?;
         }
         self.require_revision(&a.expected_revision)?;
+        // A retained map has a real history, even though it is no longer lent
+        // to the Files command. Never rewrite it behind that history's back.
+        if let Some(map) = self.retained_path() {
+            let impact = if matches!(a.op, Op::Trash) {
+                crate::embed::lease_file_impact(
+                    self,
+                    &map,
+                    Some(required(a.path.as_ref(), "path")?),
+                    None,
+                )
+            } else {
+                file_impact(self, &map, &a)?
+            };
+            if impact.is_some() {
+                return Err(super::document::retained_busy(&map));
+            }
+        }
         let open_map = self.active_map();
         if matches!(a.op, Op::Trash) && (self.present.is_some() || self.is_lent()) {
             check_shared_trash(self, &open_map, required(a.path.as_ref(), "path")?)?;
@@ -616,9 +633,10 @@ impl Session {
         let (label, mut out) = done?;
         // A rename or move of the shared map, or an undo of one, moved the map in the program:
         // the session follows it there.
-        if let Some(held) = files.shared_map()
-            && held != open_map
-        {
+        let held = files
+            .shared_map()
+            .ok_or_else(|| super::document::changed(&open_map))?;
+        if held != open_map {
             self.hosted_map_moved(&held);
         }
         let revision = files.history().revision();

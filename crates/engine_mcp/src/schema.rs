@@ -97,6 +97,11 @@ pub fn destructive_commands(name: &str) -> &'static [&'static str] {
 /// growing `tools/list`. `(tool, field, description)`.
 pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
+        "project_file_edit",
+        "scene",
+        "document.open returns the target scene, changed, dry_run, dirty and decimal revision. Preview keeps the current revision. After a switch read session_info for recovery, lease and the new revision. Reopening the same map changes nothing.",
+    ),
+    (
         "net_preset",
         "pair_status",
         "The two-player preview is shared with Studio when it hosts the map. Read revision (decimal string), running, tick, axes, views (positions in 1/64 pixels by observer, avatar and x/y), digest, can_undo, can_redo and a recent actor audit. The schema describes one command. The preview has its own history and leaves the map unchanged.",
@@ -280,7 +285,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
+        "Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Preview as a reader. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses unsaved maps and sound loops (file_has_unsaved_edits, path, kind). For a hosted loop without a tab, review with sound_loop read then save with the draft revision. Supports dry_run.",
     ),
     (
         "project_upgrade",
@@ -537,7 +542,7 @@ pub fn tools() -> Vec<Tool> {
             description: "Studio's Files-panel operations. Supports dry_run.",
             access: Access::PreviewOrWrite,
             input: object(
-                json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo"]},"path":string(),"new_name":string(),"folder":string()}),
+                json!({"expected_revision":decimal(),"dry_run":{"type":"boolean"},"op":{"enum":["create","rename","move","trash","undo","open"]},"path":string(),"new_name":string(),"folder":string()}),
                 &["expected_revision", "dry_run", "op"],
             ),
         },
