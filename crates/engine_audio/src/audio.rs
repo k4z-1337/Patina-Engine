@@ -2,6 +2,9 @@
 //! their sound is decoded, resolves music states, and forwards [`MixerCommand`]s to the
 //! output backend.
 
+mod menu;
+pub use menu::MenuSounds;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, Weak};
@@ -968,6 +971,65 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn menu_caption_queues_one_effect_per_show_and_reports_decode_failure_once() {
+        let (audio, rx, mut res, server) = setup();
+        res.insert(audio);
+        res.insert(server);
+        let mut menu = MenuSounds::new(Ok([
+            ("bell".into(), "sounds/bell.wav".into()),
+            ("bad".into(), "bad.wav".into()),
+        ]
+        .into()));
+        let first = menu
+            .play(&mut res, "ferry", "bell", |assets, path| {
+                assert_eq!(path, "sounds/bell.wav");
+                Ok(assets.insert(wav_asset(0.5, 100, 1_000)))
+            })
+            .unwrap();
+        menu.play(&mut res, "ferry", "bad", |assets, _| {
+            Ok(assets.insert(wav_asset(0.5, 0, 1_000)))
+        })
+        .unwrap();
+        menu.check(&res, |_, _, _| panic!("still decoding"));
+        let mut audio = res.remove::<Audio>().unwrap();
+        let mut server = res.remove::<AssetServer>().unwrap();
+        run_until(
+            &mut audio,
+            &mut res,
+            &mut server,
+            &mut EventReader::default(),
+            |a| a.pending_len() == 0,
+        );
+        res.insert(audio);
+        res.insert(server);
+        assert!(
+            matches!(rx.try_recv(), Ok(MixerCommand::PlaySfx { id, bus: Bus::Sfx, .. }) if id == first)
+        );
+        assert!(rx.try_recv().is_err());
+        let mut failures = Vec::new();
+        menu.check(&res, |page, cue, why| {
+            assert_eq!(page, "ferry");
+            failures.push((cue.to_owned(), why.to_owned()));
+        });
+        // The test link captures commands without opening a device.
+        assert_eq!(
+            failures,
+            [
+                (
+                    "bell".into(),
+                    "`sounds/bell.wav`: audio output is silent".into()
+                ),
+                ("bad".into(), "`bad.wav`: audio decoding failed".into()),
+            ]
+        );
+        menu.check(&res, |_, _, _| panic!("duplicate warning"));
+        let next = menu
+            .play(&mut res, "back", "bell", |_, _| panic!("already loaded"))
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(MixerCommand::PlaySfx { id, .. }) if id == next));
     }
 
     #[test]
