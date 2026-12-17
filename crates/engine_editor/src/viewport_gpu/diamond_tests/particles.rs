@@ -49,7 +49,12 @@ fn projected_bursts_keep_layer_order_blend_and_birth_position() {
     // P(64,-32) = (48,8). Subtract the 12px height and the camera at
     // (0,8), so the 32 × 32 quad is centred at screen (208,78).
     let check = |frame: &[u8]| {
-        for (i, (pixel, background)) in frame.chunks_exact(4).zip(plain.chunks_exact(4)).enumerate()
+        for (i, (pixel, background)) in frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(plain.as_chunks::<4>().0.iter())
+            .enumerate()
         {
             let (x, y) = (i % 320, i / 320);
             if (192..224).contains(&x) && (62..94).contains(&y) {
@@ -105,11 +110,11 @@ fn textured_burst_without_a_character_uses_the_project_image_and_full_pool() {
     let edit = shot(&gpu, &mut renderer, &studio);
     // A scenery-only map follows the first transform, with no actor offset.
     // P(32,-16) - 12px height places the centre at screen (184,82).
-    for (i, pixel) in edit.chunks_exact(4).enumerate() {
+    for (i, pixel) in edit.as_chunks::<4>().0.iter().enumerate() {
         let i = i32::try_from(i).unwrap();
         let (x, y) = (i % 320 - 168, i / 320 - 66);
         if (0..32).contains(&x) && (0..32).contains(&y) {
-            assert_eq!(pixel, quadrant(x, y), "source ({x},{y})");
+            assert_eq!(*pixel, quadrant(x, y), "source ({x},{y})");
         } else {
             assert_eq!(pixel, &edit[..4], "spill at ({x},{y})");
         }

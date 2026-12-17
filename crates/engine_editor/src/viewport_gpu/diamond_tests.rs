@@ -192,14 +192,14 @@ fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
         assert_eq!(game_frame_center(&studio), ISO.to_view(center));
         let edit = shot(&gpu, &mut renderer, &studio);
         let mut covered = 0;
-        for (i, pixel) in edit.chunks_exact(4).enumerate() {
+        for (i, pixel) in edit.as_chunks::<4>().0.iter().enumerate() {
             let i = i32::try_from(i).unwrap();
             let (x, y) = (i % 320 - 160, i / 320 - 90);
             // Inverse-project the pixel centre (x + 0.5, y + 0.5), translate
             // to the first cell and floor, independently of the production code.
             let (u, v) = (x + 2 * y + 1 + side, 2 * y - x + side);
             if (0..2 * side).contains(&u) && (0..2 * side).contains(&v) {
-                assert_eq!(pixel, quadrant(u, v), "sample ({x},{y}) from ({u},{v})");
+                assert_eq!(*pixel, quadrant(u, v), "sample ({x},{y}) from ({u},{v})");
                 covered += 1;
             } else {
                 assert_eq!(pixel, &edit[..4], "spill at ({x},{y})");
@@ -240,7 +240,9 @@ fn picking_and_pixels_agree_on_projected_feet_and_explicit_layers() {
     let chest = ISO.to_logical(Vec2::new(0., -18.));
     let red_pixels = |frame: &[u8]| {
         frame
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|p| p[0] > 0 && p[1] == 0 && p[2] == 0)
             .count()
     };
@@ -380,14 +382,26 @@ fn disabled_masks_still_honor_draw_sprite_for_color_and_picking() {
         };
         let logical = ISO.to_logical(probe);
         let shown = shot(&gpu, &mut renderer, &studio);
-        assert!(shown.chunks_exact(4).any(|pixel| pixel != &shown[..4]));
+        assert!(
+            shown
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel != &shown[..4])
+        );
         assert_eq!(studio.pick_entity_at(logical), Some(actor));
         let mask = "engine.sprite_mask";
         studio
             .set_entity_property(actor, mask, "enabled", json!(false), None)
             .unwrap();
         let hidden = shot(&gpu, &mut renderer, &studio);
-        assert!(hidden.chunks_exact(4).all(|pixel| pixel == &hidden[..4]));
+        assert!(
+            hidden
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel == &hidden[..4])
+        );
         assert_eq!(studio.pick_entity_at(logical), None);
         studio.start_play().unwrap();
         assert!(hidden == shot(&gpu, &mut renderer, &studio));
@@ -423,12 +437,12 @@ fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
         assert_eq!(game_frame_center(studio), center);
         let pixels = shot(&gpu, &mut renderer, studio);
         // Rotation takes (2 * (u - px), v - py) to (py - v, 2 * (u - px)).
-        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+        for (i, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
             let i = i32::try_from(i).unwrap();
             let (x, y) = (i % 320 - 160, i / 320 - 90);
             let (u, v) = (pivot.x + y.div_euclid(2), pivot.y - 1 - x);
             if (0..32).contains(&u) && (0..32).contains(&v) {
-                assert_eq!(pixel, quadrant(u, v), "{pivot:?} at ({x},{y})");
+                assert_eq!(*pixel, quadrant(u, v), "{pivot:?} at ({x},{y})");
             } else {
                 assert_eq!(pixel, &pixels[..4], "{pivot:?} spill at ({x},{y})");
             }
@@ -499,8 +513,10 @@ fn shifted_fine_collision_grid_matches_painted_pixels_in_both_views() {
         );
         let mut count = 0;
         for (i, (a, b)) in painted
-            .chunks_exact(4)
-            .zip(empty.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(empty.as_chunks::<4>().0.iter())
             .enumerate()
         {
             let i = i32::try_from(i).unwrap();
