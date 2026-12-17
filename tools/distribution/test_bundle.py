@@ -147,6 +147,7 @@ class ReleaseTests(unittest.TestCase):
                         if Path(name).suffix.lower() in MARKDOWN_SUFFIXES}
             # Keep the minimum even if a guide is removed from SDK_FILES itself.
             minimum = {"README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
+                       "docs/build-plan.md",
                        "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
                        "docs/design/NETWORKING_DESIGN.md"}
             for guide in sorted(minimum | declared):
@@ -155,6 +156,12 @@ class ReleaseTests(unittest.TestCase):
             for guide, link in broken_sdk_links(sdk):
                 with self.subTest(guide=guide, link=link):
                     self.fail(f"Broken SDK link in {guide}: {link}")
+            # Use the checked-in workflow definitions in the guide, including
+            # the two that build the workspace and assemble the download.
+            for workflow in ("ci", "browser-2d", "performance-2d", "release"):
+                path = Path(".github/workflows") / f"{workflow}.yml"
+                with self.subTest(path=path):
+                    self.assertEqual((sdk / path).read_bytes(), (bundle.ROOT / path).read_bytes())
             # Recreate the missing soak plan in this temporary SDK. The networking
             # guide must report its own broken link even if README also links there.
             (sdk / "docs/netem-soak.md").rename(sdk.parent / "netem-soak.md")
