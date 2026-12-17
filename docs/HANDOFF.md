@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-Follow the [2D acceptance and build order](build-plan.md) agreed on 17 December (#4098). All four hosted checks passed on `86737ba`, including Windows native tests and three extracted downloads. The network test stopped in read-only preflight (item 398). Verify the parser correction on the next hosted run and obtain fresh approval before another attempt. Playable isometric maps are in progress on a branch. Keep M7 parked and the four held changes separate. The Windows hardware run measured offscreen rendering. Preview 2 remains a candidate in preparation.
+Follow the [2D acceptance and build order](build-plan.md) agreed on 17 December (#4098). All four hosted checks passed on `86737ba`, including Windows native tests and three extracted downloads. The network test stopped in read-only preflight (item 398). The download check on `aa951db` failed before packaging because the SDK omitted the build plan. Verify the replacement revision on all three systems (item 399). Require all hosted results green and fresh approval for a new private test. Playable isometric maps are in progress on a branch. Keep M7 parked and the four held changes separate. The Windows hardware run measured offscreen rendering. Preview 2 remains a candidate in preparation.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10645,6 +10645,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 397. **Acceptance and build order.** The [plan](build-plan.md) separates the 2D acceptance run, subsequent 2D parity work and the conditional 3D milestones. Keep proof tied to a revision and device. Extend the existing commands, templates, replay, budgets and shared session. The first checkpoint changes documentation only.
 
 398. **Network test preflight.** On `86737ba` the driver rejected a Linux address metric before privileged setup. No connection or outage was measured. The driver now reads an optional numeric metric after each prefix, checks every network for overlap and compares the full address rows for drift. The synthetic case reproduced the failure and 38 offline driver tests passed after the correction. The [plan](netem-soak.md) still requires a green revision and new approval before any further run.
+
+399. **Build plan in the SDK.** The installed guide scan reproduced two broken links from this handoff. Include the [build plan](build-plan.md) and both missing workflow definitions. Check all four referenced workflows byte for byte and scan every installed Markdown link. All 24 distribution tests pass locally. The publish decision remains separate.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
