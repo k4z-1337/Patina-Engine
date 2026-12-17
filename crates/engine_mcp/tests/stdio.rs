@@ -110,7 +110,15 @@ impl Client {
         Self::launch_as(command, "test-studio")
     }
     /// Launches and initializes a client that names itself `name`.
-    fn launch_as(mut command: Command, name: &str) -> Self {
+    fn launch_as(command: Command, name: &str) -> Self {
+        // Exercise existing clients and their strict one-page budgets unchanged.
+        Self::with_capabilities(
+            command,
+            name,
+            json!({"experimental":{"patina":{"toolSurface":"legacy"}}}),
+        )
+    }
+    fn with_capabilities(mut command: Command, name: &str, capabilities: Value) -> Self {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -122,7 +130,7 @@ impl Client {
             child,
             id: 0,
         };
-        let r=c.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":name,"version":"1"}}));
+        let r=c.rpc("initialize",json!({"protocolVersion":"2025-11-25","capabilities":capabilities,"clientInfo":{"name":name,"version":"1"}}));
         assert_eq!(r["result"]["protocolVersion"], "2025-11-25");
         c.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         c
@@ -378,6 +386,8 @@ fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
 mod actors;
 #[path = "cases/game_frame.rs"]
 mod game_frame;
+#[path = "cases/game_projection.rs"]
+mod game_projection;
 #[path = "cases/lend.rs"]
 mod lend;
 #[path = "cases/shared_session.rs"]
@@ -584,3 +594,9 @@ mod document_history;
 
 #[path = "cases/viewport.rs"]
 mod viewport;
+
+#[path = "cases/review.rs"]
+mod review;
+
+#[path = "cases/discovery.rs"]
+mod discovery;

@@ -335,6 +335,7 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         options,
         proxy,
         pair: play_pair::Windows::default(),
+        gamepad: engine_input::DesktopGamepad::new(),
         gpu: None,
         last_frame_instant: Instant::now(),
         rendered_frames: 0,
@@ -388,6 +389,7 @@ struct PatinaStudioDesktopApp {
     options: StudioLaunchOptions,
     proxy: EventLoopProxy<StudioEvent>,
     pair: play_pair::Windows,
+    gamepad: Option<engine_input::DesktopGamepad>,
     gpu: Option<DesktopGpuState>,
     last_frame_instant: Instant,
     rendered_frames: u32,
@@ -562,6 +564,10 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     self.keyboard_input_step = self.keyboard_input_step.saturating_add(1);
                 }
 
+                self.ui_state.pad_movement =
+                    self.gamepad.as_mut().map_or(glam::Vec2::ZERO, |pad| {
+                        pad.movement_axis(raw_input.focused && self.studio.pie.is_some())
+                    });
                 self.ui_state.icon_tex_id = Some(gpu.icon_egui_tex.id());
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
                 let atlas_tex_id = gpu.atlas_egui_tex.id();
@@ -1471,19 +1477,29 @@ impl StudioState {
         queue: &wgpu::Queue,
     ) -> Option<engine_mcp::embed::PumpReport> {
         self.pump_with_capture(Some(&mut |studio| {
-            let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
-            let limit = device.limits().max_texture_dimension_2d;
-            if width.max(height) > limit {
-                return Err(format!(
-                    "Game frame {width}x{height} exceeds the GPU's {limit}px limit."
-                ));
-            }
-            let texture =
-                renderer.render_game_frame_to_texture(device, queue, studio, width, height);
-            let pixels = read_wgpu_rgba(device, queue, &texture, width, height, texture.format())?;
-            engine_debug::RgbaImage::from_raw(width, height, pixels)?.encode_png()
+            read_game_frame(studio, renderer, device, queue)
         }))
     }
+}
+
+/// Shared with offscreen journeys. The renderer takes a read-only Studio
+/// borrow and never advances input, simulation or the editor layout.
+pub(crate) fn read_game_frame(
+    studio: &StudioState,
+    renderer: &mut WgpuViewportRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Result<engine_debug::RgbaImage, String> {
+    let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
+    let limit = device.limits().max_texture_dimension_2d;
+    if width.max(height) > limit {
+        return Err(format!(
+            "Game frame {width}x{height} exceeds the GPU's {limit}px limit."
+        ));
+    }
+    let texture = renderer.render_game_frame_to_texture(device, queue, studio, width, height);
+    let pixels = read_wgpu_rgba(device, queue, &texture, width, height, texture.format())?;
+    engine_debug::RgbaImage::from_raw(width, height, pixels)
 }
 
 fn finish_comment_capture(
@@ -1496,9 +1512,7 @@ fn finish_comment_capture(
     if !ui.comments.capture_requested() {
         return;
     }
-    let texture = renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
-    let result = read_wgpu_rgba(device, queue, &texture, 640, 360, texture.format())
-        .and_then(|pixels| engine_debug::RgbaImage::from_raw(640, 360, pixels))
+    let result = read_game_frame(studio, renderer, device, queue)
         .and_then(|frame| ui.comments.save(studio, &frame));
     if let Err(e) = result {
         studio.last_error_banner = Some(e);
@@ -1627,6 +1641,25 @@ fn save_wgpu_texture_png(
     writer.write_image_data(&rgba).map_err(|e| e.to_string())
 }
 
+pub(crate) fn offscreen_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    // Honor an explicitly selected offscreen backend without silently
+    // substituting another. Otherwise preserve Studio's primary → GL order.
+    if std::env::var_os("WGPU_BACKEND").is_some() {
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        return pollster::block_on(async {
+            let instance = studio_instance(desc.backends, None).await;
+            studio_device(&instance, None).await
+        });
+    }
+    pollster::block_on(with_gl_fallback(
+        "No headless wgpu adapter could draw Patina Studio",
+        async |backends| {
+            let instance = studio_instance(backends, None).await;
+            studio_device(&instance, None).await
+        },
+    ))
+}
+
 fn run_headless_patina_studio(
     mut studio: StudioState,
     mut keyboard_baseline: Option<SceneDocument>,
@@ -1638,13 +1671,7 @@ fn run_headless_patina_studio(
     let width = headless_extent(log_w, zoom, 320)?;
     let height = headless_extent(log_h, zoom, 240)?;
 
-    let (adapter, device, queue) = pollster::block_on(with_gl_fallback(
-        "No headless wgpu adapter could draw Patina Studio",
-        async |backends| {
-            let instance = studio_instance(backends, None).await;
-            studio_device(&instance, None).await
-        },
-    ))?;
+    let (adapter, device, queue) = offscreen_device()?;
     log_studio_backend(&adapter, &mut studio);
     let max = device.limits().max_texture_dimension_2d;
     if width > max || height > max {

@@ -8,9 +8,13 @@
 //! - `WgpuViewportRenderer` (dual-grid 4-corner Wang autotiling, external project tilesets/sprites/props
 //!   with Aseprite JSON frame-0 & slice-pivot parity, Y-sorted draw layers, and non-character missing-asset pins).
 
+mod diamond;
+#[cfg(test)]
+mod diamond_tests;
 #[cfg(test)]
 mod grid_tests;
 mod imported;
+mod particles;
 mod surfaces;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -21,23 +25,25 @@ use engine_core::{Entity, Transform};
 use engine_render::material::{MaterialInstance2d, TileFilterTarget, TileSurfaceFilter};
 use engine_render::{ExtractedLight, LightInstance};
 use engine_scene::lights2d::{point_light, spot_light};
-use glam::{IVec2, Vec2};
+use glam::{IVec2, Mat2, Vec2};
 use serde::Deserialize;
 use serde_json::Value;
 use wgpu::util::DeviceExt;
 
 use crate::sample::PlayerSpawn;
+use crate::state::game_projection::LayerGrid;
 use crate::state::{
     GAME_VIEW_PX, GridProjection, StudioState, StudioTheme, StudioTool, extract_xy,
 };
 
-/// The clean game frame and its comment pins both use logical world pixels.
-/// Shake is already a screen-space offset, so never unproject it.
+/// The clean frame and comment pins share one projected camera. A transient
+/// edit view never changes game pixels. Shake already uses screen-space axes.
 pub(crate) fn game_frame_center(studio: &StudioState) -> Vec2 {
+    let projection = studio.game_projection();
     let Some(play) = &studio.pie else {
-        return studio.clamped_game_camera_center();
+        return projection.to_view(studio.clamped_game_camera_center());
     };
-    studio.camera_center() + play.camera_shake
+    projection.to_view(studio.camera_center()) + play.camera_shake
 }
 
 /// The whole-number zoom at which a `size` game frame shows the game's view: the largest one
@@ -572,6 +578,8 @@ struct QuadInstance {
     tint: [f32; 4],
     // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline; [1] = rotation in
     // radians about the quad's centre (y down), 0 for none. [2] = camera-relative position for flat grid lines only.
+    // Mode 3 is an affine sprite or ground cell. See QuadInstance::set_axes.
+    // An affine particle uses [2] = 2 for alpha-weighted additive blending.
     shape_flags: [f32; 4],
 }
 
@@ -650,7 +658,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
     // Turned quads (destruction pieces) rotate about their centre; every other quad keeps
     // exactly the corner it had.
     let turn = inst.shape_flags.y;
-    if (turn != 0.0) {
+    let affine = inst.shape_flags.x == 3.0;
+    if (affine) {
+        let dx = vec2<f32>(inst.world_size.x, inst.shape_flags.y);
+        let dy = vec2<f32>(inst.shape_flags.w, inst.world_size.y);
+        world_pos = inst.world_min + c.x * dx + c.y * dy;
+    } else if (turn != 0.0) {
         let mid = inst.world_min + 0.5 * inst.world_size;
         let d = world_pos - mid;
         let s = sin(turn);
@@ -658,7 +671,10 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
         world_pos = mid + vec2<f32>(d.x * k - d.y * s, d.x * s + d.y * k);
     }
     let relative = select(world_pos - u_view.camera_center, world_pos, inst.shape_flags.z == 1.0);
-    let screen_px = round(relative * u_view.zoom_scale + u_view.viewport_size * 0.5);
+    // Projected neighbours share their actual edges, including half-texel
+    // offsets. Rounding each vertex independently distorts the tile basis.
+    let screen = relative * u_view.zoom_scale + u_view.viewport_size * 0.5;
+    let screen_px = select(round(screen), screen, affine);
     let ndc = vec2<f32>(
         (screen_px.x / u_view.viewport_size.x) * 2.0 - 1.0,
         1.0 - (screen_px.y / u_view.viewport_size.y) * 2.0,
@@ -669,12 +685,19 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
     out.uv = mix(inst.uv_min, inst.uv_max, c);
     out.tint = inst.tint;
     out.local_uv = c;
-    out.shape_mode = inst.shape_flags.x;
+    let art = select(-1.0, -2.0, inst.shape_flags.z == 2.0);
+    out.shape_mode = select(inst.shape_flags.x, art, affine);
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+// The shared art pages are sRGB textures sampled with nearest filtering.
+// Recover the source bytes for the game's Rgba8Unorm compositing.
+fn srgb(rgb: vec3<f32>) -> vec3<f32> {
+    let hi = 1.055 * pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, 12.92 * rgb, rgb <= vec3<f32>(0.0031308));
+}
+
+fn shade(in: VsOut, game: bool) -> vec4<f32> {
     let manhattan = abs(in.local_uv.x - 0.5) + abs(in.local_uv.y - 0.5);
     if (in.shape_mode > 0.5 && manhattan > 0.5) {
         discard;
@@ -687,10 +710,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.shape_mode > 0.5 && in.shape_mode < 1.5 && manhattan > 0.468) {
         out_col = vec4<f32>(out_col.rgb * 0.78, out_col.a);
     }
+    if (game) {
+        // Editor guides have a linear tint. Art and particle tints are raw
+        // sRGB values just as in the game's sprite and particle passes.
+        var rgb: vec3<f32>;
+        if (in.shape_mode < 0.0) {
+            rgb = round(srgb(texel.rgb) * 255.0) * (1.0 / 255.0) * in.tint.rgb;
+        } else {
+            rgb = srgb(out_col.rgb);
+        }
+        // Premultiplied over gives alpha-weighted addition when the outgoing
+        // alpha is zero. Each emitter can keep its place in the layer order.
+        return vec4<f32>(rgb * out_col.a, select(out_col.a, 0.0, in.shape_mode == -2.0));
+    }
     if (out_col.a <= 0.005) {
         discard;
     }
     return out_col;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in, false);
+}
+
+@fragment
+fn fs_game(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in, true);
 }
 "#;
 
@@ -1188,6 +1234,7 @@ fn rgba_len(width: u32, height: u32) -> Option<usize> {
 /// Built-in pixel-crisp `wgpu` scene & gizmo renderer targeting `ViewportRenderTarget`.
 pub struct WgpuViewportRenderer {
     pipeline: wgpu::RenderPipeline,
+    diamond_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
@@ -1316,47 +1363,24 @@ impl GlowPass {
         })
     }
 
-    /// The glow of each visible point and spot light of the scene, at its live position in
-    /// Play: what the exported game draws (`ExtractedLight::point` and `spot` over the scene's
-    /// own component decoders, at the game's default light intensity and whole-texel zoom).
-    /// `project` maps a light's position to the view: the identity in the flat view, and
-    /// `logical_to_view` in the isometric one, where the same glow is a billboard like the
-    /// sprites (a schematic; the game has no isometric view).
-    fn gather(
-        &mut self,
-        studio: &StudioState,
-        live: &HashMap<engine_scene::SceneEntityId, Vec2>,
-        project: impl Fn(Vec2) -> Vec2,
-    ) {
-        self.lights.clear();
+    /// Resolve each visible lamp from the same effective properties and projected
+    /// position as its sprite. In Play these include temporary Inspector edits.
+    fn gather_at(&mut self, values: &std::collections::BTreeMap<String, Value>, at: Vec2) {
+        let point = values
+            .get("engine.point_light2d")
+            .and_then(|v| point_light(v).ok())
+            .and_then(|l| ExtractedLight::point(&l, at));
+        let spot = values
+            .get("engine.spot_light2d")
+            .and_then(|v| spot_light(v).ok())
+            .and_then(|l| ExtractedLight::spot(&l, at, None));
         let global = engine_render::LightSettings::default().intensity;
-        for (id, record) in &studio.doc.entities {
-            let Ok(values) = record.resolve_components(&studio.registry, &studio.prefabs) else {
-                continue;
-            };
-            if values
-                .get("engine.visibility")
-                .and_then(|v| v["visible"].as_bool())
-                == Some(false)
-            {
-                continue;
-            }
-            let at = project(live.get(id).copied().unwrap_or_else(|| extract_xy(&values)));
-            let point = values
-                .get("engine.point_light2d")
-                .and_then(|v| point_light(v).ok())
-                .and_then(|l| ExtractedLight::point(&l, at));
-            let spot = values
-                .get("engine.spot_light2d")
-                .and_then(|v| spot_light(v).ok())
-                .and_then(|l| ExtractedLight::spot(&l, at, None));
-            self.lights.extend(
-                point
-                    .into_iter()
-                    .chain(spot)
-                    .map(|l| LightInstance::new(&l, global, 1)),
-            );
-        }
+        self.lights.extend(
+            point
+                .into_iter()
+                .chain(spot)
+                .map(|l| LightInstance::new(&l, global, 1)),
+        );
     }
 
     /// Adds this frame's glow to `view` (the target's gamma-space view). More lights than a
@@ -1524,42 +1548,54 @@ impl WgpuViewportRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("patina_studio_viewport_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: QUAD_INSTANCE_BYTES,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x2,
-                        1 => Float32x2,
-                        2 => Float32x2,
-                        3 => Float32x2,
-                        4 => Float32x4,
-                        5 => Float32x4,
-                    ],
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: ViewportRenderTarget::RENDER_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |format, fragment: &'static str, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("patina_studio_viewport_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: QUAD_INSTANCE_BYTES,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2,
+                            1 => Float32x2,
+                            2 => Float32x2,
+                            3 => Float32x2,
+                            4 => Float32x4,
+                            5 => Float32x4,
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipeline(
+            ViewportRenderTarget::RENDER_FORMAT,
+            "fs_main",
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let diamond_pipeline = make_pipeline(
+            wgpu::TextureFormat::Rgba8Unorm,
+            "fs_game",
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
 
         let max_quad_buffer_bytes = device.limits().max_buffer_size;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1572,6 +1608,7 @@ impl WgpuViewportRenderer {
         let glow = GlowPass::new(device, &uniform_buffer);
         Self {
             pipeline,
+            diamond_pipeline,
             bgl,
             atlas_sampler,
             uniform_buffer,
@@ -1607,6 +1644,16 @@ impl WgpuViewportRenderer {
         None
     }
 
+    fn set_external_scope(&mut self, scope_prefix: &str) {
+        if self.external_scope != scope_prefix {
+            // Imported sprites and surface pages manage their own lifetimes.
+            self.external_textures
+                .retain(|k, _| k.starts_with("import/") || k.starts_with("surface::"));
+            self.external_probes.clear();
+            scope_prefix.clone_into(&mut self.external_scope);
+        }
+    }
+
     fn ensure_external_texture(
         &mut self,
         device: &wgpu::Device,
@@ -1623,15 +1670,7 @@ impl WgpuViewportRenderer {
         #[cfg(target_family = "wasm")]
         let scope_prefix = String::from("wasm");
 
-        // Textures of a project or scene no longer open would otherwise stay on the GPU (and
-        // their pixels in memory) for the rest of the session. Imports manage their own.
-        if self.external_scope != scope_prefix {
-            // Surface pages (`surface::`) follow the project in `surfaces`.
-            self.external_textures
-                .retain(|k, _| k.starts_with("import/") || k.starts_with("surface::"));
-            self.external_probes.clear();
-            self.external_scope.clone_from(&scope_prefix);
-        }
+        self.set_external_scope(&scope_prefix);
         let key = format!("{scope_prefix}::{stem_or_rel}");
         if self.external_needs_load(&key) {
             #[cfg(not(target_family = "wasm"))]
@@ -1948,8 +1987,16 @@ impl WgpuViewportRenderer {
 
         let vp_size = Vec2::new(target.width as f32, target.height as f32);
         let ts = studio.doc.tile_size.max(1) as f32;
-        let is_iso =
-            !hide_editor_chrome && studio.camera().projection == GridProjection::Isometric2to1;
+        let game_projection = studio.game_projection();
+        let projection = if hide_editor_chrome {
+            game_projection
+        } else {
+            studio.camera().projection
+        };
+        let is_iso = projection == GridProjection::Isometric2to1;
+        // A temporary isometric grid on an orthogonal game keeps its schematic overlay.
+        let diamond_map = game_projection == GridProjection::Isometric2to1;
+        let diamond = is_iso && diamond_map;
         let zoom = if hide_editor_chrome {
             // The game's own scale; `render_game_frame_to_texture` upscales the result.
             1.0
@@ -1962,75 +2009,65 @@ impl WgpuViewportRenderer {
             studio.camera().center_world
         };
 
-        let (view_min, view_max) = if is_iso {
-            let corners = [
-                studio.camera().screen_to_world(Vec2::ZERO, vp_size, ts),
-                studio
-                    .camera()
-                    .screen_to_world(Vec2::new(vp_size.x, 0.0), vp_size, ts),
-                studio
-                    .camera()
-                    .screen_to_world(Vec2::new(0.0, vp_size.y), vp_size, ts),
-                studio.camera().screen_to_world(vp_size, vp_size, ts),
-            ];
-            let mut min_l = corners[0];
-            let mut max_l = corners[0];
-            for c in &corners[1..] {
-                min_l = min_l.min(*c);
-                max_l = max_l.max(*c);
+        let cell_bounds = |ts: f32| {
+            if is_iso {
+                let half = vp_size * 0.5 / zoom;
+                let (min_l, max_l) =
+                    projection.logical_bounds(active_cam_center - half, active_cam_center + half);
+                (
+                    (min_l / ts)
+                        .floor()
+                        .as_ivec2()
+                        .saturating_sub(IVec2::splat(2)),
+                    (max_l / ts)
+                        .ceil()
+                        .as_ivec2()
+                        .saturating_add(IVec2::splat(2)),
+                )
+            } else {
+                let half_world = (vp_size * 0.5) / zoom + Vec2::splat(ts * 2.0);
+                let world_min = active_cam_center - half_world;
+                let world_max = active_cam_center + half_world;
+                (
+                    (world_min / ts)
+                        .floor()
+                        .as_ivec2()
+                        .saturating_sub(IVec2::ONE),
+                    (world_max / ts)
+                        .ceil()
+                        .as_ivec2()
+                        .saturating_add(IVec2::ONE),
+                )
             }
-            (
-                (min_l / ts)
-                    .floor()
-                    .as_ivec2()
-                    .saturating_sub(IVec2::splat(2)),
-                (max_l / ts)
-                    .ceil()
-                    .as_ivec2()
-                    .saturating_add(IVec2::splat(2)),
-            )
-        } else {
-            let half_world = (vp_size * 0.5) / zoom + Vec2::splat(ts * 2.0);
-            let world_min = active_cam_center - half_world;
-            let world_max = active_cam_center + half_world;
-            (
-                (world_min / ts)
-                    .floor()
-                    .as_ivec2()
-                    .saturating_sub(IVec2::ONE),
-                (world_max / ts)
-                    .ceil()
-                    .as_ivec2()
-                    .saturating_add(IVec2::ONE),
-            )
         };
-        // Preserve the tile art's existing iso window. Grid lines must follow
-        // the camera even when the visible cells lie outside that window.
-        let (min_tx, max_tx, min_ty, max_ty) = if is_iso {
-            (
-                view_min.x.max(-64),
-                view_max.x.min(64),
-                view_min.y.max(-64),
-                view_max.y.min(64),
-            )
-        } else {
-            (view_min.x, view_max.x, view_min.y, view_max.y)
+        let (view_min, view_max) = cell_bounds(ts);
+        let grid = studio.doc.tile_size.max(1);
+        let paint = studio.grid_for(&studio.active_layer);
+        let paint_size = paint.size();
+        let local_cells = |layer: LayerGrid| {
+            let (lo, hi) = if layer.cell_px == grid {
+                (view_min, view_max)
+            } else {
+                cell_bounds(layer.size())
+            };
+            diamond::local_cells(lo, hi, layer.origin, layer.cell_px)
         };
 
-        let tile_box_at = |logical_min: Vec2| -> (Vec2, Vec2, f32) {
+        let cell_box_at = |logical_min: Vec2, ts: f32| -> (Vec2, Vec2, f32) {
             if is_iso {
-                let top_center = studio.camera().logical_to_view(logical_min, ts);
+                let top_center = projection.to_view(logical_min);
                 (
                     Vec2::new(top_center.x - ts * 0.5, top_center.y),
                     Vec2::new(ts, ts * 0.5),
-                    1.0,
+                    if diamond { diamond::AFFINE } else { 1.0 },
                 )
             } else {
                 (logical_min, Vec2::splat(ts), 0.0)
             }
         };
 
-        let tile_box = |tx: i32, ty: i32| tile_box_at(Vec2::new(tx as f32 * ts, ty as f32 * ts));
+        let layer_box = |cell, layer: LayerGrid| cell_box_at(layer.min(cell), layer.size());
+        let tile_box = |tx: i32, ty: i32| layer_box(IVec2::new(tx, ty), paint);
 
         // 1. Subtle studio dot-matrix canvas outside painted tiles (`map-workspace-dark`).
         if !hide_editor_chrome && studio.pie.is_none() && !is_iso {
@@ -2039,10 +2076,11 @@ impl WgpuViewportRenderer {
                 StudioTheme::PatinaLight => srgb_u8_to_linear([176, 184, 188, 255]),
             };
             let dot_sz = (2.0 / zoom).max(1.0);
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
+            let (first, last) = local_cells(paint);
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
                     self.push_solid_rect(
-                        Vec2::new(tx as f32 * ts, ty as f32 * ts),
+                        paint.min(IVec2::new(tx, ty)),
                         Vec2::splat(dot_sz),
                         dot_col,
                     );
@@ -2052,29 +2090,39 @@ impl WgpuViewportRenderer {
 
         // Unified entity collector so Studio Edit and Studio Play (`PreviewSession`) resolve IDENTICAL sprites/props!
         let mut live_positions: HashMap<engine_scene::SceneEntityId, Vec2> = HashMap::new();
+        let mut live_linear = HashMap::new();
         let mut extra_pie_actors: Vec<Vec2> = Vec::new();
+        let live_frames = studio
+            .pie
+            .as_ref()
+            .map(crate::state::LivePieRuntime::sprite_frames)
+            .unwrap_or_default();
         if let Some(pie) = &studio.pie {
             let w = pie.session.world();
             for (e, tf) in w.query::<(Entity, &Transform)>().iter() {
                 let p = tf.position.truncate();
                 if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
                     live_positions.insert(sid, p);
-                } else if w.get::<&PlayerSpawn>(e).is_ok() {
+                    if diamond {
+                        let m = pie.display_transform(e, *tf).compute_matrix();
+                        live_linear.insert(
+                            sid,
+                            Mat2::from_cols(
+                                m.x_axis.truncate().truncate(),
+                                m.y_axis.truncate().truncate(),
+                            ),
+                        );
+                    }
+                } else if !diamond_map && w.get::<&PlayerSpawn>(e).is_ok() {
                     extra_pie_actors.push(p);
                 }
             }
         }
 
-        // The light glow the exported game draws, from the same entities and live positions.
-        // The isometric view draws the same unskewed glow at each light's projected position,
-        // as it draws sprites: a schematic, since the game has no isometric view.
-        self.glow.gather(studio, &live_positions, |p| {
-            if is_iso {
-                studio.camera().logical_to_view(p, ts)
-            } else {
-                p
-            }
-        });
+        self.glow.lights.clear();
+        // Resolve each prefab and its live overrides once per frame. Tile filters
+        // and shared depth anchors need a full pass before drawing any sprites.
+        let mut visible_entities = Vec::with_capacity(studio.doc.entities.len());
 
         // Resolve surface bindings alongside the shared sorting anchors, before the tile pass.
         // Iteration is in scene ID order. Validation and export refuse a second map filter.
@@ -2097,11 +2145,8 @@ impl WgpuViewportRenderer {
             u32,
             engine_render::SpriteSortKey,
         > = std::collections::BTreeMap::new();
-        for (&id, rec) in &studio.doc.entities {
-            let Ok(resolved) = studio
-                .resolve_effective_components(id)
-                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
-            else {
+        for &id in studio.doc.entities.keys() {
+            let Ok(resolved) = studio.resolve_effective_components(id) else {
                 continue;
             };
             let visible = resolved
@@ -2112,6 +2157,11 @@ impl WgpuViewportRenderer {
             if !visible {
                 continue;
             }
+            let pos = live_positions
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| extract_xy(&resolved));
+            self.glow.gather_at(&resolved, projection.to_view(pos));
             if let Some(raw) = resolved.get(engine_scene::material::COMPONENT)
                 && let Ok(instance) = MaterialInstance2d::deserialize(raw)
                 && !instance.material.is_empty()
@@ -2126,16 +2176,18 @@ impl WgpuViewportRenderer {
                 }
                 surface_materials.insert(id, (instance, filter));
             }
-            if let Some(group) = resolved
+            let depth =
+                diamond.then(|| engine_sprite::project::DiamondDepth::new(&resolved, pos, ts));
+            if let Some(depth) = &depth {
+                if let Some((group, anchor)) = depth.shared_anchor() {
+                    shared_group_anchors.entry(group).or_insert(anchor);
+                }
+            } else if let Some(group) = resolved
                 .get("engine.sorting_group")
                 .and_then(|sg| sorting_group(id, sg))
                 && group.group_id != 0
                 && !shared_group_anchors.contains_key(&group.group_id)
             {
-                let pos = live_positions
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_else(|| extract_xy(&resolved));
                 let foot_off = resolved
                     .get("engine.ysort")
                     .and_then(|y| y.get("foot_offset_y"))
@@ -2156,17 +2208,19 @@ impl WgpuViewportRenderer {
                     ),
                 );
             }
+            visible_entities.push((id, resolved, pos, depth));
         }
 
+        let project_root = std::cell::LazyCell::new(|| Self::infer_project_root(studio));
         let mut shading = self.begin_surfaces();
         let surface_root = if surface_materials.is_empty() {
             None
         } else {
-            Self::infer_project_root(studio)
+            project_root.as_deref()
         };
         let painted = painted_owner
             .and_then(|id| surface_materials.get(&id))
-            .zip(surface_root.as_deref());
+            .zip(surface_root);
 
         // Ground, Decor and imported layers share cell numbering and shading. Keep the
         // original draw order and use starter art only when there is no external image.
@@ -2178,34 +2232,27 @@ impl WgpuViewportRenderer {
             else {
                 return false;
             };
-            let grid = studio.doc.tile_size.max(1);
             let binding = painted.filter(|((_, filter), _)| {
                 layer.visible
                     && layer.kind != engine_scene::SceneLayerKind::IntGrid
                     && !filter.layer.trim().is_empty()
                     && filter.layer == layer.name
             });
-            // Translate the viewport back into the layer's grid. Round outward on both
-            // sides so sub-tile offsets still draw the cells crossing the view's edges.
-            let offset = IVec2::from(layer.px_offset).as_i64vec2();
-            let step = glam::I64Vec2::splat(i64::from(grid));
-            let first = (IVec2::new(min_tx, min_ty).as_i64vec2() + (-offset).div_euclid(step))
-                .max(IVec2::MIN.as_i64vec2());
-            let last = (IVec2::new(max_tx, max_ty).as_i64vec2() - offset.div_euclid(step))
-                .min(IVec2::MAX.as_i64vec2());
+            let mut atlas = studio.grid_for(&layer.name);
+            // Orthogonal own tilesets also draw at their imported offset.
+            atlas.origin = IVec2::from(layer.px_offset);
+            let (first, last) = local_cells(atlas);
 
             // Tiles repeated in this layer share the same shaded image cell. Resolve the
             // material and its page once per distinct selected cell this frame.
             let mut pages = HashMap::new();
             for ty in first.y..=last.y {
                 for tx in first.x..=last.x {
-                    // Both axes are intersected with the i32 domain above. Even
-                    // i32::MIN * u32::MAX + i32::MIN fits in i64 before projection.
-                    let cell = glam::I64Vec2::new(tx, ty);
-                    let Some(id) = layer.get_atlas_tile(cell.as_ivec2()) else {
+                    let cell = IVec2::new(tx, ty);
+                    let Some(id) = layer.get_atlas_tile(cell) else {
                         continue;
                     };
-                    let Some(uv) = AtlasUv::tileset_cell(id, grid, width, height) else {
+                    let Some(uv) = AtlasUv::tileset_cell(id, atlas.cell_px, width, height) else {
                         continue;
                     };
                     let shaded = if let Some(((instance, filter), root)) = binding
@@ -2228,7 +2275,7 @@ impl WgpuViewportRenderer {
                     } else {
                         None
                     };
-                    let (bmin, bsize, mode) = tile_box_at((cell * step + offset).as_vec2());
+                    let (bmin, bsize, mode) = layer_box(cell, atlas);
                     renderer.push_uv_shaped_with_atlas(
                         Some(shaded.unwrap_or(&key)),
                         bmin,
@@ -2244,29 +2291,42 @@ impl WgpuViewportRenderer {
 
         // 2. Render visible Ground and Decor tile layers (with seamless 4-corner Wang autotiling or external 1x atlas!).
         let (map_min, map_max) = studio.painted_map_tile_bounds();
-        // A Wang quad samples the next row and column as well as its origin.
-        let wang_min_x = min_tx.saturating_sub(1).max(map_min.x);
-        let wang_max_x = max_tx.min(map_max.x.saturating_sub(1).max(map_min.x));
-        let wang_min_y = min_ty.saturating_sub(1).max(map_min.y);
-        let wang_max_y = max_ty.min(map_max.y.saturating_sub(1).max(map_min.y));
-
-        let ground_visible = studio
-            .layer_visibility
-            .get("Ground")
-            .copied()
-            .unwrap_or(true);
-        if ground_visible
-            && let Some(ground) = studio.doc.layer("Ground")
+        let wang_limits = |first: IVec2, last: IVec2| {
+            // A Wang quad samples the next row and column as well as its origin.
+            (
+                first.saturating_sub(IVec2::ONE).max(map_min),
+                last.min(map_max.saturating_sub(IVec2::ONE).max(map_min)),
+            )
+        };
+        let visible = |layer: &engine_scene::TileLayerDoc| {
+            let eye = studio
+                .layer_visibility
+                .get(&layer.name)
+                .copied()
+                .unwrap_or(layer.visible);
+            if diamond_map {
+                layer.visible
+                    && layer.kind != engine_scene::SceneLayerKind::IntGrid
+                    && (hide_editor_chrome || studio.pie.is_some() || eye)
+            } else {
+                eye
+            }
+        };
+        if let Some(ground) = studio.doc.layer("Ground")
+            && visible(ground)
             && !draw_own_tileset(self, ground)
         {
+            let layout = studio.grid_for(&ground.name);
+            let (first, last) = local_cells(layout);
+            let (wang_min, wang_max) = wang_limits(first, last);
             let uses_studio_wang = ground.tileset_rel_path.is_none();
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
                     let tid = ground.get_tile(IVec2::new(tx, ty));
                     if tid <= 0 {
                         continue;
                     }
-                    let (bmin, bsize, mode) = tile_box(tx, ty);
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
                     let safe_tid = if tid > 7 {
                         ((tid - 1).rem_euclid(7)) + 1
                     } else {
@@ -2282,8 +2342,8 @@ impl WgpuViewportRenderer {
             }
 
             if uses_studio_wang {
-                for ty in wang_min_y..=wang_max_y {
-                    for tx in wang_min_x..=wang_max_x {
+                for ty in wang_min.y..=wang_max.y {
+                    for tx in wang_min.x..=wang_max.x {
                         let mask = wang_mask(tx, ty, |cell| ground.get_tile(cell) == 3);
                         if mask == 0 {
                             continue;
@@ -2291,7 +2351,8 @@ impl WgpuViewportRenderer {
                         let variant = PATH_WANG_BY_CORNERS[mask];
                         let dual_logical =
                             Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
-                        let (bmin, bsize, mode) = tile_box_at(dual_logical);
+                        let (bmin, bsize, mode) =
+                            cell_box_at(dual_logical + layout.origin.as_vec2(), ts);
                         self.push_uv_shaped(
                             bmin,
                             bsize,
@@ -2304,24 +2365,23 @@ impl WgpuViewportRenderer {
             }
         }
 
-        let decor_visible = studio
-            .layer_visibility
-            .get("Decor")
-            .copied()
-            .unwrap_or(true);
-        if decor_visible
-            && let Some(decor) = studio.doc.layer("Decor")
+        if let Some(decor) = studio.doc.layer("Decor")
+            && visible(decor)
             && !draw_own_tileset(self, decor)
         {
-            for ty in wang_min_y..=wang_max_y {
-                for tx in wang_min_x..=wang_max_x {
+            let layout = studio.grid_for(&decor.name);
+            let (first, last) = local_cells(layout);
+            let (wang_min, wang_max) = wang_limits(first, last);
+            for ty in wang_min.y..=wang_max.y {
+                for tx in wang_min.x..=wang_max.x {
                     let mask = wang_mask(tx, ty, |cell| decor.get_tile(cell) == 2);
                     if mask == 0 {
                         continue;
                     }
                     let variant = TALL_WANG_BY_CORNERS[mask];
                     let dual_logical = Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
-                    let (bmin, bsize, mode) = tile_box_at(dual_logical);
+                    let (bmin, bsize, mode) =
+                        cell_box_at(dual_logical + layout.origin.as_vec2(), ts);
                     self.push_uv_shaped(
                         bmin,
                         bsize,
@@ -2332,8 +2392,8 @@ impl WgpuViewportRenderer {
                 }
             }
 
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
                     let tid = decor.get_tile(IVec2::new(tx, ty));
                     if tid <= 0 || tid == 2 {
                         continue;
@@ -2343,7 +2403,7 @@ impl WgpuViewportRenderer {
                     } else {
                         tid
                     };
-                    let (bmin, bsize, mode) = tile_box(tx, ty);
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
                     self.push_uv_shaped(
                         bmin,
                         bsize,
@@ -2356,22 +2416,30 @@ impl WgpuViewportRenderer {
         }
 
         // 3. Optional Collision overlay (Edit mode only).
-        let col_layer_vis = studio
-            .layer_visibility
-            .get("Collision")
-            .copied()
-            .unwrap_or(false);
-        let draw_collision = !hide_editor_chrome
-            && studio.pie.is_none()
-            && (studio.camera().show_collision
-                || col_layer_vis
-                || studio.active_layer == "Collision");
-        if draw_collision && let Some(col_layer) = studio.doc.layer("Collision") {
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
+        for col_layer in studio.doc.tile_layers.iter().filter(|layer| {
+            if hide_editor_chrome || studio.pie.is_some() {
+                return false;
+            }
+            let active = studio.active_layer == layer.name;
+            if layer.name == "Collision" {
+                active
+                    || studio.camera().show_collision
+                    || studio
+                        .layer_visibility
+                        .get(&layer.name)
+                        .copied()
+                        .unwrap_or(false)
+            } else {
+                diamond_map && layer.kind == engine_scene::SceneLayerKind::IntGrid && active
+            }
+        }) {
+            let logic = studio.grid_for(&col_layer.name);
+            let (first, last) = local_cells(logic);
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
                     let cval = col_layer.get_tile(IVec2::new(tx, ty));
                     if cval != 0 {
-                        let (bmin, bsize, mode) = tile_box(tx, ty);
+                        let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), logic);
                         let uv = if col_layer.kind == engine_scene::SceneLayerKind::IntGrid {
                             match cval {
                                 2 => atlas_uvs::palette_tile(2),
@@ -2392,24 +2460,18 @@ impl WgpuViewportRenderer {
             if matches!(extra_layer.name.as_str(), "Ground" | "Decor" | "Collision") {
                 continue;
             }
-            if !studio
-                .layer_visibility
-                .get(&extra_layer.name)
-                .copied()
-                .unwrap_or(extra_layer.visible)
-            {
+            if !visible(extra_layer) || draw_own_tileset(self, extra_layer) {
                 continue;
             }
-            if draw_own_tileset(self, extra_layer) {
-                continue;
-            }
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
+            let layout = studio.grid_for(&extra_layer.name);
+            let (first, last) = local_cells(layout);
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
                     let tid = extra_layer.get_tile(IVec2::new(tx, ty));
                     if tid <= 0 {
                         continue;
                     }
-                    let (bmin, bsize, mode) = tile_box(tx, ty);
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
                     let mapped_palette = ((tid - 1).rem_euclid(7)) + 1;
                     self.push_uv_shaped(
                         bmin,
@@ -2424,9 +2486,24 @@ impl WgpuViewportRenderer {
 
         // 4. Crisp tile grid lines over the map bounds (Edit mode).
         if !hide_editor_chrome && studio.camera().show_grid && studio.pie.is_none() {
+            // A finer collision grid can cover many more cells than the
+            // visual map. Bound its grid lines in its own coordinates.
+            let (map_min, map_max) = if diamond_map
+                && (paint.cell_px != grid || paint.origin != IVec2::ZERO)
+                && let Some((min, max)) =
+                    engine_scene::starter::game_bounds_px(&studio.doc, game_projection)
+            {
+                let end = ((max - paint.origin.as_vec2()) / paint_size)
+                    .ceil()
+                    .as_ivec2();
+                (paint.cell(min), end.saturating_sub(IVec2::ONE))
+            } else {
+                (map_min, map_max)
+            };
             if is_iso {
-                let first = map_min.max(view_min);
-                let last = map_max.min(view_max);
+                let (first, last) = local_cells(paint);
+                let first = map_min.max(first);
+                let last = map_max.min(last);
                 let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
                 for ty in first.y..=last.y {
                     for tx in first.x..=last.x {
@@ -2438,8 +2515,8 @@ impl WgpuViewportRenderer {
                 // At i32::MAX even a whole tile disappears if its world
                 // position is rounded to f32 before subtracting the camera.
                 // Match the flat view's three guard cells in wider arithmetic.
-                let center = active_cam_center.as_dvec2();
-                let tile = f64::from(ts);
+                let center = active_cam_center.as_dvec2() - paint.origin.as_dvec2();
+                let tile = f64::from(paint.cell_px);
                 let half = vp_size.as_dvec2() * 0.5 / f64::from(zoom);
                 let pad = glam::DVec2::splat(3.);
                 let first = map_min
@@ -2486,6 +2563,7 @@ impl WgpuViewportRenderer {
                 uv: AtlasUv,
                 tint: [f32; 4],
                 sample_oval_shadow: bool,
+                axes: Option<Mat2>,
             },
             TriggerZone {
                 rect_min: Vec2,
@@ -2533,6 +2611,7 @@ impl WgpuViewportRenderer {
                         uv,
                         tint: [1.0, 1.0, 1.0, 1.0],
                         sample_oval_shadow: false,
+                        axes: None,
                     },
                 }
             }
@@ -2541,7 +2620,7 @@ impl WgpuViewportRenderer {
         let anim_ms = studio
             .pie
             .as_ref()
-            .map(|p| (p.elapsed_secs.max(0.0) * 1000.0) as u64);
+            .map(crate::state::LivePieRuntime::animation_ms);
         let mut drawables: Vec<DrawableEntity> = Vec::new();
         // Indices in `drawables` of tilemap tiles that their entity's filter leaves unshaded.
         let mut unfiltered_tiles: HashSet<usize> = HashSet::new();
@@ -2622,55 +2701,57 @@ impl WgpuViewportRenderer {
             engine_core::AudioEmitterConfig2d,
         )> = Vec::new();
 
-        for (&id, rec) in &studio.doc.entities {
-            let Ok(resolved) = studio
-                .resolve_effective_components(id)
-                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
-            else {
-                continue;
-            };
-            let visible = resolved
-                .get("engine.visibility")
-                .and_then(|v| v.get("visible"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if !visible {
-                continue;
-            }
-            let pos = live_positions
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| extract_xy(&resolved));
-            if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
-                && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
-                    raw_particles.clone(),
-                )
+        for (id, resolved, pos, depth) in visible_entities {
+            if !(diamond && studio.pie.is_some())
+                && let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
+                && let Ok(cfg) = engine_core::ParticleEmitterConfig2d::deserialize(raw_particles)
                 && cfg.enabled
                 && cfg.validate().is_ok()
             {
                 particle_previews.push((id, pos, cfg));
             }
-            if let Some(raw_audio) = resolved.get(engine_scene::audio_emitter::COMPONENT)
-                && let Ok(cfg) =
-                    serde_json::from_value::<engine_core::AudioEmitterConfig2d>(raw_audio.clone())
+            if !hide_editor_chrome
+                && studio.pie.is_none()
+                && studio.selected_entity == Some(id)
+                && let Some(raw_audio) = resolved.get(engine_scene::audio_emitter::COMPONENT)
+                && let Ok(cfg) = engine_core::AudioEmitterConfig2d::deserialize(raw_audio)
                 && cfg.enabled
                 && cfg.validate().is_ok()
             {
                 audio_gizmos.push((id, pos, cfg));
             }
-            let sort_override = compute_sort_override(id, &resolved, pos);
-            let sprite_mask_edit_tint = resolved.get("engine.sprite_mask").and_then(|m| {
-                let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let draw_sprite = m
-                    .get("draw_sprite")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if enabled && !draw_sprite {
-                    Some([0.55f32, 0.85, 1.0, 0.42])
-                } else {
-                    None
-                }
+            let sort_override = match depth {
+                Some(d) => Some(d.sort_key(id, &shared_group_anchors)),
+                None => compute_sort_override(id, &resolved, pos),
+            };
+            let linear = std::cell::LazyCell::new(|| {
+                live_linear
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| diamond::linear(resolved.get("engine.transform")))
             });
+            // Mask writes and sprite colour are independent. In a projected
+            // game, use the same colour decision as the picker, after collecting
+            // the lamp, particle and audio effects attached to this entity.
+            let sprite_mask_edit_tint = if diamond_map {
+                if !engine_sprite::project::diamond::draws_color(&resolved) {
+                    continue;
+                }
+                None
+            } else {
+                resolved.get("engine.sprite_mask").and_then(|m| {
+                    let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let draw_sprite = m
+                        .get("draw_sprite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if enabled && !draw_sprite {
+                        Some([0.55f32, 0.85, 1.0, 0.42])
+                    } else {
+                        None
+                    }
+                })
+            };
             if sprite_mask_edit_tint.is_some() && (hide_editor_chrome || studio.pie.is_some()) {
                 continue;
             }
@@ -2696,11 +2777,7 @@ impl WgpuViewportRenderer {
                 continue;
             }
             if let Some(reference) = imported::Reference::from_components(&resolved) {
-                let view = if is_iso {
-                    studio.camera().logical_to_view(pos, ts)
-                } else {
-                    pos
-                };
+                let view = projection.to_view(pos);
                 let scale = resolved
                     .get("engine.transform")
                     .and_then(|t| t["scale_xy"].as_array())
@@ -2710,22 +2787,47 @@ impl WgpuViewportRenderer {
                             v.get(1).and_then(Value::as_f64).unwrap_or(1.) as f32,
                         )
                     });
-                if let Some(root) = Self::infer_project_root(studio) {
-                    self.prepare_import(device, queue, &root, &reference);
-                    if let Some(pieces) = self.imports.draw(&root, &reference, anim_ms.unwrap_or(0))
-                    {
+                if let Some(root) = project_root.as_deref() {
+                    self.prepare_import(device, queue, root, &reference);
+                    if let Some(pieces) = self.imports.draw(
+                        root,
+                        &reference,
+                        anim_ms.unwrap_or(0),
+                        live_frames.get(&id).copied(),
+                    ) {
                         for draw in pieces {
-                            let minimum = (view + draw.offset * scale).round();
-                            let size = draw.uv.px_size;
-                            let draw_size = Vec2::new(size[0] as f32, size[1] as f32)
-                                * scale
-                                * draw.density_scale;
-                            if (minimum.x + draw_size.x < active_cam_center.x - vp_size.x / zoom
-                                || minimum.x > active_cam_center.x + vp_size.x / zoom)
-                                && !is_iso
-                            {
-                                continue;
-                            }
+                            let size = glam::UVec2::from(draw.uv.px_size).as_vec2();
+                            let draw_size = size * scale * draw.density_scale;
+                            let (minimum, axes) = if diamond {
+                                let (origin, axes) = if reference.tiles() {
+                                    diamond::tile(pos, *linear, draw.offset, size)
+                                } else {
+                                    diamond::billboard(
+                                        view,
+                                        *linear,
+                                        draw.offset,
+                                        size * draw.density_scale,
+                                    )
+                                };
+                                let (lo, span) = diamond::extent(origin, axes);
+                                let half = vp_size * 0.5 / zoom;
+                                if (lo + span).cmplt(active_cam_center - half).any()
+                                    || lo.cmpgt(active_cam_center + half).any()
+                                {
+                                    continue;
+                                }
+                                (origin, Some(axes))
+                            } else {
+                                let minimum = (view + draw.offset * scale).round();
+                                if (minimum.x + draw_size.x
+                                    < active_cam_center.x - vp_size.x / zoom
+                                    || minimum.x > active_cam_center.x + vp_size.x / zoom)
+                                    && !is_iso
+                                {
+                                    continue;
+                                }
+                                (minimum, None)
+                            };
                             if let (Some((layer, tile)), Some((_, filter))) =
                                 (&draw.tile, surface_materials.get(&id))
                                 && (filter.target != TileFilterTarget::Entity
@@ -2748,6 +2850,7 @@ impl WgpuViewportRenderer {
                                             [m[0], m[1], m[2], m[3] * draw.alpha]
                                         }),
                                     sample_oval_shadow: false,
+                                    axes,
                                 },
                             });
                         }
@@ -2863,7 +2966,7 @@ impl WgpuViewportRenderer {
                         };
                         let uv = if flip { base_uv.flipped_x() } else { base_uv };
                         let draw_min = if is_iso {
-                            let view_foot = studio.camera().logical_to_view(pos, ts);
+                            let view_foot = projection.to_view(pos);
                             Vec2::new(
                                 (view_foot.x - eff_piv.x).round(),
                                 (view_foot.y - eff_piv.y).round(),
@@ -2883,6 +2986,7 @@ impl WgpuViewportRenderer {
                                 uv,
                                 tint: [1.0, 1.0, 1.0, 1.0],
                                 sample_oval_shadow: false,
+                                axes: None,
                             },
                         });
                         if let Some(sh_stem) = shadow_opt {
@@ -2892,8 +2996,7 @@ impl WgpuViewportRenderer {
                                 studio,
                                 sh_stem,
                                 pos,
-                                ts,
-                                is_iso,
+                                projection,
                                 &mut drawables,
                             );
                         }
@@ -2959,8 +3062,8 @@ impl WgpuViewportRenderer {
                                 {
                                     cands.push(df.to_owned());
                                 }
-                                if let Some(proj_root) = Self::infer_project_root(studio) {
-                                    cands.extend(discover_project_follower_stems(&proj_root));
+                                if let Some(proj_root) = project_root.as_deref() {
+                                    cands.extend(discover_project_follower_stems(proj_root));
                                 }
                                 cands.push("follower".to_owned());
                                 (cands, format!("idle_{facing}"), Some("shadow_30x8"))
@@ -3010,7 +3113,7 @@ impl WgpuViewportRenderer {
                     };
                     let size = Vec2::new(uv.px_size[0] as f32, uv.px_size[1] as f32);
                     let draw_min = if is_iso {
-                        let view_foot = studio.camera().logical_to_view(pos, ts);
+                        let view_foot = projection.to_view(pos);
                         Vec2::new((view_foot.x - piv.x).round(), (view_foot.y - piv.y).round())
                     } else {
                         Vec2::new((pos.x - piv.x).round(), (pos.y - piv.y).round())
@@ -3027,6 +3130,7 @@ impl WgpuViewportRenderer {
                             uv,
                             tint: [1.0, 1.0, 1.0, 1.0],
                             sample_oval_shadow: false,
+                            axes: None,
                         },
                     });
                     if !has_baked_shadow && let Some(sh_stem) = default_shadow {
@@ -3036,8 +3140,7 @@ impl WgpuViewportRenderer {
                             studio,
                             sh_stem,
                             pos,
-                            ts,
-                            is_iso,
+                            projection,
                             &mut drawables,
                         );
                     }
@@ -3099,13 +3202,8 @@ impl WgpuViewportRenderer {
                 (atlas_uvs::WAYSTONE, [1.0, 1.0, 1.0, 1.0], true)
             };
 
-            let foot_center = if is_iso {
-                studio
-                    .camera()
-                    .logical_to_view(pos + Vec2::splat(ts * 0.5), ts)
-            } else {
-                Vec2::new(pos.x + ts * 0.5, pos.y + ts)
-            };
+            let foot = pos + engine_scene::starter::game_foot_offset(projection, ts);
+            let foot_center = projection.to_view(foot);
             if missing_pin {
                 if !hide_editor_chrome
                     && studio.pie.is_none()
@@ -3126,7 +3224,7 @@ impl WgpuViewportRenderer {
                     };
                     drawables.push(DrawableEntity {
                         scene_id: Some(id),
-                        foot_pos: foot_center,
+                        foot_pos: foot,
                         layer_pass: 2,
                         sort_override,
                         visual: EntityVisual::NonCharacterPin {
@@ -3136,14 +3234,18 @@ impl WgpuViewportRenderer {
                     });
                 }
             } else {
-                let sprite_size = Vec2::new(uv.px_size[0] as f32, uv.px_size[1] as f32);
-                let draw_min = Vec2::new(
-                    (foot_center.x - sprite_size.x * 0.5).round(),
-                    (foot_center.y - sprite_size.y).round(),
-                );
+                let sprite_size = glam::UVec2::from(uv.px_size).as_vec2();
+                let offset = -sprite_size * Vec2::new(0.5, 1.);
+                let (draw_min, axes) = if diamond {
+                    let (origin, axes) =
+                        diamond::billboard(foot_center, *linear, offset, sprite_size);
+                    (origin, Some(axes))
+                } else {
+                    ((foot_center + offset).round(), None)
+                };
                 drawables.push(DrawableEntity {
                     scene_id: Some(id),
-                    foot_pos: foot_center,
+                    foot_pos: foot,
                     layer_pass: 1,
                     sort_override,
                     visual: EntityVisual::Quad {
@@ -3152,7 +3254,8 @@ impl WgpuViewportRenderer {
                         draw_size: sprite_size,
                         uv,
                         tint,
-                        sample_oval_shadow: true,
+                        sample_oval_shadow: !diamond,
+                        axes,
                     },
                 });
             }
@@ -3160,13 +3263,8 @@ impl WgpuViewportRenderer {
 
         // Temporary preview explorer spawned when an empty template has no `PlayerSpawn` entity yet.
         for p in extra_pie_actors {
-            let foot_center = if is_iso {
-                studio
-                    .camera()
-                    .logical_to_view(p + Vec2::splat(ts * 0.5), ts)
-            } else {
-                Vec2::new(p.x + ts * 0.5, p.y + ts)
-            };
+            let foot = p + engine_scene::starter::game_foot_offset(projection, ts);
+            let foot_center = projection.to_view(foot);
             let uv = atlas_uvs::PLAYER_SOUTH;
             let sprite_size = Vec2::new(uv.px_size[0] as f32, uv.px_size[1] as f32);
             let draw_min = Vec2::new(
@@ -3175,7 +3273,7 @@ impl WgpuViewportRenderer {
             );
             drawables.push(DrawableEntity {
                 scene_id: None,
-                foot_pos: foot_center,
+                foot_pos: foot,
                 layer_pass: 1,
                 sort_override: None,
                 visual: EntityVisual::Quad {
@@ -3185,6 +3283,7 @@ impl WgpuViewportRenderer {
                     uv,
                     tint: [1.0, 1.0, 1.0, 1.0],
                     sample_oval_shadow: true,
+                    axes: None,
                 },
             });
         }
@@ -3199,7 +3298,7 @@ impl WgpuViewportRenderer {
                         device,
                         queue,
                         &mut shading,
-                        &root,
+                        root,
                         instance,
                         atlas_key.as_deref(),
                         uv,
@@ -3211,24 +3310,20 @@ impl WgpuViewportRenderer {
         }
         self.finish_surfaces(queue, shading);
 
-        drawables.sort_by(|a, b| {
-            let key_of = |d: &DrawableEntity| {
-                if let Some(k) = d.sort_override {
-                    return k;
-                }
-                let layer = match d.layer_pass {
-                    i32::MIN..=-1 => -15i16,
-                    0 => engine_core::RenderLayer::GROUND.0,
-                    1 => engine_core::RenderLayer::ACTORS.0,
-                    _ => engine_core::RenderLayer::OVERHEAD.0,
-                };
-                let y = if is_iso {
-                    studio.camera().logical_to_view(d.foot_pos, ts).y
-                } else {
-                    d.foot_pos.y
-                };
-                engine_render::SpriteSortKey::from_parts(layer, 0.0, y, 0)
+        let key_of = |d: &DrawableEntity| {
+            if let Some(k) = d.sort_override {
+                return k;
+            }
+            let layer = match d.layer_pass {
+                i32::MIN..=-1 => -15i16,
+                0 => engine_core::RenderLayer::GROUND.0,
+                1 => engine_core::RenderLayer::ACTORS.0,
+                _ => engine_core::RenderLayer::OVERHEAD.0,
             };
+            let y = projection.to_view(d.foot_pos).y;
+            engine_render::SpriteSortKey::from_parts(layer, 0.0, y, 0)
+        };
+        drawables.sort_by(|a, b| {
             key_of(a)
                 .cmp(&key_of(b))
                 .then_with(|| a.scene_id.map(|s| s.0).cmp(&b.scene_id.map(|s| s.0)))
@@ -3238,7 +3333,25 @@ impl WgpuViewportRenderer {
             matches!(studio.active_tool, StudioTool::Select | StudioTool::Move);
         let mut selected_gizmo_box: Option<(Vec2, Vec2, Vec2)> = None;
 
+        // Flat Ground, Decor and other painted layers all use (GROUND, 0,
+        // −∞, bias) in engine_tilemap. The outer group key decides which
+        // sprites precede that stack. Only move draw ranges, never quad data.
+        let first_tile = engine_render::SpriteSortKey::from_parts(
+            engine_core::RenderLayer::GROUND.0,
+            0.,
+            f32::NEG_INFINITY,
+            i16::MIN,
+        );
+        let mut painted_runs =
+            if diamond && drawables.first().is_some_and(|d| key_of(d) < first_tile) {
+                std::mem::take(&mut self.draw_runs)
+            } else {
+                Vec::new()
+            };
         for d in &drawables {
+            if !painted_runs.is_empty() && key_of(d) >= first_tile {
+                self.draw_runs.append(&mut painted_runs);
+            }
             match &d.visual {
                 EntityVisual::Quad {
                     atlas_key,
@@ -3247,11 +3360,13 @@ impl WgpuViewportRenderer {
                     uv,
                     tint,
                     sample_oval_shadow,
+                    axes,
                 } => {
+                    let anchor = projection.to_view(d.foot_pos);
                     if *sample_oval_shadow {
                         let shadow_w = (draw_size.x * 0.72).min(ts * 1.6);
                         self.push_solid_rect(
-                            Vec2::new(d.foot_pos.x - shadow_w * 0.5, d.foot_pos.y - 5.0),
+                            Vec2::new(anchor.x - shadow_w * 0.5, anchor.y - 5.0),
                             Vec2::new(shadow_w, 6.0),
                             srgb_u8_to_linear([18, 56, 26, 86]),
                         );
@@ -3264,17 +3379,17 @@ impl WgpuViewportRenderer {
                         *tint,
                         0.0,
                     );
+                    if let (Some(axes), Some(quad)) = (axes, self.instances.last_mut()) {
+                        quad.set_axes(*axes);
+                    }
                     if !hide_editor_chrome
                         && studio.pie.is_none()
                         && d.scene_id.is_some()
                         && d.scene_id == studio.selected_entity
                     {
-                        let gizmo_foot = if is_iso {
-                            studio.camera().logical_to_view(d.foot_pos, ts)
-                        } else {
-                            d.foot_pos
-                        };
-                        selected_gizmo_box = Some((*draw_min, *draw_size, gizmo_foot));
+                        let (min, span) =
+                            axes.map_or((*draw_min, *draw_size), |m| diamond::extent(*draw_min, m));
+                        selected_gizmo_box = Some((min, span, anchor));
                     }
                 }
                 EntityVisual::ArtPiece {
@@ -3325,11 +3440,7 @@ impl WgpuViewportRenderer {
                     color_rgba,
                     missing_warning,
                 } => {
-                    let p_view = if is_iso {
-                        studio.camera().logical_to_view(d.foot_pos, ts)
-                    } else {
-                        d.foot_pos
-                    };
+                    let p_view = projection.to_view(d.foot_pos);
                     let pin_sz = Vec2::splat(if *missing_warning { 18.0 } else { 14.0 });
                     let pin_min = p_view - pin_sz * 0.5;
                     let col = srgb_u8_to_linear(*color_rgba);
@@ -3356,16 +3467,40 @@ impl WgpuViewportRenderer {
             }
         }
 
-        // Render deterministic 2D GPU particle previews above World2d sprites (matching ParticlePass order).
+        // All sprites may sort behind the map. Particles always draw later.
+        self.draw_runs.append(&mut painted_runs);
+
+        // Play consumes the fixed-step particle pool. Edit keeps a stable
+        // 1.5-second preview so emitters are visible on a paused map.
+        if diamond && let Some(pie) = &studio.pie {
+            self.draw_live_particles(device, queue, || project_root.as_deref(), pie);
+        }
         particle_previews.sort_by_key(|(id, _, cfg)| (cfg.layer, id.0));
         let particle_secs = studio.pie.as_ref().map_or(1.5_f32, |p| p.elapsed_secs);
         for (id, pos, cfg) in &particle_previews {
-            for p in cfg.sample_preview_particles(*pos, particle_secs, 48) {
-                let center = if is_iso {
-                    studio.camera().logical_to_view(p.center_plane, ts)
-                } else {
-                    p.center_plane
+            let image = if diamond && !cfg.image.is_empty() {
+                let Some(key) = project_root
+                    .as_deref()
+                    .and_then(|root| self.particle_texture(device, queue, root, &cfg.image))
+                else {
+                    continue;
                 };
+                Some(key)
+            } else {
+                None
+            };
+            for p in cfg.sample_projected_particles(*pos, particle_secs, 48, projection) {
+                if diamond {
+                    self.push_particle(
+                        image.as_deref(),
+                        p.center_plane,
+                        p.size,
+                        p.color,
+                        cfg.blend.into(),
+                    );
+                    continue;
+                }
+                let center = p.center_plane;
                 let size = p.size.max(Vec2::splat(1.0));
                 let rgba_u8 = [
                     (p.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -3379,16 +3514,14 @@ impl WgpuViewportRenderer {
                 self.push_solid_rect(center - size * 0.5, size, srgb_u8_to_linear(rgba_u8));
             }
             if !hide_editor_chrome && studio.pie.is_none() && studio.selected_entity == Some(*id) {
-                let origin_plane = Vec2::new(
-                    pos.x + cfg.offset[0],
-                    pos.y + cfg.offset[1] - cfg.height_offset,
-                );
-                let center = if is_iso {
-                    studio.camera().logical_to_view(origin_plane, ts)
+                let center = projection.to_plane(pos.extend(0.) + cfg.offset_vec3());
+                let spread = Vec2::from_array(cfg.position_spread);
+                let half = if diamond {
+                    projection.project_bounds(-spread, spread).1 + Vec2::Y * cfg.height_spread
                 } else {
-                    origin_plane
-                };
-                let half = Vec2::from_array(cfg.position_spread).max(Vec2::splat(2.0));
+                    spread
+                }
+                .max(Vec2::splat(2.0));
                 self.push_outline_rect(
                     center - half,
                     half * 2.0,
@@ -3404,12 +3537,7 @@ impl WgpuViewportRenderer {
                 if studio.selected_entity != Some(*id) || !cfg.spatial {
                     continue;
                 }
-                let origin_plane = Vec2::new(pos.x, pos.y - cfg.height_offset);
-                let center = if is_iso {
-                    studio.camera().logical_to_view(origin_plane, ts)
-                } else {
-                    origin_plane
-                };
+                let center = projection.to_plane(pos.extend(cfg.height_offset));
                 let near_r = cfg.near_px.max(2.0);
                 let far_r = cfg.far_px.max(near_r + 1.0);
                 self.push_outline_rect(
@@ -3502,17 +3630,19 @@ impl WgpuViewportRenderer {
                     let uv = atlas_uvs::palette_tile(studio.selected_tile_id);
                     for dy in 0..span {
                         for dx in 0..span {
-                            let (cmin, csize, mode) =
-                                tile_box(tc.x + dx - span_half, tc.y + dy - span_half);
+                            let Some(cell) =
+                                tc.checked_add(IVec2::new(dx - span_half, dy - span_half))
+                            else {
+                                continue;
+                            };
+                            let (cmin, csize, mode) = tile_box(cell.x, cell.y);
                             self.push_uv_shaped(cmin, csize, uv, [1.0, 1.0, 1.0, 0.78], mode);
                         }
                     }
                     if !is_iso {
-                        let omin = Vec2::new(
-                            (tc.x - span_half) as f32 * ts,
-                            (tc.y - span_half) as f32 * ts,
-                        );
-                        let osize = Vec2::splat(span as f32 * ts);
+                        let min = tc.as_i64vec2() - glam::I64Vec2::splat(i64::from(span_half));
+                        let omin = paint.origin.as_vec2() + min.as_vec2() * paint_size;
+                        let osize = IVec2::splat(span).as_vec2() * paint_size;
                         self.push_outline_rect(
                             omin,
                             osize,
@@ -3555,9 +3685,9 @@ impl WgpuViewportRenderer {
         if !hide_editor_chrome
             && studio.pie.is_none()
             && studio.camera().show_camera_frame
-            && !is_iso
+            && projection == game_projection
         {
-            let cam_center = studio.clamped_game_camera_center();
+            let cam_center = game_frame_center(studio);
             let cam_half = GAME_VIEW_PX.as_vec2() * 0.5;
             self.push_outline_rect(
                 cam_center - cam_half,
@@ -3637,10 +3767,19 @@ impl WgpuViewportRenderer {
             }
         };
 
+        let (view, pipeline, clear_color) = if diamond {
+            (
+                &target.egui_view,
+                &self.diamond_pipeline,
+                diamond::srgb_clear(clear_color),
+            )
+        } else {
+            (&target.render_view, &self.pipeline, clear_color)
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("patina_studio_viewport_scene_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.render_view,
+                view,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -3655,7 +3794,7 @@ impl WgpuViewportRenderer {
         });
 
         if !self.instances.is_empty() {
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
             for (atlas_key, range) in &self.draw_runs {
                 let bg = atlas_key
@@ -3670,7 +3809,7 @@ impl WgpuViewportRenderer {
         drop(pass);
         // Without a shared texture the scene drew into its own: its bytes, unchanged, are the
         // gamma frame the glow adds to and egui shows.
-        if let Some(scene) = &target.scene {
+        if !diamond && let Some(scene) = &target.scene {
             encoder.copy_texture_to_texture(
                 scene.as_image_copy(),
                 target.texture.as_image_copy(),
@@ -3688,8 +3827,7 @@ impl WgpuViewportRenderer {
         studio: &StudioState,
         sh_stem: &str,
         pos: Vec2,
-        ts: f32,
-        is_iso: bool,
+        projection: GridProjection,
         out: &mut Vec<T>,
     ) where
         T: FromShadowQuad,
@@ -3706,15 +3844,7 @@ impl WgpuViewportRenderer {
             sh_tex.visible_foot_pivot.y * 0.5,
         );
         let sh_anchor = Vec2::new(pos.x, pos.y - 1.0);
-        let sh_min = if is_iso {
-            let vf = studio.camera().logical_to_view(sh_anchor, ts);
-            Vec2::new((vf.x - sh_piv.x).round(), (vf.y - sh_piv.y).round())
-        } else {
-            Vec2::new(
-                (sh_anchor.x - sh_piv.x).round(),
-                (sh_anchor.y - sh_piv.y).round(),
-            )
-        };
+        let sh_min = (projection.to_view(sh_anchor) - sh_piv).round();
         let sh_uv = AtlasUv {
             min: [0.0, 0.0],
             max: [1.0, 1.0],
@@ -3799,19 +3929,29 @@ impl WgpuViewportRenderer {
         tint: [f32; 4],
         shape_mode: f32,
     ) {
-        self.instances.push(QuadInstance {
+        let mut quad = QuadInstance {
             world_min: world_min.to_array(),
             world_size: world_size.to_array(),
             uv_min: uv.min,
             uv_max: uv.max,
             tint,
             shape_flags: [shape_mode, 0.0, 0.0, 0.0],
-        });
+        };
+        if shape_mode == diamond::AFFINE {
+            // The overlay needs a bounding box. Draw the cell itself from its
+            // top point using the two projected edges and all four UV corners.
+            quad.world_min[0] += world_size.x * 0.5;
+            quad.set_axes(GridProjection::Isometric2to1.matrix() * world_size.x);
+        }
+        self.instances.push(quad);
         let Ok(end) = u32::try_from(self.instances.len()) else {
             // quad_buffer_bytes refuses the entire frame's quad upload and reports it.
             return;
         };
+        // A painted run inserted between two sprites can use the very same
+        // atlas while referring to nonadjacent instances in the vertex buffer.
         if let Some((last_key, last_range)) = self.draw_runs.last_mut()
+            && last_range.end == end - 1
             && last_key.as_deref() == atlas_key
         {
             last_range.end = end;
@@ -4357,7 +4497,7 @@ mod glow_tests {
 
     /// The isometric view draws the same glow as a billboard, like its sprites: each light's
     /// unskewed circle or cone at its projected position, over the chrome-on viewport, in Edit
-    /// and in Play. A schematic, since the game has no isometric view. Every pixel is the same
+    /// and in Play. This tests the transient view on an orthogonal game. Every pixel is the same
     /// view with black lights (identical pins and grid) plus each light's colour times
     /// `light_glow` about `logical_to_view` of its position. Skipped without a GPU adapter.
     #[test]

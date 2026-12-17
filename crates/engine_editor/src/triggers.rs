@@ -88,6 +88,12 @@ pub(crate) fn move_player(pie: &mut LivePieRuntime, from: Vec2, to: Vec2, dt: f3
         }
         return to;
     }
+    advance(pie, from, dt)
+}
+
+/// Advance the isolated Play world and deliver the contact events from its fixed steps.
+pub(crate) fn advance(pie: &mut LivePieRuntime, from: Vec2, dt: f32) -> Vec2 {
+    let app = &mut pie.session.app;
     app.tick_frame_with_dt(std::time::Duration::from_secs_f32(dt));
     let player = pie
         .session

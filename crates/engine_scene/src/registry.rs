@@ -50,7 +50,7 @@ pub enum SceneSdkError {
     },
     /// A field that cannot be written in the destination's version without a reviewed upgrade.
     #[error(
-        "Cannot preserve painted_map or an inherited tile target at `{path}` in schema {found}. It requires schema {required}. The edits are still open. Undo the selection or explicitly choose entity, save other edits, then review and apply Project upgrade (MCP project_upgrade)."
+        "Cannot save `{path}` in schema {found}. It requires schema {required}. The edits are still open. Undo that change, save other edits, then review and apply Project upgrade (MCP project_upgrade)."
     )]
     UpgradeRequired {
         /// JSON pointer to the field in the map or prefab.

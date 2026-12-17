@@ -307,7 +307,11 @@ fn a_map_from_a_newer_patina_is_never_rewritten() {
     let ((_a, ra), (_b, rb)) = (three_maps(), three_maps());
     for root in [&ra, &rb] {
         let text = std::fs::read_to_string(root.join(SOUTH)).unwrap();
-        let newer = text.replacen("\"schema_version\": 2", "\"schema_version\": 99", 1);
+        let newer = text.replacen(
+            &format!("\"schema_version\": {}", engine_scene::SCENE_SCHEMA_VERSION),
+            "\"schema_version\": 99",
+            1,
+        );
         assert_ne!(newer, text);
         std::fs::write(root.join(SOUTH), newer).unwrap();
     }

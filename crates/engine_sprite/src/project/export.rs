@@ -2,6 +2,8 @@
 //! Windows, or macOS. Native desktop targets build on their matching host OS; Web builds
 //! from any OS.
 mod issue;
+mod projection;
+pub use projection::check_projection;
 pub(crate) mod tile_filters;
 use super::{SpriteDocument, files};
 pub use issue::ExportIssue;
@@ -735,6 +737,7 @@ fn checked_tilesets(
             canonical.as_path()
         }
     };
+    let projection = projection::read_projection(doc)?;
     for layer in layers {
         let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
         let layer_path = format!("scene/tile_layers/{}", layer.name);
@@ -774,7 +777,8 @@ fn checked_tilesets(
         })?;
         let image = glam::UVec2::new(png.width, png.height);
         image_px.insert(layer.name.clone(), image);
-        let grid = std::num::NonZeroU32::new(doc.tile_size).ok_or_else(|| {
+        let size = engine_scene::starter::layer_cell_size(projection, layer, doc.tile_size);
+        let grid = std::num::NonZeroU32::new(size).ok_or_else(|| {
             ExportIssue::new(
                 "export_tileset_invalid",
                 &layer_path,
@@ -811,6 +815,30 @@ fn read_asset(root: &Path, asset: &str, max: u64) -> ExportResult<Vec<u8>> {
     let limit = usize::try_from(max)
         .map_err(|_| ExportIssue::internal(format!("{asset} limit exceeds address space")))?;
     files::read_checked(root, asset, limit).map_err(ExportIssue::file)
+}
+
+/// Read a project-relative particle image with export's file and PNG limits.
+pub fn particle_image(root: &Path, file: &str) -> Result<engine_assets::ImageAsset, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let bytes = read_asset(&root, file, file_cap(IMAGE_ASSET)).map_err(|e| e.message)?;
+    decode_particle_image(&bytes)
+}
+
+fn decode_particle_image(bytes: &[u8]) -> Result<engine_assets::ImageAsset, String> {
+    engine_assets::ImageAsset::from_png_bytes(bytes).map_err(|e| e.to_string())
+}
+
+pub(crate) fn particle_image_issue(id: u64, file: &str, reason: String) -> Box<ExportIssue> {
+    use engine_scene::particles::COMPONENT;
+    ExportIssue::new(
+        "scene.isometric_particle_image",
+        format!("scene/entities/{id}/components/{COMPONENT}/image"),
+        format!("Cannot draw particle image `{file}` on entity {id}. {reason}"),
+        "Choose a readable project PNG or clear the image field to use a white quad.",
+    )
+    .with_owner(id, COMPONENT)
+    .asset(file)
+    .values("decodable project PNG", reason)
 }
 
 // A material's shader and textures are opened only at measurement or copy.
@@ -929,6 +957,7 @@ fn prepare(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> ExportResult<Prepared> {
+    check_projection(doc, registry, prefabs)?;
     let root = root.to_owned();
     let mut artwork: u64 = 0;
     let mut verified = checked_menu_sounds(&root, doc)?;
@@ -974,6 +1003,8 @@ fn prepare(
         layer.tileset_rel_path = tilesets.get(&layer.name).copied().cloned();
     }
     let mut checked = BTreeSet::new();
+    let diamond = projection::read_projection(doc)? == engine_core::GridProjection::Isometric2to1;
+    let mut particle_images = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     let mut materials = BTreeSet::new();
     let mut needs = Needs::default();
@@ -1165,6 +1196,14 @@ fn prepare(
                 for (kind, path) in settings_files(registry, id, name, value).map_err(invalid)? {
                     let bytes = read_asset(&root, &path, MAX_ASSET_FILE_BYTES).map_err(at)?;
                     verify_digest(&mut verified, &path, sha256_hex(&bytes)).map_err(at)?;
+                    if diamond
+                        && name == engine_scene::particles::COMPONENT
+                        && kind == IMAGE_ASSET
+                        && particle_images.insert(path.clone())
+                    {
+                        decode_particle_image(&bytes)
+                            .map_err(|why| particle_image_issue(id, &path, why))?;
+                    }
                     if kind == AUDIO_ASSET
                         && let Some(sidecar) = read_sound_sidecar(&root, &path).map_err(at)?
                     {
@@ -1694,6 +1733,34 @@ pub fn read_script(root: &Path, asset: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{asset} is not UTF-8 text"))
 }
 
+/// Native authoring tools use the same resolved scene, attached scripts and source files
+/// as export. No installed player, write or renderer is needed to identify a playtest.
+pub fn play_content_digest(
+    root: &Path,
+    scene_folder: Option<&str>,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> ExportResult<String> {
+    let root = root.canonicalize().map_err(ExportIssue::project)?;
+    let prepared = prepare(&root, scene_folder, doc, registry, prefabs)?;
+    let mut size = u64::try_from(prepared.payload.len()).map_err(ExportIssue::internal)?;
+    let mut assets = BTreeMap::new();
+    for source in prepared.source_paths.keys() {
+        let bytes = read_verified_source(&root, &prepared.verified, source)
+            .map_err(|issue| source_issue(&prepared.source_paths, source, issue))?;
+        size = size
+            .checked_add(u64::try_from(bytes.len()).map_err(ExportIssue::internal)?)
+            .filter(|&total| total <= MAX_EXPORT_BYTES)
+            .ok_or_else(ExportIssue::too_big)?;
+        assets.insert(source, sha256_hex(&bytes));
+    }
+    engine_core::digest::canonical_digest(json!({
+        "scene":sha256_hex(&prepared.payload), "assets":assets
+    }))
+    .map_err(ExportIssue::internal)
+}
+
 /// Check that `doc` exports for `target` and report what the export would hold, without
 /// writing anything. Runs every check [`export_scene`] runs on the scene and its files.
 /// `template` is the player [`template_for`] found, or why it found none; a missing player
@@ -1971,3 +2038,38 @@ fn read_verified_source(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod journey_tests {
+    use super::*;
+
+    #[test]
+    fn journey_digest_checks_the_resolved_assets_without_exporting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let digest =
+            |doc: &SceneDocument| play_content_digest(root, Some(""), doc, &registry, &prefabs);
+        let mut doc = SceneDocument::new_template("Brook", 16);
+        assert_eq!(digest(&doc).unwrap_err().code, "export_nothing_to_draw");
+        let ground = &mut doc.tile_layers[0];
+        ground.tileset_rel_path = Some("grass.png".into());
+        ground.set_tile(glam::IVec2::ZERO, 1).unwrap();
+        let path = root.join("grass.png");
+        fs::write(
+            &path,
+            include_bytes!("../../../../testdata/aseprite/basic-16x16.png"),
+        )
+        .unwrap();
+        let first = digest(&doc).unwrap();
+        assert_eq!(first, digest(&doc).unwrap());
+        fs::write(
+            path,
+            include_bytes!("../../../../testdata/aseprite/layers_and_tags_01.png"),
+        )
+        .unwrap();
+        assert_ne!(first, digest(&doc).unwrap());
+        assert!(!root.join("exports").exists());
+    }
+}

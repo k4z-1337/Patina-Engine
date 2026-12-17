@@ -15,11 +15,11 @@ use crate::{
 use engine_assets::{Handle, ImageAsset};
 use engine_scene::starter::{
     AtlasRect, PATH_WANG_BY_CORNERS, STARTER_ATLAS_SIZE, STARTER_TILE_PX, TALL_WANG_BY_CORNERS,
-    palette_tile_rect, path_variant_rect, tall_keyed_variant_rect, tall_variant_rect,
-    wrap_palette_id,
+    layer_cell_size, palette_tile_rect, path_variant_rect, tall_keyed_variant_rect,
+    tall_variant_rect, wrap_palette_id,
 };
 use engine_scene::{SceneDocument, SceneLayerKind, TileLayerDoc};
-use glam::{IVec2, UVec2};
+use glam::{I64Vec2, IVec2, UVec2};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -324,8 +324,9 @@ pub fn own_tileset_uid(i: usize) -> Result<i64, String> {
 /// project for a map with an atlas scale of 1. The `i`th of them (in document order) uses tileset
 /// [`own_tileset_uid`]`(i)`, whose image is the layer's `tileset_rel_path` and
 /// `image_px[layer name]` pixels in size. Tile `n` is cell `n - 1` of that image, counted along
-/// rows of `tile_size` px cells, one image pixel to a grid pixel. `None` when no layer has its
-/// own tileset.
+/// rows of square cells, one image pixel to a logical map pixel. A diamond map
+/// uses the layer's own imported cell size when present. `None` when no layer
+/// has its own tileset.
 ///
 /// # Errors
 /// A layer without its image size, an image smaller than one tile, a tile outside its image, or a
@@ -334,15 +335,14 @@ pub fn own_tileset_project(
     doc: &SceneDocument,
     image_px: &BTreeMap<String, UVec2>,
 ) -> Result<Option<LdtkProject>, String> {
-    let grid = doc.tile_size;
-    let tile_size = i32::try_from(grid).map_err(|_| "tile size out of range")?;
-    if grid == 0 {
+    let projection = doc.game_projection().map_err(|error| error.to_string())?;
+    if doc.tile_size == 0 || i32::try_from(doc.tile_size).is_err() {
         return Err("tile size out of range".into());
     }
     let mut layers = Vec::new();
     let mut layer_defs = Vec::new();
     let mut tilesets = Vec::new();
-    let (mut map_min, mut map_max) = (IVec2::MAX, IVec2::MIN);
+    let (mut map_min, mut map_end) = (I64Vec2::MAX, I64Vec2::MIN);
     for (i, layer) in doc
         .tile_layers
         .iter()
@@ -350,6 +350,11 @@ pub fn own_tileset_project(
         .enumerate()
     {
         let uid = own_tileset_uid(i)?;
+        let grid = layer_cell_size(projection, layer, doc.tile_size);
+        let tile_size = i32::try_from(grid)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("Layer {}: tile size {grid} out of range.", layer.name))?;
         let path = layer.tileset_rel_path.clone().unwrap_or_default();
         let size = *image_px.get(&layer.name).ok_or_else(|| {
             format!(
@@ -373,8 +378,25 @@ pub fn own_tileset_project(
                 layer.name
             ));
         };
-        map_min = map_min.min(min);
-        map_max = map_max.max(max);
+        // Cell coordinates on unlike grids cannot be unioned directly. Widen
+        // before converting the exclusive edge, which can be one past i32::MAX.
+        // Preserve the level dimensions of existing orthogonal projects.
+        let offset = IVec2::from(layer.px_offset);
+        let level_offset = match projection {
+            engine_core::GridProjection::Orthogonal => I64Vec2::ZERO,
+            engine_core::GridProjection::Isometric2to1 => offset.as_i64vec2(),
+        };
+        let edge = |cell: I64Vec2| {
+            cell.checked_mul(I64Vec2::splat(i64::from(grid)))
+                .and_then(|px| px.checked_add(level_offset))
+                .ok_or("Tile layer extends outside world coordinates.")
+        };
+        map_min = map_min.min(edge(min.as_i64vec2())?);
+        let end = max
+            .as_i64vec2()
+            .checked_add(I64Vec2::ONE)
+            .ok_or("Tile layer extends outside world coordinates.")?;
+        map_end = map_end.max(edge(end)?);
         let count = u64::from(cells.x) * u64::from(cells.y);
         let mut tiles = Vec::new();
         for y in min.y..=max.y {
@@ -406,7 +428,6 @@ pub fn own_tileset_project(
                 });
             }
         }
-        let offset = IVec2::from(layer.px_offset);
         layer_defs.push(LayerDef {
             uid,
             identifier: layer.name.clone(),
@@ -451,8 +472,14 @@ pub fn own_tileset_project(
     layers.reverse();
     // Separate layers can be far apart. Their union is level metadata only,
     // so check that its pixel dimensions fit without charging a second scan.
-    let size = inclusive_span(map_min, map_max)
-        .and_then(|span| span.checked_mul(UVec2::splat(grid)))
+    let size = map_end
+        .checked_sub(map_min)
+        .and_then(|span| {
+            Some(UVec2::new(
+                u32::try_from(span.x).ok()?,
+                u32::try_from(span.y).ok()?,
+            ))
+        })
         .ok_or("The combined tileset layers exceed the level's pixel dimensions.")?;
     Ok(Some(LdtkProject {
         json_version: "Patina own tilesets".into(),
@@ -739,6 +766,89 @@ mod tests {
     }
 
     #[test]
+    fn diamond_own_tilesets_use_each_layers_grid_for_uvs_bounds_and_placement() {
+        use engine_core::{GridProjection, Resources, World};
+        use engine_render::{ExtractedSprites, SpriteRect, pack_sprite_instance};
+
+        let mut doc = SceneDocument::new_template("Quay", 32);
+        let ground = doc.layer_mut("Ground").unwrap();
+        ground.tileset_rel_path = Some("stone.png".into());
+        ground.px_offset = [-4, 3];
+        ground.set_tile(IVec2::new(-2, 1), 1).unwrap();
+        let decor = doc.layer_mut("Decor").unwrap();
+        decor.tileset_rel_path = Some("reeds.png".into());
+        decor.int_grid_size = Some(16);
+        decor.px_offset = [7, -5];
+        decor.set_tile(IVec2::new(1, -2), 6).unwrap();
+        let mut sizes = sizes(UVec2::new(48, 32));
+        sizes.insert("Ground".into(), UVec2::splat(32));
+        // Orthogonal games keep their original 32px interpretation.
+        assert!(
+            own_tileset_project(&doc, &sizes)
+                .unwrap_err()
+                .contains("1 x 1 tiles")
+        );
+        doc.properties.insert(
+            "game_projection".into(),
+            serde_json::json!("isometric_2_to_1"),
+        );
+        let project = own_tileset_project(&doc, &sizes).unwrap().unwrap();
+        assert_eq!(layer(&project, "Ground").grid_size, 32);
+        assert_eq!(layer(&project, "Decor").grid_size, 16);
+        // Union of [-68,35)..[-36,67) and [23,-37)..[39,-21).
+        assert_eq!(project.worlds[0].levels[0].size, UVec2::new(107, 104));
+        let mut assets = engine_assets::AssetServer::new("");
+        let tiles = assets.insert(ImageAsset::solid(48, 32, [255; 4]));
+        let images = BTreeMap::from([
+            ("Decor".to_owned(), tiles.clone()),
+            (
+                "Ground".to_owned(),
+                assets.insert(ImageAsset::solid(32, 32, [255; 4])),
+            ),
+        ]);
+        let mut world = World::new();
+        world.spawn((own_tileset_tilemap(&doc, project, &images).unwrap(),));
+        let mut res = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        let mut rw = Resources::new();
+        engine_render::extract_sprites(&world, &res, &mut rw);
+        crate::extract_tilemaps(&world, &res, &mut rw);
+        let sprites = &rw.get::<ExtractedSprites>().unwrap().sprites;
+        assert_eq!(sprites.len(), 2);
+        let reed = sprites.iter().find(|s| s.image == tiles).unwrap();
+        assert_eq!(reed.source_rect, Some(SpriteRect::new(32, 16, 16, 16)));
+        let quad = pack_sprite_instance(reed, UVec2::new(48, 32)).unwrap();
+        assert_eq!(quad.origin, [30.0, -3.5]);
+        assert_eq!(quad.axis_x, [8.0, 4.0]);
+        assert_eq!(quad.axis_y, [-8.0, 4.0]);
+    }
+
+    #[test]
+    fn diamond_sparse_layer_union_checks_span_at_and_beyond_four_billion_pixels() {
+        let mut doc = SceneDocument::new_template("Far banks", 32);
+        doc.properties.insert(
+            "game_projection".into(),
+            serde_json::json!("isometric_2_to_1"),
+        );
+        let mut images = BTreeMap::new();
+        for (name, x, grid) in [("Ground", i32::MIN, 32), ("Decor", i32::MAX - 16, 16)] {
+            let layer = doc.layer_mut(name).unwrap();
+            layer.tileset_rel_path = Some("tiles.png".into());
+            layer.int_grid_size = Some(grid);
+            layer.px_offset = [x, 0];
+            layer.set_tile(IVec2::ZERO, 1).unwrap();
+            images.insert(name.to_owned(), UVec2::splat(32));
+        }
+        let map = own_tileset_project(&doc, &images).unwrap().unwrap();
+        assert_eq!(map.worlds[0].levels[0].size, UVec2::new(u32::MAX, 32));
+        for x in [i32::MAX - 15, i32::MAX] {
+            doc.layer_mut("Decor").unwrap().px_offset[0] = x;
+            let error = own_tileset_project(&doc, &images).unwrap_err();
+            assert!(error.contains("combined tileset layers exceed"), "{error}");
+        }
+    }
+
+    #[test]
     fn a_tile_outside_its_tileset_and_a_missing_size_are_refused() {
         let doc = mixed();
         let small = own_tileset_project(&doc, &sizes(UVec2::new(32, 32))).unwrap_err();
@@ -756,6 +866,57 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn diamond_mixed_atlases_keep_shared_edges_layer_offsets_and_wang_centres() {
+        use engine_core::{GridProjection, Resources, World};
+        use engine_render::{ExtractedSprites, pack_sprite_instance};
+        use glam::Vec2;
+
+        let mut doc = mixed();
+        doc.layer_mut("Ground").unwrap().px_offset = [3, -2];
+        doc.layer_mut("Decor").unwrap().px_offset = [7, 5];
+        let mut assets = engine_assets::AssetServer::new("");
+        let atlas = assets.insert(ImageAsset::solid(512, 512, [255; 4]));
+        let own = assets.insert(ImageAsset::solid(48, 32, [255; 4]));
+        let mut world = World::new();
+        let decor = own_tileset_project(&doc, &sizes(UVec2::new(48, 32)))
+            .unwrap()
+            .unwrap();
+        let images = BTreeMap::from([("Decor".to_owned(), own.clone())]);
+        world.spawn((own_tileset_tilemap(&doc, decor, &images).unwrap(),));
+        let starter = starter_project(&doc).unwrap().unwrap();
+        let cfg = starter_config(&doc, &starter).unwrap();
+        world.spawn((
+            Tilemap::new(Arc::new(starter), cfg).with_tileset_image(STARTER_TILESET_UID, atlas),
+        ));
+        let mut res = Resources::new();
+        let mut rw = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        engine_render::extract_sprites(&world, &res, &mut rw);
+        crate::extract_tilemaps(&world, &res, &mut rw);
+        let sprites = &mut rw.get_mut::<ExtractedSprites>().unwrap().sprites;
+        sprites.sort_by_key(|s| s.sort_key);
+        assert_eq!(sprites.len(), 6 + 2 + 2 + 1);
+        let first = pack_sprite_instance(&sprites[0], UVec2::splat(512)).unwrap();
+        let next = pack_sprite_instance(&sprites[1], UVec2::splat(512)).unwrap();
+        assert_eq!(first.origin, [2.5, 0.25]);
+        assert_eq!(first.axis_x, [8.0, 4.0]);
+        assert_eq!(first.axis_y, [-8.0, 4.0]);
+        assert_eq!(
+            Vec2::from(first.origin) + Vec2::from(first.axis_x),
+            Vec2::from(next.origin)
+        );
+        let dual = pack_sprite_instance(&sprites[6], UVec2::splat(512)).unwrap();
+        assert_eq!(dual.origin, [2.5, 4.25]);
+        assert_eq!(sprites[8].image, own);
+        assert_eq!(sprites[9].image, own);
+        assert_ne!(sprites[10].image, own);
+        let decor = pack_sprite_instance(&sprites[8], UVec2::new(48, 32)).unwrap();
+        assert_eq!(decor.origin, [9.0, 7.0]);
+        assert_eq!(decor.axis_x, first.axis_x);
+        assert_eq!(decor.axis_y, first.axis_y);
     }
 
     #[test]

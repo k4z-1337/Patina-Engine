@@ -274,7 +274,10 @@ fn mcp_refuses_a_copy_recovery_refuses_and_changes_nothing() {
                 v,
                 json!({"code": "recovery_refused", "message": reason, "path": "scene",
                     "hint": "Read session_info's recovery; replace or remove the copy on disk, then try again.",
-                    "copy": COPY}),
+                    "copy": COPY, "offender":"scene", "mutated":false,
+                    "expected":"a readable autosave for this unchanged scene", "got":reason,
+                    "alternatives":["a readable autosave for this unchanged scene"],
+                    "repair":{"tool":"session_info","arguments":{}}}),
                 "{what} (dry run {dry_run})"
             );
         }

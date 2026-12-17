@@ -1,6 +1,6 @@
 # Measuring a World2d frame
 
-The diagnostic builds of Navigation Town, Town Day, Dynamics Depot and Echo Quarry publish a JSON report after 125 presented frames. Each game exercises its normal window, update schedule and renderer. Ordinary game builds keep profiling disabled.
+The diagnostic builds of Navigation Town, Town Day, Dynamics Depot, Echo Quarry and the authored player publish a JSON report after 125 presented frames. Each game exercises its normal window, update schedule and renderer. Ordinary game builds keep profiling disabled.
 
 ## Reproduce a capture
 
@@ -23,6 +23,24 @@ Build the same scene for a browser with `cargo xtask web-build --example navigat
 - Memory figures count unique submitted RGBA source bytes, cached RGBA scene targets, proxy occlusion textures and resident decoded audio when available. Driver allocations and total process memory require separate tools.
 
 The desktop limits are 16.667 ms for CPU and GPU frames and 6 ms per required system. The Chromium CPU limits are 33.334 ms per frame and 9 ms per required system. The software WebGPU limit is 66.667 ms per GPU frame. A regression test deliberately slows a required system and checks that its name appears in the breach report. The hosted workflow archives the complete measurements, including browser version and adapter identity. [Machine profiles](../testdata/budgets/platforms.json)
+
+## Firefly Crossing
+
+Use the `authored_scene` row of the [workflow](../.github/workflows/performance-2d.yml) to build [Firefly Crossing](isometric.md) from an empty folder. Both release players include `profiling` for this test. The runner compares the packaged scenes byte for byte. It checks the selected backend, the player and sprite count, the 960 × 540 presentation and the camera before reading the budget result. In the moving runs it holds Right and checks that the camera scrolls.
+
+The `*-summary.json` file keeps the CPU frame with the longest elapsed time and the system with the largest total on that frame. The GPU entry names the slowest **completed** submission, the gap before readback and the intervals for that submission when available. A missing timestamp leaves the result empty. CPU and GPU work can overlap and their peaks can occur on different frames.
+
+Three local repetitions of `7dd5a2c1` on 17 December 2026 used Linux on a Ryzen 7 9700X, Mesa llvmpipe for Vulkan, and Chromium 159.0.8154.6 with Dawn SwiftShader for WebGPU and ANGLE over Vulkan llvmpipe for WebGL2. Each row gives the highest p95 and the longest observation across those repetitions in milliseconds, rounded up to a microsecond. Each run has 60 CPU samples. GPU counts show the range per run.
+
+| Backend and input | CPU p95 | CPU peak | GPU samples | GPU p95 | GPU peak |
+|---|---:|---:|---:|---:|---:|
+| Vulkan, still | 4.058 | 5.101 | 59 | 4.421 | 4.734 |
+| WebGPU, still | 1.300 | 3.800 | 21–30 | 8.700 | 9.720 |
+| WebGPU, Right | 1.500 | 5.000 | 20–30 | 9.484 | 10.102 |
+| WebGL2, still | 1.200 | 1.500 | 0 | unavailable | unavailable |
+| WebGL2, Right | 1.400 | 1.700 | 0 | unavailable | unavailable |
+
+Across the three Vulkan runs, CPU p95 ranged from 2.433 to 4.058 ms. On the slowest observed WebGPU submission, drawing the 2D world took 4.23 ms and upscaling took 2.27 ms. The workflow enforces the p95 limits above and keeps the peak evidence for review. The short software runs cannot establish a worst-case bound or physical GPU performance.
 
 ## Local measurements
 

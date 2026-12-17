@@ -342,6 +342,11 @@ impl IsolatedSim {
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
             return Err("movement and speed must be finite non-negative numbers".into());
         }
+        let movement = self
+            .doc
+            .game_projection()
+            .map_err(|e| e.to_string())?
+            .logical_direction(movement);
         if let Some(hit) = &input.hit {
             let tick = self.tick.saturating_add(1);
             let events = self
@@ -2170,7 +2175,7 @@ fn diff_against_saved_png(saved_path: &Path, current: &RgbaImage) -> Option<Valu
     }))
 }
 
-fn resolve_studio_binary() -> Option<PathBuf> {
+pub(crate) fn resolve_studio_binary() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PATINA_STUDIO_BIN").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(explicit);
         if p.is_file() {

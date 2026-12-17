@@ -15,7 +15,7 @@ use std::{
 
 const MAP: &str = "scenes/meadowbrook.scene.json";
 
-struct HostProcess(Child);
+pub(super) struct HostProcess(Child);
 
 impl Drop for HostProcess {
     fn drop(&mut self) {
@@ -32,7 +32,7 @@ fn record_in(sessions: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Starts `patina-mcp --host` on `root` with session folder `sessions`, and waits for its record.
-fn host(root: &Path, sessions: &Path) -> HostProcess {
+pub(super) fn host(root: &Path, sessions: &Path) -> HostProcess {
     let child = Command::new(env!("CARGO_BIN_EXE_patina-mcp"))
         .args(["--host", "--write", "--scene", MAP, "--project"])
         .arg(root)
@@ -53,7 +53,7 @@ fn host(root: &Path, sessions: &Path) -> HostProcess {
     HostProcess(child)
 }
 
-fn client(root: &Path, sessions: &Path, write: bool) -> Command {
+pub(super) fn client(root: &Path, sessions: &Path, write: bool) -> Command {
     let mut cmd = command(root, MAP, write);
     cmd.env(SESSION_DIR_ENV, sessions);
     cmd
@@ -496,7 +496,7 @@ fn the_host_answers_large_reads_and_is_not_stalled_by_a_client() {
     {
         let input = stuck.stdin.as_mut().unwrap();
         let hello = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{
-            "protocolVersion":"2025-11-25","capabilities":{},
+            "protocolVersion":"2025-11-25","capabilities":{"experimental":{"patina":{"toolSurface":"legacy"}}},
             "clientInfo":{"name":"stuck","version":"1"}}});
         writeln!(input, "{hello}").unwrap();
         writeln!(
@@ -1262,7 +1262,7 @@ fn leased_stream(root: &Path, sessions: &Path) -> BufReader<engine_session::Stre
             .unwrap();
     for frame in [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-            "protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"holder","version":"1"}}}),
+            "protocolVersion":"2025-11-25","capabilities":{"experimental":{"patina":{"toolSurface":"legacy"}}},"clientInfo":{"name":"holder","version":"1"}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}}),
     ] {
@@ -1825,4 +1825,46 @@ fn event_cursor_tracks_only_committed_document_switches() {
         ])
     );
     assert_eq!(poll(&mut c, &events)["entries"], json!([]));
+}
+
+#[test]
+fn discovery_is_local_to_the_client_and_never_borrows_another_clients_grant() {
+    let root = meadowbrook_copy();
+    let sessions = tempfile::tempdir().unwrap();
+    let _host = host(root.path(), sessions.path());
+    let mut legacy = Client::launch_as(client(root.path(), sessions.path(), true), "writer");
+    let mut reader = Client::with_capabilities(
+        client(root.path(), sessions.path(), false),
+        "reader",
+        json!({}),
+    );
+    let listed = legacy.rpc("tools/list", json!({}));
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "scene_save")
+    );
+    let page = reader.rpc("tools/list", json!({}));
+    assert_eq!(page["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(
+        reader.call("tool_search", json!({"name":"scene_save"}), true)["total"],
+        0
+    );
+    let writer_entry = legacy.call("tool_search", json!({"name":"transaction_apply"}), true);
+    assert_eq!(
+        writer_entry["matches"][0]["annotations"]["destructiveHint"],
+        true
+    );
+    let reader_entry = reader.call("tool_search", json!({"name":"transaction_apply"}), true);
+    assert_eq!(
+        reader_entry["matches"][0]["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        reader.call("scene_save", json!({"expected_revision":"0"}), false)["code"],
+        "permission_denied"
+    );
+    assert_eq!(revision(&mut legacy), revision(&mut reader));
 }

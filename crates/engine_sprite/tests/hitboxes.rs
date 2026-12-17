@@ -56,7 +56,10 @@ fn write_png(path: &Path, width: u32, height: u32) {
         encoder
             .write_header()
             .unwrap()
-            .write_image_data(&[40, 120, 200, 255].repeat((width * height) as usize))
+            .write_image_data(
+                &[40, 120, 200, 255]
+                    .repeat(usize::try_from(u64::from(width) * u64::from(height)).unwrap()),
+            )
             .unwrap();
     }
     fs::write(path, bytes).unwrap();
@@ -75,6 +78,111 @@ fn sensor_events(app: &App) -> Vec<SensorEvent2d> {
         .iter_all_live()
         .copied()
         .collect()
+}
+
+#[cfg(all(feature = "import-authoring", feature = "animator"))]
+#[test]
+fn project_collision_players_keep_frame_overrides_and_density_without_holding_atlas_pages() {
+    use engine_sprite::project::hitbox_player;
+    let dir = TempDir::new("play");
+    let mut app = App::new(AppConfig {
+        worker_threads: Some(1),
+        ..Default::default()
+    });
+    let mut assets = AssetServer::new("");
+    write_png(&dir.path().join("sheet.png"), 32, 16);
+    let mut recipe = json!({
+        "version":1, "id":"pip", "name":"Pip",
+        "sources":[{"id":"sheet","path":"sheet.png"}],
+        "layout":{"kind":"sheet","source":"sheet","grid":{"kind":"count","columns":2,"rows":1}},
+        "clips":[{"id":"walk","name":"Walk Left","direction":"forward","frames":[
+            {"frame":"sheet@0,0","duration_ms":100,"pivot":[8,16]},
+            {"frame":"sheet@1,0","duration_ms":100,"pivot":[8,16]}
+        ]}]
+    });
+    let source = SpriteSource {
+        source: "pip.sprite.json".into(),
+        sheet: "merged".into(),
+        clip: "walk".into(),
+    };
+    let save = |value: &serde_json::Value| {
+        fs::write(
+            dir.path().join(&source.source),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap()
+    };
+    save(&recipe);
+    assert!(
+        hitbox_player(dir.path(), &source, &mut assets)
+            .unwrap()
+            .is_none()
+    );
+    recipe["hitboxes"] = json!({
+        "clips":{"walk":[{"id":1,"rect":[4,10,8,6]}]},
+        "frames":{"sheet@1,0":[]}
+    });
+    save(&recipe);
+    let (player, sprite, scale) = hitbox_player(dir.path(), &source, &mut assets)
+        .unwrap()
+        .unwrap();
+    assert_eq!(player.resolved_clip(), Some("Walk Left"));
+    assert!(assets.get(&sprite.image).is_none());
+    assert_eq!(scale, 1.);
+    let id = app.world.spawn((player, sprite, Transform::default()));
+
+    fs::write(dir.path().join("basic.aseprite"), ASE_BASIC).unwrap();
+    fs::write(
+        dir.path().join("basic.aseprite.import.json"),
+        serde_json::to_vec(&json!({
+            "schema_version":1, "trim":true, "pivot":"top_left","pixels_per_unit":2,
+            "hitboxes":{"clips":{"default":[{"id":2,"rect":[4,4,8,8]}]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let native = SpriteSource {
+        source: "basic.aseprite".into(),
+        sheet: "merged".into(),
+        clip: "default".into(),
+    };
+    let (player, sprite, scale) = hitbox_player(dir.path(), &native, &mut assets)
+        .unwrap()
+        .unwrap();
+    assert!(assets.get(&sprite.image).is_none());
+    assert_eq!(scale, 0.5);
+    let mut tf = Transform::default();
+    tf.scale.x *= scale;
+    tf.scale.y *= scale;
+    let other = app.world.spawn((player, sprite, tf));
+    app.resources.insert(assets);
+    engine_sprite::sync_hitboxes(&mut app.world, &mut app.resources);
+    let bounds = |app: &App, id| {
+        app.world
+            .get::<&ColliderParts2d>(id)
+            .ok()
+            .and_then(|p| p.solid_bounds())
+    };
+    assert_eq!(
+        bounds(&app, id),
+        Aabb2d::new(Vec2::new(-4., -6.), Vec2::new(4., 0.))
+    );
+    assert_eq!(
+        bounds(&app, other),
+        Aabb2d::new(Vec2::splat(2.), Vec2::splat(6.))
+    );
+    for _ in 0..6 {
+        engine_sprite::advance_animations(&mut app.world, &mut app.resources);
+        engine_sprite::sync_hitboxes(&mut app.world, &mut app.resources);
+    }
+    assert_eq!(
+        app.world
+            .get::<&AnimationPlayer>(id)
+            .unwrap()
+            .current_frame(),
+        Some(1)
+    );
+    assert!(bounds(&app, id).is_none());
 }
 
 #[test]
@@ -383,6 +491,51 @@ fn png_hitboxes_follow_frames_clip_fallback_suppression_flips_and_hot_reload() {
             part: 5
         }]
     );
+}
+
+#[test]
+fn native_binding_distinguishes_unloaded_sources_from_failed_sheets_and_clips() {
+    use engine_sprite::native::scene_binding_error;
+    let dir = TempDir::new("native-load");
+    fs::write(dir.path().join("basic.aseprite"), ASE_BASIC).unwrap();
+    fs::write(dir.path().join("broken.aseprite"), b"not a sprite").unwrap();
+    let mut app = App::new(AppConfig {
+        worker_threads: Some(1),
+        ..Default::default()
+    });
+    app.add_plugin(AssetPlugin {
+        base_dir: dir.path().to_string_lossy().into(),
+    })
+    .add_plugin(SpriteAnimationPlugin);
+    let mut spawn = |source: &str, sheet: &str, clip: &str| {
+        app.world.spawn((
+            Transform::default(),
+            SpriteSource {
+                source: source.to_owned(),
+                sheet: sheet.to_owned(),
+                clip: clip.to_owned(),
+            },
+        ))
+    };
+    let valid = spawn("basic.aseprite", "merged", "default");
+    let sheet = spawn("basic.aseprite", "absent", "default");
+    let clip = spawn("basic.aseprite", "merged", "absent");
+    let broken = spawn("broken.aseprite", "merged", "default");
+    let error = |app: &App, id| scene_binding_error(&app.world, &app.resources, id);
+    for id in [valid, sheet, clip, broken] {
+        assert_eq!(error(&app, id), None);
+    }
+    for _ in 0..32 {
+        step_ticks(&mut app, 1);
+        if error(&app, broken).is_some() && app.world.get::<&AnimationPlayer>(valid).is_ok() {
+            break;
+        }
+    }
+    assert!(app.world.get::<&AnimationPlayer>(valid).is_ok());
+    assert_eq!(error(&app, valid), None);
+    assert!(error(&app, sheet).unwrap().contains("no sheet"));
+    assert!(error(&app, clip).unwrap().contains("no clip"));
+    assert!(error(&app, broken).unwrap().contains("broken.aseprite"));
 }
 
 #[test]

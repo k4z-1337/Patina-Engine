@@ -6,6 +6,7 @@ fn main() -> std::process::ExitCode {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .try_init();
 
+    let mut journey = false;
     let mut verify_pin = None;
     let mut verify_json = false;
     let mut verify_ignore_project_digest = false;
@@ -14,6 +15,7 @@ fn main() -> std::process::ExitCode {
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--journey" => journey = true,
             "--verify-replay" => {
                 let Some(dir) = args.next() else {
                     eprintln!("--verify-replay needs a pin directory");
@@ -118,6 +120,7 @@ fn main() -> std::process::ExitCode {
                     "Patina Studio (Desktop Editor)\n\
                      Usage: cargo run -p engine_editor --bin patina-studio -- [OPTIONS]\n\n\
                      Options:\n  \
+                       --journey                   Run a Play request from stdin with --project\n  \
                        --verify-replay <pin-dir>   Verify a recorded 2D play session headlessly\n  \
                        --ignore-project-digest     Continue replay after project edits (find first divergent tick)\n  \
                        --json                      Emit structured JSON output for --verify-replay\n  \
@@ -147,6 +150,9 @@ fn main() -> std::process::ExitCode {
         }
     }
 
+    if journey {
+        return engine_editor::journey::run_stdin(opts.initial_project.as_deref());
+    }
     if let Some(pin) = verify_pin {
         match engine_editor::replay::verify_studio_pin_with_options(
             &pin,

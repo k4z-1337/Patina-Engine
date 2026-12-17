@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|spot|material|tilefilter|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|crossing|lit|spot|material|tilefilter|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -12,6 +12,8 @@ tileset: a 26 x 16 Ground from (-2, -2) drawn from its own 64 x 32 tileset tiles
 starter: 26 x 16 meadow from (-2, -2) with a dirt path on row 6, a Collision wall down column 8,
          a player spawn at (64, 96), an oak at (64, 224), a villager and the guide
          (tools/export_verify/starter.mjs).
+crossing: Firefly Crossing, a playable 25 x 25 isometric creek walk. Start with a new or empty
+          <work dir>/crossing. The project opens in Studio at scenes/main.scene.json.
 lit:     the starter meadow with a player spawn at (64, 96), a collider-only fence from x = 192
          (engine.collider2d) and a warm point light at (64, 160) (tools/export_verify/lit.mjs).
 spot:    a flat grey (90, 90, 90) Ground from (-6, -4) to (5, 3), drawn from its own 64 x 32
@@ -26,6 +28,8 @@ tilefilter: a two-layer painted map with a player spawn at (64, 96) and testdata
          twice: plain at (122, 60), clear of the player, and 64 px right at (186, 60) with the ink material dyed teal
          and a tile surface filter selecting its tile 3. A second filter dyes only the blue cell
          of Decor, leaving the same blue on Ground plain (tools/export_verify/tilefilter.mjs).
+         Append --diamond to exercise a rotated Aseprite copy, asymmetric UVs and the
+         isometric projection with tools/export_verify/diamond_tiles.mjs.
 wall:    the starter meadow and a destructible 4 m brick wall (scene entity 1) standing at (160, 120)
          in its own 128 x 64 brick-and-mortar art, on a 40 m rock slab (entity 2, its top at
          y = 120) that the rubble settles on; it exports with the destruction player
@@ -61,6 +65,7 @@ import struct
 import subprocess
 import sys
 import zlib
+from pathlib import Path
 
 BRICK = (178, 74, 52)
 MORTAR = (214, 204, 180)
@@ -134,6 +139,9 @@ def wall_art():
     return rows
 
 mcp, work, kind, target = sys.argv[1:5]
+diamond = sys.argv[5:] == ["--diamond"]
+if sys.argv[5:] and not (kind == "tilefilter" and diamond):
+    sys.exit("Only tilefilter accepts --diamond")
 root = os.path.join(work, kind)
 if kind in ("meadowbrook", "yard"):
     if kind == "meadowbrook":
@@ -159,10 +167,14 @@ layers = [
 if kind == "tilefilter":
     # An imported layer can be offset from the map grid, including in Studio's game view.
     layers[1]["px_offset"] = [7, 5]
-doc = {"schema_version": 2, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
+    if diamond:
+        layers.append({"name": "Pebbles", "elevation": 0.0, "chunks": {},
+                       "int_grid_size": 16, "px_offset": [3, -1]})
+doc = {"schema_version": 3, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
-with open(os.path.join(root, "scene.scene.json"), "w") as f:
-    json.dump(doc, f)
+if kind != "crossing":
+    with open(os.path.join(root, "scene.scene.json"), "w") as f:
+        json.dump(doc, f)
 
 # The `cues` bell commits every built-in script effect on interact: a line, a keyed line, a
 # camera shake of the scene's "tremor", haptics, a tween, and two ticks later a runtime error.
@@ -207,7 +219,10 @@ def spawn(x, y, name, prefab):
     return {"op": "entity.spawn", "position": [x, y], "name": name, "prefab": prefab}
 
 edits = []
-if kind == "painted":
+if kind == "crossing":
+    from crossing import crossing_edits
+    edits = crossing_edits(paint, spawn)
+elif kind == "painted":
     edits += [paint("Ground", x, y, 3 if y == 3 else 1) for y in range(6) for x in range(10)]
     edits += [paint("Collision", 9, y, 8) for y in range(6)]
     edits += [paint("Decor", x, 1, 2) for x in range(2, 5)]
@@ -262,8 +277,14 @@ elif kind == "tilefilter":
         json.dump(ink, f)
     shutil.copy(os.path.join(testdata, "aseprite/tilemap.aseprite"), os.path.join(root, "art/tilemap.aseprite"))
     weave = {"source": "art/tilemap.aseprite", "frame": 0, "include_hidden": False}
-    write_png(os.path.join(root, "art/tiles.png"),
-              [[TILE_RED] * 32 + [TILE_BLUE] * 32 for _ in range(32)])
+    if diamond:
+        pixels = [[(80 + x * 5, 40 + y * 6, 17 + x) for x in range(32)] +
+                  [(20 + y * 3, 50 + x * 5, 200 - y * 4) for x in range(32)] for y in range(32)]
+        edits.append({"op": "scene.property.set", "field": "game_projection",
+                      "value": "isometric_2_to_1"})
+    else:
+        pixels = [[TILE_RED] * 32 + [TILE_BLUE] * 32 for _ in range(32)]
+    write_png(os.path.join(root, "art/tiles.png"), pixels)
     edits += [{"op": "layer.tileset.set", "layer": name, "path": "art/tiles.png"}
               for name in ("Ground", "Decor")]
     edits += [paint("Ground", x, y, 2 if (x, y) == (0, 5) else 1)
@@ -281,6 +302,12 @@ elif kind == "tilefilter":
                   "engine.material2d": {"material": "materials/ink.material.json",
                                         "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
                   "engine.tile_surface_filter": {"target": "painted_map", "layer": "Decor", "tile_id": 1}}}]
+    if diamond:
+        edits.append({"op": "layer.tileset.set", "layer": "Pebbles", "path": "art/tiles.png"})
+        edits.append(paint("Pebbles", 12, 10, 7))
+        edits.append({"op": "entity.spawn", "position": [224.0, 196.0], "name": "Rotated",
+                      "components": {"engine.aseprite_tilemap": weave, "engine.transform": {
+                          "xy": [224.0, 196.0], "rotation_deg": 90.0, "scale_xy": [2.0, 1.0], "z": 0.0}}})
 elif kind == "wall":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     write_png(os.path.join(root, "art/wall.png"), wall_art())
@@ -373,11 +400,30 @@ for i in range(0, len(edits), 256):  # a transaction holds at most 256 edits
         "expected_revision": str(len(calls)), "label": f"Build {kind}", "dry_run": False,
         "edits": edits[i:i + 256]}})
 revision = str(len(calls))
+scene_args = ["--scene", "scene.scene.json"]
+if kind == "crossing":
+    # Cold creation opens a fresh scene at revision 0 in this same session.
+    scene_args = []
+    calls[:0] = [
+        {"name": "project_create", "arguments": {"expected_revision": "0", "dry_run": False,
+            "project": {"name": "Firefly Crossing", "tile_size": 32}}},
+        {"name": "project_history", "arguments": {"expected_revision": "1", "operation": "persist"}},
+    ]
+    calls.append({"name": "scene_validate", "arguments": {}})
 calls.append({"name": "scene_save", "arguments": {"expected_revision": revision}})
 calls.append({"name": "scene_export", "arguments": {"target": target, "expected_revision": revision}})
-run = subprocess.run([mcp, "--batch", "--project", root, "--scene", "scene.scene.json", "--write"],
+run = subprocess.run([mcp, "--batch", "--project", root, *scene_args, "--write"],
                      input=json.dumps(calls), text=True, capture_output=True, check=False)
 if run.returncode != 0:
     sys.exit(run.stderr)
-out = json.loads(run.stdout)[-1]
-print(os.path.join(root, out["directory"]))
+results = json.loads(run.stdout)
+if kind == "crossing":
+    if results[-3]["total"]:
+        sys.exit(json.dumps(results[-3]["problems"]))
+    # Rebuild the shipped example over MCP on every run, including hosted browser proof.
+    template = Path(__file__).resolve().parents[1] / "distribution/templates/FireflyCrossing"
+    for name in ("patina.project.json", "scenes/main.scene.json"):
+        generated = json.loads((Path(root) / name).read_text(encoding="utf-8"))
+        if generated != json.loads((template / name).read_text(encoding="utf-8")):
+            sys.exit(f"The MCP-authored game differs from the editable Firefly Crossing {name}")
+print(os.path.join(root, results[-1]["directory"]))

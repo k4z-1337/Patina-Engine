@@ -47,7 +47,9 @@ DYNAMICS_PLAYER_FILES = ("index.html", "authored_scene_dynamics.js", "authored_s
 SDK_FILES = {
     # Local references from the shipped guides, including the exact CI configurations.
     ".github/workflows/browser-2d.yml", ".github/workflows/performance-2d.yml",
-    ".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/build-plan.md",
+    ".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/build-plan.md", "docs/isometric.md",
+    "docs/play-and-repair.md",
+    "docs/authoring-checks.md",
     "docs/ai-preview.md", "docs/design/references/simple-map.png",
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
@@ -95,6 +97,7 @@ def copy_sdk(sdk):
         "testdata/", "docs/adr/", "docs/studio-design/", "docs/screenshots/", "docs/design/studio-",
         "docs/benchmarks/renderer-head-to-head/",
         "tools/distribution/templates/", "tools/distribution/replay/",
+        "tools/authoring_verify/", "tools/distribution/recipes/",
     ])
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     for name in files:
@@ -364,10 +367,10 @@ def verify_dynamics_export(bundle, where, suffix):
     print(f"Exported and stepped the crate yard at {desktop}: {smoke.strip().splitlines()[-1]}")
 
 
-def verify_meadowbrook(bundle, where, suffix):
-    """Export a fresh starter with the installed MCP server and play the relocated desktop game."""
-    project = where / "Meadowbrook"
-    shutil.copytree(bundle / "templates" / "Meadowbrook", project)
+def export_template(bundle, where, suffix, template):
+    """Export both targets with the installed players and relocate the complete desktop game."""
+    project = where / template
+    shutil.copytree(bundle / "templates" / template, project)
     host = HOST_DESKTOP_TARGETS[platform.system()]
     calls = [{"name": "scene_export", "arguments": {"expected_revision": "0", "target": target}}
              for target in ("web", host)]
@@ -377,7 +380,7 @@ def verify_meadowbrook(bundle, where, suffix):
         input=json.dumps(calls), cwd=where, env=env, text=True, timeout=120, stderr=subprocess.PIPE))
     site = project / web["directory"]
     desktop = project / native["directory"]
-    game = where / "standalone-meadowbrook"
+    game = where / f"standalone-{template.lower()}"
     shutil.copytree(desktop, game)
     entry = game / (project / native["entry"]).relative_to(desktop)
     if host == "macos":
@@ -389,17 +392,35 @@ def verify_meadowbrook(bundle, where, suffix):
     for exported, installed in [(site / "authored_scene_bg.wasm", "authored_scene_bg.wasm"),
                                 (binary, "patina-player" + suffix)]:
         if checksum(exported) != checksum(bundle / "player" / installed):
-            raise ValueError(f"Meadowbrook export did not use the bundled {installed}")
+            raise ValueError(f"{template} export did not use the bundled {installed}")
     for name in ("scene.json", "patina/starter_atlas.png"):
         if checksum(assets / name) != checksum(site / "assets" / name):
-            raise ValueError(f"Meadowbrook web and desktop exports disagree on {name}")
+            raise ValueError(f"{template} web and desktop exports disagree on {name}")
     scene = json.loads((assets / "scene.json").read_text(encoding="utf-8"))
-    original = json.loads((project / "scenes/meadowbrook.scene.json").read_text(encoding="utf-8"))
-    guide = "behaviors/guide.pscript"
+    manifest = json.loads((project / "patina.project.json").read_text(encoding="utf-8"))
+    original = json.loads((project / manifest["default_scene"]).read_text(encoding="utf-8"))
     if (scene["scene"]["tile_layers"] != original["tile_layers"]
-            or scene["scene"]["entities"].keys() != original["entities"].keys()
-            or scene["scripts"][guide].encode("utf-8") != (project / guide).read_bytes()):
-        raise ValueError("Meadowbrook export changed the starter map, entity IDs or guide script")
+            or scene["scene"]["entities"].keys() != original["entities"].keys()):
+        raise ValueError(f"{template} export changed the starter map or entity IDs")
+    return project, scene, binary, host
+
+
+def verify_crossing(bundle, where, suffix):
+    _, scene, binary, host = export_template(bundle, where, suffix, "FireflyCrossing")
+    if scene["scene"]["properties"]["game_projection"] != "isometric_2_to_1":
+        raise ValueError("Firefly Crossing lost its game projection")
+    smoke = subprocess.check_output([binary, "--smoke-ticks", "180", "--smoke-move", "1,0"],
+                                    cwd=where, text=True, timeout=120, stderr=subprocess.PIPE)
+    if not re.search(r"^PATINA_AUTHORED_SCENE_READY .* particles=[1-9][0-9]* .* player=104,-104 point_lights=1 ", smoke, re.MULTILINE):
+        raise ValueError(f"Firefly Crossing did not reach the lit wall with live particles: {smoke}")
+    print(f"Exported Firefly Crossing for web and {host} and reached the wall: {smoke.strip()}")
+
+
+def verify_meadowbrook(bundle, where, suffix):
+    project, scene, binary, host = export_template(bundle, where, suffix, "Meadowbrook")
+    guide = "behaviors/guide.pscript"
+    if scene["scripts"][guide].encode("utf-8") != (project / guide).read_bytes():
+        raise ValueError("Meadowbrook export changed the guide script")
 
     # Walk diagonally past Rowan into the painted wall below the cottage.
     smoke = subprocess.check_output([binary, "--smoke-ticks", "115", "--smoke-move", "-11,-6",
@@ -502,6 +523,7 @@ def verify(tag, archives, scratch, render):
         verify_destruction_export(bundle, where, suffix)
         verify_dynamics_export(bundle, where, suffix)
         verify_meadowbrook(bundle, where, suffix)
+        verify_crossing(bundle, where, suffix)
         report = subprocess.check_output([studio, "--project", project, "--verify-replay",
                                           bundle / "examples" / "starter-replay"], cwd=where, text=True)
         if "Verified 1 checkpoints across 60 fixed ticks." not in report:

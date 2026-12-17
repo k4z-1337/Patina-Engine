@@ -81,10 +81,42 @@ pub const GAME_FRAME_SIZE: [u32; 2] = [640, 360];
 /// The PNG before base64 encoding. Even uncompressed RGBA fits with room for PNG framing.
 pub const MAX_GAME_FRAME_PNG_BYTES: u64 = 1024 * 1024;
 
+/// Total serialized metadata, before MCP mirrors it as text.
+pub const MAX_GAME_FRAME_METADATA_BYTES: u64 = 64 * 1024;
+/// The journey host may place at most four ordered samples in a single PNG.
+pub const MAX_GAME_FRAME_SAMPLES: u32 = 4;
+
+/// A view inside the presented 640 × 360 game image, in top-left pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameFrameRequest {
+    pub crop: [u32; 4],
+    pub state: bool,
+    pub entity: Option<u64>,
+}
+
+impl Default for GameFrameRequest {
+    fn default() -> Self {
+        let [width, height] = GAME_FRAME_SIZE;
+        Self {
+            crop: [0, 0, width, height],
+            state: false,
+            entity: None,
+        }
+    }
+}
+
+/// One PNG and, when requested, one state record per sample from the same read.
+#[derive(Debug)]
+pub struct GameFrame {
+    pub size: [u32; 2],
+    pub png: Vec<u8>,
+    pub frames: Vec<Value>,
+}
+
 /// A session without a renderer must never substitute a schematic for the game frame.
 pub fn game_frame_unavailable(got: &str) -> Value {
     json!({
-        "code":"game_frame_unavailable", "path":"game_frame",
+        "code":"game_frame_unavailable", "path":"game_frame", "mutated":false,
         "message":"The session cannot render Studio's game frame.",
         "expected":"a Studio-hosted session with a renderer", "got":got,
         "hint":"Attach to a map shared by Studio, or use debug_session capture with execute permission for a CPU schematic."
@@ -131,6 +163,10 @@ impl<'a> ViewEdit<'a> {
 /// The held map's own history and the result of a read, preview or commit.
 /// Only the projected status is hypothetical in a preview.
 pub struct LentView<'a> {
+    /// Held scene, including its authored grid and per-layer offsets.
+    pub document: &'a engine_scene::SceneDocument,
+    /// Actual game projection, which may be a Play snapshot.
+    pub game_projection: engine_core::GridProjection,
     pub history: &'a engine_scene::viewport::Viewport,
     pub status: engine_scene::viewport::ViewStatus,
     pub logical_center: glam::Vec2,
@@ -144,6 +180,20 @@ pub struct LentView<'a> {
 
 /// Project and view access between lends of the hosted map.
 pub trait LentFiles {
+    /// Pick against the same live or parked display that lends its camera.
+    fn pick_entity(
+        &self,
+        _view_px: glam::Vec2,
+    ) -> Result<Option<engine_scene::SceneEntityId>, engine_scene::viewport::ViewError> {
+        Err(engine_scene::viewport::ViewError {
+            code: "viewport_unavailable",
+            path: "pick",
+            expected: "a viewport with entity picking".into(),
+            got: "map only".into(),
+            hint: "Pick through Studio or open a standalone map.",
+        })
+    }
+
     /// Read or edit the hosted map's own transient view between map lends.
     /// A bare lender has no display and must never get a substitute view.
     fn viewport(
@@ -201,8 +251,24 @@ pub trait Lender: LentFiles {
         Err(game_frame_unavailable("host without game frame capture"))
     }
 
-    /// Unapplied animators across the program's open maps. Only requested for
-    /// `unsaved_drafts`, between lends, so idle pumps never copy definitions.
+    /// Capture image and state under the same map lend. Existing image-only
+    /// hosts retain the empty request and explicitly decline richer evidence.
+    fn observe_game_frame(&mut self, request: GameFrameRequest) -> Result<GameFrame, Value> {
+        if request != GameFrameRequest::default() {
+            return Err(game_frame_unavailable(
+                "host without cropped or paired game frames",
+            ));
+        }
+        Ok(GameFrame {
+            size: GAME_FRAME_SIZE,
+            png: self.game_frame()?,
+            frames: Vec::new(),
+        })
+    }
+
+    /// Unapplied animators across the program's open maps. Requested between
+    /// lends for draft inspection, authored playtests and budget checks.
+    /// Idle pumps and ordinary scene validation never copy definitions.
     fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         Vec::new()
     }
@@ -677,12 +743,12 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
     if request["method"] != "tools/call" {
         return None;
     }
+    let args = &request["params"]["arguments"];
     match request["params"]["name"].as_str()? {
         "project_file_edit" => Some(LenderCall::FileEdit {
-            opening: request["params"]["arguments"]["op"] == "open",
+            opening: args["op"] == "open",
         }),
         "sound_loop" => {
-            let args = &request["params"]["arguments"];
             let reload = match args["op"].as_str()? {
                 "save" => false,
                 "reload" => true,
@@ -697,6 +763,14 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         "viewport" => Some(LenderCall::Viewport),
         "game_frame" => Some(LenderCall::GameFrame),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
+        "playtest_bot_run"
+            if ["journey", "replay", "bisect"]
+                .iter()
+                .any(|key| args.get(*key).is_some()) =>
+        {
+            Some(LenderCall::UnsavedDrafts)
+        }
+        "scene_validate" if args["budget"].is_object() => Some(LenderCall::UnsavedDrafts),
         _ => None,
     }
 }
@@ -829,6 +903,39 @@ mod tests {
     use super::*;
     use engine_scene::PaintTileCommand;
     use glam::IVec2;
+
+    #[test]
+    fn authored_runs_and_budget_checks_borrow_the_same_animator_snapshot_as_draft_inspection() {
+        let request = |tool: &str, arguments: Value| {
+            let bytes = serde_json::to_vec(&json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments}
+            }))
+            .unwrap();
+            lender_call(&Event::Frame(1, bytes, 0))
+        };
+        for (tool, args) in [
+            ("unsaved_drafts", json!({})),
+            ("playtest_bot_run", json!({"journey":{}})),
+            ("playtest_bot_run", json!({"replay":{}})),
+            ("playtest_bot_run", json!({"bisect":{}})),
+            ("scene_validate", json!({"budget":{}})),
+        ] {
+            assert!(
+                matches!(request(tool, args.clone()), Some(LenderCall::UnsavedDrafts)),
+                "{tool} {args}"
+            );
+        }
+        assert!(request("scene_validate", json!({})).is_none());
+        assert!(request("scene_validate", json!({"budget":false})).is_none());
+        assert!(
+            request(
+                "playtest_bot_run",
+                json!({"scenario":"trigger-corridor","profile":true})
+            )
+            .is_none()
+        );
+    }
 
     /// A project holding one saved map, `scenes/a.scene.json`.
     fn project() -> tempfile::TempDir {

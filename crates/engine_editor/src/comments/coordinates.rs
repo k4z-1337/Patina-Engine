@@ -140,3 +140,43 @@ fn toggling_projection_mid_shake_preserves_the_clean_frame_and_pin() {
         assert_eq!(pin.pin.window_physical_px, [314., 190.]);
     }
 }
+
+#[test]
+fn saved_diamond_game_pins_stay_logical_while_a_flat_view_is_overridden() {
+    let data = tempfile::tempdir().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio
+        .set_scene_property(
+            "game_projection",
+            Some(serde_json::json!("isometric_2_to_1")),
+        )
+        .unwrap();
+    studio
+        .set_projection(crate::GridProjection::Orthogonal)
+        .unwrap();
+    studio.start_play().unwrap();
+    let mut dock = StudioComments {
+        data: Some(data.path().to_owned()),
+        ..Default::default()
+    };
+    dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+    dock.toggle(&mut studio);
+    let foot = Vec2::new(-144., 48.);
+    assert_eq!(StudioComments::point(&studio).unwrap(), foot);
+    let shake = Vec2::new(3., -5.);
+    studio.pie.as_mut().unwrap().camera_shake = shake;
+    studio.set_camera_center(Vec2::new(-192., 96.)).unwrap();
+    dock.note = "Guide on a diamond map".into();
+    dock.save(&studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+        .unwrap();
+    let comment = &dock.entries[0].comment;
+    // Feet project to (-96,-24). The game camera projects to (-144,-24)
+    // before adding screen shake, regardless of the flat editor camera.
+    assert_eq!(comment.camera.position, [-141., -29.]);
+    assert_eq!(comment.pin.window_physical_px, [410., 190.]);
+    assert_eq!(comment.pin.foot_contact_xy, Some(foot.to_array()));
+    assert_eq!(comment.pin.tile_coord, Some([-5, 1]));
+    StudioComments::jump(&mut studio, comment).unwrap();
+    assert_eq!(studio.camera_center(), foot);
+    assert_eq!(studio.camera().center_world, foot + shake);
+}

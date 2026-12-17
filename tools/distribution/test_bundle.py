@@ -120,7 +120,9 @@ class ReleaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             sdk = Path(temporary) / "sdk"
             bundle.copy_sdk(sdk)
-            for name in ("templates/Meadowbrook/patina.project.json",
+            for name in ("templates/FireflyCrossing/patina.project.json",
+                         "templates/FireflyCrossing/scenes/main.scene.json",
+                         "templates/Meadowbrook/patina.project.json",
                          "templates/Meadowbrook/behaviors/guide.pscript",
                          "templates/Meadowbrook/scenes/meadowbrook.scene.json",
                          "replay/session_journal.jsonl", "replay/starting_save_redacted.json",
@@ -147,7 +149,7 @@ class ReleaseTests(unittest.TestCase):
                         if Path(name).suffix.lower() in MARKDOWN_SUFFIXES}
             # Keep the minimum even if a guide is removed from SDK_FILES itself.
             minimum = {"README.md", "CONTRIBUTING.md", "STATUS.md", "ARCHITECTURE.md",
-                       "docs/build-plan.md",
+                       "docs/build-plan.md", "docs/isometric.md",
                        "docs/design/EDITOR_DESIGN.md", "docs/design/SCRIPTING_DESIGN.md",
                        "docs/design/NETWORKING_DESIGN.md"}
             for guide in sorted(minimum | declared):

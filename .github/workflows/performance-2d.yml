@@ -25,6 +25,8 @@ jobs:
             features: dynamic-physics
           - scene: echo_quarry
             features: adaptive-audio
+          - scene: authored_scene
+            features: scene,aseprite-native,sprite-import,input,tilemap,animator,script,text,materials,accessibility
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -51,21 +53,51 @@ jobs:
           npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
           "$PATINA_PLAYWRIGHT_ROOT/node_modules/.bin/playwright" install --with-deps chromium
       - name: Build the diagnostic native game
-        run: cargo build --locked -p engine --example "${{ matrix.scene }}" --features "profiling,${{ matrix.features }}"
+        run: cargo build --locked -p engine --example "${{ matrix.scene }}" --features "profiling,${{ matrix.features }}" ${{ matrix.scene == 'authored_scene' && '--release' || '' }}
       - name: Measure the native game on Mesa Vulkan
+        if: matrix.scene != 'authored_scene'
         env:
           WGPU_BACKEND: vulkan
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: xvfb-run -a python3 tools/performance_verify/native.py "target/debug/examples/${{ matrix.scene }}" "$PATINA_BROWSER_ARTIFACTS"
       - name: Build the diagnostic browser game
-        run: cargo run --locked -p xtask -- web-build --profile-frames --example "${{ matrix.scene }}"
+        run: cargo run --locked -p xtask -- web-build --profile-frames --example "${{ matrix.scene }}" ${{ matrix.scene == 'authored_scene' && '--release' || '' }}
       - name: Measure WebGPU
+        if: matrix.scene != 'authored_scene'
         env:
           PATINA_HEADED_GPU: '1'
         run: xvfb-run -a node tools/performance_verify/browser.mjs "target/web-dist/${{ matrix.scene }}" webgpu
       - name: Measure WebGL2
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.scene != 'authored_scene' }}
         run: node tools/performance_verify/browser.mjs "target/web-dist/${{ matrix.scene }}" webgl2
+      - name: Build Firefly Crossing through MCP and verify the same packaged scene
+        id: firefly
+        if: matrix.scene == 'authored_scene'
+        run: |
+          cargo build --locked -p engine_mcp --bin patina-mcp
+          work=$(mktemp -d "$CARGO_TARGET_DIR/firefly-XXXXXXXX")
+          linux=$(PATINA_NATIVE_PLAYER=target/release/examples/authored_scene python3 -B tools/export_verify/build_scenes.py target/debug/patina-mcp "$work/desktop" crossing linux)
+          web=$(PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 -B tools/export_verify/build_scenes.py target/debug/patina-mcp "$work/browser" crossing web)
+          cmp "$linux/assets/scene.json" "$web/assets/scene.json"
+          echo "FIREFLY_LINUX=$linux/firefly-crossing" >> "$GITHUB_ENV"
+          echo "FIREFLY_WEB=$web" >> "$GITHUB_ENV"
+      - name: Measure the standalone crossing on Vulkan
+        if: matrix.scene == 'authored_scene'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: xvfb-run -a node tools/performance_verify/authored.mjs "$FIREFLY_LINUX" vulkan "$PATINA_BROWSER_ARTIFACTS"
+      - name: Measure stationary and moving crossing frames on WebGPU
+        if: ${{ !cancelled() && matrix.scene == 'authored_scene' && steps.firefly.outcome == 'success' }}
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: |
+          xvfb-run -a node tools/performance_verify/authored.mjs "$FIREFLY_WEB" webgpu "$PATINA_BROWSER_ARTIFACTS"
+          xvfb-run -a node tools/performance_verify/authored.mjs "$FIREFLY_WEB" webgpu "$PATINA_BROWSER_ARTIFACTS" --right
+      - name: Measure stationary and moving crossing frames on WebGL2
+        if: ${{ !cancelled() && matrix.scene == 'authored_scene' && steps.firefly.outcome == 'success' }}
+        run: |
+          node tools/performance_verify/authored.mjs "$FIREFLY_WEB" webgl2 "$PATINA_BROWSER_ARTIFACTS"
+          node tools/performance_verify/authored.mjs "$FIREFLY_WEB" webgl2 "$PATINA_BROWSER_ARTIFACTS" --right
       - name: Upload frame and memory reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

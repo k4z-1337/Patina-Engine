@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub mod corridor;
+pub mod journey;
 pub mod town;
 pub use engine_core::profiling::FrameReport;
 

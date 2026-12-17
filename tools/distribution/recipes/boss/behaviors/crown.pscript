@@ -1,0 +1,78 @@
+# Every guard owns a pair of timers. A timer from a previous turn cannot close
+# a later opening, even when a player starts a new duel before it fires.
+object ThornCrown
+  state thorns: Int = 3
+  state hearts: Int = 2
+  state phase: Text = "ready"
+  state turn: Int = 0
+  signal open_guard(serial: Int)
+  signal close_guard(serial: Int)
+
+  proc challenge(who: Entity)
+    set turn = turn + 1
+    set phase = "guarded"
+    if thorns == 3
+      say "Three thorns. Strike with E between one and five seconds." to who
+      after 20 ticks emit open_guard(serial: turn)
+    else
+      if thorns == 2
+        say "Two thorns. Strike between two and five seconds." to who
+        after 40 ticks emit open_guard(serial: turn)
+      else
+        say "Last thorn. Strike between three and five seconds." to who
+        after 60 ticks emit open_guard(serial: turn)
+      end
+    end
+    after 100 ticks emit close_guard(serial: turn)
+  end
+
+  on open_guard(serial)
+    if serial == turn and phase == "guarded"
+      set phase = "open"
+    end
+  end
+
+  on close_guard(serial)
+    if serial == turn and phase == "open"
+      set phase = "late"
+    end
+  end
+
+  on interact(player)
+    if phase == "won"
+      say "The oak is free. The blue stone marks the way home." to player
+      return
+    end
+    if phase == "lost"
+      set hearts = 2
+      set thorns = 3
+      set phase = "ready"
+    end
+    if phase == "ready"
+      call challenge(who: player)
+      return
+    end
+    if phase == "open"
+      set thorns = thorns - 1
+      if thorns == 0
+        set phase = "won"
+        say "The crown falls! Follow the path south and east to the blue stone." to player
+      else
+        call challenge(who: player)
+      end
+    else
+      set hearts = hearts - 1
+      if hearts == 0
+        set phase = "lost"
+        say "The thorns close in. Press E for a new duel." to player
+      else
+        if phase == "late"
+          say "Too late! One heart left. Press E to face this guard again." to player
+        else
+          say "Too soon! One heart left. Press E to face this guard again." to player
+        end
+        set phase = "ready"
+      end
+    end
+  end
+end

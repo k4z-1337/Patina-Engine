@@ -192,6 +192,14 @@ pub fn cook_with_images<'a>(
     cook_with_sources(recipe, |path| owned.get(path))
 }
 
+fn clip_bound(index: usize) -> Result<u16, String> {
+    u16::try_from(index).map_err(|_| "sprite clip frame index exceeds u16".into())
+}
+
+fn last_frame(count: usize) -> Result<u16, String> {
+    clip_bound(count.checked_sub(1).ok_or("sprite clip has no frames")?)
+}
+
 /// Cooks already-decoded `.png` and `.psd` sources into one compact nearest-sampled RGBA8 atlas.
 pub fn cook_with_sources<'a>(
     recipe: &Recipe,
@@ -207,12 +215,14 @@ pub fn cook_with_sources<'a>(
             return Err(format!("invalid source dimensions {}", src.path));
         }
         if let DecodedSource::Image(im) = item
-            && im.rgba8.len() as u64 != u64::from(im.width) * u64::from(im.height) * 4
+            && im.rgba8.len() != rgba_byte_len(im.width, im.height)?
         {
             return Err(format!("invalid RGBA image {}", src.path));
         }
         if !by_path.contains_key(src.path.as_str()) {
-            pixels += u64::from(w) * u64::from(h);
+            pixels = pixels
+                .checked_add(u64::from(w) * u64::from(h))
+                .ok_or("decoded sprite pixel count overflow")?;
         }
         if pixels > MAX_SOURCE_PIXELS {
             return Err("decoded sprite inputs exceed 64 MiB".into());
@@ -242,13 +252,13 @@ pub fn cook_with_sources<'a>(
             id: "default".into(),
             name: recipe.name.clone(),
             from: 0,
-            to: frames.len() - 1,
+            to: last_frame(frames.len())?,
             direction: Direction::Forward,
             repeat: None,
         });
     } else {
         for clip in &recipe.clips {
-            let from = frames.len();
+            let from = clip_bound(frames.len())?;
             for pick in &clip.frames {
                 let f = by_id.get(pick.frame.as_str()).ok_or_else(|| {
                     format!(
@@ -267,7 +277,7 @@ pub fn cook_with_sources<'a>(
                 id: clip.id.clone(),
                 name: clip.name.clone(),
                 from,
-                to: frames.len() - 1,
+                to: last_frame(frames.len())?,
                 direction: clip.direction,
                 repeat: clip.repeat.filter(|&r| r != 0),
             });
@@ -480,6 +490,25 @@ pub(crate) fn rgba_byte_offset(x: u32, y: u32, stride: u32) -> Result<usize, Str
 #[cfg(test)]
 mod tests {
     use super::{rgba_byte_len, rgba_byte_offset};
+
+    #[test]
+    fn cooked_clip_bounds_are_checked_and_have_identical_json_on_both_widths() {
+        let clip = crate::CookedClip {
+            id: "a".into(),
+            name: "Walk".into(),
+            from: super::clip_bound(crate::MAX_FRAMES - 1).unwrap(),
+            to: super::last_frame(crate::MAX_PICKS).unwrap(),
+            direction: crate::Direction::Forward,
+            repeat: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&clip).unwrap(),
+            r#"{"id":"a","name":"Walk","from":4095,"to":16383,"direction":"forward","repeat":null}"#
+        );
+        assert_eq!(super::last_frame(65_536), Ok(u16::MAX));
+        assert!(super::clip_bound(65_536).is_err());
+        assert!(super::last_frame(0).is_err());
+    }
 
     #[test]
     fn rgba_sizes_and_offsets_are_checked_without_allocating() {

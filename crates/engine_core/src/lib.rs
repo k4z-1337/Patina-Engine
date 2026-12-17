@@ -25,6 +25,7 @@ pub mod message;
 pub mod particles;
 #[cfg(feature = "profiling")]
 pub mod profiling;
+pub mod projection;
 pub mod render_types;
 pub mod resources;
 pub mod rig2d;
@@ -64,6 +65,7 @@ pub use particles::{
     MAX_EMITTER_INITIAL_BURST, MAX_EMITTER_INTERVAL_TICKS, MAX_EMITTER_PER_INTERVAL,
     ParticleBlendMode, ParticleEmitterConfig2d, PreviewParticle2d,
 };
+pub use projection::GridProjection;
 pub use render_types::{
     ComputedViewport, EffectPreferences, InheritedVisibility, MAX_MASK_CHANNEL, MaskInteraction,
     RenderLayer, ScalingMode, SortingGroup, SpriteMask, SpriteMaskInteraction, ViewportConfig,

@@ -1,0 +1,38 @@
+# Silence is an answer. The delayed bell can only change an open question.
+object BellKeeper
+  state choice: Text = "undecided"
+  state heard: Bool = false
+  state rescued: Bool = false
+  signal echo()
+
+  on interact(player)
+    if choice == "undecided"
+      set choice = "listening"
+      after 80 ticks emit echo()
+      say "A boat is lost. Press E to call now, or wait four seconds and press E to listen." to player
+    else
+      if choice == "listening"
+        if heard
+          set choice = "listen"
+          say "Two notes from the north. Press E to ring back." to player
+        else
+          set choice = "call"
+          say "A child calls from the west. Press E to light the lamp." to player
+        end
+      else
+        set rescued = true
+        if choice == "listen"
+          say "The keeper rings back! Cross north and turn east to the blue bell." to player
+        else
+          say "The boat follows your light! Walk west along the pier to the gold lamp." to player
+        end
+      end
+    end
+  end
+
+  on echo()
+    if choice == "listening"
+      set heard = true
+    end
+  end
+end

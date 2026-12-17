@@ -162,8 +162,9 @@ pub struct CookedFrame {
 pub struct CookedClip {
     pub id: String,
     pub name: String,
-    pub from: usize,
-    pub to: usize,
+    /// Inclusive frame bounds. A recipe has at most 16,384 frame picks.
+    pub from: u16,
+    pub to: u16,
     pub direction: Direction,
     pub repeat: Option<u32>,
 }

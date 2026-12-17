@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
-    Color, Entity, GlobalTransform, InheritedVisibility, PreviousTransform, RenderLayer, Resources,
-    SortingGroup, SpriteMask, SpriteMaskInteraction, Time, Transform, ViewportConfig, Visibility,
-    World, YSort,
+    Color, Entity, GlobalTransform, GridProjection, InheritedVisibility, PreviousTransform,
+    RenderLayer, Resources, SortingGroup, SpriteMask, SpriteMaskInteraction, Time, Transform,
+    ViewportConfig, Visibility, World, YSort,
 };
 use engine_ecs::Parent;
 use engine_platform::WindowResource;
@@ -23,6 +23,17 @@ use crate::lighting::{
 use crate::look::{ActiveLook, ExtractedLook, ExtractedShadowCaster, ExtractedShadowCasters};
 use crate::math::{SceneView, SpriteSortKey, ViewportLayout};
 use crate::sway::{SwayClock, sway_sprite};
+
+/// Render-only placement for an entity from an isometric scene. The game keeps
+/// its transform, colliders and animation in logical coordinates.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectedEntity2d {
+    /// Persistent scene ID, used before texture batching for ties at the same depth.
+    pub scene_id: u64,
+    /// Offset from the logical origin to the art pivot. Starter characters stand
+    /// at cell centres. Imported sprites use their animated pivot at the origin.
+    pub foot_offset: Vec2,
+}
 
 /// A sprite snapshot ready for sorting and instancing.
 #[derive(Debug, Clone)]
@@ -257,7 +268,8 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
 
     // Shared-ID sorting groups (`group_id != 0`) pick a deterministic anchor (lowest entity bits)
     // across all entities carrying that `group_id` so flat scene documents group atomically too.
-    let shared_group_anchors = collect_shared_group_anchors(world, alpha);
+    let projection = res.get::<GridProjection>().copied().unwrap_or_default();
+    let order = ExtractedSpriteOrder::new(world, alpha, projection);
 
     let mut query = world.query::<(
         Entity,
@@ -301,13 +313,21 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
             continue;
         }
         let world_matrix = interpolated_world_matrix(transform, previous, global, parent, alpha);
-        let world_y = world_matrix.w_axis.y;
-        let inner_key = SpriteSortKey::new(layer.copied().unwrap_or_default(), ysort, world_y);
-        let key = resolve_sorting_group_key(world, entity, inner_key, alpha, &shared_group_anchors);
+        let position = world_matrix.w_axis.truncate().truncate();
+        let (pivot, key) = order.placement(
+            world,
+            entity,
+            position,
+            layer.copied().unwrap_or_default(),
+            ysort,
+        );
         let resolved_mask_interaction = resolve_mask_interaction(world, entity, mask_interaction);
         let mut extracted =
             ExtractedSprite::new(sprite, &world_matrix, key, entity.to_bits().get())
                 .with_mask_interaction(resolved_mask_interaction);
+        // Keep rotation and scale around the current (possibly trimmed or
+        // flipped) animation pivot. The same snapshot feeds masks and shadows.
+        extracted.translation = pivot.extend(extracted.translation.z);
         if let (Some(clock), Some(sway)) = (&sway_clock, sway) {
             sway_sprite(&mut extracted, sway.amplitude, clock, assets);
         }
@@ -347,6 +367,11 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
     render_world.insert(surfaces);
     render_world.insert(casters);
     render_world.insert(sprite_masks);
+    if projection == GridProjection::Isometric2to1 {
+        render_world.insert(order);
+    } else {
+        render_world.remove::<ExtractedSpriteOrder>();
+    }
     if let Some(lit) = lit {
         render_world.insert(lit);
     }
@@ -354,123 +379,190 @@ pub fn extract_sprites(world: &World, res: &Resources, render_world: &mut Resour
 
 const MAX_GROUP_ANCESTOR_DEPTH: u32 = 64;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct SharedGroupAnchor {
-    anchor_bits: u64,
+    id: u64,
     outer_key: SpriteSortKey,
 }
 
-fn entity_world_y(world: &World, entity: Entity, alpha: f32) -> f32 {
-    let transform = world.get::<&Transform>(entity).ok();
-    let previous = world.get::<&PreviousTransform>(entity).ok();
-    let global = world.get::<&GlobalTransform>(entity).ok();
-    let parent = world.get::<&Parent>(entity).ok();
-    interpolated_world_matrix(
-        transform.as_deref(),
-        previous.as_deref(),
-        global.as_deref(),
-        parent.as_deref(),
-        alpha,
-    )
-    .w_axis
-    .y
-}
-
-fn collect_shared_group_anchors(world: &World, alpha: f32) -> BTreeMap<u32, SharedGroupAnchor> {
-    let mut anchors: BTreeMap<u32, SharedGroupAnchor> = BTreeMap::new();
-    for (entity, group, vis, inherited, ysort) in world
-        .query::<(
-            Entity,
-            &SortingGroup,
-            Option<&Visibility>,
-            Option<&InheritedVisibility>,
-            Option<&YSort>,
-        )>()
-        .iter()
-    {
-        if group.group_id == 0 || vis.is_some_and(|v| !v.visible) || inherited.is_some_and(|v| !v.0)
-        {
-            continue;
-        }
-        let bits = entity.to_bits().get();
-        let replace = anchors
-            .get(&group.group_id)
-            .is_none_or(|existing| bits < existing.anchor_bits);
-        if replace {
-            let y = entity_world_y(world, entity, alpha);
-            let elevation = ysort.map_or(0.0, |ys| ys.elevation);
-            let foot_y = y + ysort.map_or(0.0, |ys| ys.foot_offset_y);
-            let outer_key =
-                SpriteSortKey::from_parts(group.layer.0, elevation, foot_y, group.order);
-            anchors.insert(
-                group.group_id,
-                SharedGroupAnchor {
-                    anchor_bits: bits,
-                    outer_key,
-                },
-            );
-        }
-    }
-    anchors
-}
-
-fn resolve_sorting_group_key(
-    world: &World,
-    entity: Entity,
-    inner_key: SpriteSortKey,
+/// Ordering for this frame's sprites and authored tilemaps. A map belongs to
+/// the same sorting groups as its neighbouring sprites, regardless of which
+/// extract system runs or when its atlas finished loading.
+#[derive(Debug)]
+pub struct ExtractedSpriteOrder {
+    projection: GridProjection,
     alpha: f32,
-    shared_anchors: &BTreeMap<u32, SharedGroupAnchor>,
-) -> SpriteSortKey {
-    let mut current = entity;
-    for _ in 0..=MAX_GROUP_ANCESTOR_DEPTH {
-        if let Ok(group) = world.get::<&SortingGroup>(current) {
-            let group = *group;
-            if group.group_id != 0 {
-                let token = u64::from(group.group_id);
-                let outer = if group.sort_at_root {
-                    shared_anchors
-                        .get(&group.group_id)
-                        .map_or(inner_key, |a| a.outer_key)
-                } else {
-                    SpriteSortKey::from_parts(
-                        group.layer.0,
-                        world.get::<&YSort>(entity).map_or(0.0, |ys| ys.elevation),
-                        entity_world_y(world, entity, alpha)
-                            + world
-                                .get::<&YSort>(entity)
-                                .map_or(0.0, |ys| ys.foot_offset_y),
-                        group.order,
-                    )
-                };
-                return SpriteSortKey::in_group(outer, token, inner_key);
-            }
-            // Hierarchy-scoped sorting group rooted at `current`.
-            let token = (1u64 << 63) | current.to_bits().get();
-            let outer = if group.sort_at_root {
-                let root_ysort = world.get::<&YSort>(current).ok();
-                let root_y = entity_world_y(world, current, alpha);
-                let elevation = root_ysort.as_deref().map_or(0.0, |ys| ys.elevation);
-                let foot_y = root_y + root_ysort.as_deref().map_or(0.0, |ys| ys.foot_offset_y);
-                SpriteSortKey::from_parts(group.layer.0, elevation, foot_y, group.order)
-            } else {
-                let member_ysort = world.get::<&YSort>(entity).ok();
-                let member_y = entity_world_y(world, entity, alpha);
-                let elevation = member_ysort.as_deref().map_or(0.0, |ys| ys.elevation);
-                let foot_y = member_y + member_ysort.as_deref().map_or(0.0, |ys| ys.foot_offset_y);
-                SpriteSortKey::from_parts(group.layer.0, elevation, foot_y, group.order)
-            };
-            return SpriteSortKey::in_group(outer, token, inner_key);
-        }
-        let Ok(parent) = world.get::<&Parent>(current) else {
-            break;
+    anchors: BTreeMap<u32, SharedGroupAnchor>,
+}
+
+impl ExtractedSpriteOrder {
+    fn new(world: &World, alpha: f32, projection: GridProjection) -> Self {
+        let mut order = Self {
+            projection,
+            alpha,
+            anchors: BTreeMap::new(),
         };
-        let next = parent.0;
-        if next == current {
-            break;
+        for (entity, group, vis, inherited) in world
+            .query::<(
+                Entity,
+                &SortingGroup,
+                Option<&Visibility>,
+                Option<&InheritedVisibility>,
+            )>()
+            .iter()
+        {
+            if group.group_id == 0
+                || vis.is_some_and(|v| !v.visible)
+                || inherited.is_some_and(|v| !v.0)
+            {
+                continue;
+            }
+            let id = order.id(world, entity);
+            if order.anchors.get(&group.group_id).is_none_or(|a| id < a.id) {
+                let outer_key = order.group_key(world, entity, group);
+                order
+                    .anchors
+                    .insert(group.group_id, SharedGroupAnchor { id, outer_key });
+            }
         }
-        current = next;
+        order
     }
-    inner_key
+
+    fn projected(&self, world: &World, entity: Entity) -> Option<ProjectedEntity2d> {
+        if self.projection == GridProjection::Orthogonal {
+            return None;
+        }
+        world.get::<&ProjectedEntity2d>(entity).ok().map(|e| *e)
+    }
+
+    fn id(&self, world: &World, entity: Entity) -> u64 {
+        self.projected(world, entity)
+            .map_or_else(|| entity.to_bits().get(), |p| p.scene_id)
+    }
+
+    fn pivot_and_depth(
+        &self,
+        position: Vec2,
+        projected: Option<ProjectedEntity2d>,
+        ysort: Option<&YSort>,
+    ) -> (Vec2, f32) {
+        let pivot = projected.map_or(position, |p| position + p.foot_offset);
+        let pivot = self.projection.to_view(pivot);
+        // Explicit YSort offsets are in logical pixels relative to the transform.
+        let depth = ysort.map_or(pivot.y, |s| {
+            self.projection
+                .to_view(position + Vec2::new(0.0, s.foot_offset_y))
+                .y
+        });
+        (pivot, depth)
+    }
+
+    fn placement(
+        &self,
+        world: &World,
+        entity: Entity,
+        position: Vec2,
+        layer: RenderLayer,
+        ysort: Option<&YSort>,
+    ) -> (Vec2, SpriteSortKey) {
+        let projected = self.projected(world, entity);
+        let (pivot, depth) = self.pivot_and_depth(position, projected, ysort);
+        let inner = SpriteSortKey::from_parts(
+            layer.0,
+            ysort.map_or(0.0, |s| s.elevation),
+            depth,
+            ysort.map_or(0, |s| s.z_bias),
+        );
+        let key = self.grouped(world, entity, inner);
+        (
+            pivot,
+            projected.map_or(key, |p| key.with_scene_order(p.scene_id)),
+        )
+    }
+
+    /// An authored Aseprite map is a single ordered stack above painted ground.
+    /// Without authored placement the tilemap keeps its configured per-layer keys.
+    pub fn tilemap_key(
+        &self,
+        world: &World,
+        entity: Entity,
+        position: Vec2,
+    ) -> Option<SpriteSortKey> {
+        self.projected(world, entity)?;
+        let ysort = world.get::<&YSort>(entity).ok();
+        let layer = world
+            .get::<&RenderLayer>(entity)
+            .map(|l| *l)
+            .unwrap_or_else(|_| {
+                if ysort.is_some() || world.get::<&SortingGroup>(entity).is_ok() {
+                    RenderLayer::ACTORS
+                } else {
+                    RenderLayer::GROUND
+                }
+            });
+        Some(
+            self.placement(world, entity, position, layer, ysort.as_deref())
+                .1,
+        )
+    }
+
+    fn group_key(&self, world: &World, entity: Entity, group: &SortingGroup) -> SpriteSortKey {
+        let transform = world.get::<&Transform>(entity).ok();
+        let previous = world.get::<&PreviousTransform>(entity).ok();
+        let global = world.get::<&GlobalTransform>(entity).ok();
+        let parent = world.get::<&Parent>(entity).ok();
+        let position = interpolated_world_matrix(
+            transform.as_deref(),
+            previous.as_deref(),
+            global.as_deref(),
+            parent.as_deref(),
+            self.alpha,
+        )
+        .w_axis
+        .truncate()
+        .truncate();
+        let ysort = world.get::<&YSort>(entity).ok();
+        let (_, depth) =
+            self.pivot_and_depth(position, self.projected(world, entity), ysort.as_deref());
+        SpriteSortKey::from_parts(
+            group.layer.0,
+            ysort.as_deref().map_or(0.0, |y| y.elevation),
+            depth,
+            group.order,
+        )
+    }
+
+    fn grouped(&self, world: &World, entity: Entity, inner: SpriteSortKey) -> SpriteSortKey {
+        let mut current = entity;
+        for _ in 0..=MAX_GROUP_ANCESTOR_DEPTH {
+            if let Ok(group) = world.get::<&SortingGroup>(current) {
+                let token = if group.group_id == 0 {
+                    (1u64 << 63) | self.id(world, current)
+                } else {
+                    u64::from(group.group_id)
+                };
+                let outer = if !group.sort_at_root {
+                    self.group_key(world, entity, &group)
+                } else if group.group_id == 0 {
+                    self.group_key(world, current, &group)
+                } else {
+                    self.anchors
+                        .get(&group.group_id)
+                        .map_or(inner, |a| a.outer_key)
+                };
+                return SpriteSortKey::in_group(outer, token, inner);
+            }
+            let Ok(parent) = world.get::<&Parent>(current) else {
+                break;
+            };
+            let next = parent.0;
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        inner
+    }
 }
 
 fn resolve_mask_interaction(
@@ -648,6 +740,130 @@ mod tests {
     }
 
     #[test]
+    fn diamond_billboards_cross_at_their_projected_feet_and_keep_the_animated_pivot() {
+        let mut world = World::new();
+        let mut assets = AssetServer::new("");
+        let image = assets.insert(ImageAsset::solid(32, 64, [255; 4]));
+        let mut actor = Sprite::new(image.clone());
+        actor.pivot = Vec2::new(9.0, 29.0);
+        actor.source_rect = Some(SpriteRect::new(0, 0, 18, 30));
+        let mut pose = Transform::from_xy(48.0, 0.0);
+        pose.scale.x = 2.0;
+        let walker = world.spawn((
+            actor,
+            pose,
+            ProjectedEntity2d {
+                scene_id: 2,
+                foot_offset: Vec2::ZERO,
+            },
+            SpriteMask::new(0).with_draw_sprite(true),
+        ));
+        // Actor and tall prop share projected Y at (48 + 0) == (0 + 16 + 16 + 16).
+        let prop = world.spawn((
+            Sprite::new(image),
+            Transform::from_xy(0.0, 16.0),
+            ProjectedEntity2d {
+                scene_id: 1,
+                foot_offset: Vec2::splat(16.0),
+            },
+        ));
+        let mut res = Resources::new();
+        let mut rw = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        let get = |rw: &Resources, e: Entity| {
+            rw.get::<ExtractedSprites>()
+                .unwrap()
+                .sprites
+                .iter()
+                .find(|s| s.stable_id == e.to_bits().get())
+                .unwrap()
+                .clone()
+        };
+        for (x, in_front) in [(44.0, false), (48.0, true), (52.0, true)] {
+            world.get::<&mut Transform>(walker).unwrap().position.x = x;
+            extract_sprites(&world, &res, &mut rw);
+            let (a, p) = (get(&rw, walker), get(&rw, prop));
+            assert_eq!(a.sort_key > p.sort_key, in_front);
+            assert_eq!(p.translation, Vec3::new(-8.0, 12.0, 0.0));
+            assert_eq!(a.translation, Vec3::new(x * 0.5, x * 0.25, 0.0));
+            assert_eq!(a.linear, Mat2::from_diagonal(Vec2::new(2.0, 1.0)));
+            assert_eq!(a.pivot, Vec2::new(9.0, 29.0));
+            assert_eq!(
+                rw.get::<ExtractedSpriteMasks>().unwrap().masks[0]
+                    .sprite
+                    .translation,
+                a.translation
+            );
+        }
+        {
+            let mut next = world.get::<&mut Sprite>(walker).unwrap();
+            next.source_rect = Some(SpriteRect::new(1, 32, 16, 24));
+            next.pivot = Vec2::new(5.0, 20.0);
+            next.flip_x = true;
+        }
+        extract_sprites(&world, &res, &mut rw);
+        let a = get(&rw, walker);
+        let quad = crate::pack_sprite_instance(&a, UVec2::new(32, 64)).unwrap();
+        assert_eq!(quad.origin, [4.0, -7.0]); // (26 - 2 * (16-5), 13 - 20)
+        assert_eq!(quad.axis_x, [32.0, 0.0]);
+        assert_eq!(quad.axis_y, [0.0, 24.0]);
+        // A scene switch restores the original camera space and clears frame state.
+        res.remove::<GridProjection>();
+        extract_sprites(&world, &res, &mut rw);
+        assert_eq!(get(&rw, walker).translation, Vec3::new(52.0, 0.0, 0.0));
+        assert!(!rw.contains::<ExtractedSpriteOrder>());
+    }
+
+    #[test]
+    fn diamond_shared_group_uses_visible_scene_id_and_projects_explicit_offset_once() {
+        let mut world = World::new();
+        let mut assets = AssetServer::new("");
+        let image = assets.insert(ImageAsset::solid(4, 4, [255; 4]));
+        let group = SortingGroup::shared(7, RenderLayer::ACTORS, 0);
+        let marker = |scene_id| ProjectedEntity2d {
+            scene_id,
+            foot_offset: Vec2::splat(8.0),
+        };
+        // Spawn out of scene order. The anchor sorts at (80 + 4 + 12) / 4 = 24,
+        // although its drawn pivot is (80 + 4 + 16) / 4 = 25.
+        world.spawn((
+            Sprite::new(image.clone()),
+            Transform::from_xy(180.0, 0.0),
+            marker(4),
+            group,
+        ));
+        world.spawn((
+            Sprite::new(image.clone()),
+            Transform::from_xy(80.0, 4.0),
+            marker(2),
+            group,
+            YSort {
+                foot_offset_y: 12.0,
+                ..Default::default()
+            },
+        ));
+        world.spawn((Transform::default(), marker(1), group, Visibility::HIDDEN));
+        for x in [94.0, 98.0] {
+            world.spawn((Sprite::new(image.clone()), Transform::from_xy(x, 0.0)));
+        }
+        let mut res = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        let mut rw = Resources::new();
+        extract_sprites(&world, &res, &mut rw);
+        let sprites = &mut rw.get_mut::<ExtractedSprites>().unwrap().sprites;
+        sprites.sort_by_key(|s| s.sort_key);
+        assert_eq!(
+            sprites
+                .iter()
+                .map(|s| s.sort_key.group_token())
+                .collect::<Vec<_>>(),
+            [0, 7, 7, 0]
+        );
+        assert_eq!(sprites[1].translation.y, 25.0);
+        assert_eq!(sprites[2].translation.y, 49.0);
+    }
+
+    #[test]
     fn extract_look_only_with_settings() {
         let world = World::new();
         let mut res = Resources::new();
@@ -725,6 +941,12 @@ mod tests {
         assert_eq!(lights[0].radius, 48.0);
         assert_eq!(lights[0].bands, 4);
 
+        res.insert(GridProjection::Isometric2to1);
+        extract_look(&world, &res, &mut render_world);
+        let light = &render_world.get::<ExtractedLights>().unwrap().lights[0];
+        assert_eq!(light.position, Vec2::new(-10.0, 25.0));
+        assert_eq!(light.radius, 48.0);
+
         // Low quality extracts no lights.
         res.get_mut::<LookSettings>().unwrap().quality = LookQuality::Low;
         extract_look(&world, &res, &mut render_world);
@@ -797,6 +1019,15 @@ mod tests {
         assert!((lamp.cos_outer - 40f32.to_radians().cos()).abs() < 1e-6);
         assert_eq!(lights[1].color, [0.5, 0.25, 0.125, 1.0]);
         assert_eq!((lights[1].radius, lights[1].bands), (30.0, 4));
+
+        res.insert(GridProjection::Isometric2to1);
+        extract_look(&world, &res, &mut render_world);
+        let lights = &render_world.get::<ExtractedLights>().unwrap().lights;
+        assert!(lights.iter().any(|l| {
+            l.position == Vec2::new(-5.0, 32.5)
+                && l.cone
+                    .is_some_and(|c| c.axis == Vec3::NEG_Z && c.height == 10.0)
+        }));
     }
 
     #[test]

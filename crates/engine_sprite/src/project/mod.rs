@@ -3,7 +3,12 @@
 //! ordinary PNGs by project-relative path. The runtime cooks the same authoritative inputs.
 #[cfg(all(feature = "animator", feature = "sprite-import"))]
 pub mod animator;
+#[cfg(all(feature = "animator", feature = "sprite-import"))]
+pub use animator::hitbox_player;
+pub mod art_review;
 mod bundle;
+pub mod diamond;
+pub use diamond::{DiamondDepth, pick_entity_at, pick_entity_at_frames, pick_entity_at_time};
 mod drafts;
 pub use drafts::{SpriteDraft, SpriteDrafts};
 pub mod export;
@@ -218,7 +223,16 @@ impl SpriteDocument {
             .or_else(|| native(&self.source).then(|| json!(ImportSettings::default())))
     }
     pub fn inspect(&self) -> Value {
-        json!({"source":self.source,"metadata":self.metadata,"revision":self.revision().to_string(),"dirty":self.history.is_dirty(),"definition":self.definition(),"undo_count":self.history.undo_len(),"redo_count":self.history.redo_len()})
+        // A live history entry occupies addressable memory. Every supported
+        // host can therefore represent the number of entries as a u64.
+        fn count(n: usize) -> u64 {
+            u64::try_from(n).expect("a history count fits in 64 bits on supported hosts")
+        }
+        json!({
+            "source":self.source,"metadata":self.metadata,"revision":self.revision().to_string(),
+            "dirty":self.history.is_dirty(),"definition":self.definition(),
+            "undo_count":count(self.history.undo_len()),"redo_count":count(self.history.redo_len())
+        })
     }
     pub fn preview(&self) -> Result<Preview, String> {
         self.preview_checked().map_err(OpenError::message)
@@ -494,6 +508,50 @@ pub fn place_sprite(
     Ok(engine_scene::command_bus::SceneEdit::PlaceSprite { position, sprite })
 }
 
+fn crop_frame(
+    page: &engine_assets::ImageAsset,
+    [x, y, w, h]: [u32; 4],
+) -> Result<engine_assets::ImageAsset, String> {
+    let inside = |at: u32, len: u32, side: u32| at.checked_add(len).is_some_and(|end| end <= side);
+    if w == 0 || h == 0 || !inside(x, w, page.width) || !inside(y, h, page.height) {
+        return Err(format!(
+            "frame {x},{y} {w}x{h} lies outside its {}x{} page",
+            page.width, page.height
+        ));
+    }
+    let (width, height) = (w, h);
+    let to = |v: u32| usize::try_from(v).map_err(|e| e.to_string());
+    let (x, y, w, h, stride) = (to(x)?, to(y)?, to(w)?, to(h)?, to(page.width)?);
+    let bytes = w
+        .checked_mul(4)
+        .ok_or("frame row exceeds addressable memory")?;
+    let len = h
+        .checked_mul(bytes)
+        .ok_or("frame exceeds addressable memory")?;
+    if len > page.rgba8.len() {
+        return Err("frame exceeds page storage".into());
+    }
+    let mut rgba8 = Vec::with_capacity(len);
+    for row in y..y.checked_add(h).ok_or("frame row overflow")? {
+        let start = row
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(x))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or("frame offset overflow")?;
+        let end = start.checked_add(bytes).ok_or("frame end overflow")?;
+        rgba8.extend_from_slice(
+            page.rgba8
+                .get(start..end)
+                .ok_or("frame row exceeds page storage")?,
+        );
+    }
+    Ok(engine_assets::ImageAsset {
+        width,
+        height,
+        rgba8,
+    })
+}
+
 /// The frame an entity's sprite reference shows before it animates: the first frame of its
 /// clip, cropped from its page.
 #[derive(Debug, Clone)]
@@ -511,6 +569,15 @@ pub fn still_frame(
     root: &Path,
     reference: &engine_scene::sprite_source::SpriteSource,
 ) -> Result<StillFrame, String> {
+    frame_at(root, reference, 0, None)
+}
+
+fn frame_at(
+    root: &Path,
+    reference: &engine_scene::sprite_source::SpriteSource,
+    elapsed_ms: u64,
+    sheet_frame: Option<usize>,
+) -> Result<StillFrame, String> {
     let data = SpriteDocument::open(root, &reference.source)?.preview()?;
     let clip = data
         .clips
@@ -522,11 +589,21 @@ pub fn still_frame(
                 reference.source, reference.clip, reference.sheet
             )
         })?;
-    let index = data
-        .playback(clip)
-        .ok_or("invalid animation sequence")?
-        .at(0);
-    let frame = &data.frames[index];
+    let frame = match sheet_frame {
+        Some(index) => data
+            .frames
+            .iter()
+            .filter(|f| f["sheet"] == reference.sheet.as_str())
+            .nth(index)
+            .ok_or("current animation frame is outside its source sheet")?,
+        None => {
+            let index = data
+                .playback(clip)
+                .ok_or("invalid animation sequence")?
+                .at(elapsed_ms);
+            data.frames.get(index).ok_or("invalid animation frame")?
+        }
+    };
     let page = frame["page"]
         .as_u64()
         .and_then(|p| usize::try_from(p).ok())
@@ -534,21 +611,7 @@ pub fn still_frame(
         .ok_or("missing frame texture")?;
     let [x, y, w, h]: [u32; 4] =
         serde_json::from_value(frame["rect"].clone()).map_err(|e| e.to_string())?;
-    let inside = |at: u32, len: u32, side: u32| at.checked_add(len).is_some_and(|end| end <= side);
-    if w == 0 || h == 0 || !inside(x, w, page.width) || !inside(y, h, page.height) {
-        return Err(format!(
-            "frame {x},{y} {w}x{h} lies outside its {}x{} page",
-            page.width, page.height
-        ));
-    }
-    let (width, height) = (w, h);
-    let to = |v: u32| usize::try_from(v).map_err(|e| e.to_string());
-    let (x, y, w, h, stride) = (to(x)?, to(y)?, to(w)?, to(h)?, to(page.width)?);
-    let mut rgba8 = Vec::with_capacity(w * h * 4);
-    for row in y..y + h {
-        let start = (row * stride + x) * 4;
-        rgba8.extend_from_slice(&page.rgba8[start..start + w * 4]);
-    }
+    let image = crop_frame(page, [x, y, w, h])?;
     let vector =
         |key: &str| serde_json::from_value::<[f32; 2]>(frame[key].clone()).unwrap_or_default();
     let (pivot, trim) = (vector("pivot"), vector("trim_offset"));
@@ -560,11 +623,7 @@ pub fn still_frame(
             .ok_or("pixels_per_unit must be a number")?
     };
     Ok(StillFrame {
-        image: engine_assets::ImageAsset {
-            width,
-            height,
-            rgba8,
-        },
+        image,
         pivot: [pivot[0] - trim[0], pivot[1] - trim[1]],
         pixels_per_unit,
     })

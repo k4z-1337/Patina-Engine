@@ -116,6 +116,32 @@ pub struct ImportChecks {
     structures: HashMap<String, Checked<Result<u32, ProblemFinding>>>,
 }
 
+fn projection_problem(issue: export::ExportIssue, kind: Option<&'static str>) -> ValidationProblem {
+    ValidationProblem {
+        severity: ProblemSeverity::Error,
+        entity: issue
+            .entity
+            .as_deref()
+            .and_then(|v| v.parse().ok())
+            .map(engine_scene::SceneEntityId),
+        code: Some(issue.code),
+        message: issue.message,
+        finding: Some(ProblemFinding {
+            code: issue.code.into(),
+            path: issue.path,
+            expected: issue.expected,
+            got: issue.got,
+            hint: issue.hint,
+        }),
+        asset_ref: issue.asset,
+        diagnostic: None,
+        asset_kind: kind,
+        parameter: None,
+        material: None,
+        size: None,
+    }
+}
+
 impl ImportChecks {
     /// Start a validation pass over the scene in `root`.
     pub fn begin(&mut self, root: &Path) {
@@ -328,6 +354,9 @@ pub fn scene_problems<'a>(
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
+    if let Err(issue) = export::check_projection(doc, registry, prefabs) {
+        problems.push(projection_problem(*issue, None));
+    }
     let root = place.root.filter(|r| r.exists());
     let mut compiled = BTreeMap::new();
     let mut check = |used: &BTreeSet<String>| {
@@ -619,6 +648,9 @@ pub fn asset_problems(
     out: &mut Vec<ValidationProblem>,
 ) {
     checks.begin(root);
+    let diamond = doc
+        .game_projection()
+        .is_ok_and(|p| p == engine_core::GridProjection::Isometric2to1);
     menu_sound_problems(root, doc, checks, out);
     // Destructibles stand one after another in scene ID order, as every host stands them.
     #[cfg(feature = "destruction")]
@@ -653,7 +685,7 @@ pub fn asset_problems(
                 asset_ref: Some(source),
             });
         }
-        missing_files(root, id, &resolved, out);
+        missing_files(root, id, &resolved, diamond, checks, out);
         #[cfg(feature = "destruction")]
         structure_file(id, &resolved, checks, &mut standing, out);
         let Some(ldtk_ent) = resolved.get("engine.ldtk_entity") else {
@@ -715,6 +747,8 @@ fn missing_files(
     root: &Path,
     id: engine_scene::SceneEntityId,
     resolved: &BTreeMap<String, Value>,
+    diamond: bool,
+    checks: &mut ImportChecks,
     out: &mut Vec<ValidationProblem>,
 ) {
     let mut seen = BTreeSet::new();
@@ -737,6 +771,17 @@ fn missing_files(
                 }
                 if let Some(size) = export::over_cap(root, &path, kind) {
                     out.push(too_large(id, &path, kind, size, None));
+                    continue;
+                }
+                if diamond
+                    && name == engine_scene::particles::COMPONENT
+                    && kind == export::IMAGE_ASSET
+                    && let Some(reason) = checks.check(format!("particle\0{path}"), &path, || {
+                        export::particle_image(root, &path).map(|_| vec![path.clone()])
+                    })
+                {
+                    let issue = export::particle_image_issue(id.0, &path, reason);
+                    out.push(projection_problem(*issue, Some(kind)));
                     continue;
                 }
                 if kind == export::AUDIO_ASSET

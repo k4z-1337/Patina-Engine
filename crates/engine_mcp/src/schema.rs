@@ -20,8 +20,14 @@ fn object_fields(properties: Value, required: &[&str]) -> Value {
 fn integer() -> Value {
     json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX})
 }
-fn decimal() -> Value {
+pub(crate) fn decimal() -> Value {
     json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"})
+}
+pub(crate) fn nav_request() -> Value {
+    object(
+        json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
+        &["from", "to"],
+    )
 }
 fn pair() -> Value {
     array(integer(), 2)
@@ -198,11 +204,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
         "game_frame",
-        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic.",
+        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic. Set state to true for live frame metadata and camera at the captured tick. Supply an entity ID to request its state. A crop is [x,y,width,height] within 640x360 pixels. The frames entry is limited to 64 KiB. Read error_history for the scope of retained errors. In Edit it covers current validation. Play tracks the last 64 unplayed and 64 damage reports since start or reload and flags older_may_be_lost.",
     ),
     (
         "viewport",
-        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. A preview reports the proposed projection without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps.",
+        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. A preview reports the proposed projection without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps. An untouched view follows game_projection. Pass pick alone as [u,v] in projected world pixels. The result has logical map pixels, cell, layers with offsets applied, and a decimal entity ID or null. Add the physical pixel offset from the viewport centre divided by display.scale to display.center_world to pick a screen point. The columns of logical_axes_in_view project logical XY. Place on the logical result via entity.spawn or tile.paint in transaction_apply.",
     ),
     (
         "session_info",
@@ -242,7 +248,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_edit",
-        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
+        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule. Supply manifest to check the proposed art and inspect its contact sheet before committing.",
     ),
     (
         "project_files",
@@ -266,7 +272,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_reimport",
-        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest. An optional manifest checks the reimported art and returns its contact sheet.",
     ),
     (
         "profile_get",
@@ -318,7 +324,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "playtest_bot_run",
-        "Run a registered fixed-tick 2D playtest scene. Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
+        "Run a registered fixed-tick 2D playtest scene. town-gate-closed reproduces the first failed crossing of a jammed gate. With execute permission, pass expected_revision and a journey of named checks and ordered inputs. A journey may request up to four captures, a crop and an entity. Use through_step to stop early, replay with the run ID, or bisect earlier runs. Request profile for timing evidence.",
     ),
     (
         "project_file_edit",
@@ -338,11 +344,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_stage",
-        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
+        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together. Declare the style, provenance, provider and license in a manifest. The importer checks the source SHA-256, image dimensions, visible #RRGGBB palette and pivot. Creators verify rights and style. Review the bounded contact sheet and frame rectangles before saving.",
     ),
     (
         "transaction_apply",
-        "Preview or commit a labeled, atomic batch of Studio edits. Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
+        "Preview or commit a labeled, atomic batch of Studio edits. An idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. Use review.no_new_problems to reject newly introduced warnings or errors. Supply review.routes to require successful route checks on the staged scene. asset_paths.use_slash fixes \\ in asset paths.",
     ),
     (
         "scene_export_targets",
@@ -354,11 +360,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_properties",
-        "Read scene metadata and its registered property schemas, including save identity.",
+        "Read scene metadata and its registered property schemas, including save identity. Set game_projection with scene.property.set in transaction_apply. Choose orthogonal (top down) or isometric_2_to_1 (diamond). An absent value means top down. Upgrade old maps with project_upgrade before saving this choice. The setting controls Play, game_frame and both exported players.",
     ),
     (
         "scene_validate",
-        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available.",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The diagnostics list follows problems in order and supplies repair tools, alternatives and mutation status. Its size limit is 32 KiB. Check omitted_diagnostics for remaining findings. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. Supply journey to check the same inputs as playtest_bot_run, one authored player, any interaction and script targets, and save support. Validation returns the input digest without advancing Play. Use the actual run to prove an ending. For budget, supply a profiled journey run_id and a positive frame_max_us or per-system limits in systems. Reports identify the peak step and measured microseconds. Empty or stale samples fail the check.",
     ),
     (
         "scene_summary",
@@ -370,7 +376,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "docs_search",
-        "Search the live component and property descriptions by substring.",
+        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue. To request more results, pass nextCursor as cursor with the same query and kind.",
+    ),
+    (
+        "tool_search",
+        "Find callable specialist tools by exact name or by a term in their help, operations or options. Pass nextCursor as cursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
     ),
     (
         "entity_get",
@@ -415,7 +425,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_schema",
-        "Get the complete native Aseprite settings or PNG recipe schema.",
+        "Get the complete native Aseprite settings or PNG recipe schema. Request format manifest for the installed art review schema.",
     ),
     (
         "sprite_import_read",
@@ -533,8 +543,65 @@ pub fn named_values(schema: &Value) -> Vec<&str> {
     out
 }
 
+/// Start from the single-page compatibility schemas. Extend only the current
+/// catalogue so existing clients can still request their original signatures.
 pub fn tools() -> Vec<Tool> {
-    let none = object(json!({}), &[]);
+    let mut tools = legacy_tools();
+    for t in &mut tools {
+        match t.name {
+            "game_frame" => {
+                let span = |lo: u32, hi: u32| json!({"type":"integer","minimum":lo,"maximum":hi});
+                t.input = object(
+                    json!({
+                        "state":{"type":"boolean"},
+                        "entity":decimal(),
+                        "crop":{"type":"array","minItems":4,"maxItems":4,
+                            "prefixItems":[span(0,639),span(0,359),span(1,640),span(1,360)]},
+                    }),
+                    &[],
+                );
+                t.input["not"] =
+                    json!({"required":["entity","state"],"properties":{"state":{"const":false}}});
+            }
+            "sprite_import_stage" | "sprite_reimport" | "sprite_import_edit" => {
+                t.input["properties"]["manifest"] = crate::sprite::manifest_schema();
+            }
+            "sprite_import_schema" => {
+                t.input["properties"]["format"]["enum"] = json!(["native", "png", "manifest"]);
+            }
+            "scene_validate" => t.input = crate::validate::input_schema(),
+            "playtest_bot_run" => {
+                let scenario = t.input.take();
+                t.input = json!({"type":"object","oneOf":[scenario,engine_playtest::journey::request_schema()]});
+            }
+            "transaction_apply" => {
+                t.input["properties"]["review"] = object(
+                    json!({"diff":{"type":"boolean"},"require_valid":{"type":"boolean"},"no_new_problems":{"type":"boolean"},"routes":crate::validate::routes_schema()}),
+                    &[],
+                );
+            }
+            "docs_search" => {
+                t.input = object(
+                    json!({
+                        "query":{"type":"string","maxLength":256},
+                        "kind":{"enum":["schema","script","tool","skill"]},
+                        "expected_build":{"type":"string","maxLength":128},
+                        "limit":{"type":"integer","minimum":1,"maximum":16},
+                        "cursor":{"type":"string","maxLength":80}
+                    }),
+                    &["query"],
+                );
+            }
+            _ => {}
+        }
+    }
+    tools.push(crate::discovery::search_tool());
+    tools
+}
+
+pub(crate) fn legacy_tools() -> Vec<Tool> {
+    // With no declared keys, additionalProperties:false already permits only {}.
+    let none = json!({"type":"object","additionalProperties":false});
     let revision = object(
         json!({"expected_revision":decimal()}),
         &["expected_revision"],
@@ -757,10 +824,7 @@ pub fn tools() -> Vec<Tool> {
             name: "nav_path",
             description: "Find collision path.",
             access: Access::Read,
-            input: object(
-                json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
-                &["from", "to"],
-            ),
+            input: nav_request(),
         },
         Tool {
             name: "tile_get",
@@ -843,15 +907,18 @@ pub fn tools() -> Vec<Tool> {
     let mut input = object(
         json!({
             "expected_revision": decimal(), "expected_view_revision": decimal(),
-            "dry_run":{"type":"boolean"}, "ops":engine_scene::ComponentRegistry::viewport_ops_schema()
+            "dry_run":{"type":"boolean"}, "ops":engine_scene::ComponentRegistry::viewport_ops_schema(),
+            "pick":array(json!({"type":"number"}), 2)
         }),
         &[],
     );
+    // Either an empty read, pick alone, or all four edit fields without pick.
     input["oneOf"] = json!([{"maxProperties":0},
-        {"required":["expected_revision","expected_view_revision","dry_run","ops"]}]);
+        {"maxProperties":1,"required":["pick"]},
+        {"minProperties":4,"not":{"required":["pick"]}}]);
     tools.push(Tool {
         name: "viewport",
-        description: "Read or change the map projection.",
+        description: "View or pick on map.",
         access: Access::PreviewOrWrite,
         input,
     });

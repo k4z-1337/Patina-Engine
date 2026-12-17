@@ -4,6 +4,25 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Agent playtests and scene review
+
+- With a saved map open, MCP `tools/list` now starts with eight tools, plus `scene_save` with write permission and `playtest_bot_run` with execute permission. Search specialists by name with `tool_search` or negotiate `capabilities.experimental.patina.toolSurface` as `"full"` and follow the cursor. Use `"legacy"` to keep the previous listing. Existing tool calls still work by name.
+- The [authoring guide](docs/authoring-checks.md) covers staged `transaction_apply.review`, reachability, CPU budgets, `game_frame` crops and deterministic `playtest_bot_run` journeys. Use matching MCP and Studio binaries for isolated Play.
+- Embedded hosts can implement `Lender::observe_game_frame` for cropped or paired readback. Existing image-only hosts still serve the empty request.
+- Optional sprite import manifests check source identity, size, visible colors and pivot before the edit commits. Inspect the PNG contact sheet with the matching frame rectangles.
+- MCP refusals include repair and mutation information. Read `scene_validate.diagnostics` for repair suggestions alongside the existing problem list. Check `omitted_diagnostics` for truncated results.
+
+- [Three playable recipes](docs/authoring-checks.md#build-three-games-from-empty-directories) create editable projects through MCP. Find one by system in `docs_search`. Studio Play and journeys now choose the same in-range actor as exports, including lower-ID tie breaking. Distant interaction presses no longer trigger a script.
+
+### Playable diamond maps
+
+- Choose the saved game projection in Studio or `scene.property.set`. The [Firefly Crossing guide](docs/isometric.md) covers movement, collision, export, projected picks and combinations that require top-down play.
+- New maps use schema 3. The reviewed map upgrade from 2 to 3 keeps the original coordinates and top-down default. Existing files keep their schema on ordinary saves. A saved `game_projection` requires schema 3. Prefabs remain at 2.
+- Rust clients can continue importing `GridProjection` and `ViewError` from `engine_scene::viewport`. The shared types live in `engine_core::projection`. Set the `GridProjection` resource when drawing a diamond world. `engine_render::particles::visit_particles` visits the live quads in draw order. A `ParticleTextures` resource lets a host provide project-resolved image handles.
+- For imported sprites, `engine_sprite_import::CookedClip::from` and `to` now use `u16`. Use `usize::from` for indexing. Each recipe has at most 16,384 frame picks. In `engine_sprite::project::animator`, `Signal::frame` and `Sample::frame` are now `Option<u32>` and `u32`. Use a checked conversion for array access. The JSON numbers retain their values.
+- In `engine_sprite`, use `project::hitbox_player` for authored collision tracks, `project::pick_entity_at_frames` for picking against live animation frames, and `native::scene_binding_error` to diagnose a failed sprite load. A diamond game waits for its collision sprites before taking the first step.
+- Embedded MCP hosts constructing `LentView` must fill in `document` and `game_projection` from the held map and current game. Implement `LentFiles::pick_entity` for the live display to enable `viewport` picks. The default returns `viewport_unavailable`.
+
 ### Save slots
 
 - `SaveError::WrongGame` and `SaveError::FutureSchema` now include `generation: Option<Generation>`. `StorageBackend::save` reports `Some(Generation::Primary)` or `Some(Generation::Backup)` for the copy that blocked the write. Loads and standalone archive checks use `None`. Rust callers constructing either error must supply the field. Patterns can bind it or use `..`.
@@ -25,7 +44,7 @@ All notable changes to the engine repository are documented in this file.
 - A read-only MCP client attached to Studio can call `game_frame` with `{}` for a 640 × 360 PNG and its revision, backend and adapter. Native Studio hosts can use `StudioState::pump_shared_session_with_renderer` with the active renderer, device and queue. Other hosts can implement `Lender::game_frame` and register the GPU with `EmbeddedHost::set_host_gpu`. Existing lenders and standalone sessions return `game_frame_unavailable` without a renderer.
 
 - A surface material can target one painted layer with its own tileset. In Rust, give `TileSurfaceFilter` literals `target: TileFilterTarget::Entity` to keep the previous behaviour, or use `..Default::default()`. `TileFilterTarget::PaintedMap` selects zero-based image cells. `OwnTileset` gains `cells: u64`. Prefer `project_checks::tile_filter_problems_with_tilesets` over the deprecated entity-only `export::unbound_tile_filter`.
-- New maps and prefabs use schema 2. The reviewed [project upgrade](docs/project-upgrades.md) records `target: "entity"` on existing filters, including overrides. Ordinary saves keep earlier schemas. Handle `SceneSdkError::UpgradeRequired` and `SceneSdkError::MapSaveTooLarge` in exhaustive matches. Use `to_json_for_save` when replacing an existing map or prefab through a custom host. `KnownMapFiles::save_with_limit` applies a host’s byte limit to the actual destination text.
+- Painted material filters need at least schema 2 on maps and prefabs. The reviewed [project upgrade](docs/project-upgrades.md) records `target: "entity"` on existing filters, including overrides. Ordinary saves keep earlier schemas. Handle `SceneSdkError::UpgradeRequired` and `SceneSdkError::MapSaveTooLarge` in exhaustive matches. Use `to_json_for_save` when replacing an existing map or prefab through a custom host. `KnownMapFiles::save_with_limit` applies a host’s byte limit to the actual destination text.
 
 - If Vulkan, Metal or Direct3D 12 fail to start, Studio's window and headless capture can use OpenGL on Windows and Linux. On OpenGL, Studio requests wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. A PNG capture larger than the device's readback buffer limit is refused with the bytes needed and the limit. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares.
 
@@ -99,7 +118,7 @@ All notable changes to the engine repository are documented in this file.
 
 - Studio recovers unsaved maps and drafts after a crash.
 
-- Studio's isometric view now draws point and spot light glow, in edit and in Play. Each light keeps the flat glow unskewed at its projected position, as sprites do. This is an authoring schematic, not the game's look, because games have no isometric view.
+- Studio's isometric view now draws point and spot light glow, in edit and in Play. Each light keeps the flat glow unskewed at its projected position, as sprites do. The same additive glow appears in exported diamond games. It does not cast shadows.
 
 - When several project files share a prefab ID, every host uses the last file in path order, as before, and now says so: discovery reports each shadowed file naming the one used, and Studio and MCP refuse to open a shadowed file (`prefab_id_duplicate`, both paths). Rescans after file actions keep long-running hosts in step with new ones.
 

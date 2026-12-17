@@ -1,6 +1,6 @@
 //! Bounded, read-only route query over the same authored grid used by games.
 use crate::session::ToolResult;
-use engine_nav::{Cell, NavQuery, Search, SearchStatus};
+use engine_nav::{Cell, NavGrid, NavQuery, Search, SearchStatus, Traversal};
 use engine_scene::{SceneDocument, navigation::SceneNav};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -8,10 +8,47 @@ use serde_json::{Value, json};
 pub(crate) const MAX_EXPANSIONS: u16 = 8192;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Request {
-    from: Cell,
-    to: Cell,
-    max_expansions: Option<u16>,
+pub(crate) struct Request {
+    pub(crate) from: Cell,
+    pub(crate) to: Cell,
+    pub(crate) max_expansions: Option<u16>,
+}
+
+/// A validation request can check several routes against one immutable
+/// scene. Bake it once and share the synchronous work budget across queries.
+pub(crate) struct Routes {
+    grid: NavGrid,
+    traversal: Traversal,
+}
+
+impl Routes {
+    pub(crate) fn new(doc: &SceneDocument) -> Result<Self, String> {
+        let source = SceneNav::from_document(doc)?;
+        Ok(Self {
+            grid: source.build()?,
+            traversal: source.traversal().clone(),
+        })
+    }
+
+    pub(crate) fn limit(&self) -> u32 {
+        // A clearance chunk can sample (16 + 2r)^2 cells. With u8 radius,
+        // 16 <= halo <= 526, so its square and this quotient fit in u32.
+        const MAX_SAMPLES: u32 = 16 * 1024 * 1024;
+        let halo = 16 + 2 * u32::from(self.traversal.radius);
+        u32::from(MAX_EXPANSIONS).min(MAX_SAMPLES / (halo * halo))
+    }
+
+    pub(crate) fn search(&self, query: &Request, max: u32) -> (SearchStatus, u32) {
+        let mut search = Search::new(
+            &self.grid,
+            NavQuery {
+                start: query.from,
+                goal: query.to,
+                traversal: self.traversal.clone(),
+            },
+        );
+        (search.advance(&self.grid, max), search.last_expansions())
+    }
 }
 
 pub(crate) fn path(doc: &SceneDocument, args: Value) -> ToolResult {
@@ -41,13 +78,8 @@ pub(crate) fn path(doc: &SceneDocument, args: Value) -> ToolResult {
             "Inspect scene_properties and its layer names, bounds and links.",
         )
     };
-    let source = SceneNav::from_document(doc).map_err(bad_source)?;
-    let grid = source.build().map_err(bad_source)?;
-    let traversal = source.traversal();
-    // A new clearance chunk can sample a (16 + 2r)^2 halo. Keep the worst-case work
-    // of even a disconnected, large-radius map bounded for this synchronous read tool.
-    let halo = 16 + 2 * u64::from(traversal.radius);
-    if traversal.radius > 0 && u64::from(max) * halo * halo > 16 * 1024 * 1024 {
+    let routes = Routes::new(doc).map_err(bad_source)?;
+    if u32::from(max) > routes.limit() {
         return Err(err(
             "invalid_budget",
             "clearance radius and work budget exceed the synchronous query limit".into(),
@@ -55,21 +87,14 @@ pub(crate) fn path(doc: &SceneDocument, args: Value) -> ToolResult {
             "Retry with fewer expansions or a smaller authored agent radius.",
         ));
     }
-    let mut search = Search::new(
-        &grid,
-        NavQuery {
-            start: query.from,
-            goal: query.to,
-            traversal: traversal.clone(),
-        },
-    );
-    let mut response = match search.advance(&grid, u32::from(max)) {
+    let (status, expansions) = routes.search(&query, u32::from(max));
+    let mut response = match status {
         SearchStatus::Found(path) => {
             json!({"status":"found","cost":path.cost.to_string(),"steps":path.steps})
         }
         SearchStatus::NoPath => json!({"status":"no_path"}),
         SearchStatus::Pending => json!({"status":"budget_exhausted"}),
     };
-    response["expansions"] = json!(search.last_expansions());
+    response["expansions"] = json!(expansions);
     Ok(response)
 }

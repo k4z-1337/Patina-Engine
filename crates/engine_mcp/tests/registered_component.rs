@@ -75,6 +75,7 @@ fn custom_game_type_flows_through_discovery_docs_validation_history_and_readback
         ("entity_get", read.clone()),
         ("undo", json!({"expected_revision":"1"})),
         ("entity_get", read),
+        ("tool_search", json!({"name":"entity_get"})),
     ];
     let mut input = vec![
         json!({"jsonrpc":"2.0","method":"initialize","id":"init","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-game","version":"1"}}}),
@@ -115,6 +116,12 @@ fn custom_game_type_flows_through_discovery_docs_validation_history_and_readback
     assert_eq!(replies[3]["isError"], true);
     assert_eq!(data(3)["expected"]["maximum"], 12);
     assert_eq!(data(3)["got"], 13);
+    assert_eq!(data(3)["alternatives"], json!([{"minimum":0,"maximum":12}]));
+    assert_eq!(
+        data(3)["repair"],
+        json!({"tool":"schema_describe","arguments":{"component":"fixture.charges"}})
+    );
+    assert_eq!(data(3)["mutated"], false);
     assert_eq!(data(4)["revision"], "0");
     assert!(data(4)["changes"][0].get("before").is_none());
     assert_eq!(data(5)["components"], json!({}));
@@ -122,4 +129,6 @@ fn custom_game_type_flows_through_discovery_docs_validation_history_and_readback
     assert_eq!(data(7)["components"]["fixture.charges"]["remaining"], 7);
     assert_eq!(data(8)["label"], "Fill lantern");
     assert_eq!(data(9)["components"], json!({}));
+    assert_eq!(data(10)["matches"][0]["name"], "entity_get");
+    assert_eq!(data(10)["matches"][0]["annotations"]["readOnlyHint"], true);
 }

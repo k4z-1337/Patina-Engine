@@ -12,7 +12,7 @@ use crate::extract::ExtractedSprite;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct SpriteInstance {
-    /// World position of the quad's `(u, v) = (0, 0)` corner, snapped to whole pixels.
+    /// World position of the quad's `(u, v) = (0, 0)` corner, kept fractional for diamond tiles.
     pub origin: [f32; 2],
     /// World-space edge from `u = 0` to `u = 1` (frame width after scale/rotation).
     pub axis_x: [f32; 2],
@@ -80,7 +80,8 @@ pub(crate) fn resolve_source_rect(
 ///
 /// The frame (`source_rect` or the whole image) is placed so that the pivot pixel sits at the
 /// sprite's translation; flips mirror both the UVs and the pivot. The resulting top-left corner
-/// is snapped to whole world pixels (`floor(x + 0.5)`) so sprites never change texel phase.
+/// is snapped to whole world pixels (`floor(x + 0.5)`) except on diamond tile layers.
+/// Adjacent diamonds share edges even for odd cell sizes and transformed maps.
 /// Returns `None` for empty frames or non-finite transforms.
 pub fn pack_sprite_instance(sprite: &ExtractedSprite, image_size: UVec2) -> Option<SpriteInstance> {
     pack_sprite_instance_for_zoom(sprite, image_size, 1)
@@ -113,7 +114,11 @@ pub fn pack_sprite_instance_for_zoom(
         return None;
     }
     let z = zoom.max(1) as f32;
-    let origin = (origin * z + Vec2::splat(0.5)).floor() / z;
+    let origin = if sprite.sort_key.is_diamond() {
+        origin
+    } else {
+        (origin * z + Vec2::splat(0.5)).floor() / z
+    };
     let axis_x = linear * Vec2::new(size.x, 0.0);
     let axis_y = linear * Vec2::new(0.0, size.y);
 

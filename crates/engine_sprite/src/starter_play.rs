@@ -16,8 +16,7 @@ use engine_scene::starter::{
 };
 use glam::Vec2;
 
-/// Half the width of the player's foot box, in tiles. Play mode tests a single point at the
-/// tile centre; a physics body needs an area, so the player is a small box around that point.
+/// Half the width of the player's foot box, in tiles, centred on the cell.
 pub const PLAYER_HALF_TILES: f32 = 0.25;
 
 /// Where a character is on its patrol: the tile it started on and the way it is walking.
@@ -84,6 +83,25 @@ pub fn spawn_starter_actors(
     atlas: &Handle<ImageAsset>,
     tile_size: u32,
 ) -> StarterCast {
+    setup_starter_actors(world, entities, Some(atlas), tile_size)
+}
+
+/// Share exported player and prop bodies with a Studio preview that draws
+/// its own artwork. The caller passes entities in stable scene order.
+pub fn install_starter_colliders(
+    world: &mut World,
+    entities: impl IntoIterator<Item = Entity>,
+    tile_size: u32,
+) {
+    setup_starter_actors(world, entities, None, tile_size);
+}
+
+fn setup_starter_actors(
+    world: &mut World,
+    entities: impl IntoIterator<Item = Entity>,
+    atlas: Option<&Handle<ImageAsset>>,
+    tile_size: u32,
+) -> StarterCast {
     // Tile sizes are small whole numbers, so the conversion is exact.
     #[allow(clippy::cast_precision_loss, reason = "tile sizes are far below 2^24")]
     let ts = tile_size.max(1) as f32;
@@ -107,8 +125,10 @@ pub fn spawn_starter_actors(
             if cast.player.is_some() {
                 continue;
             }
-            let look = sprite(atlas, sprite_rects::PLAYER_SOUTH, spawn.tint, ts);
-            let _ = world.insert(entity, (look, ysort, RenderLayer::ACTORS));
+            if let Some(atlas) = atlas {
+                let look = sprite(atlas, sprite_rects::PLAYER_SOUTH, spawn.tint, ts);
+                let _ = world.insert(entity, (look, ysort, RenderLayer::ACTORS));
+            }
             // An authored `engine.collider2d` wins over the default foot box.
             if world.get::<&Collider2d>(entity).is_err()
                 && let Some(bounds) = tile_box(ts, PLAYER_HALF_TILES)
@@ -124,6 +144,9 @@ pub fn spawn_starter_actors(
             cast.player = Some(entity);
             cast.player_speed = spawn.move_speed.max(0.0) * ts;
         } else if let Some(npc) = npc {
+            let Some(atlas) = atlas else {
+                continue;
+            };
             let (rect, tint) = starter::npc_sprite(&npc.look);
             let patrol = NpcPatrol {
                 origin: position,
@@ -140,7 +163,9 @@ pub fn spawn_starter_actors(
             );
             cast.npcs.push(entity);
         } else if let Some(prop) = prop {
-            if let Some(rect) = starter::prop_sprite_rect(&prop.sprite_kind) {
+            if let Some(atlas) = atlas
+                && let Some(rect) = starter::prop_sprite_rect(&prop.sprite_kind)
+            {
                 let look = sprite(atlas, rect, [1.0; 4], ts);
                 let _ = world.insert(entity, (look, ysort, RenderLayer::ACTORS));
             }

@@ -37,14 +37,14 @@ pub struct Signal {
     pub tick: u32,
     pub kind: &'static str,
     pub clip: String,
-    pub frame: Option<usize>,
+    pub frame: Option<u32>,
     pub names: Vec<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Sample {
     pub state: Snapshot,
     pub clip: String,
-    pub frame: usize,
+    pub frame: u32,
     pub signals: Vec<Signal>,
     pub rect: [u32; 4],
     pub pixels_sha256: String,
@@ -88,6 +88,58 @@ impl SpriteDocument {
         Ok(assets.insert(set))
     }
 }
+/// Resolve a project's sprite collision tracks for fixed-step Play. The same
+/// animation set and clip resolution as the player keep trims, pivots and
+/// frame overrides in sync. Multiply the authored XY scale by the returned
+/// world units per source pixel exactly once when computing collision shapes.
+/// Sources without collision tracks need no extra player or decoded atlas.
+pub fn hitbox_player(
+    root: &Path,
+    source: &SpriteSource,
+    assets: &mut AssetServer,
+) -> Result<Option<(AnimationPlayer, engine_render::Sprite, f32)>, String> {
+    source.validate()?;
+    let doc = SpriteDocument::open(root, &source.source)?;
+    let definition = doc.definition().ok_or("missing sprite import settings")?;
+    let Some(raw) = definition.get("hitboxes") else {
+        return Ok(None);
+    };
+    let boxes: engine_core::sprite_hitboxes::Hitboxes =
+        serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
+    if boxes.is_empty() {
+        return Ok(None);
+    }
+    boxes.validate()?;
+    // Keep only the collision metadata in the preview session. The viewport
+    // already has an image cache. The temporary cook owns all atlas pages.
+    let mut cook = AssetServer::new("");
+    let cooked = doc.player_set(&source.sheet, &mut cook)?;
+    let metadata = cook
+        .get(&cooked)
+        .ok_or("missing cooked animation set")?
+        .collision_metadata(assets.gpu_image_handle());
+    let handle = assets.insert(metadata);
+    let set = assets.get(&handle).ok_or("missing collision metadata")?;
+    let clip = set.state_clip(&source.clip).ok_or_else(|| {
+        format!(
+            "no clip {} on sheet {} in {}",
+            source.clip, source.sheet, source.source
+        )
+    })?;
+    let scale = set.pixels_per_unit().recip();
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(format!(
+            "{} requires a finite positive sprite scale",
+            source.source
+        ));
+    }
+    let mut player = AnimationPlayer::new(handle.clone()).with_clip(clip);
+    let mut sprite = engine_render::Sprite::new(set.image.clone());
+    player.resolve(set);
+    player.apply(set, &mut sprite);
+    Ok(Some((player, sprite, scale)))
+}
+
 /// Drives one selected source and reports frame events at the same tick as live gameplay.
 /// Inputs are applied before the decision at their tick. Equal-tick inputs retain list order.
 pub fn sample(
@@ -106,8 +158,12 @@ pub fn sample(
     {
         return Err("inputs must be in ascending order in the sampled tick range".into());
     }
-    let checks: usize = def.transitions.iter().map(|t| 1 + t.conditions.len()).sum();
-    if checks.saturating_mul(ticks as usize) > 4_000_000 {
+    let checks = def.transitions.iter().try_fold(0_u64, |sum, t| {
+        sum.checked_add(1)?
+            .checked_add(u64::try_from(t.conditions.len()).ok()?)
+    });
+    let steps = checks.and_then(|n| n.checked_mul(u64::from(ticks)));
+    if steps.is_none_or(|n| n > 4_000_000) {
         return Err("animator replay exceeds the decision budget; choose fewer ticks".into());
     }
     let mut state = Instance::new(Controller::new(def)?);
@@ -123,7 +179,7 @@ pub fn sample(
     let mut player = AnimationPlayer::new(handle.clone());
     let mut cues = inputs.iter().peekable();
     let mut signals = Vec::new();
-    let mut event_bytes = 0;
+    let mut event_bytes = 0_u64;
     for tick in 1..=ticks {
         while let Some(cue) = cues.next_if(|i| i.tick == tick) {
             match &cue.value {
@@ -139,14 +195,25 @@ pub fn sample(
         player.tick(set, f32::from(hz));
         for e in player.drain_events() {
             let (kind, frame, names) = match e.kind {
-                AnimationEventKind::FrameEntered { frame, events, .. } => {
-                    ("frame", Some(frame), events)
-                }
+                AnimationEventKind::FrameEntered { frame, events, .. } => (
+                    "frame",
+                    Some(u32::try_from(frame).map_err(|_| "animation frame exceeds u32")?),
+                    events,
+                ),
                 AnimationEventKind::Looped => ("loop", None, Vec::new()),
                 AnimationEventKind::Finished => ("finished", None, Vec::new()),
             };
-            event_bytes +=
-                64 + e.clip.len() + names.iter().map(|name| name.len() + 4).sum::<usize>();
+            let header = event_bytes
+                .checked_add(64)
+                .and_then(|n| n.checked_add(u64::try_from(e.clip.len()).ok()?))
+                .ok_or("animator event size overflow")?;
+            event_bytes = names
+                .iter()
+                .try_fold(header, |n, name| {
+                    n.checked_add(4)?
+                        .checked_add(u64::try_from(name.len()).ok()?)
+                })
+                .ok_or("animator event size overflow")?;
             if event_bytes > 192 * 1024 {
                 return Err("animator event report exceeds 192 KiB; choose fewer ticks".into());
             }
@@ -164,16 +231,8 @@ pub fn sample(
     let atlas = assets
         .get(set.frame_image(frame))
         .ok_or("missing sprite page")?;
-    let mut rgba8 = Vec::with_capacity((r.width * r.height * 4) as usize);
-    for y in r.y..r.y + r.height {
-        let start = ((y * atlas.width + r.x) * 4) as usize;
-        rgba8.extend_from_slice(&atlas.rgba8[start..start + r.width as usize * 4]);
-    }
-    let image = ImageAsset {
-        width: r.width,
-        height: r.height,
-        rgba8,
-    };
+    let image = super::crop_frame(atlas, [r.x, r.y, r.width, r.height])?;
+    let frame = u32::try_from(frame).map_err(|_| "animation frame exceeds u32")?;
     Ok(Playback {
         sample: Sample {
             state: state.snapshot().clone(),

@@ -1,14 +1,15 @@
 //! Seeded fixed-tick emitters and an instanced World2d particle pass. Simulation uses the
-//! shared (X,Y,H) convention; the renderer projects to (X,Y-H), with one quad per particle.
+//! shared (X,Y,H) convention. Rendering projects the ground coordinates before
+//! applying height in view pixels, with one quad per particle.
 mod pass;
 pub(crate) use pass::ParticlePass;
 
 use crate::SpriteRect;
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
-    App, Color, Entity, Environment, GlobalTransform, InheritedVisibility, ParticleBlendMode,
-    ParticleEmitterConfig2d, Plugin, Resources, Stage, Time, Transform, Visibility, World,
-    world_space,
+    App, Color, Entity, Environment, GlobalTransform, GridProjection, InheritedVisibility,
+    ParticleBlendMode, ParticleEmitterConfig2d, Plugin, Resources, Stage, Time, Transform,
+    Visibility, World,
 };
 use engine_ecs::Parent;
 use glam::{Vec2, Vec3};
@@ -31,6 +32,12 @@ impl From<ParticleBlendMode> for ParticleBlend {
 }
 
 struct DefaultParticleTexture(Handle<ImageAsset>);
+
+/// A host that resolves images itself can provide a closed set of project
+/// textures. With this resource present, an unknown image never falls through
+/// to the game's file loader. Blank paths still use the built-in white pixel.
+#[derive(Default)]
+pub struct ParticleTextures(pub std::collections::BTreeMap<String, Handle<ImageAsset>>);
 
 struct SyncedAuthoredEmitter {
     last_config: ParticleEmitterConfig2d,
@@ -202,7 +209,11 @@ pub fn sync_authored_particle_emitters(world: &mut World, res: &mut Resources) {
         )>()
         .iter()
     {
-        if !config.enabled || config.validate().is_err() {
+        let missing = !config.image.is_empty()
+            && res
+                .get::<ParticleTextures>()
+                .is_some_and(|textures| !textures.0.contains_key(&config.image));
+        if !config.enabled || missing || config.validate().is_err() {
             if synced.is_some() {
                 to_remove.push(entity);
             }
@@ -247,6 +258,11 @@ pub fn sync_authored_particle_emitters(world: &mut World, res: &mut Resources) {
     for (entity, config) in to_sync {
         let image = if config.image.is_empty() {
             let Some(ref h) = default_tex else {
+                continue;
+            };
+            h.clone()
+        } else if let Some(textures) = res.get::<ParticleTextures>() {
+            let Some(h) = textures.0.get(&config.image) else {
                 continue;
             };
             h.clone()
@@ -418,12 +434,26 @@ impl ExtractedParticles {
     }
 }
 
+/// Visit the live particles in draw order, using the same projected trajectory
+/// as the vertex shader. The callback receives the style, the centre in view
+/// pixels before camera movement, and the elapsed fraction of the lifetime.
+/// This reads the last extraction and never advances the simulation.
+pub fn visit_particles(render_world: &Resources, mut draw: impl FnMut(&ParticleStyle, Vec2, f32)) {
+    if let Some(pool) = render_world.get::<ExtractedParticles>() {
+        for p in &pool.0 {
+            let centre = p.origin + p.seconds * (p.velocity + 0.5 * p.seconds * p.acceleration);
+            draw(&p.style, centre, p.fraction);
+        }
+    }
+}
+
 pub fn extract_particles(_world: &World, res: &Resources, render_world: &mut Resources) {
     let Some(pool) = res.get::<ParticleSystem>() else {
         render_world.remove::<ExtractedParticles>();
         return;
     };
     let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
+    let projection = res.get::<GridProjection>().copied().unwrap_or_default();
     let output = render_world.get_or_insert_default::<ExtractedParticles>();
     output.0.clear();
     for p in &pool.particles {
@@ -432,12 +462,12 @@ pub fn extract_particles(_world: &World, res: &Resources, render_world: &mut Res
         } else {
             f32::from(p.age - 1) + alpha
         };
-        let origin = world_space::to_plane(p.origin + p.prior_drift.lerp(p.drift, alpha));
+        let origin = projection.to_plane(p.origin + p.prior_drift.lerp(p.drift, alpha));
         output.0.push(DrawParticle {
             style: Arc::clone(&p.style),
             origin,
-            velocity: world_space::to_plane(p.velocity),
-            acceleration: world_space::to_plane(p.acceleration),
+            velocity: projection.to_plane(p.velocity),
+            acceleration: projection.to_plane(p.acceleration),
             seconds: age * p.step,
             fraction: age / f32::from(p.life),
         });
@@ -450,6 +480,99 @@ mod tests {
     use super::*;
     use engine_assets::AssetServer;
     use engine_core::WeatherState;
+
+    #[test]
+    fn hosted_particle_images_only_resolve_through_the_installed_set() {
+        let mut assets = AssetServer::new("");
+        let handle = assets.insert(ImageAsset::solid(2, 2, [255; 4]));
+        let mut res = Resources::new();
+        res.insert(assets);
+        res.insert(ParticleTextures::default());
+        let mut world = World::new();
+        let actor = world.spawn((ParticleEmitterConfig2d {
+            image: "art/leaf.png".into(),
+            ..Default::default()
+        },));
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert!(world.get::<&ParticleEmitter2d>(actor).is_err());
+        res.get_mut::<ParticleTextures>()
+            .unwrap()
+            .0
+            .insert("art/leaf.png".into(), handle.clone());
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert_eq!(
+            world
+                .get::<&ParticleEmitter2d>(actor)
+                .unwrap()
+                .style
+                .image
+                .id(),
+            handle.id()
+        );
+        res.get_mut::<ParticleTextures>().unwrap().0.clear();
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert!(world.get::<&ParticleEmitter2d>(actor).is_err());
+        world
+            .get::<&mut ParticleEmitterConfig2d>(actor)
+            .unwrap()
+            .image
+            .clear();
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert_ne!(
+            world
+                .get::<&ParticleEmitter2d>(actor)
+                .unwrap()
+                .style
+                .image
+                .id(),
+            handle.id()
+        );
+    }
+
+    #[test]
+    fn diamond_particles_project_ground_motion_before_height_without_changing_simulation() {
+        let mut assets = AssetServer::new("");
+        let image = assets.insert(ImageAsset::solid(1, 1, [255; 4]));
+        let mut emitter =
+            ParticleEmitter2d::new(Arc::new(ParticleStyle::new(image, Vec2::ONE)), 91);
+        emitter.motion.offset = Vec3::new(0.0, 0.0, 3.0);
+        emitter.motion.velocity = Vec3::new(-8.0, 4.0, 2.0);
+        emitter.motion.acceleration = Vec3::new(4.0, 0.0, -8.0);
+        emitter.burst(1);
+        let mut world = World::new();
+        world.spawn((emitter, Transform::from_xy(24.0, 8.0)));
+        let mut res = Resources::new();
+        step_particles(&mut world, &mut res);
+        let mut rw = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        extract_particles(&world, &res, &mut rw);
+        let p = &rw.get::<ExtractedParticles>().unwrap().0[0];
+        assert_eq!(p.origin, Vec2::new(8.0, 5.0));
+        assert_eq!(p.velocity, Vec2::new(-6.0, -3.0));
+        assert_eq!(p.acceleration, Vec2::new(2.0, 9.0));
+        let mut seen = vec![];
+        visit_particles(&rw, |_, pos, phase| seen.push((pos, phase)));
+        assert_eq!(seen, [(p.origin, 0.0)]);
+        step_particles(&mut world, &mut res);
+        extract_particles(&world, &res, &mut rw);
+        visit_particles(&rw, |_, pos, phase| seen.push((pos, phase)));
+        let born = &res.get::<ParticleSystem>().unwrap().particles[0];
+        let t = born.step;
+        let expected = GridProjection::Isometric2to1
+            .to_plane(born.origin + t * born.velocity + t * t * 0.5 * born.acceleration);
+        assert!(seen[1].0.abs_diff_eq(expected, 0.00001));
+        assert_eq!(seen[1].1, 1.0 / f32::from(born.life));
+        res.remove::<GridProjection>();
+        extract_particles(&world, &res, &mut rw);
+        assert_eq!(
+            rw.get::<ExtractedParticles>().unwrap().0[0].origin,
+            Vec2::new(24.0, 5.0)
+        );
+        assert_eq!(
+            res.get::<ParticleSystem>().unwrap().particles[0].origin,
+            Vec3::new(24.0, 8.0, 3.0)
+        );
+    }
 
     #[test]
     fn fixed_seed_bursts_are_bounded_and_advection_tracks_changing_weather() {

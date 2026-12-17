@@ -244,6 +244,21 @@ impl AnimationSet {
         }
     }
 
+    /// A fixed-step collision player needs clip metadata and pivots only.
+    /// Never retain handles from the temporary cook in another asset server.
+    #[cfg(all(
+        feature = "import-authoring",
+        feature = "sprite-import",
+        feature = "animator",
+        not(target_family = "wasm")
+    ))]
+    pub(crate) fn collision_metadata(&self, image: Handle<ImageAsset>) -> Self {
+        let mut set = self.clone();
+        set.frame_images.clear();
+        set.image = image;
+        set
+    }
+
     /// The page containing this frame (ordinary single-sheet sets always share one page).
     pub fn frame_image(&self, frame: usize) -> &Handle<ImageAsset> {
         #[cfg(feature = "aseprite-native")]

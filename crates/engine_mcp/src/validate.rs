@@ -1,10 +1,20 @@
 //! `scene_validate`: the scene's problems, from the same code as Studio's Problems list.
+use crate::{
+    navigation,
+    session::{ToolResult, arguments, failure},
+};
 use engine_scene::preview::ValidationProblem;
 use engine_scene::starter::StarterSceneValidator;
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
 use engine_sprite::project_checks::{ImportChecks, scene_problems as shared_scene_problems};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+
+mod budget;
+mod diagnostics;
+mod journey;
+mod routes;
 
 /// Problems reported in one response; the rest are counted in `total`.
 pub(crate) const MAX_REPORTED_PROBLEMS: usize = 256;
@@ -79,13 +89,148 @@ pub(crate) fn problem_json(p: &ValidationProblem) -> Value {
 }
 
 pub(crate) fn report(problems: &[ValidationProblem], revision: u64) -> Value {
-    let count = |s| problems.iter().filter(|p| p.severity == s).count();
+    with_checks(problems, revision, &[])
+}
+
+/// A slice of problems is limited by the in-memory scene and its sources.
+/// Convert at the diagnostic boundary, including every truncated entry.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).expect("a single allocated list on supported targets fits u64")
+}
+
+fn with_checks(problems: &[ValidationProblem], revision: u64, checks: &[Value]) -> Value {
+    let severity_count = |s| count(problems.iter().filter(|p| p.severity == s).count());
+    // Two independently allocated, non-zero-sized slices fit in u64 even at
+    // the allocation limit on a 64-bit host. A request adds only bounded checks.
+    let total = count(problems.len()) + count(checks.len());
+    let rows = checks
+        .iter()
+        .cloned()
+        .chain(problems.iter().map(problem_json))
+        .take(MAX_REPORTED_PROBLEMS)
+        .collect::<Vec<_>>();
+    let diagnostics = diagnostics::collect(&rows, revision);
+    // Diagnostics are a prefix of rows, which is a prefix of all findings.
+    let omitted = total - count(diagnostics.len());
     json!({
-        "problems": problems.iter().take(MAX_REPORTED_PROBLEMS).map(problem_json).collect::<Vec<_>>(),
-        "total": problems.len(),
-        "errors": count(engine_scene::preview::ProblemSeverity::Error),
-        "warnings": count(engine_scene::preview::ProblemSeverity::Warning),
-        "truncated": problems.len() > MAX_REPORTED_PROBLEMS,
+        "problems":rows,"diagnostics":diagnostics,"omitted_diagnostics":omitted,"mutated":false,
+        "total": total,
+        "errors": severity_count(engine_scene::preview::ProblemSeverity::Error)+count(checks.len()),
+        "warnings": severity_count(engine_scene::preview::ProblemSeverity::Warning),
+        "truncated": total > count(MAX_REPORTED_PROBLEMS),
         "revision": revision.to_string(),
     })
+}
+
+pub(crate) fn routes_schema() -> Value {
+    routes::schema()
+}
+
+pub(crate) fn input_schema() -> Value {
+    json!({"type":"object","additionalProperties":false,"properties":{
+        "routes":routes_schema(),"budget":budget::schema(),"journey":engine_playtest::journey::journey_schema()
+    }})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Checks {
+    routes: Option<Vec<navigation::Request>>,
+    budget: Option<budget::Request>,
+    journey: Option<engine_playtest::journey::Journey>,
+}
+
+fn problem(
+    code: &str,
+    path: &str,
+    message: &str,
+    expected: Value,
+    got: Value,
+    hint: &str,
+    repair: Value,
+) -> Value {
+    json!({
+        "severity":"error","code":code,"path":path,"offender":path,"message":message,
+        "expected":expected,"got":got,"alternatives":[expected],
+        "hint":hint,"repair":repair,"mutated":false
+    })
+}
+
+/// Reads either the active document or a transaction's fully staged copy.
+/// Nothing in this path dispatches input, runs a game, or changes a document.
+pub(crate) fn inspect(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    problems: &[ValidationProblem],
+    revision: u64,
+    args: Value,
+    budget: Option<&Value>,
+) -> ToolResult {
+    if args.as_object().is_some_and(|o| o.is_empty()) {
+        return Ok(report(problems, revision));
+    }
+    if args
+        .as_object()
+        .is_some_and(|o| o.values().any(Value::is_null))
+    {
+        return Err(failure(
+            "invalid_arguments",
+            "A validation check cannot be null.",
+            "arguments",
+            "Omit checks you do not need.",
+        ));
+    }
+    if args
+        .get("routes")
+        .and_then(Value::as_array)
+        .is_some_and(|list| {
+            list.iter()
+                .any(|q| q.get("max_expansions").is_some_and(Value::is_null))
+        })
+    {
+        return Err(failure(
+            "invalid_arguments",
+            "A route budget cannot be null.",
+            "routes",
+            "Omit max_expansions to use the default quota.",
+        ));
+    }
+    if args
+        .get("budget")
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.values().any(Value::is_null))
+    {
+        return Err(failure(
+            "invalid_arguments",
+            "A budget option cannot be null.",
+            "budget",
+            "Omit limits that do not apply.",
+        ));
+    }
+    let checks: Checks = arguments(args)?;
+    let mut issues = Vec::new();
+    let routes = checks
+        .routes
+        .map(|list| routes::inspect(doc, &list, &mut issues))
+        .transpose()?;
+    let plan = checks
+        .journey
+        .map(|request| journey::inspect(doc, registry, prefabs, request, &mut issues))
+        .transpose()?;
+    let measured = checks
+        .budget
+        .map(|req| budget::inspect(req, revision, budget, &mut issues))
+        .transpose()?;
+    let mut out = with_checks(problems, revision, &issues);
+    if let Some(plan) = plan {
+        out["journey"] = plan;
+    }
+    if let Some(measured) = measured {
+        out["budget"] = measured;
+    }
+    if let Some(routes) = routes {
+        out["routes"] = routes;
+    }
+    Ok(out)
 }

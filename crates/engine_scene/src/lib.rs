@@ -56,6 +56,7 @@ pub mod project_path;
 mod project_prefabs;
 mod proxy;
 pub mod registry;
+pub mod review;
 pub mod rig2d;
 #[cfg(feature = "save")]
 pub mod save_edit;
@@ -83,8 +84,9 @@ pub use commands::{
     SetPropertyCommand, SetTilesetCommand, UndoStack, check_tileset_path, flood_fill_cells,
 };
 pub use document::{
-    EntityRecord, InstantiatedScene, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,
-    SceneDocument, SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE, TileLayerDoc,
+    EntityRecord, InstantiatedScene, PREFAB_SCHEMA_VERSION, PrefabDocument, PrefabRegistry,
+    SCENE_SCHEMA_VERSION, SceneDocument, SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE,
+    TileLayerDoc,
 };
 pub use ldtk::{LdtkEntityMeta, builtin_ldtk_entity_descriptor};
 pub use preview::{

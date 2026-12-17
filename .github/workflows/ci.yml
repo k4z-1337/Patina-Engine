@@ -254,9 +254,23 @@ jobs:
         if: matrix.backend == 'vulkan'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
 
+      - name: Match Studio picks, imported assets and diamond pixels on Vulkan
+        if: matrix.backend == 'vulkan'
+        run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --lib viewport_gpu::diamond -- --test-threads=1 --show-output'
+
       - name: Compare the Studio MCP game frame with direct Vulkan readback
         if: matrix.backend == 'vulkan'
         run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio game_frame:: -- --test-threads=1 --show-output'
+
+      - name: Compare Studio checkpoint strips with individual game frames and replay a broken route
+        env:
+          PATINA_TEST_GPU: '1'
+        run: |
+          cargo build --locked -p engine_editor --bin patina-studio -p engine_mcp --bin patina-mcp
+          export PATINA_STUDIO_BIN="$PWD/target/debug/patina-studio"
+          python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test journey --test observation -- --test-threads=1 --show-output
+          python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp \
+            --out "$RUNNER_TEMP/recipes-$WGPU_BACKEND" --backend "$WGPU_BACKEND"
 
       - name: GPU 3D M2/M3/M4/M5/M6 Route A2 and two-frame 2D cross-build pin (--features mesh3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
@@ -323,6 +337,14 @@ jobs:
           EGL_PLATFORM: surfaceless
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
+
+      - name: Match Studio picks, imported assets and diamond pixels on GL
+        env:
+          WGPU_BACKEND: gl
+          PATINA_EXPECT_GPU_BACKEND: gl
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --lib viewport_gpu::diamond -- --test-threads=1 --show-output'
 
       - name: Compare Studio tile surface selections in Edit and Play on GL
         env:
@@ -392,12 +414,13 @@ jobs:
           cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon --test compound
           cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
-          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade
+          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection --test review
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --lib town_gate
           cargo test --locked -p engine_playtest --target wasm32-wasip1 --lib
           cargo test --locked -p engine_nav --features agents --target wasm32-wasip1 --test agents --test flow_queue --test routing
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib projection
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere
           cargo test --locked -p engine_timeline --target wasm32-wasip1 --test gate_intro
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween

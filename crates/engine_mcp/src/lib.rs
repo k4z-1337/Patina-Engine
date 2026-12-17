@@ -8,6 +8,7 @@ mod ai;
 mod animator;
 mod debugger;
 mod destruction;
+mod discovery;
 pub mod embed;
 mod material;
 mod navigation;
@@ -27,6 +28,7 @@ mod timeline;
 mod upgrade;
 mod validate;
 
+pub use playtest::{content_digest, journey_build_id};
 pub use shared::{attach as attach_shared, bridge, host_session};
 
 use engine_scene::ComponentRegistry;
@@ -140,13 +142,15 @@ pub fn run_project_batch(
         name: String,
         arguments: serde_json::Value,
     }
+    const MAX_BATCH_BYTES: u64 = 1024 * 1024;
+    const MAX_BATCH_CALLS: u16 = 256;
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut input.take((1 << 20) + 1), &mut bytes)?;
-    if bytes.len() > 1 << 20 {
+    std::io::Read::read_to_end(&mut input.take(MAX_BATCH_BYTES + 1), &mut bytes)?;
+    if u64::try_from(bytes.len())? > MAX_BATCH_BYTES {
         return Err("command file exceeds 1 MiB".into());
     }
     let calls: Vec<Call> = serde_json::from_slice(&bytes)?;
-    if calls.is_empty() || calls.len() > 256 {
+    if calls.is_empty() || calls.len() > usize::from(MAX_BATCH_CALLS) {
         return Err("provide 1..256 tool calls".into());
     }
     let mut session = project::Host::open(
@@ -157,17 +161,26 @@ pub fn run_project_batch(
         ComponentRegistry::with_engine_defaults(),
     )?;
     let mut results = Vec::new();
-    for (i, call) in calls.into_iter().enumerate() {
+    // The wire position starts at one and the checked list has at most 256 calls.
+    for (number, call) in (1u16..).zip(calls) {
         let tools = session.tools();
         let (name, access) = tools
             .iter()
             .find(|t| t.name == call.name)
             .map(|t| (t.name, t.access))
-            .ok_or_else(|| format!("unknown tool {}", call.name))?;
+            .ok_or_else(|| {
+                let details =
+                    discovery::unknown_tool(&session, &serde_json::Value::String(call.name));
+                format!("command {number} unknown tool: {details}")
+            })?;
+        if !call.arguments.is_object() {
+            let details = discovery::argument_shape(&session, name, &call.arguments);
+            return Err(format!("command {number} ({name}): {details}").into());
+        }
         results.push(
             session
                 .call(name, access, call.arguments)
-                .map_err(|e| format!("command {} ({}): {e}", i + 1, name))?,
+                .map_err(|e| format!("command {number} ({name}): {e}"))?,
         );
     }
     serde_json::to_writer(&mut out, &results)?;
