@@ -80,7 +80,7 @@ fn a_prefab_keeps_unknown_keys_through_load_and_save() {
     // Known fields first, in their declared order.
     assert!(saved.starts_with(&format!(
         "{{\n  \"schema_version\": {},\n  \"prefab_id\":",
-        engine_scene::SCENE_SCHEMA_VERSION
+        engine_scene::PREFAB_SCHEMA_VERSION
     )));
     // A second load and save writes the same bytes.
     let again = PrefabDocument::from_json(&saved).unwrap();

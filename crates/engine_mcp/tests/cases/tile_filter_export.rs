@@ -237,7 +237,10 @@ fn painted_target_is_reflected_validated_and_undoable_as_one_transaction() {
         game["scene"]["entities"]["2"]["components"][TILE_FILTER],
         selected[TILE_FILTER]
     );
-    assert_eq!(game["scene"]["schema_version"], 2);
+    assert_eq!(
+        game["scene"]["schema_version"],
+        engine_scene::SCENE_SCHEMA_VERSION
+    );
     drop(c);
     let studio = super::uncompilable_script::studio(root);
     assert_eq!(

@@ -19,8 +19,10 @@ use crate::upgrade::{TILE_FILTER, add_tile_target};
 
 mod save;
 
-/// Current `*.scene.json` and `*.prefab.json` schema version.
-pub const SCENE_SCHEMA_VERSION: u32 = 2;
+/// Current `*.scene.json` schema version. Version 3 adds the optional game projection.
+pub const SCENE_SCHEMA_VERSION: u32 = 3;
+/// Current `*.prefab.json` schema version. Prefabs do not own a game's projection.
+pub const PREFAB_SCHEMA_VERSION: u32 = 2;
 
 /// Fixed tile width/height of one sparse `TileLayerDoc` chunk (`16×16` tiles).
 pub const TILE_CHUNK_SIDE: i32 = 16;
@@ -33,7 +35,7 @@ pub struct SceneEntityId(pub u64);
 /// Reusable entity template (`*.prefab.json`) storing default component maps (`S3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrefabDocument {
-    /// Schema version (see [`SCENE_SCHEMA_VERSION`]).
+    /// Schema version (see [`PREFAB_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Stable prefab slug (e.g. `"npc.villager"`).
     pub prefab_id: String,
@@ -53,14 +55,14 @@ pub struct PrefabDocument {
 }
 
 impl PrefabDocument {
-    /// Creates a new `PrefabDocument` with `schema_version = SCENE_SCHEMA_VERSION`.
+    /// Creates a new `PrefabDocument` with `schema_version = PREFAB_SCHEMA_VERSION`.
     pub fn new(
         prefab_id: impl Into<String>,
         display_name: impl Into<String>,
         category: impl Into<String>,
     ) -> Self {
         Self {
-            schema_version: SCENE_SCHEMA_VERSION,
+            schema_version: PREFAB_SCHEMA_VERSION,
             prefab_id: prefab_id.into(),
             display_name: display_name.into(),
             category: category.into(),
@@ -79,10 +81,10 @@ impl PrefabDocument {
     /// Parses a prefab document and rejects schema versions this engine cannot instantiate.
     pub fn from_json(text: &str) -> Result<Self, SceneSdkError> {
         let mut prefab: Self = serde_json::from_str(text)?;
-        if prefab.schema_version > SCENE_SCHEMA_VERSION {
+        if prefab.schema_version > PREFAB_SCHEMA_VERSION {
             return Err(SceneSdkError::UnsupportedSchemaVersion {
                 found: prefab.schema_version,
-                max_supported: SCENE_SCHEMA_VERSION,
+                max_supported: PREFAB_SCHEMA_VERSION,
             });
         }
         if prefab.schema_version < 2 {
@@ -533,7 +535,7 @@ impl SceneDocument {
     /// `origin_tile` + `size_cells` bounds when present (or `origin_px` / `size_px`, or painted bounds).
     pub fn extract_layer_grid(&self, layer_name: &str) -> Option<(IVec2, u32, u32, Vec<i32>)> {
         let layer = self.layer(layer_name)?;
-        let ts = self.tile_size.max(1) as i32;
+        let ts = i32::try_from(self.tile_size.max(1)).ok()?;
         let (origin, width, height) = match (layer.origin_tile, layer.size_cells) {
             (Some([ox, oy]), Some([w, h])) if w > 0 && h > 0 => (IVec2::new(ox, oy), w, h),
             _ => match (self.origin_px, self.size_px) {
@@ -623,6 +625,7 @@ impl SceneDocument {
 
     /// Serializes this `SceneDocument` to deterministic pretty-printed JSON (`*.scene.json`).
     pub fn to_json_pretty(&self) -> Result<String, SceneSdkError> {
+        self.game_projection()?;
         Ok(serde_json::to_string_pretty(self)?)
     }
 
@@ -663,6 +666,9 @@ impl SceneDocument {
             }
             doc.schema_version = 2;
         }
+        // Validate against the original meaning before the property becomes active.
+        doc.game_projection()?;
+        doc.schema_version = SCENE_SCHEMA_VERSION;
         #[cfg(feature = "terrain")]
         crate::terrain::rebuild_displays(&mut doc)?;
         Ok((version, doc))

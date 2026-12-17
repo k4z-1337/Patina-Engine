@@ -455,7 +455,12 @@ fn convert_level_to_scene(
     // Preserve explicitly authored metadata when the LDtk source does not supply that
     // field. Source-owned LDtk level fields continue to update on each reimport.
     if let Some(previous) = existing {
-        for name in ["scene_id", "navigation", "autotiles"] {
+        for name in [
+            "scene_id",
+            "navigation",
+            "autotiles",
+            crate::metadata::GAME_PROJECTION.name,
+        ] {
             if let Some(value) = previous.properties.get(name) {
                 properties
                     .entry(name.into())
@@ -463,6 +468,11 @@ fn convert_level_to_scene(
             }
         }
     }
+
+    crate::metadata::read_game_projection(
+        SCENE_SCHEMA_VERSION,
+        properties.get(crate::metadata::GAME_PROJECTION.name),
+    )?;
 
     // Build lookup of existing `iid -> (SceneEntityId, EntityRecord)` when re-importing!
     let mut existing_by_iid: HashMap<String, (SceneEntityId, &EntityRecord)> = HashMap::new();
@@ -1063,6 +1073,35 @@ mod tests {
         }
       ]
     }"##;
+
+    #[test]
+    fn ldtk_preserves_an_authored_game_projection_unless_the_source_supplies_it() {
+        use crate::metadata::GAME_PROJECTION;
+        use crate::viewport::GridProjection;
+        let mut map = SceneDocument::from_ldtk_json(SAMPLE_SIGNED_LDTK, None).unwrap();
+        assert_eq!(map.game_projection().unwrap(), GridProjection::Orthogonal);
+        map.properties
+            .insert(GAME_PROJECTION.name.into(), json!("isometric_2_to_1"));
+        let kept = map.reimport_ldtk_json(SAMPLE_SIGNED_LDTK, None).unwrap();
+        assert_eq!(
+            kept.game_projection().unwrap(),
+            GridProjection::Isometric2to1
+        );
+        let source = |value: &str| {
+            let mut raw: Value = serde_json::from_str(SAMPLE_SIGNED_LDTK).unwrap();
+            raw["levels"][0]["fieldInstances"][0] = json!({
+                "__identifier": GAME_PROJECTION.name, "__type":"String", "__value":value
+            });
+            raw.to_string()
+        };
+        let changed = map.reimport_ldtk_json(&source("orthogonal"), None).unwrap();
+        assert_eq!(changed.properties[GAME_PROJECTION.name], "orthogonal");
+        assert!(matches!(
+            SceneDocument::from_ldtk_json(&source("unknown"), None),
+            Err(SceneSdkError::ValidationFailed { field, .. }) if field == GAME_PROJECTION.name
+        ));
+        assert!(SceneDocument::all_from_ldtk_json(&source("unknown")).is_err());
+    }
 
     /// A hostile or corrupt LDtk file with sizes or positions past what `i32` holds is refused
     /// with `ldtk_out_of_range`, naming the level and field. It used to panic (a grid size of

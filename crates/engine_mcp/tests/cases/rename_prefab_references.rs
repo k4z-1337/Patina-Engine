@@ -23,7 +23,7 @@ pub(super) const HELD: &str = "prefabs/held_kit.prefab.json";
 /// A prefab using `GUIDE`, with a key this Patina does not know, written as Patina writes it.
 pub(super) fn kit(id: &str) -> String {
     let v = json!({
-        "schema_version": engine_scene::SCENE_SCHEMA_VERSION, "prefab_id": id, "display_name": "Guide Kit",
+        "schema_version": engine_scene::PREFAB_SCHEMA_VERSION, "prefab_id": id, "display_name": "Guide Kit",
         "category": "Characters", "thumbnail": null,
         "components": {
             "engine.name": {"value": "Kit"},

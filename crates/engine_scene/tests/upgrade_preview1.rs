@@ -3,7 +3,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use engine_scene::{
-    ComponentRegistry, PrefabRegistry, SCENE_SCHEMA_VERSION, SceneDocument,
+    ComponentRegistry, PREFAB_SCHEMA_VERSION, PrefabRegistry, SCENE_SCHEMA_VERSION, SceneDocument,
     preview::{ProblemSeverity, validate_scene},
     project::{self, EmptyProject, ProjectDraft},
     starter::register_starter_pack,
@@ -95,7 +95,9 @@ fn the_preview_1_meadowbrook_project_upgrades_and_opens_by_its_manifest() {
     let scene = &plan.files[1];
     assert_eq!(scene.path, "scenes/meadowbrook.scene.json");
     assert_eq!((scene.found, scene.status), (Some(1), FileStatus::Upgrade));
+    assert_eq!(scene.steps.len(), 2);
     assert_eq!((scene.steps[0].from, scene.steps[0].to), (1, 2));
+    assert_eq!((scene.steps[1].from, scene.steps[1].to), (2, 3));
     assert!(
         scene.steps[0].changes.is_empty(),
         "Preview 1 had no tile filters"
@@ -239,7 +241,7 @@ fn an_old_map_and_prefab_upgrade_while_current_files_stay() {
     );
     assert_eq!(
         json_at(root, "Prefabs/lamp.prefab.json")["schema_version"],
-        SCENE_SCHEMA_VERSION
+        PREFAB_SCHEMA_VERSION
     );
     assert_eq!(
         json_at(root, "patina.project.json")["default_scene"],
