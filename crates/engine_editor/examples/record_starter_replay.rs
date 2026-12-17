@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     use engine_editor::{
         StudioState, replay,
-        viewport_gpu::{StudioAtlasData, WgpuViewportRenderer},
+        viewport_gpu::{StudioAtlasData, WgpuViewportRenderer, game_frame_zoom},
     };
     use engine_render::{GpuContext, read_texture_rgba8};
     use engine_scene::SceneEntityId;
@@ -56,6 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut renderer =
         WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
     let size = [640, 360];
+    // The clean frame is the game's view upscaled by this whole number, as the player does.
+    let scale = game_frame_zoom(size.into());
     let texture =
         renderer.render_game_frame_to_texture(&gpu.device, &gpu.queue, &studio, size[0], size[1]);
     let image = RgbaImage::from_raw(size[0], size[1], read_texture_rgba8(&gpu, &texture)?)?;
@@ -78,9 +80,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             position: studio.camera().center_world.to_array(),
             zoom: 1,
             zoom_steps: 0,
-            viewport_logical_size: size,
+            viewport_logical_size: [size[0] / scale, size[1] / scale],
             viewport_surface_size: size,
-            viewport_scale: 1,
+            viewport_scale: scale,
             scene_density: 1,
             rig_look_at_xyh: None,
         },

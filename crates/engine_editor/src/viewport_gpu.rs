@@ -25,7 +25,9 @@ use serde_json::Value;
 use wgpu::util::DeviceExt;
 
 use crate::sample::PlayerSpawn;
-use crate::state::{GridProjection, StudioState, StudioTheme, StudioTool, extract_xy};
+use crate::state::{
+    GAME_VIEW_PX, GridProjection, StudioState, StudioTheme, StudioTool, extract_xy,
+};
 
 /// The clean game frame and its comment pins both use logical world pixels.
 /// Shake is already a screen-space offset, so never unproject it.
@@ -34,6 +36,15 @@ pub(crate) fn game_frame_center(studio: &StudioState) -> Vec2 {
         return studio.clamped_game_camera_center();
     };
     studio.camera_center() + play.camera_shake
+}
+
+/// The whole-number zoom at which a `size` game frame shows the game's view: the largest one
+/// at which [`GAME_VIEW_PX`] fits, and never below `1`. A `640 × 360` frame is `2`, as the
+/// exported player upscales its `320 × 180` scene; a `320 × 180` frame is `1`.
+pub fn game_frame_zoom(size: glam::UVec2) -> u32 {
+    (size.x / GAME_VIEW_PX.x)
+        .min(size.y / GAME_VIEW_PX.y)
+        .max(1)
 }
 
 /// Atlas dimensions in texels (`16` columns × `32 px` = `512 px` wide, `256 px` tall).
@@ -268,6 +279,155 @@ impl ViewportRenderTarget {
         self.egui_view = egui_view;
         self.width = width;
         self.height = height;
+    }
+}
+
+/// Copies a gamma frame up by a whole number, nearest, byte for byte: each output pixel loads
+/// the source texel under it, as the player presents its `320 × 180` scene. `pad` centres a
+/// source that overhangs the output by less than one zoom step.
+const GAME_FRAME_UPSCALE_WGSL: &str = r#"
+struct Upscale {
+    zoom: u32,
+    pad_x: u32,
+    pad_y: u32,
+    _unused: u32,
+};
+
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> up: Upscale;
+
+@vertex
+fn vs_upscale(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    // One triangle over the whole target.
+    let corner = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(corner * 2.0 - vec2<f32>(1.0), 0.0, 1.0);
+}
+
+@fragment
+fn fs_upscale(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let texel = (vec2<u32>(pos.xy) + vec2<u32>(up.pad_x, up.pad_y)) / up.zoom;
+    return textureLoad(src, vec2<i32>(texel), 0);
+}
+"#;
+
+/// The pipeline for [`GAME_FRAME_UPSCALE_WGSL`], built on the first upscaled game frame.
+struct UpscalePass {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+}
+
+impl UpscalePass {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("patina_studio_game_frame_upscale"),
+            source: wgpu::ShaderSource::Wgsl(GAME_FRAME_UPSCALE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("patina_studio_game_frame_upscale_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("patina_studio_game_frame_upscale_layout"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("patina_studio_game_frame_upscale_pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_upscale"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_upscale"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self { pipeline, bgl }
+    }
+
+    /// Draws `src` (a gamma `Rgba8Unorm` view) `zoom` times larger into `dst`.
+    fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::TextureView,
+        dst: &wgpu::TextureView,
+        zoom: u32,
+        pad: glam::UVec2,
+    ) {
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("patina_studio_game_frame_upscale_params"),
+            contents: bytemuck::cast_slice(&[zoom, pad.x, pad.y, 0u32]),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("patina_studio_game_frame_upscale_bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("patina_studio_game_frame_upscale_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 
@@ -1009,6 +1169,8 @@ pub struct WgpuViewportRenderer {
     external_scope: String,
     /// The light glow pass ([`VIEWPORT_GLOW_WGSL`]) and this frame's lights.
     glow: GlowPass,
+    /// Built on the first game frame larger than the game's view.
+    upscale: Option<UpscalePass>,
     /// The built-in atlas, kept for surface materials to copy from.
     atlas_texture: wgpu::Texture,
     /// Surface materials, shaded as the game shades them.
@@ -1388,6 +1550,7 @@ impl WgpuViewportRenderer {
             external_probes: HashMap::new(),
             external_scope: String::new(),
             glow,
+            upscale: None,
             atlas_texture: atlas_tex,
             surfaces: surfaces::Surfaces::default(),
         }
@@ -1657,8 +1820,10 @@ impl WgpuViewportRenderer {
         self.render_internal(device, queue, encoder, target, studio, hovered_world, false);
     }
 
-    /// Renders a pure `1×` game-camera frame (`hide_editor_chrome = true`) into a standalone `width × height`
-    /// `Rgba8UnormSrgb` texture for pixel-exact Edit / Play / Game parity verification (`640 × 360`).
+    /// Renders a pure game-camera frame (`hide_editor_chrome = true`) into a standalone `width × height`
+    /// gamma `Rgba8Unorm` texture for pixel-exact Edit / Play / Game parity verification. As the
+    /// exported player does, it draws the game's [`GAME_VIEW_PX`] view at `1×`, then upscales it
+    /// nearest by [`game_frame_zoom`]: a `640 × 360` frame is the `320 × 180` frame at `2×`.
     pub fn render_game_frame_to_texture(
         &mut self,
         device: &wgpu::Device,
@@ -1667,15 +1832,19 @@ impl WgpuViewportRenderer {
         width: u32,
         height: u32,
     ) -> wgpu::Texture {
+        let size = glam::UVec2::new(width, height);
+        let zoom = game_frame_zoom(size);
+        // Whole source texels cover the frame; any overhang is under one zoom step.
+        let inner = glam::UVec2::new(width.div_ceil(zoom), height.div_ceil(zoom));
         let (texture, scene, render_view, egui_view) =
-            create_viewport_texture_and_views(device, width, height);
+            create_viewport_texture_and_views(device, inner.x, inner.y);
         let dummy_target = ViewportRenderTarget {
             texture,
             render_view,
             egui_view,
             egui_texture_id: egui::TextureId::default(),
-            width,
-            height,
+            width: inner.x,
+            height: inner.y,
             scene,
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1690,8 +1859,40 @@ impl WgpuViewportRenderer {
             None,
             true,
         );
+        if zoom == 1 {
+            queue.submit(std::iter::once(encoder.finish()));
+            return dummy_target.texture;
+        }
+        let frame = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("patina_studio_game_frame_upscaled"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = frame.create_view(&Default::default());
+        let pad = (inner * zoom - size) / 2;
+        self.upscale
+            .get_or_insert_with(|| UpscalePass::new(device))
+            .encode(
+                device,
+                &mut encoder,
+                &dummy_target.egui_view,
+                &view,
+                zoom,
+                pad,
+            );
         queue.submit(std::iter::once(encoder.finish()));
-        dummy_target.texture
+        frame
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1715,6 +1916,7 @@ impl WgpuViewportRenderer {
         let is_iso =
             !hide_editor_chrome && studio.camera().projection == GridProjection::Isometric2to1;
         let zoom = if hide_editor_chrome {
+            // The game's own scale; `render_game_frame_to_texture` upscales the result.
             1.0
         } else {
             studio.camera().effective_px_scale().max(0.25)
@@ -3332,14 +3534,14 @@ impl WgpuViewportRenderer {
             }
         }
 
-        // 7. 640×360 game camera frame guide centered on `PlayerSpawn` clamped to map bounds (`#39` item 2.1).
+        // 7. The game's camera view guide centered on `PlayerSpawn` clamped to map bounds (`#39` item 2.1).
         if !hide_editor_chrome
             && studio.pie.is_none()
             && studio.camera().show_camera_frame
             && !is_iso
         {
             let cam_center = studio.clamped_game_camera_center();
-            let cam_half = Vec2::new(320.0, 180.0);
+            let cam_half = GAME_VIEW_PX.as_vec2() * 0.5;
             self.push_outline_rect(
                 cam_center - cam_half,
                 cam_half * 2.0,
@@ -4028,7 +4230,10 @@ mod glow_tests {
                      studio: &StudioState,
                      lights: &[ExtractedLight],
                      label: &str| {
-            let tex = renderer.render_game_frame_to_texture(device, queue, studio, 640, 360);
+            // `1280 × 720` is the game's `320 × 180` view at `4×`: 4 x 4 pixels per world texel.
+            let (fw, fh) = (1280u32, 720u32);
+            assert_eq!(game_frame_zoom(glam::UVec2::new(fw, fh)), 4);
+            let tex = renderer.render_game_frame_to_texture(device, queue, studio, fw, fh);
             let px = engine_render::read_texture_rgba8(&gpu, &tex).unwrap();
             let cam = if studio.pie.is_some() {
                 studio.camera().center_world
@@ -4037,11 +4242,12 @@ mod glow_tests {
             };
             let ink = [26.0f32, 22.0, 38.0];
             let (mut lit, mut dark, mut behind) = (0, 0, 0);
-            for y in 0..360u32 {
-                for x in 0..640u32 {
-                    let i = usize::try_from((y * 640 + x) * 4).unwrap();
+            for y in 0..fh {
+                for x in 0..fw {
+                    let i = usize::try_from((y * fw + x) * 4).unwrap();
                     let world =
-                        Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - Vec2::new(320.0, 180.0) + cam;
+                        (Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - Vec2::new(640.0, 360.0)) / 4.0
+                            + cam;
                     let w = world.floor() + Vec2::splat(0.5);
                     // Play spawns a starter player at the camera's centre, drawn over the map.
                     if studio.pie.is_some() && (world - cam).abs().max_element() < 40.0 {

@@ -998,9 +998,10 @@ fn t53_camera_clamp_missing_asset_diagnostics_and_starter_provenance() {
     let mut studio = StudioState::new_with_sample();
     studio.open_project_directory(&proj_dir).unwrap();
 
-    // Camera clamp: 640px wide -> X clamped to 320.0; 704px tall -> Y clamped to `187.0.clamp(180.0, 524.0) == 187.0`!
+    // Camera clamp with the game's 320 x 180 view: 640px wide -> X `336.0.clamp(160.0, 480.0)`;
+    // 704px tall -> Y `187.0.clamp(90.0, 614.0)`.
     let cam = studio.clamped_game_camera_center();
-    assert_eq!(cam, Vec2::new(320.0, 187.0));
+    assert_eq!(cam, Vec2::new(336.0, 187.0));
 
     // Fit-to-map on a 1440x900 viewport central stage (`1116 x 706`) picks crisp 100% (`zoom_index == 1`), NEVER 50%!
     studio.fit_camera_to_map(Vec2::new(1116.0, 706.0));

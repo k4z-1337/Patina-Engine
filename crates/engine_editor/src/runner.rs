@@ -95,7 +95,8 @@ pub struct StudioLaunchOptions {
     pub start_in_play_mode: bool,
     /// Optional PNG path to capture the rendered native desktop window frame into.
     pub screenshot_path: Option<PathBuf>,
-    /// Optional PNG path to capture a pure `640 × 360` `1×` game-frame viewport image into (`--screenshot-game-frame`).
+    /// Optional PNG path to capture a pure `640 × 360` game-frame image into: the game's `320 × 180`
+    /// view at `2×` (`--screenshot-game-frame`).
     pub screenshot_game_frame_path: Option<PathBuf>,
     /// Exit cleanly right after writing `screenshot_path` (unless `keep_open` is set).
     pub keep_open_after_screenshot: bool,

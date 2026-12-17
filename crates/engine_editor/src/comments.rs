@@ -226,7 +226,12 @@ impl StudioComments {
         let xy = Self::point(studio)?;
         let size = UVec2::new(frame.width, frame.height);
         let center = crate::viewport_gpu::game_frame_center(studio);
-        let px = (xy - center + size.as_vec2() * 0.5).round();
+        // The clean frame shows the game's view upscaled by a whole number, as the player does.
+        let scale = crate::viewport_gpu::game_frame_zoom(size);
+        let logical = size / scale;
+        // At most a frame dimension over 180, so far inside `u16`.
+        let zoom = f32::from(u16::try_from(scale).unwrap_or(u16::MAX));
+        let px = ((xy - center) * zoom + size.as_vec2() * 0.5).round();
         if px.min_element() < 0. || px.cmpge(size.as_vec2()).any() {
             return Err("The selected object is outside the captured game frame. Frame the object and retry.".into());
         }
@@ -237,7 +242,7 @@ impl StudioComments {
             .to_array();
         let layout = ViewportLayout::compute(
             &ViewportConfig {
-                internal_size: size,
+                internal_size: logical,
                 ..Default::default()
             },
             size,
@@ -272,9 +277,9 @@ impl StudioComments {
                     position: center.to_array(),
                     zoom: 1,
                     zoom_steps: 0,
-                    viewport_logical_size: size.to_array(),
+                    viewport_logical_size: logical.to_array(),
                     viewport_surface_size: size.to_array(),
-                    viewport_scale: 1,
+                    viewport_scale: scale,
                     scene_density: 1,
                     rig_look_at_xyh: None,
                 },

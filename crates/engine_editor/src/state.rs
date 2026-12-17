@@ -24,7 +24,12 @@ use engine_scene::{
 use engine_script::{
     InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
 };
-use glam::{IVec2, Vec2};
+use glam::{IVec2, UVec2, Vec2};
+
+/// The exported game's camera view in world pixels: the authored-scene player renders this
+/// `internal_size` and clamps its camera with half of it. Studio's game frame shows the same
+/// view, at a whole-number zoom (`2` in its `640 × 360` captures).
+pub const GAME_VIEW_PX: UVec2 = UVec2::new(320, 180);
 use serde_json::{Value, json};
 
 use crate::project_files::{
@@ -238,7 +243,7 @@ pub struct ViewportCamera {
     pub show_collision: bool,
     /// Draw entity selection & bounding boxes.
     pub show_bounds: bool,
-    /// Draw `640×360` HD-2D game camera frame (`art-2p5d-4k` v2).
+    /// Draw the game's [`GAME_VIEW_PX`] camera frame guide (`art-2p5d-4k` v2).
     pub show_camera_frame: bool,
 }
 
@@ -2959,12 +2964,13 @@ impl StudioState {
         )
     }
 
-    /// Clamps a logical world camera target to the painted map bounds for a `640 × 360` game camera frame.
+    /// Clamps a logical world camera target to the painted map bounds for the exported game's
+    /// [`GAME_VIEW_PX`] camera view.
     pub fn clamp_camera_to_map_bounds(&self, target_logical: Vec2) -> Vec2 {
         engine_scene::starter::clamp_camera(
             target_logical,
             self.map_bounds_px(),
-            Vec2::new(320.0, 180.0),
+            GAME_VIEW_PX.as_vec2() * 0.5,
         )
     }
 
@@ -2975,7 +2981,7 @@ impl StudioState {
             .unwrap_or((Vec2::new(-10.0, -6.0) * ts, Vec2::new(10.0, 6.0) * ts))
     }
 
-    /// Computes the `640 × 360` game camera preview center in logical world pixels:
+    /// Computes the [`GAME_VIEW_PX`] game camera preview center in logical world pixels:
     /// centered on `PlayerSpawn` (if present in `self.doc`), clamped to painted map bounds.
     pub fn clamped_game_camera_center(&self) -> Vec2 {
         let ts = self.doc.tile_size.max(1) as f32;
@@ -5240,7 +5246,7 @@ impl StudioState {
             }
         }
 
-        // Smooth camera follow during Play mode clamped to map bounds (`640 × 360` game frame)!
+        // Smooth camera follow during Play, clamped to map bounds for the game's view.
         let player_foot = if is_ldtk_actor {
             player_pos
         } else {
@@ -5249,7 +5255,7 @@ impl StudioState {
         let clamped = engine_scene::starter::clamp_camera(
             player_foot,
             (min_w, max_w),
-            Vec2::new(320.0, 180.0),
+            GAME_VIEW_PX.as_vec2() * 0.5,
         );
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
         // Follow the unshaken logical point, regardless of the current projection.

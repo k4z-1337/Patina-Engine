@@ -114,10 +114,10 @@ fn studios_viewport_draws_a_signposts_surface_material_as_the_game_does() {
     let project = meadowbrook_copy();
     let root = project.path();
     write_ink(root);
-    // Studio's game frame centres on the scene's game camera; the signposts stand in the clear
-    // meadow left of it.
+    // Studio's game frame centres on the scene's game camera; the signposts stand on the clear
+    // path right of the spawn.
     let centre = super::uncompilable_script::studio(root).clamped_game_camera_center();
-    let plain = [centre.x - 94.0, centre.y + 20.0];
+    let plain = [centre.x + 40.0, centre.y + 20.0];
     let dyed_at = [plain[0] + 64.0, plain[1]];
     let mut c = open(root, true);
     let ink = json!({"material": "materials/ink.material.json",

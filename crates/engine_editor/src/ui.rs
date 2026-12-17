@@ -4637,7 +4637,7 @@ fn draw_viewport_overlays(
         }
     }
 
-    // 3. Map dimensions & 640x360 camera caption below painted bounds (when visible)
+    // 3. Map dimensions & the game's camera view caption below painted bounds (when visible)
     if studio.pie.is_none() {
         let (bmin, bmax) = studio.painted_map_tile_bounds();
         // Inclusive spans and the far edge can pass the i32 range, so widen first.
@@ -4658,12 +4658,14 @@ fn draw_viewport_overlays(
                 cap_pos,
                 egui::Align2::LEFT_CENTER,
                 format!(
-                    "{} · {w_tiles} × {h_tiles} tiles · camera frame 640 × 360",
+                    "{} · {w_tiles} × {h_tiles} tiles · camera frame {} × {}",
                     studio
                         .doc
                         .name
                         .strip_suffix(" Sample")
-                        .unwrap_or(&studio.doc.name)
+                        .unwrap_or(&studio.doc.name),
+                    crate::state::GAME_VIEW_PX.x,
+                    crate::state::GAME_VIEW_PX.y,
                 ),
                 egui::FontId::proportional(11.5),
                 p.text_tertiary,

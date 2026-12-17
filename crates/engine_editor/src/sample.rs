@@ -1,5 +1,5 @@
-//! The `"Meadowbrook Sample"` starter scene (`32 px` logical grid, `20 × 12` tiles matching
-//! the `640 × 360` camera frame) and Studio's other template scenes (`EDITOR_DESIGN.md` &
+//! The `"Meadowbrook Sample"` starter scene (`32 px` logical grid, `20 × 12` tiles, across
+//! which the game's `320 × 180` camera view follows the player) and Studio's other template scenes (`EDITOR_DESIGN.md` &
 //! `docs/studio-design/`). The palette, `sample.*` components and starter prefabs they use live
 //! in [`engine_scene::starter`], shared with MCP, export and the standalone player.
 

@@ -37,8 +37,12 @@ fn isometric_play_pin_keeps_the_flat_frame_and_jumps_to_the_projected_foot() {
     dock.load_entries(&studio).unwrap();
     let comment = &dock.entries[0].comment;
     assert_eq!(comment.camera.position, [-192., 96.]);
-    assert_eq!(comment.pin.window_physical_px, [368., 148.]);
-    assert_eq!(comment.pin.window_logical_px, [368., 148.]);
+    // The foot is (48, -32) world pixels off the centre; the frame shows the game's view at 2x.
+    assert_eq!(comment.camera.viewport_logical_size, [320, 180]);
+    assert_eq!(comment.camera.viewport_surface_size, [640, 360]);
+    assert_eq!(comment.camera.viewport_scale, 2);
+    assert_eq!(comment.pin.window_physical_px, [416., 116.]);
+    assert_eq!(comment.pin.window_logical_px, [416., 116.]);
     assert_eq!(comment.pin.plane_xy, Some(FOOT.to_array()));
     assert_eq!(comment.pin.foot_contact_xy, Some(FOOT.to_array()));
     assert_eq!(comment.pin.world_xyh, Some([-144., 64., 0.]));
@@ -109,7 +113,8 @@ fn shake_is_a_pixel_offset_in_the_flat_game_frame() {
         .unwrap();
     let pin = &dock.entries[0].comment;
     assert_eq!(pin.camera.position, (FOOT + shake).to_array());
-    assert_eq!(pin.pin.window_physical_px, [317., 185.]);
+    // The shake (3, -5) world pixels is (6, -10) frame pixels at 2x.
+    assert_eq!(pin.pin.window_physical_px, [314., 190.]);
 }
 
 #[test]
@@ -132,6 +137,6 @@ fn toggling_projection_mid_shake_preserves_the_clean_frame_and_pin() {
             .unwrap();
         let pin = &dock.entries[0].comment;
         assert_eq!(pin.camera.position, (FOOT + shake).to_array());
-        assert_eq!(pin.pin.window_physical_px, [317., 185.]);
+        assert_eq!(pin.pin.window_physical_px, [314., 190.]);
     }
 }
