@@ -6,6 +6,24 @@ use glam::{IVec2, Mat2, Vec2};
 
 pub(super) const AFFINE: f32 = 3.0;
 
+/// The byte-space pass targets the gamma view directly, so encode the
+/// clear colour that the sRGB render attachment normally converts for us.
+pub(super) fn srgb_clear(c: wgpu::Color) -> wgpu::Color {
+    let channel = |v: f64| {
+        if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1. / 2.4) - 0.055
+        }
+    };
+    wgpu::Color {
+        r: channel(c.r),
+        g: channel(c.g),
+        b: channel(c.b),
+        a: c.a,
+    }
+}
+
 impl QuadInstance {
     /// Reuse the two spare shape parameters for the off-diagonal entries.
     /// The diagonal stays in world_size, preserving the 64-byte instance.

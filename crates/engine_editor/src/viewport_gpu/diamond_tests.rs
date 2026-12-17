@@ -44,6 +44,43 @@ fn effect(
 }
 
 #[test]
+fn translucent_tint_blends_in_game_bytes_in_edit_and_play() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let mut studio = scene();
+    let player = studio.selected_entity.unwrap();
+    let tint = |studio: &mut StudioState, rgba: [f32; 4]| {
+        studio
+            .set_entity_property(player, "sample.player_spawn", "tint", json!(rgba), None)
+            .unwrap();
+    };
+    tint(&mut studio, [1.; 4]);
+    let full = shot(&gpu, &mut renderer, &studio);
+    assert_eq!(&full[..4], &[26, 22, 38, 255]);
+    let rgba = [0.5, 0.75, 1., 0.5];
+    tint(&mut studio, rgba);
+    let half = shot(&gpu, &mut renderer, &studio);
+    // An opaque texel in the torso, 28 pixels above the projected foot.
+    let start = 4 * (62 * 320 + 160);
+    assert_ne!(&full[start..start + 4], &full[..4]);
+    for c in 0..3 {
+        let source = f32::from(full[start + c]) * rgba[c];
+        let expected = (source + f32::from(full[c])) * 0.5;
+        assert!(
+            (f32::from(half[start + c]) - expected).abs() < 1.1,
+            "channel {c}: expected {expected}, got {}",
+            half[start + c]
+        );
+    }
+    assert_eq!(half[start + 3], 255);
+    studio.start_play().unwrap();
+    assert!(half == shot(&gpu, &mut renderer, &studio));
+}
+
+#[test]
 fn projected_lamp_follows_live_visibility_intensity_and_position() {
     let Some((_guard, gpu)) = test_gpu() else {
         return;
