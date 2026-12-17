@@ -3,7 +3,15 @@ use serde_json::{Value, json};
 
 /// An object schema. An empty `required` is left out, as JSON Schema reads it the same.
 fn object(properties: Value, required: &[&str]) -> Value {
-    let mut schema = json!({"type":"object","properties":properties,"additionalProperties":false});
+    let mut schema = object_fields(properties, required);
+    schema["type"] = json!("object");
+    schema
+}
+
+/// For an object with several `oneOf` cases, put the common `type` on the
+/// containing schema once. Each case still requires its own fields and rejects extras.
+fn object_fields(properties: Value, required: &[&str]) -> Value {
+    let mut schema = json!({"properties":properties,"additionalProperties":false});
     if !required.is_empty() {
         schema["required"] = json!(required);
     }
@@ -188,6 +196,10 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 /// within its 32 KiB budget, and an agent searching for a tool's operation, option or limit
 /// finds the rest here, returned as the hit's `details`.
 pub const TOOL_DOCS: &[(&str, &str)] = &[
+    (
+        "game_frame",
+        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic.",
+    ),
     (
         "viewport",
         "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. A preview reports the proposed projection without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps.",
@@ -532,61 +544,61 @@ pub fn tools() -> Vec<Tool> {
         &["expected_revision"],
     );
     // A paint and a fill take the same fields: one branch, either op.
-    let tile = object(
+    let tile = object_fields(
         json!({"op":{"enum":["tile.paint","tile.fill"]},"layer":string(),"cell":pair(),"tile":integer()}),
         &["op", "layer", "cell", "tile"],
     );
-    let set = object(
+    let set = object_fields(
         json!({"op":{"const":"component.set"},"entity":decimal(),"component":string(),"field":string(),"value":{}}),
         &["op", "entity", "component", "field", "value"],
     );
-    let property = object(
+    let property = object_fields(
         json!({"op":{"const":"scene.property.set"},"field":string(),"value":{}}),
         &["op", "field", "value"],
     );
-    let remove_property = object(
+    let remove_property = object_fields(
         json!({"op":{"const":"scene.property.remove"},"field":string()}),
         &["op", "field"],
     );
-    let terrain = object(
+    let terrain = object_fields(
         json!({"op":{"const":"terrain.paint"},"layer":string(),"cell":pair(),"terrain":{"type":"integer","minimum":0,"maximum":65535}}),
         &["op", "layer", "cell", "terrain"],
     );
     let position = array(json!({"type":"number"}), 2);
-    let spawn = object(
+    let spawn = object_fields(
         json!({"op":{"const":"entity.spawn"},"position":position,"name":string(),"prefab":string(),"components":{"type":"object"}}),
         &["op", "position"],
     );
-    let delete = object(
+    let delete = object_fields(
         json!({"op":{"const":"entity.delete"},"entity":decimal()}),
         &["op", "entity"],
     );
-    let remove_component = object(
+    let remove_component = object_fields(
         json!({"op":{"const":"component.remove"},"entity":decimal(),"component":string()}),
         &["op", "entity", "component"],
     );
-    let sprite = object(
+    let sprite = object_fields(
         json!({"op":{"const":"sprite.place"},"position":position,"sprite":object(json!({"source":string(),"sheet":string(),"clip":string()}),&["source","sheet","clip"])}),
         &["op", "position", "sprite"],
     );
-    let tilemap = object(
+    let tilemap = object_fields(
         json!({"op":{"const":"tilemap.place"},"position":position,"tilemap":object(json!({"source":string(),"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"}}),&["source","frame","include_hidden"])}),
         &["op", "position", "tilemap"],
     );
-    let use_slash = object(json!({"op":{"const":"asset_paths.use_slash"}}), &["op"]);
-    let group_move = object(
+    let use_slash = object_fields(json!({"op":{"const":"asset_paths.use_slash"}}), &["op"]);
+    let group_move = object_fields(
         json!({"op":{"const":"entities.move"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()},"delta":position}),
         &["op", "entities", "delta"],
     );
-    let group_delete = object(
+    let group_delete = object_fields(
         json!({"op":{"const":"entities.delete"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()}}),
         &["op", "entities"],
     );
-    let tileset = object(
+    let tileset = object_fields(
         json!({"op":{"const":"layer.tileset.set"},"layer":string(),"path":{"type":["string","null"]}}),
         &["op", "layer", "path"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,group_move,group_delete]}});
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"type":"object","oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,group_move,group_delete]}});
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
@@ -605,6 +617,12 @@ pub fn tools() -> Vec<Tool> {
                 json!({"entity":decimal(),"definition":{"type":"object"},"image":{"type":"boolean"},"region":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0}},"ticks":{"type":"integer","minimum":1,"maximum":3600},"hz":{"type":"integer","minimum":1,"maximum":240},"inputs":{"type":"array","maxItems":512,"items":{"type":"object","properties":{"tick":{"type":"integer","minimum":1},"parameter":{"type":"string"},"value":{"oneOf":[{"type":"boolean"},{"type":"integer"},{"enum":["fire","clear"]}]}},"required":["tick","parameter","value"],"additionalProperties":false}}}),
                 &["entity", "ticks"],
             ),
+        },
+        Tool {
+            name: "game_frame",
+            description: "Studio game frame PNG.",
+            access: Access::Read,
+            input: none.clone(),
         },
         Tool {
             name: "scene_export_targets",

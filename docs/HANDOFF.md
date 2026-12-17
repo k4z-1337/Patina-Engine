@@ -10789,3 +10789,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch work — Studio game frame
+
+On `codex-studio-game-frame` from `75c8dee`, an attached reader calls `game_frame` with `{}` for the shared map’s 320 × 180 game camera at 2×, a 640 × 360 PNG plus revision, backend and adapter. Studio serves the current Edit or Play view or the background map’s unsaved Edit state. Reading leaves the active tab, Play, files and history intact. The 1 MiB limit applies before base64. Standalone MCP and hosts without a renderer return `game_frame_unavailable`. The debugger still provides a CPU schematic.
+
+Local checks passed on Linux. The decoded pixels and PNG bytes matched independent readback in all three cases on Mesa Vulkan and GL. PNG sizes were 31,912 bytes in Edit and the background tab and 29,251 in Play. Removing request routing broke the attached test as expected. All eight discovery variants fit 32 KiB (largest 32,745 bytes). Formatting, strict Clippy, Studio and MCP tests, and headless and windowed GL fallback passed. CI now requires the comparison on both backends. Physical GPU and other desktop checks remain open.

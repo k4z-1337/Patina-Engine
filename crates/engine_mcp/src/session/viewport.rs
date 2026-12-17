@@ -1,6 +1,6 @@
 //! Standalone map views have no renderer, camera input or display. A hosted
 //! session cannot substitute a headless view for the one its lender displays.
-use super::{Disk, MapPaths, Session, ToolResult, decimal, failure};
+use super::{Disk, Session, ToolResult, decimal, failure};
 use crate::embed::{LentFiles, ViewEdit};
 use engine_scene::{
     ComponentRegistry,
@@ -79,13 +79,7 @@ impl Session {
         };
         match (&self.disk, files.as_ref()) {
             (Disk::Baseline { .. }, None) => {}
-            (Disk::Lent { lent: false, .. }, Some(host))
-                if host.shared_map().is_some_and(|key| {
-                    // Studio can retain a linked filename while hosting the resolved map.
-                    key == self.scene_path()
-                        || MapPaths::check(&self.root, std::path::Path::new(&key))
-                            .is_ok_and(|held| held.path == self.path)
-                }) => {}
+            (_, Some(host)) if self.holds_display_map(*host) => {}
             _ => return Err(unavailable()),
         }
         let parsed = parse(args)?;

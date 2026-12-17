@@ -396,6 +396,19 @@ struct PatinaStudioDesktopApp {
     repaint_at: Option<Instant>,
 }
 
+impl PatinaStudioDesktopApp {
+    fn pump_agents(&mut self) -> Option<engine_mcp::embed::PumpReport> {
+        let Some(gpu) = &mut self.gpu else {
+            return self.studio.pump_shared_session();
+        };
+        self.studio.pump_shared_session_with_renderer(
+            &mut gpu.viewport_renderer,
+            &gpu.device,
+            &gpu.queue,
+        )
+    }
+}
+
 impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
@@ -448,7 +461,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 // batch that left requests waiting is continued from `about_to_wait`, after the
                 // frame and the person's input: woken from here, the platform would deliver it
                 // in this same batch of events, and a steady stream of requests would starve both.
-                if let Some(report) = self.studio.pump_shared_session()
+                if let Some(report) = self.pump_agents()
                     && (report.answered > 0 || report.closed)
                     && let Some(gpu) = self.gpu.as_ref()
                 {
@@ -869,7 +882,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
             .next_lease_heartbeat()
             .is_some_and(|at| at <= Instant::now())
         {
-            self.studio.pump_shared_session();
+            self.pump_agents();
             if let Some(gpu) = &self.gpu {
                 gpu.window.request_redraw();
             }
@@ -1447,6 +1460,32 @@ fn headless_extent(logical: f64, zoom: f32, min: u32) -> Result<u32, String> {
     Ok(px.max(min))
 }
 
+impl StudioState {
+    /// [`Self::pump_shared_session`] with the host's live GPU. Capture only when
+    /// a reader calls `game_frame`, with no extra simulation step or file write.
+    /// Register this device's backend and adapter with [`Self::set_host_gpu`].
+    pub fn pump_shared_session_with_renderer(
+        &mut self,
+        renderer: &mut WgpuViewportRenderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<engine_mcp::embed::PumpReport> {
+        self.pump_with_capture(Some(&mut |studio| {
+            let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
+            let limit = device.limits().max_texture_dimension_2d;
+            if width.max(height) > limit {
+                return Err(format!(
+                    "Game frame {width}x{height} exceeds the GPU's {limit}px limit."
+                ));
+            }
+            let texture =
+                renderer.render_game_frame_to_texture(device, queue, studio, width, height);
+            let pixels = read_wgpu_rgba(device, queue, &texture, width, height, texture.format())?;
+            engine_debug::RgbaImage::from_raw(width, height, pixels)?.encode_png()
+        }))
+    }
+}
+
 fn finish_comment_capture(
     ui: &mut StudioUiInteraction,
     studio: &mut StudioState,
@@ -1532,7 +1571,9 @@ fn read_wgpu_rgba(
     slice.map_async(wgpu::MapMode::Read, move |res| {
         let _ = tx.send(res);
     });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("Capture device poll failed: {e}"))?;
     rx.recv()
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
@@ -1650,7 +1691,7 @@ fn run_headless_patina_studio(
     share_on_launch(&mut studio, &options, Arc::new(|| {}))?;
 
     for frame_idx in 0..=capture_frame {
-        studio.pump_shared_session();
+        studio.pump_shared_session_with_renderer(&mut viewport_renderer, &device, &queue);
         let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

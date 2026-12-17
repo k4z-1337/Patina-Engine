@@ -75,6 +75,22 @@ pub struct HostGpu {
     pub adapter: String,
 }
 
+/// The game's 320 × 180 view, nearest-neighbour upscaled by Studio to 2×.
+pub const GAME_FRAME_SIZE: [u32; 2] = [640, 360];
+
+/// The PNG before base64 encoding. Even uncompressed RGBA fits with room for PNG framing.
+pub const MAX_GAME_FRAME_PNG_BYTES: u64 = 1024 * 1024;
+
+/// A session without a renderer must never substitute a schematic for the game frame.
+pub fn game_frame_unavailable(got: &str) -> Value {
+    json!({
+        "code":"game_frame_unavailable", "path":"game_frame",
+        "message":"The session cannot render Studio's game frame.",
+        "expected":"a Studio-hosted session with a renderer", "got":got,
+        "hint":"Attach to a map shared by Studio, or use debug_session capture with execute permission for a CPU schematic."
+    })
+}
+
 /// A validated, saved map. Compare these bytes with held baselines before
 /// committing. Keep any existing live document and its history.
 pub struct MapTarget<'a> {
@@ -178,6 +194,12 @@ pub trait LentFiles {
 pub trait Lender: LentFiles {
     /// The map to lend now: the one hosting started on, wherever the program holds it.
     fn lend(&mut self) -> LentMap<'_>;
+
+    /// Render the shared map between lends, returning a PNG at [`GAME_FRAME_SIZE`].
+    /// The host supplies its backend and adapter through [`EmbeddedHost::set_host_gpu`].
+    fn game_frame(&mut self) -> Result<Vec<u8>, Value> {
+        Err(game_frame_unavailable("host without game frame capture"))
+    }
 
     /// Unapplied animators across the program's open maps. Only requested for
     /// `unsaved_drafts`, between lends, so idle pumps never copy definitions.
@@ -446,8 +468,7 @@ impl EmbeddedHost {
                     if !opening {
                         lender.lend().history.set_lease_guard(None);
                     }
-                    let files: &mut dyn LentFiles = lender;
-                    self.hub.handle_with(event, &mut self.host, Some(files));
+                    self.hub.handle_with(event, &mut self.host, Some(lender));
                     if lender.shared_map().is_none() {
                         report.closed = true;
                         report.answered = report.answered.saturating_add(1);
@@ -466,7 +487,7 @@ impl EmbeddedHost {
                         report.moved_to = Some(moved);
                     }
                 }
-                LenderCall::Viewport => {
+                LenderCall::Viewport | LenderCall::GameFrame => {
                     self.hub.handle_with(event, &mut self.host, Some(lender));
                 }
                 LenderCall::Loop { path, reload } => {
@@ -643,6 +664,7 @@ enum LenderCall {
     Loop { path: String, reload: bool },
     SessionInfo,
     Viewport,
+    GameFrame,
     UnsavedDrafts,
 }
 
@@ -673,6 +695,7 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         }
         "session_info" => Some(LenderCall::SessionInfo),
         "viewport" => Some(LenderCall::Viewport),
+        "game_frame" => Some(LenderCall::GameFrame),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
         _ => None,
     }

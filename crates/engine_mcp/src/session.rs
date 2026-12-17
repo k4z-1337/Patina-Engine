@@ -377,6 +377,7 @@ struct Retry {
 }
 mod document;
 mod events;
+mod game_frame;
 mod lease;
 pub(crate) use lease::Heartbeats;
 mod project_files;
@@ -1030,15 +1031,29 @@ impl Session {
     pub(crate) fn continue_audit(&mut self, audit: VecDeque<Value>) {
         self.audit = audit;
     }
-    /// Answers tool `name`. `files` is the project of the program lending the map, between
-    /// lends, for an agent's file action ([`crate::embed::LentFiles`]).
+    /// A display request must address the same held map as the session. Studio
+    /// can retain a linked filename while hosting the resolved map.
+    fn holds_display_map(&self, host: &dyn crate::embed::LentFiles) -> bool {
+        matches!(self.disk, Disk::Lent { lent: false, .. })
+            && host.shared_map().is_some_and(|key| {
+                key == self.scene_path()
+                    || MapPaths::check(&self.root, Path::new(&key))
+                        .is_ok_and(|held| held.path == self.path)
+            })
+    }
+
+    /// Answers tool `name`, with the map's host for requests answered between lends.
     pub(crate) fn call_with(
         &mut self,
         name: &str,
         access: Access,
         args: Value,
-        files: Option<&mut dyn crate::embed::LentFiles>,
+        lender: Option<&mut dyn crate::embed::Lender>,
     ) -> ToolResult {
+        if name == "game_frame" {
+            return self.game_frame(args, lender);
+        }
+        let files = lender.map(|host| host as &mut dyn crate::embed::LentFiles);
         if name == "project_file_edit" && args.get("op").and_then(Value::as_str) == Some("open") {
             return self.open_document(args, files);
         }

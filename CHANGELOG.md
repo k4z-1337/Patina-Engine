@@ -22,6 +22,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Rendering
 
+- A read-only MCP client attached to Studio can call `game_frame` with `{}` for a 640 × 360 PNG and its revision, backend and adapter. Native Studio hosts can use `StudioState::pump_shared_session_with_renderer` with the active renderer, device and queue. Other hosts can implement `Lender::game_frame` and register the GPU with `EmbeddedHost::set_host_gpu`. Existing lenders and standalone sessions return `game_frame_unavailable` without a renderer.
+
 - If Vulkan, Metal or Direct3D 12 fail to start, Studio's window and headless capture can use OpenGL on Windows and Linux. On OpenGL, Studio requests wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. A PNG capture larger than the device's readback buffer limit is refused with the bytes needed and the limit. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares.
 
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).
