@@ -6,7 +6,9 @@
 
 ## Current owner and next work
 
-Follow the [2D acceptance and build order](build-plan.md). Hosted checks passed for `c340375` on 17 December, including the three desktop packages. The private network test on that revision passed all 36 resumes. Replay verification covers the retained tail only. The local checks for isometric play, authoring and the Linux SDK passed (item 407). See [Status](../STATUS.md) for local results and known differences. Review hosted checks for the shared-session and journey corrections (item 408) before preparing Preview 2. Preview 1 remains the only public release. Keep the four held changes separate and 3D paused.
+Preview 1 remains the only public release. The [Preview 2 tag run](../STATUS.md#preview-2) verified all three desktop packages at `60b2e824` and then failed while preparing the draft. Matthew needs to review the signed-in job log and check whether a draft or partial upload exists (item 411). Physical Windows play on the RTX 5080 and Safari testing remain open.
+
+Follow the [2D acceptance and build order](build-plan.md). The private network test on `c340375` passed all 36 resumes. Replay verification covers the retained tail only. See [Status](../STATUS.md) for local results and known differences. Keep the four held changes separate and 3D paused.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10684,7 +10686,11 @@ The browser check now reads the screenshot at its original resolution and uses t
 
 The [candidate notes](../CHANGELOG.md#010-preview2---candidate) keep Cargo at `0.1.0` and leave Unreleased empty. The [packaging workflow](../tools/distribution/README.md) gives main and blank manual runs a numbered development version. A manual version takes precedence over a tag reference. Only a tag push takes its version from the reference. Development builds cannot become drafts.
 
-All six version selections passed locally. Tests with sample files checked three archive and checksum pairs and rejected missing, extra, renamed and damaged files. The Linux candidate passed extraction, starter replay, Studio rendering, both template exports and a fresh web build from the installed SDK. Repeat the hosted checks for the new packaging. Request a separate three-platform run with the explicit candidate version before any release decision. Physical Windows play, RTX 5080 measurements for this build and Safari remain open. Preview 1 is the only public download.
+All six version selections passed locally. Tests with sample files checked three archive and checksum pairs and rejected missing, extra, renamed and damaged files. The Linux candidate passed extraction, starter replay, Studio rendering, both template exports and a fresh web build from the installed SDK. The [explicit candidate run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50139856666) then passed on all three platforms at `60b2e824`. The manual run skipped the draft job.
+
+411. **Preview 2 draft blocked, 17 December 2026.** Matthew approved the prerelease. The annotated tag `v0.1.0-preview.2` (object `567823ad`) points to `60b2e824`. The [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) passed version selection, all three desktop bundle checks and the separate check of all six files. Compare any uploaded archives with the [tag run’s hashes](../STATUS.md#preview-2). The earlier manual run produced different archives.
+
+The [draft job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1) downloaded the artifacts successfully. In step 5, `release_guard.py` exited with code 1. The public annotation omits the underlying error and the log request returned HTTP 403. The guard handles both draft creation and asset verification, so the failure leaves the draft state unknown. Matthew needs to check the first error in the signed-in log and inspect any files on the draft. Preview 2 is unpublished. The earlier RTX 5080 measurements covered `d951922` offscreen. Physical Windows/RTX 5080 and Safari testing of this tag remains open.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

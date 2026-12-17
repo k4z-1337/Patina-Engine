@@ -8,9 +8,11 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 ## Download Patina Studio
 
-Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1)
+Preview 1 (10 December 2026) is the only published release. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1)
 
-**Preview 2 is a candidate.** Build this revision from source to try the [changes since Preview 1](CHANGELOG.md#010-preview2---candidate). Export a game with scripts, explore the editable [Firefly Crossing](docs/isometric.md) map or build three games from empty folders with the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Other additions include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, shared Studio sessions, draft recovery and project upgrades.
+**Preview 2 is unpublished.** The source tag `v0.1.0-preview.2` points to [`60b2e824`](https://github.com/k4z-1337/Patina-Engine/commit/60b2e82477028a9d5ceed149483d44c2e56cdfaf). All three desktop packages and their checksums passed verification. The release workflow then failed while preparing the draft. See [release status and remaining Windows and Safari tests](STATUS.md#preview-2).
+
+Build the tagged source to try the [changes since Preview 1](CHANGELOG.md#010-preview2---candidate). Export a game with scripts, explore the editable [Firefly Crossing](docs/isometric.md) map or build three games from empty folders with the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Other additions include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, shared Studio sessions, draft recovery and project upgrades.
 
 The candidate includes players for web and same-OS desktop exports. The SDK supports QUIC and WebTransport. Building a Rust game, the dedicated network server or additional examples requires the Rust toolchain.
 

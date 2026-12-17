@@ -12,9 +12,27 @@ Linux verified the December 10 2D batch locally. The full workspace with `mesh3d
 
 Studio, MCP and Rust now share empty project creation, including a previewable draft, undo and redo. Linux Studio created and reopened the project through its UI. The exported project rendered the same 43 actor and 1,024 tile pixels in Studio and both browser renderers. Studio and MCP also share per-frame and per-clip sprite collision hitboxes (solid and sensor rectangles in untrimmed pixel coordinates with clip fallback and empty-frame suppression) for both PNG recipes and native Aseprite files, mirrored into `ColliderParts2d` across trim, pivots, flips and hot reload. [Sprite import and hitboxes](docs/sprite-import.md)
 
-**[Preview 2 candidate](CHANGELOG.md#010-preview2---candidate).** The workspace version is still `0.1.0`. The packaging workflow in this revision assigns a numbered development version to main and to manual builds without a version. Preview 1 remains the only public release.
+## Preview 2
 
-**Local candidate check.** The Linux archive for `0.1.0-preview.2` passed its SHA-256 check. From that archive, Studio replayed the 60-tick starter and rendered a 640 × 360 frame on Mesa Vulkan. The extracted tools exported Meadowbrook and Firefly Crossing for Linux and web, and the SDK built a new web example. A hosted run with the explicit candidate version still needs to verify all three platforms and their checksums before a release decision.
+**Preview 2 is unpublished.** The annotated tag `v0.1.0-preview.2` points to [`60b2e824`](https://github.com/k4z-1337/Patina-Engine/commit/60b2e82477028a9d5ceed149483d44c2e56cdfaf). Preview 1 remains the only public release.
+
+The [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) failed on 17 December 2026 when `release_guard.py` exited with code 1 in [step 5 of the draft job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1). The public result does not show whether the workflow created a draft or uploaded any release assets. Matthew’s review of the signed-in job log is pending.
+
+**Package verification passed.** After version selection, the Linux x86-64, macOS Apple Silicon and Windows x86-64 runners each downloaded their own archive, checked its SHA-256, extracted it and confirmed that `VERSION` contained `0.1.0-preview.2`. All three replayed the starter and exported a web game. Linux also rendered Studio. The [checksum job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154675988093) verified exactly these three archives and their matching `.sha256` files before the draft step.
+
+| Tag build archive | SHA-256 |
+|---|---|
+| `patina-0.1.0-preview.2-linux-x86_64.tar.gz` | `46191be77708c7047e97c73f821373be393368070142162c45bcb28399bcbae5` |
+| `patina-0.1.0-preview.2-macos-aarch64.tar.gz` | `6c45faa47cb96e68ae7511d5b02ad2b54e20c4fac3bc8843b5972c6753b49999` |
+| `patina-0.1.0-preview.2-windows-x86_64.zip` | `e1566a9ff287f8eed49f06a7f12e7dbbfce198e6101397fae11bfe0d16fe1576` |
+
+The [manual candidate run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50139856666) also passed on all three platforms. It produced separate archives and skipped the draft job. The [candidate notes](CHANGELOG.md#010-preview2---candidate) cover the changes since Preview 1. The workspace version remains `0.1.0`. Main and manual builds without a version use a numbered development version.
+
+**Device checks remain open.** The tagged build still needs playtesting on a Windows PC with an RTX 5080 and in Safari on physical hardware. The [earlier RTX 5080 measurements](#windows-2d-renderer-measurements) used a different revision offscreen.
+
+## Earlier 2D checks
+
+**Local candidate check.** The Linux archive for `0.1.0-preview.2` passed its SHA-256 check. From that archive, Studio replayed the 60-tick starter and rendered a 640 × 360 frame on Mesa Vulkan. The extracted tools exported Meadowbrook and Firefly Crossing for Linux and web, and the SDK built a new web example.
 
 **Hosted checks on the source revision.** On 17 December, `0d38380a` passed [CI](https://github.com/k4z-1337/Patina-Engine/actions/runs/50106742812), [all 22 browser jobs](https://github.com/k4z-1337/Patina-Engine/actions/runs/50106742644), [five frame budgets](https://github.com/k4z-1337/Patina-Engine/actions/runs/50106742580) and the [three desktop downloads](https://github.com/k4z-1337/Patina-Engine/actions/runs/50106742797). The runners downloaded their own archives, checked their hashes, extracted them, replayed the starter and exported a web game. Linux also rendered Studio. This run predates the candidate packaging changes. Its untagged archives carried the old `preview.1` label.
 
