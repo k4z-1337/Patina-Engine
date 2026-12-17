@@ -31,7 +31,7 @@ pub(super) fn begin(world: &World, res: &mut Resources) {
     sources.sort_unstable_by_key(|&(id, _)| id);
     let warn_after = res
         .get::<Time>()
-        .map(|t| t.wall_elapsed() + Duration::from_secs(15));
+        .and_then(|t| t.wall_elapsed().checked_add(Duration::from_secs(15)));
     let mut pending = Pending {
         sources,
         owns_pause: false,
@@ -115,8 +115,9 @@ pub(super) fn controls(world: &mut World, res: &mut Resources) {
             // A hidden window may have held the original pause. Keep play
             // stopped even if the window becomes visible after this failure.
             hold_game_pause(res, true);
-            engine::log::error!("{message}");
-            res.insert(Failure(message));
+            let failure = Failure(message);
+            engine::log::error!("{}", failure.0);
+            res.insert(failure);
             // Failed loads cannot safely run without their collision geometry.
             if res.contains::<Fonts>() {
                 install_font(res);
@@ -130,7 +131,7 @@ pub(super) fn controls(world: &mut World, res: &mut Resources) {
                     "Sprite load failed. See log for the source.\nRe-export and reopen this game.",
                     "patina-ui",
                 );
-                text.options.max_width = Some(296.0);
+                text.options.max_width = Some(296);
                 world.spawn((
                     text,
                     Transform::from_xy(origin.x, origin.y),
