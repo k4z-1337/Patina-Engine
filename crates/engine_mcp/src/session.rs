@@ -390,6 +390,8 @@ struct Transaction {
     expected_revision: String,
     label: String,
     edits: Vec<SceneEdit>,
+    #[serde(default)]
+    review: review::Request,
     dry_run: bool,
     idempotency_key: Option<String>,
 }
@@ -404,6 +406,7 @@ mod game_frame;
 mod lease;
 pub(crate) use lease::Heartbeats;
 mod project_files;
+mod review;
 mod viewport;
 
 pub struct Session {
@@ -1803,9 +1806,43 @@ impl Session {
             label: &a.label,
             edits: &a.edits,
         };
-        let changes = transaction.run(
-            &mut self.doc, &mut self.history, &self.registry, &self.prefabs, a.dry_run,
-        ).map_err(|e| match e {
+        let folder = self.scene_folder();
+        let checked = transaction.run_reviewed(
+            &mut self.doc,
+            &mut self.history,
+            &self.registry,
+            &self.prefabs,
+            a.dry_run,
+            |before, staged| {
+                a.review.inspect(before, staged, || {
+                    let mut problems = crate::validate::scene_problems(
+                        &self.root,
+                        &folder,
+                        staged,
+                        &self.registry,
+                        &self.prefabs,
+                        self.scripts.drafts(),
+                        &mut self.import_checks,
+                    );
+                    // If the report needs paging, a blocking error still comes first.
+                    problems.sort_by_key(|p| p.severity != engine_scene::ProblemSeverity::Error);
+                    Ok(crate::validate::report(
+                        &problems,
+                        transaction.expected_revision,
+                    ))
+                })
+            },
+        );
+        use engine_scene::command_bus::{ReviewError, ReviewedBatch};
+        let ReviewedBatch { changes, report } = match checked {
+            Ok(reviewed) => Ok(reviewed),
+            Err(ReviewError::Transaction(error)) => Err(error),
+            Err(ReviewError::Rejected(mut issue)) => {
+                issue["revision"] = json!(self.history.revision().to_string());
+                issue["label"] = json!(a.label);
+                return Err(issue);
+            }
+        }.map_err(|e| match e {
             TransactionError::Conflict {expected, actual} => {
                 // A batch over the cap is refused for that too; its paths are not compared.
                 let paths: Option<Vec<String>> = (a.edits.len()
@@ -1863,9 +1900,12 @@ impl Session {
             Tier::Write
         };
         if a.dry_run {
-            return Ok(
-                json!({"dry_run":true,"revision":revision,"tier":tier.as_str(),"changes":changes}),
-            );
+            let mut result =
+                json!({"dry_run":true,"revision":revision,"tier":tier.as_str(),"changes":changes});
+            if let Some(report) = report {
+                result["review"] = report;
+            }
+            return Ok(result);
         }
         let created: Vec<&str> = changes.iter().filter_map(|c| c.entity.as_deref()).collect();
         // A batch whose every edit changed nothing records no entry.
@@ -1875,6 +1915,9 @@ impl Session {
             .map(|id| id.to_string());
         let mut result = json!({"dry_run":false,"revision":revision,"tier":tier.as_str(),"entry":entry,
             "applied":u32::try_from(changes.len()).expect("bounded batch")});
+        if let Some(report) = report {
+            result["review"] = report;
+        }
         if !created.is_empty() {
             result["created_entities"] = json!(created);
         }
