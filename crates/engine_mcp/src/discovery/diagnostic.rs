@@ -88,7 +88,9 @@ fn repair(name: &str, code: &str, path: &str, edit: &Value, cold: bool) -> Value
         | "permission_denied"
         | "external_change"
         | "session_hosted_by_studio"
+        | "recovery_refused"
         | "game_frame_unavailable" => read("session_info", json!({})),
+        "export_nothing_to_draw" => read("scene_summary", json!({})),
         "undo_conflict" | "redo_conflict" | "empty_history" | "unknown_entry" => {
             read("history_list", json!({}))
         }
@@ -217,6 +219,7 @@ pub(crate) fn tool_error(
             "game_frame_unavailable" => json!("shared Studio map"),
             "lease_held" => json!("available writer lease"),
             "invalid_edit" => json!("a valid scene edit"),
+            "recovery_refused" => json!("a readable autosave for this unchanged scene"),
             _ => json!({"tool":name,"schema":"inputSchema"}),
         }
     });

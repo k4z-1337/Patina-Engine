@@ -196,6 +196,11 @@ fn empty_scene_has_no_entity_component_or_asset_to_repair() {
         .unwrap();
     let mut client = Client::new(root, true);
     let issue = refusal(root, &mut client, "export_nothing_to_draw");
+    assert_eq!(
+        issue["repair"],
+        json!({"tool":"scene_summary","arguments":{}})
+    );
+    assert_eq!(issue["mutated"], false);
     for key in ["entity", "component", "asset"] {
         assert!(issue[key].is_null(), "{issue}");
     }
