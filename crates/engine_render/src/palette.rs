@@ -24,11 +24,13 @@
 //! [`index_from_reference_row`](crate::index_from_reference_row) converts an ordinary RGBA
 //! sprite to an index image by exact RGBA matches against row 0 (ADR-0003 "Reference-Row
 //! Match Mode"), as an explicit CPU step.
+//! [`PaletteRowEffect`](crate::PaletteRowEffect) desaturates, flashes or silhouettes one row
+//! on the CPU, keeping each slot's alpha.
 //!
 //! # Not implemented yet (rest of #11)
 //!
-//! Automatic slot cycling, per-slot sidecar flags (emissive, cycle) and flash / silhouette /
-//! fade / desaturate shader parameters are still outside this subset.
+//! Automatic slot cycling, per-slot sidecar flags (emissive, cycle) and per-instance flash /
+//! silhouette / fade / desaturate shader parameters are still outside this subset.
 
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
 use std::ops::Range;
