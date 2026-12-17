@@ -1,5 +1,8 @@
 //! Built-in scenarios and isolated Play runs share session-local IDs.
+mod authored;
+mod studio;
 use crate::session::{arguments, failure};
+pub(crate) use authored::Context;
 use engine_playtest::journey::issue;
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
 use serde::Deserialize;
@@ -77,6 +80,8 @@ struct Query {
 #[derive(Default)]
 pub struct Captures {
     id: u64,
+    builtin_id: u64,
+    recent: std::collections::VecDeque<authored::Receipt>,
     frames: Vec<engine_playtest::FrameReport>,
 }
 
@@ -84,9 +89,13 @@ impl Captures {
     /// Discard the previous map's captures without reusing their run IDs.
     pub(crate) fn clear(&mut self) {
         self.frames.clear();
+        self.recent.clear();
     }
 
-    pub fn run(&mut self, args: Value) -> Result<Value, Value> {
+    pub(crate) fn run(&mut self, args: Value, ctx: Context<'_>) -> Result<Value, Value> {
+        if args.get("scenario").is_none() {
+            return self.authored(args, ctx);
+        }
         let request: Run = arguments(args)?;
         if !engine_playtest::SCENARIOS.contains(&request.scenario.as_str()) {
             return Err(failure(
@@ -107,6 +116,7 @@ impl Captures {
         let (report,frames)=engine_playtest::play(&request.scenario,request.profile)
             .map_err(|e| json!({"code":e.code,"path":"scenario","tick":e.tick,"message":e.message,"hint":"Inspect the first failed tick in the registered fixture."}))?;
         self.id = id;
+        self.builtin_id = id;
         self.frames = frames;
         Ok(
             json!({"run_id":id.to_string(), "scenario":request.scenario, "captured":request.profile, "report":report}),
@@ -115,7 +125,10 @@ impl Captures {
 
     pub fn get(&self, args: Value) -> Result<Value, Value> {
         let query: Query = arguments(args)?;
-        if self.id == 0 || query.run_id != self.id.to_string() || self.frames.is_empty() {
+        if self.builtin_id == 0
+            || query.run_id != self.builtin_id.to_string()
+            || self.frames.is_empty()
+        {
             return Err(failure(
                 "no_capture",
                 "No matching capture in this session",
