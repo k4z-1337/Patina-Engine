@@ -54,7 +54,11 @@ fn projected_pick_places_paints_and_picks_without_changing_view_history() {
     c.call("transaction_apply", action, true);
     let placed = c.call("viewport", json!({"pick":[-16,0]}), true);
     assert_eq!(placed["pick"]["layers"][1]["tile"], 6);
-    assert_eq!(placed["pick"]["entity"], "1");
+    // The placement point is now between the boots. Only the exact
+    // centre of the cell doubles as the keyboard selection handle.
+    assert!(placed["pick"]["entity"].is_null());
+    let feet = c.call("viewport", json!({"pick":[-16,8]}), true);
+    assert_eq!(feet["pick"]["entity"], "1");
     // The tall character extends beyond its logical tile.
     let body = c.call("viewport", json!({"pick":[-16,-28]}), true);
     assert_ne!(body["pick"]["cell"], hit["cell"]);

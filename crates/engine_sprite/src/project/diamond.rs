@@ -1,7 +1,7 @@
 //! The same upright sprite and projected ground quads serve Studio and headless
 //! hit tests. Resolve visual order before deciding which overlapping actor wins.
 
-use super::SpriteDocument;
+use super::{SpriteDocument, StillFrame};
 use engine_core::{GridProjection, RenderLayer, SortingGroup};
 use engine_render::SpriteSortKey;
 use engine_scene::{
@@ -10,6 +10,7 @@ use engine_scene::{
     sprite_source::{COMPONENT, SpriteSource, TILE_COMPONENT, TileSource},
     starter::{self, AtlasRect, sprite_rects},
 };
+use engine_tilemap::aseprite::ImportedTilemap;
 use glam::{Mat2, UVec2, Vec2};
 use serde::Deserialize;
 use serde_json::Value;
@@ -173,12 +174,40 @@ fn opaque(
         .is_some_and(|alpha| *alpha > 0)
 }
 
-fn hits_tilemap(root: &Path, source: TileSource, pos: Vec2, transform: Mat2, point: Vec2) -> bool {
-    let Ok((map, _)) = SpriteDocument::open(root, &source.source)
-        .and_then(|doc| doc.cooked_tilemap(source.frame, source.include_hidden, 16384))
-    else {
-        return false;
-    };
+/// Share geometry and the animation frame across instances in one pick. Keep
+/// only the last source of each kind so memory stays bounded even on a map
+/// full of unique imports. A later click sees changes on disk immediately.
+struct PickArt<'a> {
+    root: Option<&'a Path>,
+    elapsed_ms: u64,
+    sprite: Option<(SpriteSource, Option<StillFrame>)>,
+    tiles: Option<(TileSource, Option<ImportedTilemap>)>,
+}
+
+impl PickArt<'_> {
+    fn frame(&mut self, source: SpriteSource) -> Option<&StillFrame> {
+        if self.sprite.as_ref().is_none_or(|(key, _)| key != &source) {
+            self.sprite = None;
+            let image = super::frame_at(self.root?, &source, self.elapsed_ms).ok();
+            self.sprite = Some((source, image));
+        }
+        self.sprite.as_ref()?.1.as_ref()
+    }
+
+    fn map(&mut self, source: TileSource) -> Option<&ImportedTilemap> {
+        if self.tiles.as_ref().is_none_or(|(key, _)| key != &source) {
+            self.tiles = None;
+            let map = SpriteDocument::open(self.root?, &source.source)
+                .and_then(|doc| doc.cooked_tilemap(source.frame, source.include_hidden, 8192))
+                .ok()
+                .map(|(tilemap, _)| tilemap);
+            self.tiles = Some((source, map));
+        }
+        self.tiles.as_ref()?.1.as_ref()
+    }
+}
+
+fn hits_tilemap(map: &ImportedTilemap, pos: Vec2, transform: Mat2, point: Vec2) -> bool {
     let Some(level) = map.project.levels().next() else {
         return false;
     };
@@ -211,20 +240,23 @@ fn visible_pixel(
     pos: Vec2,
     point: Vec2,
     size: f32,
-    root: Option<&Path>,
-    elapsed_ms: u64,
+    art: &mut PickArt<'_>,
 ) -> bool {
     let transform = linear(resolved.get("engine.transform"));
-    if let Some(raw) = resolved.get(TILE_COMPONENT)
-        && let (Some(root), Ok(source)) = (root, TileSource::deserialize(raw))
-    {
-        return hits_tilemap(root, source, pos, transform, point);
+    if let Some(raw) = resolved.get(TILE_COMPONENT) {
+        return TileSource::deserialize(raw)
+            .ok()
+            .and_then(|source| art.map(source))
+            .is_some_and(|map| hits_tilemap(map, pos, transform, point));
     }
-    if let Some(raw) = resolved.get(COMPONENT)
-        && let (Some(root), Ok(source)) = (root, SpriteSource::deserialize(raw))
-        && let Ok(frame) = super::frame_at(root, &source, elapsed_ms)
-    {
-        let im = frame.image;
+    if let Some(raw) = resolved.get(COMPONENT) {
+        let Some(frame) = SpriteSource::deserialize(raw)
+            .ok()
+            .and_then(|s| art.frame(s))
+        else {
+            return false;
+        };
+        let im = &frame.image;
         let density = frame.pixels_per_unit.recip();
         if !density.is_finite() || density <= 0.0 || density > f64::from(f32::MAX) {
             return false;
@@ -280,7 +312,8 @@ pub fn pick_entity_at(
 }
 
 /// Resolve painted pixels at the displayed time. Prefer the last visible
-/// sprite in draw order. The cell centre remains a handle for a missed pixel.
+/// sprite in draw order. A keyboard user can still select a diamond by its
+/// exact cell centre, without making nearby transparent pixels clickable.
 pub fn pick_entity_at_time(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
@@ -293,6 +326,12 @@ pub fn pick_entity_at_time(
     let logical = projection.logical_center(view_px).ok()?;
     let size = UVec2::splat(doc.tile_size.max(1)).as_vec2().x;
     let mut fallback = None;
+    let mut art = PickArt {
+        root,
+        elapsed_ms,
+        sprite: None,
+        tiles: None,
+    };
     let mut top = None;
     let mut anchors = Anchors::new();
     for (&id, entity) in &doc.entities {
@@ -311,7 +350,12 @@ pub fn pick_entity_at_time(
             .map(Vec2::from)
             .unwrap_or_default();
         let distance = (pos + Vec2::splat(size * 0.5)).distance(logical);
-        if distance <= size * 0.72 && fallback.is_none_or(|(_, best)| distance < best) {
+        let handle = if projection == ISO {
+            distance == 0.0
+        } else {
+            distance <= size * 0.72
+        };
+        if handle && fallback.is_none_or(|(_, best)| distance < best) {
             fallback = Some((id, distance));
         }
         if projection == ISO {
@@ -319,7 +363,7 @@ pub fn pick_entity_at_time(
             if let Some((group, anchor)) = depth.shared_anchor() {
                 anchors.entry(group).or_insert(anchor);
             }
-            if visible_pixel(&resolved, pos, view_px, size, root, elapsed_ms) {
+            if visible_pixel(&resolved, pos, view_px, size, &mut art) {
                 let hit = (depth.sort_key(id, &anchors), id);
                 top = Some(top.map_or(hit, |prior| std::cmp::max(prior, hit)));
             }
