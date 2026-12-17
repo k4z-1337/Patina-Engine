@@ -12,14 +12,8 @@ const VISUALS: [&str; 5] = [
     "sample.prop",
 ];
 
-/// Validate the saved game camera and reject combinations that a client cannot
-/// faithfully display. A temporary editor view never changes this decision.
-pub fn check_projection(
-    doc: &SceneDocument,
-    registry: &ComponentRegistry,
-    prefabs: &PrefabRegistry,
-) -> Result<(), Box<ExportIssue>> {
-    let projection = doc.game_projection().map_err(|err| {
+pub(super) fn read_projection(doc: &SceneDocument) -> Result<GridProjection, Box<ExportIssue>> {
+    doc.game_projection().map_err(|err| {
         ExportIssue::new(
             "scene.invalid_game_projection",
             PROPERTY,
@@ -33,9 +27,32 @@ pub fn check_projection(
                 ToString::to_string,
             ),
         )
-    })?;
+    })
+}
+
+/// Validate the saved game camera and reject combinations that a client cannot
+/// faithfully display. A temporary editor view never changes this decision.
+pub fn check_projection(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Result<(), Box<ExportIssue>> {
+    let projection = read_projection(doc)?;
     if projection == GridProjection::Orthogonal {
         return Ok(());
+    }
+    for layer in &doc.tile_layers {
+        if let Some(size) = layer.int_grid_size
+            && size != doc.tile_size
+            && engine_tilemap::starter::draws_with_starter_art(layer)
+        {
+            return Err(ExportIssue::new(
+                "scene.isometric_starter_grid",
+                format!("scene/tile_layers/{}/int_grid_size", layer.name),
+                format!("Starter layer {} uses {size} px cells. The shared terrain atlas uses the map's {} px grid.", layer.name, doc.tile_size),
+                "Assign a tileset to this layer or use the map grid for starter terrain.",
+            ).values(doc.tile_size.to_string(),size.to_string()));
+        }
     }
     if let Some(layer) = doc.layer("Collision")
         && doc

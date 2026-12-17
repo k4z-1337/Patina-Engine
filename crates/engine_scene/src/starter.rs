@@ -764,6 +764,27 @@ pub fn painted_bounds_px(doc: &crate::SceneDocument) -> Option<(glam::Vec2, glam
     Some((min.as_vec2() * ts, end * ts))
 }
 
+/// One grid for authoring, picking, camera bounds and player extraction.
+/// Old top-down displays always used the map grid. Diamond maps use the
+/// imported cell size for data and custom art. The shared Wang atlas uses
+/// the scene's scale. Validate mismatched starter grids before Play.
+#[must_use]
+pub fn layer_cell_size(
+    projection: GridProjection,
+    layer: &crate::TileLayerDoc,
+    tile_size: u32,
+) -> u32 {
+    if projection == GridProjection::Isometric2to1
+        && (layer.kind == crate::SceneLayerKind::IntGrid
+            || layer.name == "Collision"
+            || layer.tileset_rel_path.is_some())
+    {
+        layer.int_grid_size.unwrap_or(tile_size)
+    } else {
+        tile_size
+    }
+}
+
 /// Logical map bounds for the player camera. Preserve the existing framing
 /// of old games. Imported layers in a diamond map can have independent origins
 /// and cell sizes, so convert each layer to pixels before taking their union.
@@ -777,7 +798,7 @@ pub fn game_bounds_px(doc: &SceneDocument, projection: GridProjection) -> Option
         .filter_map(|layer| {
             let (min, max) = layer.painted_tile_bounds()?;
             let offset = IVec2::from(layer.px_offset).as_dvec2();
-            let size = f64::from(layer.int_grid_size.unwrap_or(doc.tile_size).max(1));
+            let size = f64::from(layer_cell_size(projection, layer, doc.tile_size).max(1));
             // Convert to pixels in f64 so the exclusive upper edge also covers i32::MAX.
             let lo = offset + min.as_dvec2() * size;
             let hi = offset + (max.as_dvec2() + glam::DVec2::ONE) * size;

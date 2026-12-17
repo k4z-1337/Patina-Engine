@@ -737,6 +737,7 @@ fn checked_tilesets(
             canonical.as_path()
         }
     };
+    let projection = projection::read_projection(doc)?;
     for layer in layers {
         let rel = layer.tileset_rel_path.as_deref().unwrap_or_default();
         let layer_path = format!("scene/tile_layers/{}", layer.name);
@@ -776,7 +777,8 @@ fn checked_tilesets(
         })?;
         let image = glam::UVec2::new(png.width, png.height);
         image_px.insert(layer.name.clone(), image);
-        let grid = std::num::NonZeroU32::new(doc.tile_size).ok_or_else(|| {
+        let size = engine_scene::starter::layer_cell_size(projection, layer, doc.tile_size);
+        let grid = std::num::NonZeroU32::new(size).ok_or_else(|| {
             ExportIssue::new(
                 "export_tileset_invalid",
                 &layer_path,

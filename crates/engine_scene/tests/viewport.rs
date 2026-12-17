@@ -64,6 +64,7 @@ fn projected_camera_uses_each_layers_pixel_origin_and_cell_size() {
     let mut doc = SceneDocument::new_template("Offsets", 32);
     let layer = &mut doc.tile_layers[0];
     layer.px_offset = [-4, 12];
+    layer.tileset_rel_path = Some("forest.png".into());
     layer.int_grid_size = Some(16);
     layer.set_tile(IVec2::new(-1, 0), 1).unwrap();
     layer.set_tile(IVec2::new(6, 3), 1).unwrap();

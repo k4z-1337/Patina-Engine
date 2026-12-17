@@ -271,3 +271,23 @@ fn invalid_projection_and_unreadable_collision_have_map_level_fixes() {
         "scene/tile_layers/Collision",
     );
 }
+
+#[test]
+fn only_a_painted_starter_layer_needs_the_scene_grid() {
+    let mut doc = fixture(json!(Isometric2to1), json!({}));
+    let (registry, prefabs) = authoring();
+    let mut ground = engine_scene::TileLayerDoc::new("Sand", 0.0);
+    ground.int_grid_size = Some(16);
+    doc.tile_layers.push(ground);
+    check_projection(&doc, &registry, &prefabs).unwrap();
+    doc.tile_layers[0].set_tile(glam::IVec2::ZERO, 1).unwrap();
+    let issue = refusal(
+        &doc,
+        "scene.isometric_starter_grid",
+        "scene/tile_layers/Sand/int_grid_size",
+    );
+    assert_eq!(issue.expected, "32");
+    assert_eq!(issue.got, "16");
+    doc.tile_layers[0].tileset_rel_path = Some("forest.png".into());
+    check_projection(&doc, &registry, &prefabs).unwrap();
+}

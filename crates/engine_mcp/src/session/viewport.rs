@@ -81,6 +81,7 @@ fn pick_error(got: impl ToString) -> Value {
 fn pick_cells(
     doc: &engine_scene::SceneDocument,
     projection: engine_core::GridProjection,
+    game_projection: engine_core::GridProjection,
     point: Vec2,
 ) -> Result<Value, Value> {
     let logical = projection
@@ -100,7 +101,7 @@ fn pick_cells(
     for layer in &doc.tile_layers {
         let at = cell(
             layer.px_offset,
-            layer.int_grid_size.unwrap_or(doc.tile_size),
+            engine_scene::starter::layer_cell_size(game_projection, layer, doc.tile_size),
         )?;
         layers.push(json!({"layer":layer.name,"cell":at.to_array(),"tile":layer.get_tile(at)}));
     }
@@ -182,7 +183,7 @@ impl Session {
                     }
                     .map_err(refusal)?;
                     if let Some(point) = pick {
-                        hit = pick_cells(&self.doc, status.projection, point)?;
+                        hit = pick_cells(&self.doc, status.projection, projection, point)?;
                         hit["entity"] = json!(
                             engine_sprite::project::pick_entity_at(
                                 &self.doc,
@@ -209,7 +210,12 @@ impl Session {
                         // Refresh a pristine view after a scene command in the same pump.
                         // The hosted map lives in Studio between lends.
                         let view = host.viewport(None).map_err(refusal)?;
-                        hit = pick_cells(view.document, view.status.projection, point)?;
+                        hit = pick_cells(
+                            view.document,
+                            view.status.projection,
+                            view.game_projection,
+                            point,
+                        )?;
                         hit["entity"] = json!(
                             host.pick_entity(point)
                                 .map_err(refusal)?
