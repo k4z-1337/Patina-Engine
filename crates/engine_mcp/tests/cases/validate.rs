@@ -120,3 +120,69 @@ fn a_missing_prefab_is_the_same_error_over_mcp_as_in_studio() {
     );
     assert!(fs::read_to_string(root.join("broken.scene.json")).is_ok());
 }
+
+#[test]
+fn routes_distinguish_a_wall_from_an_unfinished_search_before_and_after_a_repair() {
+    let project = tempfile::tempdir().unwrap();
+    engine_scene::SceneDocument::new_template("Gate", 8)
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::new(project.path(), true);
+    let query = json!({"from":[-1,0],"to":[1,0]});
+    let args = json!({"routes":[query]});
+    let missing = c.call("scene_validate", args.clone(), true);
+    assert_eq!(missing["problems"][0]["code"], "journey.navigation_missing");
+    assert_eq!(missing["routes"][0]["status"], "unavailable");
+    assert_eq!(missing["revision"], "0");
+
+    let nav = json!({"min":[-1,0],"max":[1,0],"layers":[{"name":"Collision","solid":[1]}]});
+    let paint = |tile: i32| json!({"op":"tile.paint","cell":[0,0],"layer":"Collision","tile":tile});
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Block the path","dry_run":false,
+        "edits":[{"op":"scene.property.set","field":"navigation","value":nav},paint(1)]}),
+        true,
+    );
+    let blocked = c.call("scene_validate", args.clone(), true);
+    assert_eq!(blocked["routes"][0]["status"], "no_path");
+    let issue = &blocked["problems"][0];
+    assert_eq!(issue["code"], "journey.unreachable_goal");
+    assert_eq!(issue["path"], "routes/0/to");
+    assert_eq!(issue["got"], blocked["routes"][0]);
+    assert_eq!(issue["mutated"], false);
+    assert_eq!(issue["repair"]["tool"], "scene_properties");
+    assert!(blocked["errors"].as_u64().unwrap() > 0);
+    assert_eq!(blocked["revision"], "1");
+
+    c.call("transaction_apply",json!({"expected_revision":"1","label":"Clear the wall","edits":[paint(0)],"dry_run":false}),true);
+    let mut limited = query.clone();
+    limited["max_expansions"] = json!(1);
+    let checked = c.call("scene_validate", json!({"routes":[limited,query]}), true);
+    assert_eq!(checked["routes"][0]["status"], "budget_exhausted");
+    assert_eq!(checked["routes"][0]["expansions"], 1);
+    assert_eq!(
+        checked["problems"][0]["code"],
+        "journey.reachability_inconclusive"
+    );
+    let path = c.call("nav_path", query, true);
+    assert_eq!(path["status"], "found");
+    assert_eq!(checked["routes"][1]["cost"], path["cost"]);
+    let fixed = c.call("scene_validate", args, true);
+    assert_eq!(fixed["revision"], "2");
+    assert_eq!(fixed["mutated"], false);
+    assert_eq!(fixed["routes"][0]["status"], "found");
+    assert_eq!(
+        fixed["errors"],
+        c.call("scene_validate", json!({}), true)["errors"]
+    );
+    for bad in [
+        json!([]),
+        json!([{"from":[1,0],"to":[0,0],"max_expansions":0}]),
+        json!(vec![limited; 9]),
+    ] {
+        assert_eq!(
+            c.call("scene_validate", json!({"routes":bad}), false)["code"],
+            "invalid_arguments"
+        );
+    }
+}
