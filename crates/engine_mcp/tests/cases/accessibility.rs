@@ -193,4 +193,27 @@ fn menu_cue_sound_validation_names_the_cue_and_rechecks_the_recording() {
     }
     std::fs::write(root.join("bell.wav"), super::sound_loop::wav(8)).unwrap();
     assert!(problems(mcp_problems(&mut c)).is_empty());
+
+    let sidecar = root.join("bell.wav.meta.json");
+    std::fs::write(&sidecar, "{").unwrap();
+    let mut play = studio(root);
+    let issues = problems(mcp_problems(&mut c));
+    assert_eq!(issues, problems(studio_problems(&play)));
+    assert_eq!(issues.len(), 2);
+    let reason = "bell.wav.meta.json: EOF while parsing an object at line 1 column 1";
+    play.start_play().unwrap();
+    play.game_menu_key().unwrap();
+    play.game_menu_act("speak", engine_ui::accessibility::Input::Activate)
+        .unwrap();
+    for (issue, cue) in issues.iter().zip(["bell", "second"]) {
+        assert!(issue["message"].as_str().unwrap().contains(reason));
+        assert!(play.console.iter().any(|entry| {
+            entry.text.contains(&format!("cue {cue:?} on page ferry"))
+                && entry.text.contains(reason)
+        }));
+    }
+    play.stop_play();
+    std::fs::write(sidecar, r#"{"extra":true}"#).unwrap();
+    assert!(problems(mcp_problems(&mut c)).is_empty());
+    assert!(problems(studio_problems(&studio(root))).is_empty());
 }

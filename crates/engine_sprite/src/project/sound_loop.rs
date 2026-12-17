@@ -7,7 +7,7 @@
 mod draft;
 use super::export;
 pub use draft::{DiscardError, LoopDraft, LoopDraftError, LoopDrafts, unsaved};
-use engine_assets::{AUDIO_LOOP_META_VERSION, AudioFormat, AudioLoopMeta};
+use engine_assets::{AUDIO_LOOP_META_VERSION, AudioFormat};
 use engine_audio::{Sound, decode_audio};
 use std::path::Path;
 
@@ -50,12 +50,12 @@ pub fn metadata(root: &Path, sound: &str) -> Result<Option<String>, String> {
 /// track, each read as export reads it. Refused when a file is refused, the sidecar does not
 /// parse, or the track does not decode.
 pub fn read(root: &Path, sound: &str) -> Result<Track, String> {
-    let metadata = metadata(root, sound)?;
-    let meta: Option<AudioLoopMeta> = metadata
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .map_err(|e| e.to_string())?;
+    let (bytes, meta) = export::sound_sidecar_data(root, sound)?
+        .map(|sidecar| (sidecar.bytes, sidecar.meta))
+        .unzip();
+    let metadata = bytes
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned()))
+        .transpose()?;
     if let Some(m) = &meta {
         refuse_newer(m.version)?;
     }

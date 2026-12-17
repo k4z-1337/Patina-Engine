@@ -633,37 +633,32 @@ mod tests {
         fs::write(&real, r#"{"volume_db":-2}"#).unwrap();
         #[cfg(unix)]
         let link = |p: &Path| symlink(&real, p).unwrap();
-        let refused: Vec<(&str, Make, String, bool)> = vec![
+        let refused: Vec<(&str, Make, String)> = vec![
             (
                 "malformed",
                 &|p| fs::write(p, "{ x").unwrap(),
-                "key must be a string at line 1 column 3".into(),
-                false,
+                format!("{side}: key must be a string at line 1 column 3"),
             ),
             (
                 "not UTF-8",
                 &|p| fs::write(p, [0xff, 0xfe]).unwrap(),
-                "stream did not contain valid UTF-8".into(),
-                false,
+                format!("{side}: expected value at line 1 column 1"),
             ),
             (
                 "over the limit",
                 &over_limit,
                 format!("{side} exceeds the 1048576-byte sprite import limit"),
-                true,
             ),
             (
                 "a folder",
                 &|p| fs::create_dir(p).unwrap(),
                 format!("missing or invalid sprite file: {side}"),
-                true,
             ),
             #[cfg(unix)]
             (
                 "a symlink",
                 &link,
                 format!("sprite project paths may not contain symlinks: {side}"),
-                true,
             ),
             #[cfg(unix)]
             (
@@ -673,10 +668,9 @@ mod tests {
                     fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
                 },
                 format!("{side}: Permission denied (os error 13)"),
-                true,
             ),
         ];
-        for (what, make, words, export_refuses) in refused {
+        for (what, make, words) in refused {
             let dir = tempfile::tempdir().unwrap();
             let rel = track(dir.path(), Some(make));
             assert_eq!(
@@ -684,11 +678,9 @@ mod tests {
                 Some(words.clone()),
                 "{what}"
             );
-            // Export refuses exactly what the tab refuses for the file itself; it does not read
-            // the fields, so it takes metadata that does not parse or is not UTF-8.
             assert_eq!(
                 sound_sidecar_refusal(dir.path(), rel),
-                export_refuses.then_some(words),
+                Some(words),
                 "{what}"
             );
             #[cfg(unix)]

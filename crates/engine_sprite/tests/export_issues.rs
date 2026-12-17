@@ -64,9 +64,7 @@ fn refused(root: &Path, doc: &SceneDocument, code: &str) -> ExportIssue {
         &prefabs,
         ExportTarget::Web,
         Ok(player.path()),
-    )
-    .unwrap_err();
-    check(&plan, code);
+    );
     assert!(!root.join("exports").exists());
     assert!(!root.join(".patina-sprite.lock").exists());
     let published = export_scene(
@@ -77,14 +75,21 @@ fn refused(root: &Path, doc: &SceneDocument, code: &str) -> ExportIssue {
         &prefabs,
         ExportTarget::Web,
         player.path(),
-    )
-    .unwrap_err();
+    );
+    assert_eq!((plan.is_err(), published.is_err()), (true, true));
+    let plan = plan.unwrap_err();
+    let published = published.unwrap_err();
+    check(&plan, code);
     assert_eq!(published, plan);
     assert!(!root.join("exports").exists());
     *plan
 }
 
 const BELL: &[u8] = include_bytes!("../../../testdata/timeline/audio/gate-bell.wav");
+const TRACK: &str = "sounds/gate.wav";
+const SIDECAR: &str = "sounds/gate.wav.meta.json";
+const VALID_META: &[u8] = br#"{"volume_db":-3,"unknown":true,"version":99}"#;
+const BAD_META: [&str; 2] = ["{", r#"{"loop_start_samples":"bad"}"#];
 
 fn harbor_menu() -> SceneDocument {
     let mut doc = painted();
@@ -94,27 +99,123 @@ fn harbor_menu() -> SceneDocument {
         serde_json::from_str(menu).unwrap(),
     );
     doc.properties
-        .insert("menu_cue_sounds".into(), json!({"bell": "sounds/gate.wav"}));
+        .insert("menu_cue_sounds".into(), json!({"bell": TRACK}));
     doc
 }
 
 #[test]
-fn menu_cue_sound_and_sidecar_ship_without_an_emitter() {
+fn menu_cue_sound_problems_and_play_recheck_the_sidecar() {
+    use engine_scene::preview::MENU_SOUND_UNUSABLE;
+    use engine_sprite::project_checks::{ImportChecks, asset_problems, menu_sound};
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let doc = harbor_menu();
+    fs::create_dir(root.join("sounds")).unwrap();
+    fs::write(root.join(TRACK), BELL).unwrap();
+    let registry = ComponentRegistry::with_engine_defaults();
+    let prefabs = PrefabRegistry::default();
+    let mut checks = ImportChecks::default();
+    let mut problems = || {
+        let mut out = Vec::new();
+        asset_problems(root, &doc, &registry, &prefabs, &mut checks, &mut out);
+        out
+    };
+    assert!(menu_sound(root, TRACK).unwrap().loop_meta.is_none());
+    assert!(problems().is_empty());
+    for bad in BAD_META {
+        fs::write(root.join(SIDECAR), bad).unwrap();
+        let audio = menu_sound(root, TRACK);
+        let issues = problems();
+        assert_eq!((audio.is_err(), issues.len()), (true, 1));
+        let reason = audio.unwrap_err();
+        assert!(
+            reason.contains(SIDECAR) && reason.contains("line 1 column"),
+            "{reason}"
+        );
+        let problem = &issues[0];
+        assert_eq!(problem.code, Some(MENU_SOUND_UNUSABLE));
+        assert_eq!(problem.asset_ref.as_deref(), Some(TRACK));
+        assert_eq!(
+            problem.finding.as_ref().unwrap().path,
+            "scene/properties/menu_cue_sounds/bell"
+        );
+        assert!(
+            problem.message.contains("bell") && problem.message.contains(&reason),
+            "{}",
+            problem.message
+        );
+
+        fs::write(root.join(SIDECAR), VALID_META).unwrap();
+        assert!(problems().is_empty());
+        let meta = menu_sound(root, TRACK).unwrap().loop_meta.unwrap();
+        assert_eq!(meta.version, 99);
+        assert_eq!(meta.volume_db, Some(-3.0));
+    }
+}
+
+#[test]
+fn menu_cue_sound_and_sidecar_ship_without_an_emitter() {
+    let doc = harbor_menu();
+    check_sound_export(&doc, None);
+    for bad in BAD_META {
+        check_sound_export(&doc, Some(bad));
+    }
+}
+
+#[test]
+fn emitter_sound_sidecar_is_checked_and_copied_on_repair() {
+    let mut doc = painted();
+    let id = doc.allocate_entity_id();
+    let emitter = engine_core::AudioEmitterConfig2d {
+        sound: TRACK.into(),
+        ..Default::default()
+    };
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: None,
+            components: [("engine.audio_emitter_2d".into(), json!(emitter))].into(),
+            extra: Default::default(),
+        },
+    );
+    check_sound_export(&doc, None);
+    for bad in BAD_META {
+        check_sound_export(&doc, Some(bad));
+    }
+}
+
+fn check_sound_export(doc: &SceneDocument, bad: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let menu = doc.properties.contains_key("menu_cue_sounds");
     let player = web_player();
     let registry = ComponentRegistry::with_engine_defaults();
     let prefabs = PrefabRegistry::default();
     fs::create_dir(root.join("sounds")).unwrap();
-    let meta = br#"{"volume_db":-3}"#;
-    fs::write(root.join("sounds/gate.wav"), BELL).unwrap();
-    fs::write(root.join("sounds/gate.wav.meta.json"), meta).unwrap();
+    fs::write(root.join(TRACK), BELL).unwrap();
+    if let Some(bad) = bad {
+        fs::write(root.join(SIDECAR), bad).unwrap();
+        let issue = refused(root, doc, "export_asset_invalid");
+        if menu {
+            assert_eq!(issue.path, "scene/properties/menu_cue_sounds/bell");
+            assert!(issue.message.contains("bell"), "{issue}");
+        } else {
+            assert_eq!(issue.component.as_deref(), Some("engine.audio_emitter_2d"));
+            assert!(issue.entity.is_some());
+        }
+        assert_eq!(issue.asset.as_deref(), Some(SIDECAR));
+        for part in [SIDECAR, "line 1 column"] {
+            assert!(issue.message.contains(part), "{issue}");
+        }
+        fs::write(root.join(SIDECAR), VALID_META).unwrap();
+    }
     let target = ExportTarget::Web;
     let plan = preflight_export(
         root,
         Some("scenes"),
-        &doc,
+        doc,
         &registry,
         &prefabs,
         target,
@@ -124,7 +225,7 @@ fn menu_cue_sound_and_sidecar_ship_without_an_emitter() {
     let receipt = export_scene(
         root,
         Some("scenes"),
-        &doc,
+        doc,
         &registry,
         &prefabs,
         target,
@@ -136,18 +237,24 @@ fn menu_cue_sound_and_sidecar_ship_without_an_emitter() {
         .join("assets");
     let payload: serde_json::Value =
         serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
-    assert_eq!(
-        payload["scene"]["properties"]["menu_cue_sounds"]["bell"],
-        "sounds/gate.wav"
-    );
-    for (path, bytes) in [
-        ("sounds/gate.wav", BELL),
-        ("sounds/gate.wav.meta.json", meta.as_slice()),
-    ] {
-        assert_eq!(payload["manifest"]["files"][path], path);
-        assert_eq!(fs::read(assets.join(path)).unwrap(), bytes);
+    if menu {
+        assert_eq!(
+            payload["scene"]["properties"]["menu_cue_sounds"]["bell"],
+            TRACK
+        );
     }
-    assert_eq!(plan.asset_count, 3); // Starter atlas, sound and sidecar.
+    let files = &payload["manifest"]["files"];
+    assert_eq!(files[TRACK], TRACK);
+    assert_eq!(fs::read(assets.join(TRACK)).unwrap(), BELL);
+    if bad.is_some() {
+        assert_eq!(files[SIDECAR], SIDECAR);
+        assert_eq!(fs::read(assets.join(SIDECAR)).unwrap(), VALID_META);
+        assert_eq!(plan.asset_count, 3); // Starter atlas, sound and sidecar.
+    } else {
+        assert!(files.get(SIDECAR).is_none());
+        assert!(!assets.join(SIDECAR).exists());
+        assert_eq!(plan.asset_count, 2);
+    }
 }
 
 #[test]

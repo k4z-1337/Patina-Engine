@@ -1,9 +1,7 @@
-//! A sound's optional loop sidecar (`<sound>.meta.json`) that export refuses, because it is a
-//! symlink, not a file, over the import-metadata limit or unreadable, is reported by
-//! `scene_validate` and Studio's Problems list alike (`scene.sound_sidecar_unusable`), with the
-//! entity, the sidecar and export's own reason. Export judges the file, not its fields, so a
-//! missing, malformed or non-UTF-8 sidecar stays clean, as export accepts it and the game ignores
-//! fields it cannot read. Oversized files here are sparse, so they take no disk space. The
+//! A sound's optional loop sidecar (`<sound>.meta.json`) must be readable and parse as loop
+//! metadata when present. `scene_validate` and Studio's Problems list report each refusal
+//! alike (`scene.sound_sidecar_unusable`), with the entity, sidecar and export's own reason.
+//! Oversized files here are sparse, so they take no disk space. The
 //! symlinked and unreadable sidecars are Unix only: `std` sets permission bits only there, and
 //! a link elsewhere needs a privilege a test cannot count on. The rest runs everywhere.
 use super::file_caps::{BELL, component, edit_json, export_for_real, fixture, put, sparse};
@@ -42,6 +40,22 @@ fn refused(sound: &str) -> Vec<(&'static str, String)> {
     let side = sidecar(sound);
     vec![
         (
+            "malformed JSON",
+            format!("{side}: EOF while parsing an object at line 1 column 1"),
+        ),
+        (
+            "wrong-typed field",
+            format!(r#"{side}: invalid type: string "bad", expected u64 at line 1 column 27"#),
+        ),
+        (
+            "invalid key",
+            format!("{side}: key must be a string at line 1 column 3"),
+        ),
+        (
+            "not UTF-8",
+            format!("{side}: expected value at line 1 column 1"),
+        ),
+        (
             "too large",
             format!("{side} exceeds the {LIMIT}-byte sprite import limit"),
         ),
@@ -71,6 +85,10 @@ fn refused(sound: &str) -> Vec<(&'static str, String)> {
 fn make(root: &Path, sound: &str, what: &str) {
     let p = root.join(sidecar(sound));
     match what {
+        "malformed JSON" => std::fs::write(&p, "{").unwrap(),
+        "wrong-typed field" => std::fs::write(&p, r#"{"loop_start_samples":"bad"}"#).unwrap(),
+        "invalid key" => std::fs::write(&p, "{ x").unwrap(),
+        "not UTF-8" => std::fs::write(&p, [0xff, 0xfe]).unwrap(),
         "too large" => sparse(root, &sidecar(sound), LIMIT + 1),
         "a folder" => std::fs::create_dir(&p).unwrap(),
         #[cfg(unix)]
@@ -99,19 +117,27 @@ fn unlock(root: &Path, sound: &str) {
 }
 
 /// Every sidecar export refuses is reported on the entity whose sound it belongs to, word for
-/// word alike in both hosts, with export's own reason; preflight and export refuse exactly as
-/// before, and Studio's Play still starts.
+/// word alike in both hosts, with the reason from preflight and export. Studio Play still starts.
 #[test]
 fn every_sidecar_export_refuses_is_reported_alike() {
     for (what, words) in refused(BELL) {
         let (_p, root) = fixture();
         make(&root, BELL, what);
         let mut c = open(&root, true);
-        assert_eq!(mcp_problems(&mut c), [problem(2, BELL, &words)], "{what}");
-        assert_eq!(export_error(&mut c), Some(words.clone()), "{what}");
-        assert_eq!(export_for_real(&mut c), Some(words.clone()), "{what}");
+        let problems = mcp_problems(&mut c);
+        let preflight = export_error(&mut c);
+        let export = export_for_real(&mut c);
         drop(c);
         let mut s = studio(&root);
+        assert_eq!(
+            (problems, preflight, export),
+            (
+                vec![problem(2, BELL, &words)],
+                Some(words.clone()),
+                Some(words.clone())
+            ),
+            "{what}"
+        );
         assert_eq!(studio_problems(&s), [problem(2, BELL, &words)], "{what}");
         assert!(s.start_play().is_ok(), "{what}");
         #[cfg(unix)]
@@ -119,16 +145,20 @@ fn every_sidecar_export_refuses_is_reported_alike() {
     }
 }
 
-/// A sidecar export accepts is clean, whatever its fields: none at all, a good one, one that
-/// does not parse or is not UTF-8, and one at exactly the limit.
+/// A missing sidecar, valid metadata, unknown keys and valid JSON at the size limit are clean.
 #[test]
 fn a_missing_or_accepted_sidecar_is_clean() {
     let side = sidecar(BELL);
-    let cases: [(&str, Option<Vec<u8>>); 4] = [
+    let mut at_limit = b"{}".to_vec();
+    at_limit.resize(usize::try_from(LIMIT).unwrap(), b' ');
+    let cases = [
         ("none", None),
         ("good", Some(br#"{"volume_db": -3}"#.to_vec())),
-        ("malformed", Some(b"{ x".to_vec())),
-        ("not UTF-8", Some(vec![0xff, 0xfe])),
+        (
+            "unknown key",
+            Some(br#"{"version":4294967296,"loop_start_samples":5,"other":true}"#.to_vec()),
+        ),
+        ("at limit", Some(at_limit)),
     ];
     for (what, bytes) in cases {
         let (_p, root) = fixture();
@@ -144,11 +174,6 @@ fn a_missing_or_accepted_sidecar_is_clean() {
             "{what}"
         );
     }
-    let (_p, root) = fixture();
-    sparse(&root, &side, LIMIT);
-    let mut c = open(&root, true);
-    assert_eq!(mcp_problems(&mut c), Vec::<Value>::new());
-    assert_eq!(export_error(&mut c), None);
 }
 
 /// A sound in the kit prefab file, on the instance, or set by the instance over the prefab's,
@@ -225,15 +250,25 @@ fn the_sound_keeps_its_own_problem_and_nothing_is_reported_twice() {
 #[test]
 fn fixing_or_removing_the_sidecar_clears_both_hosts() {
     let side = sidecar(BELL);
-    for fix in ["remove", "replace"] {
+    for fix in ["remove", "replace", "repair JSON"] {
         let (_p, root) = fixture();
-        make(&root, BELL, "a folder");
+        make(
+            &root,
+            BELL,
+            if fix == "repair JSON" {
+                "malformed JSON"
+            } else {
+                "a folder"
+            },
+        );
         let mut c = open(&root, true);
         let mut s = studio(&root);
         assert_eq!(mcp_problems(&mut c).len(), 1, "{fix}");
         assert_eq!(studio_problems(&s).len(), 1, "{fix}");
-        std::fs::remove_dir(root.join(&side)).unwrap();
-        if fix == "replace" {
+        if fix != "repair JSON" {
+            std::fs::remove_dir(root.join(&side)).unwrap();
+        }
+        if fix != "remove" {
             std::fs::write(root.join(&side), r#"{"loop_start_secs": 0.5}"#).unwrap();
         }
         assert_eq!(mcp_problems(&mut c), Vec::<Value>::new(), "{fix}");
