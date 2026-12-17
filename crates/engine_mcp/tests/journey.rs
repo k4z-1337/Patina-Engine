@@ -1,5 +1,7 @@
 #![cfg(not(target_family = "wasm"))]
 //! Actual JSON-RPC across patina-mcp --stdio and the separately built Studio sibling.
+use base64::Engine;
+use engine_debug::RgbaImage;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -81,6 +83,75 @@ impl Host {
         response["result"].clone()
     }
 
+    fn capture(&mut self, args: Value, ok: bool) -> (Value, RgbaImage) {
+        let reply = self.rpc("tools/call", json!({"name":PLAY,"arguments":args}));
+        let data = reply["structuredContent"].clone();
+        assert_eq!(reply["isError"], !ok, "{data}");
+        assert_eq!(reply["content"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).unwrap(),
+            data
+        );
+        for private in ["trace", "profile_steps_ns", "profile_step_ids", "image"] {
+            assert!(data.get(private).is_none(), "leaked {private}");
+        }
+        let image = &reply["content"][1];
+        assert_eq!(image["type"], "image");
+        assert_eq!(image["mimeType"], "image/png");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image["data"].as_str().unwrap())
+            .unwrap();
+        assert!(u64::try_from(bytes.len()).unwrap() <= engine_mcp::embed::MAX_GAME_FRAME_PNG_BYTES);
+        (data, RgbaImage::decode_png(&bytes).unwrap())
+    }
+
+    fn budget(&mut self, id: &str, limit: u64) -> Value {
+        self.call(
+            "scene_validate",
+            json!({"budget":{"run_id":id,"frame_max_us":limit,
+            "systems":{"studio.play.step":limit}}}),
+            true,
+        )
+    }
+
+    fn verify_cost(&mut self, run: &Value) {
+        let cost = &run["cost"];
+        assert_eq!(cost["profile"], "studio_play");
+        assert_eq!(cost["samples"], 41);
+        let frame = &cost["frame"];
+        let peak = frame["max_us"].as_u64().unwrap();
+        assert!(peak >= frame["p95_us"].as_u64().unwrap());
+        let step = frame["step"].as_str().unwrap().parse::<u64>().unwrap();
+        assert!(matches!(step, 1..=40 | 44), "a lifecycle step was timed");
+        let id = run["run_id"].as_str().unwrap();
+        let report = self.budget(id, peak.max(1));
+        for key in ["run_id", "revision", "scene", "content_digest", "build"] {
+            assert_eq!(cost[key], run[key], "{key}");
+            assert_eq!(report["budget"][key], run[key], "{key}");
+        }
+        let checks = &report["budget"]["checks"];
+        assert_eq!(checks[0]["offender"], "frame");
+        assert_eq!(checks[1]["offender"], "studio.play.step");
+        for check in checks.as_array().unwrap() {
+            assert_eq!(check["status"], "within_limit");
+            for key in ["step", "max_us", "p95_us"] {
+                assert_eq!(check[key], frame[key]);
+            }
+        }
+        // A microsecond is the smallest legal limit. Do not prescribe host speed.
+        if peak > 1 {
+            let exceeded = self.budget(id, peak - 1);
+            let issue = &exceeded["problems"][1];
+            assert_eq!(issue["code"], "budget.exceeded");
+            assert_eq!(issue["offender"], "studio.play.step");
+            assert_eq!(issue["step"], frame["step"]);
+        }
+        assert_eq!(
+            self.budget("999", 1)["problems"][0]["code"],
+            "budget.profile_stale"
+        );
+    }
+
     fn call(&mut self, name: &str, args: Value, ok: bool) -> Value {
         let result = self.rpc("tools/call", json!({"name":name,"arguments":args}));
         assert_eq!(result["isError"], !ok, "{result}");
@@ -157,6 +228,7 @@ fn real_studio_finds_the_first_blocked_tick_and_the_repaired_transaction() {
     let mut first = journey();
     first["profile"] = json!(true);
     let good = host.call(PLAY, first, true);
+    host.verify_cost(&good);
     assert_eq!(good["run_id"], "1");
     assert_eq!(good["complete"], true);
     assert_eq!(good["checkpoints"][2]["name"], "ending");
@@ -166,6 +238,10 @@ fn real_studio_finds_the_first_blocked_tick_and_the_repaired_transaction() {
     host.call("transaction_apply", obstruction(true), true);
     let edit = host.call("transaction_apply", obstruction(false), true);
     host.call("scene_save", json!({"expected_revision":"1"}), true);
+    assert_eq!(
+        host.budget("1", 1)["problems"][0]["code"],
+        "budget.profile_missing"
+    );
     let strict = host.call(PLAY, json!({"expected_revision":"1","replay":"1"}), false);
     assert_eq!(strict["code"], "journey_content");
     let bad = host.call(
@@ -229,5 +305,86 @@ fn real_studio_finds_the_first_blocked_tick_and_the_repaired_transaction() {
             .unwrap()
             .iter()
             .any(|a| a["tool"] == PLAY && a["actor"] == "stdio:journey-test")
+    );
+}
+
+#[test]
+fn real_studio_strip_matches_each_full_frame_and_keeps_the_failed_check_image() {
+    if std::env::var("PATINA_TEST_GPU").as_deref() != Ok("1") {
+        return;
+    }
+    let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").expect("choose vulkan or gl");
+    let exe = std::env::var_os("PATINA_STUDIO_BIN").expect("provide the Studio sibling");
+    assert!(Path::new(&exe).is_file());
+    let mut host = Host::open(true);
+    let names = ["start", "bridge", "ending", "again"];
+    let mut request = journey();
+    request["profile"] = json!(true);
+    request["journey"]["captures"] = json!(names);
+    request["journey"]["entity"] = json!("2");
+    request["journey"]["crop"] = json!([200, 100, 240, 160]);
+    let (run, strip) = host.capture(request, true);
+    assert_eq!(run["backend"], expected);
+    assert_eq!((strip.width, strip.height), (960, 160));
+    assert_eq!(run["frames"].as_array().unwrap().len(), names.len());
+    host.verify_cost(&run);
+    let plain = host.call(PLAY, journey(), true);
+    for key in [
+        "input_digest",
+        "content_digest",
+        "prefix_digest",
+        "state_digest",
+        "checkpoints",
+    ] {
+        assert_eq!(plain[key], run[key], "{key}");
+    }
+    for (index, name) in names.iter().enumerate() {
+        let frame = &run["frames"][index];
+        let check = &run["checkpoints"][index];
+        assert_eq!(frame["checkpoint"], *name);
+        assert_eq!(frame["play_revision"], run["revision"]);
+        assert_eq!(frame["player"]["id"], "3");
+        assert_eq!(frame["entities"][0]["id"], "2");
+        for field in ["step", "tick", "script_tick", "state_digest"] {
+            assert_eq!(frame[field], check[field], "{field}");
+        }
+        let mut separate = journey();
+        separate["journey"]["captures"] = json!([name]);
+        separate["through_step"] = check["step"].clone();
+        let (again, full) = host.capture(separate, true);
+        assert_eq!(again["backend"], expected);
+        assert_eq!(again["state_digest"], check["state_digest"]);
+        assert_eq!((full.width, full.height), (640, 360));
+        // Fixed presentation and verified crop above. Only local pixel slices
+        // use host indices, and all four strips fit within one 960-pixel row.
+        for (out, src) in strip
+            .rgba8
+            .chunks_exact(960 * 4)
+            .zip(full.rgba8.chunks_exact(640 * 4).skip(100))
+        {
+            assert_eq!(
+                &out[index * 240 * 4..(index + 1) * 240 * 4],
+                &src[200 * 4..440 * 4],
+                "{name}"
+            );
+        }
+    }
+    host.call("transaction_apply", obstruction(false), true);
+    host.call("scene_save", json!({"expected_revision":"1"}), true);
+    let (bad, blocked) = host.capture(
+        json!({"expected_revision":"1","replay":run["run_id"],"compare":true,"profile":true}),
+        false,
+    );
+    assert_eq!(bad["failed_checkpoint"], "bridge");
+    assert_eq!(bad["frames"][1]["play_revision"], "1");
+    assert_eq!(
+        bad["frames"][1]["state_digest"],
+        bad["checkpoints"][1]["state_digest"]
+    );
+    assert!(strip.rgba8 != blocked.rgba8);
+    assert!(bad.get("cost").is_none());
+    assert_eq!(
+        host.budget("1", 1)["problems"][0]["code"],
+        "budget.profile_missing"
     );
 }
