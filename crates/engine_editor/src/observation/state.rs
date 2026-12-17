@@ -1,7 +1,11 @@
 //! Match the game renderer's logical positions and projected anchors. Keep
 //! authoring diagnostics separate from the runtime errors of a Play fork.
 use super::{Checkpoint, failed};
-use crate::{GridProjection, StudioState, state::extract_xy, viewport_gpu::game_frame_center};
+use crate::{
+    GridProjection, StudioState,
+    state::{SCRIPT_DAMAGE_REPORTS, SCRIPT_NOT_PLAYED_REPORTS, extract_xy},
+    viewport_gpu::game_frame_center,
+};
 use engine_core::Transform;
 use engine_debug::replay::{ReplayGame, canonical_digest};
 use engine_mcp::embed::{GAME_FRAME_SIZE, GameFrameRequest};
@@ -100,6 +104,27 @@ impl View<'_> {
             "enabled":enabled,"sprite_frame":frame
         }))
     }
+}
+
+/// Count omissions within the runtime's bounded report queues. Damage
+/// reports include successful hits too. Once a queue fills, a snapshot cannot
+/// tell whether older items were discarded. Reload starts with fresh queues.
+fn error_history(studio: &StudioState) -> Result<Value, Value> {
+    let Some(play) = &studio.pie else {
+        return Ok(json!({"scope":"current_validation"}));
+    };
+    let ring = |retained: usize, limit: usize| -> Result<Value, Value> {
+        let retained = u32::try_from(retained).map_err(failed)?;
+        let limit = u32::try_from(limit).map_err(failed)?;
+        Ok(json!({
+            "limit":limit, "retained":retained, "older_may_be_lost":retained >= limit
+        }))
+    };
+    Ok(json!({
+        "scope":"retained_reports_since_start_or_load",
+        "script_not_played":ring(play.script_not_played.len(), SCRIPT_NOT_PLAYED_REPORTS)?,
+        "script_damage":ring(play.script_damage.len(), SCRIPT_DAMAGE_REPORTS)?
+    }))
 }
 
 fn errors(studio: &StudioState) -> Result<(Vec<Value>, u64), Value> {
@@ -240,7 +265,8 @@ pub(super) fn snapshot(
             "shake":shake.to_array(),"zoom":2,"size":GAME_FRAME_SIZE},
         "crop":request.crop, "rect":[left,0,w,h],
         "player":player,"entities":entities,"omitted_entities":omitted.to_string(),
-        "errors":errors,"omitted_errors":omitted_errors.to_string()
+        "errors":errors,"omitted_errors":omitted_errors.to_string(),
+        "error_history":error_history(studio)?
     }))
 }
 
@@ -290,6 +316,7 @@ mod tests {
         let page = inspect(&studio, None);
         assert_eq!(page["entities"].as_array().unwrap().len(), MAX_ENTITIES);
         assert_eq!(page["omitted_entities"], "3");
+        assert_eq!(page["error_history"]["scope"], "current_validation");
         let single = inspect(&studio, Some(last));
         assert_eq!(single["entities"][0]["id"], last.to_string());
         assert_eq!(single["omitted_entities"], "34");
@@ -339,15 +366,35 @@ end
         assert_eq!(frame["errors"][0]["script_tick"], "1");
         assert_eq!(frame["tick"], "1");
         assert_eq!(frame["script_tick"], "2");
-        for _ in 0..12 {
+        assert_eq!(
+            frame["error_history"]["script_not_played"]["older_may_be_lost"],
+            false
+        );
+        // 71 real haptic cues overflow the 64-report ring. The eight newest
+        // are visible, 56 retained ones omitted, and earlier cues unknown.
+        for _ in 0..70 {
             studio.interact_with_entity_in_play(bell);
         }
         let frame = inspect(&studio, None);
-        let total = studio.pie.as_ref().unwrap().script_not_played.len();
         assert_eq!(frame["errors"].as_array().unwrap().len(), MAX_ERRORS);
+        assert_eq!(frame["errors"][0]["script_tick"], "72");
+        assert_eq!(frame["errors"][7]["script_tick"], "65");
+        assert_eq!(frame["omitted_errors"], "56");
         assert_eq!(
-            frame["omitted_errors"],
-            u64::try_from(total - MAX_ERRORS).unwrap().to_string()
+            frame["error_history"],
+            json!({
+                "scope":"retained_reports_since_start_or_load",
+                "script_not_played":{"limit":64,"retained":64,"older_may_be_lost":true},
+                "script_damage":{"limit":64,"retained":0,"older_may_be_lost":false}
+            })
+        );
+        studio.stop_play();
+        studio.start_play().unwrap();
+        let restarted = inspect(&studio, None);
+        assert_eq!(restarted["omitted_errors"], "0");
+        assert_eq!(
+            restarted["error_history"]["script_not_played"]["older_may_be_lost"],
+            false
         );
     }
 }
