@@ -4,6 +4,8 @@
 #[cfg(all(feature = "animator", feature = "sprite-import"))]
 pub mod animator;
 mod bundle;
+pub mod diamond;
+pub use diamond::{DiamondDepth, pick_entity_at, pick_entity_at_time};
 mod drafts;
 pub use drafts::{SpriteDraft, SpriteDrafts};
 pub mod export;
@@ -511,6 +513,14 @@ pub fn still_frame(
     root: &Path,
     reference: &engine_scene::sprite_source::SpriteSource,
 ) -> Result<StillFrame, String> {
+    frame_at(root, reference, 0)
+}
+
+fn frame_at(
+    root: &Path,
+    reference: &engine_scene::sprite_source::SpriteSource,
+    elapsed_ms: u64,
+) -> Result<StillFrame, String> {
     let data = SpriteDocument::open(root, &reference.source)?.preview()?;
     let clip = data
         .clips
@@ -525,7 +535,7 @@ pub fn still_frame(
     let index = data
         .playback(clip)
         .ok_or("invalid animation sequence")?
-        .at(0);
+        .at(elapsed_ms);
     let frame = &data.frames[index];
     let page = frame["page"]
         .as_u64()
@@ -544,10 +554,28 @@ pub fn still_frame(
     let (width, height) = (w, h);
     let to = |v: u32| usize::try_from(v).map_err(|e| e.to_string());
     let (x, y, w, h, stride) = (to(x)?, to(y)?, to(w)?, to(h)?, to(page.width)?);
-    let mut rgba8 = Vec::with_capacity(w * h * 4);
-    for row in y..y + h {
-        let start = (row * stride + x) * 4;
-        rgba8.extend_from_slice(&page.rgba8[start..start + w * 4]);
+    let bytes = w
+        .checked_mul(4)
+        .ok_or("frame row exceeds addressable memory")?;
+    let len = h
+        .checked_mul(bytes)
+        .ok_or("frame exceeds addressable memory")?;
+    if len > page.rgba8.len() {
+        return Err("frame exceeds page storage".into());
+    }
+    let mut rgba8 = Vec::with_capacity(len);
+    for row in y..y.checked_add(h).ok_or("frame row overflow")? {
+        let start = row
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(x))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or("frame offset overflow")?;
+        let end = start.checked_add(bytes).ok_or("frame end overflow")?;
+        rgba8.extend_from_slice(
+            page.rgba8
+                .get(start..end)
+                .ok_or("frame row exceeds page storage")?,
+        );
     }
     let vector =
         |key: &str| serde_json::from_value::<[f32; 2]>(frame[key].clone()).unwrap_or_default();
