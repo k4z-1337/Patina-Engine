@@ -1,7 +1,33 @@
 //! The game projects the world for drawing. Actors, commands and physics stay in logical pixels.
 use super::{GAME_VIEW_PX, GridProjection, SceneEntityId, StudioState, extract_xy};
 use engine_scene::starter;
-use glam::Vec2;
+use glam::{IVec2, Vec2};
+
+/// One editable cell grid in logical world coordinates. A collision layer
+/// can have a different origin and resolution from the visual tile layers.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerGrid {
+    pub(crate) origin: IVec2,
+    pub(crate) cell_px: u32,
+}
+
+impl LayerGrid {
+    pub(crate) fn size(self) -> f32 {
+        // Convert pixel geometry only when addressing the f32 world.
+        glam::UVec2::splat(self.cell_px).as_vec2().x
+    }
+
+    pub(crate) fn min(self, cell: IVec2) -> Vec2 {
+        // Even i32::MIN * u32::MAX + i32::MIN fits in i64.
+        (cell.as_i64vec2() * i64::from(self.cell_px) + self.origin.as_i64vec2()).as_vec2()
+    }
+
+    pub(crate) fn cell(self, position: Vec2) -> IVec2 {
+        ((position - self.origin.as_vec2()) / self.size())
+            .floor()
+            .as_ivec2()
+    }
+}
 
 pub(super) fn camera_target(
     projection: GridProjection,
@@ -82,19 +108,23 @@ impl StudioState {
 
     /// The keyboard cursor and pointer address the same cell, including layer offsets.
     pub(crate) fn cursor_cell_center(&self) -> Vec2 {
-        self.paint_grid_origin()
-            + (self.cursor_tile.as_vec2() + Vec2::splat(0.5)) * self.doc.tile_size.max(1) as f32
+        let grid = self.grid_for(&self.active_layer);
+        grid.min(self.cursor_tile) + Vec2::splat(grid.size() * 0.5)
     }
 
-    /// Logical offset of the current paint grid, which may be an imported layer.
-    pub(crate) fn paint_grid_origin(&self) -> Vec2 {
-        if self.game_projection() == GridProjection::Isometric2to1 {
-            self.doc
-                .layer(&self.active_layer)
-                .map_or(Vec2::ZERO, |l| glam::IVec2::from(l.px_offset).as_vec2())
-        } else {
-            Vec2::ZERO
+    pub(crate) fn grid_for(&self, name: &str) -> LayerGrid {
+        let mut grid = LayerGrid {
+            origin: IVec2::ZERO,
+            cell_px: self.doc.tile_size.max(1),
+        };
+        let projection = self.game_projection();
+        if let Some(layer) = self.doc.layer(name) {
+            if projection == GridProjection::Isometric2to1 {
+                grid.origin = IVec2::from(layer.px_offset);
+            }
+            grid.cell_px = starter::layer_cell_size(projection, layer, grid.cell_px).max(1);
         }
+        grid
     }
 }
 

@@ -223,7 +223,7 @@ pub enum StudioModal {
 }
 
 mod camera;
-mod game_projection;
+pub(crate) mod game_projection;
 use camera::MapView;
 pub use engine_scene::viewport::GridProjection;
 
@@ -2230,8 +2230,9 @@ impl StudioState {
             return;
         };
         self.cursor_tile = cell;
-        let ts = self.doc.tile_size.max(1) as f32;
-        let logical = self.paint_grid_origin() + self.cursor_tile.as_vec2() * ts;
+        let grid = self.grid_for(&self.active_layer);
+        let ts = grid.size();
+        let logical = grid.min(self.cursor_tile);
         let view_pos = self.view.camera.logical_to_view(logical, ts);
         let diff = view_pos - self.view.camera.center_world;
         if diff.x.abs() > ts * 8.0 || diff.y.abs() > ts * 4.5 {
@@ -2241,8 +2242,7 @@ impl StudioState {
 
     /// Applies the active map tool (`Brush`, `Eraser`, `Fill`, or `Place` prefab) at `self.cursor_tile` via keyboard.
     pub fn apply_keyboard_map_action(&mut self) -> Result<(), SceneSdkError> {
-        let ts = self.doc.tile_size.max(1) as f32;
-        let world_pos = self.paint_grid_origin() + self.cursor_tile.as_vec2() * ts;
+        let world_pos = self.grid_for(&self.active_layer).min(self.cursor_tile);
         match self.active_tool {
             StudioTool::Brush => self.paint_tile_at(self.cursor_tile, None),
             StudioTool::Eraser => self.erase_tile_at(self.cursor_tile, None),
@@ -3096,10 +3096,7 @@ impl StudioState {
 
     /// Converts world-space coordinates to tile grid coordinates `(tx, ty)`.
     pub fn world_to_tile(&self, world_pos: Vec2) -> IVec2 {
-        let ts = self.doc.tile_size.max(1) as f32;
-        ((world_pos - self.paint_grid_origin()) / ts)
-            .floor()
-            .as_ivec2()
+        self.grid_for(&self.active_layer).cell(world_pos)
     }
 
     /// Snaps `world_pos` to the center/top-left grid alignment when `self.snap_to_grid` is enabled.
@@ -3107,9 +3104,9 @@ impl StudioState {
         if !self.snap_to_grid {
             return Vec2::new(world_pos.x.round(), world_pos.y.round());
         }
-        let ts = self.doc.tile_size.max(1) as f32;
-        let origin = self.paint_grid_origin();
-        origin + ((world_pos - origin) / ts).floor() * ts
+        let grid = self.grid_for(&self.active_layer);
+        let origin = grid.origin.as_vec2();
+        origin + ((world_pos - origin) / grid.size()).floor() * grid.size()
     }
 
     /// The project-relative folder of the open map's file (`""` at the project root), which its
