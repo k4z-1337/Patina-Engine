@@ -1,6 +1,8 @@
 """Check the map edits consumed by build_scenes.py before rendering Firefly Crossing."""
+import json
 import unittest
 from itertools import product
+from pathlib import Path
 
 if __package__:
     from . import crossing
@@ -23,14 +25,19 @@ class CrossingTests(unittest.TestCase):
     def setUp(self):
         edits = crossing.crossing_edits(
             lambda layer, x, y, tile: {"op": "tile.paint", "cell": (x, y), "layer": layer, "tile": tile},
-            lambda x, y, name, prefab: {"op": "entity.spawn", "position": [x, y], "prefab": prefab})
-        layers = {"Ground": {}, "Collision": {}}
+            lambda x, y, name, prefab: {"op": "entity.spawn", "position": [x, y],
+                                         "name": name, "prefab": prefab})
+        self.layers = {"Ground": {}, "Decor": {}, "Collision": {}}
+        self.properties, self.spawns = {}, []
         self.props = set()
         players = []
         for edit in edits:
-            if edit["op"] == "tile.paint" and edit["layer"] in layers:
-                layers[edit["layer"]][tuple(edit["cell"])] = edit["tile"]
+            if edit["op"] == "scene.property.set":
+                self.properties[edit["field"]] = edit["value"]
+            elif edit["op"] == "tile.paint":
+                self.layers[edit["layer"]][tuple(edit["cell"])] = edit["tile"]
             elif edit["op"] == "entity.spawn":
+                self.spawns.append(edit)
                 cell = tuple(int(v // crossing.TILE) for v in edit["position"])
                 prefab, components = edit.get("prefab", ""), edit.get("components", {})
                 if prefab == "player.spawn" or "sample.player_spawn" in components:
@@ -38,11 +45,57 @@ class CrossingTests(unittest.TestCase):
                 if prefab.startswith("prop.") or "sample.prop" in components:
                     if components.get("sample.prop", {}).get("solid", True):
                         self.props.add(cell)
+            else:
+                self.fail(f"Unverified scene edit {edit['op']}")
         self.assertTrue(players, "The route needs a player spawn")
         self.start = players[0]
-        self.ground = layers["Ground"]
-        self.walls = {cell for cell, value in layers["Collision"].items() if value not in (0, 2)}
+        self.ground = self.layers["Ground"]
+        self.walls = {cell for cell, value in self.layers["Collision"].items() if value not in (0, 2)}
         self.inside = set(product(range(1 - crossing.BOUNDARY, crossing.BOUNDARY), repeat=2))
+
+    def test_editable_template_matches_public_scene_edits(self):
+        root = Path(__file__).resolve().parents[1] / "distribution/templates/FireflyCrossing"
+        project = json.loads((root / "patina.project.json").read_bytes())
+        self.assertEqual(project["name"], "Firefly Crossing")
+        self.assertEqual(project["format_version"], 1)
+        self.assertEqual(project["default_scene"], "scenes/main.scene.json")
+        self.assertIs(project["include_sample_assets"], False)
+        scene = json.loads((root / project["default_scene"]).read_bytes())
+        self.assertEqual((scene["schema_version"], scene["tile_size"]), (3, crossing.TILE))
+        self.assertEqual(scene["properties"], self.properties)
+        self.assertEqual(scene["properties"]["game_projection"], "isometric_2_to_1")
+
+        # Decode the saved sparse chunks, including cells on the negative side of the origin.
+        self.assertEqual([layer["name"] for layer in scene["tile_layers"]], list(self.layers))
+        for layer in scene["tile_layers"]:
+            if layer["name"] == "Collision":
+                self.assertEqual(layer["kind"], "int_grid")
+            else:
+                self.assertTrue(layer.get("visible", True))
+            self.assertEqual(layer.get("px_offset", [0, 0]), [0, 0])
+            cells = {}
+            for key, values in layer["chunks"].items():
+                cx, cy = map(int, key.split(","))
+                self.assertEqual(len(values), 16 * 16)
+                for i, tile in enumerate(values):
+                    if tile:
+                        cells[16 * cx + i % 16, 16 * cy + i // 16] = tile
+            self.assertEqual(cells, self.layers[layer["name"]], layer["name"])
+
+        self.assertEqual(scene["next_entity_id"], len(self.spawns) + 1)
+        self.assertEqual(len(scene["entities"]), len(self.spawns))
+        for number, edit in enumerate(self.spawns, 1):
+            actor = scene["entities"][str(number)]
+            self.assertEqual((actor["id"], actor["prefab"]), (number, edit.get("prefab")))
+            self.assertEqual(actor["components"], {
+                "engine.name": {"value": edit["name"]},
+                "engine.transform": {"xy": edit["position"]},
+                **edit.get("components", {}),
+            })
+        # In diamond view the player's feet and initial camera share the cell centre.
+        player = next(e for e in scene["entities"].values() if e["prefab"] == "player.spawn")
+        xy = player["components"]["engine.transform"]["xy"]
+        self.assertEqual(tuple(v + scene["tile_size"] / 2 for v in xy), (16, 16))
 
     def test_closed_perimeter_and_bridge_to_the_far_bank(self):
         edge = crossing.BOUNDARY
