@@ -1,4 +1,4 @@
-use crate::{Permissions, embed::LentFiles, project::Host, schema::Access};
+use crate::{Permissions, embed::Lender, project::Host, schema::Access};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
@@ -48,12 +48,12 @@ impl Server {
     }
     /// Answers one request from this client, calling `session` as this client: its name and
     /// grant are applied first.
-    /// `files` is the project of a program lending its map, for a file action ([`crate::embed`]).
+    /// `lender` is the map's host for requests answered between lends ([`crate::embed`]).
     fn dispatch(
         &mut self,
         session: &mut Host,
         request: Value,
-        files: Option<&mut dyn LentFiles>,
+        lender: Option<&mut dyn Lender>,
     ) -> Option<Value> {
         session.set_grant(self.grant);
         if let Some(client) = &self.client {
@@ -155,12 +155,12 @@ impl Server {
                 let result = session
                     .session_mut()
                     .map_or(Ok(()), |s| s.check_binding())
-                    .and_then(|()| session.call_with(name, access, args, files));
+                    .and_then(|()| session.call_with(name, access, args, lender));
                 let (is_error, mut data) = match result {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
-                let image = if name == "animator_sample" && !is_error {
+                let image = if matches!(name, "animator_sample" | "game_frame") && !is_error {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
                     None
@@ -181,15 +181,15 @@ pub(crate) fn respond(server: &mut Server, session: &mut Host, frame: &[u8]) -> 
     respond_with(server, session, frame, None)
 }
 
-/// [`respond`], with the project of the program lending the map for a file action.
+/// [`respond`], with the map's host for requests answered between lends.
 pub(crate) fn respond_with(
     server: &mut Server,
     session: &mut Host,
     frame: &[u8],
-    files: Option<&mut dyn LentFiles>,
+    lender: Option<&mut dyn Lender>,
 ) -> Option<Value> {
     match serde_json::from_slice(frame) {
-        Ok(request) => server.dispatch(session, request, files),
+        Ok(request) => server.dispatch(session, request, lender),
         Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
     }
 }

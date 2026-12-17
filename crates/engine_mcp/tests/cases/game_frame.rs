@@ -1,0 +1,203 @@
+//! A read-only stdio agent captures Studio's shared map, including unsaved
+//! changes. The reference is an independent readback of the same GPU texture.
+use super::{
+    Client, command,
+    meadowbrook::{meadowbrook_copy, open},
+    studio_hosts::{MAIN, pump_while},
+};
+use base64::Engine;
+use engine_debug::RgbaImage;
+use engine_editor::{
+    StudioState,
+    viewport_gpu::{StudioAtlasData, WgpuViewportRenderer},
+};
+use engine_render::{GpuContext, read_texture_rgba8};
+use engine_session::SESSION_DIR_ENV;
+use serde_json::{Value, json};
+use std::{fs, sync::Arc, thread, time::Duration};
+
+#[test]
+fn standalone_discovers_the_read_and_explains_why_it_needs_studio() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), false);
+    let listed = c.rpc("tools/list", json!({}));
+    let tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "game_frame")
+        .unwrap();
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    let docs = c.call("docs_search", json!({"query":"game frame"}), true);
+    assert!(docs["matches"].as_array().unwrap().iter().any(|hit| {
+        hit["tool"] == "game_frame"
+            && hit["details"]
+                .as_str()
+                .is_some_and(|s| s.contains("640x360") && s.contains("game_frame_unavailable"))
+    }));
+    let before = c.call("history_list", json!({}), true);
+    let refused = c.call("game_frame", json!({}), false);
+    assert_eq!(refused["code"], "game_frame_unavailable");
+    assert_eq!(refused["path"], "game_frame");
+    assert_eq!(refused["got"], "standalone");
+    assert!(refused["expected"].as_str().unwrap().contains("Studio"));
+    assert!(refused["hint"].as_str().unwrap().contains("debug_session"));
+    let invalid = c.call("game_frame", json!({"scale":2}), false);
+    assert_eq!(invalid["code"], "invalid_arguments");
+    assert_eq!(invalid["path"], "arguments");
+    assert_eq!(c.call("history_list", json!({}), true), before);
+}
+
+fn direct(studio: &StudioState, renderer: &mut WgpuViewportRenderer, gpu: &GpuContext) -> Vec<u8> {
+    let texture = renderer.render_game_frame_to_texture(&gpu.device, &gpu.queue, studio, 640, 360);
+    read_texture_rgba8(gpu, &texture).unwrap()
+}
+
+pub(super) fn capture(
+    c: &mut Client,
+    studio: &mut StudioState,
+    renderer: &mut WgpuViewportRenderer,
+    gpu: &GpuContext,
+    revision: u64,
+    reference: &[u8],
+) {
+    let reply = thread::scope(|s| {
+        let request = s.spawn(|| c.rpc("tools/call", json!({"name":"game_frame","arguments":{}})));
+        while !request.is_finished() {
+            studio.pump_shared_session_with_renderer(renderer, &gpu.device, &gpu.queue);
+            thread::sleep(Duration::from_millis(1));
+        }
+        request.join().unwrap()
+    });
+    let result = &reply["result"];
+    let data = &result["structuredContent"];
+    assert_eq!(result["isError"], false, "{data}");
+    let info = gpu.adapter.get_info();
+    assert_eq!(
+        *data,
+        json!({
+            "revision":revision.to_string(),"width":640,"height":360,
+            "backend":info.backend.to_str(),"adapter":info.name
+        })
+    );
+    let content = result["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(content[0]["text"].as_str().unwrap()).unwrap(),
+        *data
+    );
+    let image = &content[1];
+    assert_eq!(image["type"], "image");
+    assert_eq!(image["mimeType"], "image/png");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(image["data"].as_str().unwrap())
+        .unwrap();
+    eprintln!(
+        "{} on {}: {} PNG bytes, {} response bytes",
+        info.backend.to_str(),
+        info.name,
+        png.len(),
+        serde_json::to_vec(&reply).unwrap().len()
+    );
+    assert!(u64::try_from(png.len()).unwrap() <= engine_mcp::embed::MAX_GAME_FRAME_PNG_BYTES);
+    let got = RgbaImage::decode_png(&png).unwrap();
+    assert_eq!((got.width, got.height), (640, 360));
+    assert!(
+        got.rgba8 == reference,
+        "decoded game frame differs from the direct readback"
+    );
+    assert!(
+        png == RgbaImage::from_raw(640, 360, reference.to_vec())
+            .unwrap()
+            .encode_png()
+            .unwrap(),
+        "PNG differs from the independently encoded game frame"
+    );
+}
+
+#[test]
+fn attached_reader_gets_studios_actual_edit_play_and_parked_frames() {
+    let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let Ok(gpu) = GpuContext::new_headless_blocking(&Default::default()) else {
+        assert!(
+            expected.is_none(),
+            "required adapter unavailable: {expected:?}"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    };
+    let info = gpu.adapter.get_info();
+    if let Some(backend) = expected {
+        assert_eq!(info.backend.to_str(), backend);
+    }
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    const NORTH: &str = "scenes/north.scene.json";
+    let project = meadowbrook_copy();
+    let root = project.path().canonicalize().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().join("s");
+    let saved = fs::read(root.join(MAIN)).unwrap();
+    fs::copy(root.join(MAIN), root.join(NORTH)).unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&root).unwrap();
+    studio.open_project_file(NORTH);
+    studio.open_project_file(MAIN);
+    studio.set_host_gpu(info.backend.to_str(), &info.name);
+    studio.start_sharing(Some(&dir), Arc::new(|| {})).unwrap();
+    let mut cmd = command(&root, MAIN, false);
+    cmd.env(SESSION_DIR_ENV, &dir);
+    let mut c = pump_while(&mut studio, || Client::launch(cmd));
+    let session = pump_while(&mut studio, || c.call("session_info", json!({}), true));
+    assert_eq!(session["permission"], "read");
+    assert_eq!(session["execute"], false);
+    assert_eq!(session["hosted_by"], "studio");
+    // GPU metadata alone cannot serve a capture in a pump without a renderer.
+    let refused = pump_while(&mut studio, || c.call("game_frame", json!({}), false));
+    assert_eq!(refused["code"], "game_frame_unavailable");
+    let original = direct(&studio, &mut renderer, &gpu);
+    let center = studio.clamped_game_camera_center();
+    studio
+        .move_entity_to(
+            engine_scene::SceneEntityId(2),
+            center + glam::Vec2::new(64., -32.),
+            None,
+        )
+        .unwrap();
+    let revision = studio.undo.revision();
+    assert_ne!(revision.to_string(), session["revision"]);
+    let edit = direct(&studio, &mut renderer, &gpu);
+    assert!(edit != original, "the unsaved edit must be visible");
+    let before = pump_while(&mut studio, || c.call("history_list", json!({}), true));
+    capture(&mut c, &mut studio, &mut renderer, &gpu, revision, &edit);
+
+    studio.start_play().unwrap();
+    studio
+        .set_camera_center(center + glam::Vec2::new(40., 20.))
+        .unwrap();
+    let play = direct(&studio, &mut renderer, &gpu);
+    assert!(play != edit, "Play must use a different camera");
+    capture(&mut c, &mut studio, &mut renderer, &gpu, revision, &play);
+    studio.stop_play();
+
+    // Another map is in Play. A reader still gets the shared map's unsaved
+    // edit without changing the active tab, Play, camera, or map history.
+    studio.open_project_file(NORTH);
+    studio.start_play().unwrap();
+    let active = direct(&studio, &mut renderer, &gpu);
+    assert!(active != edit);
+    let active_revision = studio.undo.revision();
+    let camera = studio.camera_center();
+    capture(&mut c, &mut studio, &mut renderer, &gpu, revision, &edit);
+    assert!(studio.scene_path.ends_with(NORTH));
+    assert!(studio.pie.is_some());
+    assert_eq!(studio.camera_center(), camera);
+    assert_eq!(studio.undo.revision(), active_revision);
+    assert!(direct(&studio, &mut renderer, &gpu) == active);
+    let after = pump_while(&mut studio, || c.call("history_list", json!({}), true));
+    assert_eq!(after, before);
+    assert_eq!(fs::read(root.join(MAIN)).unwrap(), saved);
+    studio.stop_play();
+    studio.stop_sharing();
+}

@@ -254,6 +254,10 @@ jobs:
         if: matrix.backend == 'vulkan'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
 
+      - name: Compare the Studio MCP game frame with direct Vulkan readback
+        if: matrix.backend == 'vulkan'
+        run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio game_frame:: -- --test-threads=1 --show-output'
+
       - name: GPU 3D M2/M3/M4/M5/M6 Route A2 and two-frame 2D cross-build pin (--features mesh3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
 
@@ -327,6 +331,14 @@ jobs:
           EGL_PLATFORM: surfaceless
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio tile_filter -- --test-threads=1 --show-output
+
+      - name: Compare the Studio MCP game frame with direct GL readback
+        env:
+          WGPU_BACKEND: gl
+          PATINA_EXPECT_GPU_BACKEND: gl
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio game_frame:: -- --test-threads=1 --show-output'
 
   wasi-camera:
     # T-137 P1a & P2-3D M3: `engine_camera` and GPU-free `engine_mesh` (32-bit `usize` glTF

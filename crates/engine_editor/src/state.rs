@@ -1026,7 +1026,7 @@ impl MapTabState {
         }
     }
 
-    fn swap_with_active(&mut self, active: &mut StudioState) {
+    pub(crate) fn swap_with_active(&mut self, active: &mut StudioState) {
         use std::mem::swap;
         swap(&mut self.doc, &mut active.doc);
         #[cfg(not(target_family = "wasm"))]

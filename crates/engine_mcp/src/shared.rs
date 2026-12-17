@@ -553,13 +553,12 @@ impl Hub {
         self.handle_with(event, host, None)
     }
 
-    /// [`Self::handle`], with the project of the program lending the map for a file action
-    /// ([`crate::embed`]).
+    /// [`Self::handle`], with the map's host for requests answered between lends.
     pub(crate) fn handle_with(
         &mut self,
         event: Event,
         host: &mut Host,
-        files: Option<&mut dyn crate::embed::LentFiles>,
+        lender: Option<&mut dyn crate::embed::Lender>,
     ) -> bool {
         if let Some(session) = host.session_mut() {
             session.expire_lease();
@@ -658,7 +657,7 @@ impl Hub {
                         }));
                     }
                     let caller = Caller(host);
-                    protocol::respond_with(&mut client.server, caller.0, &frame, files)
+                    protocol::respond_with(&mut client.server, caller.0, &frame, lender)
                 };
                 // Studio follows a move between lends in pump_with. The headless
                 // host must also publish its new scene before returning success.

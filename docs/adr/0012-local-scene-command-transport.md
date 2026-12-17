@@ -53,6 +53,30 @@ For `transaction_apply`, first submit a preview using the current revision and t
 - **Refusals:** the track and sidecar are read with export's limits and refusals, in the loop tab's words. A loop must be positive and inside the track. A refusal writes nothing.
 - **Permission:** `read` and any `dry_run` need read permission; `set` and `undo` need `--write`.
 
+### Capture Studio's game frame
+
+Share a saved map from Studio and connect `patina-mcp --stdio` to the same
+project and scene. Check that `session_info.hosted_by` is `"studio"`. A reader
+can then send `{"name":"game_frame","arguments":{}}` to `tools/call`. The
+request takes no options. It leaves the simulation tick, selected tab, map
+revision, undo history and files unchanged.
+
+Studio draws the shared map through its game camera, including unsaved map
+edits. During Play the capture uses the live camera and world. If the shared
+map is in a background tab it uses that map's Edit view, even while another
+map is playing. Windowed and headless Studio render the 320 × 180 view at 2×
+with nearest-neighbour scaling, as for `--screenshot-game-frame`.
+
+The result's `structuredContent` and text block contain `revision` (a decimal
+string), `width` (640), `height` (360), `backend` and `adapter`. The second
+content block is an `image` with `mimeType: "image/png"` and base64 `data`.
+The PNG limit is 1 MiB before base64 encoding. An oversized image returns
+`game_frame_too_large`. A capture failure returns `game_frame_failed`.
+
+Standalone MCP and hosts without a renderer return `game_frame_unavailable`.
+For a CPU schematic in a standalone session, use `debug_session` with
+`op: "capture"` after starting the debugger with execute permission.
+
 ## Remaining work
 
 Revision counters, retries, audit and undo currently live for one host process. Opening a saved scene in a separate Studio process loads its document data. Live cross-client undo needs a shared running Studio session. Persistent event cursors, the remaining project-document commands, game-specific default registries in packaged clients, durable audit and the wider client compatibility matrix remain open. See the [roadmap](../../TODO.md).

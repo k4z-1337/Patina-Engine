@@ -376,6 +376,8 @@ fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
 
 #[path = "cases/actors.rs"]
 mod actors;
+#[path = "cases/game_frame.rs"]
+mod game_frame;
 #[path = "cases/lend.rs"]
 mod lend;
 #[path = "cases/shared_session.rs"]

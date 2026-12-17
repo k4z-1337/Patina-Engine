@@ -35,6 +35,9 @@ use std::{
 const PUMP_BUDGET: Duration = Duration::from_millis(4);
 const PUMP_MAX: u32 = 32;
 
+/// Borrowed for one pump only. Ordinary requests never render or allocate a frame.
+type FrameRenderer<'a> = dyn FnMut(&StudioState) -> Result<Vec<u8>, String> + 'a;
+
 /// The session Studio hosts while it shares.
 pub(crate) struct Sharing {
     host: EmbeddedHost,
@@ -277,6 +280,7 @@ impl StudioState {
             &mut SharedMap {
                 studio: self,
                 origin: sharing.origin,
+                render: None,
             },
             path,
             expected_revision,
@@ -448,7 +452,15 @@ impl StudioState {
     /// Studio's view up to date with what they changed. The shared map is lent wherever Studio
     /// holds it: the active map, or one in another tab. When Studio no longer holds it, sharing
     /// stops and the banner says why. `None` when Studio does not share.
+    /// Hosts with a GPU use [`Self::pump_shared_session_with_renderer`] for game frame reads.
     pub fn pump_shared_session(&mut self) -> Option<PumpReport> {
+        self.pump_with_capture(None)
+    }
+
+    pub(crate) fn pump_with_capture(
+        &mut self,
+        render: Option<&mut FrameRenderer<'_>>,
+    ) -> Option<PumpReport> {
         // A map reloaded at the same path must not be lent as the one agents were editing.
         self.end_sharing_if_map_gone();
         // Taken out for the pump, so Studio itself can be lent: its map, and its project for an
@@ -468,6 +480,7 @@ impl StudioState {
             &mut SharedMap {
                 studio: self,
                 origin,
+                render,
             },
             PUMP_BUDGET,
             PUMP_MAX,
@@ -796,12 +809,13 @@ fn lease_message(error: &Value) -> String {
 
 /// Studio, lent for one pump: the shared map wherever Studio holds it (found by its history's
 /// origin, which a rename does not change), and Studio's project for an agent's file action.
-struct SharedMap<'a> {
+struct SharedMap<'a, 'gpu> {
     studio: &'a mut StudioState,
     origin: u64,
+    render: Option<&'a mut FrameRenderer<'gpu>>,
 }
 
-impl LentFiles for SharedMap<'_> {
+impl LentFiles for SharedMap<'_, '_> {
     fn held_map(&self, path: &Path) -> Option<PathBuf> {
         let held = std::iter::once(&self.studio.scene_path)
             .chain(self.studio.parked_maps.values().map(|tab| &tab.scene_path))
@@ -997,7 +1011,53 @@ impl LentFiles for SharedMap<'_> {
     }
 }
 
-impl Lender for SharedMap<'_> {
+impl Lender for SharedMap<'_, '_> {
+    fn game_frame(&mut self) -> Result<Vec<u8>, Value> {
+        use engine_mcp::embed::game_frame_unavailable;
+        let render = self
+            .render
+            .as_mut()
+            .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
+        let mut capture = |s: &StudioState| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(s)))
+                .unwrap_or_else(|_| Err("Studio's renderer stopped during capture".to_owned()))
+                .map_err(|error| {
+                    json!({
+                        "code":"game_frame_failed", "path":"game_frame",
+                        "message":"Studio could not capture the shared map.",
+                        "expected":"a 640x360 PNG", "got":error,
+                        "hint":"Check Studio's GPU and retry the game_frame read."
+                    })
+                })
+        };
+        let studio = &mut *self.studio;
+        if studio.undo.origin() == self.origin {
+            return capture(studio);
+        }
+
+        // Lend the parked tab only for this synchronous read. Activating it
+        // normally would stop Play, refresh drafts and change the person's UI.
+        let key = studio
+            .parked_maps
+            .iter()
+            .find(|(_, tab)| tab.undo.origin() == self.origin)
+            .map(|(key, _)| key.clone())
+            .ok_or_else(|| game_frame_unavailable("shared map closed"))?;
+        let mut tab = studio
+            .parked_maps
+            .remove(&key)
+            .ok_or_else(|| game_frame_unavailable("shared map closed"))?;
+        let playing = studio.pie.take();
+        let stamp = studio.stamp_corner;
+        tab.swap_with_active(studio);
+        let frame = capture(studio);
+        tab.swap_with_active(studio);
+        studio.stamp_corner = stamp;
+        studio.pie = playing;
+        studio.parked_maps.insert(key, tab);
+        frame
+    }
+
     fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         self.studio.unsaved_animators()
     }
@@ -1041,6 +1101,39 @@ impl Lender for SharedMap<'_> {
             scene_path: &s.scene_path,
         }
     }
+}
+
+#[test]
+fn game_frame_failure_returns_the_parked_tab_and_keeps_the_current_play_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.bootstrap_and_open_sample_project(&root).unwrap();
+    let active = studio.scene_path.clone();
+    let parked = active.with_file_name("parked.scene.json");
+    studio.save_scene_to(&parked).unwrap();
+    let origin = studio.undo.origin();
+    studio.open_project_file("scenes/meadowbrook.scene.json");
+    studio.start_play().unwrap();
+    let active_origin = studio.undo.origin();
+    assert_ne!(active_origin, origin);
+    let mut fail_capture = |held: &StudioState| {
+        assert!(held.pie.is_none());
+        assert_eq!(held.scene_path, parked);
+        Err("GPU readback failed".into())
+    };
+    let mut lender = SharedMap {
+        studio: &mut studio,
+        origin,
+        render: Some(&mut fail_capture),
+    };
+    let error = lender.game_frame().unwrap_err();
+    assert_eq!(error["code"], "game_frame_failed");
+    assert_eq!(error["got"], "GPU readback failed");
+    assert_eq!(lender.lend().scene_path, parked);
+    assert_eq!(studio.scene_path, active);
+    assert_eq!(studio.undo.origin(), active_origin);
+    assert!(studio.pie.is_some());
 }
 
 #[cfg(test)]

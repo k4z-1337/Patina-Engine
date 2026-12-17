@@ -257,6 +257,7 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
         json!({"op":"component.set", "entity":"1",
         "component":"engine.tile_surface_filter", "field":field, "value":value})
     };
+    let mut offset_frame = None;
     for (row, id) in [(0, 5), (1, 0), (2, -1), (3, 0)] {
         apply(json!([
             set("target", json!("painted_map")),
@@ -294,6 +295,10 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
                 );
             }
         }
+        if row == 2 {
+            let [edit, _] = dyed;
+            offset_frame = Some(edit);
+        }
     }
     // A hidden filter owner leaves the painted map itself intact.
     apply(
@@ -306,4 +311,100 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
         assert!(changes.len() > 700, "the Aseprite tilemap was visible");
         assert!(changes.iter().all(|&i| cell_at(i).is_none()));
     }
+
+    // Hand the saved map to Studio. An attached agent should see the exact logical
+    // pixels checked above, including an unsaved selection and its undo.
+    drop(c);
+    let edits = json!([
+        {"op":"component.set","entity":"1","component":"engine.visibility","field":"visible","value":true},
+        set("layer", json!(LAYERS[2])),
+        set("tile_id", json!(-1))
+    ]);
+    attached_selection(
+        root,
+        MAP,
+        renderer.as_mut().unwrap(),
+        edits,
+        &hidden[0],
+        &offset_frame.unwrap(),
+    );
+}
+
+fn attached_selection(
+    root: &std::path::Path,
+    map: &str,
+    (gpu, renderer): &mut (
+        engine_render::GpuContext,
+        engine_editor::viewport_gpu::WgpuViewportRenderer,
+    ),
+    edits: Value,
+    hidden: &[u8],
+    selected: &[u8],
+) {
+    use super::studio_hosts::pump_while;
+    use engine_session::SESSION_DIR_ENV;
+    use std::{fs, sync::Arc};
+
+    let saved = fs::read(root.join(map)).unwrap();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    studio.open_scene_from(&root.join(map)).unwrap();
+    let info = gpu.adapter.get_info();
+    studio.set_host_gpu(info.backend.to_str(), &info.name);
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().join("s");
+    studio.start_sharing(Some(&dir), Arc::new(|| {})).unwrap();
+    let mut cmd = super::command(root, map, true);
+    cmd.env(SESSION_DIR_ENV, &dir);
+    let mut c = pump_while(&mut studio, || super::Client::launch(cmd));
+    // A CPU oracle for the 2x game frame, independent of Studio's upscale pass.
+    let double = |pixels: &[u8]| {
+        assert_eq!(pixels.len(), W * 180 * 4);
+        let mut result = Vec::with_capacity(640 * 360 * 4);
+        for row in pixels.as_chunks::<{ W * 4 }>().0 {
+            for _ in 0..2 {
+                for pixel in row.as_chunks::<4>().0 {
+                    result.extend_from_slice(pixel);
+                    result.extend_from_slice(pixel);
+                }
+            }
+        }
+        result
+    };
+    let (before, after) = (double(hidden), double(selected));
+    assert!(before != after);
+    let start = studio.undo.revision();
+    for dry_run in [true, false] {
+        pump_while(&mut studio, || {
+            c.call(
+                "transaction_apply",
+                json!({"expected_revision":start.to_string(), "label":"Select imported tiles",
+                   "dry_run":dry_run,"edits":edits}),
+                true,
+            )
+        });
+        let revision = studio.undo.revision();
+        assert_eq!(revision == start, dry_run);
+        super::game_frame::capture(
+            &mut c,
+            &mut studio,
+            renderer,
+            gpu,
+            revision,
+            if dry_run { &before } else { &after },
+        );
+    }
+    let changed = studio.undo.revision();
+    pump_while(&mut studio, || {
+        c.call(
+            "undo",
+            json!({"expected_revision":changed.to_string()}),
+            true,
+        )
+    });
+    let revision = studio.undo.revision();
+    assert!(revision > changed);
+    super::game_frame::capture(&mut c, &mut studio, renderer, gpu, revision, &before);
+    studio.stop_sharing();
+    assert_eq!(fs::read(root.join(map)).unwrap(), saved);
 }

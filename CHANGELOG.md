@@ -22,6 +22,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Rendering
 
+- A read-only MCP client attached to Studio can call `game_frame` with `{}` for a 640 × 360 PNG and its revision, backend and adapter. Native Studio hosts can use `StudioState::pump_shared_session_with_renderer` with the active renderer, device and queue. Other hosts can implement `Lender::game_frame` and register the GPU with `EmbeddedHost::set_host_gpu`. Existing lenders and standalone sessions return `game_frame_unavailable` without a renderer.
+
 - A surface material can target one painted layer with its own tileset. In Rust, give `TileSurfaceFilter` literals `target: TileFilterTarget::Entity` to keep the previous behaviour, or use `..Default::default()`. `TileFilterTarget::PaintedMap` selects zero-based image cells. `OwnTileset` gains `cells: u64`. Prefer `project_checks::tile_filter_problems_with_tilesets` over the deprecated entity-only `export::unbound_tile_filter`.
 - New maps and prefabs use schema 2. The reviewed [project upgrade](docs/project-upgrades.md) records `target: "entity"` on existing filters, including overrides. Ordinary saves keep earlier schemas. Handle `SceneSdkError::UpgradeRequired` and `SceneSdkError::MapSaveTooLarge` in exhaustive matches. Use `to_json_for_save` when replacing an existing map or prefab through a custom host. `KnownMapFiles::save_with_limit` applies a host’s byte limit to the actual destination text.
 
