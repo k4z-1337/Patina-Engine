@@ -196,3 +196,22 @@ impl Manifest {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_dimensions_fail_before_allocating_and_respect_both_caps() {
+        assert_eq!(grid(1, 512, 512).unwrap(), (512, 512, 1));
+        assert_eq!(grid(2, 1024, 125).unwrap(), (1024, 252, 1));
+        for (n, w, h) in [
+            (1, 513, 512),
+            (1, 1025, 1),
+            (2, u32::MAX, 1),
+            (32, 1, u32::MAX),
+        ] {
+            assert_eq!(grid(n, w, h).unwrap_err()["code"], "art_sheet_too_large");
+        }
+    }
+}
