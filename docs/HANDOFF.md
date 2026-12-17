@@ -10763,3 +10763,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-palette-row-effects`
+
+The regression test first failed to import `PaletteRowEffect` on `fbcc388` (E0432). Its `apply` method rewrites one current row on the CPU. Desaturation targets rounded Rec. 601 luma `(19595 R + 38470 G + 7471 B) / 65536` on raw sRGB bytes. Flash blends toward an RGB color. Silhouette is full flash. Both luma and blends round ties up. Alpha stays intact, even at zero. Missing rows, malformed strips and amounts outside the finite 0 to 1 range return errors before any writes.
+
+Render and assets passed (264 tests, 65 ignored by default). Formatting and strict native and Wasm Clippy passed on Rust 1.98.1 and 1.100.1. The ignored palette readback passed on Mesa Vulkan and GL. A temporary Chromium fixture verified WebGPU and WebGL2 selection and the colors of all six rows, including transparent slots, plus Wasm checks on either side of half strength. Software adapters only.
+
+README updated for Rust callers. Claude should reconcile the remaining-work note in `palette.rs` at merge. Per-instance shader parameters remain open for follow-up. No shader, instance layout, format or authoring changes.

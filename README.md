@@ -30,6 +30,8 @@ Studio and standalone MCP sessions keep a separate projection history for each o
 
 **Unset** in the prefab tab and MCP `prefab_edit` with `op: "unset_field"` remove one stored field. This can repair a save blocked by an unknown field without removing its component. Undo restores the value. Prefab saves also check for changes to the file's exact bytes, including formatting. **Reload** (MCP `op: "reload"`) picks up the file without writing it. Undo brings back your edits. During the same session, Undo File Action also restores unsaved prefab edits when it brings a file back from Trash. If two files share a prefab ID, Studio and MCP use the last one in path order and name both paths, and refuse to open the other until it has a unique ID.
 
+Rust games on this branch can use [`PaletteRowEffect`](crates/engine_render/src/row_effects.rs) to desaturate a palette row, flash it toward an RGB color or give it a solid silhouette. These CPU effects rewrite the current row and preserve every slot’s alpha. For a timed effect, start each frame from the original colors.
+
 ## Run from source
 
 Install Rust 1.95 or later. Building native Studio, `patina-mcp` or the desktop download from source also requires a C toolchain for AWS-LC. This applies even when your game uses offline play. On Ubuntu or Debian, install the desktop build libraries first.
