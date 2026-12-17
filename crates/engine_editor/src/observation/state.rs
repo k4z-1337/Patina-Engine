@@ -370,15 +370,29 @@ end
             frame["error_history"]["script_not_played"]["older_may_be_lost"],
             false
         );
-        // 71 real haptic cues overflow the 64-report ring. The eight newest
-        // are visible, 56 retained ones omitted, and earlier cues unknown.
+        // Haptics alone overflow the ring. Repeated camera shakes also
+        // exceed the default three deliveries in a 60-tick window.
         for _ in 0..70 {
             studio.interact_with_entity_in_play(bell);
         }
         let frame = inspect(&studio, None);
         assert_eq!(frame["errors"].as_array().unwrap().len(), MAX_ERRORS);
-        assert_eq!(frame["errors"][0]["script_tick"], "72");
-        assert_eq!(frame["errors"][7]["script_tick"], "65");
+        // A dropped shake precedes the haptic on the same tick. Read
+        // newest first, preserving both reports from the last four intents.
+        for (pair, tick) in frame["errors"]
+            .as_array()
+            .unwrap()
+            .chunks_exact(2)
+            .zip(["72", "71", "70", "69"])
+        {
+            assert_eq!(pair[0]["script_tick"], tick);
+            assert_eq!(pair[1]["script_tick"], tick);
+            assert_eq!(pair[0]["code"], engine_script::unplayed::HAPTIC_NOT_PLAYED);
+            assert_eq!(
+                pair[1]["code"],
+                engine_script::unplayed::CAMERA_RATE_LIMITED
+            );
+        }
         assert_eq!(frame["omitted_errors"], "56");
         assert_eq!(
             frame["error_history"],
