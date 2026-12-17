@@ -266,8 +266,9 @@ pub trait Lender: LentFiles {
         })
     }
 
-    /// Unapplied animators across the program's open maps. Only requested for
-    /// `unsaved_drafts`, between lends, so idle pumps never copy definitions.
+    /// Unapplied animators across the program's open maps. Requested between
+    /// lends for draft inspection, authored playtests and budget checks.
+    /// Idle pumps and ordinary scene validation never copy definitions.
     fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         Vec::new()
     }
@@ -742,12 +743,12 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
     if request["method"] != "tools/call" {
         return None;
     }
+    let args = &request["params"]["arguments"];
     match request["params"]["name"].as_str()? {
         "project_file_edit" => Some(LenderCall::FileEdit {
-            opening: request["params"]["arguments"]["op"] == "open",
+            opening: args["op"] == "open",
         }),
         "sound_loop" => {
-            let args = &request["params"]["arguments"];
             let reload = match args["op"].as_str()? {
                 "save" => false,
                 "reload" => true,
@@ -762,6 +763,14 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         "viewport" => Some(LenderCall::Viewport),
         "game_frame" => Some(LenderCall::GameFrame),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
+        "playtest_bot_run"
+            if ["journey", "replay", "bisect"]
+                .iter()
+                .any(|key| args.get(*key).is_some()) =>
+        {
+            Some(LenderCall::UnsavedDrafts)
+        }
+        "scene_validate" if args["budget"].is_object() => Some(LenderCall::UnsavedDrafts),
         _ => None,
     }
 }
@@ -894,6 +903,39 @@ mod tests {
     use super::*;
     use engine_scene::PaintTileCommand;
     use glam::IVec2;
+
+    #[test]
+    fn authored_runs_and_budget_checks_borrow_the_same_animator_snapshot_as_draft_inspection() {
+        let request = |tool: &str, arguments: Value| {
+            let bytes = serde_json::to_vec(&json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":arguments}
+            }))
+            .unwrap();
+            lender_call(&Event::Frame(1, bytes, 0))
+        };
+        for (tool, args) in [
+            ("unsaved_drafts", json!({})),
+            ("playtest_bot_run", json!({"journey":{}})),
+            ("playtest_bot_run", json!({"replay":{}})),
+            ("playtest_bot_run", json!({"bisect":{}})),
+            ("scene_validate", json!({"budget":{}})),
+        ] {
+            assert!(
+                matches!(request(tool, args.clone()), Some(LenderCall::UnsavedDrafts)),
+                "{tool} {args}"
+            );
+        }
+        assert!(request("scene_validate", json!({})).is_none());
+        assert!(request("scene_validate", json!({"budget":false})).is_none());
+        assert!(
+            request(
+                "playtest_bot_run",
+                json!({"scenario":"trigger-corridor","profile":true})
+            )
+            .is_none()
+        );
+    }
 
     /// A project holding one saved map, `scenes/a.scene.json`.
     fn project() -> tempfile::TempDir {
