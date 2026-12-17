@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod budget;
+mod journey;
 mod routes;
 
 /// Problems reported in one response; the rest are counted in `total`.
@@ -118,7 +119,7 @@ pub(crate) fn routes_schema() -> Value {
 
 pub(crate) fn input_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"properties":{
-        "routes":routes_schema(),"budget":budget::schema()
+        "routes":routes_schema(),"budget":budget::schema(),"journey":engine_playtest::journey::journey_schema()
     }})
 }
 
@@ -127,6 +128,7 @@ pub(crate) fn input_schema() -> Value {
 struct Checks {
     routes: Option<Vec<navigation::Request>>,
     budget: Option<budget::Request>,
+    journey: Option<engine_playtest::journey::Journey>,
 }
 
 fn problem(
@@ -149,8 +151,8 @@ fn problem(
 /// Nothing in this path dispatches input, runs a game, or changes a document.
 pub(crate) fn inspect(
     doc: &SceneDocument,
-    _registry: &ComponentRegistry,
-    _prefabs: &PrefabRegistry,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
     problems: &[ValidationProblem],
     revision: u64,
     args: Value,
@@ -203,11 +205,18 @@ pub(crate) fn inspect(
         .routes
         .map(|list| routes::inspect(doc, &list, &mut issues))
         .transpose()?;
+    let plan = checks
+        .journey
+        .map(|request| journey::inspect(doc, registry, prefabs, request, &mut issues))
+        .transpose()?;
     let measured = checks
         .budget
         .map(|req| budget::inspect(req, revision, budget, &mut issues))
         .transpose()?;
     let mut out = with_checks(problems, revision, &issues);
+    if let Some(plan) = plan {
+        out["journey"] = plan;
+    }
     if let Some(measured) = measured {
         out["budget"] = measured;
     }
