@@ -1642,6 +1642,15 @@ fn save_wgpu_texture_png(
 }
 
 pub(crate) fn offscreen_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    // Honor an explicitly selected offscreen backend without silently
+    // substituting another. Otherwise preserve Studio's primary → GL order.
+    if std::env::var_os("WGPU_BACKEND").is_some() {
+        let desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        return pollster::block_on(async {
+            let instance = studio_instance(desc.backends, None).await;
+            studio_device(&instance, None).await
+        });
+    }
     pollster::block_on(with_gl_fallback(
         "No headless wgpu adapter could draw Patina Studio",
         async |backends| {
