@@ -2,7 +2,7 @@
 //! changes. The reference is an independent readback of the same GPU texture.
 use super::{
     Client, command,
-    meadowbrook::{meadowbrook_copy, open},
+    meadowbrook::meadowbrook_copy,
     studio_hosts::{MAIN, pump_while},
 };
 use base64::Engine;
@@ -19,7 +19,11 @@ use std::{fs, sync::Arc, thread, time::Duration};
 #[test]
 fn standalone_discovers_the_read_and_explains_why_it_needs_studio() {
     let project = meadowbrook_copy();
-    let mut c = open(project.path(), false);
+    let mut c = Client::with_capabilities(
+        command(project.path(), "scenes/meadowbrook.scene.json", false),
+        "game-frame",
+        json!({}),
+    );
     let listed = c.rpc("tools/list", json!({}));
     let tool = listed["result"]["tools"]
         .as_array()
