@@ -3491,6 +3491,12 @@ impl StudioState {
             };
 
             #[cfg(not(target_family = "wasm"))]
+            if component_id == engine_scene::sprite_source::COMPONENT
+                && self.game_projection() == GridProjection::Isometric2to1
+            {
+                diamond_sprites::change_source(self, entity_id, field_name, &new_value)?;
+            }
+            #[cfg(not(target_family = "wasm"))]
             if component_id == engine_scene::particles::COMPONENT
                 && field_name == "image"
                 && self.game_projection() == GridProjection::Isometric2to1
@@ -3527,7 +3533,14 @@ impl StudioState {
                 if let Some(&live_ecs) = pie.session.map.scene_to_ecs.get(&entity_id)
                     && let Some(comp_json) = merged_comps.get(component_id)
                 {
-                    let _ = (desc.apply_to_entity)(pie.session.world_mut(), live_ecs, comp_json);
+                    let applied =
+                        (desc.apply_to_entity)(pie.session.world_mut(), live_ecs, comp_json);
+                    #[cfg(not(target_family = "wasm"))]
+                    if applied.is_ok() && component_id == "engine.transform" {
+                        diamond_sprites::apply_density(pie.session.world(), live_ecs);
+                    }
+                    #[cfg(target_family = "wasm")]
+                    let _ = applied;
                 }
                 pie.temp_tweak_count += 1;
                 pie.discarded_edit_notice = Some(

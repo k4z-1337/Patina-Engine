@@ -177,3 +177,138 @@ fn fixed_sprite_frame_drives_shape_color_and_pick_together() {
     }
     assert_eq!(seen, [true, true]);
 }
+
+/// Same two screen-right runs as the native and browser PNG collision proof.
+/// The small map clamps the camera to (0, 0), independent of the follower.
+#[test]
+fn arrow_right_stops_at_the_exported_corner_and_keeps_the_tall_flags_upright() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let atlas = StudioAtlasData::build();
+    let mut renderer = WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &atlas);
+    let flag_color = [222, 47, 99, 255];
+    for starter in [false, true] {
+        let (_dir, mut studio) = flag(false);
+        if starter {
+            place_flag(&mut studio, Vec2::new(64., -16.));
+            place_flag(&mut studio, Vec2::new(48., -32.));
+        } else {
+            studio.delete_selected_entity().unwrap();
+            place_flag(&mut studio, Vec2::ZERO);
+            for (x, y) in [(1, 0), (1, -1), (1, -2), (0, -2)] {
+                studio
+                    .paint_specific_tile_at("Collision", IVec2::new(x, y), 1, None)
+                    .unwrap();
+            }
+        }
+        for y in -2..=1 {
+            for x in -2..=1 {
+                studio
+                    .paint_specific_tile_at("Ground", IVec2::new(x, y), 1, None)
+                    .unwrap();
+            }
+        }
+        studio.start_play().unwrap();
+        let expected = if starter {
+            Vec2::new(32., -32.)
+        } else {
+            Vec2::new(24., -24.)
+        };
+        assert_eq!(walk(&mut studio, 0.05, 16, Vec2::X), expected);
+        assert_eq!(game_frame_center(&studio), Vec2::ZERO);
+        let shot = shot(&gpu, &mut renderer, &studio);
+        let pixels = shot.as_chunks::<4>().0;
+        if starter {
+            // At (192,98) the explorer overlaps the rear flag, and the
+            // foreground flag covers the explorer below screen y = 46.
+            let player = atlas.rgba.as_chunks::<4>().0;
+            let row = usize::try_from(ATLAS_W).unwrap();
+            for y in 38..110 {
+                for x in 184..216 {
+                    let pixel = pixels[y * 320 + x];
+                    if x < 208 && y < 46 {
+                        let actor = player[(96 + y - 32) * row + x - 177];
+                        if actor[3] == 255 {
+                            assert_eq!(pixel, actor, "explorer ({x},{y})");
+                            continue;
+                        }
+                        if actor[3] != 0 {
+                            continue;
+                        }
+                    }
+                    assert_eq!(pixel, flag_color, "flag ({x},{y})");
+                }
+            }
+        } else {
+            for y in 34..98 {
+                assert!(
+                    pixels[y * 320 + 168..y * 320 + 200]
+                        .iter()
+                        .all(|&p| p == flag_color),
+                    "flag row {y}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn temporary_source_and_transform_changes_replace_the_live_shape_only() {
+    let (_dir, mut studio) = flag(false);
+    let obstacle = place_flag(&mut studio, Vec2::new(64., 16.));
+    let original = studio.doc.clone();
+    let source = engine_scene::sprite_source::COMPONENT;
+    let extent = |studio: &mut StudioState| {
+        studio.step_play(1. / 60., Vec2::ZERO);
+        let pie = studio.pie.as_ref().unwrap();
+        let id = pie.session.map.scene_to_ecs[&obstacle];
+        pie.session
+            .world()
+            .get::<&ColliderParts2d>(id)
+            .ok()?
+            .solid_bounds()
+            .map(|shape| shape.max().as_vec2())
+    };
+    studio.start_play().unwrap();
+    assert_eq!(extent(&mut studio), Some(Vec2::splat(8.)));
+    studio
+        .set_entity_property(
+            obstacle,
+            "engine.transform",
+            "scale_xy",
+            json!([2., 0.5]),
+            None,
+        )
+        .unwrap();
+    let scaled = Some(Vec2::new(16., 4.));
+    assert_eq!(extent(&mut studio), scaled);
+    assert!(
+        studio
+            .set_entity_property(
+                obstacle,
+                source,
+                "source",
+                json!("absent.sprite.json"),
+                None
+            )
+            .is_err()
+    );
+    assert_eq!(
+        studio.resolve_effective_components(obstacle).unwrap()[source]["source"],
+        "flags.sprite.json"
+    );
+    assert_eq!(extent(&mut studio), scaled);
+    studio
+        .set_entity_property(obstacle, source, "source", json!(""), None)
+        .unwrap();
+    assert_eq!(extent(&mut studio), None);
+    studio
+        .set_entity_property(obstacle, source, "source", json!("flags.sprite.json"), None)
+        .unwrap();
+    assert_eq!(extent(&mut studio), scaled);
+    studio.stop_play();
+    assert_eq!(studio.doc, original);
+    studio.start_play().unwrap();
+    assert_eq!(extent(&mut studio), Some(Vec2::splat(8.)));
+}
