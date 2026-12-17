@@ -57,6 +57,22 @@ export function checkCapture(r, markers, backend, projection, moving) {
     assert.equal(r.cpu.last_frame - r.cpu.first_frame, 59);
     assert.ok(worst.frame >= r.cpu.first_frame && worst.frame <= r.cpu.last_frame);
     assert.equal(Math.ceil(worst.elapsed_ns / 1000), r.cpu.frame.max_us);
+    assert.equal(worst.omitted, 0, 'Incomplete CPU scope capture');
+    const scope = worst.largest_scope;
+    assert.ok(scope?.name && scope.calls > 0 && Number.isSafeInteger(scope.total_ns)
+        && scope.total_ns >= 0, 'Missing largest CPU scope');
+    const peak = gpuSummary(r).worst;
+    if (peak) {
+        const {intervals_ns, ...measured} = end.gpu_worst;
+        assert.deepEqual(measured, peak, 'Wrong GPU submission or measurement');
+        if (intervals_ns !== null) {
+            const intervals = Object.values(intervals_ns);
+            assert.ok(intervals.length > 0 && intervals.every(n => Number.isSafeInteger(n) && n >= 0));
+            assert.equal(intervals.reduce((a, b) => a + b, 0), peak.elapsed_ns, 'Wrong GPU intervals');
+        }
+    } else {
+        assert.equal(end.gpu_worst, null, 'GPU work reported without timestamp samples');
+    }
     assert.ok(r.cpu.frame.p95_us <= r.cpu.frame.max_us);
     if (r.gpu_timestamp_available) assert.ok(r.gpu_window?.samples > 0, 'No completed GPU samples');
     if (backend === 'vulkan') {

@@ -1625,6 +1625,32 @@ fn install_player_budget(app: &mut App) {
                     "frame": frame.frame,
                     "elapsed_ns": frame.elapsed_ns,
                     "fixed_steps": frame.fixed_steps,
+                    "omitted": frame.omitted_calls,
+                    "largest_scope": frame.systems.iter().max_by_key(|scope| scope.total_ns),
+                })
+            });
+        // Keep the first maximum in completion order, like the raw window's
+        // parallel columns. A missing split cannot borrow a neighbour's cost.
+        let gpu_worst = render
+            .get::<engine::render::Renderer>()
+            .filter(|_| presented == 125)
+            .and_then(|r| {
+                r.gpu_samples()
+                    .min_by_key(|s| std::cmp::Reverse(s.duration_ns))
+            })
+            .map(|sample| {
+                let intervals = sample.phase_ns.map(|values| {
+                    engine::render::RenderPhase::ORDERED
+                        .iter()
+                        .zip(values)
+                        .map(|(phase, ns)| (format!("{phase:?}"), ns))
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                });
+                serde_json::json!({
+                    "submitted_frame":sample.submitted_frame,
+                    "elapsed_ns":sample.duration_ns,
+                    "readback_gap_frames":sample.readback_gap_frames,
+                    "intervals_ns":intervals,
                 })
             });
         let marker = serde_json::json!({
@@ -1636,6 +1662,7 @@ fn install_player_budget(app: &mut App) {
             "output_size": stats.output_size.to_array(),
             "sprites_drawn": stats.sprites.drawn,
             "cpu_worst": worst,
+            "gpu_worst": gpu_worst,
         });
         engine::log::info!("PATINA_PLAYER_WINDOW {marker}");
     });

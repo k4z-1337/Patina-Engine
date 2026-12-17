@@ -22,7 +22,10 @@ function fixture(backend = 'webgpu') {
     };
     const markers = [64, 125].map(presented => ({
         presented, actors: 1, active: true, projection, output_size: [960, 540], sprites_drawn: 123,
-        camera: [0, 8], cpu_worst: presented === 64 ? null : {frame: 102, elapsed_ns: 6001},
+        camera: [0, 8], cpu_worst: presented === 64 ? null : {frame: 102, elapsed_ns: 6001,
+            omitted: 0, largest_scope: {name:'authored.follow_camera', calls: 1, total_ns: 4040}},
+        gpu_worst: presented === 64 || gl ? null : {elapsed_ns: 9031, submitted_frame: 94,
+            readback_gap_frames: 4, intervals_ns: {World2d: 9000, PostFog: 31}},
     }));
     return {receipt, markers};
 }
@@ -36,6 +39,21 @@ test('asynchronous GPU worst retains its own submission, separate from p95 and l
     assert.throws(() => gpuSummary(receipt));
     receipt.gpu_window.duration_ns.pop();
     assert.throws(() => gpuSummary(receipt), /columns/);
+});
+
+test('a peak cannot inherit another GPU split or omit CPU systems', () => {
+    const {receipt, markers} = fixture();
+    const check = () => checkCapture(receipt, markers, 'webgpu', projection, false);
+    check();
+    markers[1].gpu_worst.intervals_ns.World2d--;
+    assert.throws(check, /intervals/);
+    markers[1].gpu_worst.intervals_ns = null;
+    check();
+    markers[1].gpu_worst.submitted_frame++;
+    assert.throws(check, /submission/);
+    markers[1].gpu_worst.submitted_frame--;
+    markers[1].cpu_worst.omitted++;
+    assert.throws(check, /Incomplete CPU/);
 });
 
 test('WebGL2 records a timing gap, granted-but-empty GPU timing fails', () => {
