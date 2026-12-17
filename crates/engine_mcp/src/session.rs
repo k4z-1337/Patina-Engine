@@ -280,7 +280,11 @@ fn scene_error(e: SceneSdkError) -> Value {
         return json!({
             "code": SceneSdkError::UPGRADE_REQUIRED, "message": e.to_string(), "path": path,
             "expected": format!("schema_version >= {required}"), "got": found,
-            "hint": "Undo the selection or explicitly choose entity, then save other changes. Review and apply project_upgrade before painting or inheriting the target."
+            "hint": if path == "/properties/game_projection" {
+                "Undo the projection edit and save other changes. Review and apply project_upgrade, reopen the scene, then set its game projection."
+            } else {
+                "Undo the selection or explicitly choose entity, then save other changes. Review and apply project_upgrade before painting or inheriting the target."
+            }
         });
     }
     failure(

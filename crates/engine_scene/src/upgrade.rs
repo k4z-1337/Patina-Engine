@@ -5,7 +5,8 @@
 //! implementing [`engine_upgrade::Format`] in that crate and being registered beside these;
 //! nothing in this module or in `engine_upgrade` changes for it.
 
-use crate::document::{PrefabDocument, SCENE_SCHEMA_VERSION, SceneDocument};
+use crate::document::{PREFAB_SCHEMA_VERSION, PrefabDocument, SCENE_SCHEMA_VERSION, SceneDocument};
+use crate::metadata::{GAME_PROJECTION, read_game_projection};
 use crate::{ComponentRegistry, PrefabRegistry, SceneSdkError};
 use engine_upgrade::{
     Format, FormatInfo, Registry, RegistryError, Step, StepContext, StepNotes, pretty_json,
@@ -209,7 +210,13 @@ impl Format for SceneFormat {
         if !doc.is_object() {
             return Err("The map is not a JSON object.".into());
         }
-        version_field(doc, "schema_version", 1)
+        let version = version_field(doc, "schema_version", 1)?;
+        // The orchestrator does not call finish on current files. Check the projection
+        // here too so a malformed value blocks the plan before any file is rewritten.
+        if version == SCENE_SCHEMA_VERSION {
+            check_projection(doc, version)?;
+        }
+        Ok(version)
     }
     fn set_version(&self, doc: &mut Value, version: u32) {
         if let Some(obj) = doc.as_object_mut() {
@@ -227,6 +234,11 @@ impl Format for SceneFormat {
                 from: 1,
                 summary: "Keep each tile surface filter bound to its own entity, including prefab overrides.",
                 apply: scene_v1_to_v2,
+            },
+            Step {
+                from: 2,
+                summary: "Keep the orthogonal game projection and every map coordinate.",
+                apply: scene_v2_to_v3,
             },
         ]
     }
@@ -332,6 +344,23 @@ fn scene_v1_to_v2(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, Str
     Ok(notes)
 }
 
+fn check_projection(doc: &Value, version: u32) -> Result<(), String> {
+    let value = doc
+        .get("properties")
+        .and_then(|p| p.get(GAME_PROJECTION.name));
+    read_game_projection(version, value)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn scene_v2_to_v3(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
+    check_projection(doc, 2)?;
+    // The absence of the property already means orthogonal. Leave custom fields untouched.
+    Ok(StepNotes::change(
+        "Kept top-down play. The default game_projection is `orthogonal`.",
+    ))
+}
+
 fn prefab_v1_to_v2(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
     let filter = doc
         .get_mut("components")
@@ -353,7 +382,7 @@ impl Format for PrefabFormat {
         FormatInfo {
             id: "patina.prefab",
             name: "Prefab",
-            current: SCENE_SCHEMA_VERSION,
+            current: PREFAB_SCHEMA_VERSION,
         }
     }
     fn owns(&self, path: &str) -> bool {

@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "name": "Meadowbrook Sample",
   "tile_size": 32,
   "next_entity_id": 12,

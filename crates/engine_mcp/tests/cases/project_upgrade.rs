@@ -261,7 +261,11 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
             *bytes
         );
         let mut expected: Value = serde_json::from_slice(bytes).unwrap();
-        expected["schema_version"] = json!(2);
+        expected["schema_version"] = if *p == LOOM_MAP {
+            json!(engine_scene::SCENE_SCHEMA_VERSION)
+        } else {
+            json!(engine_scene::PREFAB_SCHEMA_VERSION)
+        };
         if *p == LOOM_MAP {
             for id in ["1", "2"] {
                 expected["entities"][id]["components"][TILE_FILTER]["target"] = json!("entity");
@@ -384,7 +388,7 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
         map_before
     );
     let mut upgraded: Value = serde_json::from_slice(&map_before).unwrap();
-    upgraded["schema_version"] = json!(2);
+    upgraded["schema_version"] = json!(engine_scene::SCENE_SCHEMA_VERSION);
     let on_disk: Value =
         serde_json::from_slice(&fs::read(root.join("scenes/meadowbrook.scene.json")).unwrap())
             .unwrap();
@@ -731,7 +735,7 @@ fn preview_with_backslash_path() -> tempfile::TempDir {
     project
 }
 
-/// A map whose own asset path uses `\`: the upgrade brings it to version 2 and points at the
+/// A map whose own asset path uses `\`: the upgrade brings it to version 3 and points at the
 /// fix; MCP discovers the fix on the problem, dry-runs it, applies it as one audited undo step,
 /// refuses it read-only and when nothing is left, and undoes it; Studio's command does the same
 /// and saves the same map.
@@ -769,7 +773,7 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
     tools_changed(&mut c);
     let upgraded = fs::read(&map).unwrap();
     let mut expected: Value = serde_json::from_slice(&original).unwrap();
-    expected["schema_version"] = json!(2);
+    expected["schema_version"] = json!(engine_scene::SCENE_SCHEMA_VERSION);
     assert_eq!(
         serde_json::from_slice::<Value>(&upgraded).unwrap(),
         expected
@@ -864,7 +868,10 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
     assert!(saved_by_mcp.contains("\"asset\": \"behaviors/guide.pscript\""));
     assert!(!saved_by_mcp.contains("guide.pscript\\"));
     assert!(
-        saved_by_mcp.contains("\"schema_version\": 2"),
+        saved_by_mcp.contains(&format!(
+            "\"schema_version\": {}",
+            engine_scene::SCENE_SCHEMA_VERSION
+        )),
         "the map keeps its version"
     );
 

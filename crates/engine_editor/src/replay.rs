@@ -157,9 +157,21 @@ fn starting_save(studio: &StudioState) -> Result<Value, String> {
         .iter()
         .map(|(path, doc)| (path, &doc.source))
         .collect();
-    let fingerprint = canonical_digest(json!({
+    let mut content = json!({
         "scene":studio.doc,"prefabs":studio.prefabs.iter().collect::<Vec<_>>(),"scripts":scripts
-    }))?;
+    });
+    // A v3 map with no authored projection plays exactly like its v2 equivalent.
+    // Preserve existing Studio pins by normalizing only that version in the digest.
+    // Keep explicit choices, every other edit and unknown future versions distinct.
+    if studio.doc.schema_version == 3
+        && !studio
+            .doc
+            .properties
+            .contains_key(engine_scene::metadata::GAME_PROJECTION.name)
+    {
+        content["scene"]["schema_version"] = json!(2);
+    }
+    let fingerprint = canonical_digest(content)?;
     Ok(json!({"studio_project_digest":fingerprint}))
 }
 
@@ -800,6 +812,35 @@ mod tests {
                 .contains("digest mismatch")
         );
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn old_replay_fingerprint_matches_only_the_equivalent_unprojected_v3_scene() {
+        let mut studio = StudioState::new_with_sample();
+        let field = engine_scene::metadata::GAME_PROJECTION.name;
+        let original = studio.doc.clone();
+        assert_eq!(original.schema_version, 3);
+        assert!(!original.properties.contains_key(field));
+        // Model the in-memory document the v2 Studio used to record a comment.
+        studio.doc.schema_version = 2;
+        let legacy = starting_save(&studio).unwrap();
+        studio.doc.schema_version = 3;
+        assert_eq!(starting_save(&studio).unwrap(), legacy);
+        assert_eq!(studio.doc, original);
+
+        for (name, value) in [
+            (field, "isometric_2_to_1"),
+            (field, "orthogonal"),
+            ("scene_id", "changed"),
+        ] {
+            studio.set_scene_property(name, Some(json!(value))).unwrap();
+            assert_ne!(starting_save(&studio).unwrap(), legacy);
+            studio.undo().unwrap();
+            assert_eq!(starting_save(&studio).unwrap(), legacy);
+        }
+
+        studio.doc.schema_version = 4;
+        assert_ne!(starting_save(&studio).unwrap(), legacy);
     }
 
     #[test]

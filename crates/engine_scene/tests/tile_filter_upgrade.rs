@@ -3,8 +3,8 @@
 
 use engine_core::digest::sha256_hex;
 use engine_scene::{
-    ComponentRegistry, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION, SceneDocument,
-    SceneEntityId, SceneSdkError, upgrade::project_registry,
+    ComponentRegistry, PREFAB_SCHEMA_VERSION, PrefabDocument, PrefabRegistry, SCENE_SCHEMA_VERSION,
+    SceneDocument, SceneEntityId, SceneSdkError, upgrade::project_registry,
 };
 use engine_upgrade::{FileStatus, PlanStatus, UpgradePlan};
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ fn old_map_and_prefab_match_the_reviewed_upgrade_byte_for_byte() {
             MAP,
             scene.to_json_pretty().unwrap(),
             2,
-            "acdad3c2143ab8ebb7d35425daaff3db0c8488847d69e5b5f560c67c7e93d0bc",
+            "d1dda361efaf05da555076227e784351715142475f3e94633ba06c5020ee80dd",
         ),
         (
             PREFAB,
@@ -62,7 +62,7 @@ fn old_map_and_prefab_match_the_reviewed_upgrade_byte_for_byte() {
             (report.found, report.status),
             (Some(1), FileStatus::Upgrade)
         );
-        assert_eq!(report.steps.len(), 1);
+        assert_eq!(report.steps.len(), if path == MAP { 2 } else { 1 });
         let step = &report.steps[0];
         assert_eq!((step.from, step.to), (1, 2));
         assert_eq!(step.changes.len(), notes);
@@ -72,7 +72,7 @@ fn old_map_and_prefab_match_the_reviewed_upgrade_byte_for_byte() {
     }
 
     let mut expected: Value = serde_json::from_str(MAP_V1).unwrap();
-    expected["schema_version"] = json!(2);
+    expected["schema_version"] = json!(3);
     for id in ["1", "2"] {
         expected["entities"][id]["components"][FILTER]["target"] = json!("entity");
     }
@@ -180,22 +180,27 @@ fn old_files_cannot_silently_activate_a_painted_map_binding_or_lose_a_conflictin
 
 #[test]
 fn newer_versions_are_refused_before_an_upgrade_is_planned() {
-    let future = SCENE_SCHEMA_VERSION + 1;
-    let newer = |text: &str| {
+    let newer = |text: &str, future: u32| {
         text.replacen(
             "\"schema_version\": 1",
             &format!("\"schema_version\": {future}"),
             1,
         )
     };
-    let map = newer(MAP_V1);
-    let prefab = newer(PREFAB_V1);
-    for error in [
-        SceneDocument::from_json(&map).unwrap_err(),
-        PrefabDocument::from_json(&prefab).unwrap_err(),
+    let map = newer(MAP_V1, SCENE_SCHEMA_VERSION + 1);
+    let prefab = newer(PREFAB_V1, PREFAB_SCHEMA_VERSION + 1);
+    for (error, current) in [
+        (
+            SceneDocument::from_json(&map).unwrap_err(),
+            SCENE_SCHEMA_VERSION,
+        ),
+        (
+            PrefabDocument::from_json(&prefab).unwrap_err(),
+            PREFAB_SCHEMA_VERSION,
+        ),
     ] {
         assert!(
-            matches!(error, SceneSdkError::UnsupportedSchemaVersion {found, max_supported: SCENE_SCHEMA_VERSION} if found == future)
+            matches!(error, SceneSdkError::UnsupportedSchemaVersion {found, max_supported} if found == current + 1 && max_supported == current)
         );
     }
     let result = plan(&map, &prefab);
@@ -333,7 +338,7 @@ fn ordinary_saves_keep_the_old_version_and_strip_only_synthesized_targets() {
             prefab.replace("\"Loom\"", "\"New loom\"")
         );
         assert_eq!(scene.schema_version, SCENE_SCHEMA_VERSION);
-        assert_eq!(loom.schema_version, SCENE_SCHEMA_VERSION);
+        assert_eq!(loom.schema_version, PREFAB_SCHEMA_VERSION);
         assert_eq!(loom.components[FILTER]["target"], "entity");
     }
     // A previous extension with the same spelling is not an injected default.

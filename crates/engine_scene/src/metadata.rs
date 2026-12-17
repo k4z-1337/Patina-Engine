@@ -1,5 +1,8 @@
 //! Registered scene-document properties shared by the streaming runtime and scene authoring.
-use crate::{FieldKind, FieldSpec, SceneDocument, SceneSdkError, registry::JsonField};
+use crate::{
+    FieldKind, FieldSpec, SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError, registry::JsonField,
+    viewport::GridProjection,
+};
 use serde_json::{Value, json};
 
 pub const SCENE_ID: FieldSpec = FieldSpec {
@@ -22,8 +25,54 @@ pub const SCENE_ID: FieldSpec = FieldSpec {
     }),
 };
 
+const ORTHOGONAL: &str = "orthogonal";
+const ISOMETRIC: &str = "isometric_2_to_1";
+
+/// Authored projection shared by Play and exported games. The edit view has its own history.
+pub const GAME_PROJECTION: FieldSpec = FieldSpec {
+    name: "game_projection",
+    label: "Game projection",
+    category: "Map",
+    tooltip: "Choose orthogonal (top down, the default) or isometric_2_to_1 (diamond isometric) for Play and export. The editor view can use either projection independently.",
+    default_value: || json!(ORTHOGONAL),
+    step: None,
+    hidden: false,
+    kind: FieldKind::Enum(&[ORTHOGONAL, ISOMETRIC]),
+};
+
+/// The v2 reader always played top down. Do not reinterpret a custom property with the
+/// same name as a request for diamond projection on opening or upgrading an older map.
+pub(crate) fn read_game_projection(
+    version: u32,
+    value: Option<&Value>,
+) -> Result<GridProjection, SceneSdkError> {
+    if version > SCENE_SCHEMA_VERSION {
+        return Err(SceneSdkError::UnsupportedSchemaVersion {
+            found: version,
+            max_supported: SCENE_SCHEMA_VERSION,
+        });
+    }
+    let Some(value) = value else {
+        return Ok(GridProjection::Orthogonal);
+    };
+    match value.as_str() {
+        Some(ORTHOGONAL) => Ok(GridProjection::Orthogonal),
+        Some(ISOMETRIC) if version >= 3 => Ok(GridProjection::Isometric2to1),
+        _ => Err(SceneSdkError::ValidationFailed {
+            component: "scene.properties".into(),
+            field: GAME_PROJECTION.name.into(),
+            reason: if version < 3 {
+                "Older maps play in `orthogonal`. Move the conflicting property to a different key before upgrading, then set the game projection in the upgraded map.".into()
+            } else {
+                "Expected the string `orthogonal` or `isometric_2_to_1`. Remove the property to use the default.".into()
+            },
+        }),
+    }
+}
+
 pub const FIELDS: &[FieldSpec] = &[
     SCENE_ID,
+    GAME_PROJECTION,
     crate::camera_shakes::PROPERTY,
     #[cfg(feature = "accessibility")]
     crate::menu_access::PROPERTY,
@@ -54,6 +103,15 @@ pub fn validate(field: &str, value: Option<&Value>) -> Result<(), SceneSdkError>
 }
 
 impl SceneDocument {
+    /// Projection used by Play and exported games. An absent property selects top down.
+    /// Reject unknown and conflicting values even when a host deserialized the scene directly.
+    pub fn game_projection(&self) -> Result<GridProjection, SceneSdkError> {
+        read_game_projection(
+            self.schema_version,
+            self.properties.get(GAME_PROJECTION.name),
+        )
+    }
+
     /// Validate the authored value and any layer references against this document.
     pub(crate) fn validate_property_edit(
         &self,
