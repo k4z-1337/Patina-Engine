@@ -7,7 +7,7 @@ use super::{Client, command, meadowbrook::meadowbrook_copy};
 use engine_session::SESSION_DIR_ENV;
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, Write},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -33,24 +33,32 @@ fn record_in(sessions: &Path) -> Option<std::path::PathBuf> {
 
 /// Starts `patina-mcp --host` on `root` with session folder `sessions`, and waits for its record.
 pub(super) fn host(root: &Path, sessions: &Path) -> HostProcess {
+    // Preserve diagnostics for a failed start without leaving an unread pipe on a live host.
+    let mut errors = tempfile::tempfile().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_patina-mcp"))
         .args(["--host", "--write", "--scene", MAP, "--project"])
         .arg(root)
         .env(SESSION_DIR_ENV, sessions)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(errors.try_clone().unwrap())
         .spawn()
         .unwrap();
+    let mut host = HostProcess(child);
     let start = Instant::now();
     while record_in(sessions).is_none() {
+        if let Some(status) = host.0.try_wait().unwrap() {
+            errors.rewind().unwrap();
+            let error = std::io::read_to_string(errors).unwrap();
+            panic!("patina-mcp --host exited before publishing its record ({status})\n{error}");
+        }
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "the host never published its record"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    HostProcess(child)
+    host
 }
 
 pub(super) fn client(root: &Path, sessions: &Path, write: bool) -> Command {
@@ -1830,14 +1838,13 @@ fn event_cursor_tracks_only_committed_document_switches() {
 #[test]
 fn discovery_is_local_to_the_client_and_never_borrows_another_clients_grant() {
     let root = meadowbrook_copy();
-    let sessions = tempfile::tempdir().unwrap();
-    let _host = host(root.path(), sessions.path());
-    let mut legacy = Client::launch_as(client(root.path(), sessions.path(), true), "writer");
-    let mut reader = Client::with_capabilities(
-        client(root.path(), sessions.path(), false),
-        "reader",
-        json!({}),
-    );
+    let dir = tempfile::tempdir().unwrap();
+    // The host creates a private folder even when the test runner's umask is permissive.
+    let sessions = dir.path().join("sessions");
+    let _host = host(root.path(), &sessions);
+    let mut legacy = Client::launch_as(client(root.path(), &sessions, true), "writer");
+    let mut reader =
+        Client::with_capabilities(client(root.path(), &sessions, false), "reader", json!({}));
     let listed = legacy.rpc("tools/list", json!({}));
     assert!(
         listed["result"]["tools"]

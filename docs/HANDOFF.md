@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-Follow the [2D acceptance and build order](build-plan.md). Hosted checks passed for `c340375` on 17 December, including the three desktop packages. The private network test on that revision passed all 36 resumes. Replay verification covers the retained tail only. The local checks for isometric play, authoring and the Linux SDK passed (item 407). See [Status](../STATUS.md) for local results and known differences. Require green hosted checks on the integrated revision before preparing Preview 2. Preview 1 remains the only public release. Keep the four held changes separate and 3D paused.
+Follow the [2D acceptance and build order](build-plan.md). Hosted checks passed for `c340375` on 17 December, including the three desktop packages. The private network test on that revision passed all 36 resumes. Replay verification covers the retained tail only. The local checks for isometric play, authoring and the Linux SDK passed (item 407). See [Status](../STATUS.md) for local results and known differences. Review hosted checks for the shared-session and journey corrections (item 408) before preparing Preview 2. Preview 1 remains the only public release. Keep the four held changes separate and 3D paused.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10669,6 +10669,12 @@ The three top-down recipes expose two existing differences in how `c340375` draw
 407. **Local integration on `7dd5a2c1`.** The Linux SDK passed extraction, replay, rendering, game export and a fresh web build. Its recipe runner reproduced five Studio routes and their checkpoint strips. Linux and both Chromium backends reached the three opening encounters and passed the two diamond hitbox checks. The Linux and web exports of Firefly Crossing contained identical scene files. All fifteen [frame budget runs](frame-budgets.md#firefly-crossing) passed on software adapters. WebGL2 had no GPU timestamps.
 
 Review all hosted workflows for the integration commit on main before preparing the next candidate. Identify each untagged download by commit and run. The current workflow reuses the Preview 1 filename.
+
+408. **Portable journey roots and shared-session setup.** In [CI on `a2ea4555`](https://github.com/k4z-1337/Patina-Engine/actions/runs/50083545881) the discovery test timed out on Linux and macOS. Locally the original test failed with umask `022` and passed with `077`. It passed an existing temporary directory to the host. When the directory was readable by other users, the host correctly refused it. The fixture now lets the host create its own private folder. The helper saves diagnostics to an anonymous temporary file and reports an early host exit immediately. A deliberate overlong socket path surfaced `session_path_too_long` in 0.02 seconds. The timeout and permission checks are unchanged.
+
+Three Studio journey tests on macOS and Windows rejected the guide script inside the project. On Linux all five recipe routes had the same problem with a relative project path or one containing `scenes/..`. The journey now resolves the project root once before opening the game and uses it through cold restore and the final content check. The new regression reproduces the complete report under both spellings. Validation of paths inside the project is unchanged.
+
+The Linux workspace run under umask `022` passed 2,924 tests with 160 ignored. Focused runs passed all 581 stdio tests and 12 session tests. Four Studio journey tests and the discovery test passed with both masks under a temporary directory alias. The MCP journey and observation tests passed with the rebuilt Studio on Vulkan and GL. All five recipe routes matched the original digests, checkpoints and lifecycle under three path spellings each. Recheck every hosted workflow on the corrected main revision before any candidate work.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
