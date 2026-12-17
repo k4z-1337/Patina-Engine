@@ -433,7 +433,7 @@ pub struct LivePieRuntime {
     pub active_interaction: Option<(String, String)>,
     /// Authoritative fixed-tick Patina Script runtime (`S1`).
     pub script_runtime: ScriptRuntime,
-    scene_tweens: engine_scene::tween::SceneTweens,
+    pub(crate) scene_tweens: engine_scene::tween::SceneTweens,
     /// The scene's camera shakes, played on the player's camera from script cues
     /// (`engine_script::camera`), as the exported game plays them.
     pub(crate) scene_camera: engine_script::camera::SceneCamera,
@@ -643,6 +643,45 @@ impl LivePieRuntime {
 
 #[cfg(not(target_family = "wasm"))]
 impl LivePieRuntime {
+    /// Restore the patrol phase only when all actors and their spawn points
+    /// still match the newly opened map. Verify the entire set before writing.
+    pub(crate) fn restore_journey_patrols(
+        &mut self,
+        saved: &BTreeMap<u64, [u32; 3]>,
+    ) -> Result<(), String> {
+        let current = self.patrol_checkpoint();
+        if current.keys().ne(saved.keys()) || current.len() != self.npc_patrols.len() {
+            return Err("The saved patrol actors differ from the opened scene.".into());
+        }
+        let mut updates = Vec::with_capacity(saved.len());
+        for (&id, &[x, y, direction]) in saved {
+            let [start_x, start_y, _] = current[&id];
+            if [x, y] != [start_x, start_y]
+                || ![1.0_f32.to_bits(), (-1.0_f32).to_bits()].contains(&direction)
+            {
+                return Err(format!(
+                    "Invalid patrol origin or direction for scene entity {id}."
+                ));
+            }
+            let Some(&entity) = self
+                .session
+                .map
+                .scene_to_ecs
+                .get(&SceneEntityId(id))
+                .filter(|e| self.npc_patrols.contains_key(*e))
+            else {
+                return Err(format!("No patrol for scene entity {id}."));
+            };
+            updates.push((entity, f32::from_bits(direction)));
+        }
+        for (entity, direction) in updates {
+            if let Some(patrol) = self.npc_patrols.get_mut(&entity) {
+                patrol.direction = direction;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn patrol_checkpoint(&self) -> BTreeMap<u64, [u32; 3]> {
         self.npc_patrols
             .iter()
@@ -8440,6 +8479,30 @@ mod studio_history_tests {
 #[cfg(test)]
 mod play_snapshot_tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn journey_patrols_validate_the_whole_set_before_restoring_phase() {
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_mut().unwrap();
+        let original = pie.patrol_checkpoint();
+        assert!(!original.is_empty());
+        let mut updated = original.clone();
+        for bits in updated.values_mut() {
+            bits[2] = (-1.0_f32).to_bits();
+        }
+        for field in 0..3 {
+            let mut invalid = updated.clone();
+            let (_, bits) = invalid.iter_mut().next_back().unwrap();
+            bits[field] ^= 1;
+            assert!(pie.restore_journey_patrols(&invalid).is_err());
+            assert_eq!(pie.patrol_checkpoint(), original);
+        }
+        assert!(pie.restore_journey_patrols(&BTreeMap::new()).is_err());
+        pie.restore_journey_patrols(&updated).unwrap();
+        assert_eq!(pie.patrol_checkpoint(), updated);
+    }
 
     #[test]
     fn play_observation_clock_counts_steps_separately_from_interactions() {
