@@ -15,6 +15,63 @@ const ISO: ViewportOp = ViewportOp::SetProjection {
 };
 
 #[test]
+fn shared_pick_tracks_the_unsaved_map_when_parked_and_the_live_player_in_play() {
+    let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
+    let disk = std::fs::read(root.join(MAIN)).unwrap();
+    let (c, authored) = agent(&mut studio, c, |c| {
+        let rev = c.call("viewport", json!({}), true)["revision"].clone();
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":rev,"dry_run":false,
+            "label":"Diamond game","edits":[{"op":"scene.property.set",
+            "field":"game_projection","value":"isometric_2_to_1"}]}),
+            true,
+        );
+        // Player 3 is at (64,96) with its feet at (80,112).
+        let v = c.call("viewport", json!({"pick":[-16,20]}), true);
+        assert_eq!(v["pick"]["entity"], "3");
+        assert_eq!(v["projection"], "isometric_2_to_1");
+        assert_eq!(v["view_revision"], "0");
+        v
+    });
+    assert_eq!(studio.pick_entity_at(Vec2::new(24., 56.)).unwrap().0, 3);
+    studio.open_project_file("scenes/north.scene.json");
+    assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    let (c, ()) = agent(&mut studio, c, |c| {
+        let parked = c.call("viewport", json!({"pick":[-16,20]}), true);
+        assert_eq!(parked["pick"], authored["pick"]);
+        assert_eq!(parked["scene"], MAIN);
+    });
+    studio.open_project_file(MAIN);
+    studio.start_play().unwrap();
+    for _ in 0..10 {
+        studio.step_play(0.05, Vec2::X);
+    }
+    let play = studio.pie.as_ref().unwrap();
+    let logical = play
+        .session
+        .world()
+        .get::<&engine_core::Transform>(play.player_entity)
+        .unwrap()
+        .xy()
+        + Vec2::splat(16.);
+    let projected = GridProjection::Isometric2to1.to_view(logical) - Vec2::Y * 28.;
+    assert!(projected.x > 0.0, "{projected:?}");
+    let (_c, ()) = agent(&mut studio, c, |c| {
+        let v = c.call("viewport", json!({"pick":projected.to_array()}), true);
+        assert_eq!(v["display"]["playing"], true);
+        assert_eq!(v["pick"]["entity"], "3");
+        assert_eq!(v["revision"], authored["revision"]);
+        assert_ne!(
+            c.call("viewport", json!({"pick":[-16,20]}), true)["pick"]["entity"],
+            "3"
+        );
+    });
+    studio.stop_play();
+    assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), disk);
+}
+
+#[test]
 fn studio_and_agent_share_projection_history_without_editing_the_scene() {
     let (_p, _s, root, mut studio, c) = studio_sharing_meadowbrook();
     let disk = std::fs::read(root.join(MAIN)).unwrap();

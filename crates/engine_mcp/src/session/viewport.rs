@@ -7,7 +7,7 @@ use engine_scene::{
     tier::Tier,
     viewport::{MAX_OPS, ViewError, ViewportOp},
 };
-use glam::Vec2;
+use glam::{DVec2, IVec2, Vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -62,6 +62,54 @@ fn parse(args: Value) -> Result<Option<Edit>, Value> {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pick {
+    pick: [f32; 2],
+}
+
+fn pick_error(got: impl ToString) -> Value {
+    refusal(ViewError {
+        code: "invalid_view_pick",
+        path: "pick",
+        expected: "two finite projected world pixels within the map's signed cell range".into(),
+        got: got.to_string(),
+        hint: "Send pick alone with [u,v]. Add the pixel offset from display centre divided by scale to display.center_world.",
+    })
+}
+
+fn pick_cells(
+    doc: &engine_scene::SceneDocument,
+    projection: engine_core::GridProjection,
+    point: Vec2,
+) -> Result<Value, Value> {
+    let logical = projection
+        .logical_center(point)
+        .map_err(|e| pick_error(e.got))?;
+    let cell = |offset: [i32; 2], size: u32| -> Result<IVec2, Value> {
+        let q = ((logical.as_dvec2() - IVec2::from(offset).as_dvec2()) / f64::from(size)).floor();
+        if !q.cmpge(DVec2::splat(f64::from(i32::MIN))).all()
+            || !q.cmple(DVec2::splat(f64::from(i32::MAX))).all()
+        {
+            return Err(pick_error(q));
+        }
+        Ok(q.as_ivec2())
+    };
+    let tile = cell([0, 0], doc.tile_size)?;
+    let mut layers = Vec::new();
+    for layer in &doc.tile_layers {
+        let at = cell(
+            layer.px_offset,
+            layer.int_grid_size.unwrap_or(doc.tile_size),
+        )?;
+        layers.push(json!({"layer":layer.name,"cell":at.to_array(),"tile":layer.get_tile(at)}));
+    }
+    Ok(
+        json!({"view":point.to_array(),"logical":logical.to_array(),"cell":tile.to_array(),
+        "layers":layers}),
+    )
+}
+
 impl Session {
     pub(super) fn viewport(
         &mut self,
@@ -82,7 +130,16 @@ impl Session {
             (_, Some(host)) if self.holds_display_map(*host) => {}
             _ => return Err(unavailable()),
         }
-        let parsed = parse(args)?;
+        let (parsed, pick) = if args.get("pick").is_some() {
+            let input: Pick = serde_json::from_value(args).map_err(pick_error)?;
+            let point = Vec2::from(input.pick);
+            if !point.is_finite() {
+                return Err(pick_error(point));
+            }
+            (None, Some(point))
+        } else {
+            (parse(args)?, None)
+        };
         if parsed.as_ref().is_some_and(|e| !e.dry_run) {
             self.require_writer()?;
             self.check_lease(false)?;
@@ -110,29 +167,72 @@ impl Session {
             None
         };
         let before = request.as_ref().map(|edit| edit.expected_revision);
-        let (viewport, status, center, display) = match (&mut self.disk, files) {
-            (Disk::Baseline { viewport, .. }, None) => {
-                let center = Vec2::ZERO;
-                let status = match request {
-                    None => viewport.status(center),
-                    Some(edit) => {
-                        viewport.execute(edit.request(center), &self.registry, &self.prefabs)
+        let mut hit = Value::Null;
+        let (viewport, status, center, display, game_projection, tile_size) =
+            match (&mut self.disk, files) {
+                (Disk::Baseline { viewport, .. }, None) => {
+                    let projection = self.doc.game_projection().map_err(super::scene_error)?;
+                    viewport.follow_game_projection(projection);
+                    let center = Vec2::ZERO;
+                    let status = match request {
+                        None => viewport.status(center),
+                        Some(edit) => {
+                            viewport.execute(edit.request(center), &self.registry, &self.prefabs)
+                        }
                     }
+                    .map_err(refusal)?;
+                    if let Some(point) = pick {
+                        hit = pick_cells(&self.doc, status.projection, point)?;
+                        hit["entity"] = json!(
+                            engine_sprite::project::pick_entity_at(
+                                &self.doc,
+                                &self.registry,
+                                &self.prefabs,
+                                Some(&self.root),
+                                status.projection,
+                                point,
+                            )
+                            .map(|id| id.0.to_string())
+                        );
+                    }
+                    (
+                        &**viewport,
+                        status,
+                        center,
+                        Value::Null,
+                        projection,
+                        self.doc.tile_size,
+                    )
                 }
-                .map_err(refusal)?;
-                (&**viewport, status, center, Value::Null)
-            }
-            (Disk::Lent { lent: false, .. }, Some(host)) => {
-                let view = host.viewport(request).map_err(refusal)?;
-                let display = json!({
-                    "center_world":view.display_center.to_array(),
-                    "shake":view.shake.to_array(), "zoom":view.zoom, "scale":view.scale,
-                    "playing":view.playing,
-                });
-                (view.history, view.status, view.logical_center, display)
-            }
-            _ => return Err(unavailable()),
-        };
+                (Disk::Lent { lent: false, .. }, Some(host)) => {
+                    if let Some(point) = pick {
+                        // Refresh a pristine view after a scene command in the same pump.
+                        // The hosted map lives in Studio between lends.
+                        let view = host.viewport(None).map_err(refusal)?;
+                        hit = pick_cells(view.document, view.status.projection, point)?;
+                        hit["entity"] = json!(
+                            host.pick_entity(point)
+                                .map_err(refusal)?
+                                .map(|id| id.0.to_string())
+                        );
+                    }
+                    let view = host.viewport(request).map_err(refusal)?;
+                    let display = json!({
+                        "center_world":view.display_center.to_array(),
+                        "shake":view.shake.to_array(), "zoom":view.zoom, "scale":view.scale,
+                        "playing":view.playing,
+                    });
+                    (
+                        view.history,
+                        view.status,
+                        view.logical_center,
+                        display,
+                        view.game_projection,
+                        view.document.tile_size,
+                    )
+                }
+                _ => return Err(unavailable()),
+            };
         let audit: Vec<_> = viewport
             .audit()
             .map(|c| {
@@ -151,11 +251,17 @@ impl Session {
                 action["view_revision"] = json!(view_revision);
             }
         }
-        Ok(json!({"scene":scene, "origin":origin.to_string(),
+        let mut result = json!({"scene":scene, "origin":origin.to_string(),
             "revision":revision.to_string(), "view_revision":view_revision,
+            "game_projection":game_projection, "tile_size":tile_size,
+            "logical_axes_in_view":status.projection.matrix().to_cols_array_2d(),
             "projection":status.projection, "logical_center":center.to_array(),
             "center_world":status.center_world.to_array(),"display":display,
             "can_undo":status.can_undo, "can_redo":status.can_redo, "audit":audit,
-            "ops_schema":ComponentRegistry::viewport_ops_schema()}))
+            "ops_schema":ComponentRegistry::viewport_ops_schema()});
+        if pick.is_some() {
+            result["pick"] = hit;
+        }
+        Ok(result)
     }
 }

@@ -202,7 +202,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "viewport",
-        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. A preview reports the proposed projection without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps.",
+        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. A preview reports the proposed projection without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps. An untouched view follows game_projection. Pass pick alone as [u,v] in projected world pixels. The result has logical map pixels, cell, layers with offsets applied, and a decimal entity ID or null. Add the physical pixel offset from the viewport centre divided by display.scale to display.center_world to pick a screen point. The columns of logical_axes_in_view project logical XY. Place on the logical result via entity.spawn or tile.paint in transaction_apply.",
     ),
     (
         "session_info",
@@ -354,7 +354,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_properties",
-        "Read scene metadata and its registered property schemas, including save identity.",
+        "Read scene metadata and its registered property schemas, including save identity. Set game_projection with scene.property.set in transaction_apply. Choose orthogonal (top down) or isometric_2_to_1 (diamond). An absent value means top down. Upgrade old maps with project_upgrade before saving this choice. The setting controls Play, game_frame and both exported players.",
     ),
     (
         "scene_validate",
@@ -534,7 +534,8 @@ pub fn named_values(schema: &Value) -> Vec<&str> {
 }
 
 pub fn tools() -> Vec<Tool> {
-    let none = object(json!({}), &[]);
+    // With no declared keys, additionalProperties:false already permits only {}.
+    let none = json!({"type":"object","additionalProperties":false});
     let revision = object(
         json!({"expected_revision":decimal()}),
         &["expected_revision"],
@@ -843,15 +844,18 @@ pub fn tools() -> Vec<Tool> {
     let mut input = object(
         json!({
             "expected_revision": decimal(), "expected_view_revision": decimal(),
-            "dry_run":{"type":"boolean"}, "ops":engine_scene::ComponentRegistry::viewport_ops_schema()
+            "dry_run":{"type":"boolean"}, "ops":engine_scene::ComponentRegistry::viewport_ops_schema(),
+            "pick":array(json!({"type":"number"}), 2)
         }),
         &[],
     );
+    // Either an empty read, pick alone, or all four edit fields without pick.
     input["oneOf"] = json!([{"maxProperties":0},
-        {"required":["expected_revision","expected_view_revision","dry_run","ops"]}]);
+        {"maxProperties":1,"required":["pick"]},
+        {"minProperties":4,"not":{"required":["pick"]}}]);
     tools.push(Tool {
         name: "viewport",
-        description: "Read or change the map projection.",
+        description: "View or pick on map.",
         access: Access::PreviewOrWrite,
         input,
     });

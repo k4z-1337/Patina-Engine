@@ -342,6 +342,11 @@ impl IsolatedSim {
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
             return Err("movement and speed must be finite non-negative numbers".into());
         }
+        let movement = self
+            .doc
+            .game_projection()
+            .map_err(|e| e.to_string())?
+            .logical_direction(movement);
         if let Some(hit) = &input.hit {
             let tick = self.tick.saturating_add(1);
             let events = self
