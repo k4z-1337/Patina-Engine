@@ -56,6 +56,7 @@ pub mod project_path;
 mod project_prefabs;
 mod proxy;
 pub mod registry;
+pub mod review;
 pub mod rig2d;
 #[cfg(feature = "save")]
 pub mod save_edit;

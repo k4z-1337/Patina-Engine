@@ -678,6 +678,32 @@ pub struct SceneTransaction<'a> {
     pub edits: &'a [SceneEdit],
 }
 
+/// A caller can veto a valid batch without mutating the scene, its ID
+/// allocator, the history, or the redo tail. Preserve its typed reason.
+#[derive(Debug)]
+pub enum ReviewError<E> {
+    Transaction(TransactionError),
+    Rejected(E),
+}
+
+impl<E> From<TransactionError> for ReviewError<E> {
+    fn from(error: TransactionError) -> Self {
+        Self::Transaction(error)
+    }
+}
+
+pub struct ReviewedBatch<'a, T> {
+    pub changes: Vec<PlannedChange<'a>>,
+    pub report: T,
+}
+
+struct StagedBatch<'a> {
+    doc: SceneDocument,
+    revision: u64,
+    changes: Vec<PlannedChange<'a>>,
+    commands: Vec<Box<dyn EditorCommand>>,
+}
+
 impl SceneTransaction<'_> {
     /// Dry-run reads its own writes exactly as commit does. Both reject a stale revision.
     pub fn run(
@@ -688,6 +714,59 @@ impl SceneTransaction<'_> {
         prefabs: &PrefabRegistry,
         dry_run: bool,
     ) -> Result<Vec<PlannedChange<'_>>, TransactionError> {
+        self.run_reviewed(doc, history, registry, prefabs, dry_run, |_, _| {
+            Ok::<(), std::convert::Infallible>(())
+        })
+        .map(|result| result.changes)
+        .map_err(|error| match error {
+            ReviewError::Transaction(error) => error,
+            ReviewError::Rejected(never) => match never {},
+        })
+    }
+
+    /// Run the same read-only check on preview and commit. It sees the
+    /// original and the final document, including indirect edits, before
+    /// publication. Rejecting does not consume a history entry or revision.
+    pub fn run_reviewed<T, E>(
+        &self,
+        doc: &mut SceneDocument,
+        history: &mut UndoStack,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        dry_run: bool,
+        review: impl FnOnce(&SceneDocument, &SceneDocument) -> Result<T, E>,
+    ) -> Result<ReviewedBatch<'_, T>, ReviewError<E>> {
+        let StagedBatch {
+            doc: staged,
+            revision,
+            changes,
+            commands,
+        } = self.stage(doc, history, registry, prefabs, dry_run)?;
+        let report = review(doc, &staged).map_err(ReviewError::Rejected)?;
+        if !dry_run && !commands.is_empty() {
+            let id = UndoStack::<SceneDocument>::take_entry_id().map_err(TransactionError::from)?;
+            *doc = staged;
+            history.record_applied(
+                Box::new(AppliedBatch {
+                    label: self.label.into(),
+                    commands,
+                    gesture: None,
+                }),
+                revision,
+                id,
+            );
+        }
+        Ok(ReviewedBatch { changes, report })
+    }
+
+    fn stage(
+        &self,
+        doc: &SceneDocument,
+        history: &UndoStack,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        dry_run: bool,
+    ) -> Result<StagedBatch<'_>, TransactionError> {
         if history.revision() != self.expected_revision {
             return Err(TransactionError::Conflict {
                 expected: self.expected_revision,
@@ -754,20 +833,12 @@ impl SceneTransaction<'_> {
             });
             commands.push(cmd);
         }
-        if !dry_run && !commands.is_empty() {
-            let id = UndoStack::<SceneDocument>::take_entry_id()?;
-            *doc = staged;
-            history.record_applied(
-                Box::new(AppliedBatch {
-                    label: self.label.into(),
-                    commands,
-                    gesture: None,
-                }),
-                revision,
-                id,
-            );
-        }
-        Ok(changes)
+        Ok(StagedBatch {
+            doc: staged,
+            revision,
+            changes,
+            commands,
+        })
     }
 }
 
