@@ -879,14 +879,10 @@ fn checked_menu_sounds(root: &Path, doc: &SceneDocument) -> ExportResult<BTreeMa
         #[cfg(feature = "sound-loop")]
         crate::project_checks::check_menu_sound(&path, &bytes)
             .map_err(|why| at(invalid(format!("{path}: {why}")).asset(&path)))?;
-        let sidecar = sound_sidecar(&path);
-        digests.insert(path, sha256_hex(&bytes));
-        if let Some(meta) = files::json_checked(root, &sidecar)
-            .map_err(ExportIssue::file)
-            .map_err(at)?
-        {
-            digests.insert(sidecar, sha256_hex(&meta));
+        if let Some(sidecar) = read_sound_sidecar(root, &path).map_err(at)? {
+            digests.insert(sidecar.path, sha256_hex(&sidecar.bytes));
         }
+        digests.insert(path, sha256_hex(&bytes));
         check_source_count(digests.len())?;
     }
     Ok(digests)
@@ -1144,15 +1140,12 @@ fn prepare(
                 for (kind, path) in settings_files(registry, id, name, value).map_err(invalid)? {
                     let bytes = read_asset(&root, &path, MAX_ASSET_FILE_BYTES).map_err(at)?;
                     verify_digest(&mut verified, &path, sha256_hex(&bytes)).map_err(at)?;
-                    if kind == AUDIO_ASSET {
-                        let sidecar = sound_sidecar(&path);
-                        if files::json_checked(&root, &sidecar)
-                            .map_err(ExportIssue::file)
-                            .map_err(at)?
-                            .is_some()
-                        {
-                            carry(sidecar);
-                        }
+                    if kind == AUDIO_ASSET
+                        && let Some(sidecar) = read_sound_sidecar(&root, &path).map_err(at)?
+                    {
+                        verify_digest(&mut verified, &sidecar.path, sha256_hex(&sidecar.bytes))
+                            .map_err(at)?;
+                        carry(sidecar.path);
                     }
                     carry(path);
                 }
@@ -1415,14 +1408,36 @@ pub fn sound_sidecar(sound: &str) -> String {
     format!("{sound}.meta.json")
 }
 
-/// Sound `sound`'s optional sidecar ([`sound_sidecar`]) as export reads it from the project at
-/// `root` (canonical): its path and bytes when present, `None` when absent, or why export refuses
-/// it, from the file alone (a symlink, not a file, over the import-metadata limit, or
-/// unreadable). It reads at most that limit plus one byte. Export copies it without reading its
-/// fields; the game ignores fields it cannot read.
-fn read_sound_sidecar(root: &Path, sound: &str) -> Result<Option<(String, Vec<u8>)>, String> {
-    let sidecar = sound_sidecar(sound);
-    Ok(files::json(root, &sidecar)?.map(|bytes| (sidecar, bytes)))
+pub(crate) struct SoundSidecar {
+    path: String,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) meta: engine_assets::AudioLoopMeta,
+}
+
+/// Read the optional sidecar under the canonical project root with the import
+/// metadata limit. Check it as the player does and keep the original bytes for
+/// export so unknown fields and formatting survive.
+fn read_sound_sidecar(root: &Path, sound: &str) -> ExportResult<Option<SoundSidecar>> {
+    let path = sound_sidecar(sound);
+    let Some(bytes) = files::json_checked(root, &path).map_err(ExportIssue::file)? else {
+        return Ok(None);
+    };
+    let meta = engine_assets::parse_audio_loop_meta(&path, &bytes).map_err(|reason| {
+        ExportIssue::new(
+            "export_asset_invalid",
+            format!("assets/{path}"),
+            &reason,
+            "Fix or remove the optional loop sidecar.",
+        )
+        .asset(&path)
+        .values("valid audio loop metadata", reason)
+    })?;
+    Ok(Some(SoundSidecar { path, bytes, meta }))
+}
+
+pub(crate) fn sound_sidecar_data(root: &Path, sound: &str) -> Result<Option<SoundSidecar>, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    read_sound_sidecar(&root, sound).map_err(|issue| issue.message)
 }
 
 /// Sound `sound`'s bytes as export reads them from the project at `root` (canonical): a regular
@@ -1446,15 +1461,16 @@ pub fn sound_bytes(root: &Path, sound: &str) -> Result<Vec<u8>, String> {
 /// with export's own reader: `None` when absent, or why export refuses it, in export's words.
 /// Studio's loop tab reads the sidecar it edits with this, so the two agree on what is usable.
 pub fn sound_sidecar_bytes(root: &Path, sound: &str) -> Result<Option<Vec<u8>>, String> {
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
-    Ok(read_sound_sidecar(&root, sound)?.map(|(_, bytes)| bytes))
+    Ok(sound_sidecar_data(root, sound)?.map(|sidecar| sidecar.bytes))
 }
 
 /// Why export refuses sound `sound`'s optional sidecar in the project at `root`, in export's
 /// words (export's own judgement), or `None` when export accepts it or it is absent. Reads at most the import-metadata limit plus one byte.
 pub fn sound_sidecar_refusal(root: &Path, sound: &str) -> Option<String> {
     let root = root.canonicalize().ok()?;
-    read_sound_sidecar(&root, sound).err()
+    read_sound_sidecar(&root, sound)
+        .err()
+        .map(|issue| issue.message)
 }
 pub const IMAGE_ASSET: &str = "image";
 

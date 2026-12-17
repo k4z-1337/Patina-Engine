@@ -28,7 +28,7 @@ Much of what follows landed on `main` after Preview 1, so the download does not 
 
 Rust games can [cross-fade between two palette rows](crates/engine_render/src/palette_fade.rs) over a fixed number of ticks. Keep an unchanged copy of the strip and pass it with the elapsed ticks to `PaletteRowFade::apply_to_asset`. Only the source row changes, including its alpha values. A duration of zero cuts straight to the destination colors.
 
-On this branch, a malformed `<track>.meta.json` file blocks the initial audio load. The asset loader reports the file path and parse error. On reload it keeps the last good track and loop points. Desktop games pick up the corrected file automatically. The file remains optional.
+On this branch, Studio’s Problems list and MCP `scene_validate` report malformed `<track>.meta.json` files for sound emitters and menu cues. Export refuses the map until you fix or remove the optional file. A malformed file blocks the initial audio load and the game reports the path and parse error. A failed reload keeps the last good track and loop points. Desktop games pick up corrections automatically.
 
 If a game rejects an audio reload, it logs the failure and keeps the last playable sound for the next cue. For resident clips, allow room for both versions in `AudioSettings::max_decoded_bytes` during reload. Unloading a clip clears its cache entry. Active voices keep their samples until playback ends.
 

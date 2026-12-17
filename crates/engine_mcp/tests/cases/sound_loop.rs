@@ -289,13 +289,13 @@ fn refused_tracks_metadata_and_loops_write_nothing() {
             "metadata malformed",
             SIDE,
             &|p| fs::write(p, "{ x").unwrap(),
-            "key must be a string at line 1 column 3".into(),
+            format!("{SIDE}: key must be a string at line 1 column 3"),
         ),
         (
             "metadata not UTF-8",
             SIDE,
             &|p| fs::write(p, [0xff, 0xfe]).unwrap(),
-            "stream did not contain valid UTF-8".into(),
+            format!("{SIDE}: expected value at line 1 column 1"),
         ),
         #[cfg(unix)]
         (

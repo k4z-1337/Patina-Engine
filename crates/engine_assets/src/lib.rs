@@ -458,6 +458,12 @@ pub struct AudioLoopMeta {
     pub volume_db: Option<f32>,
 }
 
+/// Parse a present loop sidecar for playback or export. Report the logical project
+/// path even when a manifest maps the file to a different name.
+pub fn parse_audio_loop_meta(sidecar: &str, bytes: &[u8]) -> Result<AudioLoopMeta, String> {
+    serde_json::from_slice(bytes).map_err(|error| format!("{sidecar}: {error}"))
+}
+
 /// Sampling required by procedurally generated text atlas pages.
 #[cfg(feature = "glyph-atlas")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -962,9 +968,8 @@ impl AssetServer {
             };
             let loop_meta = meta_bytes
                 .as_deref()
-                .map(serde_json::from_slice::<AudioLoopMeta>)
-                .transpose()
-                .map_err(|error| format!("{path}.meta.json: {error}"))?;
+                .map(|meta| parse_audio_loop_meta(&format!("{path}.meta.json"), meta))
+                .transpose()?;
             Ok(AudioAsset {
                 path: path.to_owned(),
                 format,
@@ -1606,6 +1611,25 @@ fn new_bounded_png_decoder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_loop_metadata_reports_the_sidecar_and_parse_error() {
+        let path = "music/theme.ogg.meta.json";
+        let parse =
+            |bytes: Option<&[u8]>| bytes.map(|b| parse_audio_loop_meta(path, b)).transpose();
+        assert_eq!(parse(None), Ok(None));
+        let valid = br#"{"version":99,"extra":true,"loop_start_samples":42}"#;
+        let meta = parse(Some(valid)).unwrap().unwrap();
+        assert_eq!((meta.version, meta.loop_start_samples), (99, Some(42)));
+        for (input, problem) in [
+            ("{", "EOF"),
+            (r#"{"loop_start_samples":"bad"}"#, "invalid type"),
+        ] {
+            let error = parse(Some(input.as_bytes())).unwrap_err();
+            assert!(error.starts_with(&format!("{path}: {problem}")), "{error}");
+            assert!(error.contains("line 1 column"), "{error}");
+        }
+    }
 
     fn tiny_rgba_png() -> Vec<u8> {
         let mut png_bytes = Vec::new();

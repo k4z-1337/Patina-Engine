@@ -221,11 +221,11 @@ impl ImportChecks {
 /// loop metadata as the player's `AssetServer::load_audio`. Play decodes it on demand.
 ///
 /// # Errors
-/// The recording or its sidecar cannot be read inside this project.
+/// The recording or its sidecar cannot be read inside this project, or the
+/// sidecar fails the player's loop metadata parser.
 pub fn menu_sound(root: &Path, path: &str) -> Result<engine_assets::AudioAsset, String> {
     let bytes = export::sound_bytes(root, path)?;
-    let loop_meta = export::sound_sidecar_bytes(root, path)?
-        .and_then(|meta| serde_json::from_slice(&meta).ok());
+    let loop_meta = export::sound_sidecar_data(root, path)?.map(|sidecar| sidecar.meta);
     Ok(engine_assets::AudioAsset {
         path: path.to_owned(),
         bytes,
