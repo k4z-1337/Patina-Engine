@@ -15,7 +15,10 @@ pub(super) fn inspect(
     issues: &mut Vec<Value>,
 ) -> ToolResult {
     request.validate()?;
-    let saving = request.steps.iter().any(|step| matches!(step, Step::Save));
+    let saving = request
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Save { .. }));
     let mut restore_problem = (saving && doc.properties.contains_key("camera_shakes"))
         .then(|| unsupported("scene/properties/camera_shakes", "camera_shakes"));
     let subject = request
