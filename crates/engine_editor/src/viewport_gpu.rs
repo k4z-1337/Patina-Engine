@@ -578,6 +578,7 @@ struct QuadInstance {
     // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline; [1] = rotation in
     // radians about the quad's centre (y down), 0 for none. [2] = camera-relative position for flat grid lines only.
     // Mode 3 is an affine sprite or ground cell. See QuadInstance::set_axes.
+    // An affine particle uses [2] = 2 for alpha-weighted additive blending.
     shape_flags: [f32; 4],
 }
 
@@ -683,12 +684,19 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: InstanceIn) -> VsOut {
     out.uv = mix(inst.uv_min, inst.uv_max, c);
     out.tint = inst.tint;
     out.local_uv = c;
-    out.shape_mode = select(inst.shape_flags.x, 0.0, affine);
+    let art = select(-1.0, -2.0, inst.shape_flags.z == 2.0);
+    out.shape_mode = select(inst.shape_flags.x, art, affine);
     return out;
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+// The shared art pages are sRGB textures sampled with nearest filtering.
+// Recover the source bytes for the game's Rgba8Unorm compositing.
+fn srgb(rgb: vec3<f32>) -> vec3<f32> {
+    let hi = 1.055 * pow(max(rgb, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return select(hi, 12.92 * rgb, rgb <= vec3<f32>(0.0031308));
+}
+
+fn shade(in: VsOut, game: bool) -> vec4<f32> {
     let manhattan = abs(in.local_uv.x - 0.5) + abs(in.local_uv.y - 0.5);
     if (in.shape_mode > 0.5 && manhattan > 0.5) {
         discard;
@@ -701,10 +709,33 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (in.shape_mode > 0.5 && in.shape_mode < 1.5 && manhattan > 0.468) {
         out_col = vec4<f32>(out_col.rgb * 0.78, out_col.a);
     }
+    if (game) {
+        // Editor guides have a linear tint. Art and particle tints are raw
+        // sRGB values just as in the game's sprite and particle passes.
+        var rgb: vec3<f32>;
+        if (in.shape_mode < 0.0) {
+            rgb = round(srgb(texel.rgb) * 255.0) * (1.0 / 255.0) * in.tint.rgb;
+        } else {
+            rgb = srgb(out_col.rgb);
+        }
+        // Premultiplied over gives alpha-weighted addition when the outgoing
+        // alpha is zero. Each emitter can keep its place in the layer order.
+        return vec4<f32>(rgb * out_col.a, select(out_col.a, 0.0, in.shape_mode == -2.0));
+    }
     if (out_col.a <= 0.005) {
         discard;
     }
     return out_col;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in, false);
+}
+
+@fragment
+fn fs_game(in: VsOut) -> @location(0) vec4<f32> {
+    return shade(in, true);
 }
 "#;
 
@@ -1202,6 +1233,7 @@ fn rgba_len(width: u32, height: u32) -> Option<usize> {
 /// Built-in pixel-crisp `wgpu` scene & gizmo renderer targeting `ViewportRenderTarget`.
 pub struct WgpuViewportRenderer {
     pipeline: wgpu::RenderPipeline,
+    diamond_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
@@ -1515,42 +1547,54 @@ impl WgpuViewportRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("patina_studio_viewport_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: QUAD_INSTANCE_BYTES,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x2,
-                        1 => Float32x2,
-                        2 => Float32x2,
-                        3 => Float32x2,
-                        4 => Float32x4,
-                        5 => Float32x4,
-                    ],
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: ViewportRenderTarget::RENDER_FORMAT,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |format, fragment: &'static str, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("patina_studio_viewport_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: QUAD_INSTANCE_BYTES,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2,
+                            1 => Float32x2,
+                            2 => Float32x2,
+                            3 => Float32x2,
+                            4 => Float32x4,
+                            5 => Float32x4,
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipeline(
+            ViewportRenderTarget::RENDER_FORMAT,
+            "fs_main",
+            wgpu::BlendState::ALPHA_BLENDING,
+        );
+        let diamond_pipeline = make_pipeline(
+            wgpu::TextureFormat::Rgba8Unorm,
+            "fs_game",
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
 
         let max_quad_buffer_bytes = device.limits().max_buffer_size;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1563,6 +1607,7 @@ impl WgpuViewportRenderer {
         let glow = GlowPass::new(device, &uniform_buffer);
         Self {
             pipeline,
+            diamond_pipeline,
             bgl,
             atlas_sampler,
             uniform_buffer,
@@ -3647,10 +3692,19 @@ impl WgpuViewportRenderer {
             }
         };
 
+        let (view, pipeline, clear_color) = if diamond {
+            (
+                &target.egui_view,
+                &self.diamond_pipeline,
+                diamond::srgb_clear(clear_color),
+            )
+        } else {
+            (&target.render_view, &self.pipeline, clear_color)
+        };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("patina_studio_viewport_scene_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target.render_view,
+                view,
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -3665,7 +3719,7 @@ impl WgpuViewportRenderer {
         });
 
         if !self.instances.is_empty() {
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_vertex_buffer(0, self.instance_buffer.slice(..));
             for (atlas_key, range) in &self.draw_runs {
                 let bg = atlas_key
@@ -3680,7 +3734,7 @@ impl WgpuViewportRenderer {
         drop(pass);
         // Without a shared texture the scene drew into its own: its bytes, unchanged, are the
         // gamma frame the glow adds to and egui shows.
-        if let Some(scene) = &target.scene {
+        if !diamond && let Some(scene) = &target.scene {
             encoder.copy_texture_to_texture(
                 scene.as_image_copy(),
                 target.texture.as_image_copy(),
