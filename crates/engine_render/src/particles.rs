@@ -33,6 +33,12 @@ impl From<ParticleBlendMode> for ParticleBlend {
 
 struct DefaultParticleTexture(Handle<ImageAsset>);
 
+/// A host that resolves images itself can provide a closed set of project
+/// textures. With this resource present, an unknown image never falls through
+/// to the game's file loader. Blank paths still use the built-in white pixel.
+#[derive(Default)]
+pub struct ParticleTextures(pub std::collections::BTreeMap<String, Handle<ImageAsset>>);
+
 struct SyncedAuthoredEmitter {
     last_config: ParticleEmitterConfig2d,
 }
@@ -203,7 +209,11 @@ pub fn sync_authored_particle_emitters(world: &mut World, res: &mut Resources) {
         )>()
         .iter()
     {
-        if !config.enabled || config.validate().is_err() {
+        let missing = !config.image.is_empty()
+            && res
+                .get::<ParticleTextures>()
+                .is_some_and(|textures| !textures.0.contains_key(&config.image));
+        if !config.enabled || missing || config.validate().is_err() {
             if synced.is_some() {
                 to_remove.push(entity);
             }
@@ -248,6 +258,11 @@ pub fn sync_authored_particle_emitters(world: &mut World, res: &mut Resources) {
     for (entity, config) in to_sync {
         let image = if config.image.is_empty() {
             let Some(ref h) = default_tex else {
+                continue;
+            };
+            h.clone()
+        } else if let Some(textures) = res.get::<ParticleTextures>() {
+            let Some(h) = textures.0.get(&config.image) else {
                 continue;
             };
             h.clone()
@@ -465,6 +480,54 @@ mod tests {
     use super::*;
     use engine_assets::AssetServer;
     use engine_core::WeatherState;
+
+    #[test]
+    fn hosted_particle_images_only_resolve_through_the_installed_set() {
+        let mut assets = AssetServer::new("");
+        let handle = assets.insert(ImageAsset::solid(2, 2, [255; 4]));
+        let mut res = Resources::new();
+        res.insert(assets);
+        res.insert(ParticleTextures::default());
+        let mut world = World::new();
+        let actor = world.spawn((ParticleEmitterConfig2d {
+            image: "art/leaf.png".into(),
+            ..Default::default()
+        },));
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert!(world.get::<&ParticleEmitter2d>(actor).is_err());
+        res.get_mut::<ParticleTextures>()
+            .unwrap()
+            .0
+            .insert("art/leaf.png".into(), handle.clone());
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert_eq!(
+            world
+                .get::<&ParticleEmitter2d>(actor)
+                .unwrap()
+                .style
+                .image
+                .id(),
+            handle.id()
+        );
+        res.get_mut::<ParticleTextures>().unwrap().0.clear();
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert!(world.get::<&ParticleEmitter2d>(actor).is_err());
+        world
+            .get::<&mut ParticleEmitterConfig2d>(actor)
+            .unwrap()
+            .image
+            .clear();
+        sync_authored_particle_emitters(&mut world, &mut res);
+        assert_ne!(
+            world
+                .get::<&ParticleEmitter2d>(actor)
+                .unwrap()
+                .style
+                .image
+                .id(),
+            handle.id()
+        );
+    }
 
     #[test]
     fn diamond_particles_project_ground_motion_before_height_without_changing_simulation() {

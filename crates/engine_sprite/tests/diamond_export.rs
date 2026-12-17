@@ -210,6 +210,74 @@ fn refusal(doc: &SceneDocument, code: &str, path: &str) -> Box<ExportIssue> {
 }
 
 #[test]
+fn bad_particle_image_is_actionable_before_play_or_export_and_repair_clears_the_cache() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let (registry, prefabs) = authoring();
+    let doc = fixture(
+        json!(Isometric2to1),
+        json!({
+            "engine.transform":{"xy":[16,16]},
+            "engine.particle_emitter_2d":{"image":"spark.png"}
+        }),
+    );
+    fs::write(root.join("spark.png"), b"broken png").unwrap();
+    let mut checks = ImportChecks::default();
+    let mut problems = || {
+        scene_problems(
+            ScenePlace {
+                root: Some(root),
+                folder: Some(""),
+            },
+            &doc,
+            &registry,
+            &prefabs,
+            &[],
+            &|_| None,
+            &mut checks,
+        )
+    };
+    let code = "scene.isometric_particle_image";
+    let before = problems();
+    let problem = before.iter().find(|p| p.code == Some(code)).unwrap();
+    assert_eq!(problem.severity, ProblemSeverity::Error);
+    assert_eq!(problem.asset_ref.as_deref(), Some("spark.png"));
+    assert_eq!(problem.asset_kind, Some("image"));
+    let finding = problem.finding.as_ref().unwrap();
+    assert_eq!(
+        finding.path,
+        "scene/entities/4294967297/components/engine.particle_emitter_2d/image"
+    );
+    for target in targets() {
+        let player = tempfile::tempdir().unwrap();
+        let path = template(player.path(), target);
+        let issue = preflight_export(root, Some(""), &doc, &registry, &prefabs, target, Ok(&path))
+            .unwrap_err();
+        assert_eq!(issue.code, code);
+        assert_eq!(issue.asset, problem.asset_ref);
+        assert_eq!(issue.path, finding.path);
+        assert_eq!(issue.hint, finding.hint);
+        assert_eq!(issue.got, finding.got);
+        assert_eq!(
+            export_scene(root, Some(""), &doc, &registry, &prefabs, target, &path).unwrap_err(),
+            issue
+        );
+        assert!(!root.join("exports").exists());
+    }
+    fs::write(
+        root.join("spark.png"),
+        include_bytes!("../../../testdata/animator/courier.png"),
+    )
+    .unwrap();
+    assert!(!problems().iter().any(|p| p.code == Some(code)));
+    for target in targets() {
+        let player = tempfile::tempdir().unwrap();
+        let path = template(player.path(), target);
+        export_scene(root, Some(""), &doc, &registry, &prefabs, target, &path).unwrap();
+    }
+}
+
+#[test]
 fn diamond_refusals_name_the_resolved_offender_and_leave_top_down_alone() {
     let (registry, prefabs) = authoring();
     for (name, components) in [

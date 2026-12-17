@@ -817,6 +817,30 @@ fn read_asset(root: &Path, asset: &str, max: u64) -> ExportResult<Vec<u8>> {
     files::read_checked(root, asset, limit).map_err(ExportIssue::file)
 }
 
+/// Read a project-relative particle image with export's file and PNG limits.
+pub fn particle_image(root: &Path, file: &str) -> Result<engine_assets::ImageAsset, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let bytes = read_asset(&root, file, file_cap(IMAGE_ASSET)).map_err(|e| e.message)?;
+    decode_particle_image(&bytes)
+}
+
+fn decode_particle_image(bytes: &[u8]) -> Result<engine_assets::ImageAsset, String> {
+    engine_assets::ImageAsset::from_png_bytes(bytes).map_err(|e| e.to_string())
+}
+
+pub(crate) fn particle_image_issue(id: u64, file: &str, reason: String) -> Box<ExportIssue> {
+    use engine_scene::particles::COMPONENT;
+    ExportIssue::new(
+        "scene.isometric_particle_image",
+        format!("scene/entities/{id}/components/{COMPONENT}/image"),
+        format!("Cannot draw particle image `{file}` on entity {id}. {reason}"),
+        "Choose a readable project PNG or clear the image field to use a white quad.",
+    )
+    .with_owner(id, COMPONENT)
+    .asset(file)
+    .values("decodable project PNG", reason)
+}
+
 // A material's shader and textures are opened only at measurement or copy.
 // Carry the first referring entity through that deferred check.
 type Sources = BTreeMap<String, Option<(u64, String)>>;
@@ -979,6 +1003,8 @@ fn prepare(
         layer.tileset_rel_path = tilesets.get(&layer.name).copied().cloned();
     }
     let mut checked = BTreeSet::new();
+    let diamond = projection::read_projection(doc)? == engine_core::GridProjection::Isometric2to1;
+    let mut particle_images = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
     let mut materials = BTreeSet::new();
     let mut needs = Needs::default();
@@ -1170,6 +1196,14 @@ fn prepare(
                 for (kind, path) in settings_files(registry, id, name, value).map_err(invalid)? {
                     let bytes = read_asset(&root, &path, MAX_ASSET_FILE_BYTES).map_err(at)?;
                     verify_digest(&mut verified, &path, sha256_hex(&bytes)).map_err(at)?;
+                    if diamond
+                        && name == engine_scene::particles::COMPONENT
+                        && kind == IMAGE_ASSET
+                        && particle_images.insert(path.clone())
+                    {
+                        decode_particle_image(&bytes)
+                            .map_err(|why| particle_image_issue(id, &path, why))?;
+                    }
                     if kind == AUDIO_ASSET
                         && let Some(sidecar) = read_sound_sidecar(&root, &path).map_err(at)?
                     {
