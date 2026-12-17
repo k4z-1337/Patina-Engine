@@ -30,17 +30,17 @@ Use the `authored_scene` row of the [workflow](../.github/workflows/performance-
 
 The `*-summary.json` file keeps the CPU frame with the longest elapsed time and the system with the largest total on that frame. The GPU entry names the slowest **completed** submission, the gap before readback and the intervals for that submission when available. A missing timestamp leaves the result empty. CPU and GPU work can overlap and their peaks can occur on different frames.
 
-Three local repetitions on 17 December 2026 used Linux on a Ryzen 7 9700X, Mesa llvmpipe for Vulkan, and Chromium 159.0.8154.6 with Dawn SwiftShader for WebGPU and ANGLE over Vulkan llvmpipe for WebGL2. Each row gives the highest p95 and the longest observation across those repetitions in milliseconds, rounded up to a microsecond. Each run has 60 CPU samples. GPU counts show the range per run.
+Three local repetitions of `7dd5a2c1` on 17 December 2026 used Linux on a Ryzen 7 9700X, Mesa llvmpipe for Vulkan, and Chromium 159.0.8154.6 with Dawn SwiftShader for WebGPU and ANGLE over Vulkan llvmpipe for WebGL2. Each row gives the highest p95 and the longest observation across those repetitions in milliseconds, rounded up to a microsecond. Each run has 60 CPU samples. GPU counts show the range per run.
 
 | Backend and input | CPU p95 | CPU peak | GPU samples | GPU p95 | GPU peak |
 |---|---:|---:|---:|---:|---:|
-| Vulkan, still | 2.309 | 2.703 | 59 | 2.138 | 2.384 |
-| WebGPU, still | 1.300 | 2.700 | 19–37 | 7.906 | 9.013 |
-| WebGPU, Right | 1.500 | 4.500 | 32–37 | 7.818 | 9.048 |
-| WebGL2, still | 1.100 | 1.400 | 0 | unavailable | unavailable |
-| WebGL2, Right | 1.300 | 1.700 | 0 | unavailable | unavailable |
+| Vulkan, still | 4.058 | 5.101 | 59 | 4.421 | 4.734 |
+| WebGPU, still | 1.300 | 3.800 | 21–30 | 8.700 | 9.720 |
+| WebGPU, Right | 1.500 | 5.000 | 20–30 | 9.484 | 10.102 |
+| WebGL2, still | 1.200 | 1.500 | 0 | unavailable | unavailable |
+| WebGL2, Right | 1.400 | 1.700 | 0 | unavailable | unavailable |
 
-On the slowest observed WebGPU submission, drawing the 2D world took 5.25 ms and upscaling took 2.50 ms. The workflow enforces the p95 limits above and keeps the peak evidence for review. The short software runs cannot establish a worst-case bound or physical GPU performance.
+Across the three Vulkan runs, CPU p95 ranged from 2.433 to 4.058 ms. On the slowest observed WebGPU submission, drawing the 2D world took 4.23 ms and upscaling took 2.27 ms. The workflow enforces the p95 limits above and keeps the peak evidence for review. The short software runs cannot establish a worst-case bound or physical GPU performance.
 
 ## Local measurements
 

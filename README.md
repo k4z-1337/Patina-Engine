@@ -10,7 +10,7 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 Preview 1 (10 December 2026) is the only release so far. It includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter for Windows x86-64, macOS Apple Silicon and Linux x86-64. Each archive has a matching SHA-256 checksum. [Download Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1)
 
-**Unreleased source on this branch.** Build this revision to export a game with scripts, play a diamond isometric map or create a game from an empty project using the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Source builds also include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, draft recovery and project upgrades.
+**Unreleased source features.** Build this revision to export a game with scripts, play a diamond isometric map or create a game from an empty project using the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Source builds also include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, QUIC and WebTransport networking, draft recovery and project upgrades.
 
 Preview 1’s MCP server covers tile and property edits, materials, bot playtests, scene undo and save. Use matching source builds of Studio and MCP for the newer tools. Back up your project before upgrading. Preview 1 cannot open materials saved or upgraded in this revision.
 
