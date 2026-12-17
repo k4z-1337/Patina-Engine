@@ -152,9 +152,12 @@ function probes(atlas) {
     const villager = sprite(0, 96, 31, 66, 225, 16);
     const cottage = sprite(208, 96, 97, 91, 240, -17)
         .filter(p => p.x >= 260 && p.x < 311 && p.y >= 0 && p.y < 37);
+    // Row 3 crosses both bridge planks and the open channel. The banks on
+    // rows 2 and 4 also carry half-tile Wang transitions and foreground art.
     const landmarks = {hero, guide, cottage,
-        planks: diamond(96, 128, 122), planksNext: diamond(96, 112, 130),
-        water: diamond(32, 176, 146), waterNext: diamond(32, 160, 154)};
+        planks: diamond(96, 112, 114), planksNext: diamond(96, 128, 122),
+        waterEdge: diamond(32, 144, 130), water: diamond(32, 160, 138),
+        waterNext: diamond(32, 176, 146)};
     for (const [name, points] of Object.entries(landmarks))
         assert.ok(points.length >= 100, 'Insufficient opaque ' + name + ' texels in the exported atlas');
     function start(frame) {
