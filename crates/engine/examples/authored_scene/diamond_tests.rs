@@ -211,6 +211,46 @@ fn diamond_starter_keeps_depth_and_walks_a_fixed_tick_path_on_the_logical_grid()
 }
 
 #[test]
+fn camera_follow_keeps_stationary_axes_exact_on_both_projections() {
+    let goal = Vec2::new(96.0, 128.0);
+    for projection in [GridProjection::Orthogonal, ISO] {
+        let mut world = World::new();
+        let pos = match projection {
+            // The lit export's spawn. Its foot at x=80 is clamped to x=96.
+            GridProjection::Orthogonal => Vec2::new(64.0, 96.0),
+            GridProjection::Isometric2to1 => ISO.to_logical(goal),
+        };
+        let actor = world.spawn((Transform::from_xy(pos.x, pos.y),));
+        let cam = world.spawn((Camera2d::new(goal),));
+        let mut res = Resources::new();
+        res.insert(Cast {
+            actors: vec![actor],
+            active: 0,
+            starter_player: None,
+            #[cfg(not(target_family = "wasm"))]
+            ticks: 0,
+        });
+        res.insert(StarterCamera {
+            tile_size: 32,
+            projection,
+            bounds: (projection == GridProjection::Orthogonal)
+                .then_some((Vec2::splat(-64.0), Vec2::new(768.0, 448.0))),
+        });
+        // 16.730 ms made a stationary 96 become 96.00000762939453.
+        let mut time = Time::new(60.0);
+        time.advance_by(Duration::from_micros(16_730));
+        res.insert(time);
+        follow_camera(&mut world, &mut res);
+        assert_eq!(world.get::<&Camera2d>(cam).unwrap().position, goal);
+        world.get::<&mut Camera2d>(cam).unwrap().position.y = 0.0;
+        follow_camera(&mut world, &mut res);
+        let moved = world.get::<&Camera2d>(cam).unwrap().position;
+        assert_eq!(moved.x, goal.x);
+        assert!(moved.y > 0.0 && moved.y < goal.y);
+    }
+}
+
+#[test]
 fn diamond_actor_switch_and_follow_clamp_before_view_shake() {
     let mut world = World::new();
     let first = world.spawn((Transform::default(),));
@@ -236,6 +276,11 @@ fn diamond_actor_switch_and_follow_clamp_before_view_shake() {
         ActiveInputDevice::KeyboardMouse,
     );
     select_actor(&mut world, &mut res);
+    assert_eq!(res.get::<Cast>().unwrap().active, 1);
+    let mut time = Time::new(60.0);
+    time.advance_by(Duration::from_micros(16_730));
+    res.insert(time);
+    follow_camera(&mut world, &mut res);
     // Projected span [-512,512]. A 320px viewport stops at 352.
     assert_eq!(
         world.get::<&Camera2d>(cam).unwrap().position,

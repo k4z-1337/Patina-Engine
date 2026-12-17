@@ -11,7 +11,7 @@ import {webPlayer} from './authored.mjs';
 const width = 960, height = 540;
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
-export function checkStaticLight({surface, markers}) {
+export function checkStaticLight({surface, markers}, label = 'after') {
     assert.ok(surface, 'Missing engine_render surface format');
     assert.match(surface.format, /^(Bgra|Rgba)8Unorm$/, 'This surface does not use raw lights resolve');
     assert.deepEqual(markers.map(m => m.presented), [64, 125]);
@@ -19,7 +19,12 @@ export function checkStaticLight({surface, markers}) {
         assert.equal(marker.projection, 'orthogonal');
         assert.ok(marker.active && marker.actors === 1 && marker.sprites_drawn > 0);
         assert.deepEqual(marker.output_size, [width, height]);
-        assert.deepEqual(marker.camera, [96, 128], 'Unexpected lit meadow camera');
+        // The old weighted lerp could move the stationary x by one f32 step.
+        // Only that build may report an adjacent x. Every captured byte must match.
+        const step = 2 ** -17; // spacing of f32 values at 96
+        const x = marker.camera?.[0];
+        const expected = label === 'before' && (x === 96 - step || x === 96 + step) ? x : 96;
+        assert.deepEqual(marker.camera, [expected, 128], 'Unexpected lit meadow camera');
     }
 }
 
@@ -82,7 +87,7 @@ async function main([before, after, backend, output]) {
     async function frame(dir, label) {
         let pixels;
         const run = await webPlayer(dir, backend, manifest, false, async ({canvas, page}, capture) => {
-            checkStaticLight(capture);
+            checkStaticLight(capture, label);
             if (backend === 'webgpu') {
                 const format = await canvas.evaluate(c => c.getContext('webgpu').getConfiguration().format);
                 assert.equal(format, capture.surface.format.toLowerCase());
@@ -91,12 +96,13 @@ async function main([before, after, backend, output]) {
             await writeFile(prefix + '-' + label + '.png', png);
             pixels = await rgba(page, png);
         });
-        return {pixels, browser: run.browser, surface: run.surface, camera: run.markers.at(-1).camera};
+        return {pixels, browser: run.browser, surface: run.surface, cameras: run.markers.map(m => m.camera)};
     }
     const a = await frame(before, 'before'), b = await frame(after, 'after');
     assert.deepEqual(a.browser, b.browser);
     assert.equal(a.surface.format, b.surface.format);
-    const summary = {backend, browser: a.browser, surface: a.surface, camera: a.camera,
+    const summary = {backend, browser: b.browser, surface: b.surface, camera: b.cameras.at(-1),
+        camera_markers: {baseline: a.cameras, candidate: b.cameras},
         scene_sha256: sha256(scene), wasm_sha256: {baseline, candidate}, ...checkPixels(a.pixels, b.pixels)};
     await writeFile(prefix + '.json', JSON.stringify(summary, null, 2) + '\n');
     console.log(JSON.stringify(summary));
