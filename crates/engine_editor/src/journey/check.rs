@@ -95,23 +95,25 @@ impl Checks {
             fields.extend(error);
         }
         if let Some(capture) = self.capture {
-            let mut output = capture.finish()?;
-            let image = output["image"].take();
-            let frames = output["frames"]
-                .as_array_mut()
+            let Value::Object(mut metadata) = capture.finish()? else {
+                return Err(unavailable("invalid frame metadata"));
+            };
+            let image = metadata
+                .remove("image")
+                .ok_or_else(|| unavailable("missing capture image"))?;
+            let frames = metadata
+                .get_mut("frames")
+                .and_then(Value::as_array_mut)
                 .ok_or_else(|| unavailable("missing captured state"))?;
             for frame in frames {
                 frame["play_revision"] = json!(revision);
             }
-            let bytes = serde_json::to_vec(&output).map_err(unavailable)?;
+            let bytes = serde_json::to_vec(&metadata).map_err(unavailable)?;
             if u64::try_from(bytes.len()).map_err(unavailable)?
                 > engine_mcp::embed::MAX_GAME_FRAME_METADATA_BYTES
             {
                 return Err(unavailable("capture metadata exceeded 64 KiB"));
             }
-            let Value::Object(mut metadata) = output else {
-                return Err(unavailable("invalid frame metadata"));
-            };
             metadata.insert("image".into(), image);
             fields.extend(metadata);
         }

@@ -90,6 +90,21 @@ fn length<T>(items: &[T]) -> u64 {
     u64::try_from(items.len()).expect("supported host width")
 }
 
+/// A fresh Play fork reconstructs static components from the saved project.
+/// These components also own live state that a journey slot cannot yet restore.
+pub fn restore_unsupported(name: &str, config: &Value) -> bool {
+    matches!(
+        name,
+        "engine.rigid_body_2d"
+            | "engine.joint_2d"
+            | "engine.destructible"
+            | "engine.rig_2d"
+            | "engine.tweens"
+            | "engine.animator"
+            | "engine.sprite_source"
+    ) || name == "engine.collider2d" && config["sensor"] == true
+}
+
 impl Journey {
     pub fn validate(&self) -> Result<(), Value> {
         let invalid = |path: &str, expected: &str, got: Value| {
@@ -362,6 +377,23 @@ pub fn first_divergence(a: &[Sample], b: &[Sample]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_colliders_and_patrols_are_restorable_but_sensor_pairs_are_not() {
+        assert!(!restore_unsupported(
+            "sample.npc",
+            &json!({"patrol_mode":"ping_pong"})
+        ));
+        assert!(!restore_unsupported(
+            "engine.collider2d",
+            &json!({"sensor":false})
+        ));
+        assert!(restore_unsupported(
+            "engine.collider2d",
+            &json!({"sensor":true})
+        ));
+        assert!(restore_unsupported("engine.rigid_body_2d", &json!({})));
+    }
 
     #[test]
     fn one_tick_mismatch_before_reconvergence() {

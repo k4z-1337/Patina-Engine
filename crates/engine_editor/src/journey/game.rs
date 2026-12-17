@@ -144,17 +144,7 @@ impl StudioState {
             }
             if saving {
                 for (name, config) in &components {
-                    if matches!(
-                        name.as_str(),
-                        "engine.rigid_body_2d"
-                            | "engine.joint_2d"
-                            | "engine.destructible"
-                            | "engine.rig_2d"
-                            | "engine.tweens"
-                            | "engine.animator"
-                            | "engine.sprite_source"
-                    ) || name == "engine.collider2d" && config["sensor"] == true
-                    {
+                    if engine_playtest::journey::restore_unsupported(name, config) {
                         return Err(unsupported(
                             &format!("scene/entities/{}/components/{name}", id.0),
                             name,
