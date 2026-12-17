@@ -82,14 +82,15 @@ fn check_capture(headless: bool) {
         .count();
     assert!(grass > 30_000, "only {grass} meadow pixels");
 
-    // Meadowbrook's grass, cottage walk, spawn and south road in the 1× game frame.
+    // Meadowbrook's grass, cottage walk, the player at spawn and the road east of them in the
+    // game frame, which shows the game's 320 × 180 view at 2×.
     // Allow small differences in sRGB rounding between drivers.
     let rows = game.as_chunks::<4>().0.as_chunks::<640>().0;
     for (x, y, expected) in [
         (160, 40, [175, 233, 104]),
         (160, 180, [231, 195, 130]),
-        (402, 266, [232, 186, 88]),
-        (476, 314, [231, 195, 130]),
+        (312, 185, [232, 186, 88]),
+        (500, 260, [231, 195, 130]),
     ] {
         let pixel = rows[y][x];
         assert_eq!(pixel[3], 255);
