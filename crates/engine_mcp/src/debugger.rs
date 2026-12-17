@@ -2175,7 +2175,7 @@ fn diff_against_saved_png(saved_path: &Path, current: &RgbaImage) -> Option<Valu
     }))
 }
 
-fn resolve_studio_binary() -> Option<PathBuf> {
+pub(crate) fn resolve_studio_binary() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("PATINA_STUDIO_BIN").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(explicit);
         if p.is_file() {

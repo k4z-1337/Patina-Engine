@@ -318,7 +318,7 @@ pub(crate) fn conflict(expected: u64, actual: u64) -> Value {
     v["actual"] = json!(actual.to_string());
     v
 }
-fn read_scene(path: &Path) -> std::io::Result<String> {
+pub(crate) fn read_scene(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
     File::open(path)?
         .take(MAX_SCENE_BYTES + 1)
