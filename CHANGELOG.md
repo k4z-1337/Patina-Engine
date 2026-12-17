@@ -4,6 +4,15 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0-preview.2] - Candidate
+
+Build a 2D game from an empty folder, try a diamond map in Firefly Crossing or export a scripted scene to the web and desktop. Start with the [authoring guide](docs/authoring-checks.md) and [project upgrade instructions](docs/project-upgrades.md). Back up older projects before upgrading. Preview 1 cannot open materials saved or upgraded with this version.
+
+### Known limits
+
+- Desktop export targets the host OS. Web exports use WebGPU with a WebGL2 fallback.
+- In the three top-down recipes the exported starter hero begins one pixel to the right of Studio. The exported players also omit the six-pixel shadow strips Studio draws under starter sprites. These differences do not affect the diamond map.
+
 ### Agent playtests and scene review
 
 - With a saved map open, MCP `tools/list` now starts with eight tools, plus `scene_save` with write permission and `playtest_bot_run` with execute permission. Search specialists by name with `tool_search` or negotiate `capabilities.experimental.patina.toolSurface` as `"full"` and follow the cursor. Use `"legacy"` to keep the previous listing. Existing tool calls still work by name.
@@ -153,7 +162,7 @@ All notable changes to the engine repository are documented in this file.
 
 - Added 2D skeletal rigging (`engine_core::rig2d`, `engine_render::Rig2dPlugin`, reflected `engine.rig_2d`): deterministic FK hierarchies, analytic 2-bone IK, 4-bone linear-blend mesh skinning, fixed-tick clips, and live sprite-swapping slots with Studio `View → Rig gizmos` + Play preview, MCP `debug_session` parity, unified export bundling, Mesa Vulkan/GL GPU readbacks, WASI determinism, and playable `puppet_workshop` WebGPU/WebGL2 verification.
 
-- Added MCP-6 shared entity lifecycle commands (`entity.spawn`, `entity.delete`, `component.remove`) and the headless empty-project → build → debug/replay → Web + desktop export end-to-end stdio proof (`mcp6_e2e.rs`), extended Studio 2D UI accessibility (`TextInput`, captions, WCAG + CVD contrast checks) & 2D material authoring parity, and added Dynamic 2D Physics Studio gizmos (`View → Physics gizmos`), isolated 60 Hz Play preview, and matching MCP `debug_session` / `debug_pins` solver parity.
+- Added shared entity lifecycle commands (`entity.spawn`, `entity.delete`, `component.remove`) and the headless empty-project → build → debug/replay → Web + desktop export end-to-end stdio proof (`mcp6_e2e.rs`), extended Studio 2D UI accessibility (`TextInput`, captions, WCAG + CVD contrast checks) & 2D material authoring parity, and added Dynamic 2D Physics Studio gizmos (`View → Physics gizmos`), isolated 60 Hz Play preview, and matching MCP `debug_session` / `debug_pins` solver parity.
 
 - Added reflected 2D spatial audio emitter authoring (`engine.audio_emitter_2d` / `engine_core::AudioEmitterConfig2d` + `AudioListener2d`) with automatic `AudioPlugin` voice syncing (`sync_authored_audio_emitters`), Studio Inspector + Edit-mode near/far acoustic reach gizmos, zero-custom-tool MCP reflection parity, unified Web + Desktop export bundling of referenced `.ogg`/`.wav` assets and companion `.meta.json` loop sidecars (`authored_scene`), and native + WASI verification.
 
@@ -188,6 +197,8 @@ All notable changes to the engine repository are documented in this file.
 
 ### Distribution
 
+- The candidate includes editable Meadowbrook and Firefly Crossing templates. The [three recipes](docs/authoring-checks.md#build-three-games-from-empty-directories) are in `sdk/tools/distribution/recipes/` with their runner in `sdk/tools/authoring_verify/`.
+- Main and blank manual builds use numbered development versions. The workflow checks each desktop download, then verifies the three archive names and SHA-256 files together. For a candidate build, enter its version in the manual workflow. The workspace version remains `0.1.0`.
 - A version tag push now stops at a draft release. The workflow refuses a tag that matches a published release, refuses unexpected assets and verifies the three archives and their SHA-256 files after upload. Publishing the draft is a separate manual step.
 - Downloads keep only Studio and the documents at the top level. `patina-mcp`, `patina-save`, `patina-debug-capture`, `patina-proxy-fit` and `patina-build` move to `tools/`, and the playable Overworld game to `examples/`. On macOS the capture helper is signed inside the Studio app, and `tools/patina-debug-capture` links to it. `tools/patina-build` finds the bundled SDK from any working directory and reports a missing SDK instead of building another workspace.
 - Third-party notices also cover the crates that only the Wasm players use, from locked host and Wasm metadata deduplicated by package ID.
@@ -202,6 +213,9 @@ All notable changes to the engine repository are documented in this file.
 - Studio’s Comments dock and `patina-mcp` now share one project-scoped local `DBG-*` world-comment pin store (`engine_debug::debug_pins::store`). Studio supports inline pin editing, `patina-studio --verify-replay` adds `--json` and `--ignore-project-digest`, and `patina-mcp` adds isolated fixed-tick debugger control (`debug_session`: start, freeze, resume, step, step_until region/field/event/tick, rolling replay scrub, ECS/event inspect, annotated frame capture, stop) plus `debug_pins` (list, read, create, edit, allow-listed ZIP export, and deterministic fix replay verification with `first_divergent_tick`, `state_digest`, and `screenshot_diff`) without mutating authored scenes.
 
 ### Fixed
+
+- Studio playtests resolve the project directory before checking script paths. Projects opened through a directory alias can use their own scripts on macOS and Windows.
+- The Firefly Crossing browser check reads the centre of each scaled pixel directly. A moving camera could previously fail the check when the screenshot was resized.
 
 - Chromium WebTransport sessions no longer drop 5 s after their first reliable message. Chromium opens its QPACK streams lazily, so they arrived empty and the server stopped them. Networking also fixes: datagram floods no longer evict connection or reliable events; WebSocket sends are bounded and never duplicated on retry; a WebTransport CONNECT stream has a byte budget; dropped clients release their sockets and browser objects; and reordered UDP inputs replay identically.
 

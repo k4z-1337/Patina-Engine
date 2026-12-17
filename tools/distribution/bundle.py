@@ -63,7 +63,19 @@ SDK_FILES = {
 
 
 def version_notes(tag, manifest, changelog):
+    return build_version(tag, None, manifest, changelog)[1]
+
+
+def build_version(tag, dev_run, manifest, changelog):
+    """Resolve either an explicit tag with real notes or a numbered CI snapshot."""
     core = tomllib.loads(manifest)["workspace"]["package"]["version"]
+    if dev_run is not None:
+        if tag is not None or not re.fullmatch(r"[1-9][0-9]*", dev_run):
+            raise ValueError("development builds need a positive run number and no explicit tag")
+        core = core.partition("-")[0]
+        tag = f"v{core}-dev.{dev_run}"
+    elif not tag:
+        raise ValueError("expected a release tag or development run number")
     # Cargo may already carry the full prerelease or just the common SDK base.
     match = re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?", tag)
     if not match or core not in (tag[1:], ".".join(match.groups()[:3])):
@@ -75,8 +87,10 @@ def version_notes(tag, manifest, changelog):
     sections = dict(zip(sections[1::2], sections[2::2]))
     notes = sections.get(tag[1:]) or (sections.get("Unreleased") if prerelease else None)
     if not notes or not notes.strip():
+        if dev_run is not None and "Unreleased" in sections:
+            return tag, f"Development build {tag}.\n"
         raise ValueError(f"missing release notes in CHANGELOG.md for {tag}")
-    return notes.strip() + "\n"
+    return tag, notes.strip() + "\n"
 
 
 def workspace_data(sdk, *, target=None, features=()):
@@ -249,6 +263,30 @@ def build(tag, binary_dir, out):
         built.replace(archive)
         (out / (archive.name + ".sha256")).write_text(f"{digest}  {archive.name}\n", encoding="ascii")
         print(f"{archive}: {digest}")
+
+
+def local_assets(tag, root):
+    """Keep each runner's pair separate so one upload cannot overwrite another."""
+    files = {}
+    if {p.name for p in root.iterdir()} != {"patina-" + p for p in PLATFORMS.values()}:
+        raise ValueError("expected one download artifact for each desktop platform")
+    for platform in PLATFORMS.values():
+        folder = root / ("patina-" + platform)
+        extension = ".zip" if platform.startswith("windows-") else ".tar.gz"
+        archive = folder / f"patina-{tag[1:]}-{platform}{extension}"
+        pair = {archive.name, archive.name + ".sha256"}
+        if {p.name for p in folder.iterdir()} != pair:
+            raise ValueError(f"expected exactly {sorted(pair)} in {folder}")
+        check_archive(archive)
+        for name in sorted(pair):
+            files[name] = folder / name
+    return files
+
+
+def candidate_checksums(tag, root):
+    files = local_assets(tag, root)
+    return [path.read_text(encoding="ascii").strip() for path in files.values()
+            if path.suffix == ".sha256"]
 
 
 def check_archive(path):
@@ -551,25 +589,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_subparsers(dest="command", required=True)
     notes = command.add_parser("notes")
-    notes.add_argument("--tag", required=True)
     pack = command.add_parser("pack")
-    pack.add_argument("--tag", required=True)
     pack.add_argument("--binary-dir", type=Path, required=True)
     pack.add_argument("--out", type=Path, required=True)
     test = command.add_parser("verify")
-    test.add_argument("--tag", required=True)
     test.add_argument("--archives", type=Path, required=True)
     test.add_argument("--scratch", type=Path, required=True)
     test.add_argument("--render", action="store_true")
+    check = command.add_parser("checksums", help="verify all three downloaded archive pairs offline")
+    check.add_argument("--artifacts", type=Path, required=True)
+    for action in (notes, pack, test, check):
+        version = action.add_mutually_exclusive_group(required=True)
+        version.add_argument("--tag")
+        version.add_argument("--dev-run", help="use a numbered development build for an untagged run")
     args = parser.parse_args()
-    release_notes = version_notes(args.tag, (ROOT / "Cargo.toml").read_text(encoding="utf-8"),
-                                 (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+    tag, release_notes = build_version(args.tag, args.dev_run, (ROOT / "Cargo.toml").read_text(encoding="utf-8"),
+                                       (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
     if args.command == "notes":
         print(release_notes, end="")
     elif args.command == "pack":
-        build(args.tag, args.binary_dir.resolve(), args.out.resolve())
+        build(tag, args.binary_dir.resolve(), args.out.resolve())
+    elif args.command == "checksums":
+        for line in candidate_checksums(tag, args.artifacts):
+            print(line)
     else:
-        verify(args.tag, args.archives, args.scratch, args.render)
+        verify(tag, args.archives, args.scratch, args.render)
 
 
 if __name__ == "__main__":

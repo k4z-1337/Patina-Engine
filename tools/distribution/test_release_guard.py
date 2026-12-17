@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -16,12 +18,43 @@ TITLE = "Patina 1.2.3-preview.2"
 
 
 class WorkflowTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("bash"), "version selection runs in Bash on the Linux runner")
+    def test_only_tag_pushes_take_the_version_from_the_ref(self):
+        # Run the workflow's selector without downloading or creating a release.
+        workflow = (bundle.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        version = workflow.split("      - id: version\n", 1)[1].split("run: |\n", 1)[1]
+        select, notes = version.split("python tools/distribution/bundle.py notes ", 1)
+        self.assertTrue(notes.startswith('"$option" "$value"'))
+        cases = [
+            ("push", "branch", "", "--dev-run", "734"),
+            ("push", "tag", "", "--tag", "v1.2.3-preview.1"),
+            ("workflow_dispatch", "branch", "", "--dev-run", "734"),
+            ("workflow_dispatch", "branch", TAG, "--tag", TAG),
+            ("workflow_dispatch", "tag", "", "--dev-run", "734"),
+            ("workflow_dispatch", "tag", TAG, "--tag", TAG),
+        ]
+        for event, kind, candidate, flag, value in cases:
+            with self.subTest(event=event, ref=kind, candidate=candidate):
+                env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF_TYPE=kind,
+                           GITHUB_REF_NAME="main" if kind == "branch" else "v1.2.3-preview.1",
+                           CANDIDATE=candidate, GITHUB_RUN_NUMBER="734")
+                command = select + r'printf "%s\n" "$option" "$value"'
+                selected = subprocess.check_output(["bash", "-eu", "-c", command], env=env, text=True)
+                self.assertEqual(selected.splitlines(), [flag, value])
+
     def test_workflow_stops_at_the_draft(self):
         workflow = (bundle.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("--draft=false", workflow)
         self.assertNotIn("gh release ", workflow)
         self.assertIn("python tools/distribution/release_guard.py", workflow)
         self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", workflow)
+        before_draft, draft = workflow.split("\n  draft:\n")
+        self.assertNotIn("contents: write", before_draft)
+        self.assertNotIn("release_guard.py", before_draft)
+        self.assertIn("  checksums:\n    needs: [version, package]", before_draft)
+        self.assertIn("needs: checksums", draft)
+        for action in ("pack", "verify", "checksums"):
+            self.assertIn(f'bundle.py {action} "$VERSION_OPTION" "$VERSION_VALUE"', before_draft)
 
 
 class DraftTests(unittest.TestCase):
@@ -124,6 +157,30 @@ class DraftTests(unittest.TestCase):
         self.guard.prepare_draft(tag, NOTES, self.root)
         self.assertIs(self.releases[0]["prerelease"], False)
         self.assertEqual(self.releases[0]["name"], "Patina 1.2.3")
+
+    def test_development_builds_never_create_drafts(self):
+        with self.assertRaisesRegex(ValueError, "development"):
+            self.guard.prepare_draft("v1.2.3-dev.12", NOTES, self.root)
+        self.run_gh.assert_not_called()
+
+    def test_candidate_checks_all_downloads_without_release_access(self):
+        lines = bundle.candidate_checksums(TAG, self.root)
+        expected = sorted(path.read_text().strip() for path in self.files.values()
+                          if path.suffix == ".sha256")
+        self.assertEqual(sorted(lines), expected)
+        archive = next(p for p in self.files.values() if p.suffix == ".zip")
+        archive.write_bytes(b"wrong bits")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            bundle.candidate_checksums(TAG, self.root)
+        archive.write_bytes(b"windows-x86_64")
+        (archive.parent / "stray.txt").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "expected exactly"):
+            bundle.candidate_checksums(TAG, self.root)
+        (archive.parent / "stray.txt").unlink()
+        archive.parent.rename(self.root / "unexpected-platform")
+        with self.assertRaisesRegex(ValueError, "each desktop platform"):
+            bundle.candidate_checksums(TAG, self.root)
+        self.run_gh.assert_not_called()
 
     def test_published_collision_or_ambiguous_tag_never_writes(self):
         self.releases[0]["draft"] = False
