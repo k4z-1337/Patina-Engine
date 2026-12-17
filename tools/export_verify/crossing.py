@@ -2,6 +2,10 @@
 
 MEADOW, REEDS, PATH, SHORE, WATER, FLOWERS, PLANKS = range(1, 8)
 TILE = 32
+BOUNDARY = 12
+# A 320 x 180 frame reaches (160 + 2 * 90) / 32 = 10.625 cells along either
+# logical axis at its corners. Paint that extra reach even at the furthest wall.
+PAINT_RADIUS = BOUNDARY + (160 + 2 * 90 + TILE - 1) // TILE
 
 # West edge of the two-cell woodland trail, by row. It winds out of the upper grove,
 # branches at the cottage junction, and picks up again across the creek.
@@ -16,6 +20,31 @@ OAKS = (
     (-10, -4), (-9, -6), (-4, -9), (1, -8), (8, -6), (9, -4),
     (-9, 7), (-6, 10), (6, 10), (8, 9),
 )
+
+
+def outer_plants():
+    # Patches of reeds (#) and flowers (*) on the woodland floor outside the fence.
+    patches = (
+        ("..##.", ".####", "##..*"),
+        ("##.*", "###.", ".###", "...#"),
+        ("...*.", ".####", "###..", "*...."),
+        ("..#.", ".##.", "###*", "*..."),
+    )
+    plants = {}
+    for i, (left, top) in enumerate((
+        (-22, -21), (-15, -22), (-7, -20), (-2, -22), (7, -21), (16, -22),
+        (-20, -15), (-12, -16), (-4, -15), (3, -15), (10, -16), (17, -15),
+        (-22, -9), (-16, -11), (-15, -6), (13, -10), (19, -8), (12, -4),
+        (-21, -2), (-15, -1), (17, -2), (20, 5), (13, 5), (-16, 5),
+        (-21, 7), (-15, 10), (17, 10), (12, 11),
+        (-20, 14), (-10, 13), (-5, 12), (3, 14), (9, 13), (18, 16),
+        (-22, 19), (-13, 18), (-6, 20), (0, 18), (7, 20), (13, 18),
+    )):
+        for dy, row in enumerate(patches[i % len(patches)]):
+            for dx, mark in enumerate(row):
+                if mark != ".":
+                    plants[left + dx, top + dy] = REEDS if mark == "#" else FLOWERS
+    return plants
 
 
 def ground(x, y):
@@ -50,11 +79,18 @@ def fireflies(x, y, name, seed):
 
 def crossing_edits(paint, spawn):
     edits = [{"op": "scene.property.set", "field": "game_projection", "value": "isometric_2_to_1"}]
-    for y in range(-12, 13):
-        for x in range(-12, 13):
+    plants = outer_plants()
+    cells = range(-PAINT_RADIUS, PAINT_RADIUS + 1)
+    for y in cells:
+        for x in cells:
             tile = ground(x, y)
             edits.append(paint("Ground", x, y, tile))
-            edge = max(abs(x), abs(y)) == 12
+            radius = max(abs(x), abs(y))
+            if radius > BOUNDARY:
+                if tile == MEADOW and (x, y) in plants:
+                    edits.append(paint("Decor", x, y, plants[x, y]))
+                continue
+            edge = radius == BOUNDARY
             if tile == WATER or edge or (x, y) in ROCKS:
                 edits.append(paint("Collision", x, y, 1))
             if edge and tile == MEADOW:
