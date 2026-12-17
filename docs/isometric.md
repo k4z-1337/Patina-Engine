@@ -1,6 +1,6 @@
 # Make a playable diamond map
 
-Choose **Map → Game · Diamond isometric** in Studio, save the scene and press **Play**. To switch back, stop Play and choose **Game · Top down**. This branch uses the scene’s game projection in Play and in web and desktop exports.
+Choose **Map → Game · Diamond isometric** in Studio, save the scene and press **Play**. To switch back, stop Play and choose **Game · Top down**. Patina uses the scene’s game projection in Play and in web and desktop exports.
 
 **I** in Edit mode changes only this tab’s view. A fresh tab follows the game projection until you change its view. If the map looks different from the game, check **Map → Editor view only**. You can paint a diamond game from above.
 
@@ -51,6 +51,8 @@ Preview `transaction_apply` with `dry_run:true`, then repeat with `dry_run:false
 
 Paint in cell coordinates. Place entities in logical pixels. A 32 × 32 cell draws as a 32 × 16 diamond. Each step along positive X goes 16 pixels right and 8 down. Positive Y goes 16 left and 8 down. **Right** increases X and decreases Y. Collision stays on the square grid.
 
+With multiple imported actors, Play starts on the first controllable one in scene ID order. The exported game also supports switching actors with **Tab**. Studio reserves **Tab** for keyboard focus.
+
 A starter character at `[0,0]` stands with its feet at `[16,16]`. Imported sprites use their pivot. Sprites stay upright and overlap according to projected depth. The camera follows the player within the projected map bounds. Leave enough painted ground beyond the walkable edge to cover the corners. Firefly Crossing adds 11 cells per side for a 320 × 180 game view.
 
 The `viewport` call above takes projected world pixels. Its response includes these fields.
@@ -94,4 +96,4 @@ Check **Problems** or `scene_validate` before **File → Export game…**. To ch
 
 - Use at most one player spawn. Place starter actors, props, imported sprites and Aseprite tilemaps on separate entities.
 - Use the scene grid size for starter terrain. For another grid size, assign a tileset to the layer. If `scene.isometric_collision` appears, check the **Collision** grid size and chunk bounds.
-- Rigs, spline terrain, destructible objects and active sprite masks require top-down play. Disable masks and set mask interaction to `none`, replace unsupported objects with sprites or choose **Game · Top down**.
+- Rigs, spline terrain, destructible objects and active sprite masks require top-down play. To keep an ordinary sprite visible, disable the mask, set `draw_sprite` to `true` and set mask interaction to `none`. Replace unsupported objects with sprites or choose **Game · Top down**.

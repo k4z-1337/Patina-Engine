@@ -10648,6 +10648,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 399. **Build plan in the SDK.** The installed guide scan reproduced two broken links from this handoff. Include the [build plan](build-plan.md) and both missing workflow definitions. Check all four referenced workflows byte for byte and scan every installed Markdown link. All 24 distribution tests pass locally. The publish decision remains separate.
 
+400. **Playable diamond maps** (`codex-isometric-projection`, in progress). Keep `game_projection` in schema 3 maps and the temporary editor view in its own history. Upgrade 2 → 3 preserves the top-down default. [Firefly Crossing](isometric.md) is an editable template generated through MCP. Rebuild it with `tools/export_verify/build_scenes.py`. On Linux, use `crossing.mjs` for the native and two browser walks and `diamond_tiles.mjs` for painted and imported tile pixels. The first walk crossed behind Wren, in front of Bram and stopped at logical (104, −104). Studio tested camera, lights, particles, depth, masks and picks on Mesa Vulkan and GL. The new lights-only resolve matched the prior lit frame on both Chromium backends. A legacy camera lerp could move an idle axis by one float step. The shared follow helper keeps it exact. Recheck timing on the integrated build. This checkpoint does not close the [remaining 2D work](build-plan.md).
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 For the active sequence after these goals, see [Current owner and next work](#current-owner-and-next-work).

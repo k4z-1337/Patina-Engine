@@ -65,6 +65,7 @@ import struct
 import subprocess
 import sys
 import zlib
+from pathlib import Path
 
 BRICK = (178, 74, 52)
 MORTAR = (214, 204, 180)
@@ -416,6 +417,13 @@ run = subprocess.run([mcp, "--batch", "--project", root, *scene_args, "--write"]
 if run.returncode != 0:
     sys.exit(run.stderr)
 results = json.loads(run.stdout)
-if kind == "crossing" and results[-3]["total"]:
-    sys.exit(json.dumps(results[-3]["problems"]))
+if kind == "crossing":
+    if results[-3]["total"]:
+        sys.exit(json.dumps(results[-3]["problems"]))
+    # Rebuild the shipped example over MCP on every run, including hosted browser proof.
+    template = Path(__file__).resolve().parents[1] / "distribution/templates/FireflyCrossing"
+    for name in ("patina.project.json", "scenes/main.scene.json"):
+        generated = json.loads((Path(root) / name).read_text(encoding="utf-8"))
+        if generated != json.loads((template / name).read_text(encoding="utf-8")):
+            sys.exit(f"The MCP-authored game differs from the editable Firefly Crossing {name}")
 print(os.path.join(root, results[-1]["directory"]))

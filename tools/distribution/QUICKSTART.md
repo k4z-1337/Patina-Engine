@@ -4,6 +4,8 @@ Extract the entire archive into a writable folder. Open **Patina Studio.app** on
 
 ## Open and play the starter project
 
+For a diamond map, copy `templates/FireflyCrossing` and run `./patina-studio --project MyCrossing` with your copy's path. Select **Play** and hold **Right** to walk behind Wren and in front of Bram. Follow the [isometric map guide](sdk/docs/isometric.md) to edit the bridge or build your own scene in MCP. The recorded walk below uses Meadowbrook.
+
 Copy `templates/Meadowbrook` to a working directory. From the extracted bundle folder run the command below, replacing the project path with your copy. On Windows PowerShell use `.\patina-studio.exe` in place of `./patina-studio`.
 
 ```sh
