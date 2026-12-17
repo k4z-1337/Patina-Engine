@@ -2,12 +2,14 @@
 
 A Patina project made with an older Patina should open in a newer one. Each durable format a project keeps carries its own version. The module that owns a format registers small steps that each move it up one version (version 1 to 2, then 2 to 3). A thin orchestrator in `engine_upgrade` finds the old files, runs the right steps, checks the result and reports everything before anything is written.
 
-## What upgrades today
+## Versions in this branch
+
+For an installed build that supports project upgrades, check its **Project upgrade** report or the formats listed by `project_upgrade` with `operation: "dry_run"`.
 
 | Format | Files | Version key | Current | Upgrades from |
 | --- | --- | --- | --- | --- |
 | Project manifest (`patina.project`) | `patina.project.json` | `format_version` (missing = 0) | 1 | 0, including no manifest at all |
-| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 2 | 0, 1 |
+| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 3 | 0, 1, 2 |
 | Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 2 | 0, 1 |
 | Sprite recipe (`patina.sprite_recipe`) | `*.sprite.json` | `version` (required) | 1 | (first version) |
 | Sprite import settings (`patina.sprite_import_settings`) | `*.ase.import.json`, `*.aseprite.import.json` | `schema_version` (missing = 1) | 1 | (first version) |
@@ -19,9 +21,19 @@ The sprite formats are at their first version, so they have no steps yet. Sprite
 
 Materials and audio loop sidecars recorded no version before main. Their version 0 is that unversioned layout, which this build still reads, so the upgrade's only step records `version: 1`. A material is rewritten the way Studio saves it, with the same definition. A loop sidecar keeps every key, including ones the engine does not read. `engine_material` and `engine_assets` register them. Saving an edited material or loop also writes version 1, but saving an unedited material writes nothing. The definition that Studio's material editor and MCP's `material_edit` give carries no version (only the file does), so a `version` key in it is refused as unknown. After an upgrade or a restore, Studio reopens the materials it held open from the rewritten files. A newer version is refused by Studio's material editor and loop tab, MCP's `material_*` and `sound_loop` tools, and the game's material loader, and it blocks the upgrade. Preview 1 refuses a material with a `version` key, so a material saved or upgraded on main no longer opens in Preview 1. Preview 1 ignores keys it does not know, so it still plays a version 1 loop sidecar. Preview 1's own materials are kept in [`testdata/upgrade/preview1/materials`](../testdata/upgrade/preview1/README.md). No Preview 1 loop sidecar was kept, so the test sidecar is [constructed](../testdata/upgrade/constructed/README.md) to match what Preview 1 Studio's loop tab wrote.
 
-New maps and prefabs use schema 2. The step from 1 to 2 records `"target": "entity"` on each existing `engine.tile_surface_filter`, including prefab overrides. A filter inherited without an override stays in the prefab. The upgrade reports each changed filter and keeps extension keys. A conflicting hand-written target blocks the step. Version 0 goes through version 1 first. The [constructed map and prefab](../testdata/upgrade/constructed/tile-filter-v1/README.md) cover this change.
+### Maps and prefabs
 
-Older maps and prefabs open with their original behaviour. Ordinary Save keeps the existing schema. It returns `upgrade_required` for a painted target or a new tile selection override that inherits its target from a prefab. A version 1 map would silently pin such an override to `entity` on reopen. Choose `entity` explicitly to keep that behaviour, or undo the selection, save other work and apply the reviewed upgrade before editing the selection again. A version 1 reader refuses a version 2 file. Restore the upgrade backup to return to the original bytes.
+New maps use schema 3. Prefabs stay at schema 2. Opening an older file reads it in memory. Ordinary Save keeps the destination's schema. If an edit needs a newer schema, Save leaves the file untouched and keeps the edit in memory. MCP returns `upgrade_required` with the field path and required version.
+
+**Tile filters (1 → 2).** This step records `"target": "entity"` on each existing `engine.tile_surface_filter`, including prefab overrides. A filter inherited without an override stays in the prefab. The upgrade reports each changed filter and keeps extension keys. A conflicting hand-written target blocks the step. Version 0 goes through version 1 first. The [constructed map and prefab](../testdata/upgrade/constructed/tile-filter-v1/README.md) cover this change.
+
+Saving a painted target or a new tile selection override that inherits its target from a prefab needs at least schema 2. A version 1 map would silently pin such an override to `entity` on reopen. Choose `entity` explicitly to keep that behaviour, or upgrade before editing the selection.
+
+**Game projection (2 → 3).** This map-only step keeps top-down play and all authored coordinates. The [version 2 Meadowbrook map](../testdata/upgrade/constructed/game-projection-v2/README.md) illustrates the default. An absent `properties.game_projection` means `orthogonal` and stays absent. An existing `orthogonal` value survives. Any other value in an older map, including `null` or `isometric_2_to_1`, blocks opening and upgrading. Preserve the original file and move the conflicting custom property to a different key before retrying.
+
+To play in diamond projection, upgrade the map first. Then set **Game projection** to `isometric_2_to_1` and save. The editor's temporary view is independent. Adding the field to an older map requires schema 3 even if you explicitly select `orthogonal`. If Save reports `upgrade_required`, undo the projection edit, save any other changes, review and apply the upgrade, then repeat the edit. Over MCP, use `scene.property.set` in `transaction_apply` with `field: "game_projection"`. Removing the field restores the top-down default.
+
+Older project readers refuse maps above their supported schema. Restore the upgrade backup to return to the original bytes. Upgrading a project leaves existing exports alone. When exporting again, use the matching player from this build. If you set `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER` yourself, rebuild that player too. An older player can ignore the diamond setting.
 
 Save As and direct SDK saves check the schema before replacing a destination without a recorded baseline. The check uses the upgrade inspector's 64 MiB file limit. If the destination is larger, choose a new filename to keep both copies.
 
@@ -33,17 +45,19 @@ Upgrading leaves asset paths alone. A path with `\` between folders (for example
 
 The test map is [constructed](../testdata/upgrade/constructed/README.md) from Preview 1's Meadowbrook.
 
-A Preview 1 project has maps and scripts but no `patina.project.json`. Upgrading it creates the manifest and upgrades its maps to version 2. The manifest records:
+### Project manifests
 
-- the map Patina already opened first: Preview's `scenes/meadowbrook.scene.json`, or else the first map directly inside a top-level `maps` or `scenes` folder;
-- `include_sample_assets: true`, which keeps the sample catalog older projects show;
-- `format_version: 1`.
+For a Preview 1 project without `patina.project.json`, upgrading creates the manifest and brings each map through versions 2 and 3.
 
-An existing unversioned manifest keeps all of its keys, such as `name` and script `triggers`, and gains the same three. With the manifest in place, the MCP server opens the project without `--scene`. The real Preview 1 files used in the tests are in [`testdata/upgrade/preview1`](../testdata/upgrade/preview1/README.md).
+- `default_scene` names the map Patina opened first, usually `scenes/meadowbrook.scene.json`. Otherwise it names the first map directly inside a top-level `maps` or `scenes` folder.
+- `include_sample_assets: true` keeps the sample catalog older projects show.
+- `format_version: 1` identifies the manifest version.
+
+An existing unversioned manifest keeps its keys, including `name` and script `triggers`. The upgrade fills in missing settings. With a valid `default_scene`, the MCP server opens the project without `--scene`. If the scan finds no map, the report warns that you still need `--scene`. The [Preview 1 fixtures](../testdata/upgrade/preview1/README.md) come from real projects.
 
 New projects start current. New empty projects, Studio's sample project and the distribution's Meadowbrook template all carry `format_version: 1`. A project whose manifest has a newer `format_version` (or one that is not a whole number) is refused when it is opened, by both Studio and the MCP server, with or without `--scene`. Nothing in it is read or written.
 
-Other durable data is not covered yet:
+### Other project data
 
 - Scripts (`.pscript`) have no version, so their compiler reports anything it no longer accepts.
 - Save archives keep their own per-game migrations (`engine_save::Migrations`).
