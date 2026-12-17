@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
+mod diagnostic;
 mod docs;
+pub(crate) use diagnostic::tool_error;
 pub(crate) use docs::docs;
 
 const WORKFLOW: [&str; 10] = [

@@ -343,3 +343,84 @@ fn current_specialist_tools_share_the_installed_manifest_schema() {
         "manifest"
     );
 }
+
+#[test]
+fn diagnostics_preserve_reflected_alternatives_and_explain_repair_before_any_retry() {
+    let project = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = client(project.path(), true, false, false, None);
+    let bad =
+        batch(json!([{"op":"scene.property.set","field":"game_projection","value":"diamond"}]));
+    let issue = c.call("transaction_apply", bad, false);
+    assert_eq!(issue["code"], "invalid_edit");
+    assert_eq!(
+        issue["offender"],
+        "edits[0].scene.properties.game_projection"
+    );
+    assert_eq!(issue["got"], "diamond");
+    assert_eq!(issue["mutated"], false);
+    assert_eq!(
+        issue["alternatives"],
+        json!(["orthogonal", "isometric_2_to_1"])
+    );
+    assert_eq!(issue["alternatives"], issue["expected"]["enum"]);
+    let action = &issue["repair"];
+    assert_eq!(action["tool"], "scene_properties");
+    let spec = c.call(
+        action["tool"].as_str().unwrap(),
+        action["arguments"].clone(),
+        true,
+    );
+    assert_eq!(spec["revision"], "0");
+    let wrong = c.call("entity_get", json!({"entity":14}), false);
+    assert_eq!(wrong["offender"], "entity");
+    assert_eq!(wrong["expected"]["type"], "string");
+    assert_eq!(wrong["got"], 14);
+    assert_eq!(
+        wrong["repair"],
+        json!({"tool":"tool_search","arguments":{"name":"entity_get"}})
+    );
+
+    let applied = c.call("transaction_apply", batch(json!([paint("Ground")])), true);
+    let stale = c.call("scene_save", json!({"expected_revision":"0"}), false);
+    assert_eq!(stale["code"], "revision_conflict");
+    assert_eq!(stale["expected"], "0");
+    assert_eq!(stale["actual"], applied["revision"]);
+    assert_eq!(stale["got"], stale["actual"]);
+    assert_eq!(stale["alternatives"], json!(["1"]));
+    assert_eq!(stale["repair"]["tool"], "session_info");
+    assert_eq!(stale["mutated"], false);
+}
+
+#[test]
+fn repair_suggestions_never_grant_permission_or_submit_an_edit() {
+    let project = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = client(project.path(), false, false, false, None);
+    for (name, args, grant) in [
+        (
+            "transaction_apply",
+            batch(json!([paint("Ground")])),
+            "write",
+        ),
+        (
+            "playtest_bot_run",
+            json!({"scenario":"town-gate-closed"}),
+            "execute",
+        ),
+    ] {
+        let error = c.call(name, args, false);
+        assert_eq!(error["expected"], grant);
+        assert_eq!(error["got"], json!({"write":false,"execute":false}));
+        assert_eq!(error["repair"]["tool"], "session_info");
+        assert_eq!(error["mutated"], false);
+        if grant == "write" {
+            assert_eq!(error["alternatives"], json!([{"dry_run":true}]));
+        }
+    }
+    assert_eq!(c.call("history_list", json!({}), true)["revision"], "0");
+}

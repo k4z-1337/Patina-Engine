@@ -156,7 +156,10 @@ impl Server {
                     .and_then(|()| session.call_with(name, access, args, lender));
                 let (is_error, mut data) = match result {
                     Ok(data) => (false, data),
-                    Err(e) => (true, e),
+                    Err(e) => (
+                        true,
+                        discovery::tool_error(session, name, access, &params["arguments"], e),
+                    ),
                 };
                 // A failed journey can still have captured the failing checkpoint.
                 // Send that PNG exactly once, just as for a passing journey.

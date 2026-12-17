@@ -168,7 +168,8 @@ impl Host {
         &self.tools
     }
     pub fn call(&mut self, name: &str, access: Access, args: Value) -> ToolResult {
-        self.call_with(name, access, args, None)
+        self.call_with(name, access, args.clone(), None)
+            .map_err(|e| crate::discovery::tool_error(self, name, access, &args, e))
     }
     /// [`Self::call`], with the map's host for requests answered between lends.
     pub(crate) fn call_with(
@@ -255,7 +256,12 @@ impl Host {
                         self.permissions,
                         registry.clone(),
                     )
-                    .map_err(|e| fail(format!("Project files were saved; reopen the project to acquire a scene session: {e}")))?;
+                    .map_err(|e| {
+                        let mut err=fail(format!("Project files were saved. Reopen the project to acquire a scene session. {e}"));
+                        err["mutated"]=json!(true);
+                        err["hint"]=json!("Reopen the saved project before editing.");
+                        err
+                    })?;
                     s.set_actor(&self.actor);
                     let receipt = draft.inspect();
                     self.state = Workspace::Scene(Box::new(s));
