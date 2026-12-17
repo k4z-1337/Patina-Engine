@@ -1,0 +1,322 @@
+//! Discovery narrows presentation only. Named calls, including specialists,
+//! use the complete host registry and its normal permission checks.
+use crate::{
+    Permissions,
+    project::Host,
+    schema::{self, Access, Tool},
+    session::{ToolResult, arguments, failure},
+};
+use engine_core::digest::sha256_hex;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::OnceLock;
+
+const WORKFLOW: [&str; 10] = [
+    "session_info",
+    "scene_summary",
+    "schema_describe",
+    "transaction_apply",
+    "scene_validate",
+    "game_frame",
+    "playtest_bot_run",
+    "scene_save",
+    "docs_search",
+    "tool_search",
+];
+const LIST_BYTES: usize = 32 * 1024;
+const SEARCH_BYTES: usize = 64 * 1024;
+const ID_BYTES: usize = 1024;
+const FULL_PAGE: usize = 16;
+const MAX_RESULTS: u16 = 16;
+const QUERY_CHARS: usize = 256;
+pub(crate) const ID_ERROR: &str = "Use a JSON-RPC ID of at most 1024 encoded bytes for discovery.";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Surface {
+    Workflow,
+    Full,
+    Legacy,
+}
+
+impl Surface {
+    pub(crate) fn negotiate(capabilities: &Value) -> Result<Self, &'static str> {
+        match capabilities["experimental"]["patina"].get("toolSurface") {
+            None => Ok(Self::Workflow),
+            Some(v) if v == "workflow" => Ok(Self::Workflow),
+            Some(v) if v == "legacy" => Ok(Self::Legacy),
+            Some(v) if v == "full" => Ok(Self::Full),
+            _ => {
+                Err("Set capabilities.experimental.patina.toolSurface to workflow, full or legacy.")
+            }
+        }
+    }
+}
+
+pub(crate) fn bounded_id(id: &Value) -> bool {
+    id.to_string().len() <= ID_BYTES
+}
+
+fn permissions(host: &Host) -> Permissions {
+    Permissions {
+        write: host.writable(),
+        execute: host.executable(),
+    }
+}
+
+/// List and search disclose the very same schemas and effective grant hints.
+fn listed(tool: &Tool, grant: Permissions) -> Option<Value> {
+    let read = match tool.access {
+        Access::Write if !grant.write => return None,
+        Access::Execute if !grant.execute => return None,
+        Access::Read => true,
+        Access::PreviewOrWrite => !grant.write,
+        Access::ReadWriteExecute => !grant.write && !grant.execute,
+        Access::Write | Access::Execute => false,
+    };
+    let annotations = if read {
+        json!({"readOnlyHint":true,"openWorldHint":false})
+    } else {
+        json!({"destructiveHint":!schema::destructive_commands(tool.name).is_empty(),
+               "openWorldHint":false})
+    };
+    Some(json!({
+        "name":tool.name,"description":tool.description,"inputSchema":tool.input,
+        "annotations":annotations
+    }))
+}
+
+fn digest(mut input: Value) -> String {
+    input.sort_all_objects();
+    sha256_hex(input.to_string().as_bytes())
+}
+
+/// Fingerprint the running interface. Distribution builds and local builds
+/// can share a package version while carrying different tools.
+pub(crate) fn build_id() -> String {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut tools = schema::tools();
+        tools.extend(crate::progress::tools());
+        let signatures = tools
+            .iter()
+            .map(|t| {
+                let grants = [false, true]
+                    .into_iter()
+                    .flat_map(|write| [false, true].map(|execute| Permissions { write, execute }));
+                let access = grants
+                    .map(|grant| listed(t, grant).map(|v| v["annotations"].clone()))
+                    .collect::<Vec<_>>();
+                json!([t.name, t.description, t.input, access])
+            })
+            .collect::<Vec<_>>();
+        let hash = digest(json!([
+            WORKFLOW,
+            signatures,
+            schema::TOOL_DOCS,
+            schema::OUTPUT_DOCS
+        ]));
+        format!("{}+{}", env!("CARGO_PKG_VERSION"), hash)
+    })
+    .clone()
+}
+
+/// A cursor addresses only its original ordered, filtered result set. The
+/// number is a fixed-width row index on the wire and a local index in memory.
+struct Page {
+    key: String,
+    start: usize,
+    total: u32,
+}
+impl Page {
+    fn new(scope: Value, entries: &[Value], cursor: Option<&str>) -> Result<Self, &'static str> {
+        let total = u32::try_from(entries.len()).map_err(|_| "Too many catalogue entries.")?;
+        let key = digest(json!([build_id(), scope, entries]));
+        let start = if let Some(cursor) = cursor {
+            let index = cursor
+                .strip_prefix(&key)
+                .and_then(|s| s.strip_prefix('.'))
+                .and_then(|s| s.parse::<u32>().ok().filter(|n| n.to_string() == s))
+                .filter(|n| *n > 0 && *n < total)
+                .ok_or("Invalid or stale cursor. Restart the same search without a cursor.")?;
+            usize::try_from(index).map_err(|_| "Cursor exceeds this catalogue.")?
+        } else {
+            0
+        };
+        Ok(Self { key, start, total })
+    }
+    fn annotate(&self, page: &mut Value, end: usize) -> Result<(), &'static str> {
+        let end = u32::try_from(end).map_err(|_| "Too many catalogue entries.")?;
+        if end < self.total {
+            page["nextCursor"] = json!(format!("{}.{end}", self.key));
+        }
+        Ok(())
+    }
+}
+
+/// Measure the complete JSON-RPC response, including ID, optional cursor and
+/// trailing newline. Never split a tool's schema across two MCP pages.
+pub(crate) fn list(
+    host: &Host,
+    surface: Surface,
+    id: &Value,
+    params: Option<&Value>,
+) -> Result<Value, &'static str> {
+    let cursor = params
+        .and_then(|p| p.get("cursor"))
+        .map(|v| v.as_str().ok_or("Expected a string cursor."))
+        .transpose()?;
+    if cursor.is_some() && surface != Surface::Full {
+        return Err("Only the full catalogue accepts a tools/list cursor.");
+    }
+    let grant = permissions(host);
+    let entries: Vec<_> = if host.is_cold() || surface == Surface::Full {
+        host.tools()
+            .iter()
+            .filter_map(|t| listed(t, grant))
+            .collect()
+    } else if surface == Surface::Legacy {
+        static BASE: OnceLock<Vec<Tool>> = OnceLock::new();
+        let mut entries: Vec<_> = BASE
+            .get_or_init(schema::legacy_tools)
+            .iter()
+            .filter_map(|t| listed(t, grant))
+            .collect();
+        if host.has_archive() {
+            entries.extend(
+                crate::progress::tools()
+                    .iter()
+                    .filter_map(|t| listed(t, grant)),
+            );
+        }
+        entries
+    } else {
+        WORKFLOW
+            .iter()
+            .filter_map(|&name| host.tools().iter().find(|t| t.name == name))
+            .filter_map(|t| listed(t, grant))
+            .collect()
+    };
+    let full = (surface == Surface::Full)
+        .then(|| Page::new(json!("tools/list"), &entries, cursor))
+        .transpose()?;
+    let start = full.as_ref().map_or(0, |p| p.start);
+    let mut end = full.as_ref().map_or(entries.len(), |_| {
+        start.saturating_add(FULL_PAGE).min(entries.len())
+    });
+    loop {
+        let mut result = json!({"tools":&entries[start..end]});
+        if let Some(page) = &full {
+            page.annotate(&mut result, end)?;
+        }
+        let wire = json!({"jsonrpc":"2.0","id":id,"result":result});
+        if wire.to_string().len() < LIST_BYTES {
+            return Ok(result);
+        }
+        if full.is_none() || end - start <= 1 {
+            return Err(
+                "Tool list too large. Use a short request ID and the full paged catalogue.",
+            );
+        }
+        end -= 1;
+    }
+}
+
+pub(crate) fn search_tool() -> Tool {
+    Tool {
+        name: "tool_search",
+        access: Access::Read,
+        description: "Find specialist schemas, then call the returned names directly.",
+        input: json!({
+            "type":"object","additionalProperties":false,
+            "properties":{
+                "name":{"type":"string","minLength":1,"maxLength":256},
+                "query":{"type":"string","minLength":1,"maxLength":256},
+                "limit":{"type":"integer","minimum":1,"maximum":MAX_RESULTS},
+                "cursor":{"type":"string","maxLength":80}
+            },
+            "not":{"required":["name","query"]}
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    name: Option<String>,
+    query: Option<String>,
+    limit: Option<u16>,
+    cursor: Option<String>,
+}
+
+pub(crate) fn search(host: &Host, args: Value) -> ToolResult {
+    let a: Search = arguments(args)?;
+    if a.name.is_some() && a.query.is_some()
+        || a.name
+            .iter()
+            .chain(a.query.iter())
+            .any(|s| s.trim().is_empty() || s.chars().count() > QUERY_CHARS)
+    {
+        return Err(failure(
+            "invalid_search",
+            "Expected one tool name or a search term of 1..256 characters.",
+            "name/query",
+            "Supply a name, a query or neither to browse.",
+        ));
+    }
+    let grant = permissions(host);
+    let needle = a.query.as_deref().unwrap_or_default().to_lowercase();
+    let hits = host
+        .tools()
+        .iter()
+        .filter(|t| a.name.as_deref().is_none_or(|name| name == t.name))
+        .filter(|t| needle.is_empty() || schema::tool_hit(t, &needle).is_some())
+        .filter_map(|t| listed(t, grant))
+        .collect::<Vec<_>>();
+    matches_page(
+        hits,
+        json!(["tool_search", a.name, needle, grant.write, grant.execute]),
+        a.limit.unwrap_or(8),
+        a.cursor.as_deref(),
+    )
+}
+
+/// Both search tools send structured data and a textual copy for older clients.
+/// Reserve the maximum discovery ID and the fixed JSON-RPC wrapper as well.
+fn matches_page(hits: Vec<Value>, scope: Value, limit: u16, cursor: Option<&str>) -> ToolResult {
+    if !(1..=MAX_RESULTS).contains(&limit) {
+        return Err(failure(
+            "invalid_page",
+            "Expected limit in 1..=16.",
+            "limit",
+            "Use a smaller page or omit limit.",
+        ));
+    }
+    let page = Page::new(scope, &hits, cursor).map_err(|e| {
+        failure(
+            "invalid_cursor",
+            e,
+            "cursor",
+            "Restart the same query without a cursor.",
+        )
+    })?;
+    let start = page.start;
+    let mut end = start.saturating_add(usize::from(limit)).min(hits.len());
+    loop {
+        let mut out = json!({"matches":&hits[start..end],"total":page.total,"build":build_id()});
+        page.annotate(&mut out, end)
+            .map_err(|e| failure("invalid_page", e, "cursor", "Restart the query."))?;
+        let wire = crate::protocol::tool_result(&out, None, false);
+        if wire.to_string().len() < SEARCH_BYTES - ID_BYTES - 64 {
+            return Ok(out);
+        }
+        if end - start <= 1 {
+            return Err(failure(
+                "result_too_large",
+                "An individual result exceeds the 64 KiB response limit.",
+                "matches",
+                "Request the full paged catalogue or a more specific component schema.",
+            ));
+        }
+        end -= 1;
+    }
+}

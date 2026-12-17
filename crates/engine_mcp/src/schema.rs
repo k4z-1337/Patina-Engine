@@ -373,6 +373,10 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
         "Search the live component and property descriptions by substring.",
     ),
     (
+        "tool_search",
+        "Find callable specialist tools by exact name or by a term in their help, operations or options. Follow nextCursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
+    ),
+    (
         "entity_get",
         "Read stored component overrides and prefab ID on one scene entity.",
     ),
@@ -533,7 +537,15 @@ pub fn named_values(schema: &Value) -> Vec<&str> {
     out
 }
 
+/// Start from the single-page compatibility schemas. Extend only the current
+/// catalogue so existing clients can still request their original signatures.
 pub fn tools() -> Vec<Tool> {
+    let mut tools = legacy_tools();
+    tools.push(crate::discovery::search_tool());
+    tools
+}
+
+pub(crate) fn legacy_tools() -> Vec<Tool> {
     // With no declared keys, additionalProperties:false already permits only {}.
     let none = json!({"type":"object","additionalProperties":false});
     let revision = object(

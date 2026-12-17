@@ -161,6 +161,9 @@ impl Host {
             Workspace::Cold { .. } | Workspace::Upgrade { .. }
         )
     }
+    pub(crate) fn has_archive(&self) -> bool {
+        matches!(&self.state, Workspace::Scene(s) if s.archive.is_some())
+    }
     pub fn tools(&self) -> &[Tool] {
         &self.tools
     }
@@ -177,6 +180,9 @@ impl Host {
     ) -> ToolResult {
         if name == "project_upgrade" {
             return self.upgrade(args);
+        }
+        if name == "tool_search" && !self.is_cold() {
+            return crate::discovery::search(self, args);
         }
         let writable = self.writable();
         let (root, registry, draft) = match &mut self.state {
