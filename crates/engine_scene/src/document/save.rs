@@ -56,6 +56,7 @@ fn old_version(found: u32) -> Result<bool, SceneSdkError> {
 // equivalent key, including in a sparse override. Never convert painted_map to entity.
 fn old_filter(
     filter: Option<&mut Value>,
+    prefab_instance: bool,
     original: Option<&SavedComponents>,
     found: u32,
     path: impl FnOnce() -> String,
@@ -63,16 +64,19 @@ fn old_filter(
     let Some(fields) = filter.and_then(Value::as_object_mut) else {
         return Ok(());
     };
-    let Some(target) = fields.get("target") else {
-        return Ok(());
-    };
-    if target == "painted_map" {
+    // A new sparse override inherits the prefab's target, which can be painted_map.
+    // The legacy reader would pin it to entity on reopen, losing that inheritance.
+    let target = fields.get("target");
+    if (prefab_instance && target.is_none()) || target.is_some_and(|t| t == "painted_map") {
         return Err(SceneSdkError::UpgradeRequired {
             path: path(),
             found,
             required: 2,
         });
     }
+    let Some(target) = target else {
+        return Ok(());
+    };
     if target != "entity" {
         return Err(SceneSdkError::ValidationFailed {
             component: TILE_FILTER.to_owned(),
@@ -110,8 +114,8 @@ fn previous<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, Sc
 
 impl SceneDocument {
     /// Serialize for a normal save over the map whose checked disk contents are `original`.
-    /// Existing versions 0 and 1 stay readable by the originating build. A painted target
-    /// requires a reviewed project upgrade first.
+    /// Existing versions 0 and 1 stay readable by the originating build. A painted target or
+    /// a filter override inheriting its target requires a reviewed project upgrade first.
     pub fn to_json_for_save(&self, original: &str) -> Result<String, SceneSdkError> {
         self.save_text(serde_json::from_str(original)?)
     }
@@ -125,6 +129,7 @@ impl SceneDocument {
         for (id, record) in &mut copy.entities {
             old_filter(
                 record.components.get_mut(TILE_FILTER),
+                record.prefab.is_some(),
                 original.entities.get(id).map(|entity| &entity.components),
                 original.schema_version,
                 || format!("/entities/{}/components/{TILE_FILTER}/target", id.0),
@@ -156,6 +161,7 @@ impl PrefabDocument {
         copy.schema_version = original.schema_version;
         old_filter(
             copy.components.get_mut(TILE_FILTER),
+            false,
             Some(&original.components),
             original.schema_version,
             || format!("/components/{TILE_FILTER}/target"),

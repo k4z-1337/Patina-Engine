@@ -264,6 +264,13 @@ pub(crate) fn decimal(value: &str, path: &str) -> Result<u64, Value> {
         })
 }
 fn scene_error(e: SceneSdkError) -> Value {
+    if let SceneSdkError::MapSaveTooLarge { bytes, limit } = &e {
+        return json!({
+            "code":"scene_too_large", "path":"scene", "message":e.to_string(),
+            "expected":format!("at most {limit} bytes"), "got":bytes.to_string(),
+            "hint":"Reduce scene size before saving."
+        });
+    }
     if let SceneSdkError::UpgradeRequired {
         path,
         found,
@@ -273,7 +280,7 @@ fn scene_error(e: SceneSdkError) -> Value {
         return json!({
             "code": SceneSdkError::UPGRADE_REQUIRED, "message": e.to_string(), "path": path,
             "expected": format!("schema_version >= {required}"), "got": found,
-            "hint": "Undo the painted_map edit and save other changes. Review and apply project_upgrade, then set the target again."
+            "hint": "Undo the selection or explicitly choose entity, then save other changes. Review and apply project_upgrade before painting or inheriting the target."
         });
     }
     failure(
@@ -1947,22 +1954,12 @@ impl Session {
                 "Reopen the externally edited scene before reapplying your edits.",
             ));
         }
-        // Save never upgrades a file. The lender checks its own original in KnownMapFiles::save.
-        let text = match &self.disk {
-            Disk::Baseline { bytes, .. } => self.doc.to_json_for_save(bytes),
-            Disk::Lent { .. } => self.doc.to_json_pretty(),
-        }
-        .map_err(scene_error)?;
-        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SCENE_BYTES {
-            return Err(failure(
-                "scene_too_large",
-                "Scene exceeds 32 MiB",
-                "scene",
-                "Reduce scene size before saving.",
-            ));
-        }
+        // Both hosts limit the exact bytes for the destination version.
         match &mut self.disk {
             Disk::Baseline { bytes, .. } => {
+                let text = self.doc.to_json_for_save(bytes).map_err(scene_error)?;
+                engine_scene::document::check_map_save_size(&text, MAX_SCENE_BYTES)
+                    .map_err(scene_error)?;
                 engine_scene::document::write_replacement(&self.path, |f| {
                     f.write_all(text.as_bytes())
                 })
@@ -1977,8 +1974,8 @@ impl Session {
             // knows this one: written over the map as opened and its recovery copy cleared. A
             // map someone else saved since is refused, and the edits go to its recovery copy.
             Disk::Lent { known, saved, .. } => {
-                known.save(&self.doc, &self.opened).map_err(|e| {
-                    if matches!(e, SceneSdkError::UpgradeRequired { .. }) {
+                known.save_with_limit(&self.doc, &self.opened, MAX_SCENE_BYTES).map_err(|e| {
+                    if matches!(e, SceneSdkError::UpgradeRequired { .. } | SceneSdkError::MapSaveTooLarge { .. }) {
                         return scene_error(e);
                     }
                     let words = e.to_string();

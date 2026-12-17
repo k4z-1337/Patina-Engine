@@ -50,7 +50,7 @@ pub enum SceneSdkError {
     },
     /// A field that cannot be written in the destination's version without a reviewed upgrade.
     #[error(
-        "Cannot save `{path}` as painted_map in schema {found}. This target requires schema {required}. The edits are still open. Undo the target change and save other edits, then review and apply Project upgrade (MCP project_upgrade) before choosing painted_map again."
+        "Cannot preserve painted_map or an inherited tile target at `{path}` in schema {found}. It requires schema {required}. The edits are still open. Undo the selection or explicitly choose entity, save other edits, then review and apply Project upgrade (MCP project_upgrade)."
     )]
     UpgradeRequired {
         /// JSON pointer to the field in the map or prefab.
@@ -59,6 +59,14 @@ pub enum SceneSdkError {
         found: u32,
         /// First schema version that represents the field.
         required: u32,
+    },
+    /// The serialized destination exceeds the caller's limit. No file was written.
+    #[error("The saved map needs {bytes} bytes, over the {limit} byte limit.")]
+    MapSaveTooLarge {
+        /// Size after adapting to the destination's schema.
+        bytes: u64,
+        /// Maximum bytes the saving host accepts.
+        limit: u64,
     },
     /// The project's manifest was written by a newer Patina ([`crate::project::check_manifest_version`]).
     /// Nothing was opened or written.

@@ -190,6 +190,43 @@ fn legacy_saves(c: &mut Client, root: &Path) {
 }
 
 #[test]
+fn a_legacy_map_cannot_silently_rebind_a_filter_inherited_from_a_newer_prefab() {
+    use engine_scene::material::TILE_FILTER;
+    let project = loom_project();
+    let root = project.path();
+    let original = fs::read(root.join(LOOM_MAP)).unwrap();
+    let prefab = root.join(LOOM_PREFAB);
+    // A newer prefab has been brought into an older project.
+    let mut authored =
+        engine_scene::PrefabDocument::from_json(&fs::read_to_string(&prefab).unwrap()).unwrap();
+    authored.components.insert(
+        TILE_FILTER.into(),
+        json!({"target":"painted_map","layer":"Ground","tile_id":0}),
+    );
+    fs::write(prefab, authored.to_json_pretty().unwrap()).unwrap();
+    let mut c = Client::launch(command(root, LOOM_MAP, true));
+    let initial = c.call("entity_get", json!({"entity":"3"}), true);
+    assert!(initial["components"].get(TILE_FILTER).is_none());
+    let edit = c.call("transaction_apply",json!({
+        "expected_revision":initial["revision"],"dry_run":false,"label":"Override only the tile",
+        "edits":[{"op":"component.set","entity":"3","component":TILE_FILTER,"field":"tile_id","value":1}]
+    }),true);
+    let revision = json!({"expected_revision":edit["revision"]});
+    let refusal = c.call("scene_save", revision.clone(), false);
+    assert_eq!(refusal["code"], "upgrade_required", "{refusal}");
+    assert_eq!(
+        refusal["path"],
+        format!("/entities/3/components/{TILE_FILTER}/target")
+    );
+    assert_eq!(fs::read(root.join(LOOM_MAP)).unwrap(), original);
+    c.call("undo", revision, true);
+    assert_eq!(
+        c.call("entity_get", json!({"entity":"3"}), true)["components"],
+        initial["components"]
+    );
+}
+
+#[test]
 fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
     use engine_scene::material::TILE_FILTER;
     let project = loom_project();

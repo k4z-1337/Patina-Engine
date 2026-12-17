@@ -1120,19 +1120,41 @@ impl KnownMapFiles {
     /// # Errors
     /// [`Self::check`]'s refusal, with the map not written; or the write's failure.
     pub fn save(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
-        let original = self.checked_original(path).map_err(|refused| {
-            let kept = match doc.write_autosave(path) {
-                Ok(_) => "Your edits are kept unsaved and in its recovery copy.".to_owned(),
-                Err(e) => format!(
-                    "Your edits are kept unsaved, but its recovery copy could not be written: {e}."
-                ),
-            };
-            SceneSdkError::Io(format!(
-                "{refused} {kept} Save Scene As to keep them in another file, or reopen the map \
+        self.save_with_limit(doc, path, u64::MAX)
+    }
+
+    /// As [`Self::save`], with a host byte limit on the exact file to write. An older
+    /// destination may be smaller than the in-memory document's current snapshot.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::MapSaveTooLarge`] before writing a map or recovery copy,
+    /// or the same errors as [`Self::save`].
+    pub fn save_with_limit(
+        &mut self,
+        doc: &SceneDocument,
+        path: &Path,
+        limit: u64,
+    ) -> Result<(), SceneSdkError> {
+        let original = match self.checked_original(path) {
+            Ok(original) => original,
+            Err(refused) => {
+                // On conflict the only possible output is a current-schema recovery copy.
+                if limit != u64::MAX {
+                    check_map_save_size(&doc.to_json_pretty()?, limit)?;
+                }
+                let kept = match doc.write_autosave(path) {
+                    Ok(_) => "Your edits are kept unsaved and in its recovery copy.".to_owned(),
+                    Err(e) => format!(
+                        "Your edits are kept unsaved, but its recovery copy could not be written: {e}."
+                    ),
+                };
+                return Err(SceneSdkError::Io(format!(
+                    "{refused} {kept} Save Scene As to keep them in another file, or reopen the map \
                  to load the newer one."
-            ))
-        })?;
-        self.write_checked(doc, path, original)?;
+                )));
+            }
+        };
+        self.write_checked(doc, path, original, limit)?;
         clear_map_recovery(path);
         Ok(())
     }
@@ -1150,7 +1172,7 @@ impl KnownMapFiles {
                  one."
             ))
         })?;
-        self.write_checked(doc, path, original)
+        self.write_checked(doc, path, original, u64::MAX)
     }
 
     fn write_checked(
@@ -1158,6 +1180,7 @@ impl KnownMapFiles {
         doc: &SceneDocument,
         path: &Path,
         original: Option<Vec<u8>>,
+        limit: u64,
     ) -> Result<(), SceneSdkError> {
         let text = match original {
             Some(bytes) => doc.to_json_for_save(
@@ -1165,11 +1188,26 @@ impl KnownMapFiles {
             )?,
             None => doc.save_text_at(path)?,
         };
+        check_map_save_size(&text, limit)?;
         self.check(path)?;
         write_document_text(path, &text)?;
         self.remember(path, text.as_bytes());
         Ok(())
     }
+}
+
+/// Check the UTF-8 bytes of the actual destination text before writing.
+///
+/// # Errors
+/// [`SceneSdkError::MapSaveTooLarge`] if the host's limit is exceeded.
+#[cfg(not(target_family = "wasm"))]
+pub fn check_map_save_size(text: &str, limit: u64) -> Result<(), SceneSdkError> {
+    let bytes = u64::try_from(text.len())
+        .map_err(|_| SceneSdkError::Io("Map length exceeds the file size range.".into()))?;
+    if bytes > limit {
+        return Err(SceneSdkError::MapSaveTooLarge { bytes, limit });
+    }
+    Ok(())
 }
 
 /// Map `scene`'s recovery copy as Studio recovers it: read with [`read_map_recovery`], parsed

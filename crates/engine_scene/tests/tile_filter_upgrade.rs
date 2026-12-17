@@ -347,6 +347,101 @@ fn ordinary_saves_keep_the_old_version_and_strip_only_synthesized_targets() {
     assert_eq!(saved, original);
 }
 
+#[cfg(feature = "materials")]
+#[test]
+fn legacy_map_saves_preserve_the_target_of_a_newer_prefab() {
+    use engine_scene::{SetPropertyCommand, UndoStack};
+
+    let registry = ComponentRegistry::with_engine_defaults();
+    let mut prefabs = PrefabRegistry::new();
+    let painted = json!({"target":"painted_map","layer":"Ground","tile_id":-1});
+    let mut prefab: Value = serde_json::from_str(PREFAB_V1).unwrap();
+    prefab["schema_version"] = json!(2);
+    prefab["components"][FILTER] = painted.clone();
+    prefabs.register(PrefabDocument::from_json(&prefab.to_string()).unwrap());
+    let resolved = |scene: &SceneDocument, id| {
+        scene.entities[&SceneEntityId(id)]
+            .resolve_components(&registry, &prefabs)
+            .unwrap()[FILTER]
+            .clone()
+    };
+    let mut map: Value = serde_json::from_str(MAP_V1).unwrap();
+    map["entities"]["1"]["components"]
+        .as_object_mut()
+        .unwrap()
+        .remove(FILTER);
+    for version in [0, 1] {
+        map["schema_version"] = json!(version);
+        let original = map.to_string();
+        let mut scene = SceneDocument::from_json(&original).unwrap();
+        let current = scene.to_json_pretty().unwrap();
+        let mut undo = UndoStack::new();
+        let mut set = |doc: &mut SceneDocument, id, field: &str, value| {
+            undo.execute(
+                doc,
+                &registry,
+                &prefabs,
+                SetPropertyCommand::new(SceneEntityId(id), FILTER, field, value, None),
+            )
+            .unwrap();
+        };
+
+        // A standalone sparse filter defaults to entity. An untouched instance
+        // inherits the prefab, while a pre-existing legacy override pins entity.
+        set(&mut scene, 1, "tile_id", json!(7));
+        let saved = scene.to_json_for_save(&original).unwrap();
+        let reopened = SceneDocument::from_json(&saved).unwrap();
+        assert_eq!(
+            resolved(&reopened, 1),
+            json!({"target":"entity","layer":"","tile_id":7})
+        );
+        assert_eq!(resolved(&reopened, 2)["target"], "entity");
+        assert_eq!(resolved(&reopened, 3), painted);
+
+        // Overriding only tile_id on a prefab must keep inheriting its target.
+        set(&mut scene, 3, "tile_id", json!(4));
+        let inherited = json!({"target":"painted_map","layer":"Ground","tile_id":4});
+        assert_eq!(resolved(&scene, 3), inherited);
+        let error = scene.to_json_for_save(&saved).unwrap_err();
+        assert!(
+            matches!(error, SceneSdkError::UpgradeRequired {path, found, required:2}
+            if found == version && path == "/entities/3/components/engine.tile_surface_filter/target")
+        );
+        assert_eq!(
+            scene.entities[&SceneEntityId(3)].components[FILTER],
+            json!({"tile_id":4})
+        );
+        let upgraded = scene.to_json_for_save(&current).unwrap();
+        let reopened = SceneDocument::from_json(&upgraded).unwrap();
+        assert_eq!(resolved(&reopened, 3), inherited);
+        assert_eq!(reopened, scene);
+
+        set(&mut scene, 3, "target", json!("entity"));
+        let saved = scene.to_json_for_save(&saved).unwrap();
+        let stored: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(stored["schema_version"], version);
+        assert_eq!(
+            stored["entities"]["1"]["components"][FILTER],
+            json!({"tile_id":7})
+        );
+        assert_eq!(
+            stored["entities"]["3"]["components"][FILTER],
+            json!({"tile_id":4})
+        );
+        let reopened = SceneDocument::from_json(&saved).unwrap();
+        assert_eq!(
+            resolved(&reopened, 3),
+            json!({"target":"entity","layer":"Ground","tile_id":4})
+        );
+        undo.undo(&mut scene, &registry, &prefabs).unwrap();
+        assert_eq!(resolved(&scene, 3), inherited);
+        assert!(matches!(
+            scene.to_json_for_save(&saved),
+            Err(SceneSdkError::UpgradeRequired { .. })
+        ));
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn held_and_direct_map_saves_keep_the_legacy_schema_until_the_upgrade() {
@@ -406,6 +501,29 @@ fn held_and_direct_map_saves_keep_the_legacy_schema_until_the_upgrade() {
     known.save(&scene, &file).unwrap();
     assert_eq!(fs::read_to_string(file).unwrap(), snapshot);
     assert!(!sidecar.exists());
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_limited_save_measures_the_file_it_will_write_including_legacy_fields() {
+    use engine_scene::document::KnownMapFiles;
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("loom.scene.json");
+    fs::write(&file, MAP_V1).unwrap();
+    let mut known = KnownMapFiles::default();
+    let mut doc = known.load(&file).unwrap();
+    doc.name = "A loom".into();
+    let wanted = MAP_V1.replace("\"Loom\"", "\"A loom\"");
+    assert!(doc.to_json_pretty().unwrap().len() > wanted.len());
+    let exact = u64::try_from(wanted.len()).unwrap();
+    assert!(matches!(
+        known.save_with_limit(&doc, &file, exact - 1),
+        Err(SceneSdkError::MapSaveTooLarge { bytes, limit }) if bytes == exact && limit == exact - 1
+    ));
+    assert_eq!(fs::read_to_string(&file).unwrap(), MAP_V1);
+    known.save_with_limit(&doc, &file, exact).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), wanted);
 }
 
 #[cfg(not(target_family = "wasm"))]

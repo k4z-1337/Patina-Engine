@@ -21,7 +21,7 @@ Materials and audio loop sidecars recorded no version before main. Their version
 
 New maps and prefabs use schema 2. The step from 1 to 2 records `"target": "entity"` on each existing `engine.tile_surface_filter`, including prefab overrides. A filter inherited without an override stays in the prefab. The upgrade reports each changed filter and keeps extension keys. A conflicting hand-written target blocks the step. Version 0 goes through version 1 first. The [constructed map and prefab](../testdata/upgrade/constructed/tile-filter-v1/README.md) cover this change.
 
-Older maps and prefabs open with their original behaviour. Ordinary Save keeps the existing schema and returns `upgrade_required` for a painted target. Undo that edit, save other work, review and apply the upgrade, then choose `painted_map`. A version 1 reader refuses a version 2 file. Restore the upgrade backup to return to the original bytes.
+Older maps and prefabs open with their original behaviour. Ordinary Save keeps the existing schema. It returns `upgrade_required` for a painted target or a new tile selection override that inherits its target from a prefab. A version 1 map would silently pin such an override to `entity` on reopen. Choose `entity` explicitly to keep that behaviour, or undo the selection, save other work and apply the reviewed upgrade before editing the selection again. A version 1 reader refuses a version 2 file. Restore the upgrade backup to return to the original bytes.
 
 Save As and direct SDK saves check the schema before replacing a destination without a recorded baseline. The check uses the upgrade inspector's 64 MiB file limit. If the destination is larger, choose a new filename to keep both copies.
 
