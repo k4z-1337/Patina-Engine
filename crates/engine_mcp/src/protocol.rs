@@ -158,8 +158,10 @@ impl Server {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
-                let image = if matches!(name, "animator_sample" | "game_frame" | "playtest_bot_run")
-                    && !is_error
+                // A failed journey can still have captured the failing checkpoint.
+                // Send that PNG exactly once, just as for a passing journey.
+                let image = if name == "playtest_bot_run"
+                    || (!is_error && matches!(name, "animator_sample" | "game_frame"))
                 {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
