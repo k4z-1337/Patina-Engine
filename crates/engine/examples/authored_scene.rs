@@ -41,6 +41,8 @@ mod frame_budget;
 mod pixel_glyphs;
 #[path = "common/scene_menu.rs"]
 mod scene_menu;
+#[path = "authored_scene/sprite_startup.rs"]
+mod sprite_startup;
 
 #[derive(serde::Deserialize)]
 struct Project {
@@ -311,6 +313,9 @@ fn load(world: &mut World, res: &mut Resources) {
             // and MCP's debug_session; only their art may arrive later.
             #[cfg(feature = "destruction-2d")]
             destruction::start(world, res, destructibles);
+            if diamond {
+                sprite_startup::begin(world, res);
+            }
             res.insert(Cast {
                 actors: actor_ids,
                 active: 0,
@@ -1690,8 +1695,8 @@ pub(crate) fn main() {
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(Physics2dPlugin)
         .add_system(Stage::Startup, begin)
-        // After input's own PreUpdate, so the pause holds before this frame's fixed steps.
-        .add_system(Stage::PreUpdate, scene_menu::keys)
+        // After input and native sprite binding, before this frame's fixed steps.
+        .add_system(Stage::PreUpdate, sprite_startup::controls)
         .add_system(Stage::Update, load)
         .add_system(Stage::Update, spawn_own_tilesets)
         .add_system(Stage::Update, select_actor)
@@ -1758,6 +1763,10 @@ pub(crate) fn main() {
         loop {
             app.tick_frame_with_dt(std::time::Duration::from_millis(17));
             frames = frames.saturating_add(1);
+            if let Some(failure) = app.resources.get::<sprite_startup::Failure>() {
+                eprintln!("{}", failure.0);
+                std::process::exit(1);
+            }
             let ready = app
                 .resources
                 .get::<Cast>()
@@ -1782,8 +1791,11 @@ pub(crate) fn main() {
                 let player = app
                     .resources
                     .get::<Cast>()
-                    .and_then(|c| c.starter_player)
-                    .and_then(|(p, _)| app.world.get::<&Transform>(p).ok().map(|t| t.position))
+                    .and_then(|c| match game_projection(&app.resources) {
+                        GridProjection::Isometric2to1 => c.actors.get(c.active).copied(),
+                        GridProjection::Orthogonal => c.starter_player.map(|(player, _)| player),
+                    })
+                    .and_then(|p| app.world.get::<&Transform>(p).ok().map(|t| t.position))
                     .map_or_else(|| "none".to_owned(), |p| format!("{},{}", p.x, p.y));
                 let sprites = app.world.query::<&engine::render::Sprite>().iter().count();
                 let particles = app
