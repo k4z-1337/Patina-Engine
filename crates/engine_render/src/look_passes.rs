@@ -261,6 +261,7 @@ impl LookPasses {
             Some(look) if post_active.needs_post_target() => self.post.prepare(
                 gpu,
                 &PostFrame {
+                    world2d: f.world2d,
                     layout: &f.plan.layout,
                     zoom: f.zoom,
                     slot: f.slot,

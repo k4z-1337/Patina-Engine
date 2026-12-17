@@ -32,6 +32,13 @@ fn fog_density(w: vec2<f32>) -> f32 {
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
+// With no output conversion or resolve effects, lights and bars are already in the
+// post target. Keep the opaque alpha of fs_post_resolve even if the source differs.
+@fragment
+fn fs_post_resolve_raw(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(post_target, post_frag_pixel(frag), 0).rgb, 1.0);
+}
+
 @fragment
 fn fs_post_resolve(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let p = post_frag_pixel(frag);

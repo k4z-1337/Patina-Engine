@@ -196,6 +196,7 @@ fn post_resolve_shader_is_valid_and_webgl2_translatable() {
         &[
             (naga::ShaderStage::Vertex, "vs_fullscreen"),
             (naga::ShaderStage::Fragment, "fs_post_resolve"),
+            (naga::ShaderStage::Fragment, "fs_post_resolve_raw"),
         ],
     );
 }
