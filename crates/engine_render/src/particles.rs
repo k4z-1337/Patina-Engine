@@ -1,14 +1,15 @@
 //! Seeded fixed-tick emitters and an instanced World2d particle pass. Simulation uses the
-//! shared (X,Y,H) convention; the renderer projects to (X,Y-H), with one quad per particle.
+//! shared (X,Y,H) convention. Rendering projects the ground coordinates before
+//! applying height in view pixels, with one quad per particle.
 mod pass;
 pub(crate) use pass::ParticlePass;
 
 use crate::SpriteRect;
 use engine_assets::{AssetServer, Handle, ImageAsset};
 use engine_core::{
-    App, Color, Entity, Environment, GlobalTransform, InheritedVisibility, ParticleBlendMode,
-    ParticleEmitterConfig2d, Plugin, Resources, Stage, Time, Transform, Visibility, World,
-    world_space,
+    App, Color, Entity, Environment, GlobalTransform, GridProjection, InheritedVisibility,
+    ParticleBlendMode, ParticleEmitterConfig2d, Plugin, Resources, Stage, Time, Transform,
+    Visibility, World,
 };
 use engine_ecs::Parent;
 use glam::{Vec2, Vec3};
@@ -424,6 +425,7 @@ pub fn extract_particles(_world: &World, res: &Resources, render_world: &mut Res
         return;
     };
     let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
+    let projection = res.get::<GridProjection>().copied().unwrap_or_default();
     let output = render_world.get_or_insert_default::<ExtractedParticles>();
     output.0.clear();
     for p in &pool.particles {
@@ -432,12 +434,12 @@ pub fn extract_particles(_world: &World, res: &Resources, render_world: &mut Res
         } else {
             f32::from(p.age - 1) + alpha
         };
-        let origin = world_space::to_plane(p.origin + p.prior_drift.lerp(p.drift, alpha));
+        let origin = projection.to_plane(p.origin + p.prior_drift.lerp(p.drift, alpha));
         output.0.push(DrawParticle {
             style: Arc::clone(&p.style),
             origin,
-            velocity: world_space::to_plane(p.velocity),
-            acceleration: world_space::to_plane(p.acceleration),
+            velocity: projection.to_plane(p.velocity),
+            acceleration: projection.to_plane(p.acceleration),
             seconds: age * p.step,
             fraction: age / f32::from(p.life),
         });
@@ -450,6 +452,39 @@ mod tests {
     use super::*;
     use engine_assets::AssetServer;
     use engine_core::WeatherState;
+
+    #[test]
+    fn diamond_particles_project_ground_motion_before_height_without_changing_simulation() {
+        let mut assets = AssetServer::new("");
+        let image = assets.insert(ImageAsset::solid(1, 1, [255; 4]));
+        let mut emitter =
+            ParticleEmitter2d::new(Arc::new(ParticleStyle::new(image, Vec2::ONE)), 91);
+        emitter.motion.offset = Vec3::new(0.0, 0.0, 3.0);
+        emitter.motion.velocity = Vec3::new(-8.0, 4.0, 2.0);
+        emitter.motion.acceleration = Vec3::new(4.0, 0.0, -8.0);
+        emitter.burst(1);
+        let mut world = World::new();
+        world.spawn((emitter, Transform::from_xy(24.0, 8.0)));
+        let mut res = Resources::new();
+        step_particles(&mut world, &mut res);
+        let mut rw = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        extract_particles(&world, &res, &mut rw);
+        let p = &rw.get::<ExtractedParticles>().unwrap().0[0];
+        assert_eq!(p.origin, Vec2::new(8.0, 5.0));
+        assert_eq!(p.velocity, Vec2::new(-6.0, -3.0));
+        assert_eq!(p.acceleration, Vec2::new(2.0, 9.0));
+        res.remove::<GridProjection>();
+        extract_particles(&world, &res, &mut rw);
+        assert_eq!(
+            rw.get::<ExtractedParticles>().unwrap().0[0].origin,
+            Vec2::new(24.0, 5.0)
+        );
+        assert_eq!(
+            res.get::<ParticleSystem>().unwrap().particles[0].origin,
+            Vec3::new(24.0, 8.0, 3.0)
+        );
+    }
 
     #[test]
     fn fixed_seed_bursts_are_bounded_and_advection_tracks_changing_weather() {

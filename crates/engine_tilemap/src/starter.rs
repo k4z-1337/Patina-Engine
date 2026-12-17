@@ -759,6 +759,57 @@ mod tests {
     }
 
     #[test]
+    fn diamond_mixed_atlases_keep_shared_edges_layer_offsets_and_wang_centres() {
+        use engine_core::{GridProjection, Resources, World};
+        use engine_render::{ExtractedSprites, pack_sprite_instance};
+        use glam::Vec2;
+
+        let mut doc = mixed();
+        doc.layer_mut("Ground").unwrap().px_offset = [3, -2];
+        doc.layer_mut("Decor").unwrap().px_offset = [7, 5];
+        let mut assets = engine_assets::AssetServer::new("");
+        let atlas = assets.insert(ImageAsset::solid(512, 512, [255; 4]));
+        let own = assets.insert(ImageAsset::solid(48, 32, [255; 4]));
+        let mut world = World::new();
+        let decor = own_tileset_project(&doc, &sizes(UVec2::new(48, 32)))
+            .unwrap()
+            .unwrap();
+        let images = BTreeMap::from([("Decor".to_owned(), own.clone())]);
+        world.spawn((own_tileset_tilemap(&doc, decor, &images).unwrap(),));
+        let starter = starter_project(&doc).unwrap().unwrap();
+        let cfg = starter_config(&doc, &starter).unwrap();
+        world.spawn((
+            Tilemap::new(Arc::new(starter), cfg).with_tileset_image(STARTER_TILESET_UID, atlas),
+        ));
+        let mut res = Resources::new();
+        let mut rw = Resources::new();
+        res.insert(GridProjection::Isometric2to1);
+        engine_render::extract_sprites(&world, &res, &mut rw);
+        crate::extract_tilemaps(&world, &res, &mut rw);
+        let sprites = &mut rw.get_mut::<ExtractedSprites>().unwrap().sprites;
+        sprites.sort_by_key(|s| s.sort_key);
+        assert_eq!(sprites.len(), 6 + 2 + 2 + 1);
+        let first = pack_sprite_instance(&sprites[0], UVec2::splat(512)).unwrap();
+        let next = pack_sprite_instance(&sprites[1], UVec2::splat(512)).unwrap();
+        assert_eq!(first.origin, [2.5, 0.25]);
+        assert_eq!(first.axis_x, [8.0, 4.0]);
+        assert_eq!(first.axis_y, [-8.0, 4.0]);
+        assert_eq!(
+            Vec2::from(first.origin) + Vec2::from(first.axis_x),
+            Vec2::from(next.origin)
+        );
+        let dual = pack_sprite_instance(&sprites[6], UVec2::splat(512)).unwrap();
+        assert_eq!(dual.origin, [2.5, 4.25]);
+        assert_eq!(sprites[8].image, own);
+        assert_eq!(sprites[9].image, own);
+        assert_ne!(sprites[10].image, own);
+        let decor = pack_sprite_instance(&sprites[8], UVec2::new(48, 32)).unwrap();
+        assert_eq!(decor.origin, [9.0, 7.0]);
+        assert_eq!(decor.axis_x, first.axis_x);
+        assert_eq!(decor.axis_y, first.axis_y);
+    }
+
+    #[test]
     fn both_maps_stack_their_layers_in_studio_s_order() {
         let doc = mixed();
         let starter = starter_project(&doc).unwrap().unwrap();

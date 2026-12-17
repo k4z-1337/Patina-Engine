@@ -155,8 +155,9 @@ pub use engine_core::{
     MAX_MASK_CHANNEL, MaskInteraction, SortingGroup, SpriteMask, SpriteMaskInteraction,
 };
 pub use extract::{
-    ExtractedCamera, ExtractedSprite, ExtractedSpriteMask, ExtractedSpriteMasks, ExtractedSprites,
-    ExtractedView, ExtractedViewBounds, ExtractedViewZoom, extract_sprites, extract_view_zoom,
+    ExtractedCamera, ExtractedSprite, ExtractedSpriteMask, ExtractedSpriteMasks,
+    ExtractedSpriteOrder, ExtractedSprites, ExtractedView, ExtractedViewBounds, ExtractedViewZoom,
+    ProjectedEntity2d, extract_sprites, extract_view_zoom,
 };
 pub use fog::{fog_density_cpu, fog_noise_value};
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};

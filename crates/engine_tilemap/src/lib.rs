@@ -48,10 +48,12 @@ use std::sync::Arc;
 
 use engine_assets::{AssetEvent, AssetServer, Handle, TilemapAsset};
 use engine_core::{
-    App, Entity, EventReader, InheritedVisibility, Plugin, Resources, Stage, Time, Transform,
-    ViewportConfig, Visibility, World,
+    App, Entity, EventReader, GridProjection, InheritedVisibility, Plugin, Resources, Stage, Time,
+    Transform, ViewportConfig, Visibility, World,
 };
-use engine_render::{ActiveLook, ExtractedLook, ExtractedSprites, ExtractedViewBounds};
+use engine_render::{
+    ActiveLook, ExtractedLook, ExtractedSpriteOrder, ExtractedSprites, ExtractedViewBounds,
+};
 use glam::Vec2;
 
 /// World pixels added around the view before chunk culling (covers external render targets a
@@ -195,6 +197,8 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
         (t.fixed_tick_count(), fixed_hz(t.fixed_delta_secs()))
     });
     let animate_palettes = palette_cycles_enabled(res, render_world);
+    let projection = res.get::<GridProjection>().copied().unwrap_or_default();
+    let order = render_world.remove::<ExtractedSpriteOrder>();
     #[cfg(feature = "materials")]
     let mut surfaces = render_world
         .remove::<engine_render::material::ExtractedSurfaces>()
@@ -223,6 +227,10 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
             id_salt: u64::from(entity.id()),
             animate_palettes,
         };
+        let entity_key = order
+            .as_ref()
+            .and_then(|o| o.tilemap_key(world, entity, params.offset));
+        let plane = render::TilePlane::new(projection, transform, entity_key);
         #[cfg(feature = "materials")]
         if let Some(binding) = library.and_then(|l| l.entity_surface(entity)) {
             let default = engine_render::material::TileSurfaceFilter::default();
@@ -236,14 +244,24 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
                 chunks += tilemap.extract_selected(
                     &mut out.sprites,
                     &params,
+                    plane,
                     Some((binding, filter, &mut surfaces)),
                 );
                 continue;
             }
         }
-        chunks += tilemap.extract_into(&mut out.sprites, &params);
+        chunks += tilemap.extract_selected(
+            &mut out.sprites,
+            &params,
+            plane,
+            #[cfg(feature = "materials")]
+            None,
+        );
     }
     let tiles = out.sprites.len() - before;
+    if let Some(order) = order {
+        render_world.insert(order);
+    }
     #[cfg(feature = "materials")]
     render_world.insert(surfaces);
     render_world.insert(TilemapExtractStats { chunks, tiles });

@@ -357,6 +357,87 @@ fn extracted_tiles_keep_position_flips_opacity_and_animate() {
 }
 
 #[test]
+fn diamond_chunks_cull_in_view_space_and_keep_transformed_cell_flips() {
+    use engine_render::{Camera2d, ProjectedEntity2d, extract_sprites, pack_sprite_instance};
+
+    let (map, _) = tilemap(TilemapConfig::default());
+    let mut world = World::new();
+    let mut res = Resources::new();
+    let mut rw = Resources::new();
+    let iso = GridProjection::Isometric2to1;
+    res.insert(iso);
+    let mut transform =
+        Transform::from_xy(1025.0, 1024.0).with_rotation_2d(std::f32::consts::FRAC_PI_2);
+    transform.scale.x = 2.0;
+    world.spawn((
+        map,
+        transform,
+        ProjectedEntity2d {
+            scene_id: 43,
+            foot_offset: Vec2::ZERO,
+        },
+    ));
+    let camera = world.spawn((Camera2d::new(iso.to_view(transform.xy())),));
+    extract_sprites(&world, &res, &mut rw);
+    extract_tilemaps(&world, &res, &mut rw);
+    let sprites = &rw.get::<ExtractedSprites>().unwrap().sprites;
+    // The camera is near the projected map even though it is over a thousand
+    // logical pixels from its origin if compared without projection.
+    assert_eq!(sprites.len(), 18);
+    let rock = sprites
+        .iter()
+        .find(|s| s.source_rect == Some(SpriteRect::new(16, 0, 8, 8)))
+        .unwrap();
+    assert!(rock.flip_x);
+    let quad = pack_sprite_instance(rock, UVec2::new(32, 16)).unwrap();
+    // Rotate (-8,0) after doubling X, add the entity origin, then project.
+    assert!(Vec2::from(quad.origin).abs_diff_eq(Vec2::new(8.5, 508.25), 0.0001));
+    assert!(Vec2::from(quad.axis_x).abs_diff_eq(Vec2::new(-8.0, 4.0), 0.0001));
+    assert!(Vec2::from(quad.axis_y).abs_diff_eq(Vec2::new(-4.0, -2.0), 0.0001));
+    assert!(quad.uv_rect[0] > quad.uv_rect[2]);
+    assert_eq!(rock.sort_key.layer(), RenderLayer::GROUND.0);
+    assert!(
+        rock.sort_key
+            > SpriteSortKey::from_parts(RenderLayer::GROUND.0, 0.0, f32::NEG_INFINITY, i16::MAX)
+    );
+    world.get::<&mut Camera2d>(camera).unwrap().position = Vec2::new(4096.0, 0.0);
+    extract_sprites(&world, &res, &mut rw);
+    extract_tilemaps(&world, &res, &mut rw);
+    assert_eq!(rw.get::<TilemapExtractStats>().unwrap().chunks, 0);
+}
+
+#[test]
+fn diamond_y_sorted_tiles_and_billboards_share_projected_depth() {
+    let config = TilemapConfig::default().with_layer("Tufts", TileLayerSettings::y_sorted(-4.0));
+    let (map, image) = tilemap(config);
+    let mut world = World::new();
+    world.spawn((map,));
+    world.spawn((
+        engine_render::Sprite::new(image),
+        Transform::from_xy(12.0, -12.0),
+    ));
+    let mut res = Resources::new();
+    res.insert(GridProjection::Isometric2to1);
+    let mut rw = Resources::new();
+    engine_render::extract_sprites(&world, &res, &mut rw);
+    extract_tilemaps(&world, &res, &mut rw);
+    let mut actors: Vec<_> = rw
+        .get::<ExtractedSprites>()
+        .unwrap()
+        .sprites
+        .iter()
+        .filter(|s| s.sort_key.layer() == RenderLayer::ACTORS.0)
+        .collect();
+    actors.sort_by_key(|s| s.sort_key);
+    assert_eq!(actors.len(), 3);
+    // Tuft cell centres are (-8,0) and (8,8). The actor at (12,-12)
+    // is between them in the view despite its smaller logical Y.
+    assert_eq!(actors[0].translation.y, -2.0);
+    assert_eq!(actors[1].source_rect, None);
+    assert_eq!(actors[2].translation.y, 4.0);
+}
+
+#[test]
 fn tile_layers_interleave_with_sprites_by_elevation_and_y() {
     let config = TilemapConfig::default()
         .with_layer("Tufts", TileLayerSettings::y_sorted(0.0))
