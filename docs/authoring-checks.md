@@ -21,6 +21,61 @@ tool can request `"full"` under `capabilities.experimental.patina.toolSurface`
 on initialize and follow `nextCursor`. The `"legacy"` option preserves the
 compact older listing. Each list response fits 32 KiB. Use a short request ID.
 
+## Build three games from empty directories
+
+Use Python 3.10 or newer and a matching Studio and MCP build. The recipe
+runner is an ordinary client. It previews changes, writes scripts and named
+map transactions, saves the result and keeps the generated projects. Run
+these commands from a source checkout on Linux with a Vulkan adapter.
+
+```sh
+cargo build --locked -p engine_editor --bin patina-studio -p engine_mcp --bin patina-mcp
+python3 -B tools/authoring_verify/run.py --list
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp   --out target/my-games --backend vulkan
+target/debug/patina-studio --project "$PWD/target/my-games/inventory"
+```
+
+Choose a new output directory on each run. Use `--backend gl` for OpenGL.
+Run `--list --system timers` to filter the catalogue or pass `--recipe boss`
+to build one game. Use `docs_search` with `{"kind":"skill","query":"crafting"}`
+to find the matching SDK recipe over MCP. Each recipe lists its script files,
+edits, controls and named journeys. Copy the example before changing it.
+
+| Recipe | What to play | What the checks cover |
+| --- | --- | --- |
+| [Lantern Workshop](../tools/distribution/recipes/inventory/recipe.json) | Walk right to Mira. Press E twice, wait two seconds, then press E and carry the lantern out on the pier. | The jar fills, survives a reload, refuses a third firefly and empties as the lamp lights. |
+| [The Quiet Bell](../tools/distribution/recipes/dialogue/recipe.json) | Ask Orrin about the boat. Call out immediately or listen for four seconds, then follow his directions. | Both endings, a saved decision and a late signal that must leave the first choice intact. |
+| [Thorn Crown](../tools/distribution/recipes/boss/recipe.json) | Approach the glowing tree. Press E to start and time each hit to the changing opening. | A clean win, a lost duel and a successful retry, including a save with a timer pending. |
+
+Movement uses WASD or the arrow keys. E or Space interacts with the nearest
+scripted actor within 1.85 tiles. Ties go to the lower scene ID. A distant
+press leaves the actor alone. Each ending has an assertion on gameplay state,
+an image and a check after restart. Open the finished projects to try them
+yourself. The automated paths cannot tell you whether the game is fun.
+
+Inspect `proof/<recipe>` inside the output. Each run records its map and
+input digests, named checks, 20 Hz Play steps, image strip and CPU budget.
+A fresh MCP process opens the saved project and repeats every route. The
+default maximum is 16,667 microseconds per CPU Play step. Set `--limit-us`
+to enforce a different limit.
+
+Lantern Workshop checks an [art brief](sprite-import.md#check-a-sprite-against-an-art-brief)
+before importing the sample PNG. The runner plays the route with the token
+in place, then undoes its placement before exercising the save slot. It
+compares the game at tick zero with the contact sheet, including transparency
+and the declared pivot. The imported source remains available in the project.
+The separate regression test paints a collision tile on the path to Mira,
+tracks the first changed step, undoes the named transaction and compares
+the repaired images byte for byte.
+
+With web and native players installed, add `--export` to verify both exports,
+all file digests and the native game's first encounter. In an extracted
+development package, run from `sdk` with `--mcp ../tools/patina-mcp` on
+Linux. From source, build the players using the [distribution guide](../tools/distribution/README.md#verify-locally).
+The browser checks use real keyboard input in Chromium to verify the first
+line and displayed text on WebGPU and WebGL2. Complete ending and slot
+checks run inside Studio Play.
+
 ## Reach a checkpoint, close the world and return
 
 Read `session_info`. Use its current revision as a decimal string, in place
@@ -121,7 +176,7 @@ headless Mesa GL machine can use `EGL_PLATFORM=surfaceless`.
 
 ```sh
 cargo build --locked -p engine_editor --bin patina-studio -p engine_mcp --bin patina-mcp
-export PATINA_STUDIO_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/patina-studio"
+export PATINA_STUDIO_BIN="$(realpath "${CARGO_TARGET_DIR:-target}/debug/patina-studio")"
 PATINA_TEST_GPU=1 WGPU_BACKEND=vulkan PATINA_EXPECT_GPU_BACKEND=vulkan \
   cargo test --locked -p engine_mcp --test journey --test observation -- --test-threads=1
 ```

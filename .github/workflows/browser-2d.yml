@@ -124,6 +124,11 @@ jobs:
           # Every built-in script effect: the tween and the scene's camera shake play, what the
           # game cannot play is reported.
           cargo build --locked -p engine --example authored_scene --features "scene aseprite-native sprite-import input tilemap animator script text materials accessibility"
+          cargo build --locked -p engine_editor --bin patina-studio -p engine_mcp --bin patina-mcp
+          PATINA_NATIVE_PLAYER="$PWD/target/debug/examples/authored_scene" \
+            PATINA_WEB_PLAYER="$PWD/target/web-dist/authored_scene" \
+            python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp \
+            --out "$RUNNER_TEMP/recipe-exports" --backend vulkan --export
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-web cues web > target/cues-export-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/cues-linux cues linux)
           "$native/cues" --smoke-ticks 200 --smoke-interact | tee target/cues-native.txt
@@ -298,6 +303,15 @@ jobs:
       - name: Verify a script breaking the exported wall on fallback WebGL2
         if: ${{ !cancelled() && matrix.example == 'authored_scene_destruction' && (steps.scripthitgpu.outcome == 'success' || steps.scripthitgpu.outcome == 'failure') }}
         run: node tools/export_verify/scripthit.mjs target/web-dist/authored_scene_destruction webgl2
+      - name: Walk to each recipe encounter and verify the first line on WebGPU
+        id: recipe_gpu
+        if: matrix.example == 'authored_scene'
+        env:
+          PATINA_HEADED_GPU: '1'
+        run: xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/recipes.mjs "$RUNNER_TEMP/recipe-exports" webgpu
+      - name: Verify the same encounters on fallback WebGL2
+        if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.recipe_gpu.outcome == 'success' || steps.recipe_gpu.outcome == 'failure') }}
+        run: node tools/export_verify/recipes.mjs "$RUNNER_TEMP/recipe-exports" webgl2
       - name: Upload presented frame evidence
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4

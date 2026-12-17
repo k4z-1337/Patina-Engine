@@ -97,6 +97,7 @@ def copy_sdk(sdk):
         "testdata/", "docs/adr/", "docs/studio-design/", "docs/screenshots/", "docs/design/studio-",
         "docs/benchmarks/renderer-head-to-head/",
         "tools/distribution/templates/", "tools/distribution/replay/",
+        "tools/authoring_verify/", "tools/distribution/recipes/",
     ])
     files = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode().split("\0")
     for name in files:

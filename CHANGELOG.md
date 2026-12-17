@@ -9,9 +9,10 @@ All notable changes to the engine repository are documented in this file.
 - MCP `tools/list` now starts with ten tools. Search specialists by name with `tool_search` or negotiate `capabilities.experimental.patina.toolSurface` as `"full"` and follow the cursor. Use `"legacy"` to keep the previous listing. Existing tool calls still work by name.
 - The [authoring guide](docs/authoring-checks.md) covers staged `transaction_apply.review`, reachability, CPU budgets, `game_frame` crops and deterministic `playtest_bot_run` journeys. Use matching MCP and Studio binaries for isolated Play.
 - Embedded hosts can implement `Lender::observe_game_frame` for cropped or paired readback. Existing image-only hosts still serve the empty request.
-
 - Optional sprite import manifests check source identity, size, visible colors and pivot before the edit commits. Inspect the PNG contact sheet with the matching frame rectangles.
 - MCP refusals include repair and mutation information. Read `scene_validate.diagnostics` for repair suggestions alongside the existing problem list. Check `omitted_diagnostics` for truncated results.
+
+- [Three playable recipes](docs/authoring-checks.md#build-three-games-from-empty-directories) create editable projects through MCP. Find one by system in `docs_search`. Studio Play and journeys now choose the same in-range actor as exports, including lower-ID tie breaking. Distant interaction presses no longer trigger a script.
 
 ### Playable diamond maps
 
