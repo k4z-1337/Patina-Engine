@@ -34,6 +34,9 @@ use engine::{physics2d::ColliderParts2d, tilemap::Tilemap};
 #[cfg(test)]
 #[path = "authored_scene/diamond_tests.rs"]
 mod diamond_tests;
+#[cfg(feature = "profiling")]
+#[path = "common/frame_budget.rs"]
+mod frame_budget;
 #[path = "common/pixel_glyphs.rs"]
 mod pixel_glyphs;
 #[path = "common/scene_menu.rs"]
@@ -1580,6 +1583,64 @@ mod dynamics {
     }
 }
 
+/// Extra evidence for local single-player benchmarks. The regular examples
+/// share their unchanged receipt and thresholds in common/frame_budget.rs.
+#[cfg(feature = "profiling")]
+fn install_player_budget(app: &mut App) {
+    use engine::{
+        core::profiling::FrameProfiler,
+        render::{ExtractedView, RenderFrameStats},
+    };
+    let mut presented = 0u32;
+    app.add_render_system(move |world, res, render| {
+        let Some(stats) = render.get::<RenderFrameStats>().filter(|s| s.rendered) else {
+            return;
+        };
+        presented = presented.saturating_add(1);
+        // At presentation 125, the shared profiler reads the previous 60
+        // completed CPU frames. Log just outside that window, never per tick.
+        if !matches!(presented, 64 | 125) {
+            return;
+        }
+        let cast = res.get::<Cast>();
+        let camera = world
+            .get::<ExtractedView>()
+            .map(|v| v.camera.position.to_array());
+        let worst = res
+            .get::<FrameProfiler>()
+            .filter(|_| presented == 125)
+            .and_then(|profile| {
+                profile
+                    .reports()
+                    .iter()
+                    .max_by_key(|frame| frame.elapsed_ns)
+            })
+            .map(|frame| {
+                serde_json::json!({
+                    "frame": frame.frame,
+                    "elapsed_ns": frame.elapsed_ns,
+                    "fixed_steps": frame.fixed_steps,
+                })
+            });
+        let marker = serde_json::json!({
+            "presented": presented,
+            "actors": cast.and_then(|c| u32::try_from(c.actors.len()).ok()),
+            "active": cast.is_some_and(|c| c.actors.get(c.active).is_some()),
+            "projection": game_projection(res),
+            "camera": camera,
+            "output_size": stats.output_size.to_array(),
+            "sprites_drawn": stats.sprites.drawn,
+            "cpu_worst": worst,
+        });
+        engine::log::info!("PATINA_PLAYER_WINDOW {marker}");
+    });
+    frame_budget::install(
+        app,
+        env!("CARGO_CRATE_NAME"),
+        &["authored.interact", "authored.follow_camera"],
+    );
+}
+
 pub(crate) fn main() {
     const SIZE: UVec2 = UVec2::new(320, 180);
     let mut app = App::new(AppConfig {
@@ -1634,14 +1695,14 @@ pub(crate) fn main() {
         .add_system(Stage::Update, load)
         .add_system(Stage::Update, spawn_own_tilesets)
         .add_system(Stage::Update, select_actor)
-        .add_system(Stage::Update, follow_camera)
+        .add_named_system(Stage::Update, "authored.follow_camera", follow_camera)
         .add_system(Stage::Update, shake_camera)
         .add_system(Stage::Update, talk)
         .add_system(Stage::Update, draw_banner)
         // After the UI's update, which reports the menu's pressed buttons.
         .add_system(Stage::Update, scene_menu::pages)
         .add_system(Stage::FixedUpdate, run_scripts)
-        .add_system(Stage::FixedUpdate, interact)
+        .add_named_system(Stage::FixedUpdate, "authored.interact", interact)
         .add_system(Stage::FixedUpdate, patrol);
     #[cfg(feature = "dynamic-physics")]
     dynamics::plugins(&mut app);
@@ -1649,6 +1710,10 @@ pub(crate) fn main() {
     destruction::plugins(&mut app);
     #[cfg(feature = "dynamic-physics")]
     app.add_system(Stage::FixedUpdate, dynamics::report);
+    #[cfg(feature = "profiling")]
+    if smoke_ticks.is_none() {
+        install_player_budget(&mut app);
+    }
     #[cfg(not(target_family = "wasm"))]
     if let Some(limit) = smoke_ticks {
         #[cfg(feature = "dynamic-physics")]
