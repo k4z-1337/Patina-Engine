@@ -1171,8 +1171,14 @@ async fn studio_instance(backends: wgpu::Backends, window: Option<&Arc<Window>>)
 
 // An adapter can be enumerated but unable to open the device Studio requires.
 // Check first: wgpu permits request_device to panic on unsupported limits.
-fn studio_limits(available: &wgpu::Limits) -> Result<wgpu::Limits, String> {
-    let required = wgpu::Limits::default();
+fn studio_limits(backend: wgpu::Backend, available: &wgpu::Limits) -> Result<wgpu::Limits, String> {
+    // The viewport and egui use render passes, with no compute or storage bindings.
+    let required = match backend {
+        wgpu::Backend::Gl => {
+            wgpu::Limits::downlevel_webgl2_defaults().using_resolution(available.clone())
+        }
+        _ => wgpu::Limits::default(),
+    };
     let mut refusal = None;
     required.check_limits_with_fail_fn(available, true, |name, want, got| {
         refusal = Some(format!(
@@ -1216,7 +1222,7 @@ async fn studio_device(
                 "patina_studio_headless_device"
             }),
             required_features: wgpu::Features::empty(),
-            required_limits: studio_limits(&adapter.limits())?,
+            required_limits: studio_limits(info.backend, &adapter.limits())?,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
@@ -1459,6 +1465,24 @@ fn finish_comment_capture(
     }
 }
 
+// GL can expose texture dimensions larger than a single readback buffer can hold.
+// Check the padded copy size before asking wgpu to allocate it.
+fn readback_layout(width: u32, height: u32, limit: u64) -> Result<(u32, u64), String> {
+    let overflow = || format!("Capture {width}x{height} is too large for PNG readback.");
+    let stride = u64::from(width)
+        .checked_mul(4)
+        .and_then(|row| row.checked_next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)))
+        .ok_or_else(overflow)?;
+    let size = stride.checked_mul(u64::from(height)).ok_or_else(overflow)?;
+    if size > limit {
+        return Err(format!(
+            "Capture {width}x{height} needs {size} bytes for PNG readback, but the GPU's \
+             max_buffer_size is {limit} bytes. Use a smaller capture size or zoom."
+        ));
+    }
+    Ok((u32::try_from(stride).map_err(|_| overflow())?, size))
+}
+
 fn read_wgpu_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -1467,14 +1491,11 @@ fn read_wgpu_rgba(
     height: u32,
     format: wgpu::TextureFormat,
 ) -> Result<Vec<u8>, String> {
-    let bytes_per_pixel = 4u32;
-    let unpadded_row = width * bytes_per_pixel;
-    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-    let padded_row = unpadded_row.div_ceil(align) * align;
+    let (padded_row, size) = readback_layout(width, height, device.limits().max_buffer_size)?;
 
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("patina_studio_png_readback"),
-        size: u64::from(padded_row) * u64::from(height),
+        size,
         usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
         mapped_at_creation: false,
     });
@@ -1520,11 +1541,14 @@ fn read_wgpu_rgba(
         format,
         wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
     );
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for row in 0..height as usize {
-        let start = row * padded_row as usize;
-        let row_bytes = &mapped[start..start + unpadded_row as usize];
-        for px in row_bytes.as_chunks::<4>().0 {
+    let stride = usize::try_from(padded_row).map_err(|_| "Capture row exceeds address space")?;
+    let row_bytes =
+        usize::try_from(u64::from(width) * 4).map_err(|_| "Capture row exceeds address space")?;
+    let rows = mapped.chunks_exact(stride);
+    // Removing the padding can only reduce the mapped byte count.
+    let mut rgba = Vec::with_capacity(rows.len() * row_bytes);
+    for row in rows {
+        for px in row[..row_bytes].as_chunks::<4>().0 {
             if is_bgra {
                 rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
             } else {
@@ -1844,7 +1868,41 @@ fn viewport_tests_iso_launch_before_play_has_its_own_history() {
 #[cfg(test)]
 mod backend_tests {
     use super::*;
-    use wgpu::Backends;
+    use wgpu::{Backend, Backends, Limits};
+
+    #[test]
+    fn gl_accepts_an_adapter_with_only_webgl2_limits() {
+        let available = Limits::downlevel_webgl2_defaults();
+        assert_eq!(studio_limits(Backend::Gl, &available), Ok(available));
+    }
+
+    #[test]
+    fn primary_backends_still_require_exactly_the_default_limits() {
+        let available = Limits {
+            max_texture_dimension_2d: 16384,
+            ..Limits::default()
+        };
+        let below = Limits {
+            max_storage_buffers_per_shader_stage: 0,
+            ..Limits::default()
+        };
+        for backend in [Backend::Vulkan, Backend::Metal, Backend::Dx12] {
+            assert_eq!(studio_limits(backend, &available), Ok(Limits::default()));
+            assert!(studio_limits(backend, &below).is_err());
+        }
+    }
+
+    #[test]
+    fn gl_reports_the_limit_below_the_webgl2_floor() {
+        let available = Limits {
+            max_bind_groups: 3,
+            ..Limits::downlevel_webgl2_defaults()
+        };
+        assert_eq!(
+            studio_limits(Backend::Gl, &available),
+            Err("device limit max_bind_groups requires 4, adapter offers 3".to_owned())
+        );
+    }
 
     #[test]
     fn usable_primary_never_opens_gl() {
@@ -1860,14 +1918,18 @@ mod backend_tests {
         let mut attempts = Vec::new();
         let result = pollster::block_on(with_gl_fallback("window", async |backends| {
             attempts.push(backends);
-            let mut available = wgpu::Limits::default();
+            let mut available = Limits::default();
             if backends == Backends::PRIMARY {
                 available.max_texture_dimension_2d = 2048;
+                return studio_limits(Backend::Vulkan, &available);
             }
-            studio_limits(&available)
+            studio_limits(Backend::Gl, &available)
         }));
         assert_eq!(attempts, [Backends::PRIMARY, Backends::GL]);
-        assert_eq!(result, Ok(wgpu::Limits::default()));
+        assert_eq!(
+            result,
+            Ok(Limits::downlevel_webgl2_defaults().using_resolution(Limits::default()))
+        );
     }
 
     #[test]
@@ -1917,6 +1979,34 @@ mod control_flow_tests {
 mod size_tests {
     use super::*;
     use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn readback_checks_the_padded_buffer_against_the_device_limit() {
+        let limit = 268_435_456;
+        assert_eq!(
+            readback_layout(8192, 8191, limit),
+            Ok((32_768, 268_402_688))
+        );
+        assert_eq!(readback_layout(8192, 8192, limit), Ok((32_768, limit)));
+        assert!(readback_layout(8192, 8192, limit - 1).is_err());
+
+        // One extra pixel adds a full 256-byte block to every copied row.
+        assert_eq!(
+            readback_layout(8193, 8192, 270_532_608),
+            Ok((33_024, 270_532_608))
+        );
+        let error = readback_layout(8193, 8192, limit).unwrap_err();
+        for detail in ["8193x8192", "270532608", "max_buffer_size", "268435456"] {
+            assert!(error.contains(detail), "{error}");
+        }
+    }
+
+    #[test]
+    fn readback_refuses_a_row_or_total_that_cannot_be_represented() {
+        // Alignment takes a row just below 2^32 past the u32 bytes_per_row range.
+        assert!(readback_layout(u32::MAX / 4, 1, u64::MAX).is_err());
+        assert!(readback_layout(u32::MAX, u32::MAX, u64::MAX).is_err());
+    }
 
     #[test]
     fn the_surface_never_exceeds_the_device_texture_limit() {

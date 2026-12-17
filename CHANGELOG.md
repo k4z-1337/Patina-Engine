@@ -22,7 +22,7 @@ All notable changes to the engine repository are documented in this file.
 
 ### Rendering
 
-- If Vulkan, Metal or Direct3D 12 fail to start, Studio's window and headless capture can use OpenGL on Windows and Linux, with a driver that meets wgpu's default device limits. Drivers without compute and storage buffers, typically older than OpenGL 4.3, are still refused. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares.
+- If Vulkan, Metal or Direct3D 12 fail to start, Studio's window and headless capture can use OpenGL on Windows and Linux. On OpenGL, Studio requests wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. A PNG capture larger than the device's readback buffer limit is refused with the bytes needed and the limit. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares.
 
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).
 - `CompositePass::encode` returns the number of draws it recorded (up to 5), and `RenderFrameStats::draw_calls` counts each of them instead of one per composite.
