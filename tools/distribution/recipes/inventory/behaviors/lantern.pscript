@@ -1,0 +1,36 @@
+# A stack of two becomes a permanent item. The jar and the timer both survive a save.
+object LampWorkshop
+  state fireflies: Int = 0
+  state lantern: Bool = false
+  state ready: Bool = false
+  signal warm()
+
+  on interact(player)
+    if lantern
+      say "Your lamp is lit. The ferry stone is at the end of the pier." to player
+    else
+      if fireflies < 2
+        set fireflies = fireflies + 1
+        if fireflies == 2
+          after 40 ticks emit warm()
+          say "Jar full. Give the wick two seconds to warm up." to player
+        else
+          say "One firefly. Press E to catch one more." to player
+        end
+      else
+        if ready
+          set fireflies = fireflies - 2
+          set lantern = true
+          set ready = false
+          say "Lamp lit! Both fireflies fly free. Take it down to the pier." to player
+        else
+          say "Only two fit. Wait for the wick, then press E." to player
+        end
+      end
+    end
+  end
+
+  on warm()
+    set ready = true
+  end
+end
