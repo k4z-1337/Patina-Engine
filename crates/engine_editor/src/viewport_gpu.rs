@@ -3291,20 +3291,20 @@ impl WgpuViewportRenderer {
         }
         self.finish_surfaces(queue, shading);
 
-        drawables.sort_by(|a, b| {
-            let key_of = |d: &DrawableEntity| {
-                if let Some(k) = d.sort_override {
-                    return k;
-                }
-                let layer = match d.layer_pass {
-                    i32::MIN..=-1 => -15i16,
-                    0 => engine_core::RenderLayer::GROUND.0,
-                    1 => engine_core::RenderLayer::ACTORS.0,
-                    _ => engine_core::RenderLayer::OVERHEAD.0,
-                };
-                let y = projection.to_view(d.foot_pos).y;
-                engine_render::SpriteSortKey::from_parts(layer, 0.0, y, 0)
+        let key_of = |d: &DrawableEntity| {
+            if let Some(k) = d.sort_override {
+                return k;
+            }
+            let layer = match d.layer_pass {
+                i32::MIN..=-1 => -15i16,
+                0 => engine_core::RenderLayer::GROUND.0,
+                1 => engine_core::RenderLayer::ACTORS.0,
+                _ => engine_core::RenderLayer::OVERHEAD.0,
             };
+            let y = projection.to_view(d.foot_pos).y;
+            engine_render::SpriteSortKey::from_parts(layer, 0.0, y, 0)
+        };
+        drawables.sort_by(|a, b| {
             key_of(a)
                 .cmp(&key_of(b))
                 .then_with(|| a.scene_id.map(|s| s.0).cmp(&b.scene_id.map(|s| s.0)))
@@ -3314,7 +3314,25 @@ impl WgpuViewportRenderer {
             matches!(studio.active_tool, StudioTool::Select | StudioTool::Move);
         let mut selected_gizmo_box: Option<(Vec2, Vec2, Vec2)> = None;
 
+        // Flat Ground, Decor and other painted layers all use (GROUND, 0,
+        // −∞, bias) in engine_tilemap. The outer group key decides which
+        // sprites precede that stack. Only move draw ranges, never quad data.
+        let first_tile = engine_render::SpriteSortKey::from_parts(
+            engine_core::RenderLayer::GROUND.0,
+            0.,
+            f32::NEG_INFINITY,
+            i16::MIN,
+        );
+        let mut painted_runs =
+            if diamond && drawables.first().is_some_and(|d| key_of(d) < first_tile) {
+                std::mem::take(&mut self.draw_runs)
+            } else {
+                Vec::new()
+            };
         for d in &drawables {
+            if !painted_runs.is_empty() && key_of(d) >= first_tile {
+                self.draw_runs.append(&mut painted_runs);
+            }
             match &d.visual {
                 EntityVisual::Quad {
                     atlas_key,
@@ -3429,6 +3447,9 @@ impl WgpuViewportRenderer {
                 }
             }
         }
+
+        // All sprites may sort behind the map. Particles always draw later.
+        self.draw_runs.append(&mut painted_runs);
 
         // Play consumes the fixed-step particle pool. Edit keeps a stable
         // 1.5-second preview so emitters are visible on a paused map.
@@ -3908,7 +3929,10 @@ impl WgpuViewportRenderer {
             // quad_buffer_bytes refuses the entire frame's quad upload and reports it.
             return;
         };
+        // A painted run inserted between two sprites can use the very same
+        // atlas while referring to nonadjacent instances in the vertex buffer.
         if let Some((last_key, last_range)) = self.draw_runs.last_mut()
+            && last_range.end == end - 1
             && last_key.as_deref() == atlas_key
         {
             last_range.end = end;

@@ -153,3 +153,101 @@ fn missing_or_malformed_particle_image_refuses_play_without_editing_the_scene() 
         assert_eq!(studio.undo.revision(), revision);
     }
 }
+
+#[test]
+fn terrain_sits_between_depth_layers_and_below_all_particles() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let mut studio = scene();
+    let dir = tempfile::tempdir().unwrap();
+    studio.files.project_root = Some(dir.path().into());
+    studio.scene_path = dir.path().join("map.scene.json");
+    write_checker(dir.path().join("checker.png"));
+    let player = studio.selected_entity.unwrap();
+    let edit = |studio: &mut StudioState, component: &str, field: &str, value: Value| {
+        studio
+            .set_entity_property(player, component, field, value, None)
+            .unwrap();
+    };
+    edit(
+        &mut studio,
+        "sample.player_spawn",
+        "tint",
+        json!([1., 0., 0., 1.]),
+    );
+    // Symmetric bounds keep the camera centred on the player's foot.
+    // Cell (-2,-2) covers the torso, 32px higher on screen.
+    for i in [-2, 2] {
+        studio
+            .paint_specific_tile_at("Ground", IVec2::splat(i), 1, None)
+            .unwrap();
+    }
+    assert_eq!(game_frame_center(&studio), Vec2::new(0., 8.));
+    let sample = |frame: &[u8], x: usize| -> [u8; 4] {
+        let start = 4 * (58 * 320 + x);
+        frame[start..start + 4].try_into().unwrap()
+    };
+    let actor = sample(&shot(&gpu, &mut renderer, &studio), 160);
+    edit(&mut studio, "engine.visibility", "visible", json!(false));
+    let ground = sample(&shot(&gpu, &mut renderer, &studio), 160);
+    assert_ne!(actor, ground);
+    edit(&mut studio, "engine.visibility", "visible", json!(true));
+    edit(&mut studio, "engine.render_layer", "layer", json!(-20));
+    assert_eq!(sample(&shot(&gpu, &mut renderer, &studio), 160), ground);
+
+    // The behind-ground player, the painted tiles and the particle all
+    // share a single atlas. A run spanning all three would redraw the
+    // player after the floor. The particle's layer only orders particles.
+    let overlay = ParticleEmitterConfig2d {
+        size_start: [4.; 2],
+        size_mid: [4.; 2],
+        size_end: [4.; 2],
+        layer: i16::MIN,
+        ..burst([0., 1., 1., 1.])
+    };
+    effect(&mut studio, [-48., -16.], COMPONENT, json!(overlay));
+    let marker = [0, 255, 255, 255];
+    let frame = shot(&gpu, &mut renderer, &studio);
+    assert_eq!(sample(&frame, 160), ground);
+    assert_eq!(sample(&frame, 168), marker);
+
+    // A distinct Decor atlas draws over Ground and under ordinary actors.
+    // Give the player the same layer as the floor, then lower its elevation.
+    studio.active_layer = "Decor".into();
+    studio.set_layer_tileset("checker.png").unwrap();
+    studio
+        .paint_specific_tile_at("Decor", IVec2::splat(-2), 1, None)
+        .unwrap();
+    let decor = quadrant(17, 16);
+    assert_ne!(decor, ground);
+    edit(
+        &mut studio,
+        "engine.render_layer",
+        "layer",
+        json!(engine_core::RenderLayer::GROUND.0),
+    );
+    assert_eq!(sample(&shot(&gpu, &mut renderer, &studio), 160), actor);
+    edit(&mut studio, "engine.ysort", "elevation", json!(-1.));
+    let frame = shot(&gpu, &mut renderer, &studio);
+    assert_eq!(sample(&frame, 160), decor);
+    assert_eq!(sample(&frame, 168), marker);
+    // Restore the player by its outer group layer, then put it behind
+    // again with another actor in front of the decorated map.
+    edit(&mut studio, "engine.sorting_group", "layer", json!(0));
+    assert_eq!(sample(&shot(&gpu, &mut renderer, &studio), 160), actor);
+    edit(&mut studio, "engine.sorting_group", "layer", json!(-20));
+    studio
+        .place_prefab_at("npc.villager", Vec2::new(64., -64.))
+        .unwrap();
+    let frame = shot(&gpu, &mut renderer, &studio);
+    assert_eq!(sample(&frame, 160), decor);
+    assert_ne!(sample(&frame, 224), sample(&frame, 0));
+    studio.start_play().unwrap();
+    studio.step_play(0.05, Vec2::ZERO);
+    let play = shot(&gpu, &mut renderer, &studio);
+    assert_eq!(sample(&play, 160), decor);
+    assert_eq!(sample(&play, 168), marker);
+}
