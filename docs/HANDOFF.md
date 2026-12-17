@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-Follow the [2D acceptance and build order](build-plan.md) agreed on 17 December (#4098). The Windows checkout correction on `86737ba` needs all its hosted results before another integration. Painted tile materials and Game frame capture are on main (items 394 and 395). Playable isometric maps come next. Keep M7 parked and the four held changes separate. The network test requires a fully green pushed revision and fresh approval. The Windows hardware run measured offscreen rendering. Preview 2 remains a candidate in preparation.
+Follow the [2D acceptance and build order](build-plan.md) agreed on 17 December (#4098). All four hosted workflows passed on `86737ba`, including Windows native tests and all three download smokes. Painted tile materials and Game frame capture are on main (items 394 and 395). Playable isometric maps come next. Keep M7 parked and the four held changes separate. The network test requires a fully green pushed revision and fresh approval. The Windows hardware run measured offscreen rendering. Preview 2 remains a candidate in preparation.
 
 ## Earlier 2D work (from 2026-12-11)
 
