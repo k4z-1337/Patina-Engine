@@ -43,6 +43,24 @@ pub fn content_digest(
     }
     let manifest =
         engine_scene::project::read_manifest_value(root).map_err(|e| stale(&e.to_string()))?;
+    // A saved project file can shadow a starter prefab, change a held definition
+    // or disappear without advancing the open map's revision. Apply the same
+    // precedence as a cold Studio open. Unreferenced prefabs are immaterial.
+    let used: std::collections::BTreeSet<_> = doc
+        .entities
+        .values()
+        .filter_map(|e| e.prefab.as_deref())
+        .collect();
+    if !used.is_empty() {
+        let mut disk = PrefabRegistry::new();
+        engine_script::register_authoring(&mut ComponentRegistry::new(), &mut disk);
+        let _warnings = disk.load_project_prefabs(root);
+        for id in used {
+            if disk.get(id) != prefabs.get(id) {
+                return Err(stale(&format!("prefab {id} differs on disk")));
+            }
+        }
+    }
     let folder = rel.rsplit_once('/').map_or("", |(folder, _)| folder);
     let resolved = engine_sprite::project::export::play_content_digest(
         root,

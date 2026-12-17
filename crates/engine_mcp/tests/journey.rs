@@ -273,7 +273,11 @@ fn real_studio_finds_the_first_blocked_tick_and_the_repaired_transaction() {
     assert_eq!(at["state_digest"], bad["difference"]["got"]);
     host.call("undo", json!({"expected_revision":"1"}), true);
     host.call("scene_save", json!({"expected_revision":"2"}), true);
-    let fixed = host.call(PLAY, json!({"expected_revision":"2","replay":"1"}), true);
+    let fixed = host.call(
+        PLAY,
+        json!({"expected_revision":"2","replay":"1","profile":true}),
+        true,
+    );
     assert_eq!(fixed["run_id"], "4");
     assert_eq!(fixed["prefix_digest"], good["prefix_digest"]);
     assert_eq!(fixed["content_digest"], good["content_digest"]);
@@ -297,6 +301,27 @@ fn real_studio_finds_the_first_blocked_tick_and_the_repaired_transaction() {
         );
         assert_eq!(error["code"], "invalid_journey");
     }
+    // A script has its own revision. Saving an edit invalidates the profile
+    // even while the map stays clean on revision 2.
+    host.verify_cost(&fixed);
+    let path = "behaviors/guide.pscript";
+    let script = host.call("script_read", json!({"path":path}), true);
+    let source = fs::read_to_string(host.project.path().join(path)).unwrap();
+    let changed=host.call("script_edit",json!({"op":"text","path":path,"dry_run":false,
+        "expected_revision":script["draft"]["revision"],"text":source.replace("Welcome to Meadowbrook!", "Welcome home!")}),true);
+    host.call(
+        "script_edit",
+        json!({"op":"save","path":path,"dry_run":false,"expected_revision":changed["revision"]}),
+        true,
+    );
+    assert_eq!(
+        host.budget("4", 1)["problems"][0]["code"],
+        "budget.profile_missing"
+    );
+    assert_eq!(
+        host.call(PLAY, json!({"expected_revision":"2","replay":"4"}), false)["code"],
+        "journey_content"
+    );
     let history = host.call("history_list", json!({}), true);
     assert_eq!(history["revision"], "2");
     assert!(
@@ -387,4 +412,23 @@ fn real_studio_strip_matches_each_full_frame_and_keeps_the_failed_check_image() 
         host.budget("1", 1)["problems"][0]["code"],
         "budget.profile_missing"
     );
+}
+
+#[test]
+fn an_external_prefab_shadow_cannot_reuse_held_content() {
+    let mut host = Host::open(true);
+    // Simulate a file appearing outside this session, after it resolved
+    // player.spawn from the starter registry. The map itself stays untouched.
+    let prefab = engine_scene::PrefabDocument::new("player.spawn", "Alternate start", "Fixture")
+        .with_component("sample.player_spawn", json!({"move_speed":2.0}));
+    let supplied = tempfile::tempdir().unwrap();
+    let source = supplied.path().join("override.prefab.json");
+    prefab.save_to_path(&source).unwrap();
+    let directory = host.project.path().join("prefabs");
+    fs::create_dir_all(&directory).unwrap();
+    fs::copy(&source, directory.join("override.prefab.json")).unwrap();
+    let refused = host.call(PLAY, journey(), false);
+    assert_eq!(refused["code"], "journey_content");
+    assert!(refused["got"].as_str().unwrap().contains("player.spawn"));
+    assert_eq!(host.call("session_info", json!({}), true)["revision"], "0");
 }
