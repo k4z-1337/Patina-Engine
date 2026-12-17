@@ -10763,3 +10763,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-palette-reference-row`
+
+On `fbcc388` the regression suite first failed to import `engine_render::index_from_reference_row` (E0432). This CPU helper converts ordinary RGBA art to the existing index image. Each pixel must exactly match row zero, including alpha and hidden RGB. The lowest matching slot wins. Use raw PNG-8 indices to distinguish duplicate colors. `ReferenceRowError` rejects invalid layouts, strips wider than 256 columns and unmatched pixels, reporting the first missing color and coordinates.
+
+Render and assets passed (264 tests, 65 ignored by default), including slot 255, exact round trips, alpha, duplicate colors, alternate rows, malformed and 4 GiB layouts. Formatting and strict native and Wasm Clippy passed on Rust 1.98.1 and 1.100.1. The ignored palette readback passed on Mesa Vulkan and GL. A temporary Chromium fixture verified backend selection and compared raw, converted row-zero and alternate pixels on WebGPU and WebGL2. Software adapters only.
+
+README updated for branch usage. Claude should reconcile the remaining-work note in `palette.rs` when merging the separate palette branches. This conversion is explicit. No automatic upload, shader, format or authoring changes.

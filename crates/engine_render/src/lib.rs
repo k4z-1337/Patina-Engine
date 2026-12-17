@@ -122,6 +122,7 @@ pub use post_registry::{GroundFocus, PostContact, PostEffects, RegisteredPostPas
 pub use transitions::{ScreenTransition, TransitionDirection, TransitionKind};
 #[cfg(not(target_family = "wasm"))]
 mod readback;
+mod reference_row;
 mod renderer;
 pub mod rig2d;
 mod scene_cache;
@@ -202,6 +203,7 @@ pub use post::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{read_texture_r8, read_texture_rgba8};
+pub use reference_row::{ReferenceRowError, index_from_reference_row};
 pub use renderer::{
     ExternalTarget, RenderFrameStats, RenderTarget, Renderer, SceneCacheStats,
     encode_world_2d_pass, encode_world_2d_pass_split, render_system,
