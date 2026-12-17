@@ -3,7 +3,11 @@ use crate::{
     schema::{Access, Tool},
     session::{ToolResult, arguments, conflict, decimal, failure},
 };
-use engine_sprite::project::{Edit, SpriteDocument, SpriteDraft, SpriteDrafts};
+use base64::Engine;
+use engine_sprite::project::{
+    Edit, Preview, SpriteDocument, SpriteDraft, SpriteDrafts,
+    art_review::{Manifest, Review},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -48,6 +52,74 @@ fn issue(path: &str, e: impl ToString) -> Value {
         "Check the source path, import schema, selected clip or frame ID, and source digest; reopen after external metadata changes.",
     )
 }
+/// Finish all fallible checks, including PNG encoding, before admitting a
+/// staged document or committing the import command.
+struct Proof {
+    report: Value,
+    image: Value,
+}
+
+impl Proof {
+    fn prepare(Review { sheet, report }: Review) -> Result<Self, Value> {
+        use crate::embed::{MAX_GAME_FRAME_METADATA_BYTES, MAX_GAME_FRAME_PNG_BYTES};
+        let refused = |reason: String| {
+            json!({
+                "code":"art_sheet_unavailable","path":"art_review.contact_sheet","mutated":false,
+                "message":"The sprite contact sheet cannot be returned.",
+                "expected":format!("at most {MAX_GAME_FRAME_METADATA_BYTES} metadata bytes and {MAX_GAME_FRAME_PNG_BYTES} PNG bytes"),
+                "got":reason, "hint":"Review fewer frames or images and shorten the declarations."
+            })
+        };
+        let metadata = serde_json::to_vec(&report).map_err(|e| refused(e.to_string()))?;
+        if !u64::try_from(metadata.len()).is_ok_and(|n| n <= MAX_GAME_FRAME_METADATA_BYTES) {
+            return Err(refused("review metadata exceeds the limit".into()));
+        }
+        let png = engine_debug::RgbaImage::from_raw(sheet.width, sheet.height, sheet.rgba8)
+            .and_then(|image| image.encode_png())
+            .map_err(refused)?;
+        if !u64::try_from(png.len()).is_ok_and(|n| n <= MAX_GAME_FRAME_PNG_BYTES) {
+            return Err(refused("contact sheet exceeds the PNG limit".into()));
+        }
+        let image = json!({"type":"image","mimeType":"image/png",
+            "data":base64::engine::general_purpose::STANDARD.encode(png)});
+        Ok(Self { report, image })
+    }
+
+    fn attach(self, result: &mut Value) {
+        result["art_review"] = self.report;
+        result["image"] = self.image;
+    }
+}
+
+fn reviewed_edit(
+    draft: &mut SpriteDraft,
+    version: u64,
+    args: Apply,
+    manifest: Manifest,
+) -> Result<(Preview, Proof), Value> {
+    // A second cook on commit keeps the existing command and writer guards.
+    // Pin its digest to the reviewed cook, including edits without a caller
+    // digest. A file replaced during review invalidates the command.
+    let preview = draft
+        .edit_at(
+            version,
+            args.edit.clone(),
+            true,
+            args.expected_source_digest.as_deref(),
+        )
+        .map_err(|e| issue(&args.source, e))?;
+    let proof = Proof::prepare(manifest.review(&preview)?)?;
+    if args.dry_run {
+        return Ok((preview, proof));
+    }
+    let digest = preview.source_digest();
+    drop(preview);
+    let applied = draft
+        .edit_at(version, args.edit, false, Some(&digest))
+        .map_err(|e| issue(&args.source, e))?;
+    Ok((applied, proof))
+}
+
 impl Sprites {
     /// The drafts themselves, for a lending program to swap its own in ([`crate::embed`]).
     pub(crate) fn drafts_mut(&mut self) -> &mut SpriteDrafts {
@@ -60,7 +132,17 @@ impl Sprites {
     pub fn unsaved(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         self.0.read_unsaved()
     }
-    pub fn call(&mut self, root: &Path, name: &str, args: Value, writer: bool) -> ToolResult {
+    pub fn call(&mut self, root: &Path, name: &str, mut args: Value, writer: bool) -> ToolResult {
+        // Explicit null is a malformed declaration. Only an absent manifest
+        // selects the existing workflow.
+        let manifest = match name {
+            "sprite_import_stage" | "sprite_reimport" | "sprite_import_edit" => args
+                .as_object_mut()
+                .and_then(|fields| fields.remove("manifest"))
+                .map(Manifest::parse)
+                .transpose()?,
+            _ => None,
+        };
         match name {
             "sprite_tilemap" => {
                 #[derive(Deserialize)]
@@ -88,8 +170,15 @@ impl Sprites {
                     paths: Vec<String>,
                 }
                 let a: Stage = arguments(args)?;
-                let doc = SpriteDocument::stage_project_files(root, &a.name, &a.paths)
-                    .map_err(|e| issue(&a.name, e))?;
+                let (doc, reviewed) = if let Some(manifest) = manifest {
+                    let (doc, preview, review) =
+                        manifest.stage_project_files(root, &a.name, &a.paths)?;
+                    (doc, Some((preview, Proof::prepare(review)?)))
+                } else {
+                    let doc = SpriteDocument::stage_project_files(root, &a.name, &a.paths)
+                        .map_err(|e| issue(&a.name, e))?;
+                    (doc, None)
+                };
                 if self.0.contains(root, doc.source()) {
                     return Err(issue(
                         &a.name,
@@ -97,7 +186,13 @@ impl Sprites {
                     ));
                 }
                 let mut result = doc.inspect();
-                result["preview"] = doc.preview().map_err(|e| issue(&a.name, e))?.report(0, 64);
+                let preview = if let Some((preview, proof)) = reviewed {
+                    proof.attach(&mut result);
+                    preview
+                } else {
+                    doc.preview().map_err(|e| issue(&a.name, e))?
+                };
+                result["preview"] = preview.report(0, 64);
                 self.0.insert(root, doc);
                 Ok(result)
             }
@@ -123,7 +218,11 @@ impl Sprites {
                     if !(1..=256).contains(&limit) {
                         return Err(issue("limit", "use 1..256"));
                     }
-                    result["preview"] = d.preview().map_err(|e| issue(&a.source, e))?.report(
+                    let preview = d.preview().map_err(|e| issue(&a.source, e))?;
+                    if let Some(manifest) = manifest {
+                        Proof::prepare(manifest.review(&preview)?)?.attach(&mut result);
+                    }
+                    result["preview"] = preview.report(
                         usize::try_from(a.offset).map_err(|e| issue("offset", e))?,
                         usize::try_from(limit).map_err(|e| issue("limit", e))?,
                     );
@@ -152,16 +251,26 @@ impl Sprites {
                         "sprite editor",
                     ));
                 }
-                let preview = d
-                    .edit_at(
-                        version,
-                        a.edit,
-                        a.dry_run,
-                        a.expected_source_digest.as_deref(),
-                    )
-                    .map_err(|e| issue(&a.source, e))?;
+                let dry_run = a.dry_run;
+                let (preview, proof) = if let Some(manifest) = manifest {
+                    let (preview, proof) = reviewed_edit(d, version, a, manifest)?;
+                    (preview, Some(proof))
+                } else {
+                    let preview = d
+                        .edit_at(
+                            version,
+                            a.edit,
+                            dry_run,
+                            a.expected_source_digest.as_deref(),
+                        )
+                        .map_err(|e| issue(&a.source, e))?;
+                    (preview, None)
+                };
                 let mut result = d.document().inspect();
-                result["dry_run"] = json!(a.dry_run);
+                if let Some(proof) = proof {
+                    proof.attach(&mut result);
+                }
+                result["dry_run"] = json!(dry_run);
                 result["preview"] = preview.report(0, 64);
                 Ok(result)
             }
