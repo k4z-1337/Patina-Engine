@@ -174,7 +174,18 @@ impl StudioState {
     ) -> Result<(), Value> {
         self.step_play(0.05, Vec2::from_array(movement));
         if interact {
-            if self.nearest_play_target().is_none() {
+            // A real E press out of reach has no effect. Keep replaying so an
+            // earlier failed checkpoint and the rest of its trace survive.
+            if let Some(target) = self.nearest_play_target() {
+                self.interact_with_entity_in_play(target);
+            } else if live(self)?
+                .session
+                .world()
+                .query::<(&Transform, &engine_script::PatinaBehavior)>()
+                .iter()
+                .next()
+                .is_none()
+            {
                 return Err(issue(
                     "journey_target",
                     "journey.steps.interact",
@@ -183,7 +194,6 @@ impl StudioState {
                     "Attach a behavior to a placed actor or remove the interact input.",
                 ));
             }
-            self.interact_with_nearest_in_play();
         }
         Ok(())
     }

@@ -72,6 +72,29 @@ fn launch() -> Launch {
 }
 
 #[test]
+fn a_distant_interaction_cannot_start_the_guide_timer() {
+    let project = quest();
+    let request = serde_json::from_value(json!({"scene":MAP,"revision":"0","journey":{
+        "seed":"0","steps":[
+            {"op":"check","name":"start","cell":[2,3]},
+            {"op":"advance","ticks":1,"interact":true},
+            {"op":"advance","ticks":4},
+            {"op":"check","name":"outside","script":{"entity":"2","field":"arrivals","value":0}},
+            {"op":"advance","ticks":31,"movement":[-1,0]},
+            {"op":"advance","ticks":9,"movement":[0,-1],"interact":true},
+            {"op":"advance","ticks":3},
+            {"op":"check","name":"inside","script":{"entity":"2","field":"arrivals","value":1}}
+        ]
+    }}))
+    .unwrap();
+    let result = run(project.path(), request).unwrap();
+    assert_eq!(result["passed"], true, "{}", result["checkpoints"]);
+    let checks = &result["checkpoints"];
+    assert_eq!(checks[1]["tick"], checks[1]["script_tick"]);
+    assert_eq!(checks[2]["script_tick"], "49");
+}
+
+#[test]
 fn cold_restore_finishes_the_game_and_restart_returns_to_tick_zero() {
     let project = quest();
     let saved = fs::read(project.path().join(MAP)).unwrap();

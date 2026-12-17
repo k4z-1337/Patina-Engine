@@ -529,6 +529,23 @@ pub struct ScriptDamageReport {
 }
 
 impl LivePieRuntime {
+    /// The prompt, input, recorded intent and exported game must choose the same actor.
+    fn interactable(&self, player: Vec2) -> Option<SceneEntityId> {
+        engine_script::scene_play::nearest_interactable(
+            player,
+            self.session
+                .world()
+                .query::<(Entity, &Transform, &PatinaBehavior)>()
+                .iter()
+                .filter_map(|(entity, transform, _)| {
+                    let id = self.session.map.ecs_to_scene.get(&entity)?;
+                    Some((id.0, transform.position.truncate()))
+                }),
+            self.map.tile_size,
+        )
+        .map(SceneEntityId)
+    }
+
     /// Land a committed script tick's destructible hits through the destruction runtime, as
     /// the exported game does, and keep and log what became of each.
     #[cfg(not(target_family = "wasm"))]
@@ -5438,29 +5455,11 @@ impl StudioState {
         }
 
         // 4. Check proximity to scripted objects, NPCs, and Signposts for live speech bubble!
-        let mut nearest_scripted: Option<(f32, SceneEntityId, String)> = None;
-        for (e, tf, _beh) in pie
-            .session
-            .world()
-            .query::<(Entity, &Transform, &PatinaBehavior)>()
-            .iter()
-        {
-            if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
-                let d = tf.position.truncate().distance(player_pos);
-                if d <= ts * engine_script::scene_play::INTERACT_RADIUS_TILES
-                    && nearest_scripted.as_ref().is_none_or(|(b, _, _)| d < *b)
-                {
-                    let who = speaker_name_for_scene_id(&pie.session, sid);
-                    nearest_scripted = Some((d, sid, who));
-                }
-            }
-        }
-
         if let Some(ref dlg) = pie.scripted_dialogue {
             pie.active_interaction = Some(dlg.clone());
-        } else if let Some((_, _sid, who)) = nearest_scripted {
+        } else if let Some(target) = pie.interactable(player_pos) {
             pie.active_interaction = Some((
-                who,
+                speaker_name_for_scene_id(&pie.session, target),
                 "Press E or Space to interact (runs `.pscript` on authority tick)".to_owned(),
             ));
         } else {
@@ -5710,23 +5709,10 @@ impl StudioState {
             .session
             .world()
             .get::<&Transform>(pie.player_entity)
-            .map(|t| t.position.truncate())
-            .unwrap_or(Vec2::ZERO);
-        let mut best: Option<(SceneEntityId, f32)> = None;
-        for (e, tf, _beh) in pie
-            .session
-            .world()
-            .query::<(Entity, &Transform, &PatinaBehavior)>()
-            .iter()
-        {
-            if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
-                let d = tf.position.truncate().distance(player_pos);
-                if best.is_none_or(|(_, bd)| d < bd) {
-                    best = Some((sid, d));
-                }
-            }
-        }
-        best.map(|(sid, _)| sid)
+            .ok()?
+            .position
+            .truncate();
+        pie.interactable(player_pos)
     }
 
     // ---------------- Patina Script Authoring API (`T-21` S1) ----------------
