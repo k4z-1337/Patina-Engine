@@ -54,7 +54,7 @@ impl<'a> World<'a> {
             .journey
             .steps
             .iter()
-            .any(|s| matches!(s, Step::Save));
+            .any(|s| matches!(s, Step::Save {}));
         let (studio, content) =
             game::open(root, scene, request.expected_content.as_deref(), saving)?;
         let uninterrupted = if saving {
@@ -138,15 +138,15 @@ impl<'a> World<'a> {
 
     fn lifecycle(&mut self, action: &Step) -> Result<(), Value> {
         match action {
-            Step::Save => {
+            Step::Save {} => {
                 let dir = tempfile::tempdir().map_err(slot::failure)?;
                 let digest = self
                     .game()?
                     .save_journey(dir.path(), self.scene, &self.content)?;
                 self.saved = Some((dir, digest));
             }
-            Step::Close => drop(self.primary.take()),
-            Step::Reopen => {
+            Step::Close {} => drop(self.primary.take()),
+            Step::Reopen {} => {
                 let (dir, digest) = self
                     .saved
                     .take()
@@ -155,7 +155,7 @@ impl<'a> World<'a> {
                 fresh.restore_journey(dir.path(), self.scene, &self.content, &digest)?;
                 self.primary = Some(fresh);
             }
-            Step::Restart => {
+            Step::Restart {} => {
                 let saving = self.uninterrupted.is_some();
                 drop(self.primary.take());
                 self.primary =
@@ -245,7 +245,9 @@ pub fn run(root: &Path, request: Launch) -> Result<Value, Value> {
                 step = count(&trace)?;
                 world.lifecycle(action)?;
                 let sample = world.sample(trace.last())?;
-                if matches!(action, Step::Restart) && sample.state_digest != trace[0].state_digest {
+                if matches!(action, Step::Restart {})
+                    && sample.state_digest != trace[0].state_digest
+                {
                     return Err(slot::failure("restart did not reproduce the initial world"));
                 }
                 let mut event = serde_json::to_value(action).map_err(unavailable)?;
