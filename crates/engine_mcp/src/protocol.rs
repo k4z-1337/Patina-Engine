@@ -108,7 +108,10 @@ impl Server {
                 session.set_actor(client);
                 self.client = Some(client.to_owned());
                 self.phase = Phase::Negotiated;
-                json!({"protocolVersion":VERSION,"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":VERSION,"capabilities":{
+                    "tools":{"listChanged":true},
+                    "experimental":{"patina":{"toolSurface":self.surface.name(),"build":discovery::build_id()}}
+                },"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
             _ if self.phase != Phase::Ready => {

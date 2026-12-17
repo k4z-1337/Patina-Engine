@@ -227,3 +227,88 @@ fn batch_discovers_and_calls_the_same_specialists() {
     assert_eq!(output[0]["matches"][0]["name"], "history_list");
     assert_eq!(output[1]["revision"], "0");
 }
+
+#[test]
+fn installed_guides_and_live_schemas_match_the_running_catalogue() {
+    let dir = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&dir.path().join("map.scene.json"))
+        .unwrap();
+    // Unreviewed project material cannot masquerade as an installed skill.
+    fs::write(
+        dir.path().join("SKILL.md"),
+        "Some other build says run missing_tool.",
+    )
+    .unwrap();
+    let mut c = client(dir.path(), true, true, false, None);
+    let game = c.call("tool_search", json!({"name":"game_frame"}), true);
+    let build = &game["build"];
+    assert!(
+        build
+            .as_str()
+            .unwrap()
+            .starts_with(env!("CARGO_PKG_VERSION"))
+    );
+    let fields = &game["matches"][0]["inputSchema"]["properties"];
+    assert_eq!(fields["crop"]["maxItems"], 4);
+    assert_eq!(fields["state"]["type"], "boolean");
+    assert_eq!(fields["entity"]["type"], "string");
+    let tx = c.call("tool_search", json!({"name":"transaction_apply"}), true);
+    assert_eq!(
+        tx["matches"][0]["inputSchema"]["properties"]["review"]["properties"]["diff"]["type"],
+        "boolean"
+    );
+    let docs = c.call(
+        "docs_search",
+        json!({"query":"capture_game","kind":"skill","expected_build":build}),
+        true,
+    );
+    assert_eq!(docs["build"], *build);
+    assert_eq!(docs["matches"][0]["skill"], "capture_game");
+    assert_eq!(docs["matches"][0]["steps"][1]["tool"], "game_frame");
+    assert_eq!(
+        c.call(
+            "docs_search",
+            json!({"query":"missing_tool","kind":"skill"}),
+            true
+        )["total"],
+        0
+    );
+    let stale = c.call(
+        "docs_search",
+        json!({"query":"capture_game","expected_build":"old"}),
+        false,
+    );
+    assert_eq!(stale["code"], "docs.build_mismatch");
+    assert_eq!(stale["expected"], *build);
+    assert!(stale.get("matches").is_none());
+    let page = c.call(
+        "docs_search",
+        json!({"query":"","kind":"schema","limit":1}),
+        true,
+    );
+    assert_eq!(page["matches"].as_array().unwrap().len(), 1);
+    let cursor = &page["nextCursor"];
+    assert!(cursor.is_string());
+    assert_eq!(
+        c.call(
+            "docs_search",
+            json!({"query":"","kind":"tool","cursor":cursor}),
+            false
+        )["code"],
+        "invalid_cursor"
+    );
+    let next = c.call(
+        "docs_search",
+        json!({"query":"","kind":"schema","cursor":cursor,"limit":1}),
+        true,
+    );
+    assert_ne!(page["matches"], next["matches"]);
+    assert_eq!(next["build"], *build);
+    let rerun = c.call(
+        "docs_search",
+        json!({"query":"","kind":"schema","cursor":cursor,"limit":1}),
+        true,
+    );
+    assert_eq!(next, rerun);
+}

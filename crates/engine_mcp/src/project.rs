@@ -222,7 +222,7 @@ impl Host {
                     .iter()
                     .filter_map(|t| crate::schema::tool_hit(t, &query))
                     .collect::<Vec<_>>();
-                Ok(json!({"hits":hits}))
+                Ok(json!({"hits":hits,"build":crate::discovery::build_id()}))
             }
             "project_create" => {
                 let Create {
@@ -418,7 +418,7 @@ fn upgrade_workspace_call(name: &str, args: Value) -> ToolResult {
             .filter_map(|t| crate::schema::tool_hit(t, &query))
             .collect::<Vec<_>>();
         hits.extend(crate::schema::tier_docs(&query, &names));
-        return Ok(json!({"hits":hits}));
+        return Ok(json!({"hits":hits,"build":crate::discovery::build_id()}));
     }
     Err(failure(
         "upgrade_required",

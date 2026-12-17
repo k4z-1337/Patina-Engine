@@ -11,6 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
+mod docs;
+pub(crate) use docs::docs;
+
 const WORKFLOW: [&str; 10] = [
     "session_info",
     "scene_summary",
@@ -39,6 +42,13 @@ pub(crate) enum Surface {
 }
 
 impl Surface {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow",
+            Self::Legacy => "legacy",
+            Self::Full => "full",
+        }
+    }
     pub(crate) fn negotiate(capabilities: &Value) -> Result<Self, &'static str> {
         match capabilities["experimental"]["patina"].get("toolSurface") {
             None => Ok(Self::Workflow),
@@ -113,7 +123,8 @@ pub(crate) fn build_id() -> String {
             WORKFLOW,
             signatures,
             schema::TOOL_DOCS,
-            schema::OUTPUT_DOCS
+            schema::OUTPUT_DOCS,
+            docs::fingerprint()
         ]));
         format!("{}+{}", env!("CARGO_PKG_VERSION"), hash)
     })
