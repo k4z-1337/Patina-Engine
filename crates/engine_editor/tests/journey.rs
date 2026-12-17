@@ -141,6 +141,20 @@ fn cold_restore_finishes_the_game_and_restart_returns_to_tick_zero() {
 }
 
 #[test]
+fn equivalent_project_roots_replay_the_same_scripted_journey() {
+    let project = quest();
+    let canonical = project.path().canonicalize().unwrap();
+    let expected = run(&canonical, launch()).unwrap();
+    assert_eq!(expected["passed"], true);
+
+    // Exercise a different spelling on every host, even when the temp folder is canonical.
+    let spelling = project.path().join("scenes").join("..");
+    let mut request = launch();
+    request.expected_content = Some(expected["content_digest"].as_str().unwrap().to_owned());
+    assert_eq!(run(&spelling, request).unwrap(), expected);
+}
+
+#[test]
 fn partial_run_observes_only_reached_checks_and_refuses_stale_inputs() {
     let project = quest();
     let mut request = launch();

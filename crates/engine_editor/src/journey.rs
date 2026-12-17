@@ -204,7 +204,10 @@ pub fn run(root: &Path, request: Launch) -> Result<Value, Value> {
         ));
     }
     let through = limit.unwrap_or(total);
-    let mut world = World::start(root, &request)?;
+    // Script reads compare resolved parents with the project root. Use the same
+    // canonical root for the initial play, cold restores and final content check.
+    let root = root.canonicalize().map_err(unavailable)?;
+    let mut world = World::start(&root, &request)?;
     let mut trace = vec![world.sample(None)?];
     let mut step = 0u64;
     let mut checks = check::Checks::default();
@@ -268,7 +271,7 @@ pub fn run(root: &Path, request: Launch) -> Result<Value, Value> {
         .as_ref()
         .or(world.uninterrupted.as_ref())
         .ok_or_else(|| unavailable("no world to verify"))?;
-    if final_world.journey_content(root, &request.scene)? != world.content {
+    if final_world.journey_content(&root, &request.scene)? != world.content {
         return Err(unavailable("project changed while playing"));
     }
     let last = trace.last().ok_or_else(|| unavailable("no trajectory"))?;
