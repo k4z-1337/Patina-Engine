@@ -697,6 +697,63 @@ fn evaluate_virtual_touch_controls(input: &mut InputState, cfg: &VirtualTouchCon
     }
 }
 
+/// Native gamepad input for a host with its own window loop, such as Studio.
+/// Keyboard input stays with the host. Use the game's action bindings, dead
+/// zone and stick orientation. Record the returned screen axis for replay.
+#[cfg(not(target_family = "wasm"))]
+pub struct DesktopGamepad {
+    pads: gilrs::Gilrs,
+    input: InputState,
+    map: ActionMap,
+    focused: bool,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl DesktopGamepad {
+    pub fn new() -> Option<Self> {
+        let pads = gilrs::Gilrs::new()
+            .inspect_err(|error| log::warn!("Gamepad input unavailable: {error}"))
+            .ok()?;
+        Some(Self {
+            pads,
+            input: InputState::default(),
+            map: ActionMap::default_navigation(),
+            focused: false,
+        })
+    }
+
+    pub fn movement_axis(&mut self, focused: bool) -> Vec2 {
+        self.input.begin_frame();
+        if !focused {
+            while self.pads.next_event().is_some() {}
+            self.input.release_gamepad();
+            self.focused = false;
+            return Vec2::ZERO;
+        }
+        poll_native_gamepads(&mut self.input, &mut self.pads);
+        if !self.focused {
+            resync_native_gamepad_axes(&mut self.input, &self.pads);
+            self.focused = true;
+        }
+        self.input.movement_axis(&self.map)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl InputState {
+    fn release_gamepad(&mut self) {
+        self.left_stick = Vec2::ZERO;
+        self.held_bindings.retain(|binding| {
+            if matches!(binding, InputBinding::Gamepad(_)) {
+                self.just_released_bindings.insert(binding.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn resync_native_gamepad_axes(input: &mut InputState, gilrs: &gilrs::Gilrs) {
     use gilrs::Axis;
@@ -743,6 +800,7 @@ fn poll_native_gamepads(input: &mut InputState, gilrs: &mut gilrs::Gilrs) {
         };
 
         match event {
+            EventType::Disconnected => input.release_gamepad(),
             EventType::ButtonPressed(btn, _) => {
                 if let Some(kind) = map_btn(btn) {
                     input.set_binding_state(
@@ -777,6 +835,44 @@ fn poll_native_gamepads(input: &mut InputState, gilrs: &mut gilrs::Gilrs) {
             _ => {}
         }
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn diamond_stick_and_pad_share_the_keyboard_direction_without_stuck_controls() {
+    let map = ActionMap::default_navigation();
+    let mut input = InputState::default();
+    let projection = engine_core::GridProjection::Isometric2to1;
+    input.set_left_stick(Vec2::new(0.0, -0.75));
+    let axis = projection.logical_direction(input.movement_axis(&map));
+    assert!(
+        projection
+            .to_view(axis)
+            .normalize()
+            .abs_diff_eq(Vec2::NEG_Y, 1e-6)
+    );
+    assert!((axis.length() - 0.75).abs() < 1e-6);
+    input.set_binding_state(
+        InputBinding::Gamepad(GamepadButtonKind::DPadRight),
+        true,
+        ActiveInputDevice::Gamepad,
+    );
+    let pad = projection.logical_direction(input.movement_axis(&map));
+    assert!(
+        projection
+            .to_view(pad)
+            .normalize()
+            .abs_diff_eq(Vec2::X, 1e-6)
+    );
+    input.release_gamepad();
+    assert_eq!(input.movement_axis(&map), Vec2::ZERO);
+    input.set_binding_state(
+        InputBinding::key(KeyCode::ArrowRight),
+        true,
+        ActiveInputDevice::KeyboardMouse,
+    );
+    input.release_gamepad();
+    assert_eq!(projection.logical_direction(input.movement_axis(&map)), pad);
 }
 
 #[cfg(target_family = "wasm")]
