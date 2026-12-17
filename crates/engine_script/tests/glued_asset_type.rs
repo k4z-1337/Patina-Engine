@@ -267,6 +267,36 @@ fn a_malformed_glued_form_is_told_as_its_spaced_twin() {
     }
 }
 
+#[test]
+fn a_stray_equals_in_a_typed_parameter_list_is_reported_once() {
+    for member in [
+        "  signal got(k: Asset<Key> =)",
+        "  signal got(k: Asset<Key>=)",
+        "  signal got(k: Asset<Key>=, n: Int)",
+        "  proc take(k: Asset<Key> =)\n  end",
+        "  on got(k: Asset<Key>=)\n  end",
+        "  verb use(k: Asset<Key>=) label \"Use\"\n    require true\n  end",
+    ] {
+        let source = object(member);
+        let result = compile(&source);
+        assert!(result.artifact.is_none(), "{member}");
+        let [d] = result.diagnostics.as_slice() else {
+            panic!("{member}: {:?}", result.diagnostics);
+        };
+        assert_eq!(d.code, "PS0001");
+        assert_eq!(d.title, "Expected `)`");
+        assert_eq!(d.message, "Close parameter list with `)`.");
+        assert_eq!(d.span.text(&source), Some("="));
+        assert_eq!(
+            (d.span.line, d.span.col),
+            place_of(&source, source.find('=').unwrap())
+        );
+    }
+    let valid = compile(&object("  signal got(k: Asset<Key>, n: Int)"));
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    assert!(valid.artifact.is_some());
+}
+
 /// Pinned: a glued declaration with no default, told at its line's end.
 #[test]
 fn a_glued_declaration_with_no_default_is_told_at_its_line_end() {

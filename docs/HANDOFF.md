@@ -10618,6 +10618,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 392. **CI checks Studio's game frame pixel for pixel on both software backends** (Claude; Peter's #4000, #4002, #4017 and the later go). `engine_editor --test game_view_frame` (item 389) now runs on GL in the Studio GL fallback job, where engine_editor is already built. That step sets `WGPU_BACKEND=gl`, `PATINA_EXPECT_GPU_BACKEND=gl`, surfaceless EGL and software GL. On Vulkan it runs in the gpu-tests lavapipe leg only (`if: matrix.backend == 'vulkan'`). Either leg fails rather than skips if the expected adapter is missing. Before this, the test ran only in the workspace suites, which install no Mesa and set no expected backend, so it could skip silently. Checked locally on GL and Vulkan llvmpipe with the expected backend set.
 
+393. **A stray `=` after a typed parameter gets one diagnostic** (Peter’s #4058, item 184). On `5c6c700`, both `signal got(k: Asset<Key> =)` and `signal got(k: Asset<Key>=)` reported PS0001 twice at the same `=`. The shared parser now reports “Expected `)`” there once and consumes only the stray `=` before a comma or closing parenthesis. The list parser can then read the delimiter. Both forms still fail to compile. The grammar and diagnostic codes are unchanged.
+    - The regression checks the exact `=` span and message in signals, procedures, verbs and explicitly typed handler parameters. A valid typed list still compiles. Studio’s script editor reports one diagnostic for each spelling, Studio Problems and MCP `scene_validate` agree, and the script keeps its bytes.
+    - Passed on Rust 1.98.1 with 159 `engine_script` tests (all features), 544 MCP stdio tests, formatting, strict native Clippy for both crates and strict wasm32 Clippy for `engine_script`. README verified unaffected.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.

@@ -6719,20 +6719,24 @@ fn a_glued_asset_type_compiles_alike_in_studio_and_mcp() {
             u32::try_from(before[start..].chars().count() + 1).unwrap(),
         )
     };
-    // (text, its first diagnostic's title and text, how many the editor tells: the list's `=` is
-    // also told as the line's end)
-    for (text, title, at, count) in [
-        (param("Asset<Item>=="), "Expected `=`", "==", 1),
+    // Each error is reported once, exactly on the offending token.
+    for (text, title, at) in [
+        (param("Asset<Item>=="), "Expected `=`", "=="),
         (
             after_state("signal crossed(bridge: Asset<Item>=)"),
             "Expected `)`",
             "=",
-            2,
+        ),
+        (
+            after_state("signal crossed(bridge: Asset<Item> =)"),
+            "Expected `)`",
+            "=",
         ),
     ] {
         let (in_studio, editor) = report(&text);
-        assert_eq!(editor.len(), count, "{text:?}: {editor:?}");
-        let byte = text.find(&format!("Item>{at}")).unwrap() + 5;
+        assert_eq!(editor.len(), 1, "{text:?}: {editor:?}");
+        let start = text.find("Asset<Item>").unwrap();
+        let byte = start + text[start..].find(at).unwrap();
         let (line, column) = place(&text, byte);
         assert_eq!(
             editor[0],
