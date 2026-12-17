@@ -726,7 +726,14 @@ mod tests {
         let replies = std::str::from_utf8(&output).unwrap();
         let reply: Value = serde_json::from_str(replies.lines().next_back().unwrap()).unwrap();
         assert_eq!(reply["result"]["isError"], true, "{reply}");
-        assert_eq!(reply["result"]["structuredContent"], json!(issue));
+        // The complete window issue is preserved. MCP adds the actionable
+        // refusal fields that every stdio caller receives on this path.
+        let mut expected = json!(issue);
+        expected["mutated"] = json!(false);
+        expected["offender"] = json!(issue.path);
+        expected["alternatives"] = json!([issue.expected]);
+        expected["repair"] = json!({"tool":"scene_validate","arguments":{}});
+        assert_eq!(reply["result"]["structuredContent"], expected);
 
         panel
             .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))

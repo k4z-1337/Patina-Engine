@@ -94,7 +94,9 @@ fn repair(name: &str, code: &str, path: &str, edit: &Value, cold: bool) -> Value
         "undo_conflict" | "redo_conflict" | "empty_history" | "unknown_entry" => {
             read("history_list", json!({}))
         }
-        "review_rejected" | "nothing_to_change" => read("scene_validate", json!({})),
+        "review_rejected" | "nothing_to_change" | "export_asset_missing" => {
+            read("scene_validate", json!({}))
+        }
         "upgrade_required" => read("project_upgrade", json!({"operation":"dry_run"})),
         "invalid_edit" if edit["op"] == "scene.property.set" => read("scene_properties", json!({})),
         "invalid_edit" if edit["component"].as_str().is_some_and(|s| s.len() <= 256) => read(
