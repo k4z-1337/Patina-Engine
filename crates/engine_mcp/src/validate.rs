@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod budget;
 mod routes;
 
 /// Problems reported in one response; the rest are counted in `total`.
@@ -117,7 +118,7 @@ pub(crate) fn routes_schema() -> Value {
 
 pub(crate) fn input_schema() -> Value {
     json!({"type":"object","additionalProperties":false,"properties":{
-        "routes":routes_schema()
+        "routes":routes_schema(),"budget":budget::schema()
     }})
 }
 
@@ -125,6 +126,7 @@ pub(crate) fn input_schema() -> Value {
 #[serde(deny_unknown_fields)]
 struct Checks {
     routes: Option<Vec<navigation::Request>>,
+    budget: Option<budget::Request>,
 }
 
 fn problem(
@@ -152,7 +154,7 @@ pub(crate) fn inspect(
     problems: &[ValidationProblem],
     revision: u64,
     args: Value,
-    _budget: Option<&Value>,
+    budget: Option<&Value>,
 ) -> ToolResult {
     if args.as_object().is_some_and(|o| o.is_empty()) {
         return Ok(report(problems, revision));
@@ -183,13 +185,32 @@ pub(crate) fn inspect(
             "Omit max_expansions to use the default quota.",
         ));
     }
+    if args
+        .get("budget")
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.values().any(Value::is_null))
+    {
+        return Err(failure(
+            "invalid_arguments",
+            "A budget option cannot be null.",
+            "budget",
+            "Omit limits that do not apply.",
+        ));
+    }
     let checks: Checks = arguments(args)?;
     let mut issues = Vec::new();
     let routes = checks
         .routes
         .map(|list| routes::inspect(doc, &list, &mut issues))
         .transpose()?;
+    let measured = checks
+        .budget
+        .map(|req| budget::inspect(req, revision, budget, &mut issues))
+        .transpose()?;
     let mut out = with_checks(problems, revision, &issues);
+    if let Some(measured) = measured {
+        out["budget"] = measured;
+    }
     if let Some(routes) = routes {
         out["routes"] = routes;
     }

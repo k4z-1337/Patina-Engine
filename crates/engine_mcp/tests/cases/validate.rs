@@ -186,3 +186,32 @@ fn routes_distinguish_a_wall_from_an_unfinished_search_before_and_after_a_repair
         );
     }
 }
+
+#[test]
+fn validation_accepts_only_limits_and_never_treats_missing_measurements_as_success() {
+    let dir = tempfile::tempdir().unwrap();
+    engine_scene::SceneDocument::new_template("Profile", 8)
+        .save_to_path(&dir.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::new(dir.path(), false);
+    let report = c.call(
+        "scene_validate",
+        json!({"budget":{"run_id":"4","systems":{"studio.play.step":10000}}}),
+        true,
+    );
+    assert_eq!(report["problems"][0]["code"], "budget.profile_missing");
+    assert_eq!(report["problems"][0]["mutated"], false);
+    assert_eq!(report["budget"]["checks"], json!([]));
+    for budget in [
+        json!({"run_id":"4"}),
+        json!({"run_id":"4","systems":{}}),
+        json!({"run_id":"4","frame_max_us":0}),
+        json!({"run_id":"4","frame_max_us":9_007_199_254_740_992u64}),
+        json!({"run_id":"4","frame_max_us":1000,"samples":1,"frame":{"max_us":1}}),
+    ] {
+        assert_eq!(
+            c.call("scene_validate", json!({"budget":budget}), false)["code"],
+            "invalid_arguments"
+        );
+    }
+}
