@@ -10781,3 +10781,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-script-stray-equals` (2026-12-17)
+
+393. **A stray `=` after a typed parameter gets one diagnostic** (Peter’s #4058, item 184). On `5c6c700`, both `signal got(k: Asset<Key> =)` and `signal got(k: Asset<Key>=)` reported PS0001 twice at the same `=`. The shared parser now reports “Expected `)`” there once and consumes only the stray `=` before a comma or closing parenthesis. The list parser can then read the delimiter. Both forms still fail to compile. The grammar and diagnostic codes are unchanged.
+    - The regression checks the exact `=` span and message in signals, procedures, verbs and explicitly typed handler parameters. A valid typed list still compiles. Studio’s script editor reports one diagnostic for each spelling, Studio Problems and MCP `scene_validate` agree, and the script keeps its bytes.
+    - Passed on Rust 1.98.1 with 159 `engine_script` tests (all features), 544 MCP stdio tests, formatting, strict native Clippy for both crates and strict wasm32 Clippy for `engine_script`. README verified unaffected.

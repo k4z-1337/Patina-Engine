@@ -1018,6 +1018,20 @@ impl Parser {
         }
     }
 
+    /// A lone `=` after a parameter type is already an error here. Leave the
+    /// delimiter for the list so the caller won't report the same `=` at line end.
+    fn recover_stray_parameter_equals(&mut self) {
+        if matches!(self.peek().kind, TokKind::Assign)
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokKind::Comma | TokKind::RParen)
+            )
+        {
+            let sp = self.bump().span;
+            self.error(sp, "Expected `)`", "Close parameter list with `)`.");
+        }
+    }
+
     fn parse_typed_params(&mut self) -> Option<Vec<TypedParam>> {
         if !matches!(self.peek().kind, TokKind::LParen) {
             let sp = self.peek().span;
@@ -1038,6 +1052,7 @@ impl Parser {
                 name_span,
                 ty,
             });
+            self.recover_stray_parameter_equals();
             if matches!(self.peek().kind, TokKind::Comma) {
                 self.bump();
             } else {
@@ -1082,6 +1097,7 @@ impl Parser {
                     .get(self.pos.saturating_sub(1))
                     .map_or(first, |t| t.span);
                 types.push(Some((ty, first.cover(last))));
+                self.recover_stray_parameter_equals();
             } else {
                 types.push(None);
             }
