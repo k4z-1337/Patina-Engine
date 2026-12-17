@@ -3,9 +3,11 @@
 //! ordinary PNGs by project-relative path. The runtime cooks the same authoritative inputs.
 #[cfg(all(feature = "animator", feature = "sprite-import"))]
 pub mod animator;
+#[cfg(all(feature = "animator", feature = "sprite-import"))]
+pub use animator::hitbox_player;
 mod bundle;
 pub mod diamond;
-pub use diamond::{DiamondDepth, pick_entity_at, pick_entity_at_time};
+pub use diamond::{DiamondDepth, pick_entity_at, pick_entity_at_frames, pick_entity_at_time};
 mod drafts;
 pub use drafts::{SpriteDraft, SpriteDrafts};
 pub mod export;
@@ -496,54 +498,10 @@ pub fn place_sprite(
     Ok(engine_scene::command_bus::SceneEdit::PlaceSprite { position, sprite })
 }
 
-/// The frame an entity's sprite reference shows before it animates: the first frame of its
-/// clip, cropped from its page.
-#[derive(Debug, Clone)]
-pub struct StillFrame {
-    pub image: engine_assets::ImageAsset,
-    /// The pixel, from the frame's top-left, that sits at the entity's position.
-    pub pivot: [f32; 2],
-    /// Source pixels per world pixel: 1 draws the frame at its own size.
-    pub pixels_per_unit: f64,
-}
-
-/// Read `reference`'s still frame from the project at `root`. Refuses a reference whose sheet
-/// and clip the source does not have, or a frame outside its page.
-pub fn still_frame(
-    root: &Path,
-    reference: &engine_scene::sprite_source::SpriteSource,
-) -> Result<StillFrame, String> {
-    frame_at(root, reference, 0)
-}
-
-fn frame_at(
-    root: &Path,
-    reference: &engine_scene::sprite_source::SpriteSource,
-    elapsed_ms: u64,
-) -> Result<StillFrame, String> {
-    let data = SpriteDocument::open(root, &reference.source)?.preview()?;
-    let clip = data
-        .clips
-        .iter()
-        .position(|c| c["sheet"] == reference.sheet.as_str() && c["id"] == reference.clip.as_str())
-        .ok_or_else(|| {
-            format!(
-                "{} has no clip {} in sheet {}",
-                reference.source, reference.clip, reference.sheet
-            )
-        })?;
-    let index = data
-        .playback(clip)
-        .ok_or("invalid animation sequence")?
-        .at(elapsed_ms);
-    let frame = &data.frames[index];
-    let page = frame["page"]
-        .as_u64()
-        .and_then(|p| usize::try_from(p).ok())
-        .and_then(|p| data.pages.get(p))
-        .ok_or("missing frame texture")?;
-    let [x, y, w, h]: [u32; 4] =
-        serde_json::from_value(frame["rect"].clone()).map_err(|e| e.to_string())?;
+fn crop_frame(
+    page: &engine_assets::ImageAsset,
+    [x, y, w, h]: [u32; 4],
+) -> Result<engine_assets::ImageAsset, String> {
     let inside = |at: u32, len: u32, side: u32| at.checked_add(len).is_some_and(|end| end <= side);
     if w == 0 || h == 0 || !inside(x, w, page.width) || !inside(y, h, page.height) {
         return Err(format!(
@@ -577,6 +535,73 @@ fn frame_at(
                 .ok_or("frame row exceeds page storage")?,
         );
     }
+    Ok(engine_assets::ImageAsset {
+        width,
+        height,
+        rgba8,
+    })
+}
+
+/// The frame an entity's sprite reference shows before it animates: the first frame of its
+/// clip, cropped from its page.
+#[derive(Debug, Clone)]
+pub struct StillFrame {
+    pub image: engine_assets::ImageAsset,
+    /// The pixel, from the frame's top-left, that sits at the entity's position.
+    pub pivot: [f32; 2],
+    /// Source pixels per world pixel: 1 draws the frame at its own size.
+    pub pixels_per_unit: f64,
+}
+
+/// Read `reference`'s still frame from the project at `root`. Refuses a reference whose sheet
+/// and clip the source does not have, or a frame outside its page.
+pub fn still_frame(
+    root: &Path,
+    reference: &engine_scene::sprite_source::SpriteSource,
+) -> Result<StillFrame, String> {
+    frame_at(root, reference, 0, None)
+}
+
+fn frame_at(
+    root: &Path,
+    reference: &engine_scene::sprite_source::SpriteSource,
+    elapsed_ms: u64,
+    sheet_frame: Option<usize>,
+) -> Result<StillFrame, String> {
+    let data = SpriteDocument::open(root, &reference.source)?.preview()?;
+    let clip = data
+        .clips
+        .iter()
+        .position(|c| c["sheet"] == reference.sheet.as_str() && c["id"] == reference.clip.as_str())
+        .ok_or_else(|| {
+            format!(
+                "{} has no clip {} in sheet {}",
+                reference.source, reference.clip, reference.sheet
+            )
+        })?;
+    let frame = match sheet_frame {
+        Some(index) => data
+            .frames
+            .iter()
+            .filter(|f| f["sheet"] == reference.sheet.as_str())
+            .nth(index)
+            .ok_or("current animation frame is outside its source sheet")?,
+        None => {
+            let index = data
+                .playback(clip)
+                .ok_or("invalid animation sequence")?
+                .at(elapsed_ms);
+            data.frames.get(index).ok_or("invalid animation frame")?
+        }
+    };
+    let page = frame["page"]
+        .as_u64()
+        .and_then(|p| usize::try_from(p).ok())
+        .and_then(|p| data.pages.get(p))
+        .ok_or("missing frame texture")?;
+    let [x, y, w, h]: [u32; 4] =
+        serde_json::from_value(frame["rect"].clone()).map_err(|e| e.to_string())?;
+    let image = crop_frame(page, [x, y, w, h])?;
     let vector =
         |key: &str| serde_json::from_value::<[f32; 2]>(frame[key].clone()).unwrap_or_default();
     let (pivot, trim) = (vector("pivot"), vector("trim_offset"));
@@ -588,11 +613,7 @@ fn frame_at(
             .ok_or("pixels_per_unit must be a number")?
     };
     Ok(StillFrame {
-        image: engine_assets::ImageAsset {
-            width,
-            height,
-            rgba8,
-        },
+        image,
         pivot: [pivot[0] - trim[0], pivot[1] - trim[1]],
         pixels_per_unit,
     })

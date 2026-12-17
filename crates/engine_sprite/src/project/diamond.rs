@@ -190,18 +190,24 @@ fn opaque(
 struct PickArt<'a> {
     root: Option<&'a Path>,
     elapsed_ms: u64,
-    sprite: Option<(SpriteSource, Option<StillFrame>)>,
+    sheet_frame: Option<usize>,
+    sprite: Option<(SpriteSource, Option<usize>, Option<StillFrame>)>,
     tiles: Option<(TileSource, Option<ImportedTilemap>)>,
 }
 
 impl PickArt<'_> {
     fn frame(&mut self, source: SpriteSource) -> Option<&StillFrame> {
-        if self.sprite.as_ref().is_none_or(|(key, _)| key != &source) {
+        if self
+            .sprite
+            .as_ref()
+            .is_none_or(|(key, index, _)| key != &source || *index != self.sheet_frame)
+        {
             self.sprite = None;
-            let image = super::frame_at(self.root?, &source, self.elapsed_ms).ok();
-            self.sprite = Some((source, image));
+            let image =
+                super::frame_at(self.root?, &source, self.elapsed_ms, self.sheet_frame).ok();
+            self.sprite = Some((source, self.sheet_frame, image));
         }
-        self.sprite.as_ref()?.1.as_ref()
+        self.sprite.as_ref()?.2.as_ref()
     }
 
     fn map(&mut self, source: TileSource) -> Option<&ImportedTilemap> {
@@ -333,12 +339,35 @@ pub fn pick_entity_at_time(
     view_px: Vec2,
     elapsed_ms: u64,
 ) -> Option<SceneEntityId> {
+    pick_entity_at_frames(
+        doc,
+        registry,
+        prefabs,
+        root,
+        projection,
+        view_px,
+        (elapsed_ms, &BTreeMap::new()),
+    )
+}
+
+/// Use the live player's current sheet-local frame for each animated entity.
+/// The preview clock applies only when there is no live player for that ID.
+pub fn pick_entity_at_frames(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    root: Option<&Path>,
+    projection: GridProjection,
+    view_px: Vec2,
+    (elapsed_ms, frames): (u64, &BTreeMap<SceneEntityId, usize>),
+) -> Option<SceneEntityId> {
     let logical = projection.logical_center(view_px).ok()?;
     let size = UVec2::splat(doc.tile_size.max(1)).as_vec2().x;
     let mut fallback = None;
     let mut art = PickArt {
         root,
         elapsed_ms,
+        sheet_frame: None,
         sprite: None,
         tiles: None,
     };
@@ -375,6 +404,7 @@ pub fn pick_entity_at_time(
             if let Some((group, anchor)) = depth.shared_anchor() {
                 anchors.entry(group).or_insert(anchor);
             }
+            art.sheet_frame = frames.get(&id).copied();
             if shown && visible_pixel(&resolved, pos, view_px, size, &mut art) {
                 let hit = (depth.sort_key(id, &anchors), id);
                 top = Some(top.map_or(hit, |prior| std::cmp::max(prior, hit)));
