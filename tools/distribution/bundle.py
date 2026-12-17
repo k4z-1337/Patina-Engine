@@ -48,6 +48,7 @@ SDK_FILES = {
     # Local references from the shipped guides, including the exact CI configurations.
     ".github/workflows/browser-2d.yml", ".github/workflows/performance-2d.yml",
     ".github/workflows/ci.yml", ".github/workflows/release.yml", "docs/build-plan.md", "docs/isometric.md",
+    "docs/play-and-repair.md",
     "docs/ai-preview.md", "docs/design/references/simple-map.png",
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",

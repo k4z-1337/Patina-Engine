@@ -42,8 +42,8 @@ and hardware limits. Check the README before each push.
 
 ### 2. Make the play and repair loop work headlessly
 
-Agree on scene identity, revision, checkpoint, tick and evidence limits before
-splitting these four areas. Reuse the [shared host](../crates/engine_mcp/src/embed.rs),
+Use the [play and repair design](play-and-repair.md) for shared scene identity,
+revision, checkpoints, ticks and evidence limits. Reuse the [shared host](../crates/engine_mcp/src/embed.rs),
 [replay](crash-replay.md) and [playtest runner](../crates/engine_playtest/src/lib.rs).
 
 | Area | Work and acceptance |
