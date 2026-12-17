@@ -14,6 +14,7 @@ mod diamond_tests;
 #[cfg(test)]
 mod grid_tests;
 mod imported;
+mod particles;
 mod surfaces;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1643,6 +1644,16 @@ impl WgpuViewportRenderer {
         None
     }
 
+    fn set_external_scope(&mut self, scope_prefix: &str) {
+        if self.external_scope != scope_prefix {
+            // Imported sprites and surface pages manage their own lifetimes.
+            self.external_textures
+                .retain(|k, _| k.starts_with("import/") || k.starts_with("surface::"));
+            self.external_probes.clear();
+            scope_prefix.clone_into(&mut self.external_scope);
+        }
+    }
+
     fn ensure_external_texture(
         &mut self,
         device: &wgpu::Device,
@@ -1659,15 +1670,7 @@ impl WgpuViewportRenderer {
         #[cfg(target_family = "wasm")]
         let scope_prefix = String::from("wasm");
 
-        // Textures of a project or scene no longer open would otherwise stay on the GPU (and
-        // their pixels in memory) for the rest of the session. Imports manage their own.
-        if self.external_scope != scope_prefix {
-            // Surface pages (`surface::`) follow the project in `surfaces`.
-            self.external_textures
-                .retain(|k, _| k.starts_with("import/") || k.starts_with("surface::"));
-            self.external_probes.clear();
-            self.external_scope.clone_from(&scope_prefix);
-        }
+        self.set_external_scope(&scope_prefix);
         let key = format!("{scope_prefix}::{stem_or_rel}");
         if self.external_needs_load(&key) {
             #[cfg(not(target_family = "wasm"))]
@@ -2694,18 +2697,19 @@ impl WgpuViewportRenderer {
         )> = Vec::new();
 
         for (id, resolved, pos, depth) in visible_entities {
-            if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
-                && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
-                    raw_particles.clone(),
-                )
+            if !(diamond && studio.pie.is_some())
+                && let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
+                && let Ok(cfg) = engine_core::ParticleEmitterConfig2d::deserialize(raw_particles)
                 && cfg.enabled
                 && cfg.validate().is_ok()
             {
                 particle_previews.push((id, pos, cfg));
             }
-            if let Some(raw_audio) = resolved.get(engine_scene::audio_emitter::COMPONENT)
-                && let Ok(cfg) =
-                    serde_json::from_value::<engine_core::AudioEmitterConfig2d>(raw_audio.clone())
+            if !hide_editor_chrome
+                && studio.pie.is_none()
+                && studio.selected_entity == Some(id)
+                && let Some(raw_audio) = resolved.get(engine_scene::audio_emitter::COMPONENT)
+                && let Ok(cfg) = engine_core::AudioEmitterConfig2d::deserialize(raw_audio)
                 && cfg.enabled
                 && cfg.validate().is_ok()
             {
@@ -3426,11 +3430,36 @@ impl WgpuViewportRenderer {
             }
         }
 
-        // Render deterministic 2D GPU particle previews above World2d sprites (matching ParticlePass order).
+        // Play consumes the fixed-step particle pool. Edit keeps a stable
+        // 1.5-second preview so emitters are visible on a paused map.
+        if diamond && let Some(pie) = &studio.pie {
+            self.draw_live_particles(device, queue, || project_root.as_deref(), pie);
+        }
         particle_previews.sort_by_key(|(id, _, cfg)| (cfg.layer, id.0));
         let particle_secs = studio.pie.as_ref().map_or(1.5_f32, |p| p.elapsed_secs);
         for (id, pos, cfg) in &particle_previews {
+            let image = if diamond && !cfg.image.is_empty() {
+                let Some(key) = project_root
+                    .as_deref()
+                    .and_then(|root| self.particle_texture(device, queue, root, &cfg.image))
+                else {
+                    continue;
+                };
+                Some(key)
+            } else {
+                None
+            };
             for p in cfg.sample_projected_particles(*pos, particle_secs, 48, projection) {
+                if diamond {
+                    self.push_particle(
+                        image.as_deref(),
+                        p.center_plane,
+                        p.size,
+                        p.color,
+                        cfg.blend.into(),
+                    );
+                    continue;
+                }
                 let center = p.center_plane;
                 let size = p.size.max(Vec2::splat(1.0));
                 let rgba_u8 = [
@@ -3446,7 +3475,13 @@ impl WgpuViewportRenderer {
             }
             if !hide_editor_chrome && studio.pie.is_none() && studio.selected_entity == Some(*id) {
                 let center = projection.to_plane(pos.extend(0.) + cfg.offset_vec3());
-                let half = Vec2::from_array(cfg.position_spread).max(Vec2::splat(2.0));
+                let spread = Vec2::from_array(cfg.position_spread);
+                let half = if diamond {
+                    projection.project_bounds(-spread, spread).1 + Vec2::Y * cfg.height_spread
+                } else {
+                    spread
+                }
+                .max(Vec2::splat(2.0));
                 self.push_outline_rect(
                     center - half,
                     half * 2.0,

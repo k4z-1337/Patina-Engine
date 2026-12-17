@@ -224,6 +224,8 @@ pub enum StudioModal {
 
 mod camera;
 pub(crate) mod game_projection;
+#[cfg(not(target_family = "wasm"))]
+mod particles;
 use camera::MapView;
 pub use engine_scene::viewport::GridProjection;
 
@@ -3486,6 +3488,22 @@ impl StudioState {
                 return Err(SceneSdkError::UnknownComponent(component_id.to_owned()));
             };
 
+            #[cfg(not(target_family = "wasm"))]
+            if component_id == engine_scene::particles::COMPONENT
+                && field_name == "image"
+                && self.game_projection() == GridProjection::Isometric2to1
+                && let Some(file) = new_value.as_str()
+            {
+                let root = self.validation_root();
+                if let Some(pie) = &mut self.pie {
+                    particles::register_image(
+                        &mut pie.session.app.resources,
+                        root.as_deref(),
+                        entity_id,
+                        file,
+                    )?;
+                }
+            }
             if let Some(pie) = &mut self.pie {
                 let ent_overrides = pie.temp_overrides.entry(entity_id).or_default();
                 let comp_patch = ent_overrides
@@ -4629,6 +4647,10 @@ impl StudioState {
         self.scripts.blocked_play_banner = None;
 
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
+        #[cfg(not(target_family = "wasm"))]
+        if projection == GridProjection::Isometric2to1 {
+            particles::install(self, &mut session)?;
+        }
         let fork_us = session.fork_duration_us;
 
         let saved_camera_center = self.view.camera.center_world;

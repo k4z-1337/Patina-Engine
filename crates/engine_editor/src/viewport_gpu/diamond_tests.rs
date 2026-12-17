@@ -1,4 +1,6 @@
 //! Real viewport pipeline and texture readback. Force a backend with PATINA_EXPECT_GPU_BACKEND.
+mod particles;
+
 use super::*;
 use engine_render::{GpuContext, read_texture_rgba8};
 use serde_json::json;
