@@ -1330,45 +1330,24 @@ impl GlowPass {
         })
     }
 
-    /// The glow of each visible point and spot light of the scene, at its live position in
-    /// Play: what the exported game draws (`ExtractedLight::point` and `spot` over the scene's
-    /// own component decoders, at the game's default light intensity and whole-texel zoom).
-    /// Project light positions with the current frame's basis. Glows stay upright.
-    fn gather(
-        &mut self,
-        studio: &StudioState,
-        live: &HashMap<engine_scene::SceneEntityId, Vec2>,
-        project: impl Fn(Vec2) -> Vec2,
-    ) {
-        self.lights.clear();
+    /// Resolve each visible lamp from the same effective properties and projected
+    /// position as its sprite. In Play these include temporary Inspector edits.
+    fn gather_at(&mut self, values: &std::collections::BTreeMap<String, Value>, at: Vec2) {
+        let point = values
+            .get("engine.point_light2d")
+            .and_then(|v| point_light(v).ok())
+            .and_then(|l| ExtractedLight::point(&l, at));
+        let spot = values
+            .get("engine.spot_light2d")
+            .and_then(|v| spot_light(v).ok())
+            .and_then(|l| ExtractedLight::spot(&l, at, None));
         let global = engine_render::LightSettings::default().intensity;
-        for (id, record) in &studio.doc.entities {
-            let Ok(values) = record.resolve_components(&studio.registry, &studio.prefabs) else {
-                continue;
-            };
-            if values
-                .get("engine.visibility")
-                .and_then(|v| v["visible"].as_bool())
-                == Some(false)
-            {
-                continue;
-            }
-            let at = project(live.get(id).copied().unwrap_or_else(|| extract_xy(&values)));
-            let point = values
-                .get("engine.point_light2d")
-                .and_then(|v| point_light(v).ok())
-                .and_then(|l| ExtractedLight::point(&l, at));
-            let spot = values
-                .get("engine.spot_light2d")
-                .and_then(|v| spot_light(v).ok())
-                .and_then(|l| ExtractedLight::spot(&l, at, None));
-            self.lights.extend(
-                point
-                    .into_iter()
-                    .chain(spot)
-                    .map(|l| LightInstance::new(&l, global, 1)),
-            );
-        }
+        self.lights.extend(
+            point
+                .into_iter()
+                .chain(spot)
+                .map(|l| LightInstance::new(&l, global, 1)),
+        );
     }
 
     /// Adds this frame's glow to `view` (the target's gamma-space view). More lights than a
@@ -2087,8 +2066,10 @@ impl WgpuViewportRenderer {
             }
         }
 
-        self.glow
-            .gather(studio, &live_positions, |p| projection.to_view(p));
+        self.glow.lights.clear();
+        // Resolve each prefab and its live overrides once per frame. Tile filters
+        // and shared depth anchors need a full pass before drawing any sprites.
+        let mut visible_entities = Vec::with_capacity(studio.doc.entities.len());
 
         // Resolve surface bindings alongside the shared sorting anchors, before the tile pass.
         // Iteration is in scene ID order. Validation and export refuse a second map filter.
@@ -2111,11 +2092,8 @@ impl WgpuViewportRenderer {
             u32,
             engine_render::SpriteSortKey,
         > = std::collections::BTreeMap::new();
-        for (&id, rec) in &studio.doc.entities {
-            let Ok(resolved) = studio
-                .resolve_effective_components(id)
-                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
-            else {
+        for &id in studio.doc.entities.keys() {
+            let Ok(resolved) = studio.resolve_effective_components(id) else {
                 continue;
             };
             let visible = resolved
@@ -2126,6 +2104,11 @@ impl WgpuViewportRenderer {
             if !visible {
                 continue;
             }
+            let pos = live_positions
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| extract_xy(&resolved));
+            self.glow.gather_at(&resolved, projection.to_view(pos));
             if let Some(raw) = resolved.get(engine_scene::material::COMPONENT)
                 && let Ok(instance) = MaterialInstance2d::deserialize(raw)
                 && !instance.material.is_empty()
@@ -2140,12 +2123,9 @@ impl WgpuViewportRenderer {
                 }
                 surface_materials.insert(id, (instance, filter));
             }
-            if diamond {
-                let pos = live_positions
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_else(|| extract_xy(&resolved));
-                let depth = engine_sprite::project::DiamondDepth::new(&resolved, pos, ts);
+            let depth =
+                diamond.then(|| engine_sprite::project::DiamondDepth::new(&resolved, pos, ts));
+            if let Some(depth) = &depth {
                 if let Some((group, anchor)) = depth.shared_anchor() {
                     shared_group_anchors.entry(group).or_insert(anchor);
                 }
@@ -2155,10 +2135,6 @@ impl WgpuViewportRenderer {
                 && group.group_id != 0
                 && !shared_group_anchors.contains_key(&group.group_id)
             {
-                let pos = live_positions
-                    .get(&id)
-                    .copied()
-                    .unwrap_or_else(|| extract_xy(&resolved));
                 let foot_off = resolved
                     .get("engine.ysort")
                     .and_then(|y| y.get("foot_offset_y"))
@@ -2179,17 +2155,19 @@ impl WgpuViewportRenderer {
                     ),
                 );
             }
+            visible_entities.push((id, resolved, pos, depth));
         }
 
+        let project_root = std::cell::LazyCell::new(|| Self::infer_project_root(studio));
         let mut shading = self.begin_surfaces();
         let surface_root = if surface_materials.is_empty() {
             None
         } else {
-            Self::infer_project_root(studio)
+            project_root.as_deref()
         };
         let painted = painted_owner
             .and_then(|id| surface_materials.get(&id))
-            .zip(surface_root.as_deref());
+            .zip(surface_root);
 
         // Ground, Decor and imported layers share cell numbering and shading. Keep the
         // original draw order and use starter art only when there is no external image.
@@ -2598,12 +2576,6 @@ impl WgpuViewportRenderer {
                                      resolved: &std::collections::BTreeMap<String, Value>,
                                      pos: Vec2|
          -> Option<engine_render::SpriteSortKey> {
-            if diamond {
-                return Some(
-                    engine_sprite::project::DiamondDepth::new(resolved, pos, ts)
-                        .sort_key(id, &shared_group_anchors),
-                );
-            }
             let has_explicit = resolved.contains_key("engine.sorting_group")
                 || resolved.contains_key("engine.render_layer")
                 || resolved.contains_key("engine.ysort");
@@ -2676,25 +2648,7 @@ impl WgpuViewportRenderer {
             engine_core::AudioEmitterConfig2d,
         )> = Vec::new();
 
-        for (&id, rec) in &studio.doc.entities {
-            let Ok(resolved) = studio
-                .resolve_effective_components(id)
-                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
-            else {
-                continue;
-            };
-            let visible = resolved
-                .get("engine.visibility")
-                .and_then(|v| v.get("visible"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if !visible {
-                continue;
-            }
-            let pos = live_positions
-                .get(&id)
-                .copied()
-                .unwrap_or_else(|| extract_xy(&resolved));
+        for (id, resolved, pos, depth) in visible_entities {
             if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
                 && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
                     raw_particles.clone(),
@@ -2712,13 +2666,16 @@ impl WgpuViewportRenderer {
             {
                 audio_gizmos.push((id, pos, cfg));
             }
-            let sort_override = compute_sort_override(id, &resolved, pos);
-            let linear = || {
+            let sort_override = match depth {
+                Some(d) => Some(d.sort_key(id, &shared_group_anchors)),
+                None => compute_sort_override(id, &resolved, pos),
+            };
+            let linear = std::cell::LazyCell::new(|| {
                 live_linear
                     .get(&id)
                     .copied()
                     .unwrap_or_else(|| diamond::linear(resolved.get("engine.transform")))
-            };
+            });
             let sprite_mask_edit_tint = resolved.get("engine.sprite_mask").and_then(|m| {
                 let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 let draw_sprite = m
@@ -2766,20 +2723,20 @@ impl WgpuViewportRenderer {
                             v.get(1).and_then(Value::as_f64).unwrap_or(1.) as f32,
                         )
                     });
-                if let Some(root) = Self::infer_project_root(studio) {
-                    self.prepare_import(device, queue, &root, &reference);
-                    if let Some(pieces) = self.imports.draw(&root, &reference, anim_ms.unwrap_or(0))
+                if let Some(root) = project_root.as_deref() {
+                    self.prepare_import(device, queue, root, &reference);
+                    if let Some(pieces) = self.imports.draw(root, &reference, anim_ms.unwrap_or(0))
                     {
                         for draw in pieces {
                             let size = glam::UVec2::from(draw.uv.px_size).as_vec2();
                             let draw_size = size * scale * draw.density_scale;
                             let (minimum, axes) = if diamond {
                                 let (origin, axes) = if reference.tiles() {
-                                    diamond::tile(pos, linear(), draw.offset, size)
+                                    diamond::tile(pos, *linear, draw.offset, size)
                                 } else {
                                     diamond::billboard(
                                         view,
-                                        linear(),
+                                        *linear,
                                         draw.offset,
                                         size * draw.density_scale,
                                     )
@@ -3037,8 +2994,8 @@ impl WgpuViewportRenderer {
                                 {
                                     cands.push(df.to_owned());
                                 }
-                                if let Some(proj_root) = Self::infer_project_root(studio) {
-                                    cands.extend(discover_project_follower_stems(&proj_root));
+                                if let Some(proj_root) = project_root.as_deref() {
+                                    cands.extend(discover_project_follower_stems(proj_root));
                                 }
                                 cands.push("follower".to_owned());
                                 (cands, format!("idle_{facing}"), Some("shadow_30x8"))
@@ -3213,7 +3170,7 @@ impl WgpuViewportRenderer {
                 let offset = -sprite_size * Vec2::new(0.5, 1.);
                 let (draw_min, axes) = if diamond {
                     let (origin, axes) =
-                        diamond::billboard(foot_center, linear(), offset, sprite_size);
+                        diamond::billboard(foot_center, *linear, offset, sprite_size);
                     (origin, Some(axes))
                 } else {
                     ((foot_center + offset).round(), None)
@@ -3273,7 +3230,7 @@ impl WgpuViewportRenderer {
                         device,
                         queue,
                         &mut shading,
-                        &root,
+                        root,
                         instance,
                         atlas_key.as_deref(),
                         uv,
@@ -4408,7 +4365,7 @@ mod glow_tests {
 
     /// The isometric view draws the same glow as a billboard, like its sprites: each light's
     /// unskewed circle or cone at its projected position, over the chrome-on viewport, in Edit
-    /// and in Play. A schematic, since the game has no isometric view. Every pixel is the same
+    /// and in Play. This tests the transient view on an orthogonal game. Every pixel is the same
     /// view with black lights (identical pins and grid) plus each light's colour times
     /// `light_glow` about `logical_to_view` of its position. Skipped without a GPU adapter.
     #[test]
