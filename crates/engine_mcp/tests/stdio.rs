@@ -595,5 +595,8 @@ mod document_history;
 #[path = "cases/viewport.rs"]
 mod viewport;
 
+#[path = "cases/review.rs"]
+mod review;
+
 #[path = "cases/discovery.rs"]
 mod discovery;

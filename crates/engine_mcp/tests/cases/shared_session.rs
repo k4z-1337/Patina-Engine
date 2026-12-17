@@ -15,7 +15,7 @@ use std::{
 
 const MAP: &str = "scenes/meadowbrook.scene.json";
 
-struct HostProcess(Child);
+pub(super) struct HostProcess(Child);
 
 impl Drop for HostProcess {
     fn drop(&mut self) {
@@ -32,7 +32,7 @@ fn record_in(sessions: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Starts `patina-mcp --host` on `root` with session folder `sessions`, and waits for its record.
-fn host(root: &Path, sessions: &Path) -> HostProcess {
+pub(super) fn host(root: &Path, sessions: &Path) -> HostProcess {
     let child = Command::new(env!("CARGO_BIN_EXE_patina-mcp"))
         .args(["--host", "--write", "--scene", MAP, "--project"])
         .arg(root)
@@ -53,7 +53,7 @@ fn host(root: &Path, sessions: &Path) -> HostProcess {
     HostProcess(child)
 }
 
-fn client(root: &Path, sessions: &Path, write: bool) -> Command {
+pub(super) fn client(root: &Path, sessions: &Path, write: bool) -> Command {
     let mut cmd = command(root, MAP, write);
     cmd.env(SESSION_DIR_ENV, sessions);
     cmd
