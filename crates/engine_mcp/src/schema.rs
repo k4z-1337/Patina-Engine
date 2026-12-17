@@ -20,7 +20,7 @@ fn object_fields(properties: Value, required: &[&str]) -> Value {
 fn integer() -> Value {
     json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX})
 }
-fn decimal() -> Value {
+pub(crate) fn decimal() -> Value {
     json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"})
 }
 pub(crate) fn nav_request() -> Value {
@@ -364,7 +364,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_validate",
-        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. A route alone cannot prove that a player can finish a journey.",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. A route alone cannot prove that a player can finish a journey. For budget, supply a profiled journey run_id and a positive frame_max_us or per-system limits in systems. Reports identify the peak step and measured microseconds. Empty or stale samples fail the check.",
     ),
     (
         "scene_summary",
