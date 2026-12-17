@@ -10622,6 +10622,12 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     - The regression checks the exact `=` span and message in signals, procedures, verbs and explicitly typed handler parameters. A valid typed list still compiles. Studio’s script editor reports one diagnostic for each spelling, Studio Problems and MCP `scene_validate` agree, and the script keeps its bytes.
     - Passed on Rust 1.98.1 with 159 `engine_script` tests (all features), 544 MCP stdio tests, formatting, strict native Clippy for both crates and strict wasm32 Clippy for `engine_script`. README verified unaffected.
 
+394. **A surface material can shade selected painted tiles** (`3de301f`). Studio and MCP use the reflected `engine.tile_surface_filter.target`. The default `entity` selects the owner’s Aseprite tilemap. One `painted_map` filter per scene selects a named, visible painted layer with its own image. The ID is the painted value minus one, or `-1` for all cells. The player binds the material to its one existing tilemap. Studio shades the same selections in Edit and Play. Validation and export agree on unbound, empty, unknown, starter, undrawn, out-of-range and duplicate selections.
+
+    New maps and prefabs use schema 2. A reviewed 1 → 2 step sets old filters and overrides to `entity` and preserves unknown keys. Ordinary saves keep older versions. Before upgrading, a painted selection or a new override inheriting its target reports `upgrade_required`. Both MCP hosts check the size of the actual output for the destination schema, including recovery on conflict. Studio and MCP dry runs, backups, apply and byte-for-byte restore agree on the constructed map and prefab. A version 1 reader refused both upgraded files. The new Meadowbrook project digest verifies across 60 ticks with the original input journal and clean frame.
+
+    Vulkan and GL on llvmpipe passed Edit and Play selection checks, including imported offsets and a partially visible tile crossing the view edge. Chromium selected WebGPU and WebGL2 and checked all pixels of three painted cells plus the Aseprite selection. Removing the player binding, relaxing the cell limit or skipping the migration failed the corresponding tests. Native and Wasmtime upgrade tests check the same serialized bytes. Physical GPU and other desktop runs remain open.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
@@ -10655,7 +10661,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - Prefab editing is done (items 243–244): `prefab_read` and `prefab_edit` edit a prefab through Studio's prefab tab's store and edit path, with dry run, undo and save, and while Studio hosts, on Studio's own drafts. Unset, the byte-baseline save check with Reload and Trash undo of drafts followed (item 262). Duplicate prefab IDs resolve by one history-free rule (item 270).
    - Set tileset, fill, group move and group delete were done under Goal 1 (items 198–201), and the destructive tier too (item 194).
    - Cards authoring is done (item 245): `script_edit` adds an event handler and Studio's starter snippets, and `script_read` lists the triggers, as Studio's Cards view does. With it, Goal 2's named items are done. Next: Goal 3.
-3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **In progress.**
+3. **Export/Studio parity.** Custom tileset layers, script camera cues, UI menus in authored export, spot lights, and the Studio viewport showing lights and materials. Everything in the editor exports, or is refused plainly with a reason. **Named items complete.**
    - Custom tileset layers export (item 247), drawn and stacked as Studio draws them.
    - Script camera cues play in Studio's Play and in exports (item 248), from the scene's named camera shakes.
    - Validation reports what export refuses about an own-tileset layer, and a script's unknown shake preset (item 249).
@@ -10666,7 +10672,7 @@ No parallel 3D planning or implementation: finish 2D. Work these in order, slice
    - An authored tile surface filter that binds nothing is refused in export and validation; one on its own Aseprite tilemap exports and draws (item 254; Peter, #3065).
    - Studio's viewport draws sprite surface materials as the game does, in edit and in Play, through one shared surface shader (item 257).
    - Studio's viewport shades a tile surface filter's tiles on its own Aseprite tilemap as the game does (item 271).
-   - Remains: post-stage materials stay out of the viewport by ruling. Binding a filter to the painted map needs a decision on tile numbering.
+   - One filter per scene can select a painted own-tileset layer by zero-based image cell or `-1` for all cells (item 394). Starter art is refused. Post-stage materials stay game-only by ruling.
 4. **Networking.** Fix the resume bug (0 same-player resumes, 36 `ResumeInvalid` refusals). Prove it within authorized limits only. Physical Safari, a second network and any public HTTPS/HTTP3 endpoint are Matthew's blockers.
    - The resume bug is fixed on main (item 258): the window starts at disconnect, proven by unit tests and Codex's loopback soak. A netem rerun is not done.
 5. **Renderer: port two ideas, then cut the duplicated lean 2D** (Matthew, 2026-12-14, after the RTX 5080 run: "Port the two good ideas, then cut the duplicated lean 2D"; hub #2997). Its turn comes after Goals 1–4; Goal 1 is not abandoned for it.

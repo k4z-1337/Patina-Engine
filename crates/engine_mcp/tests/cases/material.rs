@@ -232,9 +232,33 @@ fn authored_surface_and_tile_selection_match_studio_and_survive_undo() {
     let entity = json!({"entity":id.0.to_string()});
     let committed = client.call("entity_get", entity.clone(), true);
     let expected = studio.resolve_effective_components(id).unwrap();
-    for component in ["engine.material2d", "engine.tile_surface_filter"] {
-        assert_eq!(committed["components"][component], expected[component]);
-    }
+    // entity_get exposes stored overrides. The default target belongs to the schema,
+    // so setting only layer and tile_id must not override an inherited target.
+    assert_eq!(
+        committed["components"],
+        json!(studio.doc.entities[&id].components)
+    );
+    let filter = "engine.tile_surface_filter";
+    assert_eq!(
+        committed["components"][filter],
+        json!({"layer":"Weave","tile_id":1})
+    );
+    let schema = client.call("schema_describe", json!({"component":filter}), true);
+    let default_target = schema["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "target")
+        .unwrap()["default"]
+        .clone();
+    assert_eq!(default_target, "entity");
+    let mut resolved = committed["components"][filter].clone();
+    resolved["target"] = default_target;
+    assert_eq!(resolved, expected[filter]);
+    assert_eq!(
+        committed["components"]["engine.material2d"],
+        expected["engine.material2d"]
+    );
     client.call("undo", revision(1), true);
     let reverted = client.call("entity_get", entity, true);
     assert!(

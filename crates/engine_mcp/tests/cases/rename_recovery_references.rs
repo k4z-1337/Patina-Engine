@@ -441,7 +441,7 @@ fn an_offered_copy_from_a_newer_patina_is_never_rewritten() {
     for copy in [MAIN_COPY, KIT_COPY] {
         let ((_a, ra), (_b, rb)) = (with_recovery(), with_recovery());
         write_copy(&ra, &rb, copy, |t| {
-            t.replacen("\"schema_version\": 1", "\"schema_version\": 99", 1)
+            t.replacen("\"schema_version\": 2", "\"schema_version\": 99", 1)
         });
         refused_alike(&ra, &rb, file_ops::RECOVERY_UNPARSEABLE, copy);
     }

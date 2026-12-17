@@ -8,9 +8,9 @@
 //! into the shared page format, and the painted rectangle is copied into an `Rgba8UnormSrgb`
 //! texture that the quad pipeline samples like any other art. Each copy keeps the bytes.
 //!
-//! A tilemap's tiles are shaded where its entity's tile surface filter selects them (every tile
-//! without one), as the game binds it. Not drawn here, by ruling: post-stage materials, which
-//! replace the scene's post chain, and a filter meant for the painted map.
+//! Entity tilemaps shade every tile by default. A tile surface filter can select a subset
+//! or target a painted layer's own tileset instead. Both use the same surface pages as
+//! sprites. Post-stage materials belong to the scene's post chain.
 use super::{AtlasUv, ExternalTextureGpu, WgpuViewportRenderer};
 use engine_render::SpriteRect;
 use engine_render::material::{

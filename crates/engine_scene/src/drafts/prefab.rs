@@ -699,7 +699,7 @@ impl PrefabDrafts {
 #[cfg(not(target_family = "wasm"))]
 mod disk {
     use super::{Applied, Opened, PrefabDraft, PrefabDraftError, PrefabDrafts, SaveOutcome};
-    use crate::{ComponentRegistry, PrefabDocument, PrefabRegistry};
+    use crate::{ComponentRegistry, PrefabDocument, PrefabRegistry, SceneSdkError};
     use engine_core::digest::sha256_bytes;
     use std::path::{Path, PathBuf};
 
@@ -880,21 +880,23 @@ mod disk {
                 return Ok(SaveOutcome::Unchanged);
             }
             let path = file(root, rel)?;
-            let same = match crate::document::read_regular_text(&path, super::MAX_PREFAB_BYTES) {
-                Ok(Some(text)) => draft.baseline == Some(sha256_bytes(text.as_bytes())),
-                Ok(None) => !draft.existed_on_disk,
-                Err(_) => false,
+            let original = match crate::document::read_regular_text(&path, super::MAX_PREFAB_BYTES)
+            {
+                Ok(Some(text)) if draft.baseline == Some(sha256_bytes(text.as_bytes())) => {
+                    Some(text)
+                }
+                Ok(None) if !draft.existed_on_disk => None,
+                _ => {
+                    return Err(PrefabDraftError::new(
+                        "prefab_changed_on_disk",
+                        format!(
+                            "Prefab {rel} changed on disk or cannot be read. Use Reload to read the file."
+                        ),
+                        "path",
+                        "Use reload to adopt the current file. Undo brings your draft back.",
+                    ));
+                }
             };
-            if !same {
-                return Err(PrefabDraftError::new(
-                    "prefab_changed_on_disk",
-                    format!(
-                        "Prefab {rel} changed on disk or cannot be read. Use Reload to read the file."
-                    ),
-                    "path",
-                    "Use reload to adopt the current file. Undo brings your draft back.",
-                ));
-            }
             if let Some(problem) = super::thumbnail_problem(&draft.value) {
                 return Err(problem);
             }
@@ -910,6 +912,31 @@ mod disk {
                     })?;
                 }
             }
+            let refused = |e: SceneSdkError| match &e {
+                SceneSdkError::UpgradeRequired {
+                    found, required, ..
+                } => PrefabDraftError {
+                    expected: Some(format!("schema {required} or newer")),
+                    actual: Some(format!("schema {found}")),
+                    ..PrefabDraftError::new(
+                        SceneSdkError::UPGRADE_REQUIRED,
+                        format!("Prefab `{rel}`: {e}"),
+                        "/components/engine.tile_surface_filter/target",
+                        "Undo the target change, save other edits, then review and apply project_upgrade.",
+                    )
+                },
+                _ => PrefabDraftError::new(
+                    "prefab_save_failed",
+                    format!("Prefab `{rel}` could not be written: {e}"),
+                    "path",
+                    "Check the folder is writable and has space, then save again.",
+                ),
+            };
+            let text = match original {
+                Some(original) => draft.value.to_json_for_save(&original),
+                None => draft.value.to_json_pretty(),
+            }
+            .map_err(refused)?;
             if dry_run {
                 return Ok(SaveOutcome::Written);
             }
@@ -917,14 +944,7 @@ mod disk {
                 .drafts
                 .get_mut(rel)
                 .ok_or_else(|| super::not_open(rel))?;
-            let text = draft.value.save_with_text(&path).map_err(|e| {
-                PrefabDraftError::new(
-                    "prefab_save_failed",
-                    format!("Prefab `{rel}` could not be written: {e}"),
-                    "path",
-                    "Check the folder is writable and has space, then save again.",
-                )
-            })?;
+            crate::document::write_document_text(&path, &text).map_err(refused)?;
             draft.forget_recovery();
             let _ = std::fs::remove_file(crate::document::autosave_path_for(&path));
             draft.baseline = Some(sha256_bytes(text.as_bytes()));
@@ -1344,7 +1364,8 @@ mod tests {
         );
         let mut other = doc.clone();
         other.prefab_id = "different".into();
-        other.save_to_path(&path).unwrap();
+        // Simulate another editor replacing the broken file, outside a normal save.
+        std::fs::write(&path, other.to_json_pretty().unwrap()).unwrap();
         assert_eq!(
             drafts.reload(root, REL, None, false).unwrap_err().code,
             "prefab_id_changed"

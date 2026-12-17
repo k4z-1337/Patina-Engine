@@ -16,6 +16,109 @@ fn painted() -> SceneDocument {
     doc
 }
 
+fn own_tiles(root: &Path) -> SceneDocument {
+    let mut doc = painted();
+    let mut png = png::Encoder::new(fs::File::create(root.join("tiles.png")).unwrap(), 48, 32);
+    png.set_color(png::ColorType::Rgba);
+    png.write_header()
+        .unwrap()
+        .write_image_data(&[255; 48 * 32 * 4])
+        .unwrap();
+    doc.layer_mut("Ground").unwrap().tileset_rel_path = Some("tiles.png".into());
+    doc
+}
+
+fn select_tiles(doc: &mut SceneDocument, layer: &str, tile: i32) {
+    let id = doc.allocate_entity_id();
+    let selection = json!({"target":"painted_map", "layer":layer, "tile_id":tile});
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            id,
+            prefab: None,
+            components: [(engine_scene::material::TILE_FILTER.to_owned(), selection)].into(),
+            extra: Default::default(),
+        },
+    );
+}
+
+#[test]
+fn painted_filters_accept_all_and_every_cell_up_to_the_last_image_cell() {
+    for tile in -1..=5 {
+        let root = tempfile::tempdir().unwrap();
+        let mut doc = own_tiles(root.path());
+        select_tiles(&mut doc, "Ground", tile);
+        let player = web_player();
+        preflight_export(
+            root.path(),
+            Some(""),
+            &doc,
+            &ComponentRegistry::with_engine_defaults(),
+            &PrefabRegistry::default(),
+            ExportTarget::Web,
+            Ok(player.path()),
+        )
+        .unwrap();
+        assert!(!root.path().join("exports").exists());
+    }
+}
+
+#[test]
+fn painted_filter_refuses_the_first_cell_past_the_image() {
+    let root = tempfile::tempdir().unwrap();
+    let mut doc = own_tiles(root.path());
+    select_tiles(&mut doc, "Ground", 6);
+    let issue = refused(root.path(), &doc, "export_tile_filter_out_of_range");
+    assert_eq!(issue.got, "6");
+    assert_eq!(issue.entity.as_deref(), Some("1"));
+}
+
+#[test]
+fn painted_filter_refuses_missing_starter_and_undrawn_layers() {
+    for (layer, reason) in [
+        ("", "empty_layer"),
+        ("  ", "empty_layer"),
+        ("Unlisted", "unknown_layer"),
+        ("Ground", "starter"),
+        ("Collision", "not_drawn"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut doc = painted();
+        select_tiles(&mut doc, layer, 0);
+        refused(root.path(), &doc, &format!("export_tile_filter_{reason}"));
+    }
+    for hidden in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut doc = own_tiles(root.path());
+        let layer = doc.layer_mut("Ground").unwrap();
+        if hidden {
+            layer.visible = false;
+        } else {
+            layer.chunks.clear();
+        }
+        doc.layer_mut("Decor")
+            .unwrap()
+            .set_tile(IVec2::ZERO, 1)
+            .unwrap();
+        select_tiles(&mut doc, "Ground", -1);
+        refused(root.path(), &doc, "export_tile_filter_not_drawn");
+    }
+}
+
+#[test]
+fn painted_filter_refuses_a_second_owner_even_on_a_different_layer() {
+    let root = tempfile::tempdir().unwrap();
+    let mut doc = own_tiles(root.path());
+    let decor = doc.layer_mut("Decor").unwrap();
+    decor.tileset_rel_path = Some("tiles.png".into());
+    decor.set_tile(IVec2::ZERO, 3).unwrap();
+    select_tiles(&mut doc, "Ground", 0);
+    select_tiles(&mut doc, "Decor", 2);
+    let issue = refused(root.path(), &doc, "export_tile_filter_duplicate");
+    assert_eq!(issue.entity.as_deref(), Some("2"));
+    assert!(issue.message.contains("entity 1"));
+}
+
 fn web_player() -> tempfile::TempDir {
     let player = tempfile::tempdir().unwrap();
     for file in [

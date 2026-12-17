@@ -246,6 +246,10 @@ jobs:
       - name: Stream Studio-painted area tiles and check every pixel on this backend
         run: cargo test --locked -p engine --test area_streaming -- --test-threads=1
 
+      - name: Compare Studio tile surface selections in Edit and Play on Vulkan
+        if: matrix.backend == 'vulkan'
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio tile_filter -- --test-threads=1 --show-output
+
       - name: Studio's game frame is the game's 320 x 180 view, upscaled exactly, on Vulkan
         if: matrix.backend == 'vulkan'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
@@ -316,6 +320,14 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
 
+      - name: Compare Studio tile surface selections in Edit and Play on GL
+        env:
+          WGPU_BACKEND: gl
+          PATINA_EXPECT_GPU_BACKEND: gl
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio tile_filter -- --test-threads=1 --show-output
+
   wasi-camera:
     # T-137 P1a & P2-3D M3: `engine_camera` and GPU-free `engine_mesh` (32-bit `usize` glTF
     # untrusted-input bounds, hostile peak-allocation caps, and geometry math) on `wasm32-wasip1`
@@ -368,6 +380,7 @@ jobs:
           cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon --test compound
           cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
+          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --lib town_gate

@@ -1879,8 +1879,11 @@ mod tests {
     /// so no rename rewrites such a map.
     #[test]
     fn a_map_version_past_u32_is_unsupported_not_wrapped() {
-        let text =
-            map_text().replacen("\"schema_version\": 1", "\"schema_version\": 4294967297", 1);
+        let text = map_text().replacen(
+            &format!("\"schema_version\": {}", crate::SCENE_SCHEMA_VERSION),
+            "\"schema_version\": 4294967297",
+            1,
+        );
         assert!(text.contains("4294967297"));
         assert!(matches!(
             SceneDocument::from_json(&text),

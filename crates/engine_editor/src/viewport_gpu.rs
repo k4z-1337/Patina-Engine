@@ -18,9 +18,11 @@ use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use engine_core::{Entity, Transform};
+use engine_render::material::{MaterialInstance2d, TileFilterTarget, TileSurfaceFilter};
 use engine_render::{ExtractedLight, LightInstance};
 use engine_scene::lights2d::{point_light, spot_light};
 use glam::{IVec2, Vec2};
+use serde::Deserialize;
 use serde_json::Value;
 use wgpu::util::DeviceExt;
 
@@ -77,6 +79,24 @@ impl AtlasUv {
             ],
             px_size: [w, h],
         }
+    }
+
+    /// The complete, zero-based cell in a project's tileset. Reject a partial edge or
+    /// out-of-image index before multiplying, even for an oversized painted value.
+    fn tileset_cell(id: u32, grid: u32, width: u32, height: u32) -> Option<Self> {
+        let cols = width.checked_div(grid)?;
+        let row = id.checked_div(cols)?;
+        if row >= height / grid {
+            return None;
+        }
+        // Both coordinates are now within the image's whole cells, including the far edge.
+        let at = glam::UVec2::new(id % cols, row) * grid;
+        let size = glam::UVec2::new(width, height).as_vec2();
+        Some(Self {
+            min: (at.as_vec2() / size).to_array(),
+            max: ((at + glam::UVec2::splat(grid)).as_vec2() / size).to_array(),
+            px_size: [grid, grid],
+        })
     }
 
     fn flipped_x(self) -> Self {
@@ -553,6 +573,21 @@ struct QuadInstance {
     // [0] = 1.0 for 2:1 isometric diamond clip, 2.0 for diamond outline; [1] = rotation in
     // radians about the quad's centre (y down), 0 for none. [2] = camera-relative position for flat grid lines only.
     shape_flags: [f32; 4],
+}
+
+const QUAD_INSTANCE_BYTES: u64 = 64;
+const _: () = assert!(std::mem::size_of::<QuadInstance>() == 64);
+
+/// Grow geometrically only if the spare slots also fit. Each draw run uses u32
+/// instance indices, independently of the device's byte limit.
+fn quad_buffer_bytes(count: u64, max_bytes: u64) -> Option<u64> {
+    let limit = (max_bytes / QUAD_INSTANCE_BYTES).min(u64::from(u32::MAX));
+    if count > limit {
+        return None;
+    }
+    let rounded = count.checked_next_power_of_two()?;
+    let capacity = if rounded <= limit { rounded } else { count };
+    capacity.checked_mul(QUAD_INSTANCE_BYTES)
 }
 
 // Beyond the signed tile domain there is no neighbor. In particular a
@@ -1158,7 +1193,7 @@ pub struct WgpuViewportRenderer {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     instance_buffer: wgpu::Buffer,
-    instance_capacity: usize,
+    max_quad_buffer_bytes: u64,
     instances: Vec<QuadInstance>,
     draw_runs: Vec<(Option<String>, Range<u32>)>,
     imports: imported::Cache,
@@ -1496,7 +1531,7 @@ impl WgpuViewportRenderer {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<QuadInstance>() as u64,
+                    array_stride: QUAD_INSTANCE_BYTES,
                     step_mode: wgpu::VertexStepMode::Instance,
                     attributes: &wgpu::vertex_attr_array![
                         0 => Float32x2,
@@ -1526,10 +1561,10 @@ impl WgpuViewportRenderer {
             cache: None,
         });
 
-        let instance_capacity = 16384;
+        let max_quad_buffer_bytes = device.limits().max_buffer_size;
         let instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("patina_studio_viewport_instances"),
-            size: (instance_capacity * std::mem::size_of::<QuadInstance>()) as u64,
+            size: (16384 * QUAD_INSTANCE_BYTES).min(max_quad_buffer_bytes),
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1542,7 +1577,7 @@ impl WgpuViewportRenderer {
             uniform_buffer,
             bind_group,
             instance_buffer,
-            instance_capacity,
+            max_quad_buffer_bytes,
             instances: Vec::with_capacity(4096),
             draw_runs: Vec::with_capacity(16),
             imports: Default::default(),
@@ -2015,6 +2050,198 @@ impl WgpuViewportRenderer {
             }
         }
 
+        // Unified entity collector so Studio Edit and Studio Play (`PreviewSession`) resolve IDENTICAL sprites/props!
+        let mut live_positions: HashMap<engine_scene::SceneEntityId, Vec2> = HashMap::new();
+        let mut extra_pie_actors: Vec<Vec2> = Vec::new();
+        if let Some(pie) = &studio.pie {
+            let w = pie.session.world();
+            for (e, tf) in w.query::<(Entity, &Transform)>().iter() {
+                let p = tf.position.truncate();
+                if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
+                    live_positions.insert(sid, p);
+                } else if w.get::<&PlayerSpawn>(e).is_ok() {
+                    extra_pie_actors.push(p);
+                }
+            }
+        }
+
+        // The light glow the exported game draws, from the same entities and live positions.
+        // The isometric view draws the same unskewed glow at each light's projected position,
+        // as it draws sprites: a schematic, since the game has no isometric view.
+        self.glow.gather(studio, &live_positions, |p| {
+            if is_iso {
+                studio.camera().logical_to_view(p, ts)
+            } else {
+                p
+            }
+        });
+
+        // Resolve surface bindings alongside the shared sorting anchors, before the tile pass.
+        // Iteration is in scene ID order. Validation and export refuse a second map filter.
+        let mut surface_materials: HashMap<
+            engine_scene::SceneEntityId,
+            (MaterialInstance2d, TileSurfaceFilter),
+        > = HashMap::new();
+        let mut painted_owner = None;
+        // Use the fixed-width runtime fields in both passes, so invalid authoring values
+        // cannot wrap into another group's ID or layer.
+        let sorting_group = |id: engine_scene::SceneEntityId, raw: &Value| {
+            engine_core::SortingGroup::deserialize(raw)
+                .inspect_err(|e| {
+                    log::warn!("Invalid engine.sorting_group on scene entity {}: {e}", id.0)
+                })
+                .ok()
+        };
+        // Resolve deterministic shared SortingGroup anchors (lowest SceneEntityId per group_id).
+        let mut shared_group_anchors: std::collections::BTreeMap<
+            u32,
+            engine_render::SpriteSortKey,
+        > = std::collections::BTreeMap::new();
+        for (&id, rec) in &studio.doc.entities {
+            let Ok(resolved) = studio
+                .resolve_effective_components(id)
+                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
+            else {
+                continue;
+            };
+            let visible = resolved
+                .get("engine.visibility")
+                .and_then(|v| v.get("visible"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if !visible {
+                continue;
+            }
+            if let Some(raw) = resolved.get(engine_scene::material::COMPONENT)
+                && let Ok(instance) = MaterialInstance2d::deserialize(raw)
+                && !instance.material.is_empty()
+                && let Some(filter) = resolved
+                    .get(engine_scene::material::TILE_FILTER)
+                    .map_or(Some(TileSurfaceFilter::default()), |value| {
+                        TileSurfaceFilter::deserialize(value).ok()
+                    })
+            {
+                if filter.target == TileFilterTarget::PaintedMap {
+                    painted_owner.get_or_insert(id);
+                }
+                surface_materials.insert(id, (instance, filter));
+            }
+            if let Some(group) = resolved
+                .get("engine.sorting_group")
+                .and_then(|sg| sorting_group(id, sg))
+                && group.group_id != 0
+                && !shared_group_anchors.contains_key(&group.group_id)
+            {
+                let pos = live_positions
+                    .get(&id)
+                    .copied()
+                    .unwrap_or_else(|| extract_xy(&resolved));
+                let foot_off = resolved
+                    .get("engine.ysort")
+                    .and_then(|y| y.get("foot_offset_y"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                let elev = resolved
+                    .get("engine.ysort")
+                    .and_then(|y| y.get("elevation"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0) as f32;
+                shared_group_anchors.insert(
+                    group.group_id,
+                    engine_render::SpriteSortKey::from_parts(
+                        group.layer.0,
+                        elev,
+                        pos.y + foot_off,
+                        group.order,
+                    ),
+                );
+            }
+        }
+
+        let mut shading = self.begin_surfaces();
+        let surface_root = if surface_materials.is_empty() {
+            None
+        } else {
+            Self::infer_project_root(studio)
+        };
+        let painted = painted_owner
+            .and_then(|id| surface_materials.get(&id))
+            .zip(surface_root.as_deref());
+
+        // Ground, Decor and imported layers share cell numbering and shading. Keep the
+        // original draw order and use starter art only when there is no external image.
+        let mut draw_own_tileset = |renderer: &mut Self, layer: &engine_scene::TileLayerDoc| {
+            let Some((key, width, height)) = layer
+                .tileset_rel_path
+                .as_deref()
+                .and_then(|rel| renderer.ensure_external_tileset(device, queue, studio, rel))
+            else {
+                return false;
+            };
+            let grid = studio.doc.tile_size.max(1);
+            let binding = painted.filter(|((_, filter), _)| {
+                layer.visible
+                    && layer.kind != engine_scene::SceneLayerKind::IntGrid
+                    && !filter.layer.trim().is_empty()
+                    && filter.layer == layer.name
+            });
+            // Translate the viewport back into the layer's grid. Round outward on both
+            // sides so sub-tile offsets still draw the cells crossing the view's edges.
+            let offset = IVec2::from(layer.px_offset).as_i64vec2();
+            let step = glam::I64Vec2::splat(i64::from(grid));
+            let first = (IVec2::new(min_tx, min_ty).as_i64vec2() + (-offset).div_euclid(step))
+                .max(IVec2::MIN.as_i64vec2());
+            let last = (IVec2::new(max_tx, max_ty).as_i64vec2() - offset.div_euclid(step))
+                .min(IVec2::MAX.as_i64vec2());
+
+            // Tiles repeated in this layer share the same shaded image cell. Resolve the
+            // material and its page once per distinct selected cell this frame.
+            let mut pages = HashMap::new();
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
+                    // Both axes are intersected with the i32 domain above. Even
+                    // i32::MIN * u32::MAX + i32::MIN fits in i64 before projection.
+                    let cell = glam::I64Vec2::new(tx, ty);
+                    let Some(id) = layer.get_atlas_tile(cell.as_ivec2()) else {
+                        continue;
+                    };
+                    let Some(uv) = AtlasUv::tileset_cell(id, grid, width, height) else {
+                        continue;
+                    };
+                    let shaded = if let Some(((instance, filter), root)) = binding
+                        && i32::try_from(id).is_ok_and(|tile| filter.matches(&layer.name, tile))
+                    {
+                        pages
+                            .entry(id)
+                            .or_insert_with(|| {
+                                renderer.shade_quad(
+                                    device,
+                                    queue,
+                                    &mut shading,
+                                    root,
+                                    instance,
+                                    Some(&key),
+                                    &uv,
+                                )
+                            })
+                            .as_deref()
+                    } else {
+                        None
+                    };
+                    let (bmin, bsize, mode) = tile_box_at((cell * step + offset).as_vec2());
+                    renderer.push_uv_shaped_with_atlas(
+                        Some(shaded.unwrap_or(&key)),
+                        bmin,
+                        bsize,
+                        uv,
+                        [1.0; 4],
+                        mode,
+                    );
+                }
+            }
+            true
+        };
+
         // 2. Render visible Ground and Decor tile layers (with seamless 4-corner Wang autotiling or external 1x atlas!).
         let (map_min, map_max) = studio.painted_map_tile_bounds();
         // A Wang quad samples the next row and column as well as its origin.
@@ -2028,87 +2255,50 @@ impl WgpuViewportRenderer {
             .get("Ground")
             .copied()
             .unwrap_or(true);
-        if ground_visible && let Some(ground) = studio.doc.layer("Ground") {
-            let ext_ts = ground
-                .tileset_rel_path
-                .as_deref()
-                .and_then(|rel| self.ensure_external_tileset(device, queue, studio, rel));
-            if let Some((ext_key, tex_w, tex_h)) = ext_ts {
-                let grid_px = studio.doc.tile_size.max(1);
-                let cols = (tex_w / grid_px).max(1);
-                for ty in min_ty..=max_ty {
-                    for tx in min_tx..=max_tx {
-                        let Some(t0) = ground.get_atlas_tile(IVec2::new(tx, ty)) else {
-                            continue;
-                        };
-                        let px_x = (t0 % cols) * grid_px;
-                        let px_y = (t0 / cols) * grid_px;
-                        if px_x + grid_px > tex_w || px_y + grid_px > tex_h {
+        if ground_visible
+            && let Some(ground) = studio.doc.layer("Ground")
+            && !draw_own_tileset(self, ground)
+        {
+            let uses_studio_wang = ground.tileset_rel_path.is_none();
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    let tid = ground.get_tile(IVec2::new(tx, ty));
+                    if tid <= 0 {
+                        continue;
+                    }
+                    let (bmin, bsize, mode) = tile_box(tx, ty);
+                    let safe_tid = if tid > 7 {
+                        ((tid - 1).rem_euclid(7)) + 1
+                    } else {
+                        tid
+                    };
+                    let uv = match safe_tid {
+                        1 | 3 if uses_studio_wang => atlas_uvs::tall_variant(6),
+                        2 => atlas_uvs::tall_variant(12),
+                        other => atlas_uvs::palette_tile(other),
+                    };
+                    self.push_uv_shaped(bmin, bsize, uv, [1.0, 1.0, 1.0, 1.0], mode);
+                }
+            }
+
+            if uses_studio_wang {
+                for ty in wang_min_y..=wang_max_y {
+                    for tx in wang_min_x..=wang_max_x {
+                        let mask = wang_mask(tx, ty, |cell| ground.get_tile(cell) == 3);
+                        if mask == 0 {
                             continue;
                         }
-                        let uv = AtlasUv {
-                            min: [px_x as f32 / tex_w as f32, px_y as f32 / tex_h as f32],
-                            max: [
-                                (px_x + grid_px) as f32 / tex_w as f32,
-                                (px_y + grid_px) as f32 / tex_h as f32,
-                            ],
-                            px_size: [grid_px, grid_px],
-                        };
-                        let (bmin, bsize, mode) = tile_box(tx, ty);
-                        self.push_uv_shaped_with_atlas(
-                            Some(&ext_key),
+                        let variant = PATH_WANG_BY_CORNERS[mask];
+                        let dual_logical =
+                            Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
+                        let (bmin, bsize, mode) = tile_box_at(dual_logical);
+                        self.push_uv_shaped(
                             bmin,
                             bsize,
-                            uv,
+                            AtlasUv::from_rect(engine_scene::starter::path_variant_rect(variant)),
                             [1.0, 1.0, 1.0, 1.0],
                             mode,
                         );
-                    }
-                }
-            } else {
-                let uses_studio_wang = ground.tileset_rel_path.is_none();
-                for ty in min_ty..=max_ty {
-                    for tx in min_tx..=max_tx {
-                        let tid = ground.get_tile(IVec2::new(tx, ty));
-                        if tid <= 0 {
-                            continue;
-                        }
-                        let (bmin, bsize, mode) = tile_box(tx, ty);
-                        let safe_tid = if tid > 7 {
-                            ((tid - 1).rem_euclid(7)) + 1
-                        } else {
-                            tid
-                        };
-                        let uv = match safe_tid {
-                            1 | 3 if uses_studio_wang => atlas_uvs::tall_variant(6),
-                            2 => atlas_uvs::tall_variant(12),
-                            other => atlas_uvs::palette_tile(other),
-                        };
-                        self.push_uv_shaped(bmin, bsize, uv, [1.0, 1.0, 1.0, 1.0], mode);
-                    }
-                }
-
-                if uses_studio_wang {
-                    for ty in wang_min_y..=wang_max_y {
-                        for tx in wang_min_x..=wang_max_x {
-                            let mask = wang_mask(tx, ty, |cell| ground.get_tile(cell) == 3);
-                            if mask == 0 {
-                                continue;
-                            }
-                            let variant = PATH_WANG_BY_CORNERS[mask];
-                            let dual_logical =
-                                Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
-                            let (bmin, bsize, mode) = tile_box_at(dual_logical);
-                            self.push_uv_shaped(
-                                bmin,
-                                bsize,
-                                AtlasUv::from_rect(engine_scene::starter::path_variant_rect(
-                                    variant,
-                                )),
-                                [1.0, 1.0, 1.0, 1.0],
-                                mode,
-                            );
-                        }
                     }
                 }
             }
@@ -2119,86 +2309,48 @@ impl WgpuViewportRenderer {
             .get("Decor")
             .copied()
             .unwrap_or(true);
-        if decor_visible && let Some(decor) = studio.doc.layer("Decor") {
-            let ext_ts = decor
-                .tileset_rel_path
-                .as_deref()
-                .and_then(|rel| self.ensure_external_tileset(device, queue, studio, rel));
-            if let Some((ext_key, tex_w, tex_h)) = ext_ts {
-                let grid_px = studio.doc.tile_size.max(1);
-                let cols = (tex_w / grid_px).max(1);
-                for ty in min_ty..=max_ty {
-                    for tx in min_tx..=max_tx {
-                        let Some(t0) = decor.get_atlas_tile(IVec2::new(tx, ty)) else {
-                            continue;
-                        };
-                        let px_x = (t0 % cols) * grid_px;
-                        let px_y = (t0 / cols) * grid_px;
-                        if px_x + grid_px > tex_w || px_y + grid_px > tex_h {
-                            continue;
-                        }
-                        let uv = AtlasUv {
-                            min: [px_x as f32 / tex_w as f32, px_y as f32 / tex_h as f32],
-                            max: [
-                                (px_x + grid_px) as f32 / tex_w as f32,
-                                (px_y + grid_px) as f32 / tex_h as f32,
-                            ],
-                            px_size: [grid_px, grid_px],
-                        };
-                        let (bmin, bsize, mode) = tile_box(tx, ty);
-                        self.push_uv_shaped_with_atlas(
-                            Some(&ext_key),
-                            bmin,
-                            bsize,
-                            uv,
-                            [1.0, 1.0, 1.0, 1.0],
-                            mode,
-                        );
+        if decor_visible
+            && let Some(decor) = studio.doc.layer("Decor")
+            && !draw_own_tileset(self, decor)
+        {
+            for ty in wang_min_y..=wang_max_y {
+                for tx in wang_min_x..=wang_max_x {
+                    let mask = wang_mask(tx, ty, |cell| decor.get_tile(cell) == 2);
+                    if mask == 0 {
+                        continue;
                     }
+                    let variant = TALL_WANG_BY_CORNERS[mask];
+                    let dual_logical = Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
+                    let (bmin, bsize, mode) = tile_box_at(dual_logical);
+                    self.push_uv_shaped(
+                        bmin,
+                        bsize,
+                        AtlasUv::from_rect(engine_scene::starter::tall_keyed_variant_rect(variant)),
+                        [1.0, 1.0, 1.0, 1.0],
+                        mode,
+                    );
                 }
-            } else {
-                for ty in wang_min_y..=wang_max_y {
-                    for tx in wang_min_x..=wang_max_x {
-                        let mask = wang_mask(tx, ty, |cell| decor.get_tile(cell) == 2);
-                        if mask == 0 {
-                            continue;
-                        }
-                        let variant = TALL_WANG_BY_CORNERS[mask];
-                        let dual_logical =
-                            Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
-                        let (bmin, bsize, mode) = tile_box_at(dual_logical);
-                        self.push_uv_shaped(
-                            bmin,
-                            bsize,
-                            AtlasUv::from_rect(engine_scene::starter::tall_keyed_variant_rect(
-                                variant,
-                            )),
-                            [1.0, 1.0, 1.0, 1.0],
-                            mode,
-                        );
-                    }
-                }
+            }
 
-                for ty in min_ty..=max_ty {
-                    for tx in min_tx..=max_tx {
-                        let tid = decor.get_tile(IVec2::new(tx, ty));
-                        if tid <= 0 || tid == 2 {
-                            continue;
-                        }
-                        let safe_tid = if tid > 7 {
-                            ((tid - 1).rem_euclid(7)) + 1
-                        } else {
-                            tid
-                        };
-                        let (bmin, bsize, mode) = tile_box(tx, ty);
-                        self.push_uv_shaped(
-                            bmin,
-                            bsize,
-                            atlas_uvs::palette_tile(safe_tid),
-                            [1.0, 1.0, 1.0, 1.0],
-                            mode,
-                        );
+            for ty in min_ty..=max_ty {
+                for tx in min_tx..=max_tx {
+                    let tid = decor.get_tile(IVec2::new(tx, ty));
+                    if tid <= 0 || tid == 2 {
+                        continue;
                     }
+                    let safe_tid = if tid > 7 {
+                        ((tid - 1).rem_euclid(7)) + 1
+                    } else {
+                        tid
+                    };
+                    let (bmin, bsize, mode) = tile_box(tx, ty);
+                    self.push_uv_shaped(
+                        bmin,
+                        bsize,
+                        atlas_uvs::palette_tile(safe_tid),
+                        [1.0, 1.0, 1.0, 1.0],
+                        mode,
+                    );
                 }
             }
         }
@@ -2248,11 +2400,9 @@ impl WgpuViewportRenderer {
             {
                 continue;
             }
-            let ext_ts = extra_layer
-                .tileset_rel_path
-                .as_deref()
-                .and_then(|rel| self.ensure_external_tileset(device, queue, studio, rel));
-            let grid_px = studio.doc.tile_size.max(1);
+            if draw_own_tileset(self, extra_layer) {
+                continue;
+            }
             for ty in min_ty..=max_ty {
                 for tx in min_tx..=max_tx {
                     let tid = extra_layer.get_tile(IVec2::new(tx, ty));
@@ -2260,39 +2410,14 @@ impl WgpuViewportRenderer {
                         continue;
                     }
                     let (bmin, bsize, mode) = tile_box(tx, ty);
-                    if let Some((ref ext_key, tex_w, tex_h)) = ext_ts {
-                        let t0 = (tid - 1) as u32;
-                        let cols = (tex_w / grid_px).max(1);
-                        let px_x = (t0 % cols) * grid_px;
-                        let px_y = (t0 / cols) * grid_px;
-                        if px_x + grid_px <= tex_w && px_y + grid_px <= tex_h {
-                            let uv = AtlasUv {
-                                min: [px_x as f32 / tex_w as f32, px_y as f32 / tex_h as f32],
-                                max: [
-                                    (px_x + grid_px) as f32 / tex_w as f32,
-                                    (px_y + grid_px) as f32 / tex_h as f32,
-                                ],
-                                px_size: [grid_px, grid_px],
-                            };
-                            self.push_uv_shaped_with_atlas(
-                                Some(ext_key),
-                                bmin,
-                                bsize,
-                                uv,
-                                [1.0, 1.0, 1.0, 1.0],
-                                mode,
-                            );
-                        }
-                    } else {
-                        let mapped_palette = ((tid - 1).rem_euclid(7)) + 1;
-                        self.push_uv_shaped(
-                            bmin,
-                            bsize,
-                            atlas_uvs::palette_tile(mapped_palette),
-                            [1.0, 1.0, 1.0, 1.0],
-                            mode,
-                        );
-                    }
+                    let mapped_palette = ((tid - 1).rem_euclid(7)) + 1;
+                    self.push_uv_shaped(
+                        bmin,
+                        bsize,
+                        atlas_uvs::palette_tile(mapped_palette),
+                        [1.0; 4],
+                        mode,
+                    );
                 }
             }
         }
@@ -2418,95 +2543,8 @@ impl WgpuViewportRenderer {
             .as_ref()
             .map(|p| (p.elapsed_secs.max(0.0) * 1000.0) as u64);
         let mut drawables: Vec<DrawableEntity> = Vec::new();
-        // Entities with an authored 2D material, shaded below where it is a surface material,
-        // with the tile surface filter that narrows which of their tilemap tiles it shades.
-        let mut surface_materials: HashMap<
-            engine_scene::SceneEntityId,
-            (
-                engine_render::material::MaterialInstance2d,
-                engine_render::material::TileSurfaceFilter,
-            ),
-        > = HashMap::new();
         // Indices in `drawables` of tilemap tiles that their entity's filter leaves unshaded.
         let mut unfiltered_tiles: HashSet<usize> = HashSet::new();
-
-        // Unified entity collector so Studio Edit and Studio Play (`PreviewSession`) resolve IDENTICAL sprites/props!
-        let mut live_positions: HashMap<engine_scene::SceneEntityId, Vec2> = HashMap::new();
-        let mut extra_pie_actors: Vec<Vec2> = Vec::new();
-        if let Some(pie) = &studio.pie {
-            let w = pie.session.world();
-            for (e, tf) in w.query::<(Entity, &Transform)>().iter() {
-                let p = tf.position.truncate();
-                if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
-                    live_positions.insert(sid, p);
-                } else if w.get::<&PlayerSpawn>(e).is_ok() {
-                    extra_pie_actors.push(p);
-                }
-            }
-        }
-
-        // The light glow the exported game draws, from the same entities and live positions.
-        // The isometric view draws the same unskewed glow at each light's projected position,
-        // as it draws sprites: a schematic, since the game has no isometric view.
-        self.glow.gather(studio, &live_positions, |p| {
-            if is_iso {
-                studio.camera().logical_to_view(p, ts)
-            } else {
-                p
-            }
-        });
-
-        // Resolve deterministic shared SortingGroup anchors (lowest SceneEntityId per group_id).
-        let mut shared_group_anchors: std::collections::BTreeMap<
-            u32,
-            engine_render::SpriteSortKey,
-        > = std::collections::BTreeMap::new();
-        for (&id, rec) in &studio.doc.entities {
-            let Ok(resolved) = studio
-                .resolve_effective_components(id)
-                .or_else(|_| rec.resolve_components(&studio.registry, &studio.prefabs))
-            else {
-                continue;
-            };
-            let visible = resolved
-                .get("engine.visibility")
-                .and_then(|v| v.get("visible"))
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if !visible {
-                continue;
-            }
-            if let Some(sg) = resolved.get("engine.sorting_group") {
-                let group_id = sg.get("group_id").and_then(Value::as_u64).unwrap_or(0) as u32;
-                if group_id != 0 && !shared_group_anchors.contains_key(&group_id) {
-                    let layer = sg.get("layer").and_then(Value::as_i64).unwrap_or(0) as i16;
-                    let order = sg.get("order").and_then(Value::as_i64).unwrap_or(0) as i16;
-                    let pos = live_positions
-                        .get(&id)
-                        .copied()
-                        .unwrap_or_else(|| extract_xy(&resolved));
-                    let foot_off = resolved
-                        .get("engine.ysort")
-                        .and_then(|y| y.get("foot_offset_y"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    let elev = resolved
-                        .get("engine.ysort")
-                        .and_then(|y| y.get("elevation"))
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    shared_group_anchors.insert(
-                        group_id,
-                        engine_render::SpriteSortKey::from_parts(
-                            layer,
-                            elev,
-                            pos.y + foot_off,
-                            order,
-                        ),
-                    );
-                }
-            }
-        }
 
         let compute_sort_override = |id: engine_scene::SceneEntityId,
                                      resolved: &std::collections::BTreeMap<String, Value>,
@@ -2518,11 +2556,14 @@ impl WgpuViewportRenderer {
             if !has_explicit {
                 return None;
             }
-            let layer = resolved
-                .get("engine.render_layer")
-                .and_then(|v| v.get("layer"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as i16;
+            let layer = i16::try_from(
+                resolved
+                    .get("engine.render_layer")
+                    .and_then(|v| v.get("layer"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            )
+            .ok()?;
             let foot_off = resolved
                 .get("engine.ysort")
                 .and_then(|v| v.get("foot_offset_y"))
@@ -2533,37 +2574,35 @@ impl WgpuViewportRenderer {
                 .and_then(|v| v.get("elevation"))
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0) as f32;
-            let z_bias = resolved
-                .get("engine.ysort")
-                .and_then(|v| v.get("z_bias"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0) as i16;
+            let z_bias = i16::try_from(
+                resolved
+                    .get("engine.ysort")
+                    .and_then(|v| v.get("z_bias"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0),
+            )
+            .ok()?;
             let inner =
                 engine_render::SpriteSortKey::from_parts(layer, elev, pos.y + foot_off, z_bias);
             if let Some(sg) = resolved.get("engine.sorting_group") {
-                let sg_layer = sg.get("layer").and_then(Value::as_i64).unwrap_or(0) as i16;
-                let sg_order = sg.get("order").and_then(Value::as_i64).unwrap_or(0) as i16;
-                let group_id = sg.get("group_id").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let sort_at_root = sg
-                    .get("sort_at_root")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
+                let group = sorting_group(id, sg)?;
+                let group_id = group.group_id;
                 let token = if group_id != 0 {
                     u64::from(group_id)
                 } else {
                     (1u64 << 63) | id.0
                 };
-                let outer = if group_id != 0 && sort_at_root {
+                let outer = if group_id != 0 && group.sort_at_root {
                     shared_group_anchors
                         .get(&group_id)
                         .copied()
                         .unwrap_or(inner)
                 } else {
                     engine_render::SpriteSortKey::from_parts(
-                        sg_layer,
+                        group.layer.0,
                         elev,
                         pos.y + foot_off,
-                        sg_order,
+                        group.order,
                     )
                 };
                 Some(engine_render::SpriteSortKey::in_group(outer, token, inner))
@@ -2602,23 +2641,6 @@ impl WgpuViewportRenderer {
                 .get(&id)
                 .copied()
                 .unwrap_or_else(|| extract_xy(&resolved));
-            // As in the game, a tile surface filter selects which tiles of the entity's own
-            // tilemap are shaded (all of them without one); other art is shaded either way. A
-            // filter that does not parse shades nothing.
-            let filter = resolved
-                .get(engine_scene::material::TILE_FILTER)
-                .map_or(Some(Default::default()), |raw| {
-                    serde_json::from_value(raw.clone()).ok()
-                });
-            if let Some(raw) = resolved.get(engine_scene::material::COMPONENT)
-                && let Ok(instance) = serde_json::from_value::<
-                    engine_render::material::MaterialInstance2d,
-                >(raw.clone())
-                && !instance.material.is_empty()
-                && let Some(filter) = filter
-            {
-                surface_materials.insert(id, (instance, filter));
-            }
             if let Some(raw_particles) = resolved.get(engine_scene::particles::COMPONENT)
                 && let Ok(cfg) = serde_json::from_value::<engine_core::ParticleEmitterConfig2d>(
                     raw_particles.clone(),
@@ -2706,7 +2728,8 @@ impl WgpuViewportRenderer {
                             }
                             if let (Some((layer, tile)), Some((_, filter))) =
                                 (&draw.tile, surface_materials.get(&id))
-                                && !filter.matches(layer, *tile)
+                                && (filter.target != TileFilterTarget::Entity
+                                    || !filter.matches(layer, *tile))
                             {
                                 unfiltered_tiles.insert(drawables.len());
                             }
@@ -3166,10 +3189,7 @@ impl WgpuViewportRenderer {
             });
         }
 
-        if !surface_materials.is_empty()
-            && let Some(root) = Self::infer_project_root(studio)
-        {
-            let mut shading = self.begin_surfaces();
+        if let Some(root) = surface_root {
             for (i, d) in drawables.iter_mut().enumerate() {
                 if let (Some(id), EntityVisual::Quad { atlas_key, uv, .. }) =
                     (d.scene_id, &mut d.visual)
@@ -3188,11 +3208,8 @@ impl WgpuViewportRenderer {
                     *atlas_key = Some(shaded);
                 }
             }
-            self.finish_surfaces(queue, shading);
-        } else {
-            let shading = self.begin_surfaces();
-            self.finish_surfaces(queue, shading);
         }
+        self.finish_surfaces(queue, shading);
 
         drawables.sort_by(|a, b| {
             let key_of = |d: &DrawableEntity| {
@@ -3558,14 +3575,27 @@ impl WgpuViewportRenderer {
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
-        if self.instances.len() > self.instance_capacity {
-            self.instance_capacity = self.instances.len().next_power_of_two();
-            self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("patina_studio_viewport_instances_grown"),
-                size: (self.instance_capacity * std::mem::size_of::<QuadInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+        let limit = self.max_quad_buffer_bytes;
+        if let Some(bytes) = u64::try_from(self.instances.len())
+            .ok()
+            .and_then(|count| quad_buffer_bytes(count, limit))
+        {
+            if bytes > self.instance_buffer.size() {
+                self.instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("patina_studio_viewport_instances_grown"),
+                    size: bytes,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+        } else {
+            log::error!(
+                "viewport_quad_limit: {} visible quads exceed the u32 draw count or the device's \
+                 {limit} byte buffer limit. Zoom in or hide a layer.",
+                self.instances.len()
+            );
+            self.instances.clear();
+            self.draw_runs.clear();
         }
         if !self.instances.is_empty() {
             queue.write_buffer(
@@ -3769,7 +3799,6 @@ impl WgpuViewportRenderer {
         tint: [f32; 4],
         shape_mode: f32,
     ) {
-        let idx = self.instances.len() as u32;
         self.instances.push(QuadInstance {
             world_min: world_min.to_array(),
             world_size: world_size.to_array(),
@@ -3778,13 +3807,17 @@ impl WgpuViewportRenderer {
             tint,
             shape_flags: [shape_mode, 0.0, 0.0, 0.0],
         });
+        let Ok(end) = u32::try_from(self.instances.len()) else {
+            // quad_buffer_bytes refuses the entire frame's quad upload and reports it.
+            return;
+        };
         if let Some((last_key, last_range)) = self.draw_runs.last_mut()
             && last_key.as_deref() == atlas_key
         {
-            last_range.end = idx + 1;
+            last_range.end = end;
         } else {
             self.draw_runs
-                .push((atlas_key.map(str::to_owned), idx..idx + 1));
+                .push((atlas_key.map(str::to_owned), end - 1..end));
         }
     }
 
@@ -4102,6 +4135,30 @@ mod external_png_tests {
         write_png(&deep, 3, 2, png::BitDepth::Sixteen);
         let (w, h, rgba) = decode_rgba_png(&deep, 8192).unwrap();
         assert_eq!((w, h, rgba.len()), (3, 2, 3 * 2 * 4));
+    }
+
+    #[test]
+    fn tile_uvs_only_cover_whole_cells_of_the_image() {
+        let last = AtlasUv::tileset_cell(5, 32, 96, 64).unwrap();
+        assert_eq!(last.min, [2. / 3., 0.5]);
+        assert_eq!(last.max, [1., 1.]);
+        assert_eq!(last.px_size, [32, 32]);
+        assert!(AtlasUv::tileset_cell(6, 32, 127, 95).is_none());
+        assert!(AtlasUv::tileset_cell(0, 32, 31, 64).is_none());
+        assert!(AtlasUv::tileset_cell(u32::MAX, 32, 32, 32).is_none());
+    }
+
+    #[test]
+    fn viewport_quad_upload_respects_draw_count_and_device_bytes() {
+        let bytes = 1_u64 << 32;
+        let count = bytes / QUAD_INSTANCE_BYTES;
+        assert_eq!(quad_buffer_bytes(count, bytes), Some(bytes));
+        assert_eq!(quad_buffer_bytes(count, bytes - 1), None);
+        let one_more = bytes + QUAD_INSTANCE_BYTES;
+        assert_eq!(quad_buffer_bytes(count + 1, one_more), Some(one_more));
+        assert_eq!(quad_buffer_bytes(17, bytes), Some(32 * QUAD_INSTANCE_BYTES));
+        assert_eq!(quad_buffer_bytes(1_u64 << 32, u64::MAX), None);
+        assert_eq!(quad_buffer_bytes(u64::MAX, u64::MAX), None);
     }
 
     #[test]

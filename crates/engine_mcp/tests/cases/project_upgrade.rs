@@ -66,6 +66,234 @@ fn upgrade(c: &mut Client, args: Value, success: bool) -> Value {
     c.call("project_upgrade", args, success)
 }
 
+const LOOM_MAP: &str = "scenes/loom.scene.json";
+const LOOM_PREFAB: &str = "prefabs/loom.prefab.json";
+
+fn loom_project() -> tempfile::TempDir {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    copy_dir(&fixture("../constructed/tile-filter-v1"), root);
+    super::tile_filter_export::write_assets(root);
+    fs::write(
+        root.join("patina.project.json"),
+        json!({"format_version":1,"default_scene":LOOM_MAP,"include_sample_assets":false})
+            .to_string(),
+    )
+    .unwrap();
+    project
+}
+
+#[test]
+fn a_tile_target_requires_a_reviewed_upgrade_and_ordinary_saves_keep_v1() {
+    let project = loom_project();
+    let root = project.path();
+    let mut c = Client::launch(command(root, LOOM_MAP, true));
+    legacy_saves(&mut c, root);
+}
+
+#[test]
+fn studio_and_its_shared_writer_keep_v1_maps_and_prefabs_until_review() {
+    let project = loom_project();
+    let root = project.path().canonicalize().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().join("s");
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(&root).unwrap();
+    studio
+        .start_sharing(Some(&dir), std::sync::Arc::new(|| {}))
+        .unwrap();
+    let mut cmd = command(&root, LOOM_MAP, true);
+    cmd.env(engine_session::SESSION_DIR_ENV, &dir);
+    super::studio_hosts::pump_while(&mut studio, || {
+        let mut c = Client::launch(cmd);
+        assert_eq!(
+            c.call("session_info", json!({}), true)["hosted_by"],
+            "studio"
+        );
+        legacy_saves(&mut c, &root);
+    });
+    studio.stop_sharing();
+    assert!(!studio.undo.is_dirty());
+    assert_eq!(
+        studio.doc.entities[&engine_scene::SceneEntityId(1)].components
+            [engine_scene::material::TILE_FILTER]["tile_id"],
+        2
+    );
+}
+
+fn legacy_saves(c: &mut Client, root: &Path) {
+    use engine_scene::material::TILE_FILTER;
+    let original = fs::read(root.join(LOOM_MAP)).unwrap();
+    let read = c.call("entity_get", json!({"entity":"1"}), true);
+    assert_eq!(read["components"][TILE_FILTER]["target"], "entity");
+    let change = |rev: &Value, field: &str, value: Value| {
+        json!({
+            "expected_revision":rev, "label":"Tile selection", "dry_run":false,
+            "edits":[{"op":"component.set","entity":"1","component":TILE_FILTER,"field":field,"value":value}]
+        })
+    };
+    let changed = c.call(
+        "transaction_apply",
+        change(&read["revision"], "target", json!("painted_map")),
+        true,
+    );
+    let after_edit = json!({"expected_revision":changed["revision"]});
+    let err = c.call("scene_save", after_edit.clone(), false);
+    assert_eq!(err["code"], "upgrade_required", "{err}");
+    assert_eq!(err["got"], 1);
+    assert_eq!(
+        err["path"],
+        format!("/entities/1/components/{TILE_FILTER}/target")
+    );
+    assert!(err["hint"].as_str().unwrap().contains("project_upgrade"));
+    assert_eq!(fs::read(root.join(LOOM_MAP)).unwrap(), original);
+    let undone = c.call("undo", after_edit, true);
+    let tile = c.call(
+        "transaction_apply",
+        change(&undone["revision"], "tile_id", json!(2)),
+        true,
+    );
+    c.call(
+        "scene_save",
+        json!({"expected_revision":tile["revision"]}),
+        true,
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(root.join(LOOM_MAP)).unwrap()).unwrap();
+    let mut wanted: Value = serde_json::from_slice(&original).unwrap();
+    wanted["entities"]["1"]["components"][TILE_FILTER]["tile_id"] = json!(2);
+    assert_eq!(saved, wanted);
+
+    let before = fs::read(root.join(LOOM_PREFAB)).unwrap();
+    let draft = c.call("prefab_read", json!({"path":LOOM_PREFAB}), true);
+    let edit = c.call("prefab_edit", json!({
+        "path":LOOM_PREFAB, "expected_revision":draft["revision"], "op":"field", "dry_run":false,
+        "component":TILE_FILTER, "field":"target", "value":"painted_map"
+    }), true);
+    for preview in [true, false] {
+        let err = c.call("prefab_edit", json!({
+            "path":LOOM_PREFAB, "expected_revision":edit["revision"], "op":"save", "dry_run":preview
+        }), false);
+        assert_eq!(err["code"], "upgrade_required", "{err}");
+        assert_eq!(err["path"], format!("/components/{TILE_FILTER}/target"));
+        assert!(err["hint"].as_str().unwrap().contains("project_upgrade"));
+    }
+    let undone = c.call(
+        "prefab_edit",
+        json!({
+            "path":LOOM_PREFAB, "expected_revision":edit["revision"], "op":"undo","dry_run":false
+        }),
+        true,
+    );
+    assert_eq!(undone["definition"], draft["definition"]);
+    assert_eq!(fs::read(root.join(LOOM_PREFAB)).unwrap(), before);
+    assert!(!root.join(".patina-upgrade").exists());
+}
+
+#[test]
+fn a_legacy_map_cannot_silently_rebind_a_filter_inherited_from_a_newer_prefab() {
+    use engine_scene::material::TILE_FILTER;
+    let project = loom_project();
+    let root = project.path();
+    let original = fs::read(root.join(LOOM_MAP)).unwrap();
+    let prefab = root.join(LOOM_PREFAB);
+    // A newer prefab has been brought into an older project.
+    let mut authored =
+        engine_scene::PrefabDocument::from_json(&fs::read_to_string(&prefab).unwrap()).unwrap();
+    authored.components.insert(
+        TILE_FILTER.into(),
+        json!({"target":"painted_map","layer":"Ground","tile_id":0}),
+    );
+    fs::write(prefab, authored.to_json_pretty().unwrap()).unwrap();
+    let mut c = Client::launch(command(root, LOOM_MAP, true));
+    let initial = c.call("entity_get", json!({"entity":"3"}), true);
+    assert!(initial["components"].get(TILE_FILTER).is_none());
+    let edit = c.call("transaction_apply",json!({
+        "expected_revision":initial["revision"],"dry_run":false,"label":"Override only the tile",
+        "edits":[{"op":"component.set","entity":"3","component":TILE_FILTER,"field":"tile_id","value":1}]
+    }),true);
+    let revision = json!({"expected_revision":edit["revision"]});
+    let refusal = c.call("scene_save", revision.clone(), false);
+    assert_eq!(refusal["code"], "upgrade_required", "{refusal}");
+    assert_eq!(
+        refusal["path"],
+        format!("/entities/3/components/{TILE_FILTER}/target")
+    );
+    assert_eq!(fs::read(root.join(LOOM_MAP)).unwrap(), original);
+    c.call("undo", revision, true);
+    assert_eq!(
+        c.call("entity_get", json!({"entity":"3"}), true)["components"],
+        initial["components"]
+    );
+}
+
+#[test]
+fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
+    use engine_scene::material::TILE_FILTER;
+    let project = loom_project();
+    let root = project.path();
+    let peer = loom_project();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(peer.path()).unwrap();
+    let mut c = Client::launch(command(root, LOOM_MAP, true));
+    let before = [LOOM_MAP, LOOM_PREFAB].map(|p| (p, fs::read(root.join(p)).unwrap()));
+    let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+    let plan = dry["plan"]["plan_id"].as_str().unwrap();
+    assert_eq!(plan, studio.project_upgrade_offer().unwrap().plan.plan_id);
+    let report = dry["report_text"].as_str().unwrap();
+    for phrase in [
+        "target on entity 1",
+        "target on entity 2",
+        "prefab's tile surface filter target",
+    ] {
+        assert!(report.contains(phrase), "{report}");
+    }
+    for (p, bytes) in &before {
+        assert_eq!(fs::read(root.join(p)).unwrap(), *bytes);
+    }
+    let applied = upgrade(&mut c, json!({"operation":"apply","plan_id":plan}), true);
+    assert_eq!(applied["status"], "applied");
+    studio.apply_project_upgrade(plan).unwrap();
+    for (p, bytes) in &before {
+        let current = fs::read(root.join(p)).unwrap();
+        assert_eq!(current, fs::read(peer.path().join(p)).unwrap());
+        assert_eq!(
+            fs::read(root.join(".patina-upgrade/1/before").join(p)).unwrap(),
+            *bytes
+        );
+        let mut expected: Value = serde_json::from_slice(bytes).unwrap();
+        expected["schema_version"] = json!(2);
+        if *p == LOOM_MAP {
+            for id in ["1", "2"] {
+                expected["entities"][id]["components"][TILE_FILTER]["target"] = json!("entity");
+            }
+        } else {
+            expected["components"][TILE_FILTER]["target"] = json!("entity");
+        }
+        assert_eq!(serde_json::from_slice::<Value>(&current).unwrap(), expected);
+    }
+    for (id, tile) in [(1, 3), (2, 0), (3, -1)] {
+        let effective = studio
+            .resolve_effective_components(engine_scene::SceneEntityId(id))
+            .unwrap();
+        assert_eq!(effective[TILE_FILTER]["target"], "entity");
+        assert_eq!(effective[TILE_FILTER]["tile_id"], tile);
+    }
+    let problems = c.call("scene_validate", json!({}), true);
+    assert_eq!(problems["problems"], json!([]), "{problems}");
+    assert_eq!(
+        upgrade(&mut c, json!({"operation":"status"}), true)["status"],
+        "current"
+    );
+    let restored = upgrade(&mut c, json!({"operation":"restore","record":"1"}), true);
+    assert_eq!(restored["status"], "restored");
+    studio.restore_project_upgrade(1).unwrap();
+    for (p, bytes) in before {
+        for dir in [root, peer.path()] {
+            assert_eq!(fs::read(dir.join(p)).unwrap(), bytes);
+        }
+    }
+}
+
 /// Reads the notification an upgrade-only session sends when the upgrade opens its map.
 fn tools_changed(c: &mut Client) {
     let mut line = String::new();
@@ -97,7 +325,7 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
     assert_eq!(status["status"], "ready");
     assert_eq!(
         status["counts"],
-        json!({"current": 1, "upgrade": 1, "blocked": 0})
+        json!({"current": 0, "upgrade": 2, "blocked": 0})
     );
 
     let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
@@ -142,16 +370,25 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
     tools_changed(&mut c);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["record"], "1");
-    assert_eq!(applied["files"], json!(["patina.project.json"]));
+    assert_eq!(
+        applied["files"],
+        json!(["patina.project.json", "scenes/meadowbrook.scene.json"])
+    );
     assert_eq!(
         (applied["workspace"].as_str(), applied["scene"].as_str()),
         (Some("scene"), Some("scenes/meadowbrook.scene.json")),
         "the upgraded manifest names the map, so the session opens it"
     );
     assert_eq!(
-        fs::read(root.join("scenes/meadowbrook.scene.json")).unwrap(),
+        fs::read(root.join(".patina-upgrade/1/before/scenes/meadowbrook.scene.json")).unwrap(),
         map_before
     );
+    let mut upgraded: Value = serde_json::from_slice(&map_before).unwrap();
+    upgraded["schema_version"] = json!(2);
+    let on_disk: Value =
+        serde_json::from_slice(&fs::read(root.join("scenes/meadowbrook.scene.json")).unwrap())
+            .unwrap();
+    assert_eq!(on_disk, upgraded, "no filters, so only the version changes");
     assert!(tool_names(&mut c).iter().any(|t| t == "scene_validate"));
 
     // The upgraded project validates with its script, plays in a fixed-tick session, and
@@ -321,7 +558,7 @@ fn older_materials_and_loop_sidecars_upgrade_alike_in_mcp_and_studio() {
     let status = upgrade(&mut c, json!({"operation": "status"}), true);
     assert_eq!(
         status["counts"],
-        json!({"current": 1, "upgrade": 5, "blocked": 0})
+        json!({"current": 0, "upgrade": 6, "blocked": 0})
     );
     let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
     let plan = dry["plan"]["plan_id"].clone();
@@ -368,7 +605,10 @@ fn older_materials_and_loop_sidecars_upgrade_alike_in_mcp_and_studio() {
     );
     let studio_plan = offer.plan.plan_id.clone();
     studio.apply_project_upgrade(&studio_plan).unwrap();
-    for rel in assets.iter().chain(&["patina.project.json"]) {
+    for rel in assets
+        .iter()
+        .chain(&["patina.project.json", "scenes/meadowbrook.scene.json"])
+    {
         assert_eq!(
             fs::read(by_mcp.path().join(rel)).unwrap(),
             fs::read(by_studio.path().join(rel)).unwrap(),
@@ -491,7 +731,7 @@ fn preview_with_backslash_path() -> tempfile::TempDir {
     project
 }
 
-/// A map whose own asset path uses `\`: the upgrade leaves it at version 1 and points at the
+/// A map whose own asset path uses `\`: the upgrade brings it to version 2 and points at the
 /// fix; MCP discovers the fix on the problem, dry-runs it, applies it as one audited undo step,
 /// refuses it read-only and when nothing is left, and undoes it; Studio's command does the same
 /// and saves the same map.
@@ -503,7 +743,7 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
     let original = fs::read(&map).unwrap();
     let mut c = on_folder(root, true, false, None);
 
-    // The upgrade adds the manifest, keeps the map as it is and says how to fix it.
+    // The upgrade adds the manifest, preserves the path and says how to fix it.
     let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
     let file = dry["plan"]["files"]
         .as_array()
@@ -514,7 +754,7 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
         .clone();
     assert_eq!(
         (file["status"].as_str(), file["found"].as_u64()),
-        (Some("current"), Some(1))
+        (Some("upgrade"), Some(1))
     );
     let warning = file["warnings"][0].as_str().unwrap();
     assert!(
@@ -527,11 +767,21 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
     let plan = dry["plan"]["plan_id"].clone();
     upgrade(&mut c, json!({"operation": "apply", "plan_id": plan}), true);
     tools_changed(&mut c);
+    let upgraded = fs::read(&map).unwrap();
+    let mut expected: Value = serde_json::from_slice(&original).unwrap();
+    expected["schema_version"] = json!(2);
     assert_eq!(
-        fs::read(&map).unwrap(),
-        original,
-        "the upgrade leaves the map alone"
+        serde_json::from_slice::<Value>(&upgraded).unwrap(),
+        expected
     );
+    let reviewed = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+    let current = reviewed["plan"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "scenes/meadowbrook.scene.json")
+        .unwrap();
+    assert_eq!(current["warnings"][0], warning);
     let after = upgrade(&mut c, json!({"operation": "status"}), true);
     assert_eq!(after["status"], "current");
 
@@ -614,12 +864,12 @@ fn a_backslash_asset_path_is_fixed_by_one_shared_command_in_mcp_and_studio() {
     assert!(saved_by_mcp.contains("\"asset\": \"behaviors/guide.pscript\""));
     assert!(!saved_by_mcp.contains("guide.pscript\\"));
     assert!(
-        saved_by_mcp.contains("\"schema_version\": 1"),
+        saved_by_mcp.contains("\"schema_version\": 2"),
         "the map keeps its version"
     );
 
     // Studio: the same problem, the same command, one undo step, the same saved map.
-    fs::write(&map, &original).unwrap();
+    fs::write(&map, &upgraded).unwrap();
     let mut studio = engine_editor::StudioState::new_with_sample();
     studio.open_project_directory(root).unwrap();
     let studio_coded = |s: &engine_editor::StudioState| {

@@ -88,7 +88,7 @@ fn studio_and_mcp_saves_keep_unknown_keys_and_write_the_same_bytes() {
     // Known fields keep Studio's order; the kept keys follow them.
     let text = String::from_utf8(studio_bytes.clone()).unwrap();
     assert!(
-        text.starts_with("{\n  \"schema_version\": 1,\n  \"name\":"),
+        text.starts_with("{\n  \"schema_version\": 2,\n  \"name\":"),
         "{}",
         &text[..80]
     );

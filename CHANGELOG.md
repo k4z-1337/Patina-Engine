@@ -22,6 +22,9 @@ All notable changes to the engine repository are documented in this file.
 
 ### Rendering
 
+- A surface material can target one painted layer with its own tileset. In Rust, give `TileSurfaceFilter` literals `target: TileFilterTarget::Entity` to keep the previous behaviour, or use `..Default::default()`. `TileFilterTarget::PaintedMap` selects zero-based image cells. `OwnTileset` gains `cells: u64`. Prefer `project_checks::tile_filter_problems_with_tilesets` over the deprecated entity-only `export::unbound_tile_filter`.
+- New maps and prefabs use schema 2. The reviewed [project upgrade](docs/project-upgrades.md) records `target: "entity"` on existing filters, including overrides. Ordinary saves keep earlier schemas. Handle `SceneSdkError::UpgradeRequired` and `SceneSdkError::MapSaveTooLarge` in exhaustive matches. Use `to_json_for_save` when replacing an existing map or prefab through a custom host. `KnownMapFiles::save_with_limit` applies a host’s byte limit to the actual destination text.
+
 - If Vulkan, Metal or Direct3D 12 fail to start, Studio's window and headless capture can use OpenGL on Windows and Linux. On OpenGL, Studio requests wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. A PNG capture larger than the device's readback buffer limit is refused with the bytes needed and the limit. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares.
 
 - The 2D composite draws its letterbox bars, integer-nearest aperture and sharp-bilinear aperture as separate scissored draws, so each pixel runs only its own path. Output bytes are unchanged. On the software WebGPU adapter (SwiftShader) the composite was most of the frame; see [frame budgets](docs/frame-budgets.md).

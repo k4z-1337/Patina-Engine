@@ -230,12 +230,16 @@ pub fn extract_tilemaps(world: &World, res: &Resources, render_world: &mut Resou
                 .get::<&engine_render::material::TileSurfaceFilter>(entity)
                 .ok();
             let filter = selection.as_deref().unwrap_or(&default);
-            chunks += tilemap.extract_selected(
-                &mut out.sprites,
-                &params,
-                Some((binding, filter, &mut surfaces)),
-            );
-            continue;
+            // A painted selection belongs to the map, even if its authoring entity
+            // also draws an Aseprite tilemap with an identically named layer.
+            if filter.target == engine_render::material::TileFilterTarget::Entity {
+                chunks += tilemap.extract_selected(
+                    &mut out.sprites,
+                    &params,
+                    Some((binding, filter, &mut surfaces)),
+                );
+                continue;
+            }
         }
         chunks += tilemap.extract_into(&mut out.sprites, &params);
     }

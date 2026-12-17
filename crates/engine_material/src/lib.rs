@@ -285,17 +285,32 @@ impl MaterialInstance2d {
     }
 }
 
-/// Optional selection attached to a tilemap with a surface material. Empty layer means all
-/// layers, and -1 selects every authored tile ID. IDs follow the source tileset numbering.
+/// Where an authored tile surface material finds its tiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TileFilterTarget {
+    /// The tilemap on the same entity. This is how older filters always worked.
+    #[default]
+    Entity,
+    /// One painted layer that draws with its own tileset image.
+    PaintedMap,
+}
+
+/// Optional selection attached to a tilemap with a surface material. The host binds the
+/// material to its target before matching individual tiles.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TileSurfaceFilter {
+    pub target: TileFilterTarget,
+    /// The layer name. Only entity targets allow an empty name for all layers.
     pub layer: String,
+    /// A source tile ID, or a zero-based image cell on a painted map. -1 selects all tiles.
     pub tile_id: i32,
 }
 impl Default for TileSurfaceFilter {
     fn default() -> Self {
         Self {
+            target: TileFilterTarget::Entity,
             layer: String::new(),
             tile_id: -1,
         }

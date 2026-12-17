@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "prefab_id": "prop.loom",
+  "display_name": "Loom",
+  "category": "Props",
+  "thumbnail": null,
+  "components": {
+    "engine.aseprite_tilemap": {
+      "frame": 0,
+      "include_hidden": false,
+      "source": "art/tilemap.aseprite"
+    },
+    "engine.material2d": {
+      "material": "materials/ink.material.json",
+      "overrides": {}
+    },
+    "engine.tile_surface_filter": {
+      "layer": "",
+      "tile_id": -1
+    }
+  },
+  "x_loom": {
+    "threads": [
+      "blue",
+      "green"
+    ]
+  }
+}

@@ -48,6 +48,26 @@ pub enum SceneSdkError {
         /// Highest version supported by this build.
         max_supported: u32,
     },
+    /// A field that cannot be written in the destination's version without a reviewed upgrade.
+    #[error(
+        "Cannot preserve painted_map or an inherited tile target at `{path}` in schema {found}. It requires schema {required}. The edits are still open. Undo the selection or explicitly choose entity, save other edits, then review and apply Project upgrade (MCP project_upgrade)."
+    )]
+    UpgradeRequired {
+        /// JSON pointer to the field in the map or prefab.
+        path: String,
+        /// Schema version of the existing file.
+        found: u32,
+        /// First schema version that represents the field.
+        required: u32,
+    },
+    /// The serialized destination exceeds the caller's limit. No file was written.
+    #[error("The saved map needs {bytes} bytes, over the {limit} byte limit.")]
+    MapSaveTooLarge {
+        /// Size after adapting to the destination's schema.
+        bytes: u64,
+        /// Maximum bytes the saving host accepts.
+        limit: u64,
+    },
     /// The project's manifest was written by a newer Patina ([`crate::project::check_manifest_version`]).
     /// Nothing was opened or written.
     #[error("{0}")]
@@ -153,6 +173,8 @@ pub enum SceneSdkError {
 }
 
 impl SceneSdkError {
+    /// Stable code of [`Self::UpgradeRequired`].
+    pub const UPGRADE_REQUIRED: &'static str = "upgrade_required";
     /// Stable code of [`Self::MapTargetExists`].
     pub const MAP_TARGET_EXISTS: &'static str = "scene_target_exists";
     /// Stable code of [`Self::LdtkOutOfRange`].

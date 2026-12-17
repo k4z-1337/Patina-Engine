@@ -7,8 +7,8 @@ A Patina project made with an older Patina should open in a newer one. Each dura
 | Format | Files | Version key | Current | Upgrades from |
 | --- | --- | --- | --- | --- |
 | Project manifest (`patina.project`) | `patina.project.json` | `format_version` (missing = 0) | 1 | 0, including no manifest at all |
-| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 1 | 0 |
-| Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 1 | 0 |
+| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 2 | 0, 1 |
+| Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 2 | 0, 1 |
 | Sprite recipe (`patina.sprite_recipe`) | `*.sprite.json` | `version` (required) | 1 | (first version) |
 | Sprite import settings (`patina.sprite_import_settings`) | `*.ase.import.json`, `*.aseprite.import.json` | `schema_version` (missing = 1) | 1 | (first version) |
 | Lighting sidecar (`patina.lighting_sidecar`) | `*.lighting.json`, `*.proxy.json` | `version` (required) | 1 | (first version) |
@@ -19,15 +19,21 @@ The sprite formats are at their first version, so they have no steps yet. Sprite
 
 Materials and audio loop sidecars recorded no version before main. Their version 0 is that unversioned layout, which this build still reads, so the upgrade's only step records `version: 1`. A material is rewritten the way Studio saves it, with the same definition. A loop sidecar keeps every key, including ones the engine does not read. `engine_material` and `engine_assets` register them. Saving an edited material or loop also writes version 1, but saving an unedited material writes nothing. The definition that Studio's material editor and MCP's `material_edit` give carries no version (only the file does), so a `version` key in it is refused as unknown. After an upgrade or a restore, Studio reopens the materials it held open from the rewritten files. A newer version is refused by Studio's material editor and loop tab, MCP's `material_*` and `sound_loop` tools, and the game's material loader, and it blocks the upgrade. Preview 1 refuses a material with a `version` key, so a material saved or upgraded on main no longer opens in Preview 1. Preview 1 ignores keys it does not know, so it still plays a version 1 loop sidecar. Preview 1's own materials are kept in [`testdata/upgrade/preview1/materials`](../testdata/upgrade/preview1/README.md). No Preview 1 loop sidecar was kept, so the test sidecar is [constructed](../testdata/upgrade/constructed/README.md) to match what Preview 1 Studio's loop tab wrote.
 
-Maps stay at version 1 when an asset path in them uses `\` between folders (for example `behaviors\guide.pscript`). This build refuses such a path in validation, Play and export, while Preview 1 read it. Preview 1 Studio never wrote one: every path it saved used `/`. One comes from a hand edit or from an agent using Preview 1's MCP server, which accepted any string. A map version step would have rewritten every older map and left Preview 1 unable to open any map saved on main, for data Preview 1 Studio never produced. Instead:
+New maps and prefabs use schema 2. The step from 1 to 2 records `"target": "entity"` on each existing `engine.tile_surface_filter`, including prefab overrides. A filter inherited without an override stays in the prefab. The upgrade reports each changed filter and keeps extension keys. A conflicting hand-written target blocks the step. Version 0 goes through version 1 first. The [constructed map and prefab](../testdata/upgrade/constructed/tile-filter-v1/README.md) cover this change.
+
+Older maps and prefabs open with their original behaviour. Ordinary Save keeps the existing schema. It returns `upgrade_required` for a painted target or a new tile selection override that inherits its target from a prefab. A version 1 map would silently pin such an override to `entity` on reopen. Choose `entity` explicitly to keep that behaviour, or undo the selection, save other work and apply the reviewed upgrade before editing the selection again. A version 1 reader refuses a version 2 file. Restore the upgrade backup to return to the original bytes.
+
+Save As and direct SDK saves check the schema before replacing a destination without a recorded baseline. The check uses the upgrade inspector's 64 MiB file limit. If the destination is larger, choose a new filename to keep both copies.
+
+Upgrading leaves asset paths alone. A path with `\` between folders (for example `behaviors\guide.pscript`) fails validation, Play and export. Preview 1 accepted hand-edited paths like these. Fix them separately so you can review the changes.
 
 - the shared map command "Use / in asset paths" (`asset_paths.use_slash` in `transaction_apply`, and a button on the problem in Studio's Problems list) rewrites each path an entity holds itself when its `/` form is a valid project path. It is one undo step, with a dry run that lists what it rewrites and what it leaves.
 - a path whose `/` form is still refused (a drive letter, `..`), or one an entity inherits from its prefab, stays a validation problem to change by hand. With nothing left to fix, the command is refused (`nothing_to_change` over MCP).
-- the upgrade report warns on each such map, whose status stays current, and names the paths the fix would leave. The map format's `advise` checks only the paths entities hold themselves, against the components Studio and MCP open maps with: a path inherited from a prefab file, and components a game registers in its own code, show up in validation instead.
+- the upgrade report warns on each such map, even at the current version, and names the paths the fix would leave. The map format's `advise` checks only the paths entities hold themselves, against the components Studio and MCP open maps with: a path inherited from a prefab file, and components a game registers in its own code, show up in validation instead.
 
 The test map is [constructed](../testdata/upgrade/constructed/README.md) from Preview 1's Meadowbrook.
 
-A Preview 1 project has maps and scripts but no `patina.project.json`. Upgrading it creates the manifest. The manifest records:
+A Preview 1 project has maps and scripts but no `patina.project.json`. Upgrading it creates the manifest and upgrades its maps to version 2. The manifest records:
 
 - the map Patina already opened first: Preview's `scenes/meadowbrook.scene.json`, or else the first map directly inside a top-level `maps` or `scenes` folder;
 - `include_sample_assets: true`, which keeps the sample catalog older projects show;

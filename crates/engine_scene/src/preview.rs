@@ -260,11 +260,23 @@ pub const CAMERA_SHAKE_UNKNOWN: &str = "scene.camera_shake_unknown";
 /// layer and its tileset. Reported once, for the first such layer, as export reports it.
 pub const TILESET_UNUSABLE: &str = "scene.tileset_unusable";
 
-/// Problem code: an entity has a tile surface filter (`engine.tile_surface_filter`) but no
-/// Aseprite tilemap (`engine.aseprite_tilemap`) of its own. A filter selects tiles of the
-/// tilemap on its own entity; it is not bound to the painted map, so the game would draw
-/// nothing with it. Export refuses the scene with the same words. `entity` is the entity.
+/// A tile surface filter targets its own entity without an Aseprite tilemap.
+/// Filter problems carry the entity and the same field finding as export.
 pub const TILE_FILTER_UNBOUND: &str = "scene.tile_filter_unbound";
+/// A malformed selection or ID below -1.
+pub const TILE_FILTER_INVALID: &str = "scene.tile_filter_invalid";
+/// A second filter targets the scene's single painted tilemap.
+pub const TILE_FILTER_DUPLICATE: &str = "scene.tile_filter_duplicate";
+/// The painted target needs a layer name.
+pub const TILE_FILTER_EMPTY_LAYER: &str = "scene.tile_filter_empty_layer";
+/// The named painted layer does not exist.
+pub const TILE_FILTER_UNKNOWN_LAYER: &str = "scene.tile_filter_unknown_layer";
+/// Starter art has no selectable image cells.
+pub const TILE_FILTER_STARTER: &str = "scene.tile_filter_starter";
+/// The named layer is hidden, empty or reserved for gameplay.
+pub const TILE_FILTER_NOT_DRAWN: &str = "scene.tile_filter_not_drawn";
+/// The selected cell falls outside the layer's tileset image.
+pub const TILE_FILTER_OUT_OF_RANGE: &str = "scene.tile_filter_out_of_range";
 
 /// Problem code: an entity is destructible but has no `engine.transform`, so it has nowhere to
 /// stand: Play does not stand it and export refuses the scene, before it judges anything else

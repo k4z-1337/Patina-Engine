@@ -342,40 +342,65 @@ pub fn scene_problems<'a>(
     };
     engine_script::scene_play::param_validation(doc, registry, prefabs, &behavior, &mut problems);
     engine_script::camera::shake_validation(doc, registry, prefabs, &behavior, &mut problems);
-    tile_filter_problems(doc, registry, prefabs, &mut problems);
-    if let Some(root) = root {
+    let tilesets = if let Some(root) = root {
         asset_problems(root, doc, registry, prefabs, checks, &mut problems);
-        tileset_problems(root, place.folder, doc, &mut problems);
-    }
+        checked_images(root, place.folder, doc, &mut problems)
+    } else {
+        Vec::new()
+    };
+    tile_filter_problems_with_tilesets(doc, registry, prefabs, &tilesets, &mut problems);
     problems
 }
 
-/// One [`TILE_FILTER_UNBOUND`](engine_scene::preview::TILE_FILTER_UNBOUND) error for each
-/// entity whose tile surface filter export refuses ([`export::unbound_tile_filter`], export's
-/// own judgement and words), in scene ID order.
+/// Check bindings without opening any project assets. To also check image cell
+/// bounds, pass [`export::own_tilesets`] to [`tile_filter_problems_with_tilesets`].
 pub fn tile_filter_problems(
     doc: &SceneDocument,
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
     out: &mut Vec<ValidationProblem>,
 ) {
+    tile_filter_problems_with_tilesets(doc, registry, prefabs, &[], out);
+}
+
+/// Report each filter export would refuse in scene ID order, reusing checked images.
+pub fn tile_filter_problems_with_tilesets(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    tilesets: &[export::OwnTileset],
+    out: &mut Vec<ValidationProblem>,
+) {
+    let mut filters = export::tile_filters::TileFilters::new(doc, tilesets);
     for (&id, rec) in &doc.entities {
         let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
             continue;
         };
-        if let Some(why) = export::unbound_tile_filter(id.0, &resolved) {
+        if let Err(issue) = filters.check(id.0, &resolved) {
+            let e = issue.export;
             out.push(ValidationProblem {
-                code: Some(engine_scene::preview::TILE_FILTER_UNBOUND),
+                code: Some(issue.scene_code),
                 diagnostic: None,
                 asset_kind: None,
                 parameter: None,
                 material: None,
                 size: None,
-                finding: None,
+                finding: Some(ProblemFinding {
+                    code: e.code.into(),
+                    path: format!(
+                        "{}/components/{}/{}",
+                        e.path,
+                        engine_scene::material::TILE_FILTER,
+                        issue.field
+                    ),
+                    expected: e.expected,
+                    got: e.got,
+                    hint: e.hint,
+                }),
                 severity: ProblemSeverity::Error,
-                message: why,
+                message: e.message,
                 entity: Some(id),
-                asset_ref: None,
+                asset_ref: e.asset,
             });
         }
     }
@@ -401,20 +426,33 @@ pub fn tileset_problems(
     doc: &SceneDocument,
     out: &mut Vec<ValidationProblem>,
 ) {
-    if let Err(why) = export::own_tilesets(root, scene_folder, doc) {
-        out.push(ValidationProblem {
-            code: Some(TILESET_UNUSABLE),
-            diagnostic: None,
-            asset_kind: None,
-            parameter: None,
-            material: None,
-            size: None,
-            finding: None,
-            severity: ProblemSeverity::Error,
-            message: why,
-            entity: None,
-            asset_ref: None,
-        });
+    checked_images(root, scene_folder, doc, out);
+}
+
+fn checked_images(
+    root: &Path,
+    scene_folder: Option<&str>,
+    doc: &SceneDocument,
+    out: &mut Vec<ValidationProblem>,
+) -> Vec<export::OwnTileset> {
+    match export::own_tilesets(root, scene_folder, doc) {
+        Ok(images) => images,
+        Err(why) => {
+            out.push(ValidationProblem {
+                code: Some(TILESET_UNUSABLE),
+                diagnostic: None,
+                asset_kind: None,
+                parameter: None,
+                material: None,
+                size: None,
+                finding: None,
+                severity: ProblemSeverity::Error,
+                message: why,
+                entity: None,
+                asset_ref: None,
+            });
+            Vec::new()
+        }
     }
 }
 

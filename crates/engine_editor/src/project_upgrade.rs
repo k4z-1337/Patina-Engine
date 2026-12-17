@@ -396,6 +396,14 @@ mod tests {
     use std::path::Path;
 
     fn preview_meadowbrook() -> tempfile::TempDir {
+        meadowbrook("../../testdata/upgrade/preview1/meadowbrook")
+    }
+
+    fn current_meadowbrook() -> tempfile::TempDir {
+        meadowbrook("../../tools/distribution/templates/Meadowbrook")
+    }
+
+    fn meadowbrook(relative: &str) -> tempfile::TempDir {
         fn copy(from: &Path, to: &Path) {
             std::fs::create_dir_all(to).unwrap();
             for entry in std::fs::read_dir(from).unwrap() {
@@ -410,8 +418,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         copy(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../testdata/upgrade/preview1/meadowbrook"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join(relative),
             dir.path(),
         );
         dir
@@ -533,7 +540,7 @@ mod tests {
             "nothing to restore yet"
         );
         w.click(&mut studio, "Upgrade");
-        assert!(w.shows("Upgraded 1 file(s)"), "{:?}", w.nodes);
+        assert!(w.shows("Upgraded 2 file(s)"), "{:?}", w.nodes);
         assert!(
             w.shows("Destructive: Writes an upgrade's backed-up originals"),
             "{:?}",
@@ -571,12 +578,7 @@ mod tests {
         w.frame(&mut studio, Vec::new());
         w.frame(&mut studio, Vec::new());
         assert!(w.shows("made with an older Patina"), "{:?}", w.nodes);
-        let current = preview_meadowbrook();
-        std::fs::write(
-            current.path().join("patina.project.json"),
-            engine_scene::project::sample_manifest_text(),
-        )
-        .unwrap();
+        let current = current_meadowbrook();
         studio.open_project_directory(current.path()).unwrap();
         w.frame(&mut studio, Vec::new());
         w.frame(&mut studio, Vec::new());
@@ -606,18 +608,7 @@ mod tests {
         assert!(refused.contains("unsaved edits"), "{refused}");
         assert!(!root.join("patina.project.json").exists());
 
-        let current = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(current.path().join("scenes")).unwrap();
-        std::fs::copy(
-            root.join("scenes/meadowbrook.scene.json"),
-            current.path().join("scenes/meadowbrook.scene.json"),
-        )
-        .unwrap();
-        std::fs::write(
-            current.path().join("patina.project.json"),
-            engine_scene::project::sample_manifest_text(),
-        )
-        .unwrap();
+        let current = current_meadowbrook();
         let mut fresh = StudioState::new_with_sample();
         fresh.open_project_directory(current.path()).unwrap();
         assert!(fresh.project_upgrade_offer().is_none());

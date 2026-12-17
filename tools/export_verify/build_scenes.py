@@ -22,9 +22,10 @@ spot:    a flat grey (90, 90, 90) Ground from (-6, -4) to (5, 3), drawn from its
 material: the starter meadow with a player spawn at (64, 96), a plain signpost at (0, 96) and
          one at (160, 96) bound to testdata's ink material dyed teal
          (tools/export_verify/material.mjs).
-tilefilter: the starter meadow with a player spawn at (64, 96) and testdata's Aseprite tilemap
+tilefilter: a two-layer painted map with a player spawn at (64, 96) and testdata's Aseprite tilemap
          twice: plain at (122, 60), clear of the player, and 64 px right at (186, 60) with the ink material dyed teal
-         and a tile surface filter selecting its tile 3 (tools/export_verify/tilefilter.mjs).
+         and a tile surface filter selecting its tile 3. A second filter dyes only the blue cell
+         of Decor, leaving the same blue on Ground plain (tools/export_verify/tilefilter.mjs).
 wall:    the starter meadow and a destructible 4 m brick wall (scene entity 1) standing at (160, 120)
          in its own 128 x 64 brick-and-mortar art, on a 40 m rock slab (entity 2, its top at
          y = 120) that the rubble settles on; it exports with the destruction player
@@ -155,7 +156,10 @@ layers = [
     {"name": "Decor", "elevation": 0.0, "chunks": {}},
     {"name": "Collision", "elevation": 0.0, "kind": "int_grid", "chunks": {}},
 ]
-doc = {"schema_version": 1, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
+if kind == "tilefilter":
+    # An imported layer can be offset from the map grid, including in Studio's game view.
+    layers[1]["px_offset"] = [7, 5]
+doc = {"schema_version": 2, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
 with open(os.path.join(root, "scene.scene.json"), "w") as f:
     json.dump(doc, f)
@@ -258,7 +262,13 @@ elif kind == "tilefilter":
         json.dump(ink, f)
     shutil.copy(os.path.join(testdata, "aseprite/tilemap.aseprite"), os.path.join(root, "art/tilemap.aseprite"))
     weave = {"source": "art/tilemap.aseprite", "frame": 0, "include_hidden": False}
-    edits += [paint("Ground", x, y, 1) for y in range(-2, 14) for x in range(-2, 24)]
+    write_png(os.path.join(root, "art/tiles.png"),
+              [[TILE_RED] * 32 + [TILE_BLUE] * 32 for _ in range(32)])
+    edits += [{"op": "layer.tileset.set", "layer": name, "path": "art/tiles.png"}
+              for name in ("Ground", "Decor")]
+    edits += [paint("Ground", x, y, 2 if (x, y) == (0, 5) else 1)
+              for y in range(-2, 14) for x in range(-2, 24)]
+    edits += [paint("Decor", 1, 5, 2), paint("Decor", 2, 5, 1)]
     edits += [spawn(64.0, 96.0, "Hero", "player.spawn"),
               {"op": "entity.spawn", "position": [122.0, 60.0], "name": "Plain",
                "components": {"engine.aseprite_tilemap": weave}},
@@ -266,7 +276,11 @@ elif kind == "tilefilter":
                   "engine.aseprite_tilemap": weave,
                   "engine.material2d": {"material": "materials/ink.material.json",
                                         "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
-                  "engine.tile_surface_filter": {"layer": "", "tile_id": 3}}}]
+                  "engine.tile_surface_filter": {"target": "entity", "layer": "", "tile_id": 3}}},
+              {"op": "entity.spawn", "position": [0.0, 0.0], "name": "Dyed Decor", "components": {
+                  "engine.material2d": {"material": "materials/ink.material.json",
+                                        "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
+                  "engine.tile_surface_filter": {"target": "painted_map", "layer": "Decor", "tile_id": 1}}}]
 elif kind == "wall":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     write_png(os.path.join(root, "art/wall.png"), wall_art())
