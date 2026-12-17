@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -9,24 +10,6 @@ import bundle
 
 REPO = "repos/{owner}/{repo}"
 RELEASES = REPO + "/releases"
-
-
-def local_assets(tag, root):
-    """Keep each runner's pair separate so one upload cannot overwrite another."""
-    files = {}
-    if {p.name for p in root.iterdir()} != {"patina-" + p for p in bundle.PLATFORMS.values()}:
-        raise ValueError("expected one download artifact for each desktop platform")
-    for platform in bundle.PLATFORMS.values():
-        folder = root / ("patina-" + platform)
-        extension = ".zip" if platform.startswith("windows-") else ".tar.gz"
-        archive = folder / f"patina-{tag[1:]}-{platform}{extension}"
-        pair = {archive.name, archive.name + ".sha256"}
-        if {p.name for p in folder.iterdir()} != pair:
-            raise ValueError(f"expected exactly {sorted(pair)} in {folder}")
-        bundle.check_archive(archive)
-        for name in sorted(pair):
-            files[name] = folder / name
-    return files
 
 
 def check_tag(tag):
@@ -95,7 +78,9 @@ def verify_assets(release_id, files):
 
 
 def prepare_draft(tag, notes, root):
-    files = local_assets(tag, root)
+    if re.search(r"-dev\.[0-9]+$", tag):
+        raise ValueError("development builds cannot be drafted")
+    files = bundle.local_assets(tag, root)
     version = tag[1:]
     fields = {"name": "Patina " + version, "body": notes, "prerelease": "-" in version}
     existing = find_draft(tag)

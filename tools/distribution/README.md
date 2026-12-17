@@ -1,14 +1,20 @@
 # Patina release bundles
 
-Each version ships one archive for Windows x86-64, Linux x86-64 and macOS Apple Silicon. Each contains Patina Studio, MCP, the editor video helper, the export and light-proxy tools, a playable native game, an editable Studio project, a recorded play session, the SDK workspace, license notices and a quickstart.
+The workflow builds one archive each for Windows x86-64, Linux x86-64 and macOS Apple Silicon. Each contains Patina Studio, MCP, the editor video helper, the export and light-proxy tools, a playable native game, the Meadowbrook and Firefly Crossing templates, a recorded play session, the SDK workspace, license notices and a quickstart.
 
 These packaging and release instructions require a Git checkout. The bundled SDK includes this guide for reference and omits the packaging scripts. To use an extracted download, follow the README at the top of the archive.
 
 ## Prepare a release
 
-Update the workspace version in `Cargo.toml` and add a matching `## [version]` section to `CHANGELOG.md`. A prerelease such as `v0.1.0-preview.1` may use the base workspace version `0.1.0` and the `[Unreleased]` notes until its own section is ready.
+Preview 2 is a candidate. Its proposed version is `v0.1.0-preview.2` and the workspace stays at `0.1.0`. Review the [candidate notes](../../CHANGELOG.md#010-preview2---candidate) and the archive README before release. Use the [Preview 1 release](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1) for the published download.
 
-Select the verified commit’s branch in **Patina download** and enter the proposed tag as the candidate version. Manual runs and pushes to main only build and verify candidates. Each native job uploads its archive, downloads it to a new directory, checks its SHA-256, extracts it, replays the starter and exports a WebAssembly game using the extracted SDK. Linux additionally renders a Studio frame in software.
+For a new release, match the workspace version in `Cargo.toml` and add a `## [version]` section to `CHANGELOG.md`. A prerelease can use the base workspace version and fall back to nonempty `[Unreleased]` notes. Only a generated development build can proceed without release notes. The release guard refuses to draft development builds.
+
+Select the verified revision in **Patina download** and enter `v0.1.0-preview.2` to test the candidate. A manual run uses the version you enter even on a tag reference. Leaving the field blank makes a numbered snapshot (`v0.1.0-dev.<run number>`), as does a push to main. Only a tag push takes its version from the tag. A manual run cannot create a draft.
+
+Each native job uploads its archive, downloads it by ID, checks its SHA-256, extracts it, replays the starter and exports a WebAssembly game using the extracted SDK. Linux additionally renders a Studio frame in software.
+
+After all three platforms pass, the checksums job expects exactly three archives and their matching sidecars. It verifies the names and bytes, then reports the archive hashes in the job summary. The separate Actions download ZIP has its own digest. To repeat the check offline, extract each artifact into its own `bundles/patina-<platform>/` directory and run `python3 tools/distribution/bundle.py checksums --tag v0.1.0-preview.2 --artifacts bundles`. For a numbered build, replace `--tag v0.1.0-preview.2` with `--dev-run` and the run number.
 
 After all required checks pass and tagging is approved, push the new `v*` tag at the verified commit. The tag workflow rebuilds the downloads and stops at a **draft**. Rerunning the tag job refreshes the draft’s title, notes and prerelease status from the tagged tree. It refuses an already published release or unexpected assets. Investigate failures before retrying.
 
@@ -29,8 +35,8 @@ cargo run --locked --release -p xtask -- web-build --example authored_scene_dyna
 cargo build --locked --release -p engine --example authored_scene_destruction --features "scene aseprite-native sprite-import input tilemap animator script text materials accessibility destruction-2d"
 cargo run --locked --release -p xtask -- web-build --example authored_scene_destruction --release
 python3 -m unittest discover -s tools/distribution -v
-python3 tools/distribution/bundle.py pack --tag v0.1.0-preview.1 --binary-dir target/release --out target/downloads
-python3 tools/distribution/bundle.py verify --tag v0.1.0-preview.1 --archives target/downloads --scratch target/download-test
+python3 tools/distribution/bundle.py pack --tag v0.1.0-preview.2 --binary-dir target/release --out target/downloads
+python3 tools/distribution/bundle.py verify --tag v0.1.0-preview.2 --archives target/downloads --scratch target/download-test
 ```
 
 Use an absolute `CARGO_TARGET_DIR` to share an existing Cargo build cache while verifying the extracted SDK. Add `--render` on a host with a working wgpu adapter. Packing uses the files tracked in git under each workspace package, the SDK documentation, resources and license notices obtained from the locked dependencies. New SDK source files must be tracked before packing.

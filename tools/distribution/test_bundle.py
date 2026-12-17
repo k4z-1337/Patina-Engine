@@ -60,6 +60,37 @@ class ReleaseTests(unittest.TestCase):
         named = self.changelog.replace("[Unreleased]", "[1.2.3-rc.1]")
         self.assertEqual("Preview changes\n", version_notes("v1.2.3-rc.1", self.manifest, named))
 
+    def test_only_generated_builds_allow_empty_unreleased_notes(self):
+        cut = self.changelog.replace("Preview changes", "\n## [1.2.3-preview.2]\nPreview changes")
+        label, notes = bundle.build_version(None, "734", self.manifest, cut)
+        self.assertEqual(label, "v1.2.3-dev.734")
+        self.assertIn("Development build", notes)
+        self.assertNotIn("Preview changes", notes)
+        self.assertEqual(bundle.build_version("v1.2.3-preview.2", None, self.manifest, cut),
+                         ("v1.2.3-preview.2", "Preview changes\n"))
+        for explicit in (label, "v1.2.3-preview.3"):
+            with self.subTest(tag=explicit), self.assertRaisesRegex(ValueError, "missing release notes"):
+                bundle.build_version(explicit, None, self.manifest, cut)
+        self.assertEqual(bundle.build_version(None, "735", self.manifest, self.changelog),
+                         ("v1.2.3-dev.735", "Preview changes\n"))
+        for number in ("", "0", "01", "-3", "2.1", "abc", "1\nother"):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                bundle.build_version(None, number, self.manifest, cut)
+        with self.assertRaisesRegex(ValueError, "missing release notes"):
+            bundle.build_version(None, "734", self.manifest, cut.replace("[Unreleased]", "[Other]"))
+        with self.assertRaises(ValueError):
+            bundle.build_version("v1.2.3-preview.2", "734", self.manifest, cut)
+        with self.assertRaises(ValueError):
+            bundle.build_version(None, None, self.manifest, cut)
+
+    def test_development_run_does_not_reuse_a_prerelease_workspace_label(self):
+        manifest = self.manifest.replace("1.2.3", "1.2.3-preview.2")
+        self.assertEqual(bundle.build_version(None, "15", manifest, self.changelog),
+                         ("v1.2.3-dev.15", "Preview changes\n"))
+        self.assertEqual(version_notes("v1.2.3-preview.2", manifest, self.changelog), "Preview changes\n")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            version_notes("v1.2.3-dev.15", manifest, self.changelog)
+
     def test_rejects_version_mismatch_invalid_tags_and_missing_notes(self):
         for tag in ["v1.2.4", "v1.2.03", "1.2.3", "v1.2.3-rc.01", "v1.2.3-", "v1.2.3/evil", "v1.2.3-.."]:
             with self.subTest(tag=tag), self.assertRaises(ValueError):

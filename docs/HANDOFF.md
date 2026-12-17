@@ -10680,6 +10680,12 @@ The Linux workspace run under umask `022` passed 2,924 tests with 160 ignored. F
 
 The browser check now reads the screenshot at its original resolution and uses the same cell centres as the Vulkan check. Tests cover the centre calculation and the shifted camera. All thresholds, keyboard timings, game code and rendering are unchanged. Replaying the saved PNGs yielded identical centre samples from Chromium and an independent native decode. The WebGPU step passed on Chromium with one, two and four CPUs and with unrestricted CPU affinity. Each run checked 3,530 tile samples and both hitbox stops. Fallback WebGL2 and the native Vulkan crossing passed too. All five recipe routes and the first encounter in each exported browser game passed locally. Recheck the hosted run before preparing the next candidate.
 
+410. **Preview 2 candidate, 17 December 2026.** All four hosted workflows passed on `0d38380a` before the packaging changes. The three native test runs and all three desktop download checks passed. Browser verification passed on WebGPU and WebGL2, including the crossing and the first encounter in each recipe. See [Status](../STATUS.md) for the runs, the known top-down drawing differences and the limits of the device checks.
+
+The [candidate notes](../CHANGELOG.md#010-preview2---candidate) keep Cargo at `0.1.0` and leave Unreleased empty. The [packaging workflow](../tools/distribution/README.md) gives main and blank manual runs a numbered development version. A manual version takes precedence over a tag reference. Only a tag push takes its version from the reference. Development builds cannot become drafts.
+
+All six version selections passed locally. Tests with sample files checked three archive and checksum pairs and rejected missing, extra, renamed and damaged files. The Linux candidate passed extraction, starter replay, Studio rendering, both template exports and a fresh web build from the installed SDK. Repeat the hosted checks for the new packaging. Request a separate three-platform run with the explicit candidate version before any release decision. Physical Windows play, RTX 5080 measurements for this build and Safari remain open. Preview 1 is the only public download.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 For the active sequence after these goals, see [Current owner and next work](#current-owner-and-next-work).

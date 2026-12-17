@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Candidate release tag (blank uses the workspace version with -preview.1)'
+        description: 'Candidate release tag (blank builds a numbered development snapshot)'
         type: string
         required: false
 
@@ -18,7 +18,8 @@ jobs:
   version:
     runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
+      option: ${{ steps.version.outputs.option }}
+      value: ${{ steps.version.outputs.value }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -28,15 +29,17 @@ jobs:
         env:
           CANDIDATE: ${{ inputs.version }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-            tag="$GITHUB_REF_NAME"
+          option=--tag
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            value="$GITHUB_REF_NAME"
+          elif [[ -n "$CANDIDATE" ]]; then
+            value="$CANDIDATE"
           else
-            version=$(python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])")
-            if [[ "$version" != *-* ]]; then version="$version-preview.1"; fi
-            tag="${CANDIDATE:-v$version}"
+            option=--dev-run
+            value="$GITHUB_RUN_NUMBER"
           fi
-          python tools/distribution/bundle.py notes --tag "$tag" > release-notes.md
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          python tools/distribution/bundle.py notes "$option" "$value" > release-notes.md
+          printf 'option=%s\nvalue=%s\n' "$option" "$value" >> "$GITHUB_OUTPUT"
       - run: python -m unittest discover -s tools/distribution -v
 
   package:
@@ -55,7 +58,8 @@ jobs:
           - runner: macos-15
             platform: macos-aarch64
     env:
-      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      VERSION_OPTION: ${{ needs.version.outputs.option }}
+      VERSION_VALUE: ${{ needs.version.outputs.value }}
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     defaults:
@@ -88,7 +92,7 @@ jobs:
           cargo build --locked --release -p engine --example authored_scene_destruction --features "scene aseprite-native sprite-import input tilemap animator script text materials accessibility destruction-2d"
           cargo run --locked --release -p xtask -- web-build --example authored_scene_destruction --release
       - name: Assemble the SDK and compute its checksum
-        run: python tools/distribution/bundle.py pack --tag "$RELEASE_TAG" --binary-dir target/release --out dist
+        run: python tools/distribution/bundle.py pack "$VERSION_OPTION" "$VERSION_VALUE" --binary-dir target/release --out dist
       - uses: actions/upload-artifact@v4
         id: archive
         with:
@@ -124,10 +128,37 @@ jobs:
             install -d -m 700 "$XDG_RUNTIME_DIR"
             args+=(--render)
           fi
-          python tools/distribution/bundle.py verify --tag "$RELEASE_TAG" --archives downloaded --scratch "$RUNNER_TEMP" "${args[@]}"
+          python tools/distribution/bundle.py verify "$VERSION_OPTION" "$VERSION_VALUE" --archives downloaded --scratch "$RUNNER_TEMP" "${args[@]}"
+
+  checksums:
+    needs: [version, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: patina-*
+          path: bundles
+          merge-multiple: false
+      - name: Verify all six files and report the three archive hashes
+        env:
+          VERSION_OPTION: ${{ needs.version.outputs.option }}
+          VERSION_VALUE: ${{ needs.version.outputs.value }}
+        run: |
+          python tools/distribution/bundle.py checksums "$VERSION_OPTION" "$VERSION_VALUE" --artifacts bundles > SHA256SUMS
+          echo '### Verified desktop archives' >> "$GITHUB_STEP_SUMMARY"
+          while IFS= read -r pair; do
+            echo "::notice title=Archive SHA-256::$pair"
+            echo "    $pair" >> "$GITHUB_STEP_SUMMARY"
+          done < SHA256SUMS
 
   draft:
-    needs: [version, package]
+    needs: checksums
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && !github.event.forced
     runs-on: ubuntu-24.04
     permissions:
