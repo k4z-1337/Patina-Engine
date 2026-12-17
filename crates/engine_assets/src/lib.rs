@@ -950,6 +950,8 @@ impl AssetServer {
     }
 
     /// Loads an OGG Vorbis or WAV `AudioAsset`, automatically checking `<logical_path>.meta.json` for loop points.
+    /// A missing sidecar leaves `loop_meta` empty. Malformed metadata fails the load
+    /// and preserves any previously loaded audio and its revision.
     pub fn load_audio(&mut self, logical_path: &str) -> AudioHandle {
         let sidecar = format!("{logical_path}.meta.json");
         self.load_with_decoder(logical_path, Some(&sidecar), |bytes, meta_bytes, path| {
@@ -958,8 +960,11 @@ impl AssetServer {
             } else {
                 AudioFormat::OggVorbis
             };
-            let loop_meta =
-                meta_bytes.and_then(|b| serde_json::from_slice::<AudioLoopMeta>(&b).ok());
+            let loop_meta = meta_bytes
+                .as_deref()
+                .map(serde_json::from_slice::<AudioLoopMeta>)
+                .transpose()
+                .map_err(|error| format!("{path}.meta.json: {error}"))?;
             Ok(AudioAsset {
                 path: path.to_owned(),
                 format,

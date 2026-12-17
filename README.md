@@ -28,6 +28,8 @@ Much of what follows landed on `main` after Preview 1, so the download does not 
 
 Rust games can [cross-fade between two palette rows](crates/engine_render/src/palette_fade.rs) over a fixed number of ticks. Keep an unchanged copy of the strip and pass it with the elapsed ticks to `PaletteRowFade::apply_to_asset`. Only the source row changes, including its alpha values. A duration of zero cuts straight to the destination colors.
 
+On this branch, a malformed `<track>.meta.json` file blocks the initial audio load. The asset loader reports the file path and parse error. On reload it keeps the last good track and loop points. Desktop games pick up the corrected file automatically. The file remains optional.
+
 If a game rejects an audio reload, it logs the failure and keeps the last playable sound for the next cue. For resident clips, allow room for both versions in `AudioSettings::max_decoded_bytes` during reload. Unloading a clip clears its cache entry. Active voices keep their samples until playback ends.
 
 Rust games can call [`index_from_reference_row`](crates/engine_render/src/reference_row.rs) to convert an RGBA sprite to an index image on the CPU. Put the original colors in palette row 0 (up to 256 columns). Each pixel must match all four bytes, including RGB under zero alpha. The first matching column wins. Use indexed PNGs when identical base colors need different alternate colors.

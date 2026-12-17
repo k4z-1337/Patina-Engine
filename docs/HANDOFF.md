@@ -10773,3 +10773,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-audio-sidecar-malformed`
+
+On `56f6f086` both malformed-sidecar tests got `Loaded`. The decoder now reports the logical `<track>.meta.json` path and Serde error. A missing sidecar still means no loop metadata. Unknown keys, version handling and the upgrade registry are unchanged.
+
+After the pump, a parse failure sets `Failed` and emits one matching event on the cached handle. Initial failure publishes no asset or revision. A failed reload retains the last good bytes, loop points and revision. A corrected file on desktop publishes `Modified` on the same handle, starting at revision 1 or incrementing the previous revision. The browser uses explicit retry.
+
+The default and all-feature `engine_assets` suites passed, as did formatting and strict native and Wasm Clippy on Rust 1.98.1 and 1.100.1. A temporary Chromium/Wasm fixture checked missing and malformed mapped sidecars and a corrected file with an unknown key and a large version on a fresh retry handle. README updated for the branch.
