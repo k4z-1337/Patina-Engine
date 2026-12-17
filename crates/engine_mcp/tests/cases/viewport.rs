@@ -79,6 +79,34 @@ fn projected_pick_places_paints_and_picks_without_changing_view_history() {
 }
 
 #[test]
+fn disabling_mask_coverage_does_not_make_a_hidden_color_sprite_pickable() {
+    let root = tempfile::tempdir().unwrap();
+    SceneDocument::new_template("Creek", 32)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::new(root.path(), true);
+    c.call("transaction_apply", json!({"expected_revision":"0","dry_run":false,
+        "label":"Hide the mask sprite","edits":[
+          {"op":"scene.property.set","field":"game_projection","value":"isometric_2_to_1"},
+          {"op":"entity.spawn","position":[-16,16],"name":"Pip","prefab":"player.spawn"},
+          {"op":"component.set","entity":"1","component":"engine.sprite_mask","field":"enabled","value":false}
+        ]}), true);
+    for pos in [[-16, 8], [-16, -28]] {
+        assert!(c.call("viewport", json!({"pick":pos}), true)["pick"]["entity"].is_null());
+    }
+    c.call("transaction_apply", json!({"expected_revision":"1","dry_run":false,
+        "label":"Show the color sprite","edits":[
+          {"op":"component.set","entity":"1","component":"engine.sprite_mask","field":"draw_sprite","value":true}
+        ]}), true);
+    assert_eq!(
+        c.call("viewport", json!({"pick":[-16,-28]}), true)["pick"]["entity"],
+        "1"
+    );
+    c.call("undo", revision(2), true);
+    assert!(c.call("viewport", json!({"pick":[-16,-28]}), true)["pick"]["entity"].is_null());
+}
+
+#[test]
 fn pick_is_a_bounded_read_and_never_hides_an_edit() {
     let root = project();
     let mut c = Client::new(root.path(), false);

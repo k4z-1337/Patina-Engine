@@ -20,6 +20,16 @@ type Components = BTreeMap<String, Value>;
 type Anchors = BTreeMap<u32, SpriteSortKey>;
 const ISO: GridProjection = GridProjection::Isometric2to1;
 
+/// Color and stencil coverage are independent. Even a disabled sprite mask
+/// hides the underlying sprite unless draw_sprite is set. Imported tilemaps
+/// produce tile quads directly and never pass through sprite extraction.
+pub fn draws_color(components: &Components) -> bool {
+    components.contains_key(TILE_COMPONENT)
+        || components
+            .get(engine_scene::sorting_mask::SPRITE_MASK_COMPONENT)
+            .is_none_or(|mask| mask["draw_sprite"] == true)
+}
+
 pub fn linear(transform: Option<&Value>) -> Mat2 {
     let Some(t) = transform else {
         return Mat2::IDENTITY;
@@ -334,6 +344,7 @@ pub fn pick_entity_at_time(
     };
     let mut top = None;
     let mut anchors = Anchors::new();
+    let diamond_map = projection == ISO && doc.game_projection().is_ok_and(|p| p == ISO);
     for (&id, entity) in &doc.entities {
         let Ok(resolved) = entity.resolve_components(registry, prefabs) else {
             continue;
@@ -355,7 +366,8 @@ pub fn pick_entity_at_time(
         } else {
             distance <= size * 0.72
         };
-        if handle && fallback.is_none_or(|(_, best)| distance < best) {
+        let shown = !diamond_map || draws_color(&resolved);
+        if shown && handle && fallback.is_none_or(|(_, best)| distance < best) {
             fallback = Some((id, distance));
         }
         if projection == ISO {
@@ -363,7 +375,7 @@ pub fn pick_entity_at_time(
             if let Some((group, anchor)) = depth.shared_anchor() {
                 anchors.entry(group).or_insert(anchor);
             }
-            if visible_pixel(&resolved, pos, view_px, size, &mut art) {
+            if shown && visible_pixel(&resolved, pos, view_px, size, &mut art) {
                 let hit = (depth.sort_key(id, &anchors), id);
                 top = Some(top.map_or(hit, |prior| std::cmp::max(prior, hit)));
             }
