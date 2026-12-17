@@ -111,3 +111,40 @@ fn a_broken_import_vetoes_the_entire_batch_and_the_repair_can_reuse_the_key() {
     c.call("undo", json!({"expected_revision":"1"}), true);
     assert_eq!(fs::read(root.path().join(MAP)).unwrap(), original);
 }
+
+#[test]
+fn a_blocked_or_inconclusive_route_discards_all_staged_edits() {
+    let root = tempfile::tempdir().unwrap();
+    engine_scene::SceneDocument::new_template("Gate", 8)
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::new(root.path(), true);
+    let mut request = json!({"label":"Open a path","dry_run":false,"expected_revision":"0",
+        "edits":[{"op":"scene.property.set","field":"navigation","value":{
+            "min":[-1,0],"max":[1,0],"layers":[{"name":"Collision","solid":[1]}]}},
+            {"op":"tile.paint","layer":"Collision","cell":[0,0],"tile":1}],
+        "review":{"diff":true,"routes":[{"from":[-1,0],"to":[1,0]}]}});
+    let before = c.call("history_list", json!({}), true);
+    for (tile, expansions, code) in [
+        (1, 100, "journey.unreachable_goal"),
+        (0, 1, "journey.reachability_inconclusive"),
+    ] {
+        request["edits"][1]["tile"] = json!(tile);
+        request["review"]["routes"][0]["max_expansions"] = json!(expansions);
+        let result = c.call("transaction_apply", request.clone(), false);
+        assert_eq!(result["code"], "review_rejected", "{result}");
+        assert_eq!(result["offender"]["code"], code);
+        assert_eq!(result["path"], "review.routes");
+        assert_eq!(result["mutated"], false);
+        assert_eq!(c.call("history_list", json!({}), true), before);
+        assert!(
+            c.call("scene_properties", json!({}), true)["properties"]
+                .get("navigation")
+                .is_none()
+        );
+    }
+    request["review"]["routes"][0]["max_expansions"] = json!(100);
+    let ok = c.call("transaction_apply", request, true);
+    assert_eq!(ok["review"]["validation"]["routes"][0]["status"], "found");
+    assert_eq!(ok["revision"], "1");
+}

@@ -1407,7 +1407,6 @@ impl Session {
                 args,
             ),
             "scene_validate" => {
-                let _: Empty = arguments(args)?;
                 let folder = self.scene_folder();
                 let problems = crate::validate::scene_problems(
                     &self.root,
@@ -1418,7 +1417,20 @@ impl Session {
                     self.scripts.drafts(),
                     &mut self.import_checks,
                 );
-                Ok(crate::validate::report(&problems, self.history.revision()))
+                let cost = if args.get("budget").is_some() {
+                    self.current_play_cost()
+                } else {
+                    None
+                };
+                crate::validate::inspect(
+                    &self.doc,
+                    &self.registry,
+                    &self.prefabs,
+                    &problems,
+                    self.history.revision(),
+                    args,
+                    cost,
+                )
             }
             "scene_summary" => {
                 use std::ops::Bound::{Excluded, Unbounded};
@@ -1808,11 +1820,17 @@ impl Session {
                             &mut self.import_checks,
                         )
                     },
-                    |problems| {
-                        Ok(crate::validate::report(
+                    // An existing timing receipt does not describe the staged scene.
+                    |problems, args| {
+                        crate::validate::inspect(
+                            staged,
+                            &self.registry,
+                            &self.prefabs,
                             problems,
                             transaction.expected_revision,
-                        ))
+                            args,
+                            None,
+                        )
                     },
                 )
             },

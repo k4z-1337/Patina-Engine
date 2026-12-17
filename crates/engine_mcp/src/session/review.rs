@@ -15,6 +15,13 @@ pub(super) struct Request {
     require_valid: bool,
     #[serde(default)]
     no_new_problems: bool,
+    #[serde(default, deserialize_with = "supplied")]
+    routes: Option<Value>,
+}
+
+// Forward present null as an explicit bad argument to the shared checker.
+fn supplied<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 impl Request {
@@ -23,9 +30,10 @@ impl Request {
         before: &SceneDocument,
         staged: &SceneDocument,
         mut validate: impl FnMut(&SceneDocument) -> Vec<ValidationProblem>,
-        summarize: impl FnOnce(&[ValidationProblem]) -> Result<Value, Value>,
+        summarize: impl FnOnce(&[ValidationProblem], Value) -> Result<Value, Value>,
     ) -> Result<Option<Value>, Value> {
-        if !self.diff && !self.require_valid && !self.no_new_problems {
+        let validate_errors = self.require_valid || self.routes.is_some();
+        if !self.diff && !validate_errors && !self.no_new_problems {
             return Ok(None);
         }
         let mut report = json!({});
@@ -41,7 +49,7 @@ impl Request {
             })?;
             report["diff"] = json!(rows);
         }
-        if self.require_valid || self.no_new_problems {
+        if validate_errors || self.no_new_problems {
             let mut problems = validate(staged);
             // The same issue can occur more than once. Match occurrences before
             // paging so existing warnings cannot mask an additional failure.
@@ -51,8 +59,12 @@ impl Request {
                 None
             };
             problems.sort_by_key(|p| p.severity != ProblemSeverity::Error);
-            let checks = summarize(&problems)?;
-            let blocking = self.require_valid && checks["errors"].as_u64() != Some(0);
+            let args = self
+                .routes
+                .as_ref()
+                .map_or_else(|| json!({}), |rows| json!({"routes":rows}));
+            let checks = summarize(&problems, args)?;
+            let blocking = validate_errors && checks["errors"].as_u64() != Some(0);
             if new.is_some() || blocking {
                 let (path, expected, got, first) = if let Some((count, first)) = new {
                     (
@@ -63,7 +75,15 @@ impl Request {
                     )
                 } else {
                     (
-                        "review.require_valid",
+                        if self.routes.is_some()
+                            && checks["problems"][0]["path"]
+                                .as_str()
+                                .is_some_and(|p| p.starts_with("routes/"))
+                        {
+                            "review.routes"
+                        } else {
+                            "review.require_valid"
+                        },
                         json!({"errors":0}),
                         json!({"errors":checks["errors"]}),
                         checks["problems"][0].clone(),
