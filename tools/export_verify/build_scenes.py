@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the starter-art export proofs through MCP, the same commands an agent uses.
 
-Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|lit|spot|material|tilefilter|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
+Usage: build_scenes.py <patina-mcp> <work dir> <painted|tileset|starter|crossing|lit|spot|material|tilefilter|wall|cooked|scripthit|cues|menu|yard|meadowbrook> <web|linux>
 Prints the export directory (relative to <work dir>/<scene>) on stdout.
 
 painted: 10 x 6 meadow with a dirt path on row 3, tall grass on Decor (2..4, 1) and a Collision
@@ -12,6 +12,8 @@ tileset: a 26 x 16 Ground from (-2, -2) drawn from its own 64 x 32 tileset tiles
 starter: 26 x 16 meadow from (-2, -2) with a dirt path on row 6, a Collision wall down column 8,
          a player spawn at (64, 96), an oak at (64, 224), a villager and the guide
          (tools/export_verify/starter.mjs).
+crossing: Firefly Crossing, a playable 25 x 25 isometric creek walk. Start with a new or empty
+          <work dir>/crossing. The project opens in Studio at scenes/main.scene.json.
 lit:     the starter meadow with a player spawn at (64, 96), a collider-only fence from x = 192
          (engine.collider2d) and a warm point light at (64, 160) (tools/export_verify/lit.mjs).
 spot:    a flat grey (90, 90, 90) Ground from (-6, -4) to (5, 3), drawn from its own 64 x 32
@@ -161,8 +163,9 @@ if kind == "tilefilter":
     layers[1]["px_offset"] = [7, 5]
 doc = {"schema_version": 2, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
-with open(os.path.join(root, "scene.scene.json"), "w") as f:
-    json.dump(doc, f)
+if kind != "crossing":
+    with open(os.path.join(root, "scene.scene.json"), "w") as f:
+        json.dump(doc, f)
 
 # The `cues` bell commits every built-in script effect on interact: a line, a keyed line, a
 # camera shake of the scene's "tremor", haptics, a tween, and two ticks later a runtime error.
@@ -207,7 +210,10 @@ def spawn(x, y, name, prefab):
     return {"op": "entity.spawn", "position": [x, y], "name": name, "prefab": prefab}
 
 edits = []
-if kind == "painted":
+if kind == "crossing":
+    from crossing import crossing_edits
+    edits = crossing_edits(paint, spawn)
+elif kind == "painted":
     edits += [paint("Ground", x, y, 3 if y == 3 else 1) for y in range(6) for x in range(10)]
     edits += [paint("Collision", 9, y, 8) for y in range(6)]
     edits += [paint("Decor", x, 1, 2) for x in range(2, 5)]
@@ -373,11 +379,23 @@ for i in range(0, len(edits), 256):  # a transaction holds at most 256 edits
         "expected_revision": str(len(calls)), "label": f"Build {kind}", "dry_run": False,
         "edits": edits[i:i + 256]}})
 revision = str(len(calls))
+scene_args = ["--scene", "scene.scene.json"]
+if kind == "crossing":
+    # Cold creation opens a fresh scene at revision 0 in this same session.
+    scene_args = []
+    calls[:0] = [
+        {"name": "project_create", "arguments": {"expected_revision": "0", "dry_run": False,
+            "project": {"name": "Firefly Crossing", "tile_size": 32}}},
+        {"name": "project_history", "arguments": {"expected_revision": "1", "operation": "persist"}},
+    ]
+    calls.append({"name": "scene_validate", "arguments": {}})
 calls.append({"name": "scene_save", "arguments": {"expected_revision": revision}})
 calls.append({"name": "scene_export", "arguments": {"target": target, "expected_revision": revision}})
-run = subprocess.run([mcp, "--batch", "--project", root, "--scene", "scene.scene.json", "--write"],
+run = subprocess.run([mcp, "--batch", "--project", root, *scene_args, "--write"],
                      input=json.dumps(calls), text=True, capture_output=True, check=False)
 if run.returncode != 0:
     sys.exit(run.stderr)
-out = json.loads(run.stdout)[-1]
-print(os.path.join(root, out["directory"]))
+results = json.loads(run.stdout)
+if kind == "crossing" and results[-3]["total"]:
+    sys.exit(json.dumps(results[-3]["problems"]))
+print(os.path.join(root, results[-1]["directory"]))
