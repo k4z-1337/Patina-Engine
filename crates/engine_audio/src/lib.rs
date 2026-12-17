@@ -51,7 +51,7 @@ mod stream;
 pub mod sync;
 mod types;
 
-pub use audio::Audio;
+pub use audio::{Audio, MenuSounds};
 pub use mixer::{Mixer, MixerCommand, equal_power_crossfade};
 pub use sound::{AudioError, Sound, decode_audio, encode_wav};
 pub use spatial::AudioEmitter2d;
@@ -62,6 +62,20 @@ pub use types::{AudioStatus, Bus, BusVolumes, Fade, MusicCue, SfxParams, Stinger
 use engine_assets::{AssetEvent, AudioAsset};
 use engine_core::{App, EventReader, Plugin, Stage};
 use serde::{Deserialize, Serialize};
+
+/// Check one effect against the default player's decoded audio budget without opening a device.
+///
+/// # Errors
+/// The recording cannot be decoded or its samples would exceed the budget.
+pub fn check_sfx(bytes: &[u8], format: engine_assets::AudioFormat) -> Result<(), AudioError> {
+    sound::decode_bounded(
+        bytes,
+        format,
+        None,
+        AudioSettings::default().max_decoded_bytes,
+    )
+    .map(drop)
+}
 
 /// Audio configuration (data-friendly; every field has a default).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

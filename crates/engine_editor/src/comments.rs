@@ -162,6 +162,8 @@ impl StudioComments {
             play.writer = None;
             play.recording_error=Some("The preview changed through a temporary property edit or a hot-reloaded script. This pin contains a screenshot only.".to_owned());
         }
+        // The menu's audio decoder needs frames even while the game is paused.
+        studio.pump_menu_audio();
         // Under the scene's game menu, Play stands still: no fixed or script tick runs.
         if self.paused || studio.game_menu_open() || !dt.is_finite() {
             return;
@@ -584,7 +586,7 @@ mod tests {
         assert_eq!(
             cue.map(|e| e.text.as_str()),
             Some(
-                "Game menu cue \"bell\" on page ferry is not played: scenes cannot name menu sounds yet."
+                "Game menu cue \"bell\" on page ferry is not played: no sound mapped in menu_cue_sounds"
             )
         );
         assert_eq!(studio.game_menu_key(), Some(MenuChange::Page), "F1 is Back");
@@ -595,6 +597,104 @@ mod tests {
         studio.stop_play();
         assert_eq!(studio.game_menu_key(), None, "no menu outside Play");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn studio_play_queues_the_named_sound_when_the_menu_shows_its_caption() {
+        use engine_audio::{Audio, AudioSettings, encode_wav};
+        use engine_ui::accessibility::{Input, pause::MenuChange};
+        use serde_json::json;
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("chime.wav"),
+            encode_wav(&[0.25; 80], 1, 8000),
+        )
+        .unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(project.path().to_owned());
+        let mut menu: serde_json::Value =
+            serde_json::from_str(include_str!("../../../testdata/accessibility/menu.json"))
+                .unwrap();
+        menu["pages"]["ferry"]["items"][1]["cue"] = json!("horn");
+        studio
+            .set_scene_property("accessible_menu", Some(menu))
+            .unwrap();
+        let sounds = json!({"bell": "chime.wav", "horn": "absent.wav"});
+        studio
+            .set_scene_property("menu_cue_sounds", Some(sounds.clone()))
+            .unwrap();
+        let missing_horn = |s: &StudioState| {
+            s.problems
+                .iter()
+                .any(|p| p.asset_ref.as_deref() == Some("absent.wav") && p.message.contains("horn"))
+        };
+        assert!(missing_horn(&studio));
+        studio.undo().unwrap();
+        assert!(!studio.doc.properties.contains_key("menu_cue_sounds"));
+        assert!(!missing_horn(&studio));
+        studio.redo().unwrap();
+        assert_eq!(studio.doc.properties["menu_cue_sounds"], sounds);
+        assert!(missing_horn(&studio));
+        studio.start_play().unwrap();
+        // Exercise the real queue and decoder without opening a device on the test machine.
+        let res = &mut studio.pie.as_mut().unwrap().session.app.resources;
+        res.insert(Audio::new(AudioSettings {
+            enabled: false,
+            ..Default::default()
+        }));
+        assert_eq!(studio.game_menu_key(), Some(MenuChange::Opened));
+        assert!(
+            !studio
+                .console
+                .iter()
+                .any(|e| e.text.contains("Game menu cue"))
+        );
+        assert_eq!(
+            studio.game_menu_act("speak", Input::Activate),
+            Ok(Some(MenuChange::Page))
+        );
+        assert!(
+            studio.console.iter().any(|e| {
+                e.text.contains("cue \"horn\" on page ferry is not played")
+                    && e.text.contains("absent.wav")
+            }),
+            "{:?}",
+            studio.console
+        );
+
+        // The asynchronous decoder must finish even while the simulation stands still.
+        let mut dock = StudioComments {
+            data: Some(project.path().join("comments")),
+            ..Default::default()
+        };
+        let tick = studio.pie.as_ref().unwrap().script_tick;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            dock.advance(&mut studio, 0.1, Vec2::ZERO, false);
+            let pie = studio.pie.as_ref().unwrap();
+            assert_eq!(pie.script_tick, tick);
+            let audio = pie.session.app.resources.get::<Audio>().unwrap();
+            if audio.resident_decoded_bytes() > 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{:?}", studio.console);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        dock.advance(&mut studio, 0.1, Vec2::ZERO, false);
+        assert_eq!(studio.game_menu_back(), Some(MenuChange::Page));
+        assert_eq!(studio.game_menu_back(), Some(MenuChange::Closed));
+        dock.advance(&mut studio, 0.1, Vec2::ZERO, false);
+        let warnings: Vec<_> = studio
+            .console
+            .iter()
+            .filter(|e| e.text.contains("Game menu cue"))
+            .collect();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(
+            warnings[1].text,
+            "Game menu cue \"bell\" on page ferry is not played: `chime.wav`: audio output is silent"
+        );
     }
 
     #[test]

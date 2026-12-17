@@ -12,9 +12,17 @@ The scene's game menu is its pause menu. In an exported game, Esc or a gamepad's
 
 Text typed into the menu's fields stays in the menu, kept across pages and openings. When the menu closes, desktop Studio Play and exported games make that text available to [scripts](design/SCRIPTING_DESIGN.md#scene-hosts). In Harbor, `patina.has_menu_answer(page: "welcome", key: "name")` tells you whether the menu kept a value, even an empty one. Read the value with `patina.menu_answer(page: "welcome", key: "name")`. A host replaying a game that uses these queries must supply the same answers before the same ticks.
 
-A caption's sound cue is not played yet, because a scene cannot name the sound a menu cue is. The game reports each cue when its page is shown: natively it prints `PATINA_MENU_CUE_NOT_PLAYED`, on the web it writes to the console, and Studio's Play logs a warning. Natively, the game prints a `PATINA_MENU` line for each change, with the page and the fixed tick it paused on. The exported players are built with the `accessibility` feature for this.
+### Menu cue sounds
 
-MCP exposes the same property through `scene_properties`. Apply `scene.property.set` to `accessible_menu` inside `transaction_apply`. The host validates every page and destination before committing. Dry-run, undo and redo use the normal scene transaction history. Read `ui_accessibility` to replay actions against a fresh retained tree. This call previews the current document without affecting the player’s game or undo history.
+To play the Harbor bell, put a WAV or Ogg Vorbis recording at `sounds/bell.wav` in the project. With no entity selected, choose **Add Menu cue sounds** in the Inspector and enter `{"bell":"sounds/bell.wav"}`. The key matches the caption’s `"cue":"bell"` in **Game menu**. Paths start at the project folder and use `/` between folders.
+
+Studio Play and exported games play one sound effect per mapped caption each time its page appears, including on Back. Closing the menu plays nothing. Export includes the recording and its optional `.meta.json` sidecar even without a sound emitter. The Preview 1 player predates this, so use a player built from `main`.
+
+Studio’s Problems list and MCP `scene_validate` identify a missing or unusable recording by cue and path (`scene.menu_sound_unusable`). Fix the recording or change the mapping before exporting. A caption can keep its cue without a mapping. If a cue is unmapped or cannot play, Studio Play logs a warning and the player reports `PATINA_MENU_CUE_NOT_PLAYED` with the cue, page and reason on standard output or in the browser console. `PATINA_MENU` still reports each menu change and its fixed tick.
+
+### Author and preview over MCP
+
+Discover `accessible_menu` and `menu_cue_sounds` through `scene_properties`. Set either with `scene.property.set` inside `transaction_apply`. Preview with `dry_run: true`, then commit with the same `expected_revision` and `dry_run: false`. Both properties use normal scene Undo and Redo. For example, the edit for the bell is `{"op":"scene.property.set","field":"menu_cue_sounds","value":{"bell":"sounds/bell.wav"}}`. Read `ui_accessibility` to replay actions against a fresh retained tree. This call previews the current document without affecting the player’s game or undo history.
 
 ```json
 {

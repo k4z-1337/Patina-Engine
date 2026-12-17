@@ -168,8 +168,8 @@ impl PauseMenu {
         Ok(change)
     }
 
-    /// The sound cues of the captions on the page shown. Nothing plays them yet: a scene cannot
-    /// name the sound a menu cue is, so hosts report each as not played.
+    /// The shown page's caption cues in display order. Hosts play them on page changes.
+    /// A closed menu has no cues.
     #[must_use]
     pub fn cues(&self) -> Vec<&str> {
         if !self.is_open() {

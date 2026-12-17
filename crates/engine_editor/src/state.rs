@@ -401,6 +401,20 @@ struct NpcPatrolState {
     direction: f32,
 }
 
+/// The scene's cue map and project at Play start. The output device and sound assets live
+/// in the isolated preview and are opened only when a page first needs them.
+#[cfg(not(target_family = "wasm"))]
+struct PlayMenuAudio {
+    sounds: engine_audio::MenuSounds,
+    project: Option<PathBuf>,
+    reader: engine_core::EventReader<engine_assets::AssetEvent<engine_assets::AudioAsset>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn menu_cue_warning(page: &str, cue: &str, reason: &str) -> String {
+    format!("Game menu cue \"{cue}\" on page {page} is not played: {reason}")
+}
+
 /// Live Play-In-Editor runtime wrapping an isolated `PreviewSession` (`S4`).
 pub struct LivePieRuntime {
     /// Isolated ECS `App` + `World` forked from `SceneDocument`.
@@ -436,6 +450,8 @@ pub struct LivePieRuntime {
     /// scene has none, or it does not read. Studio on the web has no game menu in Play.
     #[cfg(not(target_family = "wasm"))]
     pub game_menu: Option<engine_ui::accessibility::pause::DetachedMenu>,
+    #[cfg(not(target_family = "wasm"))]
+    menu_audio: PlayMenuAudio,
     /// The shake offset (view px) added to the camera centre on the last frame, taken back off
     /// before the follow, so the follow never sees it.
     pub(crate) camera_shake: Vec2,
@@ -4818,6 +4834,14 @@ impl StudioState {
             camera_shake: Vec2::ZERO,
             #[cfg(not(target_family = "wasm"))]
             game_menu,
+            #[cfg(not(target_family = "wasm"))]
+            menu_audio: PlayMenuAudio {
+                sounds: engine_audio::MenuSounds::new(engine_scene::menu_cue_sounds::sounds(
+                    &self.doc,
+                )),
+                project: self.validation_root(),
+                reader: Default::default(),
+            },
             running_script_revs,
             script_tick: 1,
             sensor_reader: Default::default(),
@@ -4906,8 +4930,7 @@ impl StudioState {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    /// Shares kept answers with scripts on close. Logs each change and each caption cue of a page
-    /// shown as not played: a scene cannot name the sound a menu cue is yet.
+    /// Queues the captions' sounds when a page is shown. Shares kept answers on close.
     fn report_game_menu(&mut self, change: Option<engine_ui::accessibility::pause::MenuChange>) {
         let (Some(change), Some(pie)) = (change, self.pie.as_mut()) else {
             return;
@@ -4921,18 +4944,49 @@ impl StudioState {
                 .set_menu_answers(menu.session().answers().clone());
         }
         let page = menu.page().to_owned();
-        let cues: Vec<String> = menu.cues().into_iter().map(str::to_owned).collect();
+        let res = &mut pie.session.app.resources;
+        let audio = &mut pie.menu_audio;
+        let mut warnings = Vec::new();
+        for cue in menu.cues() {
+            if audio.sounds.is_mapped(cue) {
+                res.get_or_insert_default::<engine_assets::AssetServer>();
+                res.get_or_insert_with(|| engine_audio::Audio::new(Default::default()));
+            }
+            let result = audio.sounds.play(res, &page, cue, |assets, path| {
+                let root = audio.project.as_deref().ok_or("no project is open")?;
+                engine_sprite::project_checks::menu_sound(root, path)
+                    .map(|asset| assets.insert(asset))
+            });
+            if let Err(reason) = result {
+                warnings.push(menu_cue_warning(&page, cue, &reason));
+            }
+        }
         self.log(
             LogLevel::Info,
             format!("Game menu {}: page {page}", change.as_str()),
         );
-        for cue in cues {
-            self.log(
-                LogLevel::Warn,
-                format!(
-                    "Game menu cue \"{cue}\" on page {page} is not played: scenes cannot name menu sounds yet."
-                ),
-            );
+        for warning in warnings {
+            self.log(LogLevel::Warn, warning);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn pump_menu_audio(&mut self) {
+        let Some(pie) = &mut self.pie else {
+            return;
+        };
+        let res = &mut pie.session.app.resources;
+        let Some(mut audio) = res.remove::<engine_audio::Audio>() else {
+            return;
+        };
+        audio.update(res, &mut pie.menu_audio.reader);
+        res.insert(audio);
+        let mut warnings = Vec::new();
+        pie.menu_audio.sounds.check(res, |page, cue, reason| {
+            warnings.push(menu_cue_warning(page, cue, reason));
+        });
+        for warning in warnings {
+            self.log(LogLevel::Warn, warning);
         }
     }
 

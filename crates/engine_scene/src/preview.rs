@@ -242,6 +242,10 @@ pub const ASSET_UNREADABLE: &str = "scene.asset_unreadable";
 /// `sound_sidecar`, and the message carries export's reason.
 pub const SOUND_SIDECAR_UNUSABLE: &str = "scene.sound_sidecar_unusable";
 
+/// Problem code for a game menu caption cue whose mapped sound cannot play.
+/// The message names the cue and explains why the sound is unusable.
+pub const MENU_SOUND_UNUSABLE: &str = "scene.menu_sound_unusable";
+
 /// Problem code: an entity's behavior script shakes the camera
 /// (`patina.camera_shake(preset: "name")`) with a written preset name that is not one of the
 /// scene's camera shakes (the scene property `camera_shakes`), so Play and the exported game

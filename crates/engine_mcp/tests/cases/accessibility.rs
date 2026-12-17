@@ -85,3 +85,112 @@ fn menu_semantics_ime_caption_navigation_and_palette_are_shared_with_studio() {
         "ui_accessibility_error"
     );
 }
+
+#[test]
+fn menu_cue_sounds_are_authored_and_undone_like_other_scene_properties() {
+    let project = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::new(project.path(), true);
+    let field = "menu_cue_sounds";
+    let read = c.call("scene_properties", json!({}), true);
+    let schema = &read["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == field)
+        .expect("menu cue sounds are discoverable")["schema"];
+    assert_eq!(schema["additionalProperties"]["type"], "string");
+    let tx = |value: &Value, preview: bool| {
+        json!({
+            "label":"Harbor bell","expected_revision":"0","dry_run":preview,
+            "edits":[{"op":"scene.property.set","field":field,"value":value}]
+        })
+    };
+    let docs = c.call("docs_search", json!({"query":field}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["component"] == "scene.properties" && hit["field"] == field)
+    );
+    let outside = json!({"bell":"../bell.wav"});
+    let error = c.call("transaction_apply", tx(&outside, false), false);
+    assert_eq!(error["code"], "invalid_edit");
+    assert!(error.to_string().contains("bell"), "{error}");
+    let sounds = json!({"bell":"sounds/bell.wav"});
+    c.call("transaction_apply", tx(&sounds, true), true);
+    assert_eq!(c.call("scene_properties", json!({}), true), read);
+    c.call("transaction_apply", tx(&sounds, false), true);
+    let saved = c.call("scene_properties", json!({}), true);
+    assert_eq!(saved["properties"][field], sounds);
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = initial();
+    assert!(studio.set_scene_property(field, Some(outside)).is_err());
+    studio.set_scene_property(field, Some(sounds)).unwrap();
+    assert_eq!(studio.doc.properties[field], saved["properties"][field]);
+    studio.undo().unwrap();
+    c.call("undo", revision(1), true);
+    assert!(!studio.doc.properties.contains_key(field));
+    assert!(
+        c.call("scene_properties", json!({}), true)["properties"]
+            .get(field)
+            .is_none()
+    );
+}
+
+#[test]
+fn menu_cue_sound_validation_names_the_cue_and_rechecks_the_recording() {
+    use super::uncompilable_script::{mcp_problems, studio, studio_problems};
+    let project = super::meadowbrook::meadowbrook_copy();
+    let root = project.path();
+    let scene = root.join(super::rename_prefab_references::MAIN);
+    let mut doc = SceneDocument::load_from_path(&scene).unwrap();
+    doc.properties.insert(
+        "accessible_menu".into(),
+        serde_json::from_str(include_str!("../../../../testdata/accessibility/menu.json")).unwrap(),
+    );
+    doc.properties.get_mut("accessible_menu").unwrap()["pages"]["ferry"]["items"][1]["cue"] =
+        json!("second");
+    doc.properties.insert(
+        "menu_cue_sounds".into(),
+        json!({"bell":"bell.wav", "second":"bell.wav"}),
+    );
+    doc.save_to_path(&scene).unwrap();
+    let mut c = super::meadowbrook::open(root, false);
+    let problems = |all: Vec<Value>| {
+        all.into_iter()
+            .filter(|p| p["code"] == "scene.menu_sound_unusable")
+            .collect::<Vec<_>>()
+    };
+    for broken in [false, true] {
+        if broken {
+            std::fs::write(root.join("bell.wav"), b"bad recording").unwrap();
+        }
+        let issues = problems(mcp_problems(&mut c));
+        assert_eq!(issues.len(), 2, "{issues:?}");
+        assert_eq!(issues, problems(studio_problems(&studio(root))));
+        for (problem, cue) in issues.iter().zip(["bell", "second"]) {
+            assert_eq!(
+                problem["finding"]["path"],
+                format!("scene/properties/menu_cue_sounds/{cue}")
+            );
+            assert!(
+                problem["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("{cue:?}"))
+            );
+        }
+        assert_eq!(issues[0]["asset_ref"], "bell.wav");
+        assert_eq!(issues[0]["severity"], "error");
+        let message = issues[0]["message"].as_str().unwrap();
+        if broken {
+            assert!(message.contains("WAV decode error"), "{message}");
+        }
+    }
+    std::fs::write(root.join("bell.wav"), super::sound_loop::wav(8)).unwrap();
+    assert!(problems(mcp_problems(&mut c)).is_empty());
+}

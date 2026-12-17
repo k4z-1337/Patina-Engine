@@ -37,6 +37,7 @@ pub mod map_creation;
 pub mod material;
 #[cfg(feature = "accessibility")]
 pub mod menu_access;
+pub mod menu_cue_sounds;
 pub mod metadata;
 #[cfg(feature = "nav")]
 pub mod navigation;
