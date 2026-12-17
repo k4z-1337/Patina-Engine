@@ -291,3 +291,127 @@ fn diamond_actor_switch_and_follow_clamp_before_view_shake() {
         Vec2::new(1000.0, -1000.0)
     );
 }
+
+fn pending_flag(world: &mut World, scene_id: u64, x: f32) -> Entity {
+    world.spawn((
+        Transform::from_xy(x, 0.0),
+        ProjectedEntity2d {
+            scene_id,
+            foot_offset: Vec2::ZERO,
+        },
+        engine::scene_sdk::sprite_source::SpriteSource {
+            source: "flags.sprite.json".into(),
+            ..Default::default()
+        },
+    ))
+}
+
+fn bind_flag(app: &mut App, entity: Entity) {
+    use engine::sprite::{
+        AnimationPlayer,
+        import::{Recipe, cook_with_images},
+        png_import::build_animation_set,
+    };
+    let recipe: Recipe = serde_json::from_value(json!({
+        "version": 1, "id": "flags", "name": "Flags",
+        "sources": [{"id": "flag", "path": "flags.png"}], "layout": {"kind": "images"},
+        "clips": [{"id": "default", "name": "Wave", "frames": [{"frame": "flag", "pivot": [16,56]}]}],
+        "hitboxes": {"clips": {"default": [{"id": 7, "rect": [8,48,16,16]}]}}
+    })).unwrap();
+    let image = ImageAsset::solid(32, 64, [222, 47, 99, 255]);
+    let cooked = cook_with_images(&recipe, |_| Some(&image)).unwrap();
+    let assets = app.resources.get_or_insert_default::<AssetServer>();
+    let set = build_animation_set(cooked, assets);
+    let sprite = set.sprite_for_clip("Wave").unwrap();
+    let player = AnimationPlayer::new(assets.insert(set)).with_clip("Wave");
+    app.world.insert(entity, (player, sprite)).unwrap();
+}
+
+#[test]
+fn diamond_first_collision_tick_replays_with_a_late_actor_or_obstacle() {
+    use engine::sprite::{SpriteAnimationEvent, advance_animations, sync_hitboxes};
+    let replay = |late: Option<u64>| {
+        let mut app = App::new(AppConfig {
+            worker_threads: Some(1),
+            ..Default::default()
+        });
+        // Bind explicitly instead of scheduling file I/O. Run the same fixed
+        // systems and plugin order as the player on the resulting animation sets.
+        app.add_event::<SpriteAnimationEvent>()
+            .add_system(Stage::FixedUpdate, advance_animations)
+            .add_system(Stage::FixedUpdate, sync_hitboxes)
+            .add_plugin(Physics2dPlugin)
+            .add_system(Stage::PreUpdate, sprite_startup::controls)
+            .add_system(Stage::FixedUpdate, run_scripts)
+            .add_system(Stage::FixedUpdate, interact);
+        let actor = pending_flag(&mut app.world, 1, 0.);
+        let obstacle = pending_flag(&mut app.world, 2, 16.);
+        hold_right(&mut app, actor, 96.0);
+        app.resources.get_mut::<Cast>().unwrap().starter_player = None;
+        if late != Some(1) {
+            bind_flag(&mut app, actor);
+        }
+        if late != Some(2) {
+            bind_flag(&mut app, obstacle);
+        }
+        sprite_startup::begin(&app.world, &mut app.resources);
+        if let Some(id) = late {
+            for _ in 0..5 {
+                app.tick_frame_with_dt(Duration::from_millis(50));
+            }
+            assert_eq!(app.resources.get::<Time>().unwrap().fixed_tick_count(), 0);
+            assert_eq!(app.world.get::<&Transform>(actor).unwrap().xy(), Vec2::ZERO);
+            bind_flag(&mut app, if id == 1 { actor } else { obstacle });
+        }
+        app.tick_frame_with_dt(Duration::ZERO);
+        let mut trace = Vec::new();
+        for tick in 1..=8 {
+            app.tick_frame_with_dt(Duration::from_nanos(16_666_667));
+            assert_eq!(
+                app.resources.get::<Time>().unwrap().fixed_tick_count(),
+                tick
+            );
+            let pos = app.world.get::<&Transform>(actor).unwrap().xy();
+            // The 16px solids touch. Input slides along the edge immediately.
+            assert_eq!(pos.x, 0.);
+            assert!(pos.y < 0.);
+            trace.push(pos);
+        }
+        trace
+    };
+    let ready = replay(None);
+    assert_eq!(replay(Some(1)), ready);
+    assert_eq!(replay(Some(2)), ready);
+}
+
+#[test]
+fn diamond_sprite_startup_retains_external_pause_and_reports_binding_failure() {
+    let mut app = App::new(AppConfig {
+        worker_threads: Some(1),
+        ..Default::default()
+    });
+    let flag = pending_flag(&mut app.world, 3, 0.);
+    engine::platform::hold_game_pause(&mut app.resources, true);
+    sprite_startup::begin(&app.world, &mut app.resources);
+    bind_flag(&mut app, flag);
+    sprite_startup::controls(&mut app.world, &mut app.resources);
+    assert!(engine::core::GamePause::is_active(&app.resources));
+    assert!(app.resources.get::<Time>().unwrap().is_paused());
+    engine::platform::hold_game_pause(&mut app.resources, false);
+
+    let broken = pending_flag(&mut app.world, 4, 48.);
+    app.world
+        .insert_one(
+            broken,
+            engine::sprite::png_import::PngRecipeStatus {
+                error: Some("missing flags.png".to_owned()),
+            },
+        )
+        .unwrap();
+    sprite_startup::begin(&app.world, &mut app.resources);
+    sprite_startup::controls(&mut app.world, &mut app.resources);
+    let failure = &app.resources.get::<sprite_startup::Failure>().unwrap().0;
+    assert!(failure.contains("scene/entities/4/components/engine.sprite_source/source"));
+    assert!(failure.contains("missing flags.png"));
+    assert!(app.resources.get::<Time>().unwrap().is_paused());
+}
