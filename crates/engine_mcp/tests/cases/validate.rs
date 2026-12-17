@@ -325,3 +325,33 @@ fn save_steps_follow_the_same_runtime_state_restrictions_as_studio() {
     );
     assert_eq!(live_only["revision"], "1");
 }
+
+#[test]
+fn missing_behavior_diagnostic_identifies_the_exact_reference_and_a_callable_repair_read() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), true);
+    let missing = "behaviors/missing.pscript";
+    c.call("transaction_apply",json!({"expected_revision":"0","label":"Point at an absent script","dry_run":false,"edits":[
+        {"op":"component.set","entity":"2","component":"patina.behavior","field":"asset","value":missing}
+    ]}),true);
+    let report = c.call("scene_validate", json!({}), true);
+    let d = &report["diagnostics"][0];
+    assert_eq!(report["omitted_diagnostics"], 0);
+    assert_eq!(d["code"], "scene.script_missing");
+    assert_eq!(
+        d["path"],
+        "scene/entities/2/components/patina.behavior/asset"
+    );
+    assert_eq!(d["offender"], missing);
+    assert_eq!(d["got"], report["problems"][0]["asset_ref"]);
+    assert_eq!(d["mutated"], false);
+    let action = &d["repair"];
+    assert_eq!(action["tool"], "project_files");
+    let files = c.call(
+        action["tool"].as_str().unwrap(),
+        action["arguments"].clone(),
+        true,
+    );
+    assert!(files.to_string().contains("behaviors/guide.pscript"));
+    assert_eq!(c.call("history_list", json!({}), true)["revision"], "1");
+}

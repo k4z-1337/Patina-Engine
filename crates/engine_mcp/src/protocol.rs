@@ -156,13 +156,23 @@ impl Server {
                     .and_then(|()| session.call_with(name, access, args, lender));
                 let (is_error, mut data) = match result {
                     Ok(data) => (false, data),
-                    Err(e) => (true, e),
+                    Err(e) => (
+                        true,
+                        discovery::tool_error(session, name, access, &params["arguments"], e),
+                    ),
                 };
                 // A failed journey can still have captured the failing checkpoint.
                 // Send that PNG exactly once, just as for a passing journey.
                 let image = if name == "playtest_bot_run"
-                    || (!is_error && matches!(name, "animator_sample" | "game_frame"))
-                {
+                    || (!is_error
+                        && matches!(
+                            name,
+                            "animator_sample"
+                                | "game_frame"
+                                | "sprite_import_stage"
+                                | "sprite_reimport"
+                                | "sprite_import_edit"
+                        )) {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
                     None

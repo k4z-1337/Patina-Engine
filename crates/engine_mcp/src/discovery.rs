@@ -4,14 +4,16 @@ use crate::{
     Permissions,
     project::Host,
     schema::{self, Access, Tool},
-    session::{ToolResult, arguments, failure},
+    session::{ToolResult, failure},
 };
 use engine_core::digest::sha256_hex;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 
+mod diagnostic;
 mod docs;
+pub(crate) use diagnostic::{alternatives, tool_error};
 pub(crate) use docs::docs;
 
 const WORKFLOW: [&str; 10] = [
@@ -107,6 +109,8 @@ pub(crate) fn build_id() -> String {
     ID.get_or_init(|| {
         let mut tools = schema::tools();
         tools.extend(crate::progress::tools());
+        tools.extend(crate::project::cold_tools());
+        tools.extend(crate::project::upgrade_tools());
         let signatures = tools
             .iter()
             .map(|t| {
@@ -259,8 +263,54 @@ struct Search {
     cursor: Option<String>,
 }
 
+/// Serde accepts explicit null for Option and includes arbitrary unknown
+/// field names in its errors. Match our public schemas and keep failed
+/// lookups inside the same wire limit as successful ones.
+pub(crate) fn search_args<T: DeserializeOwned>(args: Value) -> Result<T, Value> {
+    let bad = || {
+        failure(
+            "invalid_arguments",
+            "Invalid search options.",
+            "arguments",
+            "Use the published field names and types. Omit options you do not need.",
+        )
+    };
+    if args
+        .as_object()
+        .is_none_or(|o| o.values().any(Value::is_null))
+    {
+        return Err(bad());
+    }
+    serde_json::from_value(args).map_err(|_| bad())
+}
+
+pub(crate) fn check_manual(query: &str, expected: Option<&str>) -> Result<(), Value> {
+    if query.chars().count() > QUERY_CHARS {
+        return Err(failure(
+            "invalid_search",
+            "Expected at most 256 characters.",
+            "query",
+            "Search for a shorter phrase.",
+        ));
+    }
+    if let Some(expected) = expected
+        && expected != build_id()
+    {
+        let mut err = failure(
+            "docs.build_mismatch",
+            "The requested documentation belongs to another build.",
+            "expected_build",
+            "Read the advertised build from initialize and repeat the search with that value.",
+        );
+        err["expected"] = json!(build_id());
+        err["got"] = json!(expected.chars().take(128).collect::<String>());
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(crate) fn search(host: &Host, args: Value) -> ToolResult {
-    let a: Search = arguments(args)?;
+    let a: Search = search_args(args)?;
     if a.name.is_some() && a.query.is_some()
         || a.name
             .iter()

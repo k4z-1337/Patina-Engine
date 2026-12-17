@@ -248,7 +248,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_edit",
-        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
+        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule. Supply manifest to check the proposed art and inspect its contact sheet before committing.",
     ),
     (
         "project_files",
@@ -272,7 +272,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_reimport",
-        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest. An optional manifest checks the reimported art and returns its contact sheet.",
     ),
     (
         "profile_get",
@@ -344,7 +344,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_stage",
-        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
+        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together. Declare the style, provenance, provider and license in a manifest. The importer checks the source SHA-256, image dimensions, visible #RRGGBB palette and pivot. Creators verify rights and style. Review the bounded contact sheet and frame rectangles before saving.",
     ),
     (
         "transaction_apply",
@@ -364,7 +364,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_validate",
-        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. Supply journey to check the same inputs as playtest_bot_run, one authored player, any interaction and script targets, and save support. Validation returns the input digest without advancing Play. Use the actual run to prove an ending. For budget, supply a profiled journey run_id and a positive frame_max_us or per-system limits in systems. Reports identify the peak step and measured microseconds. Empty or stale samples fail the check.",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The diagnostics list follows problems in order and supplies repair tools, alternatives and mutation status. Its size limit is 32 KiB. Check omitted_diagnostics for remaining findings. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. Supply journey to check the same inputs as playtest_bot_run, one authored player, any interaction and script targets, and save support. Validation returns the input digest without advancing Play. Use the actual run to prove an ending. For budget, supply a profiled journey run_id and a positive frame_max_us or per-system limits in systems. Reports identify the peak step and measured microseconds. Empty or stale samples fail the check.",
     ),
     (
         "scene_summary",
@@ -376,11 +376,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "docs_search",
-        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue and nextCursor to request more results.",
+        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue. To request more results, pass nextCursor as cursor with the same query and kind.",
     ),
     (
         "tool_search",
-        "Find callable specialist tools by exact name or by a term in their help, operations or options. Follow nextCursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
+        "Find callable specialist tools by exact name or by a term in their help, operations or options. Pass nextCursor as cursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
     ),
     (
         "entity_get",
@@ -425,7 +425,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_schema",
-        "Get the complete native Aseprite settings or PNG recipe schema.",
+        "Get the complete native Aseprite settings or PNG recipe schema. Request format manifest for the installed art review schema.",
     ),
     (
         "sprite_import_read",
@@ -562,6 +562,12 @@ pub fn tools() -> Vec<Tool> {
                 );
                 t.input["not"] =
                     json!({"required":["entity","state"],"properties":{"state":{"const":false}}});
+            }
+            "sprite_import_stage" | "sprite_reimport" | "sprite_import_edit" => {
+                t.input["properties"]["manifest"] = crate::sprite::manifest_schema();
+            }
+            "sprite_import_schema" => {
+                t.input["properties"]["format"]["enum"] = json!(["native", "png", "manifest"]);
             }
             "scene_validate" => t.input = crate::validate::input_schema(),
             "playtest_bot_run" => {

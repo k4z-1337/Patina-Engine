@@ -1,9 +1,9 @@
 //! The installed engine supplies the manual, reflection data and workflow
 //! instructions. A project file can never add or replace a guide.
-use super::{QUERY_CHARS, build_id, matches_page};
+use super::{check_manual, matches_page, search_args};
 use crate::{
     schema,
-    session::{ToolResult, arguments, failure},
+    session::{ToolResult, failure},
 };
 use engine_scene::{ComponentRegistry, PrefabRegistry};
 use serde::Deserialize;
@@ -39,8 +39,17 @@ fn skills() -> Vec<Value> {
         json!({"skill":"replay_journey","title":"Reproduce a checkpoint failure","steps":[
             {"tool":"session_info","arguments":{},"instruction":"Check the current revision and execute permission."},
             {"tool":"tool_search","arguments":{"name":"playtest_bot_run"},"instruction":"Read this build's accepted journey steps and limits."},
+            {"tool":"scene_validate","instruction":"Check the journey's actor and input requirements without executing it. Retain its input digest."},
             {"tool":"playtest_bot_run","instruction":"Pass the revision and the journey. Retain the run ID, failing checkpoint, state and input digests."},
             {"tool":"playtest_bot_run","instruction":"Pass the run ID in replay and the matching revision. Use through_step to stop at a failing assertion."}
+        ]}),
+        json!({"skill":"review_sprite_art","title":"Review imported sprite art and its source","steps":[
+            {"tool":"sprite_import_schema","arguments":{"format":"manifest"},"instruction":"Read the installed manifest fields and limits."},
+            {"tool":"sprite_import_stage","instruction":"Supply the project paths and manifest. Check the source, license, dimensions, palette, pivot and contact sheet."},
+            {"tool":"sprite_reimport","instruction":"Repeat the check with the same manifest when the source art changes."},
+            {"tool":"sprite_import_history","instruction":"With write permission, persist the approved sprite using its source and expected revision."},
+            {"tool":"sprite_bind","instruction":"Preview binding the sprite to an entity with dry_run true. Commit the reviewed binding with write permission."},
+            {"tool":"game_frame","arguments":{"state":true},"instruction":"Inspect the bound sprite at the intended game scale in the shared Studio map."}
         ]}),
         json!({"skill":"capture_game","title":"Inspect a live game frame and the corresponding state","steps":[
             {"tool":"session_info","arguments":{},"instruction":"Check the shared map and Studio host."},
@@ -90,28 +99,8 @@ pub(super) fn fingerprint() -> Value {
 }
 
 pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> ToolResult {
-    let a: Request = arguments(args)?;
-    if a.query.chars().count() > QUERY_CHARS {
-        return Err(failure(
-            "invalid_search",
-            "Expected at most 256 characters.",
-            "query",
-            "Search for a shorter phrase.",
-        ));
-    }
-    if let Some(expected) = a.expected_build
-        && expected != build_id()
-    {
-        let mut err = failure(
-            "docs.build_mismatch",
-            "The requested documentation belongs to another build.",
-            "expected_build",
-            "Read the advertised build from initialize and repeat the search with that value.",
-        );
-        err["expected"] = json!(build_id());
-        err["got"] = json!(expected.chars().take(128).collect::<String>());
-        return Err(err);
-    }
+    let a: Request = search_args(args)?;
+    check_manual(&a.query, a.expected_build.as_deref())?;
     let kinds = ["schema", "script", "skill", "tool"];
     if a.kind.as_deref().is_some_and(|kind| !kinds.contains(&kind)) {
         return Err(failure(
