@@ -166,6 +166,9 @@ layers = [
 if kind == "tilefilter":
     # An imported layer can be offset from the map grid, including in Studio's game view.
     layers[1]["px_offset"] = [7, 5]
+    if diamond:
+        layers.append({"name": "Pebbles", "elevation": 0.0, "chunks": {},
+                       "int_grid_size": 16, "px_offset": [3, -1]})
 doc = {"schema_version": 3, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
 if kind != "crossing":
@@ -299,6 +302,8 @@ elif kind == "tilefilter":
                                         "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
                   "engine.tile_surface_filter": {"target": "painted_map", "layer": "Decor", "tile_id": 1}}}]
     if diamond:
+        edits.append({"op": "layer.tileset.set", "layer": "Pebbles", "path": "art/tiles.png"})
+        edits.append(paint("Pebbles", 12, 10, 7))
         edits.append({"op": "entity.spawn", "position": [224.0, 196.0], "name": "Rotated",
                       "components": {"engine.aseprite_tilemap": weave, "engine.transform": {
                           "xy": [224.0, 196.0], "rotation_deg": 90.0, "scale_xy": [2.0, 1.0], "z": 0.0}}})
