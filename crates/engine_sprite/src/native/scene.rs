@@ -15,6 +15,37 @@ struct Bound {
     dirty: bool,
 }
 
+/// Return a confirmed native source, cook or clip failure after scene binding.
+/// A pending load has no diagnostic. Check for an installed animation player
+/// separately before starting a game that depends on sprite collision shapes.
+pub fn scene_binding_error(
+    world: &World,
+    res: &engine_core::Resources,
+    entity: Entity,
+) -> Option<String> {
+    let bound = world.get::<&Bound>(entity).ok()?;
+    let source = &bound.source;
+    if let engine_assets::AssetLoadState::Failed(reason) = res.get::<AssetServer>()?.state(source) {
+        return Some(reason);
+    }
+    let lib = res.get::<NativeSpriteLibrary>()?;
+    if let Some(error) = lib.error(source) {
+        return Some(error.to_owned());
+    }
+    if !lib.ready(source) || bound.applied.is_some() {
+        return None;
+    }
+    let r = &bound.reference;
+    if lib.animation(source, &r.sheet).is_none() {
+        Some(format!("{} has no sheet {:?}", r.source, r.sheet))
+    } else {
+        Some(format!(
+            "{} sheet {:?} has no clip {:?}",
+            r.source, r.sheet, r.clip
+        ))
+    }
+}
+
 pub(super) fn bind(world: &mut World, server: &mut AssetServer, lib: &mut NativeSpriteLibrary) {
     let changed: Vec<_> = world
         .query::<(Entity, &SpriteSource, Option<&Bound>)>()

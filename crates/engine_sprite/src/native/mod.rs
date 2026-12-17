@@ -7,3 +7,5 @@ mod library;
 pub use library::{NativeSource, NativeSpriteLibrary, NativeSpritePlugin};
 #[cfg(feature = "scene")]
 mod scene;
+#[cfg(feature = "scene")]
+pub use scene::scene_binding_error;

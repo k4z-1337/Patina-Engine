@@ -494,6 +494,51 @@ fn png_hitboxes_follow_frames_clip_fallback_suppression_flips_and_hot_reload() {
 }
 
 #[test]
+fn native_binding_distinguishes_unloaded_sources_from_failed_sheets_and_clips() {
+    use engine_sprite::native::scene_binding_error;
+    let dir = TempDir::new("native-load");
+    fs::write(dir.path().join("basic.aseprite"), ASE_BASIC).unwrap();
+    fs::write(dir.path().join("broken.aseprite"), b"not a sprite").unwrap();
+    let mut app = App::new(AppConfig {
+        worker_threads: Some(1),
+        ..Default::default()
+    });
+    app.add_plugin(AssetPlugin {
+        base_dir: dir.path().to_string_lossy().into(),
+    })
+    .add_plugin(SpriteAnimationPlugin);
+    let mut spawn = |source: &str, sheet: &str, clip: &str| {
+        app.world.spawn((
+            Transform::default(),
+            SpriteSource {
+                source: source.to_owned(),
+                sheet: sheet.to_owned(),
+                clip: clip.to_owned(),
+            },
+        ))
+    };
+    let valid = spawn("basic.aseprite", "merged", "default");
+    let sheet = spawn("basic.aseprite", "absent", "default");
+    let clip = spawn("basic.aseprite", "merged", "absent");
+    let broken = spawn("broken.aseprite", "merged", "default");
+    let error = |app: &App, id| scene_binding_error(&app.world, &app.resources, id);
+    for id in [valid, sheet, clip, broken] {
+        assert_eq!(error(&app, id), None);
+    }
+    for _ in 0..32 {
+        step_ticks(&mut app, 1);
+        if error(&app, broken).is_some() && app.world.get::<&AnimationPlayer>(valid).is_ok() {
+            break;
+        }
+    }
+    assert!(app.world.get::<&AnimationPlayer>(valid).is_ok());
+    assert_eq!(error(&app, valid), None);
+    assert!(error(&app, sheet).unwrap().contains("no sheet"));
+    assert!(error(&app, clip).unwrap().contains("no clip"));
+    assert!(error(&app, broken).unwrap().contains("broken.aseprite"));
+}
+
+#[test]
 fn native_aseprite_hitboxes_respect_trim_pivot_tags_and_sidecar_hot_reload() {
     let dir = TempDir::new("native");
     fs::write(dir.path().join("actor.aseprite"), ASE_TAGS).unwrap();
