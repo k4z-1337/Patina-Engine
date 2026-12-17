@@ -17,6 +17,25 @@ const W = 320, H = 180, scale = 3;
 const size = {width: W * scale, height: H * scale};
 const proof = name => resolve(output, 'crossing-' + backend + '-' + name);
 
+// Playwright also runs this function in the page. A moving camera can put a
+// texel boundary inside a 3x3 cell. Even with smoothing disabled, drawImage
+// can pick different neighbours when shrinking the screenshot. Read the
+// centre of each cell explicitly on both browser and desktop.
+export function sampleCenters({data, width, height}, {width: cols, height: rows, scale}) {
+    if (scale !== 1 && scale !== 3) throw Error(`Expected 1x atlas or 3x screenshot, got ${scale}x`);
+    if (width !== cols * scale || height !== rows * scale)
+        throw Error(`Crossing image expected ${cols * scale}x${rows * scale}, got ${width}x${height}`);
+    if (data.length !== width * height * 4)
+        throw Error(`Expected ${width * height * 4} RGBA bytes, got ${data.length}`);
+    if (scale === 1) return Array.from(data);
+    const pixels = [];
+    for (let y = 1; y < height; y += scale) for (let x = 1; x < width; x += scale) {
+        const i = 4 * (y * width + x);
+        pixels.push(data[i], data[i + 1], data[i + 2], data[i + 3]);
+    }
+    return pixels;
+}
+
 async function chromium(dir, manifest, atlasFile) {
     assert.equal(browserName(), 'chromium');
     const files = {'/assets/scene.json': 'application/json'};
@@ -24,16 +43,23 @@ async function chromium(dir, manifest, atlasFile) {
         files['/assets/' + name] = name.endsWith('.png') ? 'image/png' : 'application/octet-stream';
     const game = await openGame('authored_scene', [W, H], dir, backend, page => page.setViewportSize(size), files);
     const {page, browser, canvas, selected, logs, errors} = game;
-    const decode = async (png, width, height) => {
-        const bytes = await page.evaluate(async ({b64, width, height}) => {
+    const decode = async (png, width, height, scale = 1) => {
+        const rgba = await page.evaluateHandle(async b64 => {
             const image = await createImageBitmap(await (await fetch('data:image/png;base64,' + b64)).blob());
-            const ctx = new OffscreenCanvas(width, height).getContext('2d');
-            ctx.imageSmoothingEnabled = false;
-            ctx.drawImage(image, 0, 0, width, height);
-            image.close();
-            return Array.from(ctx.getImageData(0, 0, width, height).data);
-        }, {b64: png.toString('base64'), width, height});
-        return Buffer.from(bytes);
+            try {
+                const {width, height} = image;
+                const ctx = new OffscreenCanvas(width, height).getContext('2d');
+                ctx.drawImage(image, 0, 0);
+                return ctx.getImageData(0, 0, width, height);
+            } finally {
+                image.close();
+            }
+        }, png.toString('base64'));
+        try {
+            return Buffer.from(await rgba.evaluate(sampleCenters, {width, height, scale}));
+        } finally {
+            await rgba.dispose();
+        }
     };
     try {
         assert.equal(selected.backend, backend === 'webgpu' ? 'BrowserWebGpu' : 'Gl');
@@ -48,7 +74,7 @@ async function chromium(dir, manifest, atlasFile) {
             async frame() {
                 const png = await page.screenshot({clip});
                 assert.deepEqual(errors, [], logs.slice(-10).join('\n'));
-                return {pixels: await decode(png, W, H), png};
+                return {pixels: await decode(png, W, H, scale), png};
             },
             right: down => page.keyboard[down ? 'down' : 'up']('ArrowRight'),
             save: (frame, path) => writeFile(path, frame.png),
@@ -85,12 +111,7 @@ async function vulkan(atlasFile) {
             selected, adapter: selected.adapter, atlas, close,
             async frame() {
                 const raw = Buffer.from((await next('frame')).frame, 'base64');
-                assert.equal(raw.length, size.width * size.height * 4);
-                const pixels = Buffer.alloc(W * H * 4);
-                for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-                    const i = ((y * scale + 1) * size.width + x * scale + 1) * 4;
-                    raw.copy(pixels, (y * W + x) * 4, i, i + 4);
-                }
+                const pixels = Buffer.from(sampleCenters({...size, data: raw}, {width: W, height: H, scale}));
                 return {pixels, raw};
             },
             right: async down => assert.ok((await next(down ? 'down' : 'up')).ok),
@@ -236,7 +257,7 @@ export function fireflies(initial, idle) {
 
 // Match the creek and bridge in the lower strip against their presented positions
 // at spawn. A horizontal shift with no vertical drift proves camera follow.
-function camera(frame, initial) {
+export function camera(frame, initial) {
     let best = {dx: -1, score: 0};
     for (let dx = 0; dx <= 120; dx++) {
         let hit = 0, count = 0;
