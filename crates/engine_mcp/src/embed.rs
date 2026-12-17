@@ -81,10 +81,42 @@ pub const GAME_FRAME_SIZE: [u32; 2] = [640, 360];
 /// The PNG before base64 encoding. Even uncompressed RGBA fits with room for PNG framing.
 pub const MAX_GAME_FRAME_PNG_BYTES: u64 = 1024 * 1024;
 
+/// Total serialized metadata, before MCP mirrors it as text.
+pub const MAX_GAME_FRAME_METADATA_BYTES: u64 = 64 * 1024;
+/// The journey host may place at most four ordered samples in a single PNG.
+pub const MAX_GAME_FRAME_SAMPLES: u32 = 4;
+
+/// A view inside the presented 640 × 360 game image, in top-left pixel coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameFrameRequest {
+    pub crop: [u32; 4],
+    pub state: bool,
+    pub entity: Option<u64>,
+}
+
+impl Default for GameFrameRequest {
+    fn default() -> Self {
+        let [width, height] = GAME_FRAME_SIZE;
+        Self {
+            crop: [0, 0, width, height],
+            state: false,
+            entity: None,
+        }
+    }
+}
+
+/// One PNG and, when requested, one state record per sample from the same read.
+#[derive(Debug)]
+pub struct GameFrame {
+    pub size: [u32; 2],
+    pub png: Vec<u8>,
+    pub frames: Vec<Value>,
+}
+
 /// A session without a renderer must never substitute a schematic for the game frame.
 pub fn game_frame_unavailable(got: &str) -> Value {
     json!({
-        "code":"game_frame_unavailable", "path":"game_frame",
+        "code":"game_frame_unavailable", "path":"game_frame", "mutated":false,
         "message":"The session cannot render Studio's game frame.",
         "expected":"a Studio-hosted session with a renderer", "got":got,
         "hint":"Attach to a map shared by Studio, or use debug_session capture with execute permission for a CPU schematic."
@@ -217,6 +249,21 @@ pub trait Lender: LentFiles {
     /// The host supplies its backend and adapter through [`EmbeddedHost::set_host_gpu`].
     fn game_frame(&mut self) -> Result<Vec<u8>, Value> {
         Err(game_frame_unavailable("host without game frame capture"))
+    }
+
+    /// Capture image and state under the same map lend. Existing image-only
+    /// hosts retain the empty request and explicitly decline richer evidence.
+    fn observe_game_frame(&mut self, request: GameFrameRequest) -> Result<GameFrame, Value> {
+        if request != GameFrameRequest::default() {
+            return Err(game_frame_unavailable(
+                "host without cropped or paired game frames",
+            ));
+        }
+        Ok(GameFrame {
+            size: GAME_FRAME_SIZE,
+            png: self.game_frame()?,
+            frames: Vec::new(),
+        })
     }
 
     /// Unapplied animators across the program's open maps. Only requested for
