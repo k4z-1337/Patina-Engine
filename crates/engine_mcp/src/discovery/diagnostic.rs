@@ -106,6 +106,42 @@ fn repair(name: &str, code: &str, path: &str, edit: &Value, cold: bool) -> Value
     }
 }
 
+/// JSON-RPC retains its standard invalid-params error. This data offers the
+/// same recovery path to a caller that guessed an unavailable specialist and
+/// to a batch that misspelled one. Only suggest names visible to this client.
+pub(crate) fn unknown_tool(host: &Host, name: &Value) -> Value {
+    let grants = super::permissions(host);
+    let alternatives = host
+        .tools()
+        .iter()
+        .filter(|t| host.is_cold() || super::WORKFLOW.contains(&t.name))
+        .filter(|t| super::listed(t, grants).is_some())
+        .map(|t| t.name)
+        .collect::<Vec<_>>();
+    let repair = if host.is_cold() {
+        read("docs_search", json!({"query":""}))
+    } else {
+        read("tool_search", json!({}))
+    };
+    json!({"code":"unknown_tool","message":"Unknown tool name","path":"name","offender":"name",
+        "expected":"a registered tool name in the current workspace","got":short(name),"alternatives":alternatives,
+        "hint":"List the available tools and look up specialists before calling them.","repair":repair,"mutated":false})
+}
+
+pub(crate) fn argument_shape(host: &Host, name: &str, value: &Value) -> Value {
+    let repair = repair(
+        name,
+        "invalid_arguments",
+        "arguments",
+        &Value::Null,
+        host.is_cold(),
+    );
+    json!({"code":"invalid_arguments","path":"arguments","offender":"arguments",
+        "message":"Tool arguments must be an object","expected":{"type":"object"},"got":short(value),
+        "alternatives":[{"type":"object"}],"repair":repair,"mutated":false,
+        "hint":"Use the published input schema and pass a JSON object."})
+}
+
 pub(crate) fn tool_error(
     host: &Host,
     name: &str,

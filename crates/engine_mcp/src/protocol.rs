@@ -136,7 +136,9 @@ impl Server {
                     .find(|t| Some(t.name) == params["name"].as_str())
                     .map(|tool| (tool.name, tool.access))
                 else {
-                    return Some(error(id, -32602, "Unknown tool name"));
+                    let mut refusal = error(id, -32602, "Unknown tool name");
+                    refusal["error"]["data"] = discovery::unknown_tool(session, &params["name"]);
+                    return Some(refusal);
                 };
                 if matches!(name, "tool_search" | "docs_search") && !discovery::bounded_id(id) {
                     return Some(error(&Value::Null, -32600, discovery::ID_ERROR));
@@ -146,7 +148,9 @@ impl Server {
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 if !args.is_object() {
-                    return Some(error(id, -32602, "Tool arguments must be an object"));
+                    let mut refusal = error(id, -32602, "Tool arguments must be an object");
+                    refusal["error"]["data"] = discovery::argument_shape(session, name, &args);
+                    return Some(refusal);
                 }
                 // Reject a queued call before any tool dispatch, including host-level
                 // commands and retries that could otherwise return a cached answer.
