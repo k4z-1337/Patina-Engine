@@ -319,6 +319,7 @@ impl Session {
             }
             self.retries.clear();
             self.playtest.clear();
+            self.play_cost = None;
             self.ai.clear();
             self.debugger = Default::default();
             self.play_pair = Default::default();

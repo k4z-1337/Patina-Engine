@@ -395,6 +395,7 @@ struct Retry {
     args: Value,
     result: Value,
 }
+mod cost;
 mod document;
 mod events;
 mod game_frame;
@@ -427,6 +428,7 @@ pub struct Session {
     /// The calling client's grant, within the session's own (see `Host::set_grant`).
     grant: crate::Permissions,
     playtest: crate::playtest::Captures,
+    play_cost: Option<Value>,
     ai: crate::ai::Captures,
     debugger: crate::debugger::DebuggerState,
     play_pair: engine_scene::net::pair::PlayPair,
@@ -684,6 +686,7 @@ impl Session {
                 execute: true,
             },
             playtest: Default::default(),
+            play_cost: None,
             ai: Default::default(),
             debugger: Default::default(),
             play_pair: Default::default(),
@@ -1591,18 +1594,22 @@ impl Session {
             "transaction_apply" => self.transaction(args),
             "playtest_bot_run" => {
                 let unsaved = args.get("scenario").is_none() && self.play_inputs_pending();
-                let result = self.playtest.run(
-                    args,
-                    crate::playtest::Context {
-                        root: &self.root,
-                        scene: &self.relative,
-                        doc: &self.doc,
-                        registry: &self.registry,
-                        prefabs: &self.prefabs,
-                        history: &self.history,
-                        unsaved,
-                    },
-                );
+                let profile = args["profile"] == true;
+                let result = self
+                    .playtest
+                    .run(
+                        args,
+                        crate::playtest::Context {
+                            root: &self.root,
+                            scene: &self.relative,
+                            doc: &self.doc,
+                            registry: &self.registry,
+                            prefabs: &self.prefabs,
+                            history: &self.history,
+                            unsaved,
+                        },
+                    )
+                    .and_then(|report| self.record_play_cost(report, profile));
                 let label = match &result {
                     Ok(report) => format!(
                         "{} run {}",
