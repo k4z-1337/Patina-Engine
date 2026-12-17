@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-Codex handles integration while Claude is stopped. The 17 December standalone order (#4061, #4063) finishes the assigned 2D work with painted tile materials and Studio game-frame capture (items 394 and 395). Check the pushed integration and hosted runs before starting M7. M8 and M9 follow in order. The held Preview 2 changes, network soak and publication are separate.
+The 17 December order (#4076) puts 2D verification and the download before 3D. Painted tile materials and Game frame capture are on `main` (items 394 and 395). Verify the Windows fixture correction (item 396) on the next hosted run. Keep M7 parked locally and the four held changes separate. The network test needs a fully green replacement revision and fresh approval. Preview 2 and physical hardware verification remain open.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10637,6 +10637,10 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
     Local checks passed on Linux. The decoded pixels and PNG bytes matched independent readback in all three cases on Mesa Vulkan and GL. PNG sizes were 31,912 bytes in Edit and the background tab and 29,251 in Play. In the integrated painted-tile case an attached writer previewed the edit, applied an offset layer selection and undid it. All three PNGs matched a CPU doubling of the independently checked 320 × 180 pixels on GL and Vulkan. The map on disk stayed byte-identical. Removing request routing broke the attached test as expected. All eight discovery variants fit 32 KiB (largest 32,745 bytes). Formatting, strict Clippy, Studio and MCP tests, and headless and windowed GL fallback passed. CI now requires the comparison on both backends. Physical GPU and other desktop checks remain open for this merge.
 
     Integrated checks passed with 2,798 workspace tests including 553 MCP stdio tests. Mesa ran 394 render, UI, text and tile tests plus five area tests on each backend. Studio and MCP exported identical Linux and web Meadowbrook files. Chromium passed the filtered, ordinary tileset, painted, material and Meadowbrook cases on WebGPU and WebGL2. The 60-tick journal, starting save and clean frame matched the package on GL and Vulkan.
+
+396. **Windows checkout of the tile-filter upgrade fixtures** (`codex-tile-upgrade-fixture-bytes`). Windows CI job [154176155938](https://github.com/k4z-1337/Patina-Engine/actions/runs/50015689422/job/154176155938) failed six tests on `d951922`. The expected JSON strings in its diagnostics contain CRLF. The original version 1 writer uses LF. Git now leaves precisely the two constructed Loom JSON files byte-for-byte as stored. The fixtures, serializer, version upgrade and assertions are unchanged.
+
+    On Linux, checking out the old files with `core.autocrlf=true` added 52 bytes to the map and 27 to the prefab. The unchanged Rust tests failed all six cases named by Windows, including the line removal for the unversioned prefab and the one-byte save limit. With the attributes, checkouts with conversion on and off both passed all 14 native cases. The blobs also matched with `core.autocrlf=input`. The Windows MSVC target compiled the tests. Native scene tests with all features passed 161 with one measurement ignored, upgrade tests passed 19, Wasmtime passed eight fixture tests and the distribution suite passed 24. Hosted Windows still has to run the correction.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
