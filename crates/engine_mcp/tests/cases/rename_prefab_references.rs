@@ -23,7 +23,7 @@ pub(super) const HELD: &str = "prefabs/held_kit.prefab.json";
 /// A prefab using `GUIDE`, with a key this Patina does not know, written as Patina writes it.
 pub(super) fn kit(id: &str) -> String {
     let v = json!({
-        "schema_version": 1, "prefab_id": id, "display_name": "Guide Kit",
+        "schema_version": engine_scene::SCENE_SCHEMA_VERSION, "prefab_id": id, "display_name": "Guide Kit",
         "category": "Characters", "thumbnail": null,
         "components": {
             "engine.name": {"value": "Kit"},
@@ -343,7 +343,7 @@ fn a_prefab_that_mentions_the_script_but_cannot_be_parsed_refuses_the_rename() {
 fn a_prefab_from_a_newer_patina_is_never_rewritten() {
     let ((_a, ra), (_b, rb)) = (with_prefabs(), with_prefabs());
     write_kit(&ra, &rb, |t| {
-        t.replacen("\"schema_version\": 1", "\"schema_version\": 99", 1)
+        t.replacen("\"schema_version\": 2", "\"schema_version\": 99", 1)
     });
     refused_alike(&ra, &rb, file_ops::PREFAB_UNPARSEABLE);
 }

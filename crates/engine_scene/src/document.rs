@@ -15,9 +15,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::registry::{ComponentRegistry, SceneSdkError};
+use crate::upgrade::{TILE_FILTER, add_tile_target};
+
+mod save;
 
 /// Current `*.scene.json` and `*.prefab.json` schema version.
-pub const SCENE_SCHEMA_VERSION: u32 = 1;
+pub const SCENE_SCHEMA_VERSION: u32 = 2;
 
 /// Fixed tile width/height of one sparse `TileLayerDoc` chunk (`16×16` tiles).
 pub const TILE_CHUNK_SIDE: i32 = 16;
@@ -30,7 +33,7 @@ pub struct SceneEntityId(pub u64);
 /// Reusable entity template (`*.prefab.json`) storing default component maps (`S3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrefabDocument {
-    /// Schema version (`1`).
+    /// Schema version (see [`SCENE_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Stable prefab slug (e.g. `"npc.villager"`).
     pub prefab_id: String,
@@ -67,8 +70,8 @@ impl PrefabDocument {
         }
     }
 
-    /// The text every prefab save writes: Studio's prefab save and its recovery file. Known
-    /// fields come first in their declared order, then the kept keys (`extra`).
+    /// A complete current snapshot. Known fields come first in their declared order, then the
+    /// kept keys (`extra`). Use [`Self::to_json_for_save`] to replace an older prefab.
     pub fn to_json_pretty(&self) -> Result<String, SceneSdkError> {
         Ok(serde_json::to_string_pretty(self)?)
     }
@@ -82,24 +85,17 @@ impl PrefabDocument {
                 max_supported: SCENE_SCHEMA_VERSION,
             });
         }
-        prefab.schema_version = SCENE_SCHEMA_VERSION;
+        if prefab.schema_version < 2 {
+            add_tile_target(prefab.components.get_mut(TILE_FILTER), "The prefab")?;
+            prefab.schema_version = 2;
+        }
         Ok(prefab)
     }
 
     /// Atomically writes an authored prefab to disk.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_to_path(&self, path: &Path) -> Result<(), SceneSdkError> {
-        self.save_with_text(path).map(drop)
-    }
-
-    /// Return the exact bytes we wrote so an open draft can check its next
-    /// save without a second serialization or a racy read after replacement.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn save_with_text(&self, path: &Path) -> Result<String, SceneSdkError> {
-        let text = self.to_json_pretty()?;
-        write_replacement(path, |file| file.write_all(text.as_bytes()))
-            .map_err(|err| SceneSdkError::Io(err.to_string()))?;
-        Ok(text)
+        write_document_text(path, &self.save_text_at(path)?)
     }
 
     /// Adds or replaces a default component JSON object on this prefab.
@@ -251,8 +247,7 @@ impl TileLayerDoc {
 
     /// Reads the `0`-based atlas tile index on visual (`Tiles` / `AutoLayer`) layers where non-empty cells store `t + 1`.
     pub fn get_atlas_tile(&self, coord: IVec2) -> Option<u32> {
-        let raw = self.get_tile(coord);
-        (raw > 0).then_some((raw - 1) as u32)
+        u32::try_from(self.get_tile(coord)).ok()?.checked_sub(1)
     }
 
     /// Computes the inclusive `(min_tile, max_tile)` bounding box across all non-zero painted cells.
@@ -442,7 +437,7 @@ fn merge_json_objects(target: &mut Value, patch: &Value) {
 /// Versioned scene document (`*.scene.json`) shared identically by the E1 editor and runtime game (`S2`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SceneDocument {
-    /// Schema version (`1`).
+    /// Schema version (see [`SCENE_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Human-readable scene title.
     pub name: String,
@@ -633,6 +628,12 @@ impl SceneDocument {
 
     /// Parses and migrates a `SceneDocument` from JSON text.
     pub fn from_json(json_str: &str) -> Result<Self, SceneSdkError> {
+        Self::read_versioned(json_str).map(|(_, doc)| doc)
+    }
+
+    /// Keep the source version for a disk baseline. A project upgrade in another host
+    /// changes a file even if both copies resolve to identical components.
+    fn read_versioned(json_str: &str) -> Result<(u32, Self), SceneSdkError> {
         let mut raw: Value = serde_json::from_str(json_str)?;
         // A version beyond `u32` is from no Patina this build knows: unsupported, never wrapped
         // into a small one.
@@ -646,21 +647,25 @@ impl SceneDocument {
                 max_supported: SCENE_SCHEMA_VERSION,
             });
         }
-        // The registered map step from version 0 (`upgrade::SceneFormat`) only changes the
-        // version, so opening a version 0 map without upgrading the file reads it the same way.
-        if version == 0
-            && let Some(obj) = raw.as_object_mut()
-        {
-            obj.insert("schema_version".into(), Value::from(1u32));
+        // The upgrade registry treats an absent version as 1. Keep invalid fields for the
+        // typed reader to reject rather than substituting a version for them.
+        if let Some(obj) = raw.as_object_mut() {
+            obj.entry("schema_version").or_insert(Value::from(1u32));
         }
-        let doc: Self = serde_json::from_value(raw)?;
+        let mut doc: Self = serde_json::from_value(raw)?;
+        // Version 0 had the same layout as 1. Bring both forward in memory only.
+        if doc.schema_version < 2 {
+            for record in doc.entities.values_mut() {
+                add_tile_target(
+                    record.components.get_mut(TILE_FILTER),
+                    format_args!("Entity {}", record.id.0),
+                )?;
+            }
+            doc.schema_version = 2;
+        }
         #[cfg(feature = "terrain")]
-        let doc = {
-            let mut d = doc;
-            crate::terrain::rebuild_displays(&mut d)?;
-            d
-        };
-        Ok(doc)
+        crate::terrain::rebuild_displays(&mut doc)?;
+        Ok((version, doc))
     }
 
     /// Writes `*.scene.json` to disk and clears any stale `.autosave` recovery sibling (desktop).
@@ -674,16 +679,14 @@ impl SceneDocument {
     /// Writes this scene atomically, preserving a separate recovery revision at its sidecar path.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_snapshot_to(&self, path: &Path) -> Result<(), SceneSdkError> {
-        let text = self.to_json_pretty()?;
-        write_replacement(path, |file| file.write_all(text.as_bytes()))
-            .map_err(|e| SceneSdkError::Io(e.to_string()))
+        write_document_text(path, &self.save_text_at(path)?)
     }
 
     /// Writes a crash-recovery sidecar `<scene>.autosave.json` without touching the saved file (desktop).
     #[cfg(not(target_family = "wasm"))]
     pub fn write_autosave(&self, target_scene_path: &Path) -> Result<PathBuf, SceneSdkError> {
         let autosave = autosave_path_for(target_scene_path);
-        self.write_snapshot_to(&autosave)?;
+        write_document_text(&autosave, &self.to_json_pretty()?)?;
         Ok(autosave)
     }
 
@@ -734,26 +737,23 @@ impl SceneDocument {
     }
 }
 
-/// Flush a complete sibling file before replacing a saved scene or its recovery copy.
+/// Write the exact text the save preflight produced. Drafts retain its digest.
 #[cfg(not(target_family = "wasm"))]
-pub fn write_replacement(
-    path: &Path,
-    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
-) -> io::Result<()> {
-    use std::fs::{self, OpenOptions};
-    use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) fn write_document_text(path: &Path, text: &str) -> Result<(), SceneSdkError> {
+    write_replacement(path, |file| file.write_all(text.as_bytes()))
+        .map_err(|e| SceneSdkError::Io(e.to_string()))
+}
 
-    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+/// Resolve the destination the save actually reaches, including through folders it creates.
+#[cfg(not(target_family = "wasm"))]
+fn replacement_destination(path: &Path) -> io::Result<PathBuf> {
+    use std::fs;
     // Where nothing is found at `path`, make the folders it names before looking for a link
     // there, so a link is found through folders the save makes
     // (`newdir/../scenes/linked.scene.json`) as through folders that exist. These are the
     // folders a save there made anyway; any other failure to look is returned below, as before.
     if fs::symlink_metadata(path).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-        fs::create_dir_all(
-            path.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new(".")),
-        )?;
+        fs::create_dir_all(replacement_parent(path))?;
     }
     // Preserve the scene link, including a link to a new scene that has yet to be written.
     let mut destination = path.to_owned();
@@ -770,11 +770,30 @@ pub fn write_replacement(
             Err(err) => return Err(err),
         }
     }
-    let parent = destination
+    fs::create_dir_all(replacement_parent(&destination))?;
+    Ok(destination)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn replacement_parent(destination: &Path) -> &Path {
+    destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+        .unwrap_or(Path::new("."))
+}
+
+/// Flush a complete sibling file before replacing a saved scene or its recovery copy.
+#[cfg(not(target_family = "wasm"))]
+pub fn write_replacement(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+    let destination = replacement_destination(path)?;
+    let parent = replacement_parent(&destination);
     let old_permissions = match OpenOptions::new().write(true).open(&destination) {
         Ok(file) => Some(file.metadata()?.permissions()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -1035,8 +1054,11 @@ impl KnownMapFiles {
     fn digest(bytes: &[u8]) -> String {
         let canonical = std::str::from_utf8(bytes)
             .ok()
-            .and_then(|text| SceneDocument::from_json(text).ok())
-            .and_then(|doc| doc.to_json_pretty().ok());
+            .and_then(|text| SceneDocument::read_versioned(text).ok())
+            .and_then(|(version, mut doc)| {
+                doc.schema_version = version;
+                doc.to_json_pretty().ok()
+            });
         match canonical {
             Some(text) => engine_core::digest::sha256_hex(text.as_bytes()),
             None => format!("bytes:{}", engine_core::digest::sha256_hex(bytes)),
@@ -1061,25 +1083,32 @@ impl KnownMapFiles {
     /// [`SceneSdkError::Io`] saying nothing was written because the map [`MAP_CHANGED_ON_DISK`];
     /// or that the file could not be read to check it.
     pub fn check(&self, path: &Path) -> Result<(), SceneSdkError> {
+        self.checked_original(path)
+            .map(drop)
+            .map_err(SceneSdkError::Io)
+    }
+
+    /// Reuse the bytes already read for a known map when preserving its version on save.
+    fn checked_original(&self, path: &Path) -> Result<Option<Vec<u8>>, String> {
         let Some(known) = Self::key(path).and_then(|key| self.digests.get(&key)) else {
-            return Ok(());
+            return Ok(None);
         };
         let now = match std::fs::read(path) {
             Ok(now) => now,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
-                return Err(SceneSdkError::Io(format!(
+                return Err(format!(
                     "nothing was written: the map could not be read to check it is unchanged: {e}"
-                )));
+                ));
             }
         };
         if Self::digest(&now) == *known {
-            return Ok(());
+            return Ok(Some(now));
         }
-        Err(SceneSdkError::Io(format!(
+        Err(format!(
             "nothing was written: the map on disk {MAP_CHANGED_ON_DISK}; another program or an \
              agent saved it."
-        )))
+        ))
     }
 
     /// Saves `doc` as map `path` as [`SceneDocument::save_to_path`] does (writing it and
@@ -1091,19 +1120,19 @@ impl KnownMapFiles {
     /// # Errors
     /// [`Self::check`]'s refusal, with the map not written; or the write's failure.
     pub fn save(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
-        if let Err(SceneSdkError::Io(refused)) = self.check(path) {
+        let original = self.checked_original(path).map_err(|refused| {
             let kept = match doc.write_autosave(path) {
                 Ok(_) => "Your edits are kept unsaved and in its recovery copy.".to_owned(),
                 Err(e) => format!(
                     "Your edits are kept unsaved, but its recovery copy could not be written: {e}."
                 ),
             };
-            return Err(SceneSdkError::Io(format!(
+            SceneSdkError::Io(format!(
                 "{refused} {kept} Save Scene As to keep them in another file, or reopen the map \
                  to load the newer one."
-            )));
-        }
-        self.write_checked(doc, path)?;
+            ))
+        })?;
+        self.write_checked(doc, path, original)?;
         clear_map_recovery(path);
         Ok(())
     }
@@ -1114,21 +1143,30 @@ impl KnownMapFiles {
     /// # Errors
     /// [`Self::check`]'s refusal, with nothing written; or the write's failure.
     pub fn write(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
-        if let Err(SceneSdkError::Io(refused)) = self.check(path) {
-            return Err(SceneSdkError::Io(format!(
+        let original = self.checked_original(path).map_err(|refused| {
+            SceneSdkError::Io(format!(
                 "{refused} Your edits are kept unsaved, and the recovery copy is left as it was. \
                  Save Scene As to keep them in another file, or reopen the map to load the newer \
                  one."
-            )));
-        }
-        self.write_checked(doc, path)
+            ))
+        })?;
+        self.write_checked(doc, path, original)
     }
 
-    fn write_checked(&mut self, doc: &SceneDocument, path: &Path) -> Result<(), SceneSdkError> {
+    fn write_checked(
+        &mut self,
+        doc: &SceneDocument,
+        path: &Path,
+        original: Option<Vec<u8>>,
+    ) -> Result<(), SceneSdkError> {
+        let text = match original {
+            Some(bytes) => doc.to_json_for_save(
+                std::str::from_utf8(&bytes).map_err(|e| SceneSdkError::Io(e.to_string()))?,
+            )?,
+            None => doc.save_text_at(path)?,
+        };
         self.check(path)?;
-        let text = doc.to_json_pretty()?;
-        write_replacement(path, |file| file.write_all(text.as_bytes()))
-            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        write_document_text(path, &text)?;
         self.remember(path, text.as_bytes());
         Ok(())
     }

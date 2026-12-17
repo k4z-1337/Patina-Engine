@@ -8,8 +8,8 @@
 //! Everything else stays reported: a path whose `/` form is still refused (a drive letter, `..`)
 //! and a path an entity inherits from its prefab, which the prefab file has to change.
 //!
-//! Maps keep their version: this is not a format change, and an older Patina still opens a map
-//! this fix rewrote.
+//! The command leaves the map version alone. Project upgrade handles version changes
+//! separately and reports these paths for review.
 
 use std::any::Any;
 

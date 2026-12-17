@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 pub mod project;
 
 pub use engine_material::{
-    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, UniformDef,
+    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, TileFilterTarget,
+    TileSurfaceFilter, UniformDef,
 };
 pub const COMPONENT: &str = "engine.material2d";
 pub fn material_path(s: &str) -> bool {
@@ -88,19 +89,28 @@ pub fn descriptor() -> ComponentDescriptor {
     }
 }
 
-pub const TILE_FILTER: &str = "engine.tile_surface_filter";
+pub const TILE_FILTER: &str = crate::upgrade::TILE_FILTER;
 pub fn tile_filter_descriptor() -> ComponentDescriptor {
-    use engine_material::TileSurfaceFilter;
     ComponentDescriptor {
         stable_id: TILE_FILTER,
         display_name: "Surface material tile selection",
         category: "Rendering",
         fields: &[
             FieldSpec {
+                name: "target",
+                label: "Target",
+                category: "Rendering",
+                tooltip: "Choose entity for this entity's Aseprite tilemap or painted_map for a layer with its own tileset image. Only one painted map filter is allowed per scene.",
+                step: None,
+                hidden: false,
+                default_value: || json!(TileFilterTarget::default()),
+                kind: FieldKind::Enum(&["entity", "painted_map"]),
+            },
+            FieldSpec {
                 name: "layer",
                 label: "Tile layer",
                 category: "Rendering",
-                tooltip: "Layer of the Aseprite tilemap on this entity, or empty for all its layers. The filter applies only to an Aseprite tilemap on the same entity; export refuses it elsewhere.",
+                tooltip: "For a painted map, name a layer with its own tileset image. Starter art is unsupported. For an Aseprite tilemap, leave empty to select all its layers.",
                 step: None,
                 hidden: false,
                 default_value: || json!(""),
@@ -110,7 +120,7 @@ pub fn tile_filter_descriptor() -> ComponentDescriptor {
                 name: "tile_id",
                 label: "Tile ID",
                 category: "Rendering",
-                tooltip: "Tile ID in that Aseprite tilemap's tileset to shade. -1 selects every tile.",
+                tooltip: "For a painted map, use the zero-based image cell (painted value minus one). For Aseprite, use the tile ID in its tileset. -1 selects every tile.",
                 step: None,
                 hidden: false,
                 default_value: || json!(-1),

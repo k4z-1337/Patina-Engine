@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "comment_id": "DBG-20261217-1GMKDP",
-  "created_at_utc": "2026-12-17T03:50:57Z",
+  "comment_id": "DBG-20261217-P8DCZ3",
+  "created_at_utc": "2026-12-17T08:21:36Z",
   "session_id": "starter",
   "local_resolution_only": true,
   "build": {
@@ -67,7 +67,7 @@
   "category": "visual",
   "note": "Meadowbrook after walking and speaking to its guide.",
   "describer": null,
-  "save_latency_ms": 10.782773,
+  "save_latency_ms": 9.278079,
   "artifacts": [
     {
       "filename": "frame_clean.png",
@@ -76,8 +76,8 @@
     },
     {
       "filename": "frame_annotated.png",
-      "bytes": 32696,
-      "sha256": "658b5de7671839197d63f6293c521212ba97c24511b59195d2a0341e54b1b3d6"
+      "bytes": 32785,
+      "sha256": "16f8f5cb405e157b45023063096ee4d7166cbc5bba0a881e8dc925d48bfe247c"
     },
     {
       "filename": "session_journal.jsonl",
@@ -87,7 +87,7 @@
     {
       "filename": "starting_save_redacted.json",
       "bytes": 92,
-      "sha256": "fad925799cdebe1a0aa9d6b863cfd6514a2588c54d2faabd3f7cc3889e5f9059"
+      "sha256": "89f96696bc3b946e8027c2b51c7fe4cab905af4960145e4b4c4a6a5a7b4d78fe"
     }
   ]
 }

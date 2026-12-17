@@ -9,8 +9,8 @@ pub use assets::MaterialPlugin;
 use engine_assets::ImageAsset;
 use engine_core::Color;
 pub use engine_material::{
-    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, TileSurfaceFilter,
-    UniformDef,
+    Blend, MaterialDef, MaterialInstance2d, Parameter, Stage, TextureDef, TileFilterTarget,
+    TileSurfaceFilter, UniformDef,
 };
 pub(crate) use gpu::{PipelineUpdates, SurfacePrograms};
 pub(crate) use shade::surface_layout;

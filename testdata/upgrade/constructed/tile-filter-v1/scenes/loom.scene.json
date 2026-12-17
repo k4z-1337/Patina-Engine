@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "name": "Loom",
+  "tile_size": 16,
+  "next_entity_id": 4,
+  "tile_layers": [
+    {
+      "name": "Ground",
+      "elevation": 0.0,
+      "chunks": {},
+      "x_loom": true
+    }
+  ],
+  "entities": {
+    "1": {
+      "id": 1,
+      "prefab": null,
+      "components": {
+        "engine.aseprite_tilemap": {
+          "frame": 0,
+          "include_hidden": false,
+          "source": "art/tilemap.aseprite"
+        },
+        "engine.material2d": {
+          "material": "materials/ink.material.json",
+          "overrides": {}
+        },
+        "engine.tile_surface_filter": {
+          "layer": "",
+          "tile_id": 3
+        }
+      },
+      "x_loom": "standalone"
+    },
+    "2": {
+      "id": 2,
+      "prefab": "prop.loom",
+      "components": {
+        "engine.tile_surface_filter": {
+          "tile_id": 0
+        }
+      }
+    },
+    "3": {
+      "id": 3,
+      "prefab": "prop.loom",
+      "components": {}
+    }
+  },
+  "x_loom": {
+    "revision": 4294967297
+  }
+}

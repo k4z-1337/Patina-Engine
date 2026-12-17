@@ -1,9 +1,8 @@
-//! A tile surface filter selects tiles of the Aseprite tilemap on its own entity, which is how
-//! the exported game binds it. On an entity without one the game would draw nothing with it, so
-//! export refuses it and validation says so in the same words, in Studio and over MCP, naming
-//! the entity. On an Aseprite tilemap it validates and exports as before.
+//! Both tile surface targets use the same validation, export and reflected edits in each host.
 use super::export_transforms::{export, studio_export_in_folder};
 use super::meadowbrook::{meadowbrook_copy, open};
+use super::tileset_export::{bind_and_paint, write_tileset};
+use engine_scene::material::TILE_FILTER;
 use engine_scene::preview::TILE_FILTER_UNBOUND;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
@@ -35,7 +34,7 @@ fn dyed(extra: &[(&str, Value)]) -> Value {
     let mut components = json!({
         "engine.material2d": {"material": "materials/ink.material.json",
             "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
-        "engine.tile_surface_filter": {"layer": "", "tile_id": -1},
+        "engine.tile_surface_filter": {"target": "entity", "layer": "", "tile_id": -1},
     });
     for (name, value) in extra {
         components[*name] = value.clone();
@@ -92,7 +91,7 @@ fn a_tile_filter_without_an_aseprite_tilemap_is_refused_in_both_hosts() {
     assert_eq!(
         message,
         format!(
-            "Scene entity {entity} has a tile surface filter, which applies only to an Aseprite tilemap on the same entity; it is not bound to the painted map yet. Add an Aseprite tilemap to this entity, or remove its tile surface filter."
+            "Scene entity {entity} targets its own tilemap but has no Aseprite tilemap. Add an Aseprite tilemap, target a painted layer with its own tileset, or remove the filter."
         )
     );
     // Export refuses it in the same words, planned or not, and writes nothing.
@@ -149,4 +148,168 @@ fn a_tile_filter_on_its_own_aseprite_tilemap_validates_and_exports() {
     assert_eq!(studio_unbound(root), Vec::<Value>::new());
     let studio = studio_export_in_folder(root).unwrap();
     assert_eq!(studio["directory"], receipt["directory"], "{studio}");
+}
+
+fn painted(layer: &str, cell: i32) -> Value {
+    let mut components = dyed(&[]);
+    components[TILE_FILTER] = json!({"target": "painted_map", "layer":layer, "tile_id":cell});
+    json!({"op":"entity.spawn","name":"Dye","position":[64.0,64.0],"components":components})
+}
+
+#[test]
+fn painted_target_is_reflected_validated_and_undoable_as_one_transaction() {
+    let project = meadowbrook_copy();
+    let root = project.path();
+    write_assets(root);
+    write_tileset(root);
+    let mut c = open(root, true);
+    let fields = c.call("schema_describe", json!({"component":TILE_FILTER}), true);
+    let field = |name: &str| {
+        fields["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == name)
+            .unwrap()
+    };
+    assert_eq!(field("target")["default"], "entity");
+    assert_eq!(
+        field("target")["schema"]["enum"],
+        json!(["entity", "painted_map"])
+    );
+    assert_eq!(field("tile_id")["schema"]["minimum"], -1);
+    for query in ["painted map", "painted_map"] {
+        let docs = c.call("docs_search", json!({"query":query}), true);
+        assert!(
+            docs["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["component"] == TILE_FILTER && hit["field"] == "target"),
+            "{docs}"
+        );
+    }
+    let revision = bind_and_paint(&mut c, vec![]);
+    let edit = |dry_run: bool, target: &str| {
+        json!({
+            "expected_revision":revision, "label":"Select Decor", "dry_run":dry_run,
+            "edits":[
+                {"op":"component.set","entity":"2","component":"engine.material2d","field":"material","value":"materials/ink.material.json"},
+                {"op":"component.set","entity":"2","component":TILE_FILTER,"field":"layer","value":"Decor"},
+                {"op":"component.set","entity":"2","component":TILE_FILTER,"field":"tile_id","value":5},
+                {"op":"component.set","entity":"2","component":TILE_FILTER,"field":"target","value":target}
+            ]
+        })
+    };
+    let read = |c: &mut super::Client| {
+        c.call("entity_get", json!({"entity":"2"}), true)["components"].clone()
+    };
+    let original = read(&mut c);
+    for dry_run in [true, false] {
+        let bad = c.call("transaction_apply", edit(dry_run, "starter"), false);
+        assert!(bad["path"].as_str().unwrap().ends_with(".target"), "{bad}");
+        assert_eq!(bad["got"], "starter");
+        assert_eq!(read(&mut c), original);
+    }
+    let plan = c.call("transaction_apply", edit(true, "painted_map"), true);
+    assert_eq!(plan["revision"], revision);
+    assert_eq!(read(&mut c), original);
+    let applied = c.call("transaction_apply", edit(false, "painted_map"), true);
+    assert_eq!(applied["revision"], "2");
+    let selected = read(&mut c);
+    assert_eq!(
+        selected[TILE_FILTER],
+        json!({"target":"painted_map","layer":"Decor","tile_id":5})
+    );
+    let problems = c.call("scene_validate", json!({}), true);
+    assert_eq!(problems["problems"], json!([]), "{problems}");
+    c.call("undo", json!({"expected_revision":"2"}), true);
+    assert_eq!(read(&mut c), original);
+    c.call("redo", json!({"expected_revision":"3"}), true);
+    assert_eq!(read(&mut c), selected);
+    c.call("scene_save", json!({"expected_revision":"4"}), true);
+    assert_eq!(export(&mut c, "4", true)["ready"], true);
+    let receipt = export(&mut c, "4", false);
+    let dir = root.join(receipt["directory"].as_str().unwrap());
+    let game: Value =
+        serde_json::from_slice(&fs::read(dir.join("assets/scene.json")).unwrap()).unwrap();
+    assert_eq!(
+        game["scene"]["entities"]["2"]["components"][TILE_FILTER],
+        selected[TILE_FILTER]
+    );
+    assert_eq!(game["scene"]["schema_version"], 2);
+    drop(c);
+    let studio = super::uncompilable_script::studio(root);
+    assert_eq!(
+        studio
+            .resolve_effective_components(engine_scene::SceneEntityId(2))
+            .unwrap()[TILE_FILTER],
+        selected[TILE_FILTER]
+    );
+    assert_eq!(
+        studio_export_in_folder(root).unwrap()["directory"],
+        receipt["directory"]
+    );
+}
+
+#[test]
+fn painted_filter_refusals_match_in_studio_and_mcp_before_writing() {
+    for (layer, tile, reason, field) in [
+        ("", -1, "empty_layer", "layer"),
+        ("Unknown", 0, "unknown_layer", "layer"),
+        ("Ground", -1, "starter", "layer"),
+        ("Decor", 6, "out_of_range", "tile_id"),
+        ("Decor", 0, "duplicate", "target"),
+    ] {
+        let project = meadowbrook_copy();
+        let root = project.path();
+        write_assets(root);
+        write_tileset(root);
+        let mut c = open(root, true);
+        let mut edits = vec![painted(layer, tile)];
+        if reason == "duplicate" {
+            edits.push(
+                json!({"op":"layer.tileset.set","layer":"Ground","path":"../tiles/props.png"}),
+            );
+            edits.push(painted("Ground", -1));
+        }
+        let revision = bind_and_paint(&mut c, edits);
+        let validation = c.call("scene_validate", json!({}), true);
+        let code = format!("scene.tile_filter_{reason}");
+        let matching: Vec<_> = validation["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["code"] == code)
+            .collect();
+        assert_eq!(matching.len(), 1, "{code}: {validation}");
+        let problem = matching[0];
+        assert_eq!(problem["severity"], "error");
+        let issue = export(&mut c, &revision, true);
+        super::export_issues::check_issue(&issue, &format!("export_tile_filter_{reason}"));
+        assert_eq!(issue["component"], TILE_FILTER);
+        for key in ["message", "entity"] {
+            assert_eq!(issue[key], problem[key], "{issue}");
+        }
+        for key in ["code", "expected", "got", "hint"] {
+            assert_eq!(issue[key], problem["finding"][key], "{issue}");
+        }
+        assert_eq!(
+            problem["finding"]["path"],
+            format!(
+                "{}/components/{TILE_FILTER}/{field}",
+                issue["path"].as_str().unwrap()
+            )
+        );
+        assert_eq!(export(&mut c, &revision, false), issue);
+        drop(c);
+        let mut studio = super::uncompilable_script::studio(root);
+        studio.refresh_validation();
+        assert!(super::uncompilable_script::studio_problems(&studio).contains(problem));
+        assert_eq!(
+            studio_export_in_folder(root),
+            Err(issue["message"].as_str().unwrap().into())
+        );
+        assert!(!root.join("exports").exists());
+    }
 }

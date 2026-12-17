@@ -3,7 +3,7 @@
 #![cfg(not(target_family = "wasm"))]
 
 use engine_scene::{
-    ComponentRegistry, PrefabRegistry, SceneDocument,
+    ComponentRegistry, PrefabRegistry, SCENE_SCHEMA_VERSION, SceneDocument,
     preview::{ProblemSeverity, validate_scene},
     project::{self, EmptyProject, ProjectDraft},
     starter::register_starter_pack,
@@ -94,7 +94,12 @@ fn the_preview_1_meadowbrook_project_upgrades_and_opens_by_its_manifest() {
     );
     let scene = &plan.files[1];
     assert_eq!(scene.path, "scenes/meadowbrook.scene.json");
-    assert_eq!((scene.found, scene.status), (Some(1), FileStatus::Current));
+    assert_eq!((scene.found, scene.status), (Some(1), FileStatus::Upgrade));
+    assert_eq!((scene.steps[0].from, scene.steps[0].to), (1, 2));
+    assert!(
+        scene.steps[0].changes.is_empty(),
+        "Preview 1 had no tile filters"
+    );
     assert_eq!(plan.files.len(), 2, "scripts have no version to upgrade");
 
     fs::apply(root, &registry, &plan.plan_id, "test").unwrap();
@@ -103,9 +108,13 @@ fn the_preview_1_meadowbrook_project_upgrades_and_opens_by_its_manifest() {
         json!({"default_scene":"scenes/meadowbrook.scene.json","format_version":1,"include_sample_assets":true})
     );
     assert_eq!(
-        std::fs::read(root.join("scenes/meadowbrook.scene.json")).unwrap(),
+        std::fs::read(root.join(".patina-upgrade/1/before/scenes/meadowbrook.scene.json")).unwrap(),
         scene_before,
-        "a current map is never rewritten"
+        "the Preview 1 map is backed up byte for byte"
+    );
+    assert_eq!(
+        json_at(root, "scenes/meadowbrook.scene.json")["schema_version"],
+        SCENE_SCHEMA_VERSION
     );
     assert_eq!(
         project::manifest_scene(root).unwrap(),
@@ -177,6 +186,12 @@ fn an_old_map_and_prefab_upgrade_while_current_files_stay() {
     let dir = project_copy("meadowbrook");
     let root = dir.path();
     let mut old_map = json_at(root, "scenes/meadowbrook.scene.json");
+    let current = root.join("scenes/meadowbrook.scene.json");
+    let current_map = SceneDocument::load_from_path(&current)
+        .unwrap()
+        .to_json_pretty()
+        .unwrap();
+    std::fs::write(&current, &current_map).unwrap();
     old_map["schema_version"] = json!(0);
     old_map["from_a_future_tool"] = json!({"kept": [1, 2]});
     std::fs::write(root.join("scenes/old.scene.json"), old_map.to_string()).unwrap();
@@ -201,7 +216,7 @@ fn an_old_map_and_prefab_upgrade_while_current_files_stay() {
     );
     assert_eq!(
         status("scenes/meadowbrook.scene.json"),
-        Some((Some(1), FileStatus::Current))
+        Some((Some(SCENE_SCHEMA_VERSION), FileStatus::Current))
     );
     let manifest = plan
         .files
@@ -215,7 +230,8 @@ fn an_old_map_and_prefab_upgrade_while_current_files_stay() {
     );
     fs::apply(root, &registry, &plan.plan_id, "test").unwrap();
     let map = json_at(root, "scenes/old.scene.json");
-    assert_eq!(map["schema_version"], json!(1));
+    assert_eq!(std::fs::read_to_string(current).unwrap(), current_map);
+    assert_eq!(map["schema_version"], SCENE_SCHEMA_VERSION);
     assert_eq!(
         map["from_a_future_tool"],
         json!({"kept": [1, 2]}),
@@ -223,7 +239,7 @@ fn an_old_map_and_prefab_upgrade_while_current_files_stay() {
     );
     assert_eq!(
         json_at(root, "Prefabs/lamp.prefab.json")["schema_version"],
-        json!(1)
+        SCENE_SCHEMA_VERSION
     );
     assert_eq!(
         json_at(root, "patina.project.json")["default_scene"],
@@ -243,7 +259,7 @@ fn a_project_from_a_newer_patina_is_refused_and_left_alone() {
         "{err}"
     );
     let mut future_map = json_at(root, "scenes/meadowbrook.scene.json");
-    future_map["schema_version"] = json!(2);
+    future_map["schema_version"] = json!(SCENE_SCHEMA_VERSION + 1);
     std::fs::write(root.join("scenes/next.scene.json"), future_map.to_string()).unwrap();
     let registry = project_registry().unwrap();
     let plan = fs::inspect(root, &registry).unwrap().plan;

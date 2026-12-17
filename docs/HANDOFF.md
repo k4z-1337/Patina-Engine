@@ -10789,3 +10789,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch work — painted tile surfaces
+
+On `codex-goal3-painted-tile-filter` from `75c8dee`, Studio and MCP use the reflected `engine.tile_surface_filter.target`. The default `entity` selects the owner’s Aseprite tilemap. One `painted_map` filter per scene selects a named, visible painted layer with its own image. The ID is the painted value minus one, or `-1` for all cells. The player binds the material to its one existing tilemap. Studio shades the same selections in Edit and Play. Validation and export agree on unbound, empty, unknown, starter, undrawn, out-of-range and duplicate selections.
+
+New maps and prefabs use schema 2. A reviewed 1 → 2 step sets old filters and overrides to `entity` and preserves unknown keys. Ordinary saves keep older versions. A painted selection that needs an upgrade reports `upgrade_required`. Studio and MCP dry runs, backups, apply and byte-for-byte restore agree on the constructed map and prefab. A version 1 reader refused both upgraded files. The new Meadowbrook project digest verifies across 60 ticks with the original input journal and clean frame.
+
+Vulkan and GL on llvmpipe passed Edit and Play selection checks. Chromium selected WebGPU and WebGL2 and checked all pixels of three painted cells plus the Aseprite selection. Removing the player binding, relaxing the cell limit or skipping the migration failed the corresponding tests. Native and Wasmtime upgrade tests check the same serialized bytes. Physical GPU and other desktop runs remain open.

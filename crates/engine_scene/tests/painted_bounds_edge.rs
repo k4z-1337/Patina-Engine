@@ -13,6 +13,22 @@ fn map() -> SceneDocument {
 }
 
 #[test]
+fn only_positive_painted_values_have_zero_based_image_cells() {
+    let mut doc = map();
+    let layer = doc.layer_mut("Ground").unwrap();
+    for (value, cell) in [
+        (i32::MIN, None),
+        (-1, None),
+        (0, None),
+        (1, Some(0)),
+        (i32::MAX, Some(2_147_483_646)),
+    ] {
+        layer.set_tile(IVec2::ZERO, value).unwrap();
+        assert_eq!(layer.get_atlas_tile(IVec2::ZERO), cell);
+    }
+}
+
+#[test]
 fn a_tile_at_the_last_signed_coordinate_has_its_far_edge_in_pixels() {
     let (min, max) = (i32::MIN, i32::MAX);
     for (lo, hi) in [

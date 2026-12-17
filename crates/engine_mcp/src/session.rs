@@ -264,6 +264,18 @@ pub(crate) fn decimal(value: &str, path: &str) -> Result<u64, Value> {
         })
 }
 fn scene_error(e: SceneSdkError) -> Value {
+    if let SceneSdkError::UpgradeRequired {
+        path,
+        found,
+        required,
+    } = &e
+    {
+        return json!({
+            "code": SceneSdkError::UPGRADE_REQUIRED, "message": e.to_string(), "path": path,
+            "expected": format!("schema_version >= {required}"), "got": found,
+            "hint": "Undo the painted_map edit and save other changes. Review and apply project_upgrade, then set the target again."
+        });
+    }
     failure(
         "scene_error",
         e,
@@ -1935,9 +1947,12 @@ impl Session {
                 "Reopen the externally edited scene before reapplying your edits.",
             ));
         }
-        // The same text Studio's save writes: the typed scene, with the keys this Patina does
-        // not know kept from the file (`SceneDocument::extra`).
-        let text = self.doc.to_json_pretty().map_err(scene_error)?;
+        // Save never upgrades a file. The lender checks its own original in KnownMapFiles::save.
+        let text = match &self.disk {
+            Disk::Baseline { bytes, .. } => self.doc.to_json_for_save(bytes),
+            Disk::Lent { .. } => self.doc.to_json_pretty(),
+        }
+        .map_err(scene_error)?;
         if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_SCENE_BYTES {
             return Err(failure(
                 "scene_too_large",
@@ -1963,6 +1978,9 @@ impl Session {
             // map someone else saved since is refused, and the edits go to its recovery copy.
             Disk::Lent { known, saved, .. } => {
                 known.save(&self.doc, &self.opened).map_err(|e| {
+                    if matches!(e, SceneSdkError::UpgradeRequired { .. }) {
+                        return scene_error(e);
+                    }
                     let words = e.to_string();
                     if words.contains(engine_scene::document::MAP_CHANGED_ON_DISK) {
                         failure(

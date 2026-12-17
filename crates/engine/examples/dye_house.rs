@@ -106,6 +106,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         TileSurfaceFilter {
             layer: "Weave".into(),
             tile_id: 1,
+            ..TileSurfaceFilter::default()
         },
     ));
     world.spawn((Camera2d::new(SIZE.as_vec2() * 0.5),));

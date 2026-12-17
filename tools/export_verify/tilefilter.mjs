@@ -1,6 +1,5 @@
-// A Web export whose Aseprite tilemap carries a surface material and a tile surface filter
-// shades only the tiles the filter selects, as the game binds them: on the tilemap of the
-// filter's own entity. Usage: node tools/export_verify/tilefilter.mjs <exported web dir> <webgpu|webgl2>
+// A Web export shades independent selections on an Aseprite entity and a painted layer.
+// Usage: node tools/export_verify/tilefilter.mjs <exported web dir> <webgpu|webgl2>
 // Given a directory that is not an export (CI passes the built player), it reads the export's
 // path from PATINA_TILEFILTER_EXPORT or target/tilefilter-export-path.txt.
 // The scene (build_scenes.py tilefilter) keeps the camera on the player at (64, 96). It draws
@@ -20,15 +19,19 @@ const [given, backend] = process.argv.slice(2);
 const bundle = existsSync(given + '/assets/scene.json') ? given
     : (await readFile(process.env.PATINA_TILEFILTER_EXPORT || 'target/tilefilter-export-path.txt', 'utf8')).trim();
 const document = JSON.parse(await readFile(bundle + '/assets/scene.json', 'utf8'));
-const dyed = Object.values(document.scene.entities)
-    .find(e => e.components['engine.tile_surface_filter']);
-assert.deepEqual(dyed.components['engine.tile_surface_filter'], {layer: '', tile_id: 3});
+const filter = 'engine.tile_surface_filter';
+const owner = target => Object.values(document.scene.entities)
+    .find(e => e.components[filter]?.target === target);
+const dyed = owner('entity');
+assert.deepEqual(dyed.components[filter], {target: 'entity', layer: '', tile_id: 3});
 assert.ok(dyed.components['engine.aseprite_tilemap'], 'the filter is on the tilemap\'s own entity');
+assert.deepEqual(owner('painted_map').components[filter], {target: 'painted_map', layer: 'Decor', tile_id: 1});
+assert.ok(document.manifest.files['art/tiles.png']);
 const files = {'/assets/scene.json': 'application/json'};
 for (const path of Object.keys(document.manifest.files))
     files['/assets/' + path] = path.endsWith('.png') ? 'image/png' : 'application/octet-stream';
 
-const {browser, adapter, read, errors, logs} = await openGame(
+const {browser, adapter, selected, read, errors, logs} = await openGame(
     'authored_scene', [320, 180], bundle, backend, undefined, files);
 let why = 'nothing read';
 try {
@@ -55,15 +58,33 @@ try {
                             return false;
                         }
                     }
-        // About 222 of tile 3's 256 pixels are opaque.
+        // Require a substantial visible selection even if an adapter blends edge pixels.
         if (changed[2] < 150) {
             why = `tile 3 changed in ${changed[2]} pixels`;
             return false;
         }
-        return {changed};
+        // At camera (96,128), cells (0..2,5) start at (64,122). Check every pixel.
+        // Ground blue, Decor blue (painted 2 = image cell 1), Decor red.
+        const blue = [40, 60, 200];
+        const expected = [blue, blue.map((v, k) => v * DYE[k]), [200, 40, 40]];
+        const painted = [0, 0, 0];
+        for (let cell = 0; cell < expected.length; cell++) {
+            for (let y = 122; y < 154; y++) {
+                for (let x = 64 + cell * 32; x < 96 + cell * 32; x++) {
+                    const i = (y * 320 + x) * 4;
+                    if (!expected[cell].every((v, k) => Math.abs(p[i + k] - v) <= 2)) {
+                        why = `painted cell ${cell} at (${x},${y}) is ${p.slice(i, i + 3)}, expected ${expected[cell]}`;
+                        return false;
+                    }
+                    painted[cell]++;
+                }
+            }
+        }
+        return {changed, painted};
     }, 'tile-filter');
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({backend, adapter: await adapter(), ...report}));
+    assert.deepEqual(report.painted, [1024, 1024, 1024]);
+    console.log(JSON.stringify({backend, selected, adapter: await adapter(), ...report}));
 } catch (error) {
     console.error(why, logs.slice(-20));
     throw error;

@@ -2,8 +2,10 @@
 //! Windows, or macOS. Native desktop targets build on their matching host OS; Web builds
 //! from any OS.
 mod issue;
+pub(crate) mod tile_filters;
 use super::{SpriteDocument, files};
 pub use issue::ExportIssue;
+use tile_filters::TileFilters;
 type ExportResult<T> = Result<T, Box<ExportIssue>>;
 use engine_core::digest::sha256_hex;
 use engine_scene::{
@@ -648,26 +650,43 @@ pub struct OwnTileset {
     pub path: String,
     /// The SHA-256 of the bytes read, in hex.
     pub digest: String,
+    /// Complete image cells at this scene's grid size.
+    pub cells: u64,
 }
 
-/// Why export refuses the entity `id` with these resolved `components`, or `None`: a tile
-/// surface filter ([`engine_scene::material::TILE_FILTER`]) selects tiles of the Aseprite
-/// tilemap ([`TILE_COMPONENT`]) on its own entity, as the game binds it, and is not bound to
-/// the painted map. On an entity without one the game would draw nothing with it, so export
-/// refuses it and validation reports it in these words
-/// ([`engine_scene::preview::TILE_FILTER_UNBOUND`]).
+/// Check only whether an entity-targeted filter has its own Aseprite tilemap.
+/// Use full scene validation to also check painted layers and image bounds.
 #[must_use]
+#[deprecated(note = "Use project_checks::tile_filter_problems_with_tilesets for both targets")]
 pub fn unbound_tile_filter(
     id: u64,
     components: &BTreeMap<String, serde_json::Value>,
 ) -> Option<String> {
-    (components.contains_key(engine_scene::material::TILE_FILTER)
+    let filter: engine_material::TileSurfaceFilter =
+        serde::Deserialize::deserialize(components.get(engine_scene::material::TILE_FILTER)?)
+            .ok()?;
+    (filter.target == engine_material::TileFilterTarget::Entity
         && !components.contains_key(TILE_COMPONENT))
-    .then(|| {
-        format!(
-            "Scene entity {id} has a tile surface filter, which applies only to an Aseprite tilemap on the same entity; it is not bound to the painted map yet. Add an Aseprite tilemap to this entity, or remove its tile surface filter."
-        )
-    })
+    .then(|| tile_filters::unbound_message(id))
+}
+
+fn image_cells(image: glam::UVec2, grid: std::num::NonZeroU32) -> u64 {
+    // Two u32 quotients multiply exactly in u64. Ignore partial edge cells, as
+    // own_tileset_project does when selecting the image rectangle.
+    u64::from(image.x / grid) * u64::from(image.y / grid)
+}
+
+#[test]
+fn image_cells_count_complete_tiles_beyond_u32() {
+    use std::num::NonZeroU32;
+    let grid = NonZeroU32::new(16).unwrap();
+    assert_eq!(image_cells(glam::UVec2::new(47, 33), grid), 4);
+    assert_eq!(image_cells(glam::UVec2::splat(1 << 20), grid), 1_u64 << 32);
+    let max = u64::from(u32::MAX);
+    assert_eq!(
+        image_cells(glam::UVec2::splat(u32::MAX), NonZeroU32::MIN),
+        max * max
+    );
 }
 
 /// The tileset images of `doc`'s layers drawn from their own tileset
@@ -753,8 +772,19 @@ fn checked_tilesets(
             .asset(&path)
             .values("a PNG image", e.to_string())
         })?;
-        image_px.insert(layer.name.clone(), glam::UVec2::new(png.width, png.height));
+        let image = glam::UVec2::new(png.width, png.height);
+        image_px.insert(layer.name.clone(), image);
+        let grid = std::num::NonZeroU32::new(doc.tile_size).ok_or_else(|| {
+            ExportIssue::new(
+                "export_tileset_invalid",
+                &layer_path,
+                "Tile size is zero.",
+                "Set a positive grid size.",
+            )
+            .values("a positive tile size", "0")
+        })?;
         out.push(OwnTileset {
+            cells: image_cells(image, grid),
             layer: layer.name.clone(),
             path,
             digest: sha256_hex(&bytes),
@@ -906,12 +936,14 @@ fn prepare(
     // A layer with its own tileset is drawn from that image, as Studio draws it: the export
     // carries the image under its project path, and the game's scene names it so.
     let mut tilesets = BTreeMap::new();
-    for own in checked_tilesets(&root, scene_folder, doc)? {
-        verify_digest(&mut verified, &own.path, own.digest)?;
+    let own_tilesets = checked_tilesets(&root, scene_folder, doc)?;
+    let mut filters = TileFilters::new(doc, &own_tilesets);
+    for own in &own_tilesets {
+        verify_digest(&mut verified, &own.path, own.digest.clone())?;
         if source_paths.insert(own.path.clone(), None).is_none() {
             artwork += 1;
         }
-        tilesets.insert(own.layer, own.path);
+        tilesets.insert(&own.layer, &own.path);
     }
     // Painted tile layers without their own tileset draw with Studio's starter art, which the
     // export carries.
@@ -939,7 +971,7 @@ fn prepare(
     for layer in &mut flattened.tile_layers {
         layer.extra.clear();
         // A tileset the game does not draw is not carried, so the game's scene does not name it.
-        layer.tileset_rel_path = tilesets.get(&layer.name).cloned();
+        layer.tileset_rel_path = tilesets.get(&layer.name).copied().cloned();
     }
     let mut checked = BTreeSet::new();
     let mut scripts: BTreeMap<String, String> = BTreeMap::new();
@@ -1013,17 +1045,10 @@ fn prepare(
             if DYNAMICS.contains(&name.as_str()) {
                 return Err(feature_missing(id, name));
             }
-            if name == engine_scene::material::TILE_FILTER
-                && let Some(why) = unbound_tile_filter(record.id.0, &record.components)
-            {
-                return Err(ExportIssue::new(
-                    "export_tile_filter_unbound",
-                    "scene",
-                    why,
-                    "Add an Aseprite tilemap on this entity or remove its filter.",
-                )
-                .at(id, name)
-                .values(TILE_COMPONENT, "no tilemap on this entity"));
+            if name == engine_scene::material::TILE_FILTER {
+                filters
+                    .check(id, &record.components)
+                    .map_err(|issue| issue.export)?;
             }
             if name == DESTRUCTIBLE {
                 // Recipes cook in the game itself; a cooked structure file travels with the

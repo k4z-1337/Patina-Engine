@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// A 96 x 64 RGBA tileset: 3 x 2 cells at Meadowbrook's 32 px grid, cell `i` grey level
 /// `40 * (i + 1)`.
-fn write_tileset(root: &Path) {
+pub(super) fn write_tileset(root: &Path) {
     let (w, h) = (96u32, 64u32);
     let mut px = Vec::new();
     for y in 0..h {
@@ -35,7 +35,7 @@ fn paint(x: i32, y: i32, tile: i32) -> Value {
 
 /// Meadowbrook with Decor bound to `../tiles/props.png` (relative to the map's `scenes/` folder)
 /// and painted with tiles 1 and 6, saved over MCP. Returns the saved revision.
-fn bind_and_paint(c: &mut super::Client, extra: Vec<Value>) -> String {
+pub(super) fn bind_and_paint(c: &mut super::Client, extra: Vec<Value>) -> String {
     let mut edits = vec![
         json!({"op": "layer.tileset.set", "layer": "Decor", "path": "../tiles/props.png"}),
         paint(0, 0, 1),

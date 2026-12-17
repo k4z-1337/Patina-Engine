@@ -19,7 +19,7 @@ pub(super) const CRATE: &str = "prefabs/crate.prefab.json";
 /// guide script, a plugin's component and a key this Patina does not know.
 pub(super) fn write_crate(root: &Path) -> Value {
     let v = json!({
-        "schema_version": 1,
+        "schema_version": engine_scene::SCENE_SCHEMA_VERSION,
         "prefab_id": "prop.crate",
         "display_name": "Crate",
         "category": "Props",

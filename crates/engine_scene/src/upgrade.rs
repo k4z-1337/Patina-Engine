@@ -6,7 +6,7 @@
 //! nothing in this module or in `engine_upgrade` changes for it.
 
 use crate::document::{PrefabDocument, SCENE_SCHEMA_VERSION, SceneDocument};
-use crate::{ComponentRegistry, PrefabRegistry};
+use crate::{ComponentRegistry, PrefabRegistry, SceneSdkError};
 use engine_upgrade::{
     Format, FormatInfo, Registry, RegistryError, Step, StepContext, StepNotes, pretty_json,
     version_field,
@@ -217,11 +217,18 @@ impl Format for SceneFormat {
         }
     }
     fn steps(&self) -> Vec<Step> {
-        vec![Step {
-            from: 0,
-            summary: "Version 0 maps have version 1's layout; only the version changes.",
-            apply: scene_v0_to_v1,
-        }]
+        vec![
+            Step {
+                from: 0,
+                summary: "Version 0 maps have version 1's layout; only the version changes.",
+                apply: scene_v0_to_v1,
+            },
+            Step {
+                from: 1,
+                summary: "Keep each tile surface filter bound to its own entity, including prefab overrides.",
+                apply: scene_v1_to_v2,
+            },
+        ]
     }
     /// Asset paths with `\\` between folders: this build refuses the map until they change, and
     /// "Use / in asset paths" changes them without a new map version.
@@ -239,7 +246,7 @@ impl Format for SceneFormat {
                 "{} asset path(s) use `\\` between folders, so this build refuses the map in Play \
                  and export. Open the map and choose \"{label}\" on the problem in Studio's \
                  Problems list, or apply {{\"op\": \"asset_paths.use_slash\"}} with MCP's \
-                 transaction_apply. The map keeps its version.",
+                 transaction_apply. The path fix itself leaves the map version unchanged.",
                 plan.fixes.len(),
                 label = crate::asset_paths::LABEL,
             ));
@@ -267,6 +274,75 @@ impl Format for SceneFormat {
 /// opens one without upgrading the file.
 fn scene_v0_to_v1(_doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
     Ok(StepNotes::change("Marked the map as version 1."))
+}
+
+// The upgrade must work even in builds without material rendering.
+pub(crate) const TILE_FILTER: &str = "engine.tile_surface_filter";
+
+/// Shared by the in-memory readers and the reviewed upgrade. Patch only the missing field,
+/// leaving sparse overrides sparse and preserving all other keys.
+pub(crate) fn add_tile_target(
+    filter: Option<&mut Value>,
+    owner: impl std::fmt::Display,
+) -> Result<bool, SceneSdkError> {
+    let Some(filter) = filter else {
+        return Ok(false);
+    };
+    let fields = filter
+        .as_object_mut()
+        .ok_or_else(|| SceneSdkError::ValidationFailed {
+            component: TILE_FILTER.into(),
+            field: "<root>".into(),
+            reason: format!(
+                "{owner} has a non-object tile filter. Restore the filter or remove it."
+            ),
+        })?;
+    if let Some(target) = fields.get("target") {
+        // Version 1 has no target field. Never silently activate a hand-written map
+        // binding or overwrite an extension of the same name during the upgrade.
+        if target != "entity" {
+            return Err(SceneSdkError::ValidationFailed {
+                component: TILE_FILTER.into(),
+                field: "target".into(),
+                reason: format!(
+                    "{owner} has target {target}. Older filters only support `entity`. Move the conflicting key aside and upgrade before choosing a target."
+                ),
+            });
+        }
+        return Ok(false);
+    }
+    fields.insert("target".into(), json!("entity"));
+    Ok(true)
+}
+
+fn scene_v1_to_v2(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
+    let mut notes = StepNotes::default();
+    if let Some(entities) = doc.get_mut("entities").and_then(Value::as_object_mut) {
+        for (id, record) in entities {
+            let filter = record
+                .get_mut("components")
+                .and_then(|c| c.get_mut(TILE_FILTER));
+            if add_tile_target(filter, format_args!("Entity {id}")).map_err(|e| e.to_string())? {
+                notes.changes.push(format!(
+                    "Set the tile surface filter target on entity {id} to `entity`."
+                ));
+            }
+        }
+    }
+    Ok(notes)
+}
+
+fn prefab_v1_to_v2(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
+    let filter = doc
+        .get_mut("components")
+        .and_then(|c| c.get_mut(TILE_FILTER));
+    if add_tile_target(filter, "The prefab").map_err(|e| e.to_string())? {
+        Ok(StepNotes::change(
+            "Set the prefab's tile surface filter target to `entity`.",
+        ))
+    } else {
+        Ok(StepNotes::default())
+    }
 }
 
 /// `*.prefab.json` files in a top-level `prefabs` folder (any case).
@@ -301,11 +377,18 @@ impl Format for PrefabFormat {
         }
     }
     fn steps(&self) -> Vec<Step> {
-        vec![Step {
-            from: 0,
-            summary: "Version 0 prefabs have version 1's layout; only the version changes.",
-            apply: |_, _| Ok(StepNotes::change("Marked the prefab as version 1.")),
-        }]
+        vec![
+            Step {
+                from: 0,
+                summary: "Version 0 prefabs have version 1's layout; only the version changes.",
+                apply: |_, _| Ok(StepNotes::change("Marked the prefab as version 1.")),
+            },
+            Step {
+                from: 1,
+                summary: "Keep a prefab's tile surface filter bound to its own entity.",
+                apply: prefab_v1_to_v2,
+            },
+        ]
     }
     /// The text a prefab save writes, after the prefab reader accepts it.
     fn finish(&self, doc: Value) -> Result<String, String> {

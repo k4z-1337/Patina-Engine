@@ -41,6 +41,41 @@ For scene bindings, use the ordinary `transaction_apply` tool with `component.se
 
 Choose `"stage": "surface"` to shade a sprite frame before World2d lights and draws it. The source art, pivots, physics and authored shadow geometry stay available to other systems. The fragment hook receives frame-local pixel coordinates, normalized UV and the source RGBA. For indexed artwork, the source RGBA comes from the sprite's selected palette row. `source_pixel(pixel)` clamps to the current frame. Enable `vertex_hook` to transform the sampled UV with `material_vertex(uv)`. The `replace`, `alpha` and `add` modes combine the hook result with the source texel before the sprite's normal tint and compositing.
 
-Studio's map viewport draws surface materials on sprites and on Aseprite tilemaps as the game does, in edit and in Play. On a tilemap with a tile selection (below) it shades only the selected tiles. It compiles the saved material with the game's surface shader (`engine_render::material::SurfaceShader`) and paints each drawn frame through it. Saved edits to the material, its shader or its textures show within about half a second; unsaved Material Editor drafts are not drawn. A material that cannot be loaded or compiled is drawn as plain art, with a warning in the log. Post-stage materials are not drawn in the viewport.
+Studio's map viewport draws surface materials on sprites, Aseprite tilemaps and painted layers with their own tilesets as the game does, in edit and in Play. On a tilemap with a tile selection (below) it shades only the selected tiles. It compiles the saved material with the game's surface shader (`engine_render::material::SurfaceShader`) and paints each drawn frame through it. Saved edits to the material, its shader or its textures show within about half a second; unsaved Material Editor drafts are not drawn. A material that cannot be loaded or compiled is drawn as plain art, with a warning in the log. Post-stage materials are not drawn in the viewport.
 
-Assign the material to a sprite or tilemap through **Assign to selected entity**. For a subset of a tilemap, add **Surface material tile selection** in the Inspector. Enter the authored layer name and the tile's tileset ID. An empty layer selects all layers and the tile ID `-1` selects all IDs. Apply the same fields with `transaction_apply` on `engine.tile_surface_filter.layer` and `engine.tile_surface_filter.tile_id`. The [Dye House sample](../crates/engine/examples/dye_house/README.md) binds both kinds of entity to one shader.
+### Select tiles for a surface material
+
+Assign the material to an entity with **Assign to selected entity**. In the Inspector, add **Surface material tile selection** to that same entity. The **Target** field chooses where Studio and the exported game draw the material.
+
+- `entity` (the default) selects tiles of the Aseprite tilemap on this entity. Use an empty layer for all its layers, or name one. Enter the source tile ID. The [Dye House sample](../crates/engine/examples/dye_house/README.md) uses this target.
+- `painted_map` selects one visible, painted layer with its own tileset PNG. Enter the exact layer name. Count complete image cells from zero across each row, then down. A painted value of 2 selects image cell 1. Painted value 0 is empty. One entity can target the painted map per scene, even if several layers use their own tilesets.
+- On either target, `tile_id` of `-1` selects every tile in the chosen layer. Hiding the owner of a painted selection leaves the map visible without the dye.
+
+Over MCP, read `schema_describe` for `engine.tile_surface_filter`. With a surface material on entity 2 and a tileset on Decor, preview this `transaction_apply` using the revision from `session_info`. Set `dry_run` to `false` to apply all three fields as one undo step.
+
+```json
+{
+  "label": "Dye the second cell on Decor",
+  "expected_revision": "0",
+  "dry_run": true,
+  "edits": [
+    {"op":"component.set","entity":"2","component":"engine.tile_surface_filter","field":"layer","value":"Decor"},
+    {"op":"component.set","entity":"2","component":"engine.tile_surface_filter","field":"tile_id","value":1},
+    {"op":"component.set","entity":"2","component":"engine.tile_surface_filter","field":"target","value":"painted_map"}
+  ]
+}
+```
+
+Run `scene_validate` before export. Studio’s Problems list and MCP report the same `scene.tile_filter_*` codes. Export refuses the same binding with `export_tile_filter_*` and the same reason.
+
+| Suffix | How to fix the selection |
+| --- | --- |
+| `unbound` | Add an Aseprite tilemap to the entity or choose the painted map. |
+| `empty_layer`, `unknown_layer` | Enter the exact name of a painted layer. |
+| `starter` | Use **Set tileset** to supply an image. Starter art cannot take this filter. |
+| `not_drawn` | Choose a visible layer with painted tiles outside Collision and IntGrid. |
+| `out_of_range` | Use a zero-based cell below the image cell count, or `-1`. |
+| `duplicate` | Keep just one `painted_map` selection, including any inherited from prefabs. |
+| `invalid` | Use a registered target and an integer tile ID of `-1` or greater. |
+
+For older maps and prefabs, review and apply the [project upgrade](project-upgrades.md) before saving a painted target. Ordinary Save keeps earlier files on their original schema.

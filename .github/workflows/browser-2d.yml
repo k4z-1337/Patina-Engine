@@ -139,7 +139,7 @@ jobs:
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tileset-linux tileset linux)
           "$native/tileset" --smoke-ticks 6 | tee target/tileset-native.txt
           grep -q "PATINA_AUTHORED_SCENE_READY .*tilemaps=2" target/tileset-native.txt
-          # A tile surface filter on its own Aseprite tilemap shades only the tiles it selects.
+          # Independent selections on an Aseprite tilemap and a painted layer's own tileset.
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/tilefilter-web tilefilter web > target/tilefilter-export-path.txt
           # Spot lights glow through PostLights, bounded by their cones.
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/spot-web spot web > target/spot-export-path.txt

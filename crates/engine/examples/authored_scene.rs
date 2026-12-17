@@ -7,7 +7,10 @@ use engine::{
     prelude::*,
     render::{
         Camera2d, LookQuality, LookSettings, PointLight2d, RenderPlugin, Rig2dPlugin,
-        SplineTerrain2dPlugin, lighting::SpotLight, particles::ParticlePlugin,
+        SplineTerrain2dPlugin,
+        lighting::SpotLight,
+        material::{MaterialInstance2d, TileFilterTarget, TileSurfaceFilter},
+        particles::ParticlePlugin,
     },
     scene_sdk::{
         ComponentRegistry, PrefabRegistry, SceneDocument, sprite_source::COMPONENT, starter,
@@ -170,12 +173,12 @@ fn load(world: &mut World, res: &mut Resources) {
                 })
                 .unwrap_or_default();
             let painted = PaintedTiles::from_doc(doc);
-            let own_tilesets = OwnTilesets::from_doc(doc);
             let scene_order: Vec<_> = doc
                 .entities
                 .keys()
                 .map(|id| live.scene_to_ecs[id])
                 .collect();
+            let own_tilesets = OwnTilesets::from_doc(doc, world, &scene_order);
             let attachments = if scripts.is_empty() {
                 Ok(Vec::new())
             } else {
@@ -281,10 +284,12 @@ struct OwnTilesets {
     /// The scene's tile layers (its entities left out).
     layers: SceneDocument,
     images: std::collections::BTreeMap<String, Handle<engine::assets::ImageAsset>>,
+    /// The single painted selection, resolved in stable scene order before loading art.
+    surface_owner: Option<Entity>,
 }
 
 impl OwnTilesets {
-    fn from_doc(doc: &SceneDocument) -> Option<Self> {
+    fn from_doc(doc: &SceneDocument, world: &World, scene_order: &[Entity]) -> Option<Self> {
         if !doc
             .tile_layers
             .iter()
@@ -294,9 +299,15 @@ impl OwnTilesets {
         }
         let mut layers = doc.clone();
         layers.entities.clear();
+        let surface_owner = scene_order.iter().copied().find(|&id| {
+            world
+                .get::<&TileSurfaceFilter>(id)
+                .is_ok_and(|filter| filter.target == TileFilterTarget::PaintedMap)
+        });
         Some(Self {
             layers,
             images: std::collections::BTreeMap::new(),
+            surface_owner,
         })
     }
 
@@ -311,6 +322,64 @@ impl OwnTilesets {
         }
         self
     }
+}
+
+/// Resolve the authored target onto the one runtime map. Hiding the owner disables
+/// the dye, never the map itself. The original component stays on the scene entity.
+fn painted_surface(
+    world: &World,
+    owner: Entity,
+) -> Option<(MaterialInstance2d, TileSurfaceFilter)> {
+    if world.get::<&Visibility>(owner).is_ok_and(|v| !v.visible)
+        || world.get::<&InheritedVisibility>(owner).is_ok_and(|v| !v.0)
+    {
+        return None;
+    }
+    let material = world.get::<&MaterialInstance2d>(owner).ok()?;
+    let filter = world.get::<&TileSurfaceFilter>(owner).ok()?;
+    if filter.target != TileFilterTarget::PaintedMap {
+        return None;
+    }
+    Some((
+        (*material).clone(),
+        TileSurfaceFilter {
+            target: TileFilterTarget::Entity,
+            ..(*filter).clone()
+        },
+    ))
+}
+
+#[test]
+fn painted_binding_preserves_the_author_and_respects_visibility() {
+    let mut world = World::new();
+    let material = MaterialInstance2d {
+        material: "materials/ink.material.json".into(),
+        ..Default::default()
+    };
+    let selection = TileSurfaceFilter {
+        target: TileFilterTarget::PaintedMap,
+        layer: "Decor".into(),
+        tile_id: 0,
+    };
+    let owner = world.spawn((material.clone(), selection.clone()));
+    let (bound, local) = painted_surface(&world, owner).unwrap();
+    assert_eq!(bound, material);
+    assert_eq!(local.target, TileFilterTarget::Entity);
+    assert!(local.matches("Decor", 0));
+    assert!(!local.matches("Ground", 0));
+    assert!(!local.matches("Decor", 1));
+    assert_eq!(*world.get::<&TileSurfaceFilter>(owner).unwrap(), selection);
+    for (visible, inherited) in [(true, false), (false, true)] {
+        let hidden = world.spawn((
+            material.clone(),
+            selection.clone(),
+            Visibility { visible },
+            InheritedVisibility(inherited),
+        ));
+        assert!(painted_surface(&world, hidden).is_none());
+    }
+    let entity = world.spawn((material, local));
+    assert!(painted_surface(&world, entity).is_none());
 }
 
 /// Draws the [`OwnTilesets`] once every image has loaded, or says why it cannot.
@@ -342,7 +411,13 @@ fn spawn_own_tilesets(world: &mut World, res: &mut Resources) {
     });
     match drawn {
         Ok(Some(map)) => {
-            world.spawn((map, Transform::default()));
+            if let Some((material, filter)) =
+                own.surface_owner.and_then(|id| painted_surface(world, id))
+            {
+                world.spawn((map, Transform::default(), material, filter));
+            } else {
+                world.spawn((map, Transform::default()));
+            }
         }
         Ok(None) => {}
         Err(e) => eprintln!("Could not draw the painted tiles: {e}"),
