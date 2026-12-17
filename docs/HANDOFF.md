@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-Working on `codex-isometric-projection` from `86737ba`. Share the checked map basis, camera and controls across clients (#4090). Persisted authoring, Play, exports and image proof remain separate checks. Finish 2D acceptance before resuming any 3D work. The four held changes and M7 stay separate.
+Follow the [2D acceptance and build order](build-plan.md) agreed on 17 December (#4098). All four hosted workflows passed on `86737ba`, including Windows native tests and all three download smokes. Painted tile materials and Game frame capture are on main (items 394 and 395). Testing playable isometric maps on `codex-isometric-projection` with separate checks for Studio, MCP and exported players. Keep M7 parked and the four held changes separate. The Windows hardware run measured offscreen rendering. Preview 2 remains a candidate in preparation.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10641,6 +10641,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 396. **Windows checkout of the tile-filter upgrade fixtures** (`codex-tile-upgrade-fixture-bytes`). Windows CI job [154176155938](https://github.com/k4z-1337/Patina-Engine/actions/runs/50015689422/job/154176155938) failed six tests on `d951922`. The expected JSON strings in its diagnostics contain CRLF. The original version 1 writer uses LF. Git now leaves precisely the two constructed Loom JSON files byte-for-byte as stored. The fixtures, serializer, version upgrade and assertions are unchanged.
 
     On Linux, checking out the old files with `core.autocrlf=true` added 52 bytes to the map and 27 to the prefab. The unchanged Rust tests failed all six cases named by Windows, including the line removal for the unversioned prefab and the one-byte save limit. With the attributes, checkouts with conversion on and off both passed all 14 native cases. The blobs also matched with `core.autocrlf=input`. The Windows MSVC target compiled the tests. Native scene tests with all features passed 161 with one measurement ignored, upgrade tests passed 19, Wasmtime passed eight fixture tests and the distribution suite passed 24. Hosted Windows still has to run the correction.
+
+397. **Acceptance and build order.** The [plan](build-plan.md) separates the 2D acceptance run, subsequent 2D parity work and the conditional 3D milestones. Keep proof tied to a revision and device. Extend the existing commands, templates, replay, budgets and shared session. The first checkpoint changes documentation only.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
