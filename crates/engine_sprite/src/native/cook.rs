@@ -11,6 +11,41 @@ use std::collections::BTreeSet;
 
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_VISITS: u64 = 64 * 1024 * 1024;
+const MAX_OUTPUT_FRAMES: u64 = 65_536;
+const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+fn check_import_budget(
+    frames: u64,
+    variants: u64,
+    area: u64,
+    mut entries: impl Iterator<Item = (u64, u64, u64)>,
+) -> Result<(), &'static str> {
+    if frames == 0 || variants == 0 || area == 0 {
+        return Err("provide a non-empty sprite frame");
+    }
+    if frames
+        .checked_mul(variants)
+        .filter(|&outputs| outputs <= MAX_OUTPUT_FRAMES)
+        .and_then(|outputs| outputs.checked_mul(area))
+        .is_none_or(|pixels| pixels > MAX_VISITS)
+    {
+        return Err("import exceeds the 64 Mi pixel or 65536 output frame budget");
+    }
+    // Each tag costs 64 bytes and each slice costs 64 bytes per key.
+    let metadata = entries.try_fold(0u64, |total, (name, text, records)| {
+        total
+            .checked_add(name)?
+            .checked_add(text)?
+            .checked_add(records.checked_mul(64)?)
+    });
+    if metadata
+        .and_then(|size| size.checked_mul(variants))
+        .is_none_or(|bytes| bytes > MAX_METADATA_BYTES)
+    {
+        return Err("derived tag/slice metadata exceeds 16 MiB");
+    }
+    Ok(())
+}
 
 pub struct CookedSheet {
     /// "merged" or a layer identity derived from the document.
@@ -91,23 +126,30 @@ pub fn cook_with_palette(
     if variants.is_empty() {
         return Err("source contains no drawable layers with these import settings".into());
     }
-    let nframes = file.frames.len() as u64;
-    let outputs = variants.len() as u64 * nframes;
+    let count = |n: usize| u64::try_from(n).expect("supported host width");
     let area = u64::from(file.width) * u64::from(file.height);
-    if outputs > 65_536 || area > MAX_VISITS / outputs {
-        return Err("import exceeds the 64 Mi pixel or 65536 output frame budget".into());
-    }
-    let metadata = file
+    let entries = file
         .tags
         .iter()
-        .map(|t| t.name.len() + 64 + t.user.text.as_ref().map_or(0, String::len))
-        .chain(file.slices.iter().map(|s| {
-            s.name.len() + s.keys.len() * 64 + s.user.text.as_ref().map_or(0, String::len)
-        }))
-        .sum::<usize>() as u64;
-    if metadata * variants.len() as u64 > 16 * 1024 * 1024 {
-        return Err("derived tag/slice metadata exceeds 16 MiB".into());
-    }
+        .map(|t| (&t.name, &t.user.text, 1))
+        .chain(
+            file.slices
+                .iter()
+                .map(|s| (&s.name, &s.user.text, count(s.keys.len()))),
+        )
+        .map(|(name, text, records)| {
+            (
+                count(name.len()),
+                count(text.as_ref().map_or(0, String::len)),
+                records,
+            )
+        });
+    check_import_budget(
+        count(file.frames.len()),
+        count(variants.len()),
+        area,
+        entries,
+    )?;
     let mut budget = MAX_BYTES;
     variants
         .into_iter()
@@ -122,6 +164,10 @@ pub fn cook_with_palette(
                     None => file.render_frame_with(i, settings.include_hidden, layer),
                 }
                 .map_err(|e| format!("frame {}: {e}", i + 1))?;
+                // The canvas dimensions are u16, so its full RGBA size fits u64.
+                if count(rgba.len()) != area * 4 {
+                    return Err("rendered sprite frame does not match its canvas size".into());
+                }
                 let canvas = UVec2::new(file.width.into(), file.height.into());
                 let local = opaque_bounds(&rgba, canvas.x);
                 let bounds = if settings.trim {
@@ -129,14 +175,25 @@ pub fn cook_with_palette(
                 } else {
                     SpriteRect::new(0, 0, canvas.x, canvas.y)
                 };
-                let crop_bytes = u64::from(bounds.width) * u64::from(bounds.height) * 4;
+                const INVALID_CROP: &str = "sprite crop is outside the rendered frame";
+                let index = |n: u64| usize::try_from(n).map_err(|_| INVALID_CROP);
+                let row_bytes = u64::from(bounds.width) * 4;
+                let crop_bytes = row_bytes
+                    .checked_mul(u64::from(bounds.height))
+                    .ok_or(INVALID_CROP)?;
                 remaining_source = remaining_source
                     .checked_sub(crop_bytes)
                     .ok_or("trimmed frames exceed the 64 MiB working image budget")?;
-                let mut cropped = Vec::with_capacity(crop_bytes as usize);
-                for y in bounds.y..bounds.y + bounds.height {
-                    let at = ((y * canvas.x + bounds.x) * 4) as usize;
-                    cropped.extend_from_slice(&rgba[at..at + 4 * bounds.width as usize]);
+                let mut cropped = Vec::with_capacity(index(crop_bytes)?);
+                let bottom = bounds.y.checked_add(bounds.height).ok_or(INVALID_CROP)?;
+                for y in bounds.y..bottom {
+                    let at = (u64::from(y) * u64::from(canvas.x))
+                        .checked_add(u64::from(bounds.x))
+                        .and_then(|pixel| pixel.checked_mul(4))
+                        .ok_or(INVALID_CROP)?;
+                    let end = at.checked_add(row_bytes).ok_or(INVALID_CROP)?;
+                    let row = rgba.get(index(at)?..index(end)?).ok_or(INVALID_CROP)?;
+                    cropped.extend_from_slice(row);
                 }
                 images.push(ImageAsset {
                     width: bounds.width,
@@ -248,9 +305,10 @@ pub fn cook_with_palette(
 
 fn opaque_bounds(bytes: &[u8], width: u32) -> SpriteRect {
     let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
-    for (i, rgba) in bytes.as_chunks::<4>().0.iter().enumerate() {
+    // The caller checks the exact canvas size and the 64 Mi pixel budget first.
+    for (i, rgba) in (0u32..).zip(bytes.as_chunks::<4>().0) {
         if rgba[3] != 0 {
-            let (x, y) = (i as u32 % width, i as u32 / width);
+            let (x, y) = (i % width, i / width);
             x0 = x0.min(x);
             y0 = y0.min(y);
             x1 = x1.max(x);
@@ -352,4 +410,25 @@ fn pack(
         }
     }
     Ok((pages, indices))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_limits_reject_empty_frames_and_overflow_without_allocating_pixels() {
+        // The two variants together reach both the pixel and metadata limits exactly.
+        let entries = [(1, 63, 1), (0, 0, MAX_METADATA_BYTES / 128 - 2)];
+        assert!(check_import_budget(1, 2, MAX_VISITS / 2, entries.into_iter()).is_ok());
+        assert!(check_import_budget(0, 2, 1, entries.into_iter()).is_err());
+        assert!(check_import_budget(1, 2, 0, entries.into_iter()).is_err());
+        assert!(check_import_budget(1, 2, MAX_VISITS / 2 + 1, entries.into_iter()).is_err());
+        let extra_byte = entries.into_iter().chain([(1, 0, 0)]);
+        assert!(check_import_budget(1, 2, 1, extra_byte).is_err());
+        assert!(check_import_budget(1 << 32, 1 << 32, 1, entries.into_iter()).is_err());
+        for entry in [(1, u64::MAX, 0), (0, 0, 1 << 58), (1 << 63, 0, 0)] {
+            assert!(check_import_budget(1, 2, 1, std::iter::once(entry)).is_err());
+        }
+    }
 }
