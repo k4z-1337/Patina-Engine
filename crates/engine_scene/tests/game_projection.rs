@@ -141,6 +141,13 @@ fn every_older_schema_upgrades_by_adjacent_steps_and_remains_orthogonal() {
         }
         let found = version.unwrap_or(1);
         let source = map.to_string();
+        // Players deserialize the scene in a package directly, without upgrading a project.
+        // Older exports carry the original version and no projection field.
+        if let Some(schema) = version {
+            let packaged: SceneDocument = serde_json::from_str(&source).unwrap();
+            assert_eq!(packaged.schema_version, schema);
+            assert_eq!(packaged.game_projection().unwrap(), Orthogonal);
+        }
         let mut loaded = SceneDocument::from_json(&source).unwrap();
         assert_eq!(loaded.game_projection().unwrap(), Orthogonal);
         assert!(loaded.properties.is_empty());
