@@ -346,11 +346,6 @@ struct Describe {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Search {
-    query: String,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Entity {
     entity: String,
 }
@@ -1468,57 +1463,7 @@ impl Session {
                     ),
                 }
             }
-            "docs_search" => {
-                let a: Search = arguments(args)?;
-                let needle = a.query.to_lowercase();
-                let mut hits = Vec::new();
-                for (id, label, fields) in self
-                    .registry
-                    .iter()
-                    .map(|c| (c.stable_id, c.display_name, c.fields))
-                    .chain([(
-                        "scene.properties",
-                        "Scene properties",
-                        engine_scene::metadata::FIELDS,
-                    )])
-                {
-                    for field in fields {
-                        if [id, label, field.name, field.tooltip]
-                            .iter()
-                            .any(|v| v.to_lowercase().contains(&needle))
-                        {
-                            hits.push(json!({"component":id,"field":field.name,"description":field.tooltip}));
-                        }
-                    }
-                }
-                // Studio's script manual (F1): the scene-script vocabulary export compiles with.
-                for entry in engine_script::scene_play::script_registry().offline_manual() {
-                    if [
-                        &entry.symbol,
-                        &entry.summary,
-                        &entry.signature,
-                        &entry.breadcrumb,
-                    ]
-                    .iter()
-                    .any(|v| v.to_lowercase().contains(&needle))
-                    {
-                        hits.push(json!({"script":entry.symbol,"kind":entry.kind_badge,
-                            "signature":entry.signature,"description":entry.summary,
-                            "example":entry.example_pscript}));
-                    }
-                }
-                let mut tools = schema::tools();
-                if self.archive.is_some() {
-                    tools.extend(crate::progress::tools());
-                }
-                // The operations and options a tool's input schema names (its `const` and `enum`
-                // values) are searched too, so `layer.tileset.set` finds `transaction_apply`.
-                hits.extend(tools.iter().filter_map(|t| schema::tool_hit(t, &needle)));
-                let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
-                hits.extend(schema::tier_docs(&needle, &names));
-                hits.extend(schema::output_docs(&needle, &names));
-                Ok(json!({"matches":hits}))
-            }
+            "docs_search" => crate::discovery::docs(&self.registry, self.archive.is_some(), args),
             "animator_sample" => {
                 crate::animator::read(&self.root, &self.doc, &self.registry, &self.prefabs, args)
             }
@@ -1645,7 +1590,19 @@ impl Session {
             }
             "transaction_apply" => self.transaction(args),
             "playtest_bot_run" => {
-                let result = self.playtest.run(args);
+                let unsaved = args.get("scenario").is_none() && self.play_inputs_pending();
+                let result = self.playtest.run(
+                    args,
+                    crate::playtest::Context {
+                        root: &self.root,
+                        scene: &self.relative,
+                        doc: &self.doc,
+                        registry: &self.registry,
+                        prefabs: &self.prefabs,
+                        history: &self.history,
+                        unsaved,
+                    },
+                );
                 let label = match &result {
                     Ok(report) => format!(
                         "{} run {}",
@@ -1733,6 +1690,22 @@ impl Session {
             _ => Err(failure("unknown_tool", name, "name", "Use tools/list.")),
         }
     }
+    // A newly opened Studio cannot see unsaved imports or scripts. Refuse
+    // the run instead of silently testing yesterday's copy of the project.
+    fn play_inputs_pending(&self) -> bool {
+        self.lent_map_drafts
+            || self.history.is_dirty()
+            || !self.materials.unsaved().is_empty()
+            || !self.sprites.unsaved().is_empty()
+            || !self.scripts.unsaved().is_empty()
+            || !self.prefab_drafts.read_unsaved().is_empty()
+            || engine_sprite::project::sound_loop::unsaved(&self.loop_drafts)
+                .next()
+                .is_some()
+            || matches!(&self.disk, Disk::Lent { animators, .. } if !animators.is_empty())
+            || !self.recovery().is_null()
+    }
+
     fn transaction(&mut self, args: Value) -> ToolResult {
         let a: Transaction = arguments(args.clone())?;
         if !a.dry_run {
