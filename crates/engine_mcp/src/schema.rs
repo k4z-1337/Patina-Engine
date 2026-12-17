@@ -204,7 +204,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
         "game_frame",
-        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic. Set state to true for live frame metadata and camera at the captured tick. Supply an entity ID to request its state. A crop is [x,y,width,height] within 640x360 pixels. The frames entry is limited to 64 KiB.",
+        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic. Set state to true for live frame metadata and camera at the captured tick. Supply an entity ID to request its state. A crop is [x,y,width,height] within 640x360 pixels. The frames entry is limited to 64 KiB. Read error_history for the scope of retained errors. In Edit it covers current validation. Play tracks the last 64 unplayed and 64 damage reports since start or reload and flags older_may_be_lost.",
     ),
     (
         "viewport",
@@ -324,7 +324,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "playtest_bot_run",
-        "Run a registered fixed-tick 2D playtest scene. Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate. With execute permission, pass expected_revision and a journey of named checks and ordered inputs. A journey may request up to four captures, a crop and an entity. Use through_step to stop early, replay with the run ID, or bisect earlier runs. Request profile for timing evidence.",
+        "Run a registered fixed-tick 2D playtest scene. town-gate-closed reproduces the first failed crossing of a jammed gate. With execute permission, pass expected_revision and a journey of named checks and ordered inputs. A journey may request up to four captures, a crop and an entity. Use through_step to stop early, replay with the run ID, or bisect earlier runs. Request profile for timing evidence.",
     ),
     (
         "project_file_edit",
@@ -364,7 +364,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_validate",
-        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. A route alone cannot prove that a player can finish a journey. For budget, supply a profiled journey run_id and a positive frame_max_us or per-system limits in systems. Reports identify the peak step and measured microseconds. Empty or stale samples fail the check.",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. Supply journey to check the same inputs as playtest_bot_run, one authored player, any interaction and script targets, and save support. Validation returns the input digest without advancing Play. Use the actual run to prove an ending. For budget, supply a profiled journey run_id and a positive frame_max_us or per-system limits in systems. Reports identify the peak step and measured microseconds. Empty or stale samples fail the check.",
     ),
     (
         "scene_summary",

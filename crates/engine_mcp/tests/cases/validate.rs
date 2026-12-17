@@ -215,3 +215,113 @@ fn validation_accepts_only_limits_and_never_treats_missing_measurements_as_succe
         );
     }
 }
+
+fn guide_journey() -> Value {
+    json!({"seed":"0","steps":[
+        {"op":"check","name":"start","cell":[2,3]},
+        {"op":"advance","ticks":1,"interact":true},
+        {"op":"save"},{"op":"close"},{"op":"reopen"},
+        {"op":"check","name":"hello","script":{"entity":"2","field":"greeted","value":true}}
+    ]})
+}
+
+#[test]
+fn journey_validation_checks_resolved_prefabs_and_the_exact_play_schedule_without_running_it() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), false);
+    let mut journey = guide_journey();
+    let check = c.call("scene_validate", json!({"journey":journey}), true);
+    let schedule: engine_playtest::journey::Journey =
+        serde_json::from_value(journey.clone()).unwrap();
+    assert_eq!(check["errors"], 0, "{check}");
+    assert_eq!(check["revision"], "0");
+    assert_eq!(check["journey"]["executed"], false);
+    assert_eq!(check["journey"]["player"], "3");
+    assert_eq!(check["journey"]["interaction_available"], true);
+    assert_eq!(
+        check["journey"]["input_digest"],
+        schedule.input_digest().unwrap()
+    );
+    assert_eq!(
+        c.call(
+            "playtest_bot_run",
+            json!({"expected_revision":"0","journey":journey}),
+            false
+        )["code"],
+        "permission_denied"
+    );
+
+    journey["steps"][5]["script"]["entity"] = json!("1");
+    let bad = c.call("scene_validate", json!({"journey":journey}), true);
+    assert_eq!(bad["problems"][0]["code"], "journey.script_target");
+    assert_eq!(bad["problems"][0]["offender"], "1");
+    assert_eq!(bad["problems"][0]["alternatives"], json!(["2"]));
+    assert_eq!(bad["problems"][0]["checkpoint"], "hello");
+    assert_ne!(
+        bad["journey"]["input_digest"],
+        check["journey"]["input_digest"]
+    );
+    journey["steps"][1]["movement"] = json!([1.5, 0.0]);
+    let invalid = c.call("scene_validate", json!({"journey":journey}), false);
+    assert_eq!(invalid["code"], "invalid_journey");
+    assert_eq!(invalid["path"], "journey.steps[1].movement");
+    assert_eq!(invalid["mutated"], false);
+}
+
+#[test]
+fn a_missing_player_interaction_actor_and_capture_subject_are_distinct_findings() {
+    let project = tempfile::tempdir().unwrap();
+    engine_scene::SceneDocument::new_template("No actors", 32)
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = Client::new(project.path(), false);
+    let mut journey = guide_journey();
+    journey["captures"] = json!(["hello"]);
+    journey["entity"] = json!("4294967301");
+    let out = c.call("scene_validate", json!({"journey":journey}), true);
+    assert_eq!(out["journey"]["executed"], false);
+    assert_eq!(out["journey"]["interaction_available"], false);
+    let issues = out["problems"].as_array().unwrap();
+    for code in [
+        "journey_player",
+        "journey_target",
+        "journey.script_target",
+        "game_frame_subject_unavailable",
+    ] {
+        let issue = issues.iter().find(|issue| issue["code"] == code).unwrap();
+        assert!(issue["offender"].is_string());
+        assert!(issue["repair"]["tool"].is_string());
+        assert_eq!(issue["mutated"], false);
+    }
+}
+
+#[test]
+fn save_steps_follow_the_same_runtime_state_restrictions_as_studio() {
+    let project = meadowbrook_copy();
+    let mut c = open(project.path(), true);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","label":"Add an animated prop","dry_run":false,
+        "edits":[{"op":"entity.spawn","position":[32.0,32.0],"name":"Flag","components":{
+            "engine.sprite_source":{"source":"art/flag.aseprite","sheet":"main","clip":"idle"}
+        }}]}),
+        true,
+    );
+    let mut journey = guide_journey();
+    let with_save = c.call("scene_validate", json!({"journey":journey}), true);
+    assert_eq!(
+        with_save["problems"][0]["code"],
+        "journey_restore_unsupported"
+    );
+    assert_eq!(with_save["problems"][0]["got"], "engine.sprite_source");
+    journey["steps"].as_array_mut().unwrap().drain(2..5);
+    let live_only = c.call("scene_validate", json!({"journey":journey}), true);
+    assert!(
+        !live_only["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["code"] == "journey_restore_unsupported")
+    );
+    assert_eq!(live_only["revision"], "1");
+}
