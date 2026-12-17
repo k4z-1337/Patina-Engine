@@ -254,6 +254,10 @@ jobs:
         if: matrix.backend == 'vulkan'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
 
+      - name: Match Studio picks, imported assets and diamond pixels on Vulkan
+        if: matrix.backend == 'vulkan'
+        run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --lib viewport_gpu::diamond -- --test-threads=1 --show-output'
+
       - name: Compare the Studio MCP game frame with direct Vulkan readback
         if: matrix.backend == 'vulkan'
         run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio game_frame:: -- --test-threads=1 --show-output'
@@ -324,6 +328,14 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: '1'
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --test game_view_frame -- --test-threads=1 --show-output
 
+      - name: Match Studio picks, imported assets and diamond pixels on GL
+        env:
+          WGPU_BACKEND: gl
+          PATINA_EXPECT_GPU_BACKEND: gl
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_editor --lib viewport_gpu::diamond -- --test-threads=1 --show-output'
+
       - name: Compare Studio tile surface selections in Edit and Play on GL
         env:
           WGPU_BACKEND: gl
@@ -392,7 +404,7 @@ jobs:
           cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon --test compound
           cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
-          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade
+          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --lib town_gate
