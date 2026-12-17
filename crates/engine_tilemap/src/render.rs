@@ -9,11 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use engine_assets::{AssetServer, Handle, ImageAsset};
-use engine_core::{Color, RenderLayer};
+use engine_core::{Color, GridProjection, RenderLayer, Transform};
 use engine_render::{
     ExtractedSprite, ExtractedViewBounds, SpritePalette, SpriteRect, SpriteSortKey,
 };
-use glam::{IVec2, Mat2, Vec2, Vec3};
+use glam::{IVec2, Mat2, Vec2};
 
 use crate::anim::{TileAnimation, TileAnimationSchema, tile_phase_hash, whole_ticks_per_frame};
 use crate::project::{LayerKind, LdtkProject};
@@ -334,12 +334,92 @@ impl Default for TileExtractParams {
     }
 }
 
+/// The affine ground plane of one map for this frame. Layer offsets,
+/// animation and UV flips stay in the source map's logical pixels.
+#[derive(Clone, Copy)]
+pub(super) struct TilePlane {
+    projection: GridProjection,
+    linear: Mat2,
+    entity_key: Option<SpriteSortKey>,
+}
+
+impl TilePlane {
+    pub(super) fn new(
+        projection: GridProjection,
+        transform: Option<&Transform>,
+        entity_key: Option<SpriteSortKey>,
+    ) -> Self {
+        let mut linear = projection.matrix();
+        if projection == GridProjection::Isometric2to1
+            && let Some(t) = transform
+        {
+            let m = t.compute_matrix();
+            linear *= Mat2::from_cols(
+                m.x_axis.truncate().truncate(),
+                m.y_axis.truncate().truncate(),
+            );
+        }
+        Self {
+            projection,
+            linear,
+            entity_key,
+        }
+    }
+
+    fn overlaps(self, chunk: &TileChunk, offset: Vec2, bounds: ExtractedViewBounds) -> bool {
+        if self.projection == GridProjection::Orthogonal {
+            return bounds.overlaps(chunk.min + offset, chunk.max + offset);
+        }
+        // All four transformed corners contribute, including when the map
+        // has a rotation, a reflection or non-uniform scale.
+        let center = offset + self.linear * ((chunk.min + chunk.max) * 0.5);
+        let half = (chunk.max - chunk.min) * 0.5;
+        let extent = self.linear.x_axis.abs() * half.x + self.linear.y_axis.abs() * half.y;
+        bounds.overlaps(center - extent, center + extent)
+    }
+
+    fn tile(
+        self,
+        layer: &TilemapLayer,
+        offset: Vec2,
+        position: Vec2,
+        size: Vec2,
+    ) -> (Vec2, SpriteSortKey) {
+        let settings = &layer.settings;
+        if self.projection == GridProjection::Orthogonal {
+            let min = position + offset;
+            return (
+                min + size * 0.5,
+                settings.sort_key(min.y + size.y, layer.draw_index),
+            );
+        }
+        let center = position + size * 0.5;
+        let key = self.entity_key.unwrap_or_else(|| match settings.sort {
+            TileSortMode::Flat => settings.sort_key(0.0, layer.draw_index),
+            TileSortMode::YSorted { offset_y } => {
+                let foot = center + Vec2::new(0.0, size.y * 0.5 + offset_y);
+                SpriteSortKey::from_parts(
+                    settings.render_layer.0,
+                    settings.elevation,
+                    (offset + self.linear * foot).y,
+                    settings.z_bias,
+                )
+            }
+        });
+        (
+            offset + self.linear * center,
+            key.with_diamond_layer(layer.draw_index),
+        )
+    }
+}
+
 /// A drawable LDtk project (an ECS component): tile layers pre-split into chunks, animated
 /// tiles resolved, and the tileset images to draw with.
 ///
 /// Every frame, `extract_tilemaps` (registered by `TilemapPlugin`) pushes the tiles of the
 /// visible chunks into `ExtractedSprites`, so tiles and sprites share one sort and one batcher.
-/// An entity `Transform` translates the whole map; rotation and scale are ignored.
+/// The entity transform translates the whole map. Diamond maps also apply
+/// its rotation and scale in logical space before projecting to the view.
 #[derive(Debug, Clone)]
 pub struct Tilemap {
     project: Arc<LdtkProject>,
@@ -535,6 +615,7 @@ impl Tilemap {
         self.extract_selected(
             out,
             params,
+            TilePlane::new(GridProjection::Orthogonal, None, None),
             #[cfg(feature = "materials")]
             None,
         )
@@ -543,6 +624,7 @@ impl Tilemap {
         &self,
         out: &mut Vec<ExtractedSprite>,
         params: &TileExtractParams,
+        plane: TilePlane,
         #[cfg(feature = "materials")] mut material: Option<(
             &engine_render::material::SurfaceBinding,
             &engine_render::material::TileSurfaceFilter,
@@ -550,11 +632,12 @@ impl Tilemap {
         )>,
     ) -> usize {
         let mut drawn = 0;
+        let offset = plane.projection.to_view(params.offset);
         let atlas_scale = self.config.atlas_scale.max(1);
         let tile_linear = if atlas_scale == 1 {
-            Mat2::IDENTITY
+            plane.linear
         } else {
-            Mat2::from_diagonal(Vec2::splat(1.0 / atlas_scale as f32))
+            plane.linear * Mat2::from_diagonal(Vec2::splat(1.0 / atlas_scale as f32))
         };
         for layer in &self.layers {
             let Some(image) = self.images.get(&layer.tileset_uid) else {
@@ -574,8 +657,10 @@ impl Tilemap {
                 (p, _) => p.clone(),
             };
             for chunk in &layer.chunks {
-                let (min, max) = (chunk.min + params.offset, chunk.max + params.offset);
-                if params.bounds.is_some_and(|b| !b.overlaps(min, max)) {
+                if params
+                    .bounds
+                    .is_some_and(|b| !plane.overlaps(chunk, offset, b))
+                {
                     continue;
                 }
                 drawn += 1;
@@ -603,12 +688,10 @@ impl Tilemap {
                             logical_rect.height.saturating_mul(atlas_scale),
                         )
                     };
-                    let position = tile.position + params.offset;
                     // Centre pivot in source-texel space: flipping mirrors the tile in place inside
                     // its logical cell (`position .. position + logical_size`).
                     let pivot = rect.size().as_vec2() * 0.5;
-                    let logical_half = logical_size * 0.5;
-                    let sort_key = settings.sort_key(position.y + logical_size.y, layer.draw_index);
+                    let (center, sort_key) = plane.tile(layer, offset, tile.position, logical_size);
                     #[cfg(feature = "materials")]
                     if let Some((binding, filter, output)) = &mut material
                         && filter.matches(&layer.identifier, tile.tile_id)
@@ -623,11 +706,7 @@ impl Tilemap {
                         tint: Color::rgba(tint[0], tint[1], tint[2], tint[3] * tile.alpha),
                         pivot,
                         palette: palette.clone(),
-                        translation: Vec3::new(
-                            position.x + logical_half.x,
-                            position.y + logical_half.y,
-                            0.0,
-                        ),
+                        translation: center.extend(0.0),
                         linear: tile_linear,
                         sort_key,
                         stable_id: TILE_ID_BIT

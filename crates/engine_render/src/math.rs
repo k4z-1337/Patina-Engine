@@ -430,7 +430,8 @@ pub fn ordered_f32_bits(value: f32) -> u32 {
 /// zeroed inner fields, preserving bit-identical legacy sorting.
 ///
 /// Floats are compared exactly (no quantisation), and negative coordinates sort correctly.
-/// Ties are broken by the batcher with the texture id and then a stable per-entity id.
+/// Projected maps keep scene order at equal depth, then each map's layer order.
+/// Remaining ties use the batcher's texture id and then a stable per-entity id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpriteSortKey {
     layer: i16,
@@ -442,6 +443,8 @@ pub struct SpriteSortKey {
     inner_elevation: u32,
     inner_foot_y: u32,
     inner_z_bias: i16,
+    scene_order: u64,
+    diamond_layer: Option<u32>,
 }
 
 impl SpriteSortKey {
@@ -457,6 +460,8 @@ impl SpriteSortKey {
             inner_elevation: 0,
             inner_foot_y: 0,
             inner_z_bias: 0,
+            scene_order: 0,
+            diamond_layer: None,
         }
     }
 
@@ -486,7 +491,27 @@ impl SpriteSortKey {
             inner_elevation: inner.elevation,
             inner_foot_y: inner.foot_y,
             inner_z_bias: inner.z_bias,
+            scene_order: inner.scene_order,
+            diamond_layer: inner.diamond_layer,
         }
+    }
+
+    pub(crate) fn with_scene_order(mut self, scene_id: u64) -> Self {
+        self.scene_order = scene_id;
+        self
+    }
+
+    /// Keeps an isometric tilemap's bottom-to-top atlas layers together within
+    /// the entity's key. Its cells share vertices, so the packer must retain
+    /// their fractional origins even when the camera snaps to whole texels.
+    #[must_use]
+    pub fn with_diamond_layer(mut self, draw_index: u32) -> Self {
+        self.diamond_layer = Some(draw_index);
+        self
+    }
+
+    pub(crate) fn is_diamond(self) -> bool {
+        self.diamond_layer.is_some()
     }
 
     /// Render layer component of the key (outer group layer when grouped).

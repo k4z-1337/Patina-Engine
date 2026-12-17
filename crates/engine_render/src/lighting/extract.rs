@@ -7,8 +7,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use engine_core::{
-    Color, Entity, GlobalTransform, InheritedVisibility, PreviousTransform, Resources, Time,
-    Transform, Visibility, World,
+    Color, Entity, GlobalTransform, GridProjection, InheritedVisibility, PreviousTransform,
+    Resources, Time, Transform, Visibility, World,
 };
 use engine_ecs::Parent;
 use glam::Vec3;
@@ -217,6 +217,7 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
     if tier == LightingTier::Lit {
         let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
         let default_height = LightHeight::screen(settings.default_point_height);
+        let projection = res.get::<GridProjection>().copied().unwrap_or_default();
         let mut query = world.query::<(
             Entity,
             &PointLight2d,
@@ -236,7 +237,7 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
                 continue;
             }
             let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
-            let plane = m.w_axis.truncate().truncate();
+            let plane = projection.to_view(m.w_axis.truncate().truncate());
             out.point_lights.push(ExtractedLitPointLight {
                 stable_id: entity.to_bits().get(),
                 center: height.copied().unwrap_or(default_height).center(plane),
@@ -276,7 +277,7 @@ pub fn extract_lighting(world: &World, res: &Resources, render_world: &mut Resou
                 continue;
             }
             let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
-            let plane = m.w_axis.truncate().truncate();
+            let plane = projection.to_view(m.w_axis.truncate().truncate());
             let height = height
                 .copied()
                 .unwrap_or_else(|| LightHeight::screen(spot.height));

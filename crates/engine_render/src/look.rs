@@ -3,8 +3,8 @@
 
 use engine_assets::{Handle, ImageAsset};
 use engine_core::{
-    Color, GlobalTransform, InheritedVisibility, PreviousTransform, RenderLayer, Resources, Time,
-    Transform, ViewportConfig, Visibility, World,
+    Color, GlobalTransform, GridProjection, InheritedVisibility, PreviousTransform, RenderLayer,
+    Resources, Time, Transform, ViewportConfig, Visibility, World,
 };
 use engine_ecs::Parent;
 use glam::{Vec2, Vec3, Vec4};
@@ -458,6 +458,7 @@ pub fn extract_look(world: &World, res: &Resources, render_world: &mut Resources
     };
     if ActiveLook::resolve(&look, None).lights {
         let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
+        let projection = res.get::<GridProjection>().copied().unwrap_or_default();
         let mut query = world.query::<(
             &PointLight2d,
             Option<&Transform>,
@@ -472,9 +473,10 @@ pub fn extract_look(world: &World, res: &Resources, render_world: &mut Resources
                 continue;
             }
             let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
-            lights
-                .lights
-                .extend(ExtractedLight::point(light, m.w_axis.truncate().truncate()));
+            lights.lights.extend(ExtractedLight::point(
+                light,
+                projection.to_view(m.w_axis.truncate().truncate()),
+            ));
         }
         drop(query);
         let mut query = world.query::<(
@@ -494,7 +496,7 @@ pub fn extract_look(world: &World, res: &Resources, render_world: &mut Resources
             let m = interpolated_world_matrix(transform, previous, global, parent, alpha);
             lights.lights.extend(ExtractedLight::spot(
                 spot,
-                m.w_axis.truncate().truncate(),
+                projection.to_view(m.w_axis.truncate().truncate()),
                 height.copied(),
             ));
         }

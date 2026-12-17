@@ -2,12 +2,13 @@
 use engine::{
     assets::{Asset, AssetManifest},
     audio::{AudioPlugin, AudioSettings},
+    core::GridProjection,
     glam::{UVec2, Vec2},
     physics2d::{Physics2dPlugin, TileCollider2d},
     prelude::*,
     render::{
-        Camera2d, LookQuality, LookSettings, PointLight2d, RenderPlugin, Rig2dPlugin,
-        SplineTerrain2dPlugin,
+        Camera2d, LookQuality, LookSettings, PointLight2d, ProjectedEntity2d, RenderPlugin,
+        Rig2dPlugin, SplineTerrain2dPlugin,
         lighting::SpotLight,
         material::{MaterialInstance2d, TileFilterTarget, TileSurfaceFilter},
         particles::ParticlePlugin,
@@ -30,6 +31,9 @@ use engine::{
 };
 #[cfg(not(target_family = "wasm"))]
 use engine::{physics2d::ColliderParts2d, tilemap::Tilemap};
+#[cfg(test)]
+#[path = "authored_scene/diamond_tests.rs"]
+mod diamond_tests;
 #[path = "common/pixel_glyphs.rs"]
 mod pixel_glyphs;
 #[path = "common/scene_menu.rs"]
@@ -100,16 +104,24 @@ struct SmokeInteract {
 struct SmokeMove(Vec2);
 
 #[cfg(not(target_family = "wasm"))]
-fn smoke_move_arg() -> Option<Vec2> {
+fn smoke_move_arg() -> Result<Option<Vec2>, &'static str> {
+    const INVALID: &str = "code=invalid_input path=--smoke-move expected two finite axes, pass X,Y";
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--smoke-move" {
-            let value = args.next()?;
-            let (x, y) = value.split_once(',')?;
-            return Some(Vec2::new(x.parse().ok()?, y.parse().ok()?));
+            let value = args.next().ok_or(INVALID)?;
+            let (x, y) = value.split_once(',').ok_or(INVALID)?;
+            let movement = Vec2::new(
+                x.parse().map_err(|_| INVALID)?,
+                y.parse().map_err(|_| INVALID)?,
+            );
+            return movement
+                .is_finite()
+                .then_some(Some(movement))
+                .ok_or(INVALID);
         }
     }
-    None
+    Ok(None)
 }
 
 fn begin(_: &mut World, res: &mut Resources) {
@@ -138,6 +150,14 @@ fn load(world: &mut World, res: &mut Resources) {
     }) = res.get::<AssetServer>().and_then(|s| s.get(&loading.0))
     else {
         return;
+    };
+    let projection = match doc.game_projection() {
+        Ok(projection) => projection,
+        Err(error) => {
+            eprintln!("Could not load scene.properties.game_projection: {error}");
+            res.remove::<Loading>();
+            return;
+        }
     };
     let mut registry = ComponentRegistry::with_engine_defaults();
     let mut prefabs = PrefabRegistry::default();
@@ -193,7 +213,13 @@ fn load(world: &mut World, res: &mut Resources) {
                     engine::scene_sdk::menu_cue_sounds::sounds(doc),
                 )
             });
-            let bounds = starter::painted_bounds_px(doc);
+            let bounds = starter::game_bounds_px(doc, projection);
+            let diamond = projection == GridProjection::Isometric2to1;
+            let starter_placements = if diamond {
+                place_diamond_entities(world, doc, &live)
+            } else {
+                Vec::new()
+            };
             let manifest = manifest.clone();
             let assets = res.get_mut::<AssetServer>().unwrap();
             let uses_starter_art = manifest.files.contains_key(starter::STARTER_ATLAS_ASSET);
@@ -201,17 +227,31 @@ fn load(world: &mut World, res: &mut Resources) {
             let atlas = uses_starter_art.then(|| assets.load_image(starter::STARTER_ATLAS_ASSET));
             let own_tilesets = own_tilesets.map(|o| o.load(assets));
             let mut starter_player = None;
-            let mut center = center;
+            // Collision is authored independently of the presence of an atlas.
+            if diamond || atlas.is_some() {
+                painted.spawn(world, atlas.as_ref());
+            }
             if let Some(atlas) = &atlas {
-                painted.spawn(world, atlas);
                 let cast = spawn_starter_actors(world, scene_order, atlas, tile_size);
+                for placement in starter_placements {
+                    placement.apply(world);
+                }
                 if let Some(player) = cast.player {
                     actor_ids.insert(0, player);
                     starter_player = Some((player, cast.player_speed));
-                    res.insert(StarterCamera { tile_size, bounds });
-                    center = starter_camera_target(world, player, tile_size, bounds);
                 }
             }
+            let camera = StarterCamera {
+                tile_size,
+                bounds,
+                projection,
+            };
+            let mut center = center;
+            if diamond || starter_player.is_some() {
+                center = camera.initial_center(world, actor_ids.first().copied(), center);
+                res.insert(camera);
+            }
+            res.insert(projection);
             if let Some(own) = own_tilesets {
                 res.insert(own);
             }
@@ -229,7 +269,9 @@ fn load(world: &mut World, res: &mut Resources) {
                 look.lights.enabled = true;
                 res.insert(look);
             }
-            res.insert(AudioListener2d::from_xy(center.x, center.y));
+            // Sound sources and listeners both live on the unprojected game map.
+            let listener = projection.to_logical(center);
+            res.insert(AudioListener2d::from_xy(listener.x, listener.y));
             if let Some((menu, sounds)) = menu {
                 install_font(res);
                 scene_menu::install(
@@ -450,8 +492,8 @@ impl PaintedTiles {
         Self { project, collision }
     }
 
-    fn spawn(self, world: &mut World, atlas: &Handle<engine::assets::ImageAsset>) {
-        if let Some((project, config)) = self.project {
+    fn spawn(self, world: &mut World, atlas: Option<&Handle<engine::assets::ImageAsset>>) {
+        if let (Some((project, config)), Some(atlas)) = (self.project, atlas) {
             // Layers in Studio's order, so an own-tileset map stacks between them as in Studio.
             let mut map = tilemap::Tilemap::new(std::sync::Arc::new(project), config);
             map.set_tileset_image(tilemap::starter::STARTER_TILESET_UID, atlas.clone());
@@ -463,29 +505,114 @@ impl PaintedTiles {
     }
 }
 
-/// A starter scene's camera follows the player within the painted map, as in Play mode.
+/// The starter atlas stores a sprite offset for a top-left cell origin.
+/// In a diamond scene the cell centre itself is the projected pivot. Retain
+/// any explicitly authored layer and depth when installing the starter cast.
+struct StarterPlacement {
+    entity: Entity,
+    layer: RenderLayer,
+    depth: Option<YSort>,
+}
+
+impl StarterPlacement {
+    fn apply(self, world: &mut World) {
+        if let Ok(mut sprite) = world.get::<&mut engine::render::Sprite>(self.entity)
+            && let Some(rect) = sprite.source_rect
+        {
+            let size = rect.size().as_vec2();
+            sprite.pivot = Vec2::new(size.x * 0.5, size.y);
+        }
+        let _ = world.insert_one(self.entity, self.layer);
+        if let Some(depth) = self.depth {
+            let _ = world.insert_one(self.entity, depth);
+        } else {
+            // The generated top-down Y sort would otherwise move the anchor.
+            let _ = world.remove_one::<YSort>(self.entity);
+        }
+    }
+}
+
+fn place_diamond_entities(
+    world: &mut World,
+    doc: &SceneDocument,
+    live: &engine::scene_sdk::InstantiatedScene,
+) -> Vec<StarterPlacement> {
+    let mut starter_placements = Vec::new();
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "authored tile sides are below 2^24"
+    )]
+    let size = doc.tile_size.max(1) as f32;
+    let foot = starter::game_foot_offset(GridProjection::Isometric2to1, size);
+    for id in doc.entities.keys() {
+        let entity = live.scene_to_ecs[id];
+        let starter = world.get::<&starter::PlayerSpawn>(entity).is_ok()
+            || world.get::<&starter::SampleNpc>(entity).is_ok()
+            || world.get::<&starter::SampleProp>(entity).is_ok();
+        if starter {
+            starter_placements.push(StarterPlacement {
+                entity,
+                layer: world
+                    .get::<&RenderLayer>(entity)
+                    .map_or(RenderLayer::ACTORS, |l| *l),
+                depth: world.get::<&YSort>(entity).ok().map(|s| *s),
+            });
+        }
+        let _ = world.insert_one(
+            entity,
+            ProjectedEntity2d {
+                scene_id: id.0,
+                foot_offset: if starter { foot } else { Vec2::ZERO },
+            },
+        );
+    }
+    starter_placements
+}
+
+fn game_projection(res: &Resources) -> GridProjection {
+    res.get::<GridProjection>().copied().unwrap_or_default()
+}
+
+/// Camera positions and shake are view pixels. Movement and map bounds stay logical.
 struct StarterCamera {
     tile_size: u32,
     bounds: Option<(Vec2, Vec2)>,
+    projection: GridProjection,
 }
 
-/// Where the camera looks for an actor: its feet, kept inside the painted map.
-fn starter_camera_target(
-    world: &World,
-    actor: Entity,
-    tile_size: u32,
-    bounds: Option<(Vec2, Vec2)>,
-) -> Vec2 {
-    #[allow(clippy::cast_precision_loss, reason = "tile sizes are far below 2^24")]
-    let foot = starter::foot_offset(tile_size.max(1) as f32);
-    let target = world
-        .get::<&Transform>(actor)
-        .map(|t| t.position.truncate() + foot)
-        .unwrap_or_default();
-    // Half of the 320 x 180 view.
-    bounds.map_or(target, |b| {
-        starter::clamp_camera(target, b, Vec2::new(160.0, 90.0))
-    })
+impl StarterCamera {
+    fn initial_center(&self, world: &World, actor: Option<Entity>, fallback: Vec2) -> Vec2 {
+        if let Some(actor) = actor {
+            return self.target(world, actor);
+        }
+        let center = self.bounds.map_or(fallback, |(min, max)| (min + max) * 0.5);
+        self.projection.to_view(center)
+    }
+
+    fn target(&self, world: &World, actor: Entity) -> Vec2 {
+        let foot = if self.projection == GridProjection::Isometric2to1 {
+            world
+                .get::<&ProjectedEntity2d>(actor)
+                .map_or(Vec2::ZERO, |p| p.foot_offset)
+        } else {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "authored tile sides are below 2^24"
+            )]
+            let size = self.tile_size.max(1) as f32;
+            starter::foot_offset(size)
+        };
+        let logical = world
+            .get::<&Transform>(actor)
+            .map(|t| t.position.truncate() + foot)
+            .unwrap_or_default();
+        starter::game_camera_center(
+            self.projection,
+            logical,
+            self.bounds,
+            Vec2::new(160.0, 90.0),
+        )
+    }
 }
 
 fn follow_camera(world: &mut World, res: &mut Resources) {
@@ -495,7 +622,7 @@ fn follow_camera(world: &mut World, res: &mut Resources) {
     let Some(&active) = cast.actors.get(cast.active) else {
         return;
     };
-    let target = starter_camera_target(world, active, camera.tile_size, camera.bounds);
+    let target = camera.target(world, active);
     let dt = res.get::<Time>().map_or(0.0, |t| t.delta_secs());
     let alpha = (dt * 8.0).clamp(0.0, 1.0);
     let shake = res.get::<CameraShake>().map_or(Vec2::ZERO, |s| s.0);
@@ -703,9 +830,14 @@ fn talk(world: &mut World, res: &mut Resources) {
     if scene_menu::is_open(res) {
         return;
     }
-    let pressed = res
-        .get::<InputState>()
-        .is_some_and(|i| i.key_just_pressed(KeyCode::KeyE) || i.key_just_pressed(KeyCode::Space));
+    let pressed = res.get::<InputState>().is_some_and(|i| {
+        i.key_just_pressed(KeyCode::KeyE)
+            || i.key_just_pressed(KeyCode::Space)
+            || (game_projection(res) == GridProjection::Isometric2to1
+                && res
+                    .get::<ActionMap>()
+                    .is_some_and(|map| i.action_just_pressed(map, "confirm")))
+    });
     let Some(scripts) = res.get::<Scripts>() else {
         return;
     };
@@ -953,7 +1085,14 @@ fn draw_banner(world: &mut World, res: &mut Resources) {
         (banner.text, Vec2::new(6.0, 4.0)),
     ] {
         if let Ok(mut t) = world.get::<&mut Transform>(entity) {
-            t.position = (origin + offset).extend(0.0);
+            // The backing is extracted with world sprites. Text glyphs are
+            // already laid out in view pixels by the text plugin.
+            let pos = if entity == banner.backing {
+                game_projection(res).to_logical(origin + offset)
+            } else {
+                origin + offset
+            };
+            t.position = pos.extend(0.0);
         }
         if let Ok(mut v) = world.get::<&mut Visibility>(entity) {
             v.visible = line.is_some();
@@ -966,20 +1105,38 @@ fn draw_banner(world: &mut World, res: &mut Resources) {
     }
 }
 
-fn interact(world: &mut World, res: &mut Resources) {
-    let input = res.get::<InputState>().unwrap();
+/// Input is in view directions. Convert it once at the controller boundary,
+/// preserving analog strength and leaving all physics and scripts in map pixels.
+fn actor_movement(res: &Resources) -> Vec2 {
+    let projection = game_projection(res);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(movement) = res.get::<SmokeMove>() {
+        return projection.logical_direction(movement.0.normalize_or_zero());
+    }
+    let Some(input) = res.get::<InputState>() else {
+        return Vec2::ZERO;
+    };
     let axis = |positive, negative| {
         f32::from(input.key_pressed(positive)) - f32::from(input.key_pressed(negative))
     };
-    let movement = Vec2::new(
+    let keys = Vec2::new(
         axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) + axis(KeyCode::KeyD, KeyCode::KeyA),
         axis(KeyCode::ArrowDown, KeyCode::ArrowUp) + axis(KeyCode::KeyS, KeyCode::KeyW),
     )
     .normalize_or_zero();
-    #[cfg(not(target_family = "wasm"))]
-    let movement = res
-        .get::<SmokeMove>()
-        .map_or(movement, |m| m.0.normalize_or_zero());
+    let direction = if projection == GridProjection::Isometric2to1
+        && keys == Vec2::ZERO
+        && let Some(map) = res.get::<ActionMap>()
+    {
+        input.movement_axis(map)
+    } else {
+        keys
+    };
+    projection.logical_direction(direction)
+}
+
+fn interact(world: &mut World, res: &mut Resources) {
+    let movement = actor_movement(res);
     let dt = res.get::<Time>().unwrap().fixed_delta_secs();
     let Some(cast) = res.get_mut::<Cast>() else {
         return;
@@ -1029,11 +1186,18 @@ fn select_actor(world: &mut World, res: &mut Resources) {
         return;
     }
     cast.active = (cast.active + 1) % cast.actors.len();
+    let actor = cast.actors[cast.active];
     let position = world
-        .get::<&Transform>(cast.actors[cast.active])
+        .get::<&Transform>(actor)
         .ok()
         .map(|t| t.position.truncate());
     if let Some(position) = position {
+        let position = match res.get::<StarterCamera>() {
+            Some(camera) if camera.projection == GridProjection::Isometric2to1 => {
+                camera.target(world, actor)
+            }
+            _ => position,
+        };
         let shake = res.get::<CameraShake>().map_or(Vec2::ZERO, |s| s.0);
         for cam in world.query::<&mut Camera2d>().iter() {
             cam.position = position + shake;
@@ -1495,8 +1659,15 @@ pub(crate) fn main() {
         // A liveness guard, not a speed gate: the hosted macOS runner ran the destruction wall at
         // about 28 ms a frame, 539 of 600 ticks in 15 s, so the deadline leaves room for that.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        if let Some(direction) = smoke_move_arg() {
-            app.resources.insert(SmokeMove(direction));
+        match smoke_move_arg() {
+            Ok(Some(direction)) => {
+                app.resources.insert(SmokeMove(direction));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
         }
         let talks = std::env::args().filter(|a| a == "--smoke-interact").count();
         if talks != 0 {
