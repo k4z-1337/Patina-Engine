@@ -1794,23 +1794,27 @@ impl Session {
             &self.prefabs,
             a.dry_run,
             |before, staged| {
-                a.review.inspect(before, staged, || {
-                    let mut problems = crate::validate::scene_problems(
-                        &self.root,
-                        &folder,
-                        staged,
-                        &self.registry,
-                        &self.prefabs,
-                        self.scripts.drafts(),
-                        &mut self.import_checks,
-                    );
-                    // If the report needs paging, a blocking error still comes first.
-                    problems.sort_by_key(|p| p.severity != engine_scene::ProblemSeverity::Error);
-                    Ok(crate::validate::report(
-                        &problems,
-                        transaction.expected_revision,
-                    ))
-                })
+                a.review.inspect(
+                    before,
+                    staged,
+                    |candidate| {
+                        crate::validate::scene_problems(
+                            &self.root,
+                            &folder,
+                            candidate,
+                            &self.registry,
+                            &self.prefabs,
+                            self.scripts.drafts(),
+                            &mut self.import_checks,
+                        )
+                    },
+                    |problems| {
+                        Ok(crate::validate::report(
+                            problems,
+                            transaction.expected_revision,
+                        ))
+                    },
+                )
             },
         );
         use engine_scene::command_bus::{ReviewError, ReviewedBatch};

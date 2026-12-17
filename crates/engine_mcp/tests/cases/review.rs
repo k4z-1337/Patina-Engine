@@ -84,6 +84,7 @@ fn a_broken_import_vetoes_the_entire_batch_and_the_repair_can_reuse_the_key() {
     let prior = c.call("history_list", json!({}), true);
     let mut request = move_guide(false);
     request["idempotency_key"] = json!("fix-art");
+    request["review"]["no_new_problems"] = json!(true);
     request["edits"].as_array_mut().unwrap().push(json!({
         "op":"entity.spawn","name":"Ghost","position":[32,32],
         "components":{"engine.sprite_source":{"source":"art/missing.aseprite","sheet":"main","clip":"idle"}}

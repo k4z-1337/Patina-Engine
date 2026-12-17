@@ -1,9 +1,10 @@
 //! Optional review of a named transaction. The command bus calls this while
 //! the candidate is private. Even an oversized diff must veto publication.
-use engine_scene::SceneDocument;
 use engine_scene::review::{DiffError, MAX_DIFF_BYTES, MAX_DIFF_ROWS, transaction_diff};
+use engine_scene::{ProblemSeverity, SceneDocument, ValidationProblem};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +13,8 @@ pub(super) struct Request {
     diff: bool,
     #[serde(default)]
     require_valid: bool,
+    #[serde(default)]
+    no_new_problems: bool,
 }
 
 impl Request {
@@ -19,9 +22,10 @@ impl Request {
         &self,
         before: &SceneDocument,
         staged: &SceneDocument,
-        validate: impl FnOnce() -> Result<Value, Value>,
+        mut validate: impl FnMut(&SceneDocument) -> Vec<ValidationProblem>,
+        summarize: impl FnOnce(&[ValidationProblem]) -> Result<Value, Value>,
     ) -> Result<Option<Value>, Value> {
-        if !self.diff && !self.require_valid {
+        if !self.diff && !self.require_valid && !self.no_new_problems {
             return Ok(None);
         }
         let mut report = json!({});
@@ -37,23 +41,81 @@ impl Request {
             })?;
             report["diff"] = json!(rows);
         }
-        if self.require_valid {
-            let checks = validate()?;
-            if checks.get("errors").and_then(Value::as_u64) != Some(0) {
-                let first = checks["problems"].as_array().and_then(|problems| {
-                    problems.iter().find(|issue| issue["severity"] == "error")
-                });
-                let hint = first.and_then(|v| v["hint"].as_str().or_else(|| v["finding"]["hint"].as_str()))
-                    .unwrap_or("Inspect the staged problems, repair the named edits and preview the same revision again.");
+        if self.require_valid || self.no_new_problems {
+            let mut problems = validate(staged);
+            // The same issue can occur more than once. Match occurrences before
+            // paging so existing warnings cannot mask an additional failure.
+            let new = if self.no_new_problems {
+                novel(&validate(before), &problems)?
+            } else {
+                None
+            };
+            problems.sort_by_key(|p| p.severity != ProblemSeverity::Error);
+            let checks = summarize(&problems)?;
+            let blocking = self.require_valid && checks["errors"].as_u64() != Some(0);
+            if new.is_some() || blocking {
+                let (path, expected, got, first) = if let Some((count, first)) = new {
+                    (
+                        "review.no_new_problems",
+                        json!({"new_problems":0}),
+                        json!({"new_problems":count}),
+                        first,
+                    )
+                } else {
+                    (
+                        "review.require_valid",
+                        json!({"errors":0}),
+                        json!({"errors":checks["errors"]}),
+                        checks["problems"][0].clone(),
+                    )
+                };
+                let hint = first["hint"]
+                    .as_str()
+                    .or_else(|| first["finding"]["hint"].as_str())
+                    .unwrap_or("Repair the offending edit and preview the same revision again.");
                 return Err(json!({
-                    "code":"review_rejected","path":"review.require_valid",
+                    "code":"review_rejected","path":path,
                     "message":"The staged scene did not pass review. No edit was published.",
-                    "expected":{"errors":0},"got":{"errors":checks["errors"]},
-                    "offender":first,"hint":hint,"mutated":false,"review":report,"validation":checks,
+                    "expected":expected,"got":got,"offender":first,
+                    "hint":hint,"mutated":false,"review":report,"validation":checks,
                 }));
             }
             report["validation"] = checks;
         }
         Ok(Some(report))
     }
+}
+
+fn novel(
+    before: &[ValidationProblem],
+    after: &[ValidationProblem],
+) -> Result<Option<(u64, Value)>, Value> {
+    let overflow = || {
+        super::failure(
+            "review_too_large",
+            "Too many validation findings",
+            "review.no_new_problems",
+            "Review smaller edits.",
+        )
+    };
+    let mut seen = BTreeMap::<String, u64>::new();
+    for p in before {
+        let key = crate::validate::problem_json(p).to_string();
+        let count = seen.entry(key).or_default();
+        *count = count.checked_add(1).ok_or_else(overflow)?;
+    }
+    let mut first = None;
+    let mut new = 0_u64;
+    for p in after {
+        let row = crate::validate::problem_json(p);
+        if let Some(left) = seen.get_mut(&row.to_string())
+            && let Some(next) = left.checked_sub(1)
+        {
+            *left = next;
+        } else {
+            first.get_or_insert(row);
+            new = new.checked_add(1).ok_or_else(overflow)?;
+        }
+    }
+    Ok(first.map(|row| (new, row)))
 }
