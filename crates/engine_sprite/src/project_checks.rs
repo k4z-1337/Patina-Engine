@@ -328,6 +328,31 @@ pub fn scene_problems<'a>(
     checks: &mut ImportChecks,
 ) -> Vec<ValidationProblem> {
     let mut problems = validate_scene(doc, registry, prefabs, validators);
+    if let Err(issue) = export::check_projection(doc, registry, prefabs) {
+        problems.push(ValidationProblem {
+            severity: ProblemSeverity::Error,
+            entity: issue
+                .entity
+                .as_deref()
+                .and_then(|v| v.parse().ok())
+                .map(engine_scene::SceneEntityId),
+            code: Some(issue.code),
+            message: issue.message,
+            finding: Some(ProblemFinding {
+                code: issue.code.into(),
+                path: issue.path,
+                expected: issue.expected,
+                got: issue.got,
+                hint: issue.hint,
+            }),
+            asset_ref: None,
+            diagnostic: None,
+            asset_kind: None,
+            parameter: None,
+            material: None,
+            size: None,
+        });
+    }
     let root = place.root.filter(|r| r.exists());
     let mut compiled = BTreeMap::new();
     let mut check = |used: &BTreeSet<String>| {

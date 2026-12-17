@@ -2,6 +2,8 @@
 //! Windows, or macOS. Native desktop targets build on their matching host OS; Web builds
 //! from any OS.
 mod issue;
+mod projection;
+pub use projection::check_projection;
 pub(crate) mod tile_filters;
 use super::{SpriteDocument, files};
 pub use issue::ExportIssue;
@@ -929,6 +931,7 @@ fn prepare(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> ExportResult<Prepared> {
+    check_projection(doc, registry, prefabs)?;
     let root = root.to_owned();
     let mut artwork: u64 = 0;
     let mut verified = checked_menu_sounds(&root, doc)?;
