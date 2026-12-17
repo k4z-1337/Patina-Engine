@@ -63,8 +63,8 @@ pub fn build_animation_set(cooked: CookedSprite, assets: &mut AssetServer) -> An
         .into_iter()
         .map(|c| AsepriteTag {
             name: c.name,
-            from: c.from,
-            to: c.to,
+            from: usize::from(c.from),
+            to: usize::from(c.to),
             direction: match c.direction {
                 Direction::Forward => PlayDirection::Forward,
                 Direction::Reverse => PlayDirection::Reverse,
