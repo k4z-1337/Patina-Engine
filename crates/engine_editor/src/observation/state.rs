@@ -243,3 +243,111 @@ pub(super) fn snapshot(
         "errors":errors,"omitted_errors":omitted_errors.to_string()
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BehaviorTemplateKind;
+
+    fn inspect(studio: &StudioState, subject: Option<u64>) -> Value {
+        let request = GameFrameRequest::checked(None, true, subject).unwrap();
+        snapshot(studio, request, None, 0).unwrap()
+    }
+
+    #[test]
+    fn a_preview_player_needs_no_fabricated_scene_id() {
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Empty stage", 32);
+        studio.delete_selected_entity().unwrap();
+        studio.start_play().unwrap();
+        let frame = inspect(&studio, None);
+        assert_eq!(frame["tick"], "0");
+        assert!(frame["player"]["id"].is_null());
+        assert_eq!(frame["player"]["xy"], json!([0., 0.]));
+        assert_eq!(frame["player"]["enabled"], true);
+        assert_eq!(frame["entities"], json!([]));
+        studio.stop_play();
+        studio
+            .set_scene_property("game_projection", Some(json!("isometric_2_to_1")))
+            .unwrap();
+        studio.start_play().unwrap();
+        let frame = inspect(&studio, None);
+        // A scenery-only diamond retains an input target without drawing it.
+        assert!(frame["player"]["id"].is_null());
+        assert_eq!(frame["player"]["enabled"], false);
+    }
+
+    #[test]
+    fn a_subject_beyond_the_page_is_sampled_by_scene_id() {
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Field trip", 32);
+        for x in 0..34_u16 {
+            studio
+                .place_prefab_at("npc.villager", Vec2::new(f32::from(x) * 32., 64.))
+                .unwrap();
+        }
+        let last = studio.doc.entities.keys().next_back().unwrap().0;
+        let page = inspect(&studio, None);
+        assert_eq!(page["entities"].as_array().unwrap().len(), MAX_ENTITIES);
+        assert_eq!(page["omitted_entities"], "3");
+        let single = inspect(&studio, Some(last));
+        assert_eq!(single["entities"][0]["id"], last.to_string());
+        assert_eq!(single["omitted_entities"], "34");
+        assert_eq!(single["entities"][0]["anchor_in_crop"], false);
+    }
+
+    #[test]
+    fn script_diagnostics_and_shaken_camera_are_sampled_after_the_intent() {
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Bell", 32);
+        studio
+            .set_scene_property(
+                "camera_shakes",
+                Some(json!({
+                    "tremor":{"kind":"kick","x":[3,-2],"y":[0,1],"hold_ticks":2}
+                })),
+            )
+            .unwrap();
+        let bell = studio
+            .place_prefab_at("npc.villager", Vec2::X * 32.)
+            .unwrap();
+        studio
+            .attach_behavior_template(bell, BehaviorTemplateKind::EmptyScript, false)
+            .unwrap();
+        studio.update_active_script_source(
+            r#"object Bell
+  on interact(player)
+    do patina.camera_shake(to: player, preset: "tremor")
+    do patina.haptic(to: player, pattern: "bell")
+  end
+end
+"#
+            .to_owned(),
+        );
+        studio.start_play().unwrap();
+        studio.interact_with_entity_in_play(bell);
+        studio.step_play(0.05, Vec2::ZERO);
+        let frame = inspect(&studio, None);
+        assert_eq!(frame["camera"]["shake"], json!([3., 0.]));
+        let center = studio.camera_center() + Vec2::new(3., 0.);
+        assert_eq!(frame["camera"]["center"], json!(center.to_array()));
+        assert_eq!(
+            frame["errors"][0]["code"],
+            engine_script::unplayed::HAPTIC_NOT_PLAYED
+        );
+        assert_eq!(frame["errors"][0]["entity"], bell.0.to_string());
+        assert_eq!(frame["errors"][0]["script_tick"], "1");
+        assert_eq!(frame["tick"], "1");
+        assert_eq!(frame["script_tick"], "2");
+        for _ in 0..12 {
+            studio.interact_with_entity_in_play(bell);
+        }
+        let frame = inspect(&studio, None);
+        let total = studio.pie.as_ref().unwrap().script_not_played.len();
+        assert_eq!(frame["errors"].as_array().unwrap().len(), MAX_ERRORS);
+        assert_eq!(
+            frame["omitted_errors"],
+            u64::try_from(total - MAX_ERRORS).unwrap().to_string()
+        );
+    }
+}
