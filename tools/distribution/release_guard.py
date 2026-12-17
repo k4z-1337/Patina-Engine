@@ -42,6 +42,12 @@ def listing(endpoint):
     return [item for page in pages for item in page]
 
 
+def checked_id(release, source):
+    if not isinstance(release, dict) or type(release.get("id")) is not int or release["id"] <= 0:
+        raise ValueError(f"{source} returned an invalid release id")
+    return release["id"]
+
+
 def find_draft(tag, expected_id=None):
     releases = listing(RELEASES)
     if expected_id is not None and any(
@@ -52,8 +58,9 @@ def find_draft(tag, expected_id=None):
         return None
     if len(matches) != 1 or matches[0]["draft"] is not True:
         raise ValueError(f"{tag} already published or matches multiple releases")
-    if expected_id is not None and matches[0]["id"] != expected_id:
-        raise ValueError(f"{tag} draft {expected_id} was replaced by {matches[0]['id']}")
+    found_id = checked_id(matches[0], "release listing")
+    if expected_id is not None and found_id != expected_id:
+        raise ValueError(f"{tag} draft {expected_id} was replaced by {found_id}")
     return matches[0]
 
 
@@ -112,6 +119,20 @@ def verify_draft(tag, release_id, fields, previous, files=None):
             time.sleep(delay)
 
 
+def check_write_response(method, reply, tag, existing):
+    # Only report IDs and flags. Check mutable metadata via the independent
+    # listing, never by accepting the echoed title, notes or prerelease flag.
+    release_id = checked_id(reply, method)
+    if reply.get("draft") is not True:
+        flag = "False" if reply.get("draft") is False else "invalid"
+        raise ValueError(f"{method} release id={release_id} returned draft={flag}, expected True")
+    if reply.get("tag_name") != tag:
+        raise ValueError(f"{method} release id={release_id} returned tag_name_matches=False")
+    if existing and release_id != existing["id"]:
+        raise ValueError(f"{method} returned id={release_id}, expected id={existing['id']}")
+    return release_id
+
+
 def prepare_draft(tag, notes, root):
     if re.search(r"-dev\.[0-9]+$", tag):
         raise ValueError("development builds cannot be drafted")
@@ -123,7 +144,9 @@ def prepare_draft(tag, notes, root):
         # An interrupted upload may have a subset. Never remove unexpected files.
         inventory(existing["id"], files)
         method, endpoint = "PATCH", f"{RELEASES}/{existing['id']}"
-        payload = fields
+        # GitHub can clear a draft's pending tag when PATCH omits tag_name.
+        # Preserve it explicitly, as gh release edit does (cli/cli#5422).
+        payload = dict(fields, tag_name=tag)
     else:
         method, endpoint = "POST", RELEASES
         payload = dict(fields, tag_name=tag, draft=True)
@@ -131,11 +154,7 @@ def prepare_draft(tag, notes, root):
     check_tag(tag)
     result = subprocess.run(["gh", "api", "--method", method, endpoint, "--input", "-"],
                             input=json.dumps(payload), check=True, text=True, stdout=subprocess.PIPE)
-    draft = json.loads(result.stdout)
-    release_id = draft["id"]
-    if (draft["draft"] is not True or draft["tag_name"] != tag or type(release_id) is not int
-            or (existing and release_id != existing["id"])):
-        raise ValueError(f"unexpected release returned for {tag}")
+    release_id = check_write_response(method, json.loads(result.stdout), tag, existing)
 
     # Replace only this version's six files. Verify the server's final state independently.
     verify_draft(tag, release_id, fields, existing)

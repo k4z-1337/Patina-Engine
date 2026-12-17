@@ -81,6 +81,7 @@ class DraftTests(unittest.TestCase):
         # Optional snapshots returned by successive listings before they catch up.
         self.release_views = []
         self.asset_views = []
+        self.write_reply = {}
         self.sleep = self.enterContext(patch("time.sleep"))
         self.writes = []
         self.after_upload = lambda: None
@@ -124,8 +125,12 @@ class DraftTests(unittest.TestCase):
                 self.assertEqual(method, "PATCH")
                 self.assertTrue(any(a.endswith("/releases/17") for a in args))
                 self.assertNotIn("draft", fields)
+                # A draft update can drop its pending tag if the request omits
+                # tag_name. The placeholder here is synthetic (cli/cli#5422).
+                if "tag_name" not in fields:
+                    self.releases[0]["tag_name"] = "untagged-fixture"
                 self.releases[0].update(fields)
-            reply = dict(self.releases[0])
+            reply = {**self.releases[0], **self.write_reply}
             self.after_write()
         else:
             self.assertIn("--paginate", args)
@@ -169,6 +174,57 @@ class DraftTests(unittest.TestCase):
         self.prepare()
         self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
         self.assertEqual(self.writes, ["PATCH", "upload"])
+
+    def test_resume_empty_draft_after_creation_timed_out(self):
+        self.releases.clear()
+        self.after_write = lambda: self.release_views.extend([[] for _ in range(5)])
+        with self.assertRaisesRegex(ValueError, "17.*not visible"):
+            self.prepare()
+        self.assertEqual(self.writes, ["POST"])
+        self.assertEqual(self.assets, [])
+
+        # The next invocation can now see the draft created in the first one.
+        self.after_write = lambda: None
+        self.prepare()
+        self.assertEqual(self.writes, ["POST", "PATCH", "upload"])
+        self.assertEqual(self.releases[0]["tag_name"], TAG)
+        self.assertEqual(self.releases[0]["id"], 17)
+        self.assertCountEqual([asset["name"] for asset in self.assets], self.files)
+        calls = [c.args[0] for c in self.run_gh.call_args_list]
+        upload = next(i for i, args in enumerate(calls) if args[1:3] == ["release", "upload"])
+        self.assertTrue(any(args[-1].endswith("/releases/17/assets") for args in calls[upload + 1:]))
+
+    def test_patch_reply_metadata_is_checked_against_the_server(self):
+        self.write_reply = {"name": "Old name", "body": "Old notes", "prerelease": False}
+        self.prepare()
+        self.assertEqual(self.writes, ["PATCH", "upload"])
+        self.assertEqual(self.releases[0]["body"], NOTES)
+        self.assertIs(self.releases[0]["prerelease"], True)
+
+    def test_invalid_listing_id_stops_before_patch(self):
+        for invalid in (None, False, "17", 0, -1):
+            with self.subTest(invalid=invalid):
+                self.releases[0]["id"] = invalid
+                with self.assertRaisesRegex(ValueError, "listing.*invalid release id"):
+                    self.prepare()
+                self.assertEqual(self.writes, [])
+
+    def test_wrong_write_identity_reports_only_the_failed_field_and_safe_values(self):
+        for field, value, diagnosis in (
+            ("draft", False, r"PATCH.*draft=False"),
+            ("tag_name", "private-tag", r"PATCH.*tag_name.*match.*False"),
+            ("id", 18, r"PATCH.*id=18.*id=17"),
+            ("id", True, r"PATCH.*invalid.*id"),
+            ("id", "private-id", r"PATCH.*invalid.*id"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.writes.clear()
+                self.write_reply = {field: value, "name": "private-name", "body": "private-notes"}
+                with self.assertRaisesRegex(ValueError, diagnosis) as error:
+                    self.prepare()
+                self.assertNotIn("private-", str(error.exception))
+                self.assertEqual(self.writes, ["PATCH"])
+                self.sleep.assert_not_called()
 
     def test_new_draft_never_visible_stops_before_upload(self):
         self.releases.clear()
