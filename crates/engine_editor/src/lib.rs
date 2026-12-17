@@ -33,6 +33,8 @@ pub mod live_session;
 #[cfg(not(target_family = "wasm"))]
 mod media_editor;
 #[cfg(not(target_family = "wasm"))]
+pub mod observation;
+#[cfg(not(target_family = "wasm"))]
 mod physics_gizmos;
 #[cfg(not(target_family = "wasm"))]
 pub mod project_upgrade;

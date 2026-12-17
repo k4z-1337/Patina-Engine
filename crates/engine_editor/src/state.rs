@@ -433,7 +433,7 @@ pub struct LivePieRuntime {
     pub active_interaction: Option<(String, String)>,
     /// Authoritative fixed-tick Patina Script runtime (`S1`).
     pub script_runtime: ScriptRuntime,
-    scene_tweens: engine_scene::tween::SceneTweens,
+    pub(crate) scene_tweens: engine_scene::tween::SceneTweens,
     /// The scene's camera shakes, played on the player's camera from script cues
     /// (`engine_script::camera`), as the exported game plays them.
     pub(crate) scene_camera: engine_script::camera::SceneCamera,
@@ -449,7 +449,11 @@ pub struct LivePieRuntime {
     pub(crate) camera_shake: Vec2,
     /// Map of `asset_path -> running draft_rev` currently active in `script_runtime`.
     pub running_script_revs: BTreeMap<String, u64>,
-    /// Monotonic simulation tick counter for `script_runtime`.
+    /// Authored map revision used to fork this world. Later edits keep their own revision.
+    pub play_revision: u64,
+    /// Completed 20 Hz world steps. One-shot interactions may advance only the script clock.
+    pub world_tick: u64,
+    /// Next simulation tick for `script_runtime`.
     pub script_tick: u64,
     pub(crate) sensor_reader: engine_core::EventReader<engine_ecs::physics2d::SensorEvent2d>,
     /// Accumulated seconds toward the next `20 Hz` (`0.05 s`) fixed script tick.
@@ -639,6 +643,45 @@ impl LivePieRuntime {
 
 #[cfg(not(target_family = "wasm"))]
 impl LivePieRuntime {
+    /// Restore the patrol phase only when all actors and their spawn points
+    /// still match the newly opened map. Verify the entire set before writing.
+    pub(crate) fn restore_journey_patrols(
+        &mut self,
+        saved: &BTreeMap<u64, [u32; 3]>,
+    ) -> Result<(), String> {
+        let current = self.patrol_checkpoint();
+        if current.keys().ne(saved.keys()) || current.len() != self.npc_patrols.len() {
+            return Err("The saved patrol actors differ from the opened scene.".into());
+        }
+        let mut updates = Vec::with_capacity(saved.len());
+        for (&id, &[x, y, direction]) in saved {
+            let [start_x, start_y, _] = current[&id];
+            if [x, y] != [start_x, start_y]
+                || ![1.0_f32.to_bits(), (-1.0_f32).to_bits()].contains(&direction)
+            {
+                return Err(format!(
+                    "Invalid patrol origin or direction for scene entity {id}."
+                ));
+            }
+            let Some(&entity) = self
+                .session
+                .map
+                .scene_to_ecs
+                .get(&SceneEntityId(id))
+                .filter(|e| self.npc_patrols.contains_key(*e))
+            else {
+                return Err(format!("No patrol for scene entity {id}."));
+            };
+            updates.push((entity, f32::from_bits(direction)));
+        }
+        for (entity, direction) in updates {
+            if let Some(patrol) = self.npc_patrols.get_mut(&entity) {
+                patrol.direction = direction;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn patrol_checkpoint(&self) -> BTreeMap<u64, [u32; 3]> {
         self.npc_patrols
             .iter()
@@ -4932,6 +4975,8 @@ impl StudioState {
                 reader: Default::default(),
             },
             running_script_revs,
+            play_revision: self.undo.revision(),
+            world_tick: 0,
             script_tick: 1,
             sensor_reader: Default::default(),
             fixed_tick_accum: 0.0,
@@ -5364,8 +5409,16 @@ impl StudioState {
         pie.fixed_tick_accum += dt;
         while pie.fixed_tick_accum >= 0.05 {
             pie.fixed_tick_accum -= 0.05;
+            let (Some(world_tick), Some(next_script_tick)) = (
+                pie.world_tick.checked_add(1),
+                pie.script_tick.checked_add(1),
+            ) else {
+                self.last_error_banner = Some("Play tick limit reached. Restart Play.".into());
+                return;
+            };
+            pie.world_tick = world_tick;
             let tick = pie.script_tick;
-            pie.script_tick += 1;
+            pie.script_tick = next_script_tick;
             let pool_opt = pie
                 .session
                 .app
@@ -8426,6 +8479,47 @@ mod studio_history_tests {
 #[cfg(test)]
 mod play_snapshot_tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn journey_patrols_validate_the_whole_set_before_restoring_phase() {
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_mut().unwrap();
+        let original = pie.patrol_checkpoint();
+        assert!(!original.is_empty());
+        let mut updated = original.clone();
+        for bits in updated.values_mut() {
+            bits[2] = (-1.0_f32).to_bits();
+        }
+        for field in 0..3 {
+            let mut invalid = updated.clone();
+            let (_, bits) = invalid.iter_mut().next_back().unwrap();
+            bits[field] ^= 1;
+            assert!(pie.restore_journey_patrols(&invalid).is_err());
+            assert_eq!(pie.patrol_checkpoint(), original);
+        }
+        assert!(pie.restore_journey_patrols(&BTreeMap::new()).is_err());
+        pie.restore_journey_patrols(&updated).unwrap();
+        assert_eq!(pie.patrol_checkpoint(), updated);
+    }
+
+    #[test]
+    fn play_observation_clock_counts_steps_separately_from_interactions() {
+        let mut studio = StudioState::new_with_sample();
+        let revision = studio.undo.revision();
+        studio.start_play().unwrap();
+        let pie = studio.pie.as_ref().unwrap();
+        assert_eq!((pie.play_revision, pie.world_tick), (revision, 0));
+        let target = *pie.session.map.scene_to_ecs.keys().min().unwrap();
+        studio.step_play(0.1, Vec2::ZERO);
+        studio.interact_with_entity_in_play(target);
+        let pie = studio.pie.as_ref().unwrap();
+        assert_eq!((pie.world_tick, pie.script_tick), (2, 4));
+        studio.stop_play();
+        studio.start_play().unwrap();
+        assert_eq!(studio.pie.as_ref().unwrap().world_tick, 0);
+    }
 
     /// The player's position after each Play step of a walk right, down, left and up, with
     /// `during` run on the map after the first step.

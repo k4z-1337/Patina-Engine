@@ -36,7 +36,7 @@ const PUMP_BUDGET: Duration = Duration::from_millis(4);
 const PUMP_MAX: u32 = 32;
 
 /// Borrowed for one pump only. Ordinary requests never render or allocate a frame.
-type FrameRenderer<'a> = dyn FnMut(&StudioState) -> Result<Vec<u8>, String> + 'a;
+type FrameRenderer<'a> = dyn FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String> + 'a;
 
 /// The session Studio hosts while it shares.
 pub(crate) struct Sharing {
@@ -679,7 +679,7 @@ impl StudioState {
     }
 
     /// `path` relative to the open project, `/`-separated; `None` outside it.
-    fn project_relative(&self, path: &Path) -> Option<String> {
+    pub(crate) fn project_relative(&self, path: &Path) -> Option<String> {
         let root = self.files.project_root.as_ref()?;
         let rel = path
             .strip_prefix(root)
@@ -1020,23 +1020,20 @@ impl LentFiles for SharedMap<'_, '_> {
 
 impl Lender for SharedMap<'_, '_> {
     fn game_frame(&mut self) -> Result<Vec<u8>, Value> {
+        self.observe_game_frame(Default::default())
+            .map(|frame| frame.png)
+    }
+
+    fn observe_game_frame(
+        &mut self,
+        request: engine_mcp::embed::GameFrameRequest,
+    ) -> Result<engine_mcp::embed::GameFrame, Value> {
         use engine_mcp::embed::game_frame_unavailable;
         let render = self
             .render
             .as_mut()
             .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
-        let mut capture = |s: &StudioState| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(s)))
-                .unwrap_or_else(|_| Err("Studio's renderer stopped during capture".to_owned()))
-                .map_err(|error| {
-                    json!({
-                        "code":"game_frame_failed", "path":"game_frame",
-                        "message":"Studio could not capture the shared map.",
-                        "expected":"a 640x360 PNG", "got":error,
-                        "hint":"Check Studio's GPU and retry the game_frame read."
-                    })
-                })
-        };
+        let mut capture = |s: &StudioState| crate::observation::live(s, request, &mut **render);
         let studio = &mut *self.studio;
         if studio.undo.origin() == self.origin {
             return capture(studio);
