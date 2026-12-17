@@ -318,6 +318,7 @@ pub(crate) fn fullscreen_pass(
 }
 
 pub(crate) struct PostFrame<'a> {
+    pub world2d: bool,
     /// The drawn layout (the zoomed one while a zoom step is drawn).
     pub layout: &'a ViewportLayout,
     /// The unzoomed aperture, scale and bar clear while a zoom step is drawn.
@@ -335,9 +336,29 @@ pub(crate) struct PostFrame<'a> {
     pub assets: &'a AssetServer,
 }
 
+// Match the actual uniform flags so a new resolve effect defaults to the full shader.
+// Forced targets include debug captures and custom effects.
+fn raw_lights_resolve(
+    world2d: bool,
+    lights: u32,
+    forced: bool,
+    format: wgpu::TextureFormat,
+    flags: [u32; 4],
+) -> bool {
+    world2d
+        && lights > 0
+        && !forced
+        && matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+        )
+        && flags == [0; 4]
+}
+
 /// What the last `prepare` decided (read by `LookPasses` for `LookFrameStats`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct PostFrameState {
+    raw_lights: bool,
     pub in_use: bool,
     pub lights: u32,
     pub bloom_levels: u32,
@@ -359,7 +380,7 @@ struct PostCore {
     resolve_shader: wgpu::ShaderModule,
     resolve_bgl: wgpu::BindGroupLayout,
     resolve_buffer: wgpu::Buffer,
-    resolve_pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    resolve_pipelines: Vec<(wgpu::TextureFormat, bool, wgpu::RenderPipeline)>,
     /// One resolve bind group per scene-cache slot (each slot has its own bloom chain), keyed
     /// by the post target, bloom and noise generations. The post target and the noise are
     /// shared by every slot: once either is replaced, every entry that reads the old one is
@@ -506,8 +527,13 @@ impl PostCore {
         }
     }
 
-    fn ensure_resolve_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        if self.resolve_pipelines.iter().any(|(f, _)| *f == format) {
+    fn ensure_resolve_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        raw_lights: bool,
+    ) {
+        if self.resolve_pipeline(format, raw_lights).is_some() {
             return;
         }
         let pipe = fullscreen_pipeline(
@@ -515,18 +541,26 @@ impl PostCore {
             "post_resolve_pipeline",
             &self.resolve_shader,
             &[Some(&self.resolve_bgl)],
-            "fs_post_resolve",
+            if raw_lights {
+                "fs_post_resolve_raw"
+            } else {
+                "fs_post_resolve"
+            },
             format,
             None,
         );
-        self.resolve_pipelines.push((format, pipe));
+        self.resolve_pipelines.push((format, raw_lights, pipe));
     }
 
-    fn resolve_pipeline(&self, format: wgpu::TextureFormat) -> Option<&wgpu::RenderPipeline> {
+    fn resolve_pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        raw_lights: bool,
+    ) -> Option<&wgpu::RenderPipeline> {
         self.resolve_pipelines
             .iter()
-            .find(|(f, _)| *f == format)
-            .map(|(_, p)| p)
+            .find(|(f, raw, _)| *f == format && *raw == raw_lights)
+            .map(|(_, _, p)| p)
     }
 }
 
@@ -656,7 +690,14 @@ impl PostStack {
         gpu.queue
             .write_buffer(&core.resolve_buffer, 0, bytemuck::bytes_of(&u_res));
 
-        core.ensure_resolve_pipeline(&gpu.device, f.output_format);
+        let raw_lights = raw_lights_resolve(
+            f.world2d,
+            n_lights,
+            f.active.force_post_target,
+            f.output_format,
+            u_res.flags,
+        );
+        core.ensure_resolve_pipeline(&gpu.device, f.output_format, raw_lights);
         let bloom_gen = if bloom {
             self.bloom.as_ref().map_or(0, BloomChain::generation)
         } else {
@@ -740,6 +781,7 @@ impl PostStack {
         };
         let passes = u32::from(n_lights > 0) + if bloom { 2 * bloom_levels - 1 } else { 0 } + 1;
         self.frame = PostFrameState {
+            raw_lights,
             in_use: true,
             lights: n_lights,
             bloom_levels,
@@ -805,7 +847,7 @@ impl PostStack {
             return 0;
         };
         let (Some(pipe), Some((_, bg))) = (
-            core.resolve_pipeline(format),
+            core.resolve_pipeline(format, self.frame.raw_lights),
             core.resolve_bgs.get(self.frame.slot),
         ) else {
             return 0;
@@ -870,6 +912,27 @@ mod tests {
         assert_eq!(std::mem::offset_of!(PostViewUniform, sub_texel_frac), 56);
         assert_eq!(std::mem::offset_of!(PostViewUniform, scene_size), 64);
         assert_eq!(std::mem::offset_of!(PostViewUniform, globals), 80);
+    }
+
+    #[test]
+    fn raw_lights_resolve_is_limited_to_plain_2d_lights() {
+        use wgpu::TextureFormat::{
+            Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb, Rgba16Float,
+        };
+        for format in [Rgba8Unorm, Bgra8Unorm] {
+            assert!(raw_lights_resolve(true, 1, false, format, [0; 4]));
+            assert!(!raw_lights_resolve(false, 1, false, format, [0; 4]));
+            assert!(!raw_lights_resolve(true, 0, false, format, [0; 4]));
+            assert!(!raw_lights_resolve(true, 1, true, format, [0; 4]));
+            for flag in 0..4 {
+                let mut flags = [0; 4];
+                flags[flag] = 1;
+                assert!(!raw_lights_resolve(true, 1, false, format, flags));
+            }
+        }
+        for format in [Rgba8UnormSrgb, Bgra8UnormSrgb, Rgba16Float] {
+            assert!(!raw_lights_resolve(true, 1, false, format, [0; 4]));
+        }
     }
 
     #[test]

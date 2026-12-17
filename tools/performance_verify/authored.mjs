@@ -70,11 +70,19 @@ export function checkCapture(r, markers, backend, projection, moving) {
     }
 }
 
+// Surface creation can predate a resize. The markers carry the actual sizes
+// presented during the measurement, including the last frame of the window.
+export function surfaceInfo(line) {
+    const m = /engine_render surface: (\w+) (\d+)x(\d+) \((\w+)\)/.exec(line);
+    return m && {format: m[1], initial_size: [Number(m[2]), Number(m[3])], present_mode: m[4]};
+}
+
 function capture() {
     const markers = [], recent = [];
-    const run = {markers, recent, receipt: null};
+    const run = {markers, recent, receipt: null, surface: null};
     run.read = line => {
         const data = prefix => JSON.parse(line.slice(line.indexOf(prefix) + prefix.length));
+        if (line.includes('engine_render surface:')) run.surface = surfaceInfo(line);
         if (line.includes('PATINA_PLAYER_WINDOW ')) markers.push(data('PATINA_PLAYER_WINDOW '));
         if (line.includes('PATINA_FRAME_BUDGET ')) run.receipt = data('PATINA_FRAME_BUDGET ');
         recent.push(line);
@@ -108,13 +116,14 @@ async function desktop(exe) {
     }
 }
 
-async function web(bundle, backend, manifest, moving) {
+export async function webPlayer(bundle, backend, manifest, moving, afterCapture) {
     const files = {'/assets/scene.json': 'application/json'};
     for (const path of Object.keys(manifest.files))
         files['/assets/' + path] = path.endsWith('.png') ? 'image/png' : 'application/octet-stream';
-    const {browser, page, errors, logs, adapter, canvas, selected} = await openGame(
+    const game = await openGame(
         player, [320, 180], bundle, backend,
         page => page.setViewportSize({width: 960, height: 540}), files);
+    const {browser, page, errors, logs, adapter, canvas, selected} = game;
     const run = capture();
     let pressed = false;
     try {
@@ -133,6 +142,10 @@ async function web(bundle, backend, manifest, moving) {
         assert.ok(run.receipt, 'Missing browser budget capture. ' + run.recent.join('\n'));
         assert.equal(selected.backend, run.receipt.backend);
         run.browser = {version: browser.version(), adapter: await adapter(), selected};
+        if (afterCapture) {
+            await afterCapture(game, run);
+            assert.deepEqual(errors, []);
+        }
         return run;
     } finally {
         try { if (pressed) await page.keyboard.up('ArrowRight'); }
@@ -150,15 +163,16 @@ async function main([input, backend, output, ...flags]) {
     const workload = moving ? 'held-right' : 'stationary';
     await mkdir(output, {recursive: true});
     const prefix = resolve(output, 'authored_scene-' + backend + '-' + workload);
-    const {receipt, markers, browser} = backend === 'vulkan'
-        ? await desktop(input) : await web(input, backend, manifest, moving);
+    const {receipt, markers, browser, surface} = backend === 'vulkan'
+        ? await desktop(input) : await webPlayer(input, backend, manifest, moving);
     // Retain the unmodified acceptance receipt even when a budget fails.
     await writeFile(prefix + '.json', JSON.stringify(receipt, null, 2) + '\n');
     const summary = {scene: scene.name, backend, selected: receipt.backend, adapter: receipt.adapter,
-        browser, workload, markers, cpu: receipt.cpu.frame, gpu: gpuSummary(receipt),
+        browser, surface, workload, markers, cpu: receipt.cpu.frame, gpu: gpuSummary(receipt),
         breaches: receipt.cpu.breaches};
     await writeFile(prefix + '-summary.json', JSON.stringify(summary, null, 2) + '\n');
     console.log(JSON.stringify(summary));
+    assert.ok(surface, 'Missing engine_render surface format');
     checkCapture(receipt, markers, backend, scene.properties?.game_projection ?? 'orthogonal', moving);
 }
 

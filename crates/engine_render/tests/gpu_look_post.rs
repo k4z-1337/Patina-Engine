@@ -436,6 +436,37 @@ fn post_lights_bands_follow_art_texels() {
         .unwrap();
         assert_same(&out, &post_bytes, TINY_OUT.x, "lights only resolve==post");
 
+        // Same device, format, light and camera. The debug flag forces the general
+        // shader. Compare full readbacks in each format's own byte order, bars included.
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Bgra8Unorm,
+        ] {
+            let (stats, raw) = render_to(&mut renderer, &rw, &res, TINY_OUT, format);
+            assert_eq!(renderer.look_stats().lights_drawn, 1);
+            rw.get_mut::<ExtractedLook>()
+                .unwrap()
+                .settings
+                .debug_force_post_target = true;
+            let (forced_stats, full) = render_to(&mut renderer, &rw, &res, TINY_OUT, format);
+            assert_eq!(stats.draw_calls, forced_stats.draw_calls);
+            assert_same(&raw, &full, TINY_OUT.x, "raw vs forced lights resolve");
+
+            // Catch a stale pipeline cached by format alone on an effect transition.
+            let settings = &mut rw.get_mut::<ExtractedLook>().unwrap().settings;
+            settings.debug_force_post_target = false;
+            settings.vignette = VignetteSettings {
+                enabled: true,
+                edge_opacity: 1.0,
+                ..VignetteSettings::default()
+            };
+            let (_, vignette) = render_to(&mut renderer, &rw, &res, TINY_OUT, format);
+            assert!(raw != vignette, "missing vignette after raw lights resolve");
+            rw.get_mut::<ExtractedLook>().unwrap().settings.vignette = VignetteSettings::default();
+            let (_, again) = render_to(&mut renderer, &rw, &res, TINY_OUT, format);
+            assert_same(&again, &raw, TINY_OUT.x, "return to raw lights resolve");
+        }
+
         let u = post_view_for(&vp, TINY_OUT, cam, max_dim);
         let mut by_texel: HashMap<IVec2, Rgba> = HashMap::new();
         let mut lit_values: Vec<Rgba> = Vec::new();
