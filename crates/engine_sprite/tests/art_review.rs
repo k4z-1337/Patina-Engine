@@ -58,7 +58,8 @@ fn every_cell_is_the_cooked_image_in_pick_order_with_exact_transparency() {
         .unwrap();
     assert_eq!(review.report["manifest"], raw);
     assert_eq!(review.report["source_digest"], preview.source_digest());
-    assert_eq!(doc.definition().unwrap()["pivot"], json!([8, 16]));
+    let before = doc.inspect();
+    assert_eq!(before["definition"]["pivot"], json!([8, 16]));
     assert!(!root.path().join("sprites").exists());
     let mut definition = doc.definition().unwrap();
     definition["clips"] = json!([{"id":"shuffle","name":"Shuffle","frames":[
@@ -69,7 +70,12 @@ fn every_cell_is_the_cooked_image_in_pick_order_with_exact_transparency() {
         .unwrap();
     let result = manifest.review(&shuffled).unwrap();
     assert_eq!(doc.revision(), 0);
-    assert!(!doc.dirty());
+    assert_eq!(
+        doc.inspect(),
+        before,
+        "dry run must preserve all stage state"
+    );
+    assert!(!root.path().join("sprites").exists());
     assert_eq!((result.sheet.width, result.sheet.height), (34, 34));
     let metadata = &result.report["contact_sheet"];
     assert_eq!(metadata["rgba_sha256"], sha256_hex(&result.sheet.rgba8));
