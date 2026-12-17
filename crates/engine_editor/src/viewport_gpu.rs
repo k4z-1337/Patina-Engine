@@ -2725,18 +2725,28 @@ impl WgpuViewportRenderer {
                     .copied()
                     .unwrap_or_else(|| diamond::linear(resolved.get("engine.transform")))
             });
-            let sprite_mask_edit_tint = resolved.get("engine.sprite_mask").and_then(|m| {
-                let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                let draw_sprite = m
-                    .get("draw_sprite")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if enabled && !draw_sprite {
-                    Some([0.55f32, 0.85, 1.0, 0.42])
-                } else {
-                    None
+            // Mask writes and sprite colour are independent. In a projected
+            // game, use the same colour decision as the picker, after collecting
+            // the lamp, particle and audio effects attached to this entity.
+            let sprite_mask_edit_tint = if diamond_map {
+                if !engine_sprite::project::diamond::draws_color(&resolved) {
+                    continue;
                 }
-            });
+                None
+            } else {
+                resolved.get("engine.sprite_mask").and_then(|m| {
+                    let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                    let draw_sprite = m
+                        .get("draw_sprite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if enabled && !draw_sprite {
+                        Some([0.55f32, 0.85, 1.0, 0.42])
+                    } else {
+                        None
+                    }
+                })
+            };
             if sprite_mask_edit_tint.is_some() && (hide_editor_chrome || studio.pie.is_some()) {
                 continue;
             }

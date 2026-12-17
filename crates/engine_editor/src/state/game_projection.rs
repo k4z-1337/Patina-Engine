@@ -51,7 +51,15 @@ impl StudioState {
             if resolved.contains_key("sample.player_spawn") {
                 return Some((id, extract_xy(&resolved), true));
             }
-            if sprite.is_none() && resolved.contains_key("engine.sprite_source") {
+            // The solver owns fixed and dynamic bodies. Only an unbound
+            // sprite or a kinematic body can take input. An omitted kind is
+            // dynamic, as in RigidBody2d::default and the exported player.
+            if sprite.is_none()
+                && resolved.contains_key("engine.sprite_source")
+                && resolved
+                    .get(engine_scene::dynamics::BODY)
+                    .is_none_or(|body| body["settings"]["kind"].as_str() == Some("kinematic"))
+            {
                 sprite = Some((id, extract_xy(&resolved), false));
             }
         }
