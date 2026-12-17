@@ -1,7 +1,11 @@
 use super::*;
 use engine_render::{GpuContext, read_texture_rgba8};
 
-fn shot(gpu: &GpuContext, renderer: &mut WgpuViewportRenderer, studio: &StudioState) -> Vec<u8> {
+pub(super) fn shot(
+    gpu: &GpuContext,
+    renderer: &mut WgpuViewportRenderer,
+    studio: &StudioState,
+) -> Vec<u8> {
     let (texture, scene, render_view, egui_view) =
         create_viewport_texture_and_views(&gpu.device, 640, 360);
     let target = ViewportRenderTarget {

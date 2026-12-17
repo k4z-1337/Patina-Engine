@@ -50,48 +50,59 @@ fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
     let dir = tempfile::tempdir().unwrap();
     write_checker(dir.path().join("checker.png"));
 
-    let mut studio = scene();
-    studio.delete_selected_entity().unwrap();
-    studio.files.project_root = Some(dir.path().into());
-    studio.scene_path = dir.path().join("map.scene.json");
-    studio.active_layer = "Ground".into();
-    // Imported layer with a sub-cell shift, more than a full viewport from
-    // the corresponding logical cells of an unshifted layer.
-    let offset = IVec2::new(1789, -837);
-    studio.doc.layer_mut("Ground").unwrap().px_offset = offset.to_array();
-    studio.set_layer_tileset("checker.png").unwrap();
-    let first = IVec2::new(227, -144);
-    for step in [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE] {
-        let cell = first + step;
-        let center = (cell * 32 + offset + IVec2::splat(16)).as_vec2();
-        assert_eq!(studio.world_to_tile(center), cell);
-        studio
-            .paint_specific_tile_at("Ground", cell, 1, None)
-            .unwrap();
-    }
-    let center = ((first + IVec2::ONE) * 32 + offset).as_vec2();
-    assert_eq!(game_frame_center(&studio), ISO.to_view(center));
-    let edit = shot(&gpu, &mut renderer, &studio);
-    let mut covered = 0;
-    for (i, pixel) in edit.chunks_exact(4).enumerate() {
-        let i = i32::try_from(i).unwrap();
-        let (x, y) = (i % 320 - 160, i / 320 - 90);
-        // Inverse-project the pixel centre (x + 0.5, y + 0.5), translate
-        // to the first cell and floor, independently of the production code.
-        let (u, v) = (x + 2 * y + 33, 2 * y - x + 32);
-        if (0..64).contains(&u) && (0..64).contains(&v) {
-            assert_eq!(pixel, quadrant(u, v), "sample ({x},{y}) from ({u},{v})");
-            covered += 1;
-        } else {
-            assert_eq!(pixel, &edit[..4], "spill at ({x},{y})");
+    // A 32px grid repeats one image. A 16px grid addresses each quadrant
+    // as a separate atlas cell. Both use a 32px scene grid.
+    for side in [32_i32, 16] {
+        let mut studio = scene();
+        studio.delete_selected_entity().unwrap();
+        studio.files.project_root = Some(dir.path().into());
+        studio.scene_path = dir.path().join("map.scene.json");
+        studio.active_layer = "Ground".into();
+        // Imported layer with a sub-cell shift, more than a full viewport from
+        // the corresponding logical cells of an unshifted layer.
+        let offset = IVec2::new(1789, -837);
+        let ground = studio.doc.layer_mut("Ground").unwrap();
+        ground.px_offset = offset.to_array();
+        ground.int_grid_size = (side != 32).then(|| u32::try_from(side).unwrap());
+        studio.set_layer_tileset("checker.png").unwrap();
+        let first = IVec2::new(227, -144);
+        for step in [IVec2::ZERO, IVec2::X, IVec2::Y, IVec2::ONE] {
+            let cell = first + step;
+            let center = (cell * side + offset + IVec2::splat(side / 2)).as_vec2();
+            let tile = if side == 16 {
+                1 + step.x + 2 * step.y
+            } else {
+                1
+            };
+            assert_eq!(studio.world_to_tile(center), cell);
+            studio
+                .paint_specific_tile_at("Ground", cell, tile, None)
+                .unwrap();
         }
+        let center = ((first + IVec2::ONE) * side + offset).as_vec2();
+        assert_eq!(game_frame_center(&studio), ISO.to_view(center));
+        let edit = shot(&gpu, &mut renderer, &studio);
+        let mut covered = 0;
+        for (i, pixel) in edit.chunks_exact(4).enumerate() {
+            let i = i32::try_from(i).unwrap();
+            let (x, y) = (i % 320 - 160, i / 320 - 90);
+            // Inverse-project the pixel centre (x + 0.5, y + 0.5), translate
+            // to the first cell and floor, independently of the production code.
+            let (u, v) = (x + 2 * y + 1 + side, 2 * y - x + side);
+            if (0..2 * side).contains(&u) && (0..2 * side).contains(&v) {
+                assert_eq!(pixel, quadrant(u, v), "sample ({x},{y}) from ({u},{v})");
+                covered += 1;
+            } else {
+                assert_eq!(pixel, &edit[..4], "spill at ({x},{y})");
+            }
+        }
+        assert_eq!(covered, side * side);
+        studio.set_projection(GridProjection::Orthogonal).unwrap();
+        assert!(edit == shot(&gpu, &mut renderer, &studio));
+        studio.start_play().unwrap();
+        studio.step_play(0.05, Vec2::X);
+        assert!(edit == shot(&gpu, &mut renderer, &studio));
     }
-    assert_eq!(covered, 1024);
-    studio.set_projection(GridProjection::Orthogonal).unwrap();
-    assert!(edit == shot(&gpu, &mut renderer, &studio));
-    studio.start_play().unwrap();
-    studio.step_play(0.05, Vec2::X);
-    assert!(edit == shot(&gpu, &mut renderer, &studio));
 }
 
 #[test]
@@ -229,4 +240,60 @@ fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
         .xy();
     let delta = ISO.to_view(moved - pos);
     assert!(delta.x > 0. && delta.y.abs() < 0.001, "{delta:?}");
+}
+
+#[test]
+fn shifted_fine_collision_grid_matches_painted_pixels_in_both_views() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let cell = IVec2::new(-177, 119);
+    let offset = IVec2::new(5, 7);
+    let center = (cell * 16 + offset + IVec2::splat(8)).as_vec2();
+    for projection in [ISO, GridProjection::Orthogonal] {
+        let mut studio = scene();
+        studio.delete_selected_entity().unwrap();
+        let collision = studio.doc.layer_mut("Collision").unwrap();
+        collision.int_grid_size = Some(16);
+        collision.px_offset = offset.to_array();
+        studio.active_layer = "Collision".into();
+        studio.active_tool = StudioTool::Brush;
+        studio.selected_tile_id = 1;
+        studio.set_projection(projection).unwrap();
+        studio.set_camera_center(center).unwrap();
+        *studio.camera_zoom_index_mut() = 1;
+        *studio.camera_show_frame_mut() = false;
+        *studio.camera_show_grid_mut() = false;
+        let game = shot(&gpu, &mut renderer, &studio);
+        let empty = grid_tests::shot(&gpu, &mut renderer, &studio);
+        studio.cursor_tile = studio.world_to_tile(center);
+        assert_eq!(studio.cursor_tile, cell);
+        assert_eq!(studio.cursor_cell_center(), center);
+        studio.apply_keyboard_map_action().unwrap();
+        let painted = grid_tests::shot(&gpu, &mut renderer, &studio);
+        assert!(
+            game == shot(&gpu, &mut renderer, &studio),
+            "collision leaked into Game"
+        );
+        let mut count = 0;
+        for (i, (a, b)) in painted
+            .chunks_exact(4)
+            .zip(empty.chunks_exact(4))
+            .enumerate()
+        {
+            let i = i32::try_from(i).unwrap();
+            let (x, y) = (i % 640 - 320, i / 640 - 180);
+            let (u, v) = if projection == ISO {
+                (x + 2 * y + 9, 2 * y - x + 8)
+            } else {
+                (x + 8, y + 8)
+            };
+            let inside = (0..16).contains(&u) && (0..16).contains(&v);
+            assert_eq!(a != b, inside, "{projection:?} overlay at ({x}, {y})");
+            count += i32::from(inside);
+        }
+        assert_eq!(count, if projection == ISO { 64 } else { 256 });
+    }
 }

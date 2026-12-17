@@ -203,3 +203,32 @@ fn incompatible_game_reports_the_export_issue_before_entering_play() {
     assert_eq!(studio.view_status().unwrap(), camera);
     assert_eq!(studio.undo.revision(), revision);
 }
+
+#[test]
+fn painted_fine_collision_cells_stop_the_player_at_their_logical_edge() {
+    let mut studio = scene();
+    let collision = studio.doc.layer_mut("Collision").unwrap();
+    collision.int_grid_size = Some(16);
+    collision.px_offset = [5, 7];
+    studio.active_layer = "Collision".into();
+    studio.selected_tile_id = 1;
+    studio.snap_to_grid = true;
+    for row in -6_i16..=0 {
+        let probe = Vec2::new(45., f32::from(row) * 16. + 15.);
+        let cell = studio.world_to_tile(probe);
+        assert_eq!(cell, IVec2::new(2, i32::from(row)));
+        assert_eq!(studio.snap_world_pos(probe), probe - Vec2::splat(8.));
+        studio.paint_tile_at(cell, None).unwrap();
+    }
+    studio.start_play().unwrap();
+    for _ in 0..10 {
+        studio.step_play(0.05, Vec2::X);
+    }
+    // World x = 2 * 16 + 5. The player keeps the 32px scene's foot
+    // offset (16) and half-width (8), so the origin stops at x = 13.
+    let actual = player(&studio);
+    assert!(
+        (actual.x - 13.).abs() < 0.01 && actual.y < -32.,
+        "{actual:?}"
+    );
+}

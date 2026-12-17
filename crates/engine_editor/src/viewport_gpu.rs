@@ -30,6 +30,7 @@ use serde_json::Value;
 use wgpu::util::DeviceExt;
 
 use crate::sample::PlayerSpawn;
+use crate::state::game_projection::LayerGrid;
 use crate::state::{
     GAME_VIEW_PX, GridProjection, StudioState, StudioTheme, StudioTool, extract_xy,
 };
@@ -1981,47 +1982,51 @@ impl WgpuViewportRenderer {
             studio.camera().center_world
         };
 
-        let (view_min, view_max) = if is_iso {
-            let half = vp_size * 0.5 / zoom;
-            let (min_l, max_l) =
-                projection.logical_bounds(active_cam_center - half, active_cam_center + half);
-            (
-                (min_l / ts)
-                    .floor()
-                    .as_ivec2()
-                    .saturating_sub(IVec2::splat(2)),
-                (max_l / ts)
-                    .ceil()
-                    .as_ivec2()
-                    .saturating_add(IVec2::splat(2)),
-            )
-        } else {
-            let half_world = (vp_size * 0.5) / zoom + Vec2::splat(ts * 2.0);
-            let world_min = active_cam_center - half_world;
-            let world_max = active_cam_center + half_world;
-            (
-                (world_min / ts)
-                    .floor()
-                    .as_ivec2()
-                    .saturating_sub(IVec2::ONE),
-                (world_max / ts)
-                    .ceil()
-                    .as_ivec2()
-                    .saturating_add(IVec2::ONE),
-            )
-        };
-        let (min_tx, max_tx, min_ty, max_ty) = (view_min.x, view_max.x, view_min.y, view_max.y);
-        let grid = studio.doc.tile_size.max(1);
-        let layer_offset = |layer: &engine_scene::TileLayerDoc| {
-            if diamond_map {
-                IVec2::from(layer.px_offset)
+        let cell_bounds = |ts: f32| {
+            if is_iso {
+                let half = vp_size * 0.5 / zoom;
+                let (min_l, max_l) =
+                    projection.logical_bounds(active_cam_center - half, active_cam_center + half);
+                (
+                    (min_l / ts)
+                        .floor()
+                        .as_ivec2()
+                        .saturating_sub(IVec2::splat(2)),
+                    (max_l / ts)
+                        .ceil()
+                        .as_ivec2()
+                        .saturating_add(IVec2::splat(2)),
+                )
             } else {
-                IVec2::ZERO
+                let half_world = (vp_size * 0.5) / zoom + Vec2::splat(ts * 2.0);
+                let world_min = active_cam_center - half_world;
+                let world_max = active_cam_center + half_world;
+                (
+                    (world_min / ts)
+                        .floor()
+                        .as_ivec2()
+                        .saturating_sub(IVec2::ONE),
+                    (world_max / ts)
+                        .ceil()
+                        .as_ivec2()
+                        .saturating_add(IVec2::ONE),
+                )
             }
         };
-        let local_cells = |offset| diamond::local_cells(view_min, view_max, offset, grid);
+        let (view_min, view_max) = cell_bounds(ts);
+        let grid = studio.doc.tile_size.max(1);
+        let paint = studio.grid_for(&studio.active_layer);
+        let paint_size = paint.size();
+        let local_cells = |layer: LayerGrid| {
+            let (lo, hi) = if layer.cell_px == grid {
+                (view_min, view_max)
+            } else {
+                cell_bounds(layer.size())
+            };
+            diamond::local_cells(lo, hi, layer.origin, layer.cell_px)
+        };
 
-        let tile_box_at = |logical_min: Vec2| -> (Vec2, Vec2, f32) {
+        let cell_box_at = |logical_min: Vec2, ts: f32| -> (Vec2, Vec2, f32) {
             if is_iso {
                 let top_center = projection.to_view(logical_min);
                 (
@@ -2034,13 +2039,8 @@ impl WgpuViewportRenderer {
             }
         };
 
-        let layer_box = |cell: IVec2, offset: IVec2| {
-            // Even i32::MIN * u32::MAX + i32::MIN fits in i64.
-            tile_box_at((cell.as_i64vec2() * i64::from(grid) + offset.as_i64vec2()).as_vec2())
-        };
-        let tile_box = |tx: i32, ty: i32| {
-            tile_box_at(IVec2::new(tx, ty).as_vec2() * ts + studio.paint_grid_origin())
-        };
+        let layer_box = |cell, layer: LayerGrid| cell_box_at(layer.min(cell), layer.size());
+        let tile_box = |tx: i32, ty: i32| layer_box(IVec2::new(tx, ty), paint);
 
         // 1. Subtle studio dot-matrix canvas outside painted tiles (`map-workspace-dark`).
         if !hide_editor_chrome && studio.pie.is_none() && !is_iso {
@@ -2049,10 +2049,11 @@ impl WgpuViewportRenderer {
                 StudioTheme::PatinaLight => srgb_u8_to_linear([176, 184, 188, 255]),
             };
             let dot_sz = (2.0 / zoom).max(1.0);
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
+            let (first, last) = local_cells(paint);
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
                     self.push_solid_rect(
-                        Vec2::new(tx as f32 * ts, ty as f32 * ts),
+                        paint.min(IVec2::new(tx, ty)),
                         Vec2::splat(dot_sz),
                         dot_col,
                     );
@@ -2206,8 +2207,10 @@ impl WgpuViewportRenderer {
                     && !filter.layer.trim().is_empty()
                     && filter.layer == layer.name
             });
-            let offset = IVec2::from(layer.px_offset);
-            let (first, last) = local_cells(offset);
+            let mut atlas = studio.grid_for(&layer.name);
+            // Orthogonal own tilesets also draw at their imported offset.
+            atlas.origin = IVec2::from(layer.px_offset);
+            let (first, last) = local_cells(atlas);
 
             // Tiles repeated in this layer share the same shaded image cell. Resolve the
             // material and its page once per distinct selected cell this frame.
@@ -2218,7 +2221,7 @@ impl WgpuViewportRenderer {
                     let Some(id) = layer.get_atlas_tile(cell) else {
                         continue;
                     };
-                    let Some(uv) = AtlasUv::tileset_cell(id, grid, width, height) else {
+                    let Some(uv) = AtlasUv::tileset_cell(id, atlas.cell_px, width, height) else {
                         continue;
                     };
                     let shaded = if let Some(((instance, filter), root)) = binding
@@ -2241,7 +2244,7 @@ impl WgpuViewportRenderer {
                     } else {
                         None
                     };
-                    let (bmin, bsize, mode) = layer_box(cell, offset);
+                    let (bmin, bsize, mode) = layer_box(cell, atlas);
                     renderer.push_uv_shaped_with_atlas(
                         Some(shaded.unwrap_or(&key)),
                         bmin,
@@ -2282,8 +2285,8 @@ impl WgpuViewportRenderer {
             && visible(ground)
             && !draw_own_tileset(self, ground)
         {
-            let offset = layer_offset(ground);
-            let (first, last) = local_cells(offset);
+            let layout = studio.grid_for(&ground.name);
+            let (first, last) = local_cells(layout);
             let (wang_min, wang_max) = wang_limits(first, last);
             let uses_studio_wang = ground.tileset_rel_path.is_none();
             for ty in first.y..=last.y {
@@ -2292,7 +2295,7 @@ impl WgpuViewportRenderer {
                     if tid <= 0 {
                         continue;
                     }
-                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), offset);
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
                     let safe_tid = if tid > 7 {
                         ((tid - 1).rem_euclid(7)) + 1
                     } else {
@@ -2317,7 +2320,8 @@ impl WgpuViewportRenderer {
                         let variant = PATH_WANG_BY_CORNERS[mask];
                         let dual_logical =
                             Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
-                        let (bmin, bsize, mode) = tile_box_at(dual_logical + offset.as_vec2());
+                        let (bmin, bsize, mode) =
+                            cell_box_at(dual_logical + layout.origin.as_vec2(), ts);
                         self.push_uv_shaped(
                             bmin,
                             bsize,
@@ -2334,8 +2338,8 @@ impl WgpuViewportRenderer {
             && visible(decor)
             && !draw_own_tileset(self, decor)
         {
-            let offset = layer_offset(decor);
-            let (first, last) = local_cells(offset);
+            let layout = studio.grid_for(&decor.name);
+            let (first, last) = local_cells(layout);
             let (wang_min, wang_max) = wang_limits(first, last);
             for ty in wang_min.y..=wang_max.y {
                 for tx in wang_min.x..=wang_max.x {
@@ -2345,7 +2349,8 @@ impl WgpuViewportRenderer {
                     }
                     let variant = TALL_WANG_BY_CORNERS[mask];
                     let dual_logical = Vec2::new((tx as f32 + 0.5) * ts, (ty as f32 + 0.5) * ts);
-                    let (bmin, bsize, mode) = tile_box_at(dual_logical + offset.as_vec2());
+                    let (bmin, bsize, mode) =
+                        cell_box_at(dual_logical + layout.origin.as_vec2(), ts);
                     self.push_uv_shaped(
                         bmin,
                         bsize,
@@ -2367,7 +2372,7 @@ impl WgpuViewportRenderer {
                     } else {
                         tid
                     };
-                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), offset);
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
                     self.push_uv_shaped(
                         bmin,
                         bsize,
@@ -2380,24 +2385,30 @@ impl WgpuViewportRenderer {
         }
 
         // 3. Optional Collision overlay (Edit mode only).
-        let col_layer_vis = studio
-            .layer_visibility
-            .get("Collision")
-            .copied()
-            .unwrap_or(false);
-        let draw_collision = !hide_editor_chrome
-            && studio.pie.is_none()
-            && (studio.camera().show_collision
-                || col_layer_vis
-                || studio.active_layer == "Collision");
-        if draw_collision && let Some(col_layer) = studio.doc.layer("Collision") {
-            let offset = layer_offset(col_layer);
-            let (first, last) = local_cells(offset);
+        for col_layer in studio.doc.tile_layers.iter().filter(|layer| {
+            if hide_editor_chrome || studio.pie.is_some() {
+                return false;
+            }
+            let active = studio.active_layer == layer.name;
+            if layer.name == "Collision" {
+                active
+                    || studio.camera().show_collision
+                    || studio
+                        .layer_visibility
+                        .get(&layer.name)
+                        .copied()
+                        .unwrap_or(false)
+            } else {
+                diamond_map && layer.kind == engine_scene::SceneLayerKind::IntGrid && active
+            }
+        }) {
+            let logic = studio.grid_for(&col_layer.name);
+            let (first, last) = local_cells(logic);
             for ty in first.y..=last.y {
                 for tx in first.x..=last.x {
                     let cval = col_layer.get_tile(IVec2::new(tx, ty));
                     if cval != 0 {
-                        let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), offset);
+                        let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), logic);
                         let uv = if col_layer.kind == engine_scene::SceneLayerKind::IntGrid {
                             match cval {
                                 2 => atlas_uvs::palette_tile(2),
@@ -2421,15 +2432,15 @@ impl WgpuViewportRenderer {
             if !visible(extra_layer) || draw_own_tileset(self, extra_layer) {
                 continue;
             }
-            let offset = layer_offset(extra_layer);
-            let (first, last) = local_cells(offset);
+            let layout = studio.grid_for(&extra_layer.name);
+            let (first, last) = local_cells(layout);
             for ty in first.y..=last.y {
                 for tx in first.x..=last.x {
                     let tid = extra_layer.get_tile(IVec2::new(tx, ty));
                     if tid <= 0 {
                         continue;
                     }
-                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), offset);
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
                     let mapped_palette = ((tid - 1).rem_euclid(7)) + 1;
                     self.push_uv_shaped(
                         bmin,
@@ -2444,12 +2455,22 @@ impl WgpuViewportRenderer {
 
         // 4. Crisp tile grid lines over the map bounds (Edit mode).
         if !hide_editor_chrome && studio.camera().show_grid && studio.pie.is_none() {
+            // A finer collision grid can cover many more cells than the
+            // visual map. Bound its grid lines in its own coordinates.
+            let (map_min, map_max) = if diamond_map
+                && (paint.cell_px != grid || paint.origin != IVec2::ZERO)
+                && let Some((min, max)) =
+                    engine_scene::starter::game_bounds_px(&studio.doc, game_projection)
+            {
+                let end = ((max - paint.origin.as_vec2()) / paint_size)
+                    .ceil()
+                    .as_ivec2();
+                (paint.cell(min), end.saturating_sub(IVec2::ONE))
+            } else {
+                (map_min, map_max)
+            };
             if is_iso {
-                let offset = studio
-                    .doc
-                    .layer(&studio.active_layer)
-                    .map_or(IVec2::ZERO, layer_offset);
-                let (first, last) = local_cells(offset);
+                let (first, last) = local_cells(paint);
                 let first = map_min.max(first);
                 let last = map_max.min(last);
                 let grid_col = srgb_u8_to_linear([36, 68, 44, 72]);
@@ -2463,8 +2484,8 @@ impl WgpuViewportRenderer {
                 // At i32::MAX even a whole tile disappears if its world
                 // position is rounded to f32 before subtracting the camera.
                 // Match the flat view's three guard cells in wider arithmetic.
-                let center = active_cam_center.as_dvec2() - studio.paint_grid_origin().as_dvec2();
-                let tile = f64::from(ts);
+                let center = active_cam_center.as_dvec2() - paint.origin.as_dvec2();
+                let tile = f64::from(paint.cell_px);
                 let half = vp_size.as_dvec2() * 0.5 / f64::from(zoom);
                 let pad = glam::DVec2::splat(3.);
                 let first = map_min
@@ -3543,8 +3564,8 @@ impl WgpuViewportRenderer {
                     }
                     if !is_iso {
                         let min = tc.as_i64vec2() - glam::I64Vec2::splat(i64::from(span_half));
-                        let omin = studio.paint_grid_origin() + min.as_vec2() * ts;
-                        let osize = Vec2::splat(span as f32 * ts);
+                        let omin = paint.origin.as_vec2() + min.as_vec2() * paint_size;
+                        let osize = IVec2::splat(span).as_vec2() * paint_size;
                         self.push_outline_rect(
                             omin,
                             osize,
