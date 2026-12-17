@@ -80,6 +80,12 @@ impl StudioState {
         }
     }
 
+    /// The keyboard cursor and pointer address the same cell, including layer offsets.
+    pub(crate) fn cursor_cell_center(&self) -> Vec2 {
+        self.paint_grid_origin()
+            + (self.cursor_tile.as_vec2() + Vec2::splat(0.5)) * self.doc.tile_size.max(1) as f32
+    }
+
     /// Logical offset of the current paint grid, which may be an imported layer.
     pub(crate) fn paint_grid_origin(&self) -> Vec2 {
         if self.game_projection() == GridProjection::Isometric2to1 {

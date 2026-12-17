@@ -2224,12 +2224,14 @@ impl StudioState {
 
     /// Moves the keyboard map cell cursor by `delta` tiles, panning smoothly only when approaching view edges.
     pub fn move_cursor_tile(&mut self, delta: IVec2) {
-        self.cursor_tile += delta;
+        let Some(cell) = self.cursor_tile.checked_add(delta) else {
+            self.last_error_banner =
+                Some("The cursor has reached the signed tile boundary.".into());
+            return;
+        };
+        self.cursor_tile = cell;
         let ts = self.doc.tile_size.max(1) as f32;
-        let logical = Vec2::new(
-            self.cursor_tile.x as f32 * ts,
-            self.cursor_tile.y as f32 * ts,
-        );
+        let logical = self.paint_grid_origin() + self.cursor_tile.as_vec2() * ts;
         let view_pos = self.view.camera.logical_to_view(logical, ts);
         let diff = view_pos - self.view.camera.center_world;
         if diff.x.abs() > ts * 8.0 || diff.y.abs() > ts * 4.5 {
@@ -2240,16 +2242,13 @@ impl StudioState {
     /// Applies the active map tool (`Brush`, `Eraser`, `Fill`, or `Place` prefab) at `self.cursor_tile` via keyboard.
     pub fn apply_keyboard_map_action(&mut self) -> Result<(), SceneSdkError> {
         let ts = self.doc.tile_size.max(1) as f32;
-        let world_pos = Vec2::new(
-            self.cursor_tile.x as f32 * ts,
-            self.cursor_tile.y as f32 * ts,
-        );
+        let world_pos = self.paint_grid_origin() + self.cursor_tile.as_vec2() * ts;
         match self.active_tool {
             StudioTool::Brush => self.paint_tile_at(self.cursor_tile, None),
             StudioTool::Eraser => self.erase_tile_at(self.cursor_tile, None),
             StudioTool::Fill => self.flood_fill_at(self.cursor_tile).map(|_| ()),
             StudioTool::Select | StudioTool::Move => {
-                if let Some(hit) = self.pick_entity_at(world_pos + Vec2::splat(ts * 0.5)) {
+                if let Some(hit) = self.pick_entity_at(self.cursor_cell_center()) {
                     self.secondary_selection.clear();
                     self.selected_entity = Some(hit);
                     Ok(())
@@ -3109,10 +3108,8 @@ impl StudioState {
             return Vec2::new(world_pos.x.round(), world_pos.y.round());
         }
         let ts = self.doc.tile_size.max(1) as f32;
-        Vec2::new(
-            (world_pos.x / ts).floor() * ts,
-            (world_pos.y / ts).floor() * ts,
-        )
+        let origin = self.paint_grid_origin();
+        origin + ((world_pos - origin) / ts).floor() * ts
     }
 
     /// The project-relative folder of the open map's file (`""` at the project root), which its
@@ -3202,7 +3199,13 @@ impl StudioState {
         let mut edits = Vec::new();
         for dy in 0..fp {
             for dx in 0..fp {
-                let c = IVec2::new(coord.x + dx - half, coord.y + dy - half);
+                let c = coord.checked_add(IVec2::new(dx - half, dy - half)).ok_or_else(|| {
+                    SceneSdkError::ValidationFailed {
+                        component: layer_name.clone(),
+                        field: "cell".into(),
+                        reason: format!("The {fp} × {fp} brush at {coord} exceeds the signed tile range. Move inward or use a smaller brush."),
+                    }
+                })?;
                 if layer.get_tile(c) != self.selected_tile_id {
                     edits.push((c, self.selected_tile_id));
                 }
@@ -4499,6 +4502,19 @@ impl StudioState {
         }
 
         let projection = self.doc.game_projection()?;
+        #[cfg(not(target_family = "wasm"))]
+        if projection == GridProjection::Isometric2to1 {
+            engine_sprite::project::export::check_projection(
+                &self.doc,
+                &self.registry,
+                &self.prefabs,
+            )
+            .map_err(|issue| SceneSdkError::ValidationFailed {
+                component: issue.component.unwrap_or_else(|| "scene.properties".into()),
+                field: issue.path,
+                reason: format!("{} — {} {}", issue.code, issue.message, issue.hint),
+            })?;
+        }
         self.follow_game_projection();
 
         // 1. Validate every `.pscript` asset attached to any entity in `self.doc` before cold-starting Play!

@@ -126,3 +126,80 @@ fn distant_pointer_round_trip_paints_and_hits_an_upright_actor_above_the_cell() 
     assert_ne!(studio.world_to_tile(hit), cell);
     assert_eq!(studio.pick_entity_at(hit), Some(actor));
 }
+
+#[test]
+fn keyboard_paint_and_snap_share_the_imported_grid_across_view_changes() {
+    let mut studio = scene();
+    let offset = IVec2::new(-885, 633);
+    studio.doc.layer_mut("Ground").unwrap().px_offset = offset.to_array();
+    studio.active_layer = "Ground".into();
+    studio.active_tool = engine_editor::StudioTool::Brush;
+    studio.selected_tile_id = 1;
+    studio.snap_to_grid = true;
+    for projection in [DIAMOND, GridProjection::Orthogonal] {
+        studio.set_projection(projection).unwrap();
+        studio.move_cursor_tile(IVec2::new(30, -11));
+        let min = (studio.cursor_tile * 32 + offset).as_vec2();
+        let center = min + Vec2::splat(16.);
+        assert_eq!(studio.camera_center(), min);
+        assert_eq!(studio.snap_world_pos(center), min);
+        assert_eq!(studio.world_to_tile(center), studio.cursor_tile);
+        studio.apply_keyboard_map_action().unwrap();
+        assert_eq!(
+            studio
+                .doc
+                .layer("Ground")
+                .unwrap()
+                .get_tile(studio.cursor_tile),
+            1
+        );
+    }
+    for cell in [IVec2::MIN, IVec2::MAX] {
+        studio.cursor_tile = cell;
+        studio.move_cursor_tile(cell.signum());
+        assert_eq!(studio.cursor_tile, cell);
+        assert!(studio.last_error_banner.is_some());
+        studio.brush_footprint = 3;
+        let before = studio.doc.clone();
+        assert!(studio.paint_tile_at(cell, None).is_err());
+        assert_eq!(before, studio.doc);
+    }
+}
+
+#[test]
+fn incompatible_game_reports_the_export_issue_before_entering_play() {
+    let mut studio = scene();
+    let spawn = studio.selected_entity.unwrap();
+    studio
+        .set_entity_property(
+            spawn,
+            "engine.sprite_source",
+            "source",
+            json!("art/actor.sprite.json"),
+            None,
+        )
+        .unwrap();
+    let issue = engine_sprite::project::export::check_projection(
+        &studio.doc,
+        &studio.registry,
+        &studio.prefabs,
+    )
+    .unwrap_err();
+    assert_eq!(issue.code, "scene.isometric_unsupported");
+    let doc = studio.doc.clone();
+    let camera = studio.view_status().unwrap();
+    let revision = studio.undo.revision();
+    let err = studio.start_play().unwrap_err().to_string();
+    for part in [
+        issue.code,
+        issue.path.as_str(),
+        issue.message.as_str(),
+        issue.hint.as_str(),
+    ] {
+        assert!(err.contains(part), "Missing {part} in {err}");
+    }
+    assert!(studio.pie.is_none());
+    assert_eq!(studio.doc, doc);
+    assert_eq!(studio.view_status().unwrap(), camera);
+    assert_eq!(studio.undo.revision(), revision);
+}
