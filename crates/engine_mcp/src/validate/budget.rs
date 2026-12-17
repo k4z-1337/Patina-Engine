@@ -94,8 +94,9 @@ pub(super) fn inspect(
         ));
         return Ok(out);
     };
+    let expected_revision = revision.to_string();
     if profile["run_id"] != req.run_id
-        || profile["revision"] != revision.to_string()
+        || profile["revision"].as_str() != Some(expected_revision.as_str())
         || profile["build"] != build_id()
         || profile["profile"] != PROFILE
         || profile["scene"].as_str().is_none_or(str::is_empty)

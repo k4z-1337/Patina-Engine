@@ -98,7 +98,8 @@ impl Session {
     /// the receipt to precisely the content the new journey would open.
     pub(super) fn current_play_cost(&self) -> Option<&Value> {
         let cost = self.play_cost.as_ref()?;
-        if cost["revision"] != self.history.revision().to_string()
+        let revision = self.history.revision().to_string();
+        if cost["revision"].as_str() != Some(revision.as_str())
             || cost["scene"] != self.scene_path()
             || cost["build"] != crate::discovery::build_id()
             || self.play_inputs_pending()

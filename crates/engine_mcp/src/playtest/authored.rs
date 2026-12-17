@@ -229,7 +229,12 @@ impl Captures {
         let trace: Vec<Sample> =
             serde_json::from_value(result["trace"].take()).map_err(|_| malformed())?;
         let last = trace.last().ok_or_else(malformed)?;
-        if result["step"] != (u64::try_from(trace.len()).map_err(|_| malformed())? - 1).to_string()
+        let final_step = u64::try_from(trace.len())
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(malformed)?
+            .to_string();
+        if result["step"].as_str() != Some(final_step.as_str())
             || result["state_digest"] != last.state_digest
             || result["prefix_digest"] != last.prefix_digest
         {
