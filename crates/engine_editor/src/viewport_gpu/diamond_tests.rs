@@ -262,13 +262,7 @@ fn picking_and_pixels_agree_on_projected_feet_and_explicit_layers() {
     assert_eq!(studio.pick_entity_at(chest), Some(player));
 }
 
-#[test]
-fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
-    let Some((_guard, gpu)) = test_gpu() else {
-        return;
-    };
-    let mut renderer =
-        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+fn imported_scene() -> (tempfile::TempDir, StudioState) {
     let dir = tempfile::tempdir().unwrap();
     write_checker(dir.path().join("checker.png"));
     let recipe = json!({
@@ -285,13 +279,17 @@ fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
     studio.delete_selected_entity().unwrap();
     studio.files.project_root = Some(dir.path().into());
     studio.scene_path = dir.path().join("map.scene.json");
-    let pos = Vec2::new(-240., 96.);
+    (dir, studio)
+}
+
+fn place_flag(studio: &mut StudioState, pos: Vec2) -> engine_scene::SceneEntityId {
+    let root = studio.files.project_root.as_deref().unwrap();
     let sprite = engine_scene::sprite_source::SpriteSource {
         source: "flags.sprite.json".into(),
         ..Default::default()
     };
     let actor = studio.doc.next_placement_id().unwrap();
-    engine_sprite::project::place_sprite(dir.path(), pos.to_array(), sprite)
+    engine_sprite::project::place_sprite(root, pos.to_array(), sprite)
         .unwrap()
         .execute(
             &mut studio.undo,
@@ -301,6 +299,119 @@ fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
             None,
         )
         .unwrap();
+    actor
+}
+
+#[test]
+fn edit_and_play_follow_the_first_drivable_imported_sprite() {
+    let first = Vec2::new(-240., 96.);
+    let second = Vec2::new(216., -80.);
+    for (settings, second_kinematic, drives_first) in [
+        (json!({"id":"a","kind":"fixed"}), false, false),
+        (json!({"id":"a","kind":"dynamic"}), true, false),
+        (json!({"id":"a"}), false, false),
+        (json!({"id":"a","kind":"kinematic"}), false, true),
+    ] {
+        let (_dir, mut studio) = imported_scene();
+        let a = place_flag(&mut studio, first);
+        let b = place_flag(&mut studio, second);
+        let body = engine_scene::dynamics::BODY;
+        studio
+            .set_entity_property(a, body, "settings", settings, None)
+            .unwrap();
+        if second_kinematic {
+            studio
+                .set_entity_property(
+                    b,
+                    body,
+                    "settings",
+                    json!({"id":"b","kind":"kinematic"}),
+                    None,
+                )
+                .unwrap();
+        }
+        let (id, origin) = if drives_first {
+            (a, first)
+        } else {
+            (b, second)
+        };
+        let center = ISO.to_view(origin);
+        assert_eq!(game_frame_center(&studio), center);
+        let source = studio.doc.clone();
+        studio.start_play().unwrap();
+        assert_eq!(game_frame_center(&studio), center);
+        studio.step_play(0.05, Vec2::X);
+        let pie = studio.pie.as_ref().unwrap();
+        assert_eq!(
+            pie.session.map.ecs_to_scene.get(&pie.player_entity),
+            Some(&id)
+        );
+        let pos = pie
+            .session
+            .world()
+            .get::<&Transform>(pie.player_entity)
+            .unwrap()
+            .xy();
+        let moved = ISO.to_view(pos) - center;
+        let followed = game_frame_center(&studio) - center;
+        assert!(moved.x > 0. && moved.y.abs() < 0.001, "{moved:?}");
+        assert!(followed.x > 0. && followed.y.abs() < 0.001, "{followed:?}");
+        studio.stop_play();
+        assert_eq!(source, studio.doc);
+    }
+}
+
+#[test]
+fn disabled_masks_still_honor_draw_sprite_for_color_and_picking() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    for imported in [false, true] {
+        let (_dir, mut studio) = imported_scene();
+        let (actor, probe) = if imported {
+            (place_flag(&mut studio, Vec2::ZERO), Vec2::new(4., -4.))
+        } else {
+            (
+                studio.place_prefab_at("player.spawn", Vec2::ZERO).unwrap(),
+                Vec2::new(0., -20.),
+            )
+        };
+        let logical = ISO.to_logical(probe);
+        let shown = shot(&gpu, &mut renderer, &studio);
+        assert!(shown.chunks_exact(4).any(|pixel| pixel != &shown[..4]));
+        assert_eq!(studio.pick_entity_at(logical), Some(actor));
+        let mask = "engine.sprite_mask";
+        studio
+            .set_entity_property(actor, mask, "enabled", json!(false), None)
+            .unwrap();
+        let hidden = shot(&gpu, &mut renderer, &studio);
+        assert!(hidden.chunks_exact(4).all(|pixel| pixel == &hidden[..4]));
+        assert_eq!(studio.pick_entity_at(logical), None);
+        studio.start_play().unwrap();
+        assert!(hidden == shot(&gpu, &mut renderer, &studio));
+        assert_eq!(studio.pick_entity_at(logical), None);
+        studio
+            .set_entity_property(actor, mask, "draw_sprite", json!(true), None)
+            .unwrap();
+        assert!(shown == shot(&gpu, &mut renderer, &studio));
+        assert_eq!(studio.pick_entity_at(logical), Some(actor));
+        studio.stop_play();
+        assert!(hidden == shot(&gpu, &mut renderer, &studio));
+    }
+}
+
+#[test]
+fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let (_dir, mut studio) = imported_scene();
+    let pos = Vec2::new(-240., 96.);
+    let actor = place_flag(&mut studio, pos);
     studio
         .set_entity_property(actor, "engine.transform", "rotation_deg", json!(90.), None)
         .unwrap();

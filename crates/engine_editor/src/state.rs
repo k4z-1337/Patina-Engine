@@ -5344,7 +5344,7 @@ impl StudioState {
         });
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
         // Follow the unshaken logical point, regardless of the current projection.
-        let follow = self.view.logical.lerp(clamped, follow_alpha);
+        let follow = GridProjection::follow_center(self.view.logical, clamped, follow_alpha);
 
         // 3. Advance deterministic 20 Hz (`0.05 s`) fixed ticks on `script_runtime` so `after N ticks emit` timers fire!
         pie.fixed_tick_accum += dt;
