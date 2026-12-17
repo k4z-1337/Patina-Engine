@@ -28,6 +28,8 @@ tilefilter: a two-layer painted map with a player spawn at (64, 96) and testdata
          twice: plain at (122, 60), clear of the player, and 64 px right at (186, 60) with the ink material dyed teal
          and a tile surface filter selecting its tile 3. A second filter dyes only the blue cell
          of Decor, leaving the same blue on Ground plain (tools/export_verify/tilefilter.mjs).
+         Append --diamond to exercise a rotated Aseprite copy, asymmetric UVs and the
+         isometric projection with tools/export_verify/diamond_tiles.mjs.
 wall:    the starter meadow and a destructible 4 m brick wall (scene entity 1) standing at (160, 120)
          in its own 128 x 64 brick-and-mortar art, on a 40 m rock slab (entity 2, its top at
          y = 120) that the rubble settles on; it exports with the destruction player
@@ -136,6 +138,9 @@ def wall_art():
     return rows
 
 mcp, work, kind, target = sys.argv[1:5]
+diamond = sys.argv[5:] == ["--diamond"]
+if sys.argv[5:] and not (kind == "tilefilter" and diamond):
+    sys.exit("Only tilefilter accepts --diamond")
 root = os.path.join(work, kind)
 if kind in ("meadowbrook", "yard"):
     if kind == "meadowbrook":
@@ -161,7 +166,7 @@ layers = [
 if kind == "tilefilter":
     # An imported layer can be offset from the map grid, including in Studio's game view.
     layers[1]["px_offset"] = [7, 5]
-doc = {"schema_version": 2, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
+doc = {"schema_version": 3, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
 if kind != "crossing":
     with open(os.path.join(root, "scene.scene.json"), "w") as f:
@@ -268,8 +273,14 @@ elif kind == "tilefilter":
         json.dump(ink, f)
     shutil.copy(os.path.join(testdata, "aseprite/tilemap.aseprite"), os.path.join(root, "art/tilemap.aseprite"))
     weave = {"source": "art/tilemap.aseprite", "frame": 0, "include_hidden": False}
-    write_png(os.path.join(root, "art/tiles.png"),
-              [[TILE_RED] * 32 + [TILE_BLUE] * 32 for _ in range(32)])
+    if diamond:
+        pixels = [[(80 + x * 5, 40 + y * 6, 17 + x) for x in range(32)] +
+                  [(20 + y * 3, 50 + x * 5, 200 - y * 4) for x in range(32)] for y in range(32)]
+        edits.append({"op": "scene.property.set", "field": "game_projection",
+                      "value": "isometric_2_to_1"})
+    else:
+        pixels = [[TILE_RED] * 32 + [TILE_BLUE] * 32 for _ in range(32)]
+    write_png(os.path.join(root, "art/tiles.png"), pixels)
     edits += [{"op": "layer.tileset.set", "layer": name, "path": "art/tiles.png"}
               for name in ("Ground", "Decor")]
     edits += [paint("Ground", x, y, 2 if (x, y) == (0, 5) else 1)
@@ -287,6 +298,10 @@ elif kind == "tilefilter":
                   "engine.material2d": {"material": "materials/ink.material.json",
                                         "overrides": {"color": [0.1, 0.6, 0.7, 1.0]}},
                   "engine.tile_surface_filter": {"target": "painted_map", "layer": "Decor", "tile_id": 1}}}]
+    if diamond:
+        edits.append({"op": "entity.spawn", "position": [224.0, 196.0], "name": "Rotated",
+                      "components": {"engine.aseprite_tilemap": weave, "engine.transform": {
+                          "xy": [224.0, 196.0], "rotation_deg": 90.0, "scale_xy": [2.0, 1.0], "z": 0.0}}})
 elif kind == "wall":
     os.makedirs(os.path.join(root, "art"), exist_ok=True)
     write_png(os.path.join(root, "art/wall.png"), wall_art())
