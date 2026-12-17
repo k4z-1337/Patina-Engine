@@ -29,6 +29,8 @@ pub mod files_ui;
 #[cfg(not(target_family = "wasm"))]
 mod lighting_gizmos;
 #[cfg(not(target_family = "wasm"))]
+pub mod journey;
+#[cfg(not(target_family = "wasm"))]
 pub mod live_session;
 #[cfg(not(target_family = "wasm"))]
 mod media_editor;
