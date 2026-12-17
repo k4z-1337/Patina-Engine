@@ -6,7 +6,7 @@ These packaging and release instructions require a Git checkout. The bundled SDK
 
 ## Prepare a release
 
-Preview 2 is tagged as `v0.1.0-preview.2` and remains unpublished. The workspace stays at `0.1.0`. See the [tag run and archive hashes](../../STATUS.md#preview-2) and [candidate notes](../../CHANGELOG.md#010-preview2---candidate). Use the [Preview 1 release](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1) for the published download.
+Preview 2 uses `v0.1.0-preview.2` and the workspace stays at `0.1.0`. See [release status](../../STATUS.md#preview-2), [candidate notes](../../CHANGELOG.md#010-preview2---candidate) and [published downloads](https://github.com/k4z-1337/Patina-Engine/releases).
 
 For a new release, match the workspace version in `Cargo.toml` and add a `## [version]` section to `CHANGELOG.md`. A prerelease can use the base workspace version and fall back to nonempty `[Unreleased]` notes. Only a generated development build can proceed without release notes. The release guard refuses to draft development builds.
 
@@ -16,11 +16,15 @@ Each native job uploads its archive, downloads it by ID, checks its SHA-256, ext
 
 After all three platforms pass, the checksums job expects exactly three archives and their matching sidecars. It verifies the names and bytes, then reports the archive hashes in the job summary. The separate Actions download ZIP has its own digest. To repeat the check offline, extract each artifact into its own `bundles/patina-<platform>/` directory and run `python3 tools/distribution/bundle.py checksums --tag v0.1.0-preview.2 --artifacts bundles`. For a numbered build, replace `--tag v0.1.0-preview.2` with `--dev-run` and the run number.
 
-After all required checks pass and tagging is approved, push the new `v*` tag at the verified commit. The tag workflow rebuilds the downloads and stops at a **draft**. If that tag already has a draft, the guard checks its files and sends the same `tag_name` when updating the title, notes and prerelease setting. [Omitting the tag on a draft update can clear its association](https://github.com/cli/cli/pull/5422#issuecomment-1095153700). A published release, multiple matches or unexpected files block the update.
+After all required checks pass and tagging is approved, push the new `v*` tag at the verified commit. **A tag push publishes automatically after verification.** The workflow rebuilds the downloads and creates or resumes a draft. Only the final job has write permission. Main pushes, manual builds, tag deletions and forced updates cannot publish.
+
+The guard checks any existing files and sends the selected `tag_name` and full commit SHA when updating a draft. [Omitting the tag on a draft update can clear its association](https://github.com/cli/cli/pull/5422#issuecomment-1095153700). A published release, multiple matches or unexpected files block the update. For Preview 2 the guard can also reconnect the empty automation-created draft if it lost its tag and still has the expected title, notes and prerelease setting.
 
 The workflow uses the guard in the tagged commit. In this revision the guard checks the returned draft flag, tag and release ID. It verifies the metadata in a fresh listing before upload and again after checking all six uploaded files. If a listing omits the draft, still shows the exact previous metadata or lacks completed uploads, the guard checks again after 1, 2, 4 and 8 seconds. It never repeats a write. A conflicting release ID, publication, unexpected edit, incorrect checksum or API error stops verification immediately. If the first check fails, the job has uploaded no release assets. Inspect the selected tag and any existing files while signed in.
 
-Wait for the tag run to finish before editing or publishing the draft. Check the tag’s commit, title, notes and prerelease status. Verify exactly three archives and their three matching SHA-256 files against that run’s artifacts. Smoke-test the final downloads. Publication requires separate human approval and a manual action outside the workflow.
+Immediately before publication the guard confirms all six uploaded file names, sizes and digests, the draft metadata and the tag’s resolved commit. It publishes that verified ID once, keeping the full target SHA and marking preview versions as prereleases. If the final request fails, inspect the public release and job result before any further action. A failed response can follow a successful write.
+
+Verify published downloads against that tag run’s checksum summary. The Releases API lists six uploaded files in `assets`. GitHub also provides source archives in `zipball_url` and `tarball_url`, for eight downloads in total.
 
 ## Verify locally
 

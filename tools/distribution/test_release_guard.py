@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,19 +43,36 @@ class WorkflowTests(unittest.TestCase):
                 selected = subprocess.check_output(["bash", "-eu", "-c", command], env=env, text=True)
                 self.assertEqual(selected.splitlines(), [flag, value])
 
-    def test_workflow_stops_at_the_draft(self):
+    def test_only_a_verified_tag_push_can_publish(self):
         workflow = (bundle.ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
         self.assertNotIn("--draft=false", workflow)
         self.assertNotIn("gh release ", workflow)
         self.assertIn("python tools/distribution/release_guard.py", workflow)
         self.assertIn("github.event_name == 'push' && github.ref_type == 'tag'", workflow)
-        before_draft, draft = workflow.split("\n  draft:\n")
-        self.assertNotIn("contents: write", before_draft)
-        self.assertNotIn("release_guard.py", before_draft)
-        self.assertIn("  checksums:\n    needs: [version, package]", before_draft)
-        self.assertIn("needs: checksums", draft)
+        before, publish = workflow.split("\n  publish:\n")
+        self.assertNotIn("contents: write", before)
+        self.assertNotIn("release_guard.py", before)
+        self.assertIn("  checksums:\n    needs: [version, package]", before)
+        self.assertIn("needs: checksums", publish)
+        self.assertIn("if: github.event_name == 'push' && github.ref_type == 'tag' "
+                      "&& !github.event.deleted && !github.event.forced", publish)
+        self.assertIn("contents: write", publish)
+        self.assertEqual(workflow.count("--publish"), 1)
+        self.assertIn('release_guard.py --tag "$GITHUB_REF_NAME" --artifacts bundles --publish', publish)
         for action in ("pack", "verify", "checksums"):
-            self.assertIn(f'bundle.py {action} "$VERSION_OPTION" "$VERSION_VALUE"', before_draft)
+            self.assertIn(f'bundle.py {action} "$VERSION_OPTION" "$VERSION_VALUE"', before)
+
+    def test_publish_cli_rejects_manual_branch_and_other_tag_events(self):
+        script = bundle.HERE / "release_guard.py"
+        for event, ref in (("workflow_dispatch", f"refs/tags/{TAG}"),
+                           ("push", "refs/heads/main"), ("push", "refs/tags/v1.2.3")):
+            with self.subTest(event=event, ref=ref):
+                result = subprocess.run([sys.executable, "-B", str(script), "--tag", TAG,
+                                         "--artifacts", "missing", "--publish"],
+                                        env=dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_REF=ref),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("requires a matching tag push", result.stderr)
 
 
 class DraftTests(unittest.TestCase):
@@ -75,13 +93,15 @@ class DraftTests(unittest.TestCase):
             sidecar.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
             self.files.update({archive.name: archive, sidecar.name: sidecar})
 
-        self.releases = [{"id": 17, "tag_name": TAG, "draft": True, "prerelease": False,
+        self.releases = [{"id": 17, "tag_name": TAG, "draft": True, "prerelease": False, "target_commitish": "main",
                           "name": "Stale title", "body": "Stale notes"}]
         self.assets = []
         # Optional snapshots returned by successive listings before they catch up.
         self.release_views = []
         self.asset_views = []
         self.write_reply = {}
+        self.publish_reply = {}
+        self.verified_inventory = False
         self.sleep = self.enterContext(patch("time.sleep"))
         self.writes = []
         self.after_upload = lambda: None
@@ -115,8 +135,20 @@ class DraftTests(unittest.TestCase):
             reply = {"object": {"type": "commit", "sha": "abc123"}}
         elif "--method" in args:
             method = args[args.index("--method") + 1]
-            self.writes.append(method)
             fields = json.loads(kwargs["input"])
+            if fields.get("draft") is False:
+                self.assertEqual(method, "PATCH")
+                self.assertTrue(any(a.endswith("/releases/17") for a in args))
+                self.assertTrue(self.verified_inventory)
+                self.assertIs(self.releases[0]["draft"], True)
+                self.assertEqual(fields["tag_name"], self.releases[0]["tag_name"])
+                self.assertEqual(fields["target_commitish"], "abc123")
+                self.assertEqual(fields["prerelease"], self.releases[0]["prerelease"])
+                self.writes.append("publish")
+                self.releases[0].update(fields)
+                reply = {**self.releases[0], **self.publish_reply}
+                return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply))
+            self.writes.append(method)
             if method == "POST":
                 self.assertEqual(self.releases, [])
                 self.assertIs(fields["draft"], True)
@@ -138,11 +170,114 @@ class DraftTests(unittest.TestCase):
             assets = any("/releases/17/assets" in a for a in args)
             views = self.asset_views if assets else self.release_views
             rows = views.pop(0) if views else (self.assets if assets else self.releases)
+            if assets and "upload" in self.writes and len(rows) == 6:
+                self.verified_inventory = True
             reply = [[], rows]
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(reply))
 
     def prepare(self):
         self.guard.prepare_draft(TAG, NOTES, self.root)
+
+    def publish(self):
+        self.guard.prepare_draft(TAG, NOTES, self.root, publish=True)
+
+    def test_publish_new_draft_only_after_all_checks(self):
+        self.tag_object = {"type": "tag", "sha": "annotated"}
+        self.releases.clear()
+        self.after_write = lambda: self.release_views.append([])
+        self.after_upload = lambda: self.asset_views.append(self.assets[:-1])
+        self.publish()
+        self.assertEqual(self.writes, ["POST", "upload", "publish"])
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(1)])
+        self.assertIs(self.releases[0]["draft"], False)
+        self.assertIs(self.releases[0]["prerelease"], True)
+        self.assertEqual(self.releases[0]["target_commitish"], "abc123")
+        self.assertCountEqual([a["name"] for a in self.assets], self.files)
+        with self.assertRaisesRegex(ValueError, "published"):
+            self.publish()
+        self.assertEqual(self.writes, ["POST", "upload", "publish"])
+
+    def test_publish_reconciles_empty_draft_at_old_target_in_place(self):
+        self.releases[0]["target_commitish"] = "old-commit"
+        self.publish()
+        self.assertEqual(self.writes, ["PATCH", "upload", "publish"])
+        self.assertEqual(self.releases, [{"id": 17, "tag_name": TAG, "draft": False,
+                                         "target_commitish": "abc123", "prerelease": True,
+                                         "name": TITLE, "body": NOTES}])
+        self.assertCountEqual([a["name"] for a in self.assets], self.files)
+
+    def test_recover_only_the_empty_untagged_preview_two_draft(self):
+        tag = "v0.1.0-preview.2"
+        old = dict(self.releases[0], tag_name="untagged-0123456789", name="Patina " + tag[1:],
+                   prerelease=True, author={"login": "github-actions[bot]"}, body=NOTES)
+        for path in self.files.values():
+            renamed = path.with_name(path.name.replace(TAG[1:], tag[1:]))
+            path.rename(renamed)
+            if renamed.suffix == ".sha256":
+                renamed.write_text(renamed.read_text().replace(TAG[1:], tag[1:]))
+        for changes in ({"author": {"login": "someone-else"}}, {"body": "different"},
+                        {"author": None}, {"tag_name": False}, {"prerelease": False},
+                        {"tag_name": "v0.1.0-preview.1"}):
+            self.releases = [dict(old, **changes)]
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "cannot identify"):
+                self.guard.prepare_draft(tag, NOTES, self.root, publish=True)
+        self.releases = [old.copy(), dict(old, id=18)]
+        with self.assertRaisesRegex(ValueError, "multiple releases"):
+            self.guard.prepare_draft(tag, NOTES, self.root, publish=True)
+        self.releases = [old.copy()]
+        self.assets = [{"name": f"patina-{tag[1:]}-windows-x86_64.zip"}]
+        with self.assertRaisesRegex(ValueError, "not empty"):
+            self.guard.prepare_draft(tag, NOTES, self.root, publish=True)
+        self.assertEqual(self.writes, [])
+        self.assets.clear()
+        self.after_write = lambda: self.release_views.append([old])
+        self.guard.prepare_draft(tag, NOTES, self.root, publish=True)
+        self.sleep.assert_called_once_with(1)
+        self.assertEqual(self.writes, ["PATCH", "upload", "publish"])
+        self.assertEqual(self.releases[0]["id"], old["id"])
+        self.assertEqual(self.releases[0]["tag_name"], tag)
+        self.assertIs(self.releases[0]["draft"], False)
+        self.assertEqual(len(self.assets), 6)
+
+    def test_wrong_draft_target_stops_before_upload(self):
+        self.after_write = lambda: self.releases[0].update(target_commitish="different")
+        with self.assertRaisesRegex(ValueError, "target_commitish"):
+            self.publish()
+        self.assertEqual(self.writes, ["PATCH"])
+
+    def test_no_publication_if_post_upload_checks_fail(self):
+        for label, change in (
+            ("moved tag", lambda: self.tag_object.update(sha="elsewhere")),
+            ("wrong target", lambda: self.releases[0].update(target_commitish="elsewhere")),
+            ("malformed flag", lambda: self.releases[0].update(prerelease=1)),
+            ("replacement", lambda: self.releases[0].update(id=18)),
+            ("published", lambda: self.releases[0].update(draft=False)),
+            ("renamed", lambda: self.releases[0].update(tag_name="another")),
+            ("extra", lambda: self.assets.append({"name": "stray"})),
+            ("missing", lambda: self.assets.pop()),
+            ("corrupted", lambda: self.assets[0].update(digest="sha256:wrong")),
+            ("size", lambda: self.assets[0].update(size=0)),
+        ):
+            with self.subTest(label=label):
+                self.tag_object.update(sha="abc123")
+                self.releases[0].update(id=17, draft=True, tag_name=TAG)
+                self.assets.clear()
+                self.writes.clear()
+                self.after_upload = change
+                with self.assertRaises(ValueError):
+                    self.publish()
+                self.assertEqual(self.writes, ["PATCH", "upload"])
+
+    def test_bad_publication_response_is_terminal(self):
+        for field, value in (("draft", True), ("prerelease", False), ("prerelease", 1),
+                             ("tag_name", "another"), ("target_commitish", "elsewhere"), ("id", 18)):
+            with self.subTest(field=field, value=value):
+                self.releases[0]["draft"] = True
+                self.writes.clear()
+                self.publish_reply = {field: value}
+                with self.assertRaisesRegex(ValueError, field):
+                    self.publish()
+                self.assertEqual(self.writes, ["PATCH", "upload", "publish"])
 
     def test_new_release_is_draft_and_retry_refreshes_partial_draft(self):
         self.tag_object = {"type": "tag", "sha": "annotated"}
@@ -154,7 +289,8 @@ class DraftTests(unittest.TestCase):
         self.prepare()
         self.assertEqual(self.writes[-2:], ["PATCH", "upload"])
         self.assertEqual(self.releases, [{"id": 17, "tag_name": TAG, "draft": True,
-                                        "prerelease": True, "name": TITLE, "body": NOTES}])
+                                        "prerelease": True, "name": TITLE, "body": NOTES,
+                                        "target_commitish": "abc123"}])
         self.assertCountEqual([a["name"] for a in self.assets], self.files)
         self.sleep.assert_not_called()
 
