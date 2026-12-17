@@ -19,6 +19,24 @@ test('the configured surface and the stationary lit camera are required', () => 
     assert.throws(() => check(surface), /camera/);
 });
 
+test('only the old build may drift one f32 step on the lit camera x axis', () => {
+    const surface = surfaceInfo('engine_render surface: Rgba8Unorm 960x540 (AutoVsync)');
+    const markers = [64, 125].map(presented => ({
+        presented, actors: 1, active: true, projection: 'orthogonal',
+        output_size: [960, 540], camera: [96, 128], sprites_drawn: 200,
+    }));
+    const check = label => checkStaticLight({surface, markers}, label);
+    markers[0].camera[0] = 96.00000762939453;
+    markers[1].camera[0] = 96 - 2 ** -17;
+    check('before');
+    assert.throws(() => check('after'), /camera/);
+    assert.throws(() => check(), /camera/);
+    for (const camera of [[96 + 2 ** -16, 128], [96 + 2 ** -18, 128], [96, 128 + 2 ** -16]]) {
+        markers[1].camera = camera;
+        assert.throws(() => check('before'), /camera/);
+    }
+});
+
 test('one changed byte anywhere in a full frame fails, including alpha', () => {
     const a = Buffer.alloc(960 * 540 * 4, 64);
     assert.throws(() => checkPixels(a, a), /contrast/);

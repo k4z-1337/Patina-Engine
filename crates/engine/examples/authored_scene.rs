@@ -630,7 +630,7 @@ fn follow_camera(world: &mut World, res: &mut Resources) {
     let alpha = (dt * 8.0).clamp(0.0, 1.0);
     let shake = res.get::<CameraShake>().map_or(Vec2::ZERO, |s| s.0);
     for cam in world.query::<&mut Camera2d>().iter() {
-        cam.position = (cam.position - shake).lerp(target, alpha) + shake;
+        cam.position = GridProjection::follow_center(cam.position - shake, target, alpha) + shake;
     }
 }
 
