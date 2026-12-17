@@ -243,7 +243,7 @@
       "label": "Place Orrin and the two beacons",
       "edits": [
         {"op": "entity.spawn", "position": [-64, 32], "name": "Pip", "prefab": "player.spawn", "components": {"sample.player_spawn": {"move_speed": 2.5}}},
-        {"op": "entity.spawn", "position": [32, 0], "name": "Orrin", "prefab": "npc.ranger", "components": {"sample.npc": {"display_name": "Orrin", "patrol_mode": "idle", "greeting": "Listen for the second bell."}, "patina.behavior": {"asset": "behaviors/bell.pscript"}}},
+        {"op": "entity.spawn", "position": [32, 20], "name": "Orrin", "prefab": "npc.ranger", "components": {"sample.npc": {"display_name": "Orrin", "patrol_mode": "idle", "greeting": "Listen for the second bell."}, "patina.behavior": {"asset": "behaviors/bell.pscript"}}},
         {"op": "entity.spawn", "position": [-128, 0], "name": "West lamp", "prefab": "prop.waystone", "components": {"sample.prop": {"caption": "A lamp for the last boat"}}},
         {"op": "entity.spawn", "position": [128, -64], "name": "North bell", "prefab": "prop.waystone", "components": {"sample.prop": {"caption": "Answer the north bell"}}},
         {"op": "entity.spawn", "position": [-96, 64], "name": "Crossing sign", "prefab": "prop.signpost", "components": {"sample.prop": {"caption": "Ask Orrin about the missing boat"}}},
