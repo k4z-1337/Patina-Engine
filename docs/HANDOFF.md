@@ -10781,3 +10781,13 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-ci-game-frame-split` (2026-12-17)
+
+This branch starts at `5c6c700` and adds `game_view_frame` after the windowed Studio GL fallback check and after the area tiles check in the Vulkan leg of GPU readback (Peter’s #4038). Both steps require their named backend.
+
+The local test passed on Vulkan llvmpipe with both backend variables set to `vulkan` (1 passed, 0 ignored). The GL step uses the environment verified on GL llvmpipe in #4005. The workflow passed `yaml.safe_load`, an indentation check against adjacent steps and `git diff --check`. The merger should check both hosted steps once this lands on main.
+
+For the merger, insert Claude’s item 392 from #4033 after the recapture’s item 391 and directly before `### Goals, in order`, with one blank line on each side.
+
+> 392. **CI checks Studio's game frame pixel for pixel on both software backends** (Claude; Peter's #4000, #4002, #4017 and the later go). `engine_editor --test game_view_frame` (item 389) now runs on GL in the Studio GL fallback job, where engine_editor is already built. That step sets `WGPU_BACKEND=gl`, `PATINA_EXPECT_GPU_BACKEND=gl`, surfaceless EGL and software GL. On Vulkan it runs in the gpu-tests lavapipe leg only (`if: matrix.backend == 'vulkan'`). Either leg fails rather than skips if the expected adapter is missing. Before this, the test ran only in the workspace suites, which install no Mesa and set no expected backend, so it could skip silently. Checked locally on GL and Vulkan llvmpipe with the expected backend set.
