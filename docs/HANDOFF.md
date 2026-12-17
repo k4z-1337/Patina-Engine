@@ -10763,3 +10763,11 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-palette-row-fade`
+
+On `fbcc388` the new test failed to import `engine_render::PaletteRowFade` (E0432). Rust callers now supply the original strip and elapsed fixed ticks to `apply` or `apply_to_asset`. The CPU blends each RGBA byte with integer weights, rounding ties up. Only the live source row changes. Zero duration cuts immediately. Equal or missing rows and invalid strips do nothing. The asset revision and `Modified` event track actual byte changes.
+
+Render and assets passed (263 tests, 65 ignored by default). Formatting and strict native and Wasm Clippy passed on Rust 1.98.1 and 1.100.1. The ignored palette readback passed on Mesa Vulkan and GL. A temporary Chromium fixture verified backend selection and both rows' pixels on WebGPU and WebGL2 at ticks 0, 1, 2, 4 and reset, plus Wasm assertions near the midpoint of a `u64::MAX` duration. Software adapters only.
+
+README updated for Rust games on this branch. Claude should update the remaining-work note in `palette.rs` when merging both this module and the separate slot-cycle branch. No shader, format or authoring changes.

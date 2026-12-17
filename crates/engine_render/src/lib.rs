@@ -113,6 +113,7 @@ pub mod oblique;
 mod oblique_sync;
 mod overlay;
 pub mod palette;
+mod palette_fade;
 pub mod particles;
 mod phases;
 mod post;
@@ -193,6 +194,7 @@ pub use overlay::{OverlayPass, OverlayPassHook, OverlayRenderContext};
 pub use palette::{
     IndexedPng, decode_indexed_png, index_texels, load_indexed_image, palette_lookup,
 };
+pub use palette_fade::PaletteRowFade;
 pub use phases::{PhaseResolution, RenderPhase, UiTarget};
 pub use post::{
     FOG_FLAT, FOG_NOISE, FOG_OFF, PostResolveUniform, PostTarget, PostViewUniform,
