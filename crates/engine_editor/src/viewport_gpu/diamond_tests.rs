@@ -19,6 +19,76 @@ fn shot(gpu: &GpuContext, renderer: &mut WgpuViewportRenderer, studio: &StudioSt
     read_texture_rgba8(gpu, &frame).unwrap()
 }
 
+fn effect(
+    studio: &mut StudioState,
+    position: [f32; 2],
+    component: &str,
+    values: Value,
+) -> engine_scene::SceneEntityId {
+    let id = studio.doc.next_placement_id().unwrap();
+    engine_scene::command_bus::SceneEdit::SpawnEntity {
+        position,
+        name: None,
+        prefab: None,
+        components: std::collections::BTreeMap::from([(component.to_owned(), values)]),
+    }
+    .execute(
+        &mut studio.undo,
+        &mut studio.doc,
+        &studio.registry,
+        &studio.prefabs,
+        None,
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn projected_lamp_follows_live_visibility_intensity_and_position() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let mut studio = scene();
+    let plain = shot(&gpu, &mut renderer, &studio);
+    let lamp = effect(
+        &mut studio,
+        [64., -32.],
+        "engine.point_light2d",
+        json!({"color":[1.,0.,0.,1.], "radius":16., "intensity":1.}),
+    );
+    let lit = shot(&gpu, &mut renderer, &studio);
+    // Player foot P(16,16)=(0,8). Lamp P(64,-32)=(48,8).
+    let red = |frame: &[u8], x: usize| frame[(90 * 320 + x) * 4];
+    assert!(red(&lit, 208) > red(&plain, 208));
+    assert_eq!(red(&lit, 112), red(&plain, 112));
+    studio.start_play().unwrap();
+    assert!(lit == shot(&gpu, &mut renderer, &studio));
+    studio
+        .set_entity_property(lamp, "engine.visibility", "visible", json!(false), None)
+        .unwrap();
+    assert!(plain == shot(&gpu, &mut renderer, &studio));
+    studio
+        .set_entity_property(lamp, "engine.visibility", "visible", json!(true), None)
+        .unwrap();
+    studio
+        .set_entity_property(lamp, "engine.point_light2d", "intensity", json!(0.), None)
+        .unwrap();
+    assert!(plain == shot(&gpu, &mut renderer, &studio));
+    studio
+        .set_entity_property(lamp, "engine.point_light2d", "intensity", json!(1.), None)
+        .unwrap();
+    studio
+        .set_entity_property(lamp, "engine.transform", "xy", json!([-32., 64.]), None)
+        .unwrap();
+    let moved = shot(&gpu, &mut renderer, &studio);
+    assert_eq!(red(&moved, 208), red(&plain, 208));
+    assert_eq!(red(&moved, 112), red(&lit, 208));
+    studio.stop_play();
+    assert!(lit == shot(&gpu, &mut renderer, &studio));
+}
+
 fn quadrant(x: i32, y: i32) -> [u8; 4] {
     match (x % 32 >= 16, y % 32 >= 16) {
         (false, false) => [255, 0, 0, 255],
