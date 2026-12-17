@@ -262,6 +262,14 @@ jobs:
         if: matrix.backend == 'vulkan'
         run: 'python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test stdio game_frame:: -- --test-threads=1 --show-output'
 
+      - name: Compare Studio checkpoint strips with individual game frames and replay a broken route
+        env:
+          PATINA_TEST_GPU: '1'
+        run: |
+          cargo build --locked -p engine_editor --bin patina-studio -p engine_mcp --bin patina-mcp
+          export PATINA_STUDIO_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/patina-studio"
+          python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_mcp --test journey --test observation -- --test-threads=1 --show-output
+
       - name: GPU 3D M2/M3/M4/M5/M6 Route A2 and two-frame 2D cross-build pin (--features mesh3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
 
@@ -404,7 +412,7 @@ jobs:
           cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon --test compound
           cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
-          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection
+          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection --test review
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --lib town_gate

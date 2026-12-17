@@ -4,6 +4,12 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+### Agent playtests and scene review
+
+- MCP `tools/list` now starts with ten tools. Search specialists by name with `tool_search` or negotiate `capabilities.experimental.patina.toolSurface` as `"full"` and follow the cursor. Use `"legacy"` to keep the previous listing. Existing tool calls still work by name.
+- The [authoring guide](docs/authoring-checks.md) covers staged `transaction_apply.review`, reachability, CPU budgets, `game_frame` crops and deterministic `playtest_bot_run` journeys. Use matching MCP and Studio binaries for isolated Play.
+- Embedded hosts can implement `Lender::observe_game_frame` for cropped or paired readback. Existing image-only hosts still serve the empty request.
+
 ### Playable diamond maps
 
 - Choose the saved game projection in Studio or `scene.property.set`. The [Firefly Crossing guide](docs/isometric.md) covers movement, collision, export, projected picks and combinations that require top-down play.

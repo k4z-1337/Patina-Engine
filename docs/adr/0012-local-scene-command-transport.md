@@ -58,8 +58,12 @@ For `transaction_apply`, first submit a preview using the current revision and t
 Share a saved map from Studio and connect `patina-mcp --stdio` to the same
 project and scene. Check that `session_info.hosted_by` is `"studio"`. A reader
 can then send `{"name":"game_frame","arguments":{}}` to `tools/call`. The
-request takes no options. It leaves the simulation tick, selected tab, map
-revision, undo history and files unchanged.
+empty request returns a full image. Add `state: true` to read the matching
+camera, entities and diagnostics in `frames[0]`. An `entity` as a decimal
+string requests the actor in that sample. Optional `crop: [x,y,width,height]`
+uses pixels in the full image, with the origin at top left. The rectangle
+must fit. A read leaves the simulation tick, tab, map revision, history and
+files unchanged.
 
 Studio draws the shared map through its game camera, including unsaved map
 edits. During Play the capture uses the live camera and world. If the shared
@@ -68,7 +72,7 @@ map is playing. Windowed and headless Studio render the 320 × 180 view at 2×
 with nearest-neighbour scaling, as for `--screenshot-game-frame`.
 
 The result's `structuredContent` and text block contain `revision` (a decimal
-string), `width` (640), `height` (360), `backend` and `adapter`. The second
+string), `width` and `height` (640 × 360 before cropping), `backend` and `adapter`. The second
 content block is an `image` with `mimeType: "image/png"` and base64 `data`.
 The PNG limit is 1 MiB before base64 encoding. An oversized image returns
 `game_frame_too_large`. A capture failure returns `game_frame_failed`.
@@ -76,6 +80,16 @@ The PNG limit is 1 MiB before base64 encoding. An oversized image returns
 Standalone MCP and hosts without a renderer return `game_frame_unavailable`.
 For a CPU schematic in a standalone session, use `debug_session` with
 `op: "capture"` after starting the debugger with execute permission.
+
+### Discovery and saved playtests
+
+The default `tools/list` offers ten workflow tools. Ask `tool_search` for a
+specialist by name, then call it directly. Each call still checks grants.
+For paginated discovery of all tools, set
+`capabilities.experimental.patina.toolSurface` to `"full"` on initialize.
+`"legacy"` retains the compact earlier list. See
+[Authoring checks](../authoring-checks.md) for a saved project journey,
+paired checkpoint captures, repair, performance limits and staged review.
 
 ## Remaining work
 
