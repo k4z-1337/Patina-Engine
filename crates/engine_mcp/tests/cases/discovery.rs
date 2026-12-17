@@ -266,6 +266,37 @@ fn installed_guides_and_live_schemas_match_the_running_catalogue() {
     assert_eq!(docs["build"], *build);
     assert_eq!(docs["matches"][0]["skill"], "capture_game");
     assert_eq!(docs["matches"][0]["steps"][1]["tool"], "game_frame");
+    for (system, id) in [
+        ("crafting", "inventory"),
+        ("branching", "dialogue"),
+        ("combat", "boss"),
+    ] {
+        let results = c.call(
+            "docs_search",
+            json!({"query":system,"kind":"skill","expected_build":build}),
+            true,
+        );
+        let row = &results["matches"][0];
+        let path = format!("tools/distribution/recipes/{id}/recipe.json");
+        assert_eq!(row["recipe"], path);
+        let bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(path),
+        )
+        .unwrap();
+        let game: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(game["title"], row["title"]);
+        assert_eq!(game["systems"], row["systems"]);
+        let mut endings = game["journeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| &j["ending"])
+            .collect::<Vec<_>>();
+        endings.dedup();
+        assert_eq!(row["endings"], json!(endings));
+    }
     assert_eq!(
         c.call(
             "docs_search",

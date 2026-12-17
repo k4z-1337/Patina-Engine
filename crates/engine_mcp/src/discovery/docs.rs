@@ -19,10 +19,40 @@ struct Request {
     cursor: Option<String>,
 }
 
+fn recipe(id: &str, title: &str, systems: &[&str], endings: &[&str]) -> Value {
+    json!({
+        "skill":format!("recipe_{id}"), "title":title, "systems":systems, "endings":endings,
+        "recipe":format!("tools/distribution/recipes/{id}/recipe.json"),
+        "steps":[
+            {"tool":"session_info","arguments":{},"instruction":"Open the built example. Use tools/authoring_verify/run.py from the SDK to create a new copy in an empty directory."},
+            {"tool":"scene_validate","instruction":"Use a journey from the recipe. Check its input digest and read any problems before play."},
+            {"tool":"playtest_bot_run","instruction":"Provide the same journey and the current expected_revision. Verify the ending check, slot restore and restart."}
+        ]
+    })
+}
+
 /// Every step names an existing tool. Project-specific arguments come from
 /// the previous read, so a guide cannot accidentally apply a canned edit.
 fn skills() -> Vec<Value> {
     vec![
+        recipe(
+            "inventory",
+            "Lantern Workshop",
+            &["inventory", "crafting", "timers", "dialogue"],
+            &["ferry_light"],
+        ),
+        recipe(
+            "dialogue",
+            "The Quiet Bell",
+            &["dialogue", "branching", "timers"],
+            &["west_lamp", "north_bell"],
+        ),
+        recipe(
+            "boss",
+            "Thorn Crown",
+            &["boss", "combat", "timers", "dialogue"],
+            &["east_gate"],
+        ),
         json!({"skill":"inspect_scene","title":"Inspect a scene and one entity","steps":[
             {"tool":"session_info","arguments":{},"instruction":"Check the current map and revision."},
             {"tool":"scene_summary","arguments":{"limit":8},"instruction":"Choose an entity ID from the open map."},
