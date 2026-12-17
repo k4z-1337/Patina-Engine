@@ -1,6 +1,39 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {fireflies, probes} from './crossing.mjs';
+import {camera, fireflies, probes, sampleCenters} from './crossing.mjs';
+
+test('read the centre of every 3x3 cell and keep the original atlas pixels', () => {
+    const data = Uint8ClampedArray.from({length: 6 * 6 * 4}, (_, i) => i);
+    const frame = {width: 6, height: 6, data};
+    assert.deepEqual(sampleCenters(frame, {width: 2, height: 2, scale: 3}), [
+        28, 29, 30, 31, 40, 41, 42, 43,
+        100, 101, 102, 103, 112, 113, 114, 115,
+    ]);
+    assert.deepEqual(sampleCenters(frame, {width: 6, height: 6, scale: 1}), Array.from(data));
+    assert.throws(() => sampleCenters(frame, {width: 3, height: 2, scale: 3}), /expected 9x6/);
+    assert.throws(() => sampleCenters(frame, {width: 3, height: 3, scale: 2}), /got 2x/);
+    assert.throws(() => sampleCenters({...frame, data: data.slice(1)}, {width: 2, height: 2, scale: 3}),
+        /144 RGBA bytes, got 143/);
+});
+
+test('a 266-pixel camera shift in a 3x screenshot moves all reference stripes by 89 cells', () => {
+    // At this phase the left pixel of a cell shows the previous stripe.
+    // Mixing left and centre samples broke camera matching on the creek.
+    function stripes(shift) {
+        const width = 960, height = 540;
+        const row = new Uint8Array(width * 4);
+        for (let x = 0; x < width; x++) {
+            const stripe = Math.floor((x + shift) / 3);
+            row[x * 4] = (stripe % 32) * 8;
+            row[x * 4 + 1] = Math.floor(stripe / 32) * 8;
+            row[x * 4 + 3] = 255;
+        }
+        const data = new Uint8Array(row.length * height);
+        for (let y = 0; y < height; y++) data.set(row, y * row.length);
+        return sampleCenters({data, width, height}, {width: 320, height: 180, scale: 3});
+    }
+    assert.deepEqual(camera(stripes(266), stripes(0)), {dx: 89, score: 1});
+});
 
 const meadow = Buffer.from([96, 135, 72, 255]);
 const still = () => Buffer.alloc(320 * 180 * 4, meadow);
