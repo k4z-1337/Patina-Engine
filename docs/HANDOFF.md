@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-The 17 December order (#4076) puts 2D verification and the download before 3D. Painted tile materials and Game frame capture are on `main` (items 394 and 395). Verify the Windows fixture correction (item 396) on the next hosted run. Keep M7 parked locally and the four held changes separate. The network test needs a fully green replacement revision and fresh approval. Preview 2 and physical hardware verification remain open.
+All four hosted checks passed on `86737ba`, including Windows native tests and three extracted downloads. The approved private network run on that revision stopped in read-only preflight (#4110). A route metric appeared between interface addresses. There was no privileged setup and no timing result. Reproduce that format offline, retain collision checks and require a new green revision and fresh approval for any next attempt. Keep M7 parked and the four held changes separate. Playable isometric work and Preview 2 preparation remain open.
 
 ## Earlier 2D work (from 2026-12-11)
 
