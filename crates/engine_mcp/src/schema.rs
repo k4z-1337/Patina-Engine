@@ -23,6 +23,12 @@ fn integer() -> Value {
 fn decimal() -> Value {
     json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"})
 }
+pub(crate) fn nav_request() -> Value {
+    object(
+        json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
+        &["from", "to"],
+    )
+}
 fn pair() -> Value {
     array(integer(), 2)
 }
@@ -342,7 +348,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "transaction_apply",
-        "Preview or commit a labeled, atomic batch of Studio edits. Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. asset_paths.use_slash fixes \\ in asset paths.",
+        "Preview or commit a labeled, atomic batch of Studio edits. An idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. Use review.no_new_problems to reject newly introduced warnings or errors. Supply review.routes to require successful route checks on the staged scene. asset_paths.use_slash fixes \\ in asset paths.",
     ),
     (
         "scene_export_targets",
@@ -358,7 +364,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "scene_validate",
-        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available.",
+        "The open scene's problems, unsaved edits included, as Studio's Problems panel lists them. The warning scene.script_param_shadowed names a script parameter whose name selects another parameter by stable ID. Use the shadowed parameter's own stable ID in patina.behavior.params. This warning leaves Play and export available. Optional routes check signed from/to cells against the navigation grid. An exhausted search is inconclusive. A route alone cannot prove that a player can finish a journey.",
     ),
     (
         "scene_summary",
@@ -557,13 +563,14 @@ pub fn tools() -> Vec<Tool> {
                 t.input["not"] =
                     json!({"required":["entity","state"],"properties":{"state":{"const":false}}});
             }
+            "scene_validate" => t.input = crate::validate::input_schema(),
             "playtest_bot_run" => {
                 let scenario = t.input.take();
                 t.input = json!({"type":"object","oneOf":[scenario,engine_playtest::journey::request_schema()]});
             }
             "transaction_apply" => {
                 t.input["properties"]["review"] = object(
-                    json!({"diff":{"type":"boolean"},"require_valid":{"type":"boolean"}}),
+                    json!({"diff":{"type":"boolean"},"require_valid":{"type":"boolean"},"no_new_problems":{"type":"boolean"},"routes":crate::validate::routes_schema()}),
                     &[],
                 );
             }
@@ -811,10 +818,7 @@ pub(crate) fn legacy_tools() -> Vec<Tool> {
             name: "nav_path",
             description: "Find collision path.",
             access: Access::Read,
-            input: object(
-                json!({"from":pair(),"to":pair(),"max_expansions":{"type":"integer","minimum":1,"maximum":crate::navigation::MAX_EXPANSIONS}}),
-                &["from", "to"],
-            ),
+            input: nav_request(),
         },
         Tool {
             name: "tile_get",
