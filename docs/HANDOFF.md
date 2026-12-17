@@ -10781,3 +10781,15 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-readme-screenshot-recapture` (2026-12-17)
+
+Codex recaptured the README image from `5c6c700` with `python3 tools/capture_studio.py` for Peter’s #4036. The 1184 × 752 RGBA8 image passed the full decode and Files, Play and meadow checks. At README width the Files panel, selected Brush, Meadowbrook map and second tab (`guide.pscript`) remain readable. The alt text still applies. Only the caption (349 pixels) and the camera guide’s change from 640 × 360 to 320 × 180 (2,891 pixels) differ. The distribution tests and `git diff --check` passed. The hosted runs in STATUS cover the base revision.
+
+For the merger, use Claude’s wording from #4029. Replace the final sentence of item 389 with the following paragraph.
+
+> README's text makes no claim about Studio's game frame; its screenshot's map caption still read "camera frame 640 × 360" and is recaptured in item 391. Hosted on `5c6c700`, together with item 390: CI 49979166729 (all seven jobs, Studio GL fallback included), Browser 2D 49979166838, 2D frame budgets 49979166739 and Patina download 49979166825 passed; on `ce98f72b` alone, Studio GL fallback had failed on the two probes.
+
+Keep item 390 unchanged and insert this item before “Goals, in order”.
+
+> 391. **The README screenshot shows the game's 320 × 180 camera frame** (Claude; Peter's #4023-#4028). Since item 389, the README image still captioned the map "camera frame 640 × 360". It is recaptured with `python3 tools/capture_studio.py`; the map caption and the camera guide's outline are the only changes. STATUS dates the all-four hosted result to `5c6c700` with its four runs. Checked: the tool's size, decode and Files/Play/meadow checks, a visual review at README width against the expected differences, and the distribution unittest.
