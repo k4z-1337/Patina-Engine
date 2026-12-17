@@ -382,7 +382,9 @@ end
         for (pair, tick) in frame["errors"]
             .as_array()
             .unwrap()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .zip(["72", "71", "70", "69"])
         {
             assert_eq!(pair[0]["script_tick"], tick);

@@ -384,8 +384,10 @@ fn real_studio_strip_matches_each_full_frame_and_keeps_the_failed_check_image() 
         // use host indices, and all four strips fit within one 960-pixel row.
         for (out, src) in strip
             .rgba8
-            .chunks_exact(960 * 4)
-            .zip(full.rgba8.chunks_exact(640 * 4).skip(100))
+            .as_chunks::<{ 960 * 4 }>()
+            .0
+            .iter()
+            .zip(full.rgba8.as_chunks::<{ 640 * 4 }>().0.iter().skip(100))
         {
             assert_eq!(
                 &out[index * 240 * 4..(index + 1) * 240 * 4],
