@@ -14,15 +14,17 @@ Studio, MCP and Rust now share empty project creation, including a previewable d
 
 ## Preview 2
 
-**Preview 2 is unpublished.** The annotated tag `v0.1.0-preview.2` points to [`60b2e824`](https://github.com/k4z-1337/Patina-Engine/commit/60b2e82477028a9d5ceed149483d44c2e56cdfaf). Preview 1 remains the only public release.
+Use the [public releases page](https://github.com/k4z-1337/Patina-Engine/releases) to check availability of `v0.1.0-preview.2` and download the matching archives and checksums. The first Preview 2 build at [`60b2e824`](https://github.com/k4z-1337/Patina-Engine/commit/60b2e82477028a9d5ceed149483d44c2e56cdfaf) never reached publication.
 
 **The draft job failed twice on 17 December 2026.** The [first attempt](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1) could not confirm the draft ID in the release listing after the write. The [second attempt](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154684137394#step:5:1) rejected the identity returned by the update. Both stopped before uploading release assets. The owner found an empty draft.
 
-**Release tooling since the tag.** The [updated guard](tools/distribution/README.md#prepare-a-release) waits for delayed listings, preserves the selected tag when updating a draft and verifies the draft identity, commit and metadata before attaching the six files. It checks the uploaded names, sizes and SHA-256 values before handing the draft to Matthew for review and publication. Both paths passed offline tests. A hosted tag run with this guard remains untested. The [Preview 2 run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) uses the earlier code.
+**Automatic publication.** For tags containing this revision the [release guard](tools/distribution/README.md#prepare-a-release) waits for delayed listings and preserves the selected tag when updating a draft. It verifies the draft ID, target commit, release notes and prerelease setting. After upload it checks the exact six names, sizes and SHA-256 values and confirms the tag still points at the checkout. It then publishes that same release by ID. A published release blocks another attempt. The offline tests cover both new and resumed drafts. The [original Preview 2 run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) used the earlier code.
 
 **Package verification passed.** After version selection, the Linux x86-64, macOS Apple Silicon and Windows x86-64 runners each downloaded their own archive, checked its SHA-256, extracted it and confirmed that `VERSION` contained `0.1.0-preview.2`. All three replayed the starter and exported a web game. Linux also rendered Studio. The [checksum job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154675988093) verified exactly these three archives and their matching `.sha256` files before the draft step.
 
-| Tag build archive | SHA-256 |
+These hashes belong only to the original build at `60b2e824`. A later build has its own checksum files.
+
+| Original build archive | SHA-256 |
 |---|---|
 | `patina-0.1.0-preview.2-linux-x86_64.tar.gz` | `46191be77708c7047e97c73f821373be393368070142162c45bcb28399bcbae5` |
 | `patina-0.1.0-preview.2-macos-aarch64.tar.gz` | `6c45faa47cb96e68ae7511d5b02ad2b54e20c4fac3bc8843b5972c6753b49999` |

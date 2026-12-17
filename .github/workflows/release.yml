@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   version:
+    if: github.event_name != 'push' || !github.event.deleted
     runs-on: ubuntu-24.04
     outputs:
       option: ${{ steps.version.outputs.option }}
@@ -157,7 +158,7 @@ jobs:
             echo "    $pair" >> "$GITHUB_STEP_SUMMARY"
           done < SHA256SUMS
 
-  draft:
+  publish:
     needs: checksums
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted && !github.event.forced
     runs-on: ubuntu-24.04
@@ -178,7 +179,7 @@ jobs:
           pattern: patina-*
           path: bundles
           merge-multiple: false
-      - name: Prepare and verify the draft for manual review
+      - name: Verify the draft and publish the six checked files
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python tools/distribution/release_guard.py --tag "$GITHUB_REF_NAME" --artifacts bundles
+        run: python tools/distribution/release_guard.py --tag "$GITHUB_REF_NAME" --artifacts bundles --publish
