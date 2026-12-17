@@ -11,11 +11,15 @@ use engine_scene::{
 };
 use engine_sprite::{AnimationPlayer, SpriteAnimationEvent, animator};
 use glam::Vec2;
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::{collections::BTreeMap, path::Path};
 
 /// The runtime stores native sheet density on the transform. The authoring
 /// viewport and picker apply it to the frame's offset and size instead.
 struct Density(f32);
+
+type Binding = (AnimationPlayer, engine_render::Sprite, f32);
+#[derive(Default)]
+struct Bindings(BTreeMap<(String, String, String), Option<Binding>>);
 
 struct Drive {
     actor: Entity,
@@ -26,65 +30,28 @@ pub(super) fn install(
     studio: &StudioState,
     session: &mut PreviewSession,
 ) -> Result<(), SceneSdkError> {
-    let app = &mut session.app;
     let root = std::cell::LazyCell::new(|| studio.validation_root());
-    let mut cache = BTreeMap::new();
     // In scene order, so a broken binding always names the same first entity.
     for &id in studio.doc.entities.keys() {
         let Some(&entity) = session.map.scene_to_ecs.get(&id) else {
             continue;
         };
-        let Ok(source) = app.world.get::<&SpriteSource>(entity).map(|s| (*s).clone()) else {
+        let Ok(source) = session
+            .world()
+            .get::<&SpriteSource>(entity)
+            .map(|s| (*s).clone())
+        else {
             continue;
         };
-        if source.source.is_empty() {
-            continue;
-        }
-        let issue = |why: String| SceneSdkError::ValidationFailed {
-            component: COMPONENT.to_owned(),
-            field: format!("scene/entities/{}/components/{COMPONENT}/source", id.0),
-            reason: format!(
-                "Cannot prepare hitboxes for `{}`. {why} Check the sprite import and its selected sheet and clip.",
-                source.source
-            ),
-        };
-        let key = (
-            source.source.clone(),
-            source.sheet.clone(),
-            source.clip.clone(),
-        );
-        let binding = match cache.entry(key) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let root = root
-                    .as_deref()
-                    .ok_or_else(|| issue("Open a project to resolve sprite files.".into()))?;
-                let assets = app.resources.get_or_insert_default::<AssetServer>();
-                e.insert(
-                    engine_sprite::project::hitbox_player(root, &source, assets).map_err(&issue)?,
-                )
-            }
-        };
-        if let Some((player, sprite, ratio)) = binding {
-            let mut tf = app
-                .world
-                .get::<&Transform>(entity)
-                .map_or(Transform::IDENTITY, |tf| *tf);
-            tf.scale.x *= *ratio;
-            tf.scale.y *= *ratio;
-            app.world
-                .insert(
-                    entity,
-                    (tf, player.clone(), sprite.clone(), Density(*ratio)),
-                )
-                .map_err(|e| issue(e.to_string()))?;
-        }
+        bind(session, id, root.as_deref(), &source)?;
     }
 
     // Same order as SpriteAnimationPlugin, then the player's input system.
     // The live game also installs asynchronous source resolvers. In Studio
     // the checked in-memory bindings above already own that job.
-    app.add_event::<SpriteAnimationEvent>()
+    session
+        .app
+        .add_event::<SpriteAnimationEvent>()
         .add_system(Stage::FixedPreUpdate, animator::initialize)
         .add_system(Stage::FixedUpdate, animator::select)
         .add_system(Stage::FixedUpdate, engine_sprite::advance_animations)
@@ -93,6 +60,110 @@ pub(super) fn install(
         .add_system(Stage::FixedUpdate, drive_actor)
         .add_plugin(Physics2dPlugin);
     Ok(())
+}
+
+fn refused(id: SceneEntityId, why: String) -> SceneSdkError {
+    SceneSdkError::ValidationFailed {
+        component: COMPONENT.to_owned(),
+        field: format!("scene/entities/{}/components/{COMPONENT}/source", id.0),
+        reason: format!(
+            "Cannot prepare sprite hitboxes. {why} Check the sprite import and its selected sheet and clip."
+        ),
+    }
+}
+
+/// Resolve before publishing the temporary edit. A missing source leaves the
+/// previous sprite, transform and collider active together.
+pub(super) fn change_source(
+    studio: &mut StudioState,
+    id: SceneEntityId,
+    field: &str,
+    value: &serde_json::Value,
+) -> Result<(), SceneSdkError> {
+    let mut next = studio
+        .resolve_effective_components(id)?
+        .remove(COMPONENT)
+        .unwrap_or_else(|| serde_json::json!({}));
+    next.as_object_mut()
+        .ok_or_else(|| refused(id, "Expected a sprite source object.".into()))?
+        .insert(field.to_owned(), value.clone());
+    let source: SpriteSource =
+        serde_json::from_value(next).map_err(|e| refused(id, e.to_string()))?;
+    let root = studio.validation_root();
+    if let Some(pie) = &mut studio.pie {
+        bind(&mut pie.session, id, root.as_deref(), &source)?;
+    }
+    Ok(())
+}
+
+fn bind(
+    session: &mut PreviewSession,
+    id: SceneEntityId,
+    root: Option<&Path>,
+    source: &SpriteSource,
+) -> Result<(), SceneSdkError> {
+    let &entity = session
+        .map
+        .scene_to_ecs
+        .get(&id)
+        .ok_or(SceneSdkError::UnknownEntity(id.0))?;
+    let res = &mut session.app.resources;
+    let key = (
+        source.source.clone(),
+        source.sheet.clone(),
+        source.clip.clone(),
+    );
+    let binding = if source.source.is_empty() {
+        None
+    } else if let Some(known) = res.get_or_insert_default::<Bindings>().0.get(&key) {
+        known.clone()
+    } else {
+        let root =
+            root.ok_or_else(|| refused(id, "Open a project to resolve sprite files.".into()))?;
+        let assets = res.get_or_insert_default::<AssetServer>();
+        let binding = engine_sprite::project::hitbox_player(root, source, assets)
+            .map_err(|why| refused(id, format!("`{}` — {why}", source.source)))?;
+        res.get_or_insert_default::<Bindings>()
+            .0
+            .insert(key, binding.clone());
+        binding
+    };
+
+    let world = session.world_mut();
+    let old = world.get::<&Density>(entity).ok().map(|s| s.0);
+    if let Some((player, sprite, ratio)) = binding {
+        let mut tf = world
+            .get::<&Transform>(entity)
+            .map_or(Transform::IDENTITY, |tf| *tf);
+        let prior = old.unwrap_or(1.);
+        tf.scale.x = tf.scale.x / prior * ratio;
+        tf.scale.y = tf.scale.y / prior * ratio;
+        world
+            .insert(entity, (tf, player, sprite, Density(ratio)))
+            .map_err(|e| refused(id, e.to_string()))?;
+    } else if let Some(scale) = old {
+        // sync_hitboxes retires any animated parts on the next fixed tick,
+        // before movement is evaluated.
+        world
+            .remove::<(AnimationPlayer, engine_render::Sprite, Density)>(entity)
+            .map_err(|e| refused(id, e.to_string()))?;
+        if let Ok(mut tf) = world.get::<&mut Transform>(entity) {
+            tf.scale.x /= scale;
+            tf.scale.y /= scale;
+        }
+    }
+    Ok(())
+}
+
+/// A temporary transform edit replaces the runtime transform with authoring
+/// units, just as on first instantiation.
+pub(super) fn apply_density(world: &World, entity: Entity) {
+    if let Ok(scale) = world.get::<&Density>(entity)
+        && let Ok(mut tf) = world.get::<&mut Transform>(entity)
+    {
+        tf.scale.x *= scale.0;
+        tf.scale.y *= scale.0;
+    }
 }
 
 fn drive_actor(world: &mut World, res: &mut Resources) {
