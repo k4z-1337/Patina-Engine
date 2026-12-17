@@ -410,6 +410,7 @@ jobs:
           cargo test --locked -p engine_playtest --lib town_gate
           cargo test --locked -p engine_playtest --target wasm32-wasip1 --lib
           cargo test --locked -p engine_nav --features agents --target wasm32-wasip1 --test agents --test flow_queue --test routing
+          cargo test --locked -p engine_core --target wasm32-wasip1 --lib projection
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib atmosphere
           cargo test --locked -p engine_timeline --target wasm32-wasip1 --test gate_intro
           cargo test --locked -p engine_core --target wasm32-wasip1 --lib tween

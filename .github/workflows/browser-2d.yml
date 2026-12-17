@@ -144,11 +144,15 @@ jobs:
           # Recreate Firefly Crossing from an empty directory on each run.
           tmp=$(mktemp -d "$CARGO_TARGET_DIR/diamond-XXXXXXXX")
           python3 -B tools/export_verify/test_crossing.py
+          node --test tools/export_verify/crossing.test.mjs tools/performance_verify/{authored,resolve,browser_report}.test.mjs
+          PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 -B tools/export_verify/verify_isometric_guide.py target/debug/patina-mcp
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 -B tools/export_verify/build_scenes.py target/debug/patina-mcp "$tmp/web" crossing web > target/crossing-export-path.txt
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 -B tools/export_verify/build_scenes.py target/debug/patina-mcp "$tmp/tiles" tilefilter web --diamond > target/diamond-tiles-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 -B tools/export_verify/build_scenes.py target/debug/patina-mcp "$tmp/linux" crossing linux)
           "$native/firefly-crossing" --smoke-ticks 180 --smoke-move 1,0 | tee target/crossing-native.txt
           grep -q 'player=104,-104 ' target/crossing-native.txt
+          PATINA_WEB_PLAYER=target/web-dist/authored_scene PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 -B tools/export_verify/diamond_hitboxes.py target/debug/patina-mcp "$tmp/flags" --native
+          printf '%s\n' "$tmp/flags" > target/diamond-flags-path.txt
           # Spot lights glow through PostLights, bounded by their cones.
           PATINA_WEB_PLAYER=target/web-dist/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/spot-web spot web > target/spot-export-path.txt
           native=$(PATINA_NATIVE_PLAYER=target/debug/examples/authored_scene python3 tools/export_verify/build_scenes.py target/debug/patina-mcp target/spot-linux spot linux)
@@ -269,11 +273,13 @@ jobs:
         run: |
           xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/diamond_tiles.mjs "$(cat target/diamond-tiles-path.txt)" webgpu
           xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/crossing.mjs "$(cat target/crossing-export-path.txt)" webgpu
+          xvfb-run -a --server-args="-screen 0 1280x800x24" node tools/export_verify/diamond_hitboxes.mjs "$(cat target/diamond-flags-path.txt)" webgpu
       - name: Walk Firefly Crossing and verify diamond tiles on fallback WebGL2
         if: ${{ !cancelled() && matrix.example == 'authored_scene' && (steps.diamondgpu.outcome == 'success' || steps.diamondgpu.outcome == 'failure') }}
         run: |
           node tools/export_verify/diamond_tiles.mjs "$(cat target/diamond-tiles-path.txt)" webgl2
           node tools/export_verify/crossing.mjs "$(cat target/crossing-export-path.txt)" webgl2
+          node tools/export_verify/diamond_hitboxes.mjs "$(cat target/diamond-flags-path.txt)" webgl2
       - name: Verify an exported game menu pausing the game on WebGPU
         id: menugpu
         if: ${{ !cancelled() && matrix.example == 'authored_scene' }}

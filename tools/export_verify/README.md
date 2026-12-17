@@ -13,6 +13,34 @@ node tools/export_verify/starter.mjs "$W" webgl2
 PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
 ```
 
+## Walk a diamond map
+
+Build the web player and MCP binary as above, then build the Linux player. Use the pinned Playwright and Chromium environment from the [browser workflow](../../.github/workflows/browser-2d.yml). The native input helper starts a private Xvfb display.
+
+```sh
+cargo build --locked -p engine --example authored_scene --features scene,aseprite-native,sprite-import,input,tilemap,animator,script,text,materials,accessibility
+export PATINA_NATIVE_PLAYER=$PWD/target/debug/examples/authored_scene
+work=$(mktemp -d "$PWD/target/diamond-XXXXXXXX")
+export PATINA_BROWSER_ARTIFACTS="$work/proof"
+mcp=target/debug/patina-mcp
+python3 -B tools/export_verify/verify_isometric_guide.py "$mcp"
+linux=$(python3 -B tools/export_verify/build_scenes.py "$mcp" "$work/linux" crossing linux)
+web=$(python3 -B tools/export_verify/build_scenes.py "$mcp" "$work/web" crossing web)
+tiles=$(python3 -B tools/export_verify/build_scenes.py "$mcp" "$work/tiles" tilefilter web --diamond)
+python3 -B tools/export_verify/diamond_hitboxes.py "$mcp" "$work/flags" --native
+node tools/export_verify/crossing.mjs "$linux/firefly-crossing" vulkan
+for check in "crossing $web" "diamond_tiles $tiles" "diamond_hitboxes $work/flags"
+do
+  script="tools/export_verify/${check%% *}.mjs"
+  PATINA_HEADED_GPU=1 xvfb-run -a node "$script" "${check#* }" webgpu
+  node "$script" "${check#* }" webgl2
+done
+```
+
+The guide check creates, edits, validates and reopens Brook through MCP. The Firefly Crossing walk checks the presented frames before and after each depth crossing, the lamp and fireflies, and the stop at the rocks. The tile check samples projected pixels from both a painted layer and a rotated Aseprite map. The two flag scenes exercise imported collision bounds as both player and obstacle, including movement held at startup. The [timing check](../../docs/frame-budgets.md#firefly-crossing) uses separate profiling builds.
+
+## More scenes
+
 - `painted` / `painted.mjs`: the painted meadow tile matches the starter atlas pixel for pixel,
   and tall grass is blended on the half-tile grid.
 - `tileset` / `tileset.mjs`: Decor drawn from its own tileset image (`tiles/props.png`, set with
