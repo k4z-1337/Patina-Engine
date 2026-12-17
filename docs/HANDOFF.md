@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-Preview 1 remains the only public release. The [Preview 2 tag run](../STATUS.md#preview-2) verified all three desktop packages at `60b2e824` and then failed while preparing the draft. Matthew needs to review the signed-in job log and check whether a draft or partial upload exists (item 411). Physical Windows play on the RTX 5080 and Safari testing remain open.
+Preview 1 remains the only public release. The [Preview 2 tag run](../STATUS.md#preview-2) verified all three desktop packages at `60b2e824` and then failed before uploading release assets. Matthew supplied the signed-in error (item 411). The guard change is under review on `codex-release-guard-draft-lookup`. The tagged source still contains the original guard. Physical Windows play on the RTX 5080 and Safari testing remain open.
 
 Follow the [2D acceptance and build order](build-plan.md). The private network test on `c340375` passed all 36 resumes. Replay verification covers the retained tail only. See [Status](../STATUS.md) for local results and known differences. Keep the four held changes separate and 3D paused.
 
@@ -10690,7 +10690,11 @@ All six version selections passed locally. Tests with sample files checked three
 
 411. **Preview 2 draft blocked, 17 December 2026.** Matthew approved the prerelease. The annotated tag `v0.1.0-preview.2` (object `567823ad`) points to `60b2e824`. The [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) passed version selection, all three desktop bundle checks and the separate check of all six files. Compare any uploaded archives with the [tag run’s hashes](../STATUS.md#preview-2). The earlier manual run produced different archives.
 
-The [draft job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1) downloaded the artifacts successfully. In step 5, `release_guard.py` exited with code 1. The public annotation omits the underlying error and the log request returned HTTP 403. The guard handles both draft creation and asset verification, so the failure leaves the draft state unknown. Matthew needs to check the first error in the signed-in log and inspect any files on the draft. Preview 2 is unpublished. The earlier RTX 5080 measurements covered `d951922` offscreen. Physical Windows/RTX 5080 and Safari testing of this tag remains open.
+The [draft job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1) downloaded the artifacts successfully. Matthew’s signed-in log shows `v0.1.0-preview.2 draft disappeared or was replaced` in step 5. The first metadata check in `release_guard.py` failed after the draft write and before the upload. A new draft from this run would be empty. The trace alone cannot distinguish creation from an update of an existing draft. Check the draft and its inventory while signed in. Preview 2 is unpublished. The earlier RTX 5080 measurements covered `d951922` offscreen. Physical Windows/RTX 5080 and Safari testing of this tag remains open.
+
+412. **Draft verification on the review branch.** The failed check means the listing either omitted the tag or returned a different draft ID. A delayed listing is the leading explanation, consistent with [GitHub CLI issue 6599](https://github.com/cli/cli/issues/6599). The response itself is unavailable. The [guard](../tools/distribution/README.md#prepare-a-release) now allows up to five verification attempts before upload and five after it. It verifies the tag against the checkout again before upload and still rejects a conflicting ID or unexpected metadata.
+
+All 42 distribution tests passed on Python 3.12, 3.13 and 3.14. A separate offline command-line test delayed the release listing and then one checksum file. The original guard failed before upload. The revised guard wrote the draft once, uploaded once and verified all six files. These checks used a simulated service. The changed guard has yet to run on GitHub.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

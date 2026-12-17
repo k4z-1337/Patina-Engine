@@ -4,12 +4,17 @@ import argparse
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
 
 import bundle
 
 REPO = "repos/{owner}/{repo}"
 RELEASES = REPO + "/releases"
+
+
+class NotYetVisible(ValueError):
+    """A successful listing still lacks evidence of the preceding write."""
 
 
 def check_tag(tag):
@@ -37,12 +42,18 @@ def listing(endpoint):
     return [item for page in pages for item in page]
 
 
-def find_draft(tag):
-    matches = [r for r in listing(RELEASES) if r["tag_name"] == tag]
+def find_draft(tag, expected_id=None):
+    releases = listing(RELEASES)
+    if expected_id is not None and any(
+            r["id"] == expected_id and r["tag_name"] != tag for r in releases):
+        raise ValueError(f"draft {expected_id} no longer targets {tag}")
+    matches = [r for r in releases if r["tag_name"] == tag]
     if not matches:
         return None
     if len(matches) != 1 or matches[0]["draft"] is not True:
         raise ValueError(f"{tag} already published or matches multiple releases")
+    if expected_id is not None and matches[0]["id"] != expected_id:
+        raise ValueError(f"{tag} draft {expected_id} was replaced by {matches[0]['id']}")
     return matches[0]
 
 
@@ -55,26 +66,50 @@ def inventory(release_id, files):
     return assets
 
 
-def check_metadata(tag, release_id, fields):
-    current = find_draft(tag)
-    if not current or current["id"] != release_id:
-        raise ValueError(f"{tag} draft disappeared or was replaced")
+def check_metadata(tag, release_id, fields, previous=None):
+    current = find_draft(tag, release_id)
+    if current is None:
+        raise NotYetVisible(f"{tag} draft {release_id} not visible in the release listing")
     for key, value in fields.items():
-        if current.get(key) != value:
-            raise ValueError(f"{tag} draft has stale {key}")
+        if current[key] != value:
+            # Wait only for an exact pre-PATCH snapshot. Reject other edits.
+            if previous and all(current[k] == previous[k] for k in fields):
+                raise NotYetVisible(f"{tag} draft {release_id} has stale {key}")
+            raise ValueError(f"{tag} draft {release_id} has unexpected {key}")
 
 
 def verify_assets(release_id, files):
     assets = inventory(release_id, files)
-    missing = files.keys() - {a["name"] for a in assets}
-    if missing:
-        raise ValueError(f"missing draft assets: {sorted(missing)}")
+    pending = files.keys() - {a["name"] for a in assets}
     for asset in assets:
         path = files[asset["name"]]
+        if asset["state"] == "starter":
+            pending.add(path.name)
+            continue
         if asset["state"] != "uploaded" or asset["size"] != path.stat().st_size:
             raise ValueError(f"incomplete upload: {path.name}")
-        if asset.get("digest") != "sha256:" + bundle.checksum(path):
+        if asset.get("digest") is None:
+            pending.add(path.name)
+        elif asset["digest"] != "sha256:" + bundle.checksum(path):
             raise ValueError(f"draft checksum mismatch: {path.name}")
+    if pending:
+        raise NotYetVisible(f"draft {release_id} awaiting verified assets: {sorted(pending)}")
+
+
+def verify_draft(tag, release_id, fields, previous, files=None):
+    # Retry only reads. Confirm identity after any asset checks, just before
+    # returning. API errors and conflicting observations always propagate.
+    for delay in (1, 2, 4, 8, None):
+        try:
+            if files is not None:
+                verify_assets(release_id, files)
+            check_metadata(tag, release_id, fields, previous)
+            return
+        except NotYetVisible as error:
+            if delay is None:
+                raise
+            print(f"{error}. Checking again in {delay}s.", flush=True)
+            time.sleep(delay)
 
 
 def prepare_draft(tag, notes, root):
@@ -97,15 +132,16 @@ def prepare_draft(tag, notes, root):
     result = subprocess.run(["gh", "api", "--method", method, endpoint, "--input", "-"],
                             input=json.dumps(payload), check=True, text=True, stdout=subprocess.PIPE)
     draft = json.loads(result.stdout)
-    if (draft["draft"] is not True or draft["tag_name"] != tag
-            or (existing and draft["id"] != existing["id"])):
+    release_id = draft["id"]
+    if (draft["draft"] is not True or draft["tag_name"] != tag or type(release_id) is not int
+            or (existing and release_id != existing["id"])):
         raise ValueError(f"unexpected release returned for {tag}")
 
     # Replace only this version's six files. Verify the server's final state independently.
-    check_metadata(tag, draft["id"], fields)
+    verify_draft(tag, release_id, fields, existing)
+    check_tag(tag)
     subprocess.run(["gh", "release", "upload", tag, "--clobber", *map(str, files.values())], check=True)
-    verify_assets(draft["id"], files)
-    check_metadata(tag, draft["id"], fields)
+    verify_draft(tag, release_id, fields, existing, files)
     check_tag(tag)
 
 
