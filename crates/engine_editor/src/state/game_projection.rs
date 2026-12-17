@@ -177,6 +177,7 @@ impl StudioState {
                         .get_mut("engine.transform")
                         .and_then(serde_json::Value::as_object_mut)
                 {
+                    let transform = pie.display_transform(entity, *transform);
                     t.insert("xy".into(), serde_json::json!(transform.xy().to_array()));
                     t.insert(
                         "rotation_deg".into(),
@@ -195,16 +196,23 @@ impl StudioState {
         } else {
             &self.doc
         };
-        engine_sprite::project::pick_entity_at_time(
+        let frames = self
+            .pie
+            .as_ref()
+            .map(super::LivePieRuntime::sprite_frames)
+            .unwrap_or_default();
+        let elapsed = self
+            .pie
+            .as_ref()
+            .map_or(0, super::LivePieRuntime::animation_ms);
+        engine_sprite::project::pick_entity_at_frames(
             doc,
             &self.registry,
             &self.prefabs,
             self.validation_root().as_deref(),
             self.camera().projection,
             view_px,
-            self.pie
-                .as_ref()
-                .map_or(0, super::LivePieRuntime::animation_ms),
+            (elapsed, &frames),
         )
     }
 

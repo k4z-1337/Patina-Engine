@@ -223,6 +223,8 @@ pub enum StudioModal {
 }
 
 mod camera;
+#[cfg(not(target_family = "wasm"))]
+mod diamond_sprites;
 pub(crate) mod game_projection;
 #[cfg(not(target_family = "wasm"))]
 mod particles;
@@ -4650,6 +4652,7 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
             particles::install(self, &mut session)?;
+            diamond_sprites::install(self, &mut session)?;
         }
         let fork_us = session.fork_duration_us;
 
@@ -4744,12 +4747,7 @@ impl StudioState {
             }
         };
 
-        if !diamond
-            || session
-                .world()
-                .get::<&engine_ecs::physics2d::Collider2d>(player_entity)
-                .is_ok()
-        {
+        if !diamond {
             crate::triggers::install(&mut session, player_entity, ts);
         }
         let player_scene_u64 = session
@@ -5263,28 +5261,31 @@ impl StudioState {
 
         let from = player_pos;
         if diamond && cfg!(not(target_family = "wasm")) {
-            // The physics plugin sweeps the same authored collider against the
-            // same logical field as the exported game, including sliding.
-            if let Some(offset) = pie.map.follow_offset {
-                let speed = if offset == Vec2::ZERO {
-                    96.0
-                } else {
-                    player_speed_tiles.max(0.0) * ts
+            // An imported actor's active frame can supply its first solid
+            // hitbox at any fixed tick, including midway through this frame.
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let speed = match pie.map.follow_offset {
+                    None => 0.,
+                    Some(offset) if offset == Vec2::ZERO => 96.,
+                    Some(_) => player_speed_tiles.max(0.0) * ts,
                 };
-                player_pos += dir * (speed * dt);
+                player_pos = diamond_sprites::drive(pie, dir * speed, from, dt);
             }
-        } else if dir.length_squared() > 0.0001 {
-            let step = dir * (player_speed_tiles * ts * dt);
-            let try_x = Vec2::new(player_pos.x + step.x, player_pos.y);
-            if !is_blocked(try_x) {
-                player_pos.x = try_x.x;
+        } else {
+            if dir.length_squared() > 0.0001 {
+                let step = dir * (player_speed_tiles * ts * dt);
+                let try_x = Vec2::new(player_pos.x + step.x, player_pos.y);
+                if !is_blocked(try_x) {
+                    player_pos.x = try_x.x;
+                }
+                let try_y = Vec2::new(player_pos.x, player_pos.y + step.y);
+                if !is_blocked(try_y) {
+                    player_pos.y = try_y.y;
+                }
             }
-            let try_y = Vec2::new(player_pos.x, player_pos.y + step.y);
-            if !is_blocked(try_y) {
-                player_pos.y = try_y.y;
-            }
+            player_pos = crate::triggers::move_player(pie, from, player_pos, dt);
         }
-        player_pos = crate::triggers::move_player(pie, from, player_pos, dt);
 
         #[cfg(not(target_family = "wasm"))]
         if pie

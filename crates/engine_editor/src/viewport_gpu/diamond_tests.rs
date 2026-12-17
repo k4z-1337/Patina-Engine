@@ -1,4 +1,5 @@
 //! Real viewport pipeline and texture readback. Force a backend with PATINA_EXPECT_GPU_BACKEND.
+mod hitboxes;
 mod particles;
 
 use super::*;

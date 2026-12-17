@@ -2092,6 +2092,11 @@ impl WgpuViewportRenderer {
         let mut live_positions: HashMap<engine_scene::SceneEntityId, Vec2> = HashMap::new();
         let mut live_linear = HashMap::new();
         let mut extra_pie_actors: Vec<Vec2> = Vec::new();
+        let live_frames = studio
+            .pie
+            .as_ref()
+            .map(crate::state::LivePieRuntime::sprite_frames)
+            .unwrap_or_default();
         if let Some(pie) = &studio.pie {
             let w = pie.session.world();
             for (e, tf) in w.query::<(Entity, &Transform)>().iter() {
@@ -2099,7 +2104,7 @@ impl WgpuViewportRenderer {
                 if let Some(&sid) = pie.session.map.ecs_to_scene.get(&e) {
                     live_positions.insert(sid, p);
                     if diamond {
-                        let m = tf.compute_matrix();
+                        let m = pie.display_transform(e, *tf).compute_matrix();
                         live_linear.insert(
                             sid,
                             Mat2::from_cols(
@@ -2784,8 +2789,12 @@ impl WgpuViewportRenderer {
                     });
                 if let Some(root) = project_root.as_deref() {
                     self.prepare_import(device, queue, root, &reference);
-                    if let Some(pieces) = self.imports.draw(root, &reference, anim_ms.unwrap_or(0))
-                    {
+                    if let Some(pieces) = self.imports.draw(
+                        root,
+                        &reference,
+                        anim_ms.unwrap_or(0),
+                        live_frames.get(&id).copied(),
+                    ) {
                         for draw in pieces {
                             let size = glam::UVec2::from(draw.uv.px_size).as_vec2();
                             let draw_size = size * scale * draw.density_scale;
