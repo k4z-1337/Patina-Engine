@@ -419,6 +419,19 @@ impl ExtractedParticles {
     }
 }
 
+/// Visit the live particles in draw order, using the same projected trajectory
+/// as the vertex shader. The callback receives the style, the centre in view
+/// pixels before camera movement, and the elapsed fraction of the lifetime.
+/// This reads the last extraction and never advances the simulation.
+pub fn visit_particles(render_world: &Resources, mut draw: impl FnMut(&ParticleStyle, Vec2, f32)) {
+    if let Some(pool) = render_world.get::<ExtractedParticles>() {
+        for p in &pool.0 {
+            let centre = p.origin + p.seconds * (p.velocity + 0.5 * p.seconds * p.acceleration);
+            draw(&p.style, centre, p.fraction);
+        }
+    }
+}
+
 pub fn extract_particles(_world: &World, res: &Resources, render_world: &mut Resources) {
     let Some(pool) = res.get::<ParticleSystem>() else {
         render_world.remove::<ExtractedParticles>();
@@ -474,6 +487,18 @@ mod tests {
         assert_eq!(p.origin, Vec2::new(8.0, 5.0));
         assert_eq!(p.velocity, Vec2::new(-6.0, -3.0));
         assert_eq!(p.acceleration, Vec2::new(2.0, 9.0));
+        let mut seen = vec![];
+        visit_particles(&rw, |_, pos, phase| seen.push((pos, phase)));
+        assert_eq!(seen, [(p.origin, 0.0)]);
+        step_particles(&mut world, &mut res);
+        extract_particles(&world, &res, &mut rw);
+        visit_particles(&rw, |_, pos, phase| seen.push((pos, phase)));
+        let born = &res.get::<ParticleSystem>().unwrap().particles[0];
+        let t = born.step;
+        let expected = GridProjection::Isometric2to1
+            .to_plane(born.origin + t * born.velocity + t * t * 0.5 * born.acceleration);
+        assert!(seen[1].0.abs_diff_eq(expected, 0.00001));
+        assert_eq!(seen[1].1, 1.0 / f32::from(born.life));
         res.remove::<GridProjection>();
         extract_particles(&world, &res, &mut rw);
         assert_eq!(
