@@ -153,6 +153,7 @@ Native adapters that grant non-uniform texture indexing and 256 bindings draw pl
 
 ## Project guides
 
+- The [build plan](docs/build-plan.md) describes how to verify a complete 2D game and which work comes later. See [project status](STATUS.md) for tested builds and [the changelog](CHANGELOG.md) for release contents.
 - [Build and verify the combined Studio and SDK download](tools/distribution/README.md). Bundles built from main, newer than the published preview, give the SDK its own copies of Meadowbrook and the starter replay for its tests, so editing the starter project does not affect them. They also keep Studio at the top level, the command-line tools in `tools/` and the playable Overworld example in `examples/`; the published preview still has the older flat layout.
 - Choose runtime crates and features, or inspect the frame lifecycle. [Architecture](ARCHITECTURE.md)
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)

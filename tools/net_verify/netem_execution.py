@@ -71,12 +71,34 @@ def remove_owned(ns, identity):
     mutate(f"sudo -n ip netns del {ns}")
 
 
+def address_prefixes(rows):
+    """Parse ip -br address for preflight only. Compare the full rows for drift."""
+    prefixes = []
+    for row in rows:
+        fields = row.split()
+        if len(fields) < 2:
+            raise ValueError("incomplete brief address row")
+        i = 2  # interface and state
+        while i < len(fields):
+            if "/" not in fields[i]:
+                raise ValueError("expected an interface address with prefix length")
+            # plan.preflight validates every prefix and checks IPv4 overlaps.
+            prefixes.append(fields[i])
+            i += 1
+            if i < len(fields) and fields[i] == "metric":
+                value = fields[i + 1] if i + 1 < len(fields) else ""
+                if not (value.isascii() and value.isdecimal() and int(value) <= 0xffff_ffff):
+                    raise ValueError("expected an unsigned 32-bit address metric")
+                i += 2
+    return prefixes
+
+
 @contextmanager
 def link(out):
     before = snapshot(out, "before")
     plan.preflight([line.split()[0] for line in before["namespaces"]],
                    [line.split()[0].split("@")[0] for line in before["links"]],
-                   [addr for line in before["addresses"] for addr in line.split()[2:]])
+                   address_prefixes(before["addresses"]))
     created = {}
     try:
         with ExitStack() as cleanup:

@@ -1,6 +1,6 @@
 # Hybrid QUIC outage test
 
-This is a proposed Linux test. No run or timing result is claimed. It replaces the old positional driver. Inspect the plan and test its guards offline with
+The first approved attempt on `86737ba` stopped during the initial address check, before privileged setup. There are no reconnect measurements from that attempt. The driver now accepts the optional `metric N` after a prefix in Linux brief address output. It checks every address for overlap and compares the complete address lines for drift. A further attempt requires fresh approval. Inspect the plan and test its guards offline with
 
 ```sh
 python3 -B tools/net_verify/netem_plan.py
