@@ -198,7 +198,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
 pub const TOOL_DOCS: &[(&str, &str)] = &[
     (
         "game_frame",
-        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic.",
+        "Read Studio's game frame with {}. Capture the shared map through its game camera in Edit or Play, even when another tab has focus. The 320x180 view is enlarged 2x to a 640x360 PNG (1 MiB limit before base64). The image/png content accompanies revision (decimal string), width, height, backend and adapter. A standalone session returns game_frame_unavailable. Share the map from Studio, or use debug_session capture with execute permission for a CPU schematic. Set state to true for live frame metadata and camera at the captured tick. Supply an entity ID to request its state. A crop is [x,y,width,height] within 640x360 pixels. The frames entry is limited to 64 KiB.",
     ),
     (
         "viewport",
@@ -318,7 +318,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "playtest_bot_run",
-        "Run a registered fixed-tick 2D playtest scene. Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate.",
+        "Run a registered fixed-tick 2D playtest scene. Run a registered fixed-tick 2D scene with optional CPU timings. town-gate-closed reproduces the first failed crossing of a jammed gate. With execute permission, pass expected_revision and a journey of named checks and ordered inputs. A journey may request up to four captures, a crop and an entity. Use through_step to stop early, replay with the run ID, or bisect earlier runs. Request profile for timing evidence.",
     ),
     (
         "project_file_edit",
@@ -342,7 +342,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "transaction_apply",
-        "Preview or commit a labeled, atomic batch of Studio edits. Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. asset_paths.use_slash fixes \\ in asset paths.",
+        "Preview or commit a labeled, atomic batch of Studio edits. Preview or commit a labeled, atomic batch of Studio edits; an idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. asset_paths.use_slash fixes \\ in asset paths.",
     ),
     (
         "scene_export_targets",
@@ -370,7 +370,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "docs_search",
-        "Search the live component and property descriptions by substring.",
+        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue and nextCursor to request more results.",
+    ),
+    (
+        "tool_search",
+        "Find callable specialist tools by exact name or by a term in their help, operations or options. Follow nextCursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
     ),
     (
         "entity_get",
@@ -533,7 +537,56 @@ pub fn named_values(schema: &Value) -> Vec<&str> {
     out
 }
 
+/// Start from the single-page compatibility schemas. Extend only the current
+/// catalogue so existing clients can still request their original signatures.
 pub fn tools() -> Vec<Tool> {
+    let mut tools = legacy_tools();
+    for t in &mut tools {
+        match t.name {
+            "game_frame" => {
+                let span = |lo: u32, hi: u32| json!({"type":"integer","minimum":lo,"maximum":hi});
+                t.input = object(
+                    json!({
+                        "state":{"type":"boolean"},
+                        "entity":decimal(),
+                        "crop":{"type":"array","minItems":4,"maxItems":4,
+                            "prefixItems":[span(0,639),span(0,359),span(1,640),span(1,360)]},
+                    }),
+                    &[],
+                );
+                t.input["not"] =
+                    json!({"required":["entity","state"],"properties":{"state":{"const":false}}});
+            }
+            "playtest_bot_run" => {
+                let scenario = t.input.take();
+                t.input = json!({"type":"object","oneOf":[scenario,engine_playtest::journey::request_schema()]});
+            }
+            "transaction_apply" => {
+                t.input["properties"]["review"] = object(
+                    json!({"diff":{"type":"boolean"},"require_valid":{"type":"boolean"}}),
+                    &[],
+                );
+            }
+            "docs_search" => {
+                t.input = object(
+                    json!({
+                        "query":{"type":"string","maxLength":256},
+                        "kind":{"enum":["schema","script","tool","skill"]},
+                        "expected_build":{"type":"string","maxLength":128},
+                        "limit":{"type":"integer","minimum":1,"maximum":16},
+                        "cursor":{"type":"string","maxLength":80}
+                    }),
+                    &["query"],
+                );
+            }
+            _ => {}
+        }
+    }
+    tools.push(crate::discovery::search_tool());
+    tools
+}
+
+pub(crate) fn legacy_tools() -> Vec<Tool> {
     // With no declared keys, additionalProperties:false already permits only {}.
     let none = json!({"type":"object","additionalProperties":false});
     let revision = object(

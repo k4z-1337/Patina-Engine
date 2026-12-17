@@ -1,4 +1,9 @@
-use crate::{Permissions, embed::Lender, project::Host, schema::Access};
+use crate::{
+    Permissions,
+    discovery::{self, Surface},
+    embed::Lender,
+    project::Host,
+};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Read, Write};
 
@@ -14,6 +19,8 @@ enum Phase {
 /// shared host can serve several clients, each with its own handshake, name and grant.
 pub(crate) struct Server {
     phase: Phase,
+    // Presentation is per connection, never shared through the map host.
+    surface: Surface,
     /// The name the client gave in `initialize`.
     client: Option<String>,
     /// What this client was launched to do; the host's own grant still applies.
@@ -30,6 +37,7 @@ impl Server {
     pub(crate) fn new(grant: Permissions) -> Self {
         Self {
             phase: Phase::New,
+            surface: Surface::Workflow,
             client: None,
             grant,
         }
@@ -93,43 +101,30 @@ impl Server {
                         "Expected protocolVersion, capabilities, and clientInfo.version",
                     ));
                 }
+                self.surface = match Surface::negotiate(&params["capabilities"]) {
+                    Ok(surface) => surface,
+                    Err(message) => return Some(error(id, -32602, message)),
+                };
                 session.set_actor(client);
                 self.client = Some(client.to_owned());
                 self.phase = Phase::Negotiated;
-                json!({"protocolVersion":VERSION,"capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":VERSION,"capabilities":{
+                    "tools":{"listChanged":true},
+                    "experimental":{"patina":{"toolSurface":self.surface.name(),"build":discovery::build_id()}}
+                },"serverInfo":{"name":"patina-mcp","version":env!("CARGO_PKG_VERSION")}})
             }
             "ping" => json!({}),
             _ if self.phase != Phase::Ready => {
                 return Some(error(id, -32002, "Complete the initialize handshake first"));
             }
             "tools/list" => {
-                let mut entries = Vec::new();
-                for tool in session.tools() {
-                    if (!session.writable() && matches!(tool.access, Access::Write))
-                        || (!session.executable() && matches!(tool.access, Access::Execute))
-                    {
-                        continue;
-                    }
-                    let read = matches!(tool.access, Access::Read)
-                        || (matches!(tool.access, Access::PreviewOrWrite) && !session.writable())
-                        || (matches!(tool.access, Access::ReadWriteExecute)
-                            && !session.writable()
-                            && !session.executable());
-                    // Only what differs from MCP's defaults (readOnlyHint false, openWorldHint
-                    // true), and destructiveHint only where it applies (not read-only): the same
-                    // meaning in fewer bytes of the 32 KiB tools/list budget.
-                    let annotations = if read {
-                        json!({"readOnlyHint": true, "openWorldHint": false})
-                    } else {
-                        json!({"destructiveHint": !crate::schema::destructive_commands(tool.name).is_empty(),
-                            "openWorldHint": false})
-                    };
-                    entries.push(json!({
-                        "name": tool.name, "description": tool.description, "inputSchema": tool.input,
-                        "annotations": annotations
-                    }));
+                if !discovery::bounded_id(id) {
+                    return Some(error(&Value::Null, -32600, discovery::ID_ERROR));
                 }
-                json!({"tools":entries})
+                match discovery::list(session, self.surface, id, params) {
+                    Ok(page) => page,
+                    Err(message) => return Some(error(id, -32602, message)),
+                }
             }
             "tools/call" => {
                 let Some(params) = params else {
@@ -143,6 +138,9 @@ impl Server {
                 else {
                     return Some(error(id, -32602, "Unknown tool name"));
                 };
+                if matches!(name, "tool_search" | "docs_search") && !discovery::bounded_id(id) {
+                    return Some(error(&Value::Null, -32600, discovery::ID_ERROR));
+                }
                 let args = params
                     .get("arguments")
                     .cloned()
@@ -160,19 +158,26 @@ impl Server {
                     Ok(data) => (false, data),
                     Err(e) => (true, e),
                 };
-                let image = if matches!(name, "animator_sample" | "game_frame") && !is_error {
+                let image = if matches!(name, "animator_sample" | "game_frame" | "playtest_bot_run")
+                    && !is_error
+                {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
                     None
                 };
-                let mut content = vec![json!({"type":"text","text":data.to_string()})];
-                content.extend(image);
-                json!({"structuredContent":data,"content":content,"isError":is_error})
+                tool_result(&data, image, is_error)
             }
             _ => return Some(error(id, -32601, "Method not found")),
         };
         Some(reply(id, result))
     }
+}
+
+/// Discovery checks this exact text plus structured representation against its wire budget.
+pub(crate) fn tool_result(data: &Value, image: Option<Value>, is_error: bool) -> Value {
+    let mut content = vec![json!({"type":"text","text":data.to_string()})];
+    content.extend(image);
+    json!({"structuredContent":data,"content":content,"isError":is_error})
 }
 
 /// Answers one frame from `server`'s client: a parse error, or the request's answer (none for
