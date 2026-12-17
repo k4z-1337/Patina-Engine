@@ -23,7 +23,7 @@ OAKS = (
 
 
 def outer_plants():
-    # Patches of reeds (#) and flowers (*) on the woodland floor outside the fence.
+    # Patches of reeds (#) and flowers (*) on the woodland floor beyond the hedge.
     patches = (
         ("..##.", ".####", "##..*"),
         ("##.*", "###.", ".###", "...#"),
