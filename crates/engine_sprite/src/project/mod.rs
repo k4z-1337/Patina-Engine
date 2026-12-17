@@ -5,6 +5,7 @@
 pub mod animator;
 #[cfg(all(feature = "animator", feature = "sprite-import"))]
 pub use animator::hitbox_player;
+pub mod art_review;
 mod bundle;
 pub mod diamond;
 pub use diamond::{DiamondDepth, pick_entity_at, pick_entity_at_frames, pick_entity_at_time};

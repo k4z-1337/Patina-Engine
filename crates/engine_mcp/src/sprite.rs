@@ -8,6 +8,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// Shared by the discoverable sprite commands and the schema reader.
+pub(crate) fn manifest_schema() -> Value {
+    engine_sprite::project::art_review::schema()
+}
+
 /// This session's sprite source drafts: the same draft store Studio's sprite author uses.
 #[derive(Default)]
 pub struct Sprites(SpriteDrafts);
@@ -105,7 +110,8 @@ impl Sprites {
                 let a: Format = arguments(args)?;
                 match a.format.as_str() {
                     "native" | "png" => Ok(engine_sprite::project::schema(a.format == "native")),
-                    _ => Err(issue("format", "choose native or png")),
+                    "manifest" => Ok(manifest_schema()),
+                    _ => Err(issue("format", "choose native, png or manifest")),
                 }
             }
             "sprite_import_read" | "sprite_reimport" => {
@@ -117,10 +123,10 @@ impl Sprites {
                     if !(1..=256).contains(&limit) {
                         return Err(issue("limit", "use 1..256"));
                     }
-                    result["preview"] = d
-                        .preview()
-                        .map_err(|e| issue(&a.source, e))?
-                        .report(a.offset as usize, limit as usize);
+                    result["preview"] = d.preview().map_err(|e| issue(&a.source, e))?.report(
+                        usize::try_from(a.offset).map_err(|e| issue("offset", e))?,
+                        usize::try_from(limit).map_err(|e| issue("limit", e))?,
+                    );
                 }
                 Ok(result)
             }
