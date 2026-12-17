@@ -60,6 +60,9 @@ pub(super) struct Piece {
 struct Sheet {
     pieces: Vec<Piece>,
     clips: BTreeMap<(String, String), Playback>,
+    /// Runtime frame numbers are local to one sheet. The authoring preview
+    /// concatenates all sheets, including those with overlapping clip names.
+    frames: BTreeMap<String, Vec<usize>>,
 }
 struct Cached {
     sheet: Option<Sheet>,
@@ -93,12 +96,21 @@ impl Cache {
             retain
         });
     }
-    pub fn draw(&self, root: &Path, reference: &Reference, ms: u64) -> Option<&[Piece]> {
+    pub fn draw(
+        &self,
+        root: &Path,
+        reference: &Reference,
+        ms: u64,
+        live_frame: Option<usize>,
+    ) -> Option<&[Piece]> {
         let data = self.entries.get(&reference.key(root))?.sheet.as_ref()?;
         match reference {
             Reference::Tile(_) => Some(&data.pieces),
             Reference::Sprite(s) => {
-                let frame = data.clips.get(&(s.sheet.clone(), s.clip.clone()))?.at(ms);
+                let frame = match live_frame {
+                    Some(i) => *data.frames.get(&s.sheet)?.get(i)?,
+                    None => data.clips.get(&(s.sheet.clone(), s.clip.clone()))?.at(ms),
+                };
                 data.pieces.get(frame..=frame)
             }
         }
@@ -174,6 +186,7 @@ fn prepare(
     let mut sheet = Sheet {
         pieces: Vec::new(),
         clips: BTreeMap::new(),
+        frames: BTreeMap::new(),
     };
     let mut pages = Vec::new();
     let mut paths;
@@ -203,6 +216,12 @@ fn prepare(
                         .unwrap_or_default()
                 };
                 let density_scale = density_scale(&f["pixels_per_unit"])?;
+                let sheet_name = f["sheet"].as_str().ok_or("missing sprite sheet key")?;
+                sheet
+                    .frames
+                    .entry(sheet_name.into())
+                    .or_default()
+                    .push(sheet.pieces.len());
                 sheet.pieces.push(Piece {
                     texture: texture(&page),
                     uv: uv(rect, size, [false; 2]),

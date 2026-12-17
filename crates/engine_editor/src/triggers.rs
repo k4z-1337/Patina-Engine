@@ -86,17 +86,14 @@ pub(crate) fn move_player(pie: &mut LivePieRuntime, from: Vec2, to: Vec2, dt: f3
             tf.position.x = to.x;
             tf.position.y = to.y;
         }
-        // Scenery-only maps and imported actors may have no Character2d.
-        // Keep the shared fixed clock advancing for the game's emitter pool.
-        #[cfg(not(target_family = "wasm"))]
-        if app
-            .resources
-            .contains::<engine_render::particles::ParticleSystem>()
-        {
-            app.tick_frame_with_dt(std::time::Duration::from_secs_f32(dt));
-        }
         return to;
     }
+    advance(pie, from, dt)
+}
+
+/// Advance the isolated Play world and deliver the contact events from its fixed steps.
+pub(crate) fn advance(pie: &mut LivePieRuntime, from: Vec2, dt: f32) -> Vec2 {
+    let app = &mut pie.session.app;
     app.tick_frame_with_dt(std::time::Duration::from_secs_f32(dt));
     let player = pie
         .session
