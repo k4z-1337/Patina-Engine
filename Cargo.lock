@@ -1396,6 +1396,7 @@ dependencies = [
  "engine_net",
  "engine_physics_rapier2d",
  "engine_platform",
+ "engine_playtest",
  "engine_render",
  "engine_save",
  "engine_scene",

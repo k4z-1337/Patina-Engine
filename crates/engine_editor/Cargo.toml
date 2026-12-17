@@ -61,13 +61,15 @@ engine_destruction_2d = { workspace = true, features = ["ecs", "art-files"] }
 # The editor-only host library: Studio hosts the shared session (ADR-0014 Phase 2). Never in
 # the web build or a game; CI's dependency-tree guards check both.
 engine_mcp.workspace = true
+engine_playtest = { version = "0.1.0", path = "../engine_playtest" }
+engine_save.workspace = true
+tempfile = "3"
 
 [dev-dependencies]
 engine_scene = { workspace = true, features = ["save"] }
 engine_save.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
-tempfile = "3"
 pollster.workspace = true
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dev-dependencies]
