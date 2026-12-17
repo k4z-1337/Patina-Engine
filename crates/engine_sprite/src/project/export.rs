@@ -1733,6 +1733,34 @@ pub fn read_script(root: &Path, asset: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{asset} is not UTF-8 text"))
 }
 
+/// Native authoring tools use the same resolved scene, attached scripts and source files
+/// as export. No installed player, write or renderer is needed to identify a playtest.
+pub fn play_content_digest(
+    root: &Path,
+    scene_folder: Option<&str>,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> ExportResult<String> {
+    let root = root.canonicalize().map_err(ExportIssue::project)?;
+    let prepared = prepare(&root, scene_folder, doc, registry, prefabs)?;
+    let mut size = u64::try_from(prepared.payload.len()).map_err(ExportIssue::internal)?;
+    let mut assets = BTreeMap::new();
+    for source in prepared.source_paths.keys() {
+        let bytes = read_verified_source(&root, &prepared.verified, source)
+            .map_err(|issue| source_issue(&prepared.source_paths, source, issue))?;
+        size = size
+            .checked_add(u64::try_from(bytes.len()).map_err(ExportIssue::internal)?)
+            .filter(|&total| total <= MAX_EXPORT_BYTES)
+            .ok_or_else(ExportIssue::too_big)?;
+        assets.insert(source, sha256_hex(&bytes));
+    }
+    engine_core::digest::canonical_digest(json!({
+        "scene":sha256_hex(&prepared.payload), "assets":assets
+    }))
+    .map_err(ExportIssue::internal)
+}
+
 /// Check that `doc` exports for `target` and report what the export would hold, without
 /// writing anything. Runs every check [`export_scene`] runs on the scene and its files.
 /// `template` is the player [`template_for`] found, or why it found none; a missing player
@@ -2010,3 +2038,38 @@ fn read_verified_source(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod journey_tests {
+    use super::*;
+
+    #[test]
+    fn journey_digest_checks_the_resolved_assets_without_exporting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let digest =
+            |doc: &SceneDocument| play_content_digest(root, Some(""), doc, &registry, &prefabs);
+        let mut doc = SceneDocument::new_template("Brook", 16);
+        assert_eq!(digest(&doc).unwrap_err().code, "export_nothing_to_draw");
+        let ground = &mut doc.tile_layers[0];
+        ground.tileset_rel_path = Some("grass.png".into());
+        ground.set_tile(glam::IVec2::ZERO, 1).unwrap();
+        let path = root.join("grass.png");
+        fs::write(
+            &path,
+            include_bytes!("../../../../testdata/aseprite/basic-16x16.png"),
+        )
+        .unwrap();
+        let first = digest(&doc).unwrap();
+        assert_eq!(first, digest(&doc).unwrap());
+        fs::write(
+            path,
+            include_bytes!("../../../../testdata/aseprite/layers_and_tags_01.png"),
+        )
+        .unwrap();
+        assert_ne!(first, digest(&doc).unwrap());
+        assert!(!root.join("exports").exists());
+    }
+}
