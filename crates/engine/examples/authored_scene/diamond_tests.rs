@@ -72,6 +72,66 @@ fn diamond_project_loads_collision_without_starter_art_and_centres_a_map_without
     assert_eq!(camera.position, ISO.to_view(Vec2::new(197.0, 45.0)));
 }
 
+fn hold_right(app: &mut App, player: Entity, speed: f32) {
+    let mut input = InputState::default();
+    input.set_binding_state(
+        InputBinding::key(KeyCode::ArrowRight),
+        true,
+        ActiveInputDevice::KeyboardMouse,
+    );
+    app.resources.insert(input);
+    app.resources.insert(ISO);
+    app.resources.insert(Cast {
+        actors: vec![player],
+        active: 0,
+        starter_player: Some((player, speed)),
+        #[cfg(not(target_family = "wasm"))]
+        ticks: 0,
+    });
+}
+
+#[test]
+fn diamond_hidden_int_grid_stops_both_axes_at_its_own_cell_size_and_signed_offset() {
+    let mut doc = SceneDocument::new_template("Fine collision", 32);
+    doc.properties
+        .insert("game_projection".into(), json!("isometric_2_to_1"));
+    let grid = doc.layer_mut("Collision").unwrap();
+    grid.visible = false;
+    grid.int_grid_size = Some(16);
+    grid.px_offset = [5, -3];
+    // With a legend, even value 2 can be solid. The character must cross
+    // the floor cell on the way to the inside corner at logical (101,-67).
+    grid.int_grid_legend.insert(2, "Rock".into());
+    grid.int_grid_legend.insert(7, "Stone floor".into());
+    grid.set_tile(IVec2::new(3, -2), 7).unwrap();
+    for (x, y) in [(6, -4), (5, -5), (6, -5)] {
+        grid.set_tile(IVec2::new(x, y), 2).unwrap();
+    }
+
+    let mut app = App::new(AppConfig {
+        fixed_hz: 60.0,
+        worker_threads: Some(1),
+        ..Default::default()
+    });
+    app.add_plugin(Physics2dPlugin)
+        .add_system(Stage::FixedUpdate, interact);
+    PaintedTiles::from_doc(&doc).spawn(&mut app.world, None);
+    let player = app
+        .world
+        .spawn((Transform::default(), starter::PlayerSpawn::default()));
+    let atlas = AssetServer::default().insert(ImageAsset::solid(512, 256, [255; 4]));
+    let cast = spawn_starter_actors(&mut app.world, [player], &atlas, doc.tile_size);
+    hold_right(&mut app, player, cast.player_speed);
+    for _ in 0..60 {
+        app.tick_frame_with_dt(Duration::from_micros(16_667));
+    }
+    // Actor stays 32px-grid sized. Its box occupies (8,8)..(24,24).
+    let pos = app.world.get::<&Transform>(player).unwrap().xy();
+    assert_eq!(pos.x + 24.0, 5.0 + 6.0 * 16.0);
+    assert_eq!(pos.y + 8.0, -3.0 - 4.0 * 16.0);
+    assert_eq!(ISO.to_view(pos), Vec2::new(76.0, 0.5));
+}
+
 #[test]
 fn diamond_starter_keeps_depth_and_walks_a_fixed_tick_path_on_the_logical_grid() {
     let mut doc = SceneDocument::new_template("Bridge", 32);
@@ -131,21 +191,7 @@ fn diamond_starter_keeps_depth_and_walks_a_fixed_tick_path_on_the_logical_grid()
         bounds: None,
     };
     assert_eq!(camera.target(&app.world, player), Vec2::new(0.0, 8.0));
-    let mut input = InputState::default();
-    input.set_binding_state(
-        InputBinding::key(KeyCode::ArrowRight),
-        true,
-        ActiveInputDevice::KeyboardMouse,
-    );
-    app.resources.insert(input);
-    app.resources.insert(ISO);
-    app.resources.insert(Cast {
-        actors: vec![player],
-        active: 0,
-        starter_player: Some((player, cast.player_speed)),
-        #[cfg(not(target_family = "wasm"))]
-        ticks: 0,
-    });
+    hold_right(&mut app, player, cast.player_speed);
     let walk = |app: &mut App| {
         for _ in 0..30 {
             app.tick_frame_with_dt(Duration::from_micros(16_667));
