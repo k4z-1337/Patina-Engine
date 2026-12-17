@@ -36,7 +36,7 @@ In Rust, native authoring tools can enable `engine_sprite/import-authoring` and 
 
 ## Check a sprite against an art brief
 
-On this branch you can supply an optional `manifest` to `sprite_import_stage`,
+You can supply an optional `manifest` to `sprite_import_stage`,
 `sprite_import_edit` and `sprite_reimport`. Request `sprite_import_schema`
 with `{"format":"manifest"}` to discover the fields. Keep the brief with
 your source artwork and pass it again when checking edits. It stays outside

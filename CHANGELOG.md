@@ -6,7 +6,7 @@ All notable changes to the engine repository are documented in this file.
 
 ### Agent playtests and scene review
 
-- MCP `tools/list` now starts with ten tools. Search specialists by name with `tool_search` or negotiate `capabilities.experimental.patina.toolSurface` as `"full"` and follow the cursor. Use `"legacy"` to keep the previous listing. Existing tool calls still work by name.
+- With a saved map open, MCP `tools/list` now starts with eight tools, plus `scene_save` with write permission and `playtest_bot_run` with execute permission. Search specialists by name with `tool_search` or negotiate `capabilities.experimental.patina.toolSurface` as `"full"` and follow the cursor. Use `"legacy"` to keep the previous listing. Existing tool calls still work by name.
 - The [authoring guide](docs/authoring-checks.md) covers staged `transaction_apply.review`, reachability, CPU budgets, `game_frame` crops and deterministic `playtest_bot_run` journeys. Use matching MCP and Studio binaries for isolated Play.
 - Embedded hosts can implement `Lender::observe_game_frame` for cropped or paired readback. Existing image-only hosts still serve the empty request.
 - Optional sprite import manifests check source identity, size, visible colors and pivot before the edit commits. Inspect the PNG contact sheet with the matching frame rectangles.

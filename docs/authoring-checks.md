@@ -8,9 +8,10 @@ can inspect or preview an edit without write access.
 
 ## Find the right call
 
-Start with `tools/list`. The ten tools cover the session, scene summary,
-schemas, transactions, validation, game frames, playtests, save, documentation
-and tool search. Call `tool_search` with `{"name":"undo"}` to inspect a
+Start with `tools/list`. With a saved map open, the eight standard tools cover
+the session, scene summary, schemas, transactions, validation, game frames,
+documentation and tool search. Write access adds `scene_save`. Execute access
+adds `playtest_bot_run`. Call `tool_search` with `{"name":"undo"}` to inspect a
 specialist or `{"query":"sprite"}` to browse matches. Call a specialist
 directly with `tools/call`. Discovery never grants access.
 
@@ -52,6 +53,11 @@ scripted actor within 1.85 tiles. Ties go to the lower scene ID. A distant
 press leaves the actor alone. Each ending has an assertion on gameplay state,
 an image and a check after restart. Open the finished projects to try them
 yourself. The automated paths cannot tell you whether the game is fun.
+
+When comparing top-down exports, allow for two existing differences. The
+starter hero spawns one pixel farther right in these exported recipes, and
+Studio draws six-pixel shadow strips under starter art that exports omit. See
+[the verification notes](../STATUS.md).
 
 Inspect `proof/<recipe>` inside the output. Each run records its map and
 input digests, named checks, 20 Hz Play steps, image strip and CPU budget.

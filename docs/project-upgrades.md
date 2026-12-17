@@ -2,7 +2,7 @@
 
 A Patina project made with an older Patina should open in a newer one. Each durable format a project keeps carries its own version. The module that owns a format registers small steps that each move it up one version (version 1 to 2, then 2 to 3). A thin orchestrator in `engine_upgrade` finds the old files, runs the right steps, checks the result and reports everything before anything is written.
 
-## Versions in this branch
+## Versions in this source revision
 
 For an installed build that supports project upgrades, check its **Project upgrade** report or the formats listed by `project_upgrade` with `operation: "dry_run"`.
 

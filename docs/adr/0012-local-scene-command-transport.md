@@ -83,8 +83,10 @@ For a CPU schematic in a standalone session, use `debug_session` with
 
 ### Discovery and saved playtests
 
-The default `tools/list` offers ten workflow tools. Ask `tool_search` for a
-specialist by name, then call it directly. Each call still checks grants.
+With a saved scene open, `tools/list` offers eight workflow tools plus
+`scene_save` for writers and `playtest_bot_run` for clients with execution
+permission. Ask `tool_search` for a specialist by name, then call it directly.
+Each call still checks grants.
 For paginated discovery of all tools, set
 `capabilities.experimental.patina.toolSurface` to `"full"` on initialize.
 `"legacy"` retains the compact earlier list. See
