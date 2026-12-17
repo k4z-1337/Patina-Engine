@@ -21,12 +21,14 @@
 //! per instance with `engine_tilemap::TilePaletteCycle`, without changing the strip.
 //! [`PaletteRowFade`](crate::PaletteRowFade) cross-fades one row to another over fixed ticks,
 //! also from the original strip.
+//! [`index_from_reference_row`](crate::index_from_reference_row) converts an ordinary RGBA
+//! sprite to an index image by exact RGBA matches against row 0 (ADR-0003 "Reference-Row
+//! Match Mode"), as an explicit CPU step.
 //!
 //! # Not implemented yet (rest of #11)
 //!
-//! Automatic slot cycling, per-slot sidecar flags (emissive, cycle), flash / silhouette /
-//! fade / desaturate shader parameters and RGB reference-row matching are still outside this
-//! subset.
+//! Automatic slot cycling, per-slot sidecar flags (emissive, cycle) and flash / silhouette /
+//! fade / desaturate shader parameters are still outside this subset.
 
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
 use std::ops::Range;
