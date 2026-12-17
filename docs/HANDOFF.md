@@ -10761,3 +10761,9 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## Codex branch `codex-palette-slot-cycle`
+
+On `a1c7030c` only tile layers cycled whole rows. The new public test first failed to import `PaletteSlotCycle` (E0432). Rust games can now keep an original strip and call `PaletteSlotCycle::apply` or `apply_to_asset` with a fixed tick. Colors move toward higher slots, wrapping within the selected range. Pass tick zero to restore that range when the look disables cycling. Tilemap re-exports the same whole-tick rule from render. Invalid ranges, rates or strips leave the live bytes alone. Only changed bytes trigger a revision and one `Modified` event. No automatic scheduling, authoring or format changes.
+
+Render, assets and tilemap suites passed (311 passed, 67 ignored by default), as did formatting and strict native and Wasm Clippy on Rust 1.98.1 and 1.100.1. Ran both ignored palette readbacks on Mesa Vulkan and GL. A temporary Chromium fixture verified WebGPU and WebGL2 backend selection and pixel colors across two rows at ticks 0, 8, 16 and back to 0. Software adapters only. README updated for this branch.

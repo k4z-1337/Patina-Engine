@@ -55,16 +55,8 @@ pub struct TileAnimation {
     pub sync: bool,
 }
 
-/// Whole fixed ticks per frame for `fps` at `fixed_hz` (animated tiles and palette cycles share
-/// it, so both step on the same ticks).
-pub fn whole_ticks_per_frame(fps: f32, fixed_hz: f32) -> u32 {
-    let hz = if fixed_hz.is_finite() && fixed_hz > 0.0 {
-        f64::from(fixed_hz)
-    } else {
-        60.0
-    };
-    ((hz / f64::from(fps) + 1e-4).round() as u32).max(1)
-}
+// Keep both public tilemap paths for the rule shared with palette strips.
+pub use engine_render::palette::whole_ticks_per_frame;
 
 impl TileAnimation {
     /// Whole fixed ticks per frame at `fixed_hz`.

@@ -191,7 +191,8 @@ pub use mesh3d::{
 };
 pub use overlay::{OverlayPass, OverlayPassHook, OverlayRenderContext};
 pub use palette::{
-    IndexedPng, decode_indexed_png, index_texels, load_indexed_image, palette_lookup,
+    IndexedPng, PaletteSlotCycle, decode_indexed_png, index_texels, load_indexed_image,
+    palette_lookup,
 };
 pub use phases::{PhaseResolution, RenderPhase, UiTarget};
 pub use post::{

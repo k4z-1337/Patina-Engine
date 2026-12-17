@@ -15,17 +15,159 @@
 //!   row travels in the per-instance vertex data, so different rows never split a batch.
 //! - Shaders use uniforms, textures and `textureLoad` only (WebGL2-safe).
 //!
+//! [`PaletteSlotCycle`] rotates a range in one row on the CPU. Games supply the original
+//! strip and a fixed tick. To respect [`ActiveLook::palette_cycle`](crate::ActiveLook::palette_cycle),
+//! supply tick zero when cycling is disabled. Tile layers can instead cycle whole rows
+//! per instance with `engine_tilemap::TilePaletteCycle`, without changing the strip.
+//!
 //! # Not implemented yet (rest of #11)
 //!
-//! Tile layers cycle whole rows on fixed ticks with `engine_tilemap::TilePaletteCycle`.
-//! Palette cycling of slot ranges, timed cross-fades between two rows, per-slot flags from a
-//! sidecar JSON (emissive, cycle), the flash / silhouette / fade / desaturate shader
-//! parameters, and the RGB reference-row match mode of ADR-0003 are not part of this subset.
-//! Cycling and simple fades can already be done on the CPU by rewriting rows of the palette
-//! through `AssetServer::get_mut::<PaletteAsset>`, which emits `AssetEvent::Modified` and makes
-//! the renderer re-upload the strip on the next frame.
+//! Automatic slot cycling, timed cross-fades between rows, per-slot sidecar flags (emissive,
+//! cycle), flash / silhouette / fade / desaturate shader parameters and RGB reference-row
+//! matching are still outside this subset.
 
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
+use std::ops::Range;
+
+/// Whole fixed ticks per frame for animated tiles and both kinds of palette cycle.
+/// An unknown fixed rate defaults to 60 Hz. Callers check for stopped playback first.
+pub fn whole_ticks_per_frame(fps: f32, fixed_hz: f32) -> u32 {
+    let hz = if fixed_hz.is_finite() && fixed_hz > 0.0 {
+        f64::from(fixed_hz)
+    } else {
+        60.0
+    };
+    // Keep half ticks rounding up despite noise in a rate derived from the fixed delta.
+    let ticks = (hz / f64::from(fps) + 1e-4).round().max(1.0);
+    // Integral and bounded to the existing 1..=u32::MAX tick interval.
+    ticks.min(f64::from(u32::MAX)) as u32
+}
+
+/// A fixed-tick rotation of consecutive RGBA swatches in a single palette row.
+/// Each step moves colors toward higher slots, wrapping the last color to the first.
+/// Keep an unchanged copy of the strip as `original` so seeking or repeating a tick
+/// always gives the same colors. Other slots in the live strip are left alone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaletteSlotCycle {
+    /// Zero-based row of the strip.
+    pub row: u32,
+    /// First slot to rotate, starting at zero.
+    pub first_slot: u32,
+    /// Number of consecutive slots, including the first.
+    pub slot_count: u32,
+    /// Steps per second, snapped to [whole fixed ticks](whole_ticks_per_frame).
+    pub fps: f32,
+}
+
+impl PaletteSlotCycle {
+    pub const fn new(row: u32, first_slot: u32, slot_count: u32, fps: f32) -> Self {
+        Self {
+            row,
+            first_slot,
+            slot_count,
+            fps,
+        }
+    }
+
+    /// Return true only when the selected colors changed. Tick zero restores them.
+    /// A nonpositive or non-finite `fps`, fewer than two slots, an out-of-bounds
+    /// range, malformed data or mismatched strip dimensions leave `live` untouched.
+    pub fn apply(
+        &self,
+        original: &PaletteAsset,
+        live: &mut PaletteAsset,
+        tick: u64,
+        fixed_hz: f32,
+    ) -> bool {
+        let Some(change) = self.change(original, live, tick, fixed_hz) else {
+            return false;
+        };
+        change.write(live);
+        true
+    }
+
+    /// Like [Self::apply], but only borrow the asset mutably when its colors change.
+    /// This emits one `AssetEvent::Modified` for the renderer to refresh the strip.
+    /// An unloaded handle returns false.
+    pub fn apply_to_asset(
+        &self,
+        original: &PaletteAsset,
+        assets: &mut AssetServer,
+        handle: &Handle<PaletteAsset>,
+        tick: u64,
+        fixed_hz: f32,
+    ) -> bool {
+        let Some(change) = assets
+            .get(handle)
+            .and_then(|live| self.change(original, live, tick, fixed_hz))
+        else {
+            return false;
+        };
+        let Some(live) = assets.get_mut(handle) else {
+            return false;
+        };
+        change.write(live);
+        true
+    }
+
+    fn change<'a>(
+        &self,
+        original: &'a PaletteAsset,
+        live: &PaletteAsset,
+        tick: u64,
+        fixed_hz: f32,
+    ) -> Option<SlotChange<'a>> {
+        if self.slot_count < 2
+            || !self.fps.is_finite()
+            || self.fps <= 0.0
+            || original.colors_per_row != live.colors_per_row
+            || original.row_count != live.row_count
+            || original.rgba8.len() != live.rgba8.len()
+        {
+            return None;
+        }
+        let range = slot_bytes(original, self.row, self.first_slot, self.slot_count)?;
+        let step = tick / u64::from(whole_ticks_per_frame(self.fps, fixed_hz));
+        let shift = (step % u64::from(self.slot_count)) * 4;
+        let source = &original.rgba8[range.clone()];
+        let (head, tail) = source.split_at(source.len() - usize::try_from(shift).ok()?);
+        let (front, back) = live.rgba8[range.clone()].split_at(tail.len());
+        (front != tail || back != head).then_some(SlotChange { range, tail, head })
+    }
+}
+
+// Two slices of the original strip, already checked against the destination.
+struct SlotChange<'a> {
+    range: Range<usize>,
+    tail: &'a [u8],
+    head: &'a [u8],
+}
+
+impl SlotChange<'_> {
+    fn write(self, live: &mut PaletteAsset) {
+        let (front, back) = live.rgba8[self.range].split_at_mut(self.tail.len());
+        front.copy_from_slice(self.tail);
+        back.copy_from_slice(self.head);
+    }
+}
+
+fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    usize::try_from((u64::from(width) * u64::from(height)).checked_mul(4)?).ok()
+}
+
+fn slot_bytes(strip: &PaletteAsset, row: u32, first: u32, count: u32) -> Option<Range<usize>> {
+    let end = first.checked_add(count)?;
+    if row >= strip.row_count
+        || end > strip.colors_per_row
+        || rgba_len(strip.colors_per_row, strip.row_count)? != strip.rgba8.len()
+    {
+        return None;
+    }
+    // The complete strip fits in memory and the range is contained in this row.
+    let offset = u64::from(strip.colors_per_row) * u64::from(row);
+    let byte = |slot| usize::try_from(offset.checked_add(u64::from(slot))?.checked_mul(4)?).ok();
+    Some(byte(first)?..byte(end)?)
+}
 
 /// A PNG-8 decoded with its raw indices.
 #[derive(Debug, Clone)]
@@ -123,8 +265,7 @@ pub fn load_indexed_image(server: &mut AssetServer, logical_path: &str) -> Handl
 /// The red channel of `image` (one slot per texel), as uploaded for index images. `None` when
 /// the byte count does not match the size.
 pub fn index_texels(image: &ImageAsset) -> Option<Vec<u8>> {
-    let texels = image.width as usize * image.height as usize;
-    (image.rgba8.len() == texels * 4).then(|| {
+    (image.rgba8.len() == rgba_len(image.width, image.height)?).then(|| {
         image
             .rgba8
             .as_chunks::<4>()
@@ -143,9 +284,7 @@ pub fn palette_lookup(palette: &PaletteAsset, row: u32, slot: u8) -> Option<[u8;
     }
     let x = u32::from(slot).min(palette.colors_per_row - 1);
     let y = row.min(palette.row_count - 1);
-    let i = ((y * palette.colors_per_row + x) * 4) as usize;
-    let texel = palette.rgba8.get(i..i + 4)?;
-    Some([texel[0], texel[1], texel[2], texel[3]])
+    palette.rgba8[slot_bytes(palette, y, x, 1)?].try_into().ok()
 }
 
 struct Chunk<'a> {
@@ -344,6 +483,69 @@ mod tests {
                 .contains("not a PNG-8")
         );
         assert!(decode_indexed_png(b"nope").is_err());
+    }
+
+    #[test]
+    fn changed_slots_emit_one_modified_event_and_no_op_ticks_emit_none() {
+        use engine_assets::AssetEvent;
+        use engine_core::{EventReader, Resources};
+        let mut server = AssetServer::default();
+        let mut res = Resources::new();
+        let mut reader = EventReader::<AssetEvent<PaletteAsset>>::default();
+        let original = PaletteAsset {
+            colors_per_row: 3,
+            row_count: 1,
+            rgba8: (0..12).collect(),
+        };
+        let handle = server.insert(original.clone());
+        server.pump(&mut res);
+        assert_eq!(reader.read(res.events().unwrap()).count(), 1);
+        let before = server.revision(&handle).unwrap();
+        let cycle = PaletteSlotCycle::new(0, 1, 2, 8.0);
+        for (tick, changed) in [(0, false), (7, false), (8, true), (8, false), (9, false)] {
+            assert_eq!(
+                cycle.apply_to_asset(&original, &mut server, &handle, tick, 59.999_996),
+                changed
+            );
+        }
+        let bad = PaletteSlotCycle::new(0, 1, u32::MAX, 8.0);
+        assert!(!bad.apply_to_asset(&original, &mut server, &handle, 0, 60.0));
+        server.pump(&mut res);
+        let mut events = reader.read(res.events().unwrap());
+        assert!(matches!(events.next(), Some(AssetEvent::Modified(h)) if h == &handle));
+        assert!(events.next().is_none());
+        assert_eq!(server.revision(&handle), Some(before + 1));
+        assert_eq!(
+            palette_lookup(server.get(&handle).unwrap(), 0, 1),
+            Some([8, 9, 10, 11])
+        );
+        assert!(cycle.apply_to_asset(&original, &mut server, &handle, 16, 60.0));
+        assert_eq!(server.get(&handle).unwrap().rgba8, original.rgba8);
+        assert!(server.unload(handle.id()));
+        assert!(!cycle.apply_to_asset(&original, &mut server, &handle, 8, 60.0));
+    }
+
+    #[test]
+    fn whole_ticks_bound_extreme_rates() {
+        assert_eq!(whole_ticks_per_frame(f32::MAX, 60.0), 1);
+        assert_eq!(whole_ticks_per_frame(f32::MIN_POSITIVE, 60.0), u32::MAX);
+        assert_eq!(whole_ticks_per_frame(7.5, 30.0), 4);
+    }
+
+    #[test]
+    fn malformed_strip_lengths_do_not_wrap() {
+        let strip = PaletteAsset {
+            colors_per_row: 1 << 31,
+            row_count: 3,
+            rgba8: vec![1; 4],
+        };
+        assert_eq!(palette_lookup(&strip, 2, 0), None);
+        let image = ImageAsset {
+            width: u32::MAX,
+            height: u32::MAX,
+            rgba8: Vec::new(),
+        };
+        assert_eq!(index_texels(&image), None);
     }
 
     #[test]
