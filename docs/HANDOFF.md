@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-The 17 December order (#4076) puts 2D verification and the download before 3D. Painted tile materials and Game frame capture are on `main` (items 394 and 395). Verify the Windows fixture correction (item 396) on the next hosted run. Keep M7 parked locally and the four held changes separate. The network test needs a fully green replacement revision and fresh approval. Preview 2 and physical hardware verification remain open.
+Working on `codex-isometric-projection` from `86737ba`. Share the checked map basis, camera and controls across clients (#4090). Persisted authoring, Play, exports and image proof remain separate checks. Finish 2D acceptance before resuming any 3D work. The four held changes and M7 stay separate.
 
 ## Earlier 2D work (from 2026-12-11)
 

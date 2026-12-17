@@ -4,7 +4,7 @@
 //! All persisted fields use explicit fixed-width types so scene files, replays, and preview
 //! samples are identical on 64-bit native desktop and 32-bit WebAssembly targets.
 
-use crate::world_space;
+use crate::GridProjection;
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -230,6 +230,22 @@ impl ParticleEmitterConfig2d {
         elapsed_secs: f32,
         max_samples: u32,
     ) -> Vec<PreviewParticle2d> {
+        self.sample_projected_particles(
+            origin_xy,
+            elapsed_secs,
+            max_samples,
+            GridProjection::Orthogonal,
+        )
+    }
+
+    /// Evaluate the logical trajectory before projecting its ground position and height.
+    pub fn sample_projected_particles(
+        &self,
+        origin_xy: Vec2,
+        elapsed_secs: f32,
+        max_samples: u32,
+        projection: GridProjection,
+    ) -> Vec<PreviewParticle2d> {
         if !self.enabled
             || max_samples == 0
             || !elapsed_secs.is_finite()
@@ -238,6 +254,7 @@ impl ParticleEmitterConfig2d {
             return Vec::new();
         }
         let dt = 1.0_f32 / 60.0;
+        // Finite time above is clamped to the one-minute preview and floored to whole ticks.
         let now_ticks = (elapsed_secs.max(0.0) * 60.0).floor().min(3600.0) as u32;
         let max_life = u32::from(self.lifetime_max_ticks.max(1));
         let lo = u32::from(self.lifetime_min_ticks.max(1));
@@ -250,7 +267,6 @@ impl ParticleEmitterConfig2d {
 
         let mut rng = SplitMix64(self.seed);
         let mut live = Vec::new();
-        let cap = max_samples as usize;
 
         for tick in 0..=now_ticks {
             let mut births = if tick == 0 { self.initial_burst } else { 0 };
@@ -265,6 +281,7 @@ impl ParticleEmitterConfig2d {
                 if age_ticks >= life {
                     continue;
                 }
+                // Both counts are bounded by the emitter's u16 lifetime, exactly representable.
                 let seconds = age_ticks as f32 * dt;
                 let frac = age_ticks as f32 / life as f32;
                 let start_3d = origin_xy.extend(0.0) + offset + p_jitter * pos_spread;
@@ -272,11 +289,12 @@ impl ParticleEmitterConfig2d {
                 let pos_3d = start_3d + vel_3d * seconds + accel * (0.5 * seconds * seconds);
                 let size = eval_curve_vec2(self.size_start, self.size_mid, self.size_end, frac);
                 let color = eval_curve_rgba(self.color_start, self.color_mid, self.color_end, frac);
-                if live.len() >= cap {
+                // Evict before each append so the count never exceeds max_samples.
+                if u32::try_from(live.len()) == Ok(max_samples) {
                     live.remove(0);
                 }
                 live.push(PreviewParticle2d {
-                    center_plane: world_space::to_plane(pos_3d),
+                    center_plane: projection.to_plane(pos_3d),
                     size,
                     color,
                 });

@@ -39,6 +39,56 @@ fn run(
 }
 
 #[test]
+fn a_pristine_view_follows_the_map_but_explicit_projection_has_its_own_undo() {
+    let mut view = Viewport::new(Isometric2to1);
+    let c = Vec2::new(96., -32.);
+    assert_eq!(view.status(c).unwrap().center_world, Vec2::new(64., 16.));
+    view.follow_game_projection(Orthogonal);
+    assert_eq!(view.status(c).unwrap().center_world, c);
+    assert_eq!(view.revision(), 0);
+    assert_eq!(view.audit().len(), 0);
+    view.follow_game_projection(Isometric2to1);
+    run(&mut view, &[FLAT], c, 0, "studio", false).unwrap();
+    view.follow_game_projection(Isometric2to1);
+    assert_eq!(view.status(c).unwrap().projection, Orthogonal);
+    let restored = run(&mut view, &[Undo {}], c, 1, "studio", false).unwrap();
+    assert_eq!(restored.projection, Isometric2to1);
+    assert_eq!(restored.revision, 2);
+}
+
+#[test]
+fn projected_camera_uses_each_layers_pixel_origin_and_cell_size() {
+    use engine_scene::starter::{
+        game_bounds_px, game_camera_center, game_foot_offset, painted_bounds_px,
+    };
+    let mut doc = SceneDocument::new_template("Offsets", 32);
+    let layer = &mut doc.tile_layers[0];
+    layer.px_offset = [-4, 12];
+    layer.int_grid_size = Some(16);
+    layer.set_tile(IVec2::new(-1, 0), 1).unwrap();
+    layer.set_tile(IVec2::new(6, 3), 1).unwrap();
+    assert_eq!(game_bounds_px(&doc, Orthogonal), painted_bounds_px(&doc));
+    let bounds = game_bounds_px(&doc, Isometric2to1);
+    assert_eq!(bounds, Some((Vec2::new(-20., 12.), Vec2::new(108., 76.))));
+    let center = game_camera_center(
+        Isometric2to1,
+        Vec2::splat(500.),
+        bounds,
+        Vec2::new(160., 90.),
+    );
+    assert_eq!(center, Vec2::new(0., 22.));
+    let clamped = game_camera_center(
+        Isometric2to1,
+        Vec2::new(500., -500.),
+        bounds,
+        Vec2::splat(8.),
+    );
+    assert_eq!(clamped, Vec2::new(40., 6.));
+    assert_eq!(game_foot_offset(Isometric2to1, 32.), Vec2::splat(16.));
+    assert_eq!(game_foot_offset(Orthogonal, 32.), Vec2::new(16., 32.));
+}
+
+#[test]
 fn projection_changes_use_the_current_center_even_after_panning() {
     let mut a = Viewport::default();
     let b = Viewport::default();

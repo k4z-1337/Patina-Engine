@@ -7,7 +7,7 @@
 use crate::{
     Change, ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack, tier::Tier,
 };
-use glam::{DVec2, Vec2};
+use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
@@ -16,63 +16,7 @@ const HISTORY_LIMIT: usize = 4096;
 pub const MAX_OPS: u32 = 16;
 const MAX_ACTOR_BYTES: usize = 256;
 
-/// The two projections of a 2D editor grid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String")]
-pub enum GridProjection {
-    #[default]
-    #[serde(rename = "orthogonal")]
-    Orthogonal,
-    #[serde(rename = "isometric_2_to_1")]
-    Isometric2to1,
-}
-
-// Derived externally tagged unit variants would also admit {"orthogonal":null}.
-impl TryFrom<String> for GridProjection {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        match value.as_str() {
-            "orthogonal" => Ok(Self::Orthogonal),
-            "isometric_2_to_1" => Ok(Self::Isometric2to1),
-            _ => Err("expected orthogonal or isometric_2_to_1"),
-        }
-    }
-}
-
-impl GridProjection {
-    /// Convert the center after a pan in projected pixels back to logical pixels.
-    pub fn logical_center(self, center_world: Vec2) -> Result<Vec2, ViewError> {
-        let DVec2 { x, y } = center_world.as_dvec2();
-        checked_center(match self {
-            Self::Orthogonal => center_world.as_dvec2(),
-            Self::Isometric2to1 => DVec2::new(x + 2.0 * y, 2.0 * y - x),
-        })
-    }
-
-    fn project(self, logical: Vec2) -> Result<Vec2, ViewError> {
-        // The 2:1 basis in pixels is independent of the grid's tile size.
-        // Widen before adding two valid coordinates near the f32 limit.
-        let DVec2 { x, y } = logical.as_dvec2();
-        checked_center(match self {
-            Self::Orthogonal => logical.as_dvec2(),
-            Self::Isometric2to1 => DVec2::new((x - y) * 0.5, (x + y) * 0.25),
-        })
-    }
-}
-
-fn checked_center(center: DVec2) -> Result<Vec2, ViewError> {
-    if !center.is_finite() || center.abs().max_element() > f64::from(f32::MAX) {
-        return Err(ViewError {
-            code: "invalid_view_center",
-            path: "center",
-            expected: "two finite coordinates in the f32 range".into(),
-            got: center.to_string(),
-            hint: "Move the center within the representable range.",
-        });
-    }
-    Ok(center.as_vec2())
-}
+pub use engine_core::{GridProjection, projection::ViewError};
 
 /// Explicit projection targets make retries unambiguous. Empty struct variants
 /// reject stray fields on history commands too.
@@ -115,25 +59,13 @@ pub struct ViewStatus {
     pub can_redo: bool,
 }
 
-#[derive(Debug, thiserror::Error, Serialize)]
-#[error("{code} at {path}. Expected {expected}, got {got}. {hint}")]
-pub struct ViewError {
-    pub code: &'static str,
-    pub path: &'static str,
-    pub expected: String,
-    pub got: String,
-    pub hint: &'static str,
-}
-
-impl ViewError {
-    fn history(error: SceneSdkError) -> Self {
-        Self {
-            code: "view_history_error",
-            path: "revision",
-            expected: "available view history".into(),
-            got: error.to_string(),
-            hint: "Read the current view before retrying.",
-        }
+fn history_error(error: SceneSdkError) -> ViewError {
+    ViewError {
+        code: "view_history_error",
+        path: "revision",
+        expected: "available view history".into(),
+        got: error.to_string(),
+        hint: "Read the current view before retrying.",
     }
 }
 
@@ -172,7 +104,7 @@ impl EditorCommand<GridProjection> for ProjectionEdit {
     }
 }
 
-/// One map's projection authority. A new map starts with a clean orthogonal view.
+/// One map's transient projection history. A new view starts on its authored projection.
 pub struct Viewport {
     projection: GridProjection,
     history: UndoStack<GridProjection>,
@@ -180,14 +112,27 @@ pub struct Viewport {
 
 impl Default for Viewport {
     fn default() -> Self {
-        Self {
-            projection: GridProjection::default(),
-            history: UndoStack::local(),
-        }
+        Self::new(GridProjection::default())
     }
 }
 
 impl Viewport {
+    #[must_use]
+    pub fn new(projection: GridProjection) -> Self {
+        Self {
+            projection,
+            history: UndoStack::local(),
+        }
+    }
+
+    /// Follow scene changes including undo until a user takes control of this view.
+    /// A transient change keeps its own revision and undo history across map edits.
+    pub fn follow_game_projection(&mut self, projection: GridProjection) {
+        if self.revision() == 0 {
+            self.projection = projection;
+        }
+    }
+
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.history.revision()
@@ -323,7 +268,7 @@ impl Viewport {
                 }
             }
         };
-        self.history.next_revision().map_err(ViewError::history)?;
+        self.history.next_revision().map_err(history_error)?;
         result.projection = target;
         result.center_world = target.project(logical_center)?;
         if dry_run {
@@ -348,7 +293,7 @@ impl Viewport {
                 .redo(&mut self.projection, registry, prefabs)
                 .map(|_| ()),
         }
-        .map_err(ViewError::history)?;
+        .map_err(history_error)?;
         self.status(logical_center)
     }
 }

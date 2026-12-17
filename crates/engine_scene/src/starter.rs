@@ -14,8 +14,8 @@ use crate::preview::{ProblemSeverity, SceneValidator, ValidationProblem};
 use crate::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PrefabDocument, PrefabRegistry,
 };
-use engine_core::{Entity, World};
-use glam::IVec2;
+use engine_core::{Entity, GridProjection, World};
+use glam::{IVec2, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -738,6 +738,16 @@ pub fn foot_offset(tile_size: f32) -> glam::Vec2 {
     glam::Vec2::new(tile_size * 0.5, tile_size)
 }
 
+/// Logical contact point of a starter billboard. On a diamond a character stands
+/// at the cell's centre, aligned with its collider, before the ground is projected.
+#[must_use]
+pub fn game_foot_offset(projection: GridProjection, tile_size: f32) -> Vec2 {
+    match projection {
+        GridProjection::Orthogonal => foot_offset(tile_size),
+        GridProjection::Isometric2to1 => Vec2::splat(tile_size * 0.5),
+    }
+}
+
 /// Play mode blocks the player within this many tiles of a solid prop's tile centre.
 pub const PROP_BLOCK_RADIUS_TILES: f32 = 0.62;
 
@@ -748,10 +758,47 @@ pub fn painted_bounds_px(doc: &crate::SceneDocument) -> Option<(glam::Vec2, glam
         .iter()
         .filter_map(crate::TileLayerDoc::painted_tile_bounds)
         .reduce(|(a0, a1), (b0, b1)| (a0.min(b0), a1.max(b1)))?;
-    let ts = doc.tile_size.max(1) as f32;
+    let ts = glam::UVec2::splat(doc.tile_size.max(1)).as_vec2();
     // The far edge of a tile at `i32::MAX` is one past the `i32` range, so widen first.
     let end = (max.as_i64vec2() + glam::I64Vec2::ONE).as_vec2();
     Some((min.as_vec2() * ts, end * ts))
+}
+
+/// Logical map bounds for the player camera. Preserve the existing framing
+/// of old games. Imported layers in a diamond map can have independent origins
+/// and cell sizes, so convert each layer to pixels before taking their union.
+#[must_use]
+pub fn game_bounds_px(doc: &SceneDocument, projection: GridProjection) -> Option<(Vec2, Vec2)> {
+    if projection == GridProjection::Orthogonal {
+        return painted_bounds_px(doc);
+    }
+    doc.tile_layers
+        .iter()
+        .filter_map(|layer| {
+            let (min, max) = layer.painted_tile_bounds()?;
+            let offset = IVec2::from(layer.px_offset).as_dvec2();
+            let size = f64::from(layer.int_grid_size.unwrap_or(doc.tile_size).max(1));
+            // Convert to pixels in f64 so the exclusive upper edge also covers i32::MAX.
+            let lo = offset + min.as_dvec2() * size;
+            let hi = offset + (max.as_dvec2() + glam::DVec2::ONE) * size;
+            Some((lo.as_vec2(), hi.as_vec2()))
+        })
+        .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+}
+
+/// Project the logical target and clamp it to the displayed map extent.
+/// Camera shake is added in screen space after following.
+#[must_use]
+pub fn game_camera_center(
+    projection: GridProjection,
+    logical_target: Vec2,
+    bounds: Option<(Vec2, Vec2)>,
+    half_view: Vec2,
+) -> Vec2 {
+    let target = projection.to_view(logical_target);
+    bounds.map_or(target, |(min, max)| {
+        clamp_camera(target, projection.project_bounds(min, max), half_view)
+    })
 }
 
 /// Centre a camera of half-size `half_view` on `target`, kept inside `bounds` (world pixels).
