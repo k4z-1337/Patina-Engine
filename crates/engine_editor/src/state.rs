@@ -223,6 +223,7 @@ pub enum StudioModal {
 }
 
 mod camera;
+mod game_projection;
 use camera::MapView;
 pub use engine_scene::viewport::GridProjection;
 
@@ -295,31 +296,13 @@ impl ViewportCamera {
     }
 
     /// Projects a logical world position `(gx * ts, gy * ts)` into 2D camera view-world coordinates.
-    pub fn logical_to_view(&self, logical_pos: Vec2, tile_size: f32) -> Vec2 {
-        match self.projection {
-            GridProjection::Orthogonal => logical_pos,
-            GridProjection::Isometric2to1 => {
-                let ts = tile_size.max(1.0);
-                let gx = logical_pos.x / ts;
-                let gy = logical_pos.y / ts;
-                Vec2::new((gx - gy) * (ts * 0.5), (gx + gy) * (ts * 0.25))
-            }
-        }
+    pub fn logical_to_view(&self, logical_pos: Vec2, _tile_size: f32) -> Vec2 {
+        self.projection.to_view(logical_pos)
     }
 
-    /// Unprojects a 2D camera view-world coordinate back into logical world space `(gx * ts, gy * ts)`.
-    pub fn view_to_logical(&self, view_pos: Vec2, tile_size: f32) -> Vec2 {
-        match self.projection {
-            GridProjection::Orthogonal => view_pos,
-            GridProjection::Isometric2to1 => {
-                let ts = tile_size.max(1.0);
-                let hw = ts * 0.5;
-                let hh = ts * 0.25;
-                let gx = 0.5 * (view_pos.x / hw + view_pos.y / hh);
-                let gy = 0.5 * (view_pos.y / hh - view_pos.x / hw);
-                Vec2::new(gx * ts, gy * ts)
-            }
-        }
+    /// Unprojects a view-world coordinate into logical world pixels.
+    pub fn view_to_logical(&self, view_pos: Vec2, _tile_size: f32) -> Vec2 {
+        self.projection.to_logical(view_pos)
     }
 
     /// Converts a viewport-local physical pixel coordinate `(px, py)` inside `(vp_w, vp_h)` to logical world space.
@@ -507,10 +490,13 @@ pub struct LivePieRuntime {
 /// What of the map Play reads each step, taken when Play starts: an agent's edit during Play
 /// changes the map, not the game being played.
 struct PlayMap {
+    projection: GridProjection,
+    /// Logical offset to the actor's foot, or None for a map without an actor.
+    follow_offset: Option<Vec2>,
     /// The map's tile size in pixels, at least 1.
     tile_size: f32,
     /// The painted map's bounds in world pixels, `(min, max)`.
-    bounds: (Vec2, Vec2),
+    bounds: Option<(Vec2, Vec2)>,
     /// The `Collision` layer, if the map had one; shared so a step need not copy it.
     collision: Option<std::sync::Arc<engine_scene::TileLayerDoc>>,
 }
@@ -995,6 +981,8 @@ impl MapTabState {
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
+        let mut view = MapView::default();
+        view.reset(doc.game_projection().unwrap_or_default());
         Self {
             scene_path,
             selected_entity: doc.entities.keys().next().copied(),
@@ -1017,7 +1005,7 @@ impl MapTabState {
             undo: studio_history(true),
             play_pair: Default::default(),
             animator_drafts: Default::default(),
-            view: MapView::default(),
+            view,
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
             autosave_timer_secs: 0.0,
@@ -1298,7 +1286,8 @@ impl StudioState {
     // A replacement map starts with a fresh view as well as a fresh document.
     fn reset_map_history(&mut self, saved: bool) {
         self.reset_document_history(saved);
-        self.view.reset();
+        self.view
+            .reset(self.doc.game_projection().unwrap_or_default());
     }
 
     fn reset_document_history(&mut self, saved: bool) {
@@ -1502,6 +1491,7 @@ impl StudioState {
     /// Re-evaluates `BuiltInSceneValidator` + all registered `SceneValidator`s against `self.doc`,
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
+        self.follow_game_projection();
         let refs: Vec<&dyn SceneValidator> = self.validators.iter().map(AsRef::as_ref).collect();
         // A script Studio holds is judged as its Play judges it: by the copy's first error, and
         // its parameters against the artifact Play registers.
@@ -2967,6 +2957,14 @@ impl StudioState {
     /// Clamps a logical world camera target to the painted map bounds for the exported game's
     /// [`GAME_VIEW_PX`] camera view.
     pub fn clamp_camera_to_map_bounds(&self, target_logical: Vec2) -> Vec2 {
+        let projection = self.game_projection();
+        if projection == GridProjection::Isometric2to1 {
+            return game_projection::camera_target(
+                projection,
+                target_logical,
+                engine_scene::starter::game_bounds_px(&self.doc, projection),
+            );
+        }
         engine_scene::starter::clamp_camera(
             target_logical,
             self.map_bounds_px(),
@@ -2984,6 +2982,9 @@ impl StudioState {
     /// Computes the [`GAME_VIEW_PX`] game camera preview center in logical world pixels:
     /// centered on `PlayerSpawn` (if present in `self.doc`), clamped to painted map bounds.
     pub fn clamped_game_camera_center(&self) -> Vec2 {
+        if self.game_projection() == GridProjection::Isometric2to1 {
+            return self.diamond_camera_center();
+        }
         let ts = self.doc.tile_size.max(1) as f32;
         let (min_w, max_w) = self.painted_map_world_corners();
         let fallback_center = (min_w + max_w) * 0.5;
@@ -3018,6 +3019,18 @@ impl StudioState {
     pub fn fit_camera_to_map(&mut self, viewport_logical_size: Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
         let (min_w, max_w) = self.painted_map_world_corners();
+        let (min_w, max_w) = if self.game_projection() == GridProjection::Isometric2to1 {
+            let Some(bounds) =
+                engine_scene::starter::game_bounds_px(&self.doc, self.game_projection())
+            else {
+                self.view.camera.zoom_index = 1;
+                self.focus_camera(self.clamped_game_camera_center());
+                return;
+            };
+            bounds
+        } else {
+            (min_w, max_w)
+        };
         let map_center = (min_w + max_w) * 0.5;
 
         let map_size = (max_w - min_w).max(Vec2::splat(ts * 4.0));
@@ -3085,10 +3098,9 @@ impl StudioState {
     /// Converts world-space coordinates to tile grid coordinates `(tx, ty)`.
     pub fn world_to_tile(&self, world_pos: Vec2) -> IVec2 {
         let ts = self.doc.tile_size.max(1) as f32;
-        IVec2::new(
-            (world_pos.x / ts).floor() as i32,
-            (world_pos.y / ts).floor() as i32,
-        )
+        ((world_pos - self.paint_grid_origin()) / ts)
+            .floor()
+            .as_ivec2()
     }
 
     /// Snaps `world_pos` to the center/top-left grid alignment when `self.snap_to_grid` is enabled.
@@ -3669,7 +3681,8 @@ impl StudioState {
         Ok(Some(id))
     }
 
-    /// Hit-tests entities in `self.doc` near `world_pos` (within `0.75 * tile_size` around entity tile box).
+    /// The browser-only headless state does not have access to imported art.
+    #[cfg(target_family = "wasm")]
     pub fn pick_entity_at(&self, world_pos: Vec2) -> Option<SceneEntityId> {
         let ts = self.doc.tile_size.max(1) as f32;
         let mut best: Option<(SceneEntityId, f32)> = None;
@@ -4485,6 +4498,9 @@ impl StudioState {
             return Ok(existing.session.fork_duration_us);
         }
 
+        let projection = self.doc.game_projection()?;
+        self.follow_game_projection();
+
         // 1. Validate every `.pscript` asset attached to any entity in `self.doc` before cold-starting Play!
         self.scripts.recompile_all_package();
         let mut attached_behaviors: Vec<(SceneEntityId, String, BTreeMap<String, ScriptValue>)> =
@@ -4648,17 +4664,28 @@ impl StudioState {
         });
 
         let ts = self.doc.tile_size.max(1) as f32;
+        let diamond = projection == GridProjection::Isometric2to1;
+        let found_player = if diamond {
+            #[cfg(not(target_family = "wasm"))]
+            self.install_diamond_collision(&mut session);
+            self.diamond_actor().and_then(|(id, pos, starter)| {
+                let entity = *session.map.scene_to_ecs.get(&id)?;
+                Some((entity, pos, !starter))
+            })
+        } else {
+            found_player
+        };
+        let mut follow_offset = Some(engine_scene::starter::game_foot_offset(projection, ts));
         let player_entity = match found_player {
             Some((e, pos, needs_spawn_comp)) => {
                 let is_ldtk_actor = session.world().get::<&LdtkEntityMeta>(e).is_ok();
                 if needs_spawn_comp {
                     let _ = session.world_mut().insert_one(e, PlayerSpawn::default());
                 }
-                let foot = if is_ldtk_actor {
-                    pos
-                } else {
-                    pos + Vec2::new(ts * 0.5, ts)
-                };
+                if is_ldtk_actor || (diamond && needs_spawn_comp) {
+                    follow_offset = Some(Vec2::ZERO);
+                }
+                let foot = pos + follow_offset.unwrap_or_default();
                 let clamped = self.clamp_camera_to_map_bounds(foot);
                 self.focus_camera(clamped);
                 e
@@ -4669,17 +4696,27 @@ impl StudioState {
                     Transform::from_xy(0.0, 0.0),
                     PlayerSpawn::default(),
                 ));
-                let clamped = self.clamp_camera_to_map_bounds(Vec2::ZERO);
+                let clamped = if diamond {
+                    // Keep an internal input target for the preview session, but do
+                    // not show an extra actor or follow it in a scenery-only game.
+                    follow_offset = None;
+                    self.diamond_camera_center()
+                } else {
+                    self.clamp_camera_to_map_bounds(Vec2::ZERO)
+                };
                 self.focus_camera(clamped);
                 e
             }
         };
 
-        crate::triggers::install(
-            &mut session,
-            player_entity,
-            self.doc.tile_size.max(1) as f32,
-        );
+        if !diamond
+            || session
+                .world()
+                .get::<&engine_ecs::physics2d::Collider2d>(player_entity)
+                .is_ok()
+        {
+            crate::triggers::install(&mut session, player_entity, ts);
+        }
         let player_scene_u64 = session
             .map
             .ecs_to_scene
@@ -4864,8 +4901,14 @@ impl StudioState {
             temp_overrides: BTreeMap::new(),
             temp_tweak_count: 0,
             map: PlayMap {
-                tile_size: self.doc.tile_size.max(1) as f32,
-                bounds: self.map_bounds_px(),
+                projection,
+                follow_offset,
+                tile_size: ts,
+                bounds: if diamond {
+                    engine_scene::starter::game_bounds_px(&self.doc, projection)
+                } else {
+                    Some(self.map_bounds_px())
+                },
                 collision: self
                     .doc
                     .layer("Collision")
@@ -5004,7 +5047,8 @@ impl StudioState {
         };
         // The map as Play started on it, not as edited since.
         let ts = pie.map.tile_size;
-        let (min_w, max_w) = pie.map.bounds;
+        let projection = pie.map.projection;
+        let diamond = projection == GridProjection::Isometric2to1;
         let collision = pie.map.collision.clone();
         let collision_layer = collision.as_deref();
         let clamp_dt = if dt_secs.is_finite() {
@@ -5106,7 +5150,9 @@ impl StudioState {
             .get::<&PlayerSpawn>(pie.player_entity)
             .map(|p| p.move_speed)
             .unwrap_or(4.5);
-        let dir = if decoded_move.length_squared() > 1.0 {
+        let dir = if diamond {
+            projection.logical_direction(decoded_move)
+        } else if decoded_move.length_squared() > 1.0 {
             decoded_move.normalize()
         } else {
             decoded_move
@@ -5181,7 +5227,18 @@ impl StudioState {
         };
 
         let from = player_pos;
-        if dir.length_squared() > 0.0001 {
+        if diamond && cfg!(not(target_family = "wasm")) {
+            // The physics plugin sweeps the same authored collider against the
+            // same logical field as the exported game, including sliding.
+            if let Some(offset) = pie.map.follow_offset {
+                let speed = if offset == Vec2::ZERO {
+                    96.0
+                } else {
+                    player_speed_tiles.max(0.0) * ts
+                };
+                player_pos += dir * (speed * dt);
+            }
+        } else if dir.length_squared() > 0.0001 {
             let step = dir * (player_speed_tiles * ts * dt);
             let try_x = Vec2::new(player_pos.x + step.x, player_pos.y);
             if !is_blocked(try_x) {
@@ -5247,16 +5304,9 @@ impl StudioState {
         }
 
         // Smooth camera follow during Play, clamped to map bounds for the game's view.
-        let player_foot = if is_ldtk_actor {
-            player_pos
-        } else {
-            player_pos + Vec2::new(ts * 0.5, ts)
-        };
-        let clamped = engine_scene::starter::clamp_camera(
-            player_foot,
-            (min_w, max_w),
-            GAME_VIEW_PX.as_vec2() * 0.5,
-        );
+        let clamped = pie.map.follow_offset.map_or(self.view.logical, |offset| {
+            game_projection::camera_target(projection, player_pos + offset, pie.map.bounds)
+        });
         let follow_alpha = (dt * 8.0).clamp(0.0, 1.0);
         // Follow the unshaken logical point, regardless of the current projection.
         let follow = self.view.logical.lerp(clamped, follow_alpha);
@@ -5998,6 +6048,7 @@ end
         if let Some(pie) = self.pie.take() {
             pie.server_transport.close("stop_play");
             pie.client_transport.close("stop_play");
+            self.follow_game_projection();
             self.focus_camera(pie.saved_logical_center);
             self.secondary_selection.clear();
             // An agent sharing the map may have deleted it during Play.

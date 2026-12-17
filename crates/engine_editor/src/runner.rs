@@ -335,6 +335,7 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         options,
         proxy,
         pair: play_pair::Windows::default(),
+        gamepad: engine_input::DesktopGamepad::new(),
         gpu: None,
         last_frame_instant: Instant::now(),
         rendered_frames: 0,
@@ -388,6 +389,7 @@ struct PatinaStudioDesktopApp {
     options: StudioLaunchOptions,
     proxy: EventLoopProxy<StudioEvent>,
     pair: play_pair::Windows,
+    gamepad: Option<engine_input::DesktopGamepad>,
     gpu: Option<DesktopGpuState>,
     last_frame_instant: Instant,
     rendered_frames: u32,
@@ -562,6 +564,10 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     self.keyboard_input_step = self.keyboard_input_step.saturating_add(1);
                 }
 
+                self.ui_state.pad_movement =
+                    self.gamepad.as_mut().map_or(glam::Vec2::ZERO, |pad| {
+                        pad.movement_axis(raw_input.focused && self.studio.pie.is_some())
+                    });
                 self.ui_state.icon_tex_id = Some(gpu.icon_egui_tex.id());
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
                 let atlas_tex_id = gpu.atlas_egui_tex.id();

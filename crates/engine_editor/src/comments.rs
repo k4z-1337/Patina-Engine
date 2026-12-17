@@ -212,10 +212,22 @@ impl StudioComments {
         let world = pie.session.world();
         let xy = world.get::<&Transform>(e).map_err(|e| e.to_string())?.xy();
         let ts = studio.doc.tile_size.max(1) as f32;
-        Ok(if world.get::<&LdtkEntityMeta>(e).is_ok() {
+        let projection = studio.game_projection();
+        let imported = projection == engine_core::GridProjection::Isometric2to1
+            && pie
+                .session
+                .map
+                .ecs_to_scene
+                .get(&e)
+                .and_then(|id| studio.resolve_effective_components(*id).ok())
+                .is_some_and(|v| {
+                    v.contains_key("engine.sprite_source")
+                        || v.contains_key("engine.aseprite_tilemap")
+                });
+        Ok(if imported || world.get::<&LdtkEntityMeta>(e).is_ok() {
             xy
         } else {
-            xy + Vec2::new(ts * 0.5, ts)
+            xy + engine_scene::starter::game_foot_offset(projection, ts)
         })
     }
     pub fn save(&mut self, studio: &StudioState, frame: &RgbaImage) -> Result<(), String> {
@@ -231,7 +243,8 @@ impl StudioComments {
         let logical = size / scale;
         // At most a frame dimension over 180, so far inside `u16`.
         let zoom = f32::from(u16::try_from(scale).unwrap_or(u16::MAX));
-        let px = ((xy - center) * zoom + size.as_vec2() * 0.5).round();
+        let point = studio.game_projection().to_view(xy);
+        let px = ((point - center) * zoom + size.as_vec2() * 0.5).round();
         if px.min_element() < 0. || px.cmpge(size.as_vec2()).any() {
             return Err("The selected object is outside the captured game frame. Frame the object and retry.".into());
         }

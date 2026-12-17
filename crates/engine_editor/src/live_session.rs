@@ -987,6 +987,13 @@ impl LentFiles for SharedMap<'_, '_> {
             .any(|tab| tab.undo.origin() == self.origin && tab.dirty())
     }
 
+    fn pick_entity(
+        &self,
+        view_px: glam::Vec2,
+    ) -> Result<Option<engine_scene::SceneEntityId>, engine_scene::viewport::ViewError> {
+        self.studio.pick_lent_entity(self.origin, view_px)
+    }
+
     fn viewport(
         &mut self,
         edit: Option<engine_mcp::embed::ViewEdit<'_>>,

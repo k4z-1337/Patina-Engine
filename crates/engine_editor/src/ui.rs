@@ -62,6 +62,8 @@ pub struct StudioUiInteraction {
     pub last_painted_tile: Option<(i32, i32)>,
     /// Entity currently being dragged in Viewport (`Move` tool).
     pub dragging_entity: Option<SceneEntityId>,
+    drag_offset: Vec2,
+    pub(crate) pad_movement: Vec2,
     /// Prefab ID currently being dragged from the Prefab Browser into the Viewport.
     pub dragging_prefab: Option<String>,
     /// World coordinate under the mouse cursor inside the Viewport (used for GPU hover ghost).
@@ -269,7 +271,12 @@ fn draw_studio_ui_frame(
         let movement = if editing {
             Vec2::ZERO
         } else {
-            gather_play_movement_input(&ctx)
+            let keyboard = gather_play_movement_input(&ctx);
+            if keyboard == Vec2::ZERO && studio.modal.is_none() && !studio.command_palette_open {
+                ui_state.pad_movement
+            } else {
+                keyboard
+            }
         };
         let interact =
             !editing && ctx.input(|i| i.key_pressed(Key::E) || i.key_pressed(Key::Space));
@@ -3827,9 +3834,12 @@ fn draw_central_workspace(
             let pointer_at_cursor =
                 hovered.is_some_and(|world| studio.world_to_tile(world) == studio.cursor_tile);
             ui_state.hovered_world_pos = if map_has_focus || response.has_focus() {
-                hovered
-                    .filter(|_| pointer_at_cursor)
-                    .or_else(|| Some((studio.cursor_tile.as_vec2() + Vec2::splat(0.5)) * ts))
+                hovered.filter(|_| pointer_at_cursor).or_else(|| {
+                    Some(
+                        studio.paint_grid_origin()
+                            + (studio.cursor_tile.as_vec2() + Vec2::splat(0.5)) * ts,
+                    )
+                })
             } else {
                 hovered
             };
@@ -4431,8 +4441,13 @@ fn handle_viewport_authoring_pointer(
                     if !studio.selected_entities().contains(&hit) {
                         studio.select_entity(Some(hit), false);
                     }
+                    ui_state.drag_offset = studio
+                        .resolve_effective_components(hit)
+                        .map(|components| world_pos - extract_xy(&components))
+                        .unwrap_or_default();
                     ui_state.dragging_entity = Some(hit);
                 } else if let Some(sel) = studio.selected_entity {
+                    ui_state.drag_offset = Vec2::splat(studio.doc.tile_size.max(1) as f32 * 0.5);
                     ui_state.dragging_entity = Some(sel);
                 }
             } else if response.clicked_by(egui::PointerButton::Primary)
@@ -4450,7 +4465,12 @@ fn handle_viewport_authoring_pointer(
                         .get_or_insert_with(|| studio.start_gesture()),
                 );
                 let ts = studio.doc.tile_size.max(1) as f32;
-                let centered_target = world_pos - Vec2::splat(ts * 0.5);
+                let centered_target = if studio.camera().projection == GridProjection::Isometric2to1
+                {
+                    world_pos - ui_state.drag_offset
+                } else {
+                    world_pos - Vec2::splat(ts * 0.5)
+                };
                 let _ = studio.move_entity_to(ent_id, centered_target, grp);
             }
         }
@@ -4491,10 +4511,13 @@ fn draw_viewport_overlays(
         && let Ok(res) = rec.resolve_components(&studio.registry, &studio.prefabs)
     {
         let pos = extract_xy(&res);
-        let foot_world = if res.contains_key("engine.ldtk_entity") {
+        let foot_world = if res.contains_key("engine.ldtk_entity")
+            || res.contains_key(engine_scene::sprite_source::COMPONENT)
+            || res.contains_key(engine_scene::sprite_source::TILE_COMPONENT)
+        {
             pos
         } else {
-            pos + Vec2::new(ts * 0.5, ts)
+            pos + engine_scene::starter::game_foot_offset(studio.camera().projection, ts)
         };
         let foot_px = studio.camera().world_to_screen(foot_world, vp_px_vec, ts);
         let foot_pt = Pos2::new(rect.min.x + foot_px.x / ppp, rect.min.y + foot_px.y / ppp);

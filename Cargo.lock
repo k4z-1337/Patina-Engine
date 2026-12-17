@@ -1391,6 +1391,7 @@ dependencies = [
  "engine_destruction",
  "engine_destruction_2d",
  "engine_ecs",
+ "engine_input",
  "engine_mcp",
  "engine_net",
  "engine_physics_rapier2d",

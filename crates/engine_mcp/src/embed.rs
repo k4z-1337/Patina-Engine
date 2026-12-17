@@ -131,6 +131,10 @@ impl<'a> ViewEdit<'a> {
 /// The held map's own history and the result of a read, preview or commit.
 /// Only the projected status is hypothetical in a preview.
 pub struct LentView<'a> {
+    /// Held scene, including its authored grid and per-layer offsets.
+    pub document: &'a engine_scene::SceneDocument,
+    /// Actual game projection, which may be a Play snapshot.
+    pub game_projection: engine_core::GridProjection,
     pub history: &'a engine_scene::viewport::Viewport,
     pub status: engine_scene::viewport::ViewStatus,
     pub logical_center: glam::Vec2,
@@ -144,6 +148,20 @@ pub struct LentView<'a> {
 
 /// Project and view access between lends of the hosted map.
 pub trait LentFiles {
+    /// Pick against the same live or parked display that lends its camera.
+    fn pick_entity(
+        &self,
+        _view_px: glam::Vec2,
+    ) -> Result<Option<engine_scene::SceneEntityId>, engine_scene::viewport::ViewError> {
+        Err(engine_scene::viewport::ViewError {
+            code: "viewport_unavailable",
+            path: "pick",
+            expected: "a viewport with entity picking".into(),
+            got: "map only".into(),
+            hint: "Pick through Studio or open a standalone map.",
+        })
+    }
+
     /// Read or edit the hosted map's own transient view between map lends.
     /// A bare lender has no display and must never get a substitute view.
     fn viewport(
