@@ -19,12 +19,14 @@
 //! strip and a fixed tick. To respect [`ActiveLook::palette_cycle`](crate::ActiveLook::palette_cycle),
 //! supply tick zero when cycling is disabled. Tile layers can instead cycle whole rows
 //! per instance with `engine_tilemap::TilePaletteCycle`, without changing the strip.
+//! [`PaletteRowFade`](crate::PaletteRowFade) cross-fades one row to another over fixed ticks,
+//! also from the original strip.
 //!
 //! # Not implemented yet (rest of #11)
 //!
-//! Automatic slot cycling, timed cross-fades between rows, per-slot sidecar flags (emissive,
-//! cycle), flash / silhouette / fade / desaturate shader parameters and RGB reference-row
-//! matching are still outside this subset.
+//! Automatic slot cycling, per-slot sidecar flags (emissive, cycle), flash / silhouette /
+//! fade / desaturate shader parameters and RGB reference-row matching are still outside this
+//! subset.
 
 use engine_assets::{AssetServer, Handle, ImageAsset, PaletteAsset};
 use std::ops::Range;
