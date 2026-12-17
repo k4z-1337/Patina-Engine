@@ -12,11 +12,25 @@ pub(super) struct MapView {
 }
 
 impl MapView {
-    pub(super) fn reset(&mut self) {
-        self.history = Viewport::default();
+    pub(super) fn reset(&mut self, projection: GridProjection) {
+        self.history = Viewport::new(projection);
         self.logical = Vec2::ZERO;
-        self.camera.projection = GridProjection::default();
+        self.camera.projection = projection;
         self.camera.center_world = Vec2::ZERO;
+    }
+
+    /// A committed viewport change pins this tab's view. Until then it tracks
+    /// scene edits, including undo and edits from another writer.
+    pub(super) fn follow(
+        &mut self,
+        projection: GridProjection,
+        shake: Vec2,
+    ) -> Result<(), ViewError> {
+        if self.history.revision() == 0 && self.camera.projection != projection {
+            self.history.follow_game_projection(projection);
+            self.focus(self.logical, shake)?;
+        }
+        Ok(())
     }
 
     pub(super) fn focus(&mut self, logical: Vec2, shake: Vec2) -> Result<(), ViewError> {
@@ -60,6 +74,24 @@ impl StudioState {
 
     fn camera_shake(&self) -> Vec2 {
         self.pie.as_ref().map_or(Vec2::ZERO, |pie| pie.camera_shake)
+    }
+
+    /// Game frames and simulation always use the scene projection at Play
+    /// start. A later edit by another writer takes effect on the next Play.
+    pub(crate) fn game_projection(&self) -> GridProjection {
+        self.pie.as_ref().map_or_else(
+            || self.doc.game_projection().unwrap_or_default(),
+            |pie| pie.map.projection,
+        )
+    }
+
+    pub(super) fn follow_game_projection(&mut self) {
+        if let Err(error) = self
+            .view
+            .follow(self.game_projection(), self.camera_shake())
+        {
+            self.last_error_banner = Some(error.to_string());
+        }
     }
 
     /// Recenter in logical pixels without changing the map or projection history.
@@ -147,9 +179,17 @@ impl StudioState {
         origin: u64,
         edit: Option<engine_mcp::embed::ViewEdit<'_>>,
     ) -> Result<engine_mcp::embed::LentView<'_>, ViewError> {
-        let (view, playing, shake) = if self.undo.origin() == origin {
+        let (view, document, game_projection, playing, shake) = if self.undo.origin() == origin {
             let shake = self.camera_shake();
-            (&mut self.view, self.pie.is_some(), shake)
+            let projection = self.game_projection();
+            self.view.follow(projection, shake)?;
+            (
+                &mut self.view,
+                &self.doc,
+                projection,
+                self.pie.is_some(),
+                shake,
+            )
         } else {
             let tab = self
                 .parked_maps
@@ -162,7 +202,9 @@ impl StudioState {
                     got: origin.to_string(),
                     hint: "Reconnect to the map Studio is sharing.",
                 })?;
-            (&mut tab.view, false, Vec2::ZERO)
+            let projection = tab.doc.game_projection().unwrap_or_default();
+            tab.view.follow(projection, Vec2::ZERO)?;
+            (&mut tab.view, &tab.doc, projection, false, Vec2::ZERO)
         };
         let status = match edit {
             Some(edit) => view.apply(
@@ -174,6 +216,8 @@ impl StudioState {
             None => view.history.status(view.logical)?,
         };
         Ok(engine_mcp::embed::LentView {
+            document,
+            game_projection,
             history: &view.history,
             status,
             logical_center: view.logical,
