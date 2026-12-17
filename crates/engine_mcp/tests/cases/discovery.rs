@@ -424,3 +424,68 @@ fn repair_suggestions_never_grant_permission_or_submit_an_edit() {
     }
     assert_eq!(c.call("history_list", json!({}), true)["revision"], "0");
 }
+
+#[test]
+fn malformed_search_options_cannot_bypass_the_page_budget_or_silently_widen_a_search() {
+    let project = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&project.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = client(project.path(), false, false, false, None);
+    for (name, options) in [
+        ("tool_search", json!({"name":null})),
+        ("docs_search", json!({"query":"","kind":null})),
+        ("tool_search", json!({"query":123})),
+        ("docs_search", json!({"query":"","expected_build":null})),
+        ("tool_search", json!({("bad".repeat(40000)):true})),
+        (
+            "docs_search",
+            json!({"query":"",("bad".repeat(40000)):true}),
+        ),
+    ] {
+        let r = c.rpc("tools/call", json!({"name":name,"arguments":options}));
+        assert!(r.to_string().len() < 65536);
+        assert_eq!(r["result"]["isError"], true);
+        let error = &r["result"]["structuredContent"];
+        assert_eq!(error["code"], "invalid_arguments");
+        assert_eq!(error["mutated"], false);
+        assert!(error.get("matches").is_none());
+    }
+}
+
+#[test]
+fn empty_and_upgrade_only_projects_use_the_same_verified_manual_build() {
+    let mut previous = Value::Null;
+    for (project, needle) in [
+        (tempfile::tempdir().unwrap(), "project_create"),
+        (
+            super::project_upgrade::preview_meadowbrook(),
+            "project_upgrade",
+        ),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+        cmd.args(["--stdio", "--project"]).arg(project.path());
+        let mut c = Client::with_capabilities(cmd, "cold", json!({}));
+        let docs = c.call("docs_search", json!({"query":needle}), true);
+        assert_eq!(docs["hits"][0]["tool"], needle);
+        assert!(docs["build"].is_string());
+        if !previous.is_null() {
+            assert_eq!(docs["build"], previous);
+        }
+        previous = docs["build"].clone();
+        let again = c.call(
+            "docs_search",
+            json!({"query":needle,"expected_build":previous}),
+            true,
+        );
+        assert_eq!(again, docs);
+        let stale = c.call(
+            "docs_search",
+            json!({"query":needle,"expected_build":"not-this-build"}),
+            false,
+        );
+        assert_eq!(stale["code"], "docs.build_mismatch");
+        assert_eq!(stale["mutated"], false);
+        assert!(stale.get("hits").is_none());
+    }
+}

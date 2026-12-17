@@ -344,7 +344,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_stage",
-        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together. Use the manifest to check declared style, provenance, provider, license, SHA-256, image dimensions, visible #RRGGBB palette and pivot against the imported art. Review the bounded contact sheet and frame rectangles before saving.",
+        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together. Declare the style, provenance, provider and license in a manifest. The importer checks the source SHA-256, image dimensions, visible #RRGGBB palette and pivot. Creators verify rights and style. Review the bounded contact sheet and frame rectangles before saving.",
     ),
     (
         "transaction_apply",
@@ -376,11 +376,11 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "docs_search",
-        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue and nextCursor to request more results.",
+        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue. To request more results, pass nextCursor as cursor with the same query and kind.",
     ),
     (
         "tool_search",
-        "Find callable specialist tools by exact name or by a term in their help, operations or options. Follow nextCursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
+        "Find callable specialist tools by exact name or by a term in their help, operations or options. Pass nextCursor as cursor with the same search. Call a returned name directly using tools/call and its inputSchema. Search never grants permissions.",
     ),
     (
         "entity_get",

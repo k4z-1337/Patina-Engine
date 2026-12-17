@@ -217,8 +217,7 @@ impl Host {
                 Ok(draft.inspect())
             }
             "docs_search" => {
-                let Search { query } = arguments(args)?;
-                let query = query.to_lowercase();
+                let query = manual_query(args)?;
                 let hits = cold_tools()
                     .iter()
                     .filter_map(|t| crate::schema::tool_hit(t, &query))
@@ -415,8 +414,7 @@ fn names_no_map(root: &Path) -> bool {
 /// Every call but `project_upgrade` in an upgrade-only workspace.
 fn upgrade_workspace_call(name: &str, args: Value) -> ToolResult {
     if name == "docs_search" {
-        let Search { query } = arguments(args)?;
-        let query = query.to_lowercase();
+        let query = manual_query(args)?;
         let tools = upgrade_tools();
         let names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         let mut hits = tools
@@ -454,6 +452,17 @@ struct Empty {}
 #[serde(deny_unknown_fields)]
 struct Search {
     query: String,
+    expected_build: Option<String>,
+}
+
+fn manual_query(args: Value) -> Result<String, Value> {
+    let a: Search = crate::discovery::search_args(args)?;
+    crate::discovery::check_manual(&a.query, a.expected_build.as_deref())?;
+    Ok(a.query.to_lowercase())
+}
+
+fn manual_schema() -> Value {
+    json!({"type":"object","properties":{"query":{"type":"string","maxLength":256},"expected_build":{"type":"string","maxLength":128}},"required":["query"],"additionalProperties":false})
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -475,14 +484,14 @@ enum Operation {
     Redo,
     Persist,
 }
-fn upgrade_tools() -> Vec<Tool> {
+pub(crate) fn upgrade_tools() -> Vec<Tool> {
     vec![
         crate::upgrade::tool(),
         Tool {
             name: "docs_search",
             description: "Search the tools of this upgrade-only session.",
             access: Access::Read,
-            input: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
+            input: manual_schema(),
         },
     ]
 }
@@ -493,7 +502,7 @@ fn scene_tools(archive: bool) -> Vec<Tool> {
     }
     tools
 }
-fn cold_tools() -> Vec<Tool> {
+pub(crate) fn cold_tools() -> Vec<Tool> {
     let rev = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
     let object = |props: Value, required: &[&str]| json!({"type":"object","properties":props,"required":required,"additionalProperties":false});
     vec![
@@ -525,7 +534,7 @@ fn cold_tools() -> Vec<Tool> {
             name: "docs_search",
             description: "Search cold-start project tools by name or description.",
             access: Access::Read,
-            input: object(json!({"query":{"type":"string"}}), &["query"]),
+            input: manual_schema(),
         },
     ]
 }
