@@ -30,6 +30,13 @@ impl TryFrom<String> for GridProjection {
 }
 
 impl GridProjection {
+    /// Follow a camera target in one coordinate space. Preserve each stationary
+    /// axis exactly. The two products in a lerp can otherwise move a still
+    /// camera by an f32 step at a pixel boundary as frame time changes.
+    pub fn follow_center(from: Vec2, target: Vec2, alpha: f32) -> Vec2 {
+        Vec2::select(from.cmpeq(target), target, from.lerp(target, alpha))
+    }
+
     /// Columns are the projected steps along logical X and Y, independent of tile size.
     #[must_use]
     pub const fn matrix(self) -> Mat2 {
@@ -132,6 +139,26 @@ fn checked_center(center: DVec2) -> Result<Vec2, ViewError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_does_not_nudge_a_stationary_axis() {
+        let start = Vec2::new(96., -96.);
+        for i in 0..=1000_u16 {
+            let alpha = f32::from(i) / 1000.;
+            for target in [start, Vec2::new(96., 80.), Vec2::new(-40., -96.)] {
+                let p = GridProjection::follow_center(start, target, alpha);
+                let moving = start.lerp(target, alpha);
+                for axis in 0..2 {
+                    let expected = if start[axis] == target[axis] {
+                        target[axis]
+                    } else {
+                        moving[axis]
+                    };
+                    assert_eq!(p[axis].to_bits(), expected.to_bits());
+                }
+            }
+        }
+    }
     use GridProjection::{Isometric2to1 as ISO, Orthogonal as FLAT};
 
     #[test]
