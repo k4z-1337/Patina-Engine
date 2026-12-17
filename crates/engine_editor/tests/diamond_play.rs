@@ -71,11 +71,10 @@ fn projected_input_moves_with_the_screen_and_the_camera_follows_the_actor() {
         assert!(moved.dot(axis) > 0. && moved.perp_dot(axis).abs() < 0.001);
         let follow = studio.camera().center_world - initial;
         assert!(follow.dot(axis) > 0. && follow.perp_dot(axis).abs() < 0.001);
-        let chest = DIAMOND.to_view(pos + Vec2::splat(16.)) - Vec2::Y * 12.;
-        assert_eq!(
-            studio.pick_entity_at(DIAMOND.to_logical(chest)),
-            Some(spawn)
-        );
+        let foot = DIAMOND.to_view(pos + Vec2::splat(16.));
+        let pick = |height: f32| studio.pick_entity_at(DIAMOND.to_logical(foot - Vec2::Y * height));
+        assert_eq!(pick(28.), Some(spawn), "opaque torso");
+        assert_eq!(pick(2.), None, "transparent gap between the boots");
         studio.stop_play();
         assert_eq!(source, studio.doc);
     }
@@ -136,9 +135,14 @@ fn keyboard_paint_and_snap_share_the_imported_grid_across_view_changes() {
     studio.active_tool = engine_editor::StudioTool::Brush;
     studio.selected_tile_id = 1;
     studio.snap_to_grid = true;
+    // This lands at logical (75, 281), projected (−103, 89). Only the
+    // projected distance matters for the 8 × 4.5 tile pan threshold.
+    let step = IVec2::new(30, -11);
+    studio.move_cursor_tile(step);
+    assert_eq!(studio.camera_center(), Vec2::ZERO);
     for projection in [DIAMOND, GridProjection::Orthogonal] {
         studio.set_projection(projection).unwrap();
-        studio.move_cursor_tile(IVec2::new(30, -11));
+        studio.move_cursor_tile(step);
         let min = (studio.cursor_tile * 32 + offset).as_vec2();
         let center = min + Vec2::splat(16.);
         assert_eq!(studio.camera_center(), min);
