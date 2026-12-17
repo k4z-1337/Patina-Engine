@@ -157,21 +157,27 @@ fn studios_viewport_shades_only_the_tiles_a_tile_surface_filter_selects() {
     }
 }
 
-/// Three layers share the very same image. Their three rows each paint cells 0, 5, 0.
-/// The third layer even shares the Aseprite layer's *name*. Switching the filter over
-/// MCP must shade only one target, including in Play and with cached surface pages.
+/// Four layers share the very same image. The first three paint cells 0, 5, 0.
+/// The third layer shares the Aseprite layer's *name*. The fourth has a single
+/// cell shifted into view. Switching the filter over MCP must shade only one
+/// target, including in Play and with cached surface pages.
 #[test]
 fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
     use engine_scene::{SceneDocument, TileLayerDoc};
 
     const MAP: &str = "scenes/filter.scene.json";
-    const LAYERS: [&str; 3] = ["Ground", "Decor", "Tilemap 1"];
+    const LAYERS: [&str; 4] = ["Ground", "Decor", "Tilemap 1", "Edge"];
     let project = meadowbrook_copy();
     let root = project.path();
     write_assets(root);
     write_tileset(root);
+    let mut layers = LAYERS.map(|name| TileLayerDoc::new(name, 0.));
+    layers[2].px_offset = [7, 5];
+    // The source cell is outside even the viewport's guard cells. Only the
+    // first 17 px are visible after translating it to x = 18 * 32 - 273.
+    layers[3].px_offset = [-273, 7];
     SceneDocument {
-        tile_layers: LAYERS.map(|name| TileLayerDoc::new(name, 0.)).into(),
+        tile_layers: layers.into(),
         ..SceneDocument::new_template("Shared atlas", 32)
     }
     .save_to_path(&root.join(MAP))
@@ -193,6 +199,10 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
     let mut edits = Vec::new();
     for (y, layer) in (0i32..).zip(LAYERS) {
         edits.push(json!({"op":"layer.tileset.set","layer": layer, "path":"../tiles/props.png"}));
+        if layer == "Edge" {
+            edits.push(json!({"op":"tile.paint","layer":layer,"cell":[18,2],"tile":1}));
+            continue;
+        }
         for (x, tile) in (0i32..).zip([1, 6, 1]) {
             edits.push(json!({"op":"tile.paint","layer":layer,"cell":[x,y],"tile":tile}));
         }
@@ -206,7 +216,7 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
         "engine.visibility":{"visible":true}
     }}));
     // Otherwise Play creates a Preview Explorer at (0, 0), covering the first
-    // painted cell. Put the player in the clear space left of the centred map.
+    // painted cell. Keep the player to the left of the painted map.
     edits.push(json!({"op":"entity.spawn","position":[-64.0,32.0],"prefab":"player.spawn"}));
     apply(Value::Array(edits));
 
@@ -231,17 +241,23 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
         assert_eq!(format!("{:?}", info.backend).to_lowercase(), expected);
     }
 
-    // The 96 x 96 map is centred inside the 320 x 180 game frame.
+    // The camera clamps to the map's left edge and centres the 96 px height
+    // inside the 320 x 180 frame. Check the actual offset rectangles pixel by pixel.
     let cell_at = |i: usize| {
-        let x = (i % W).checked_sub(112)?;
-        let y = (i / W).checked_sub(42)?;
-        (x < 96 && y < 96).then_some((x / 32, y / 32))
+        [(0, 42, 96), (0, 74, 96), (7, 111, 96), (303, 113, 32)]
+            .into_iter()
+            .enumerate()
+            .find_map(|(row, (left, top, width))| {
+                let x = (i % W).checked_sub(left)?;
+                let y = (i / W).checked_sub(top)?;
+                (x < width && y < 32).then_some((x / 32, row))
+            })
     };
     let set = |field: &str, value: Value| {
         json!({"op":"component.set", "entity":"1",
         "component":"engine.tile_surface_filter", "field":field, "value":value})
     };
-    for (row, id) in [(0, 5), (1, 0), (2, -1)] {
+    for (row, id) in [(0, 5), (1, 0), (2, -1), (3, 0)] {
         apply(json!([
             set("target", json!("painted_map")),
             set("layer", json!(LAYERS[row])),

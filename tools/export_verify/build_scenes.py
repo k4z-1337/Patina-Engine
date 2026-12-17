@@ -156,6 +156,9 @@ layers = [
     {"name": "Decor", "elevation": 0.0, "chunks": {}},
     {"name": "Collision", "elevation": 0.0, "kind": "int_grid", "chunks": {}},
 ]
+if kind == "tilefilter":
+    # An imported layer can be offset from the map grid, including in Studio's game view.
+    layers[1]["px_offset"] = [7, 5]
 doc = {"schema_version": 2, "name": kind.title(), "tile_size": 32, "next_entity_id": 1,
        "tile_layers": layers, "entities": {}}
 with open(os.path.join(root, "scene.scene.json"), "w") as f:

@@ -32,7 +32,8 @@ PATINA_HEADED_GPU=1 xvfb-run -a node tools/export_verify/starter.mjs "$W" webgpu
 - `tilefilter` / `tilefilter.mjs`: testdata's Aseprite tilemap twice, plain and with the ink
   material and a tile surface filter selecting tile 3 on the same entity. Only that tile of the
   dyed copy differs from the plain one, by exactly the dye. A second material targets the
-  painted Decor layer. Every pixel of its blue tile (painted value 2, image cell 1) takes
+  painted Decor layer, offset seven pixels right and five down. Every pixel of its blue tile
+  (painted value 2, image cell 1) takes
   the dye. Decor's red tile and the same blue tile on Ground keep their original colours.
   Both tests run in the same scene on WebGPU and WebGL2.
 - `wall` / `wall.mjs`: a destructible brick wall on a rock slab exports with the destruction

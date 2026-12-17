@@ -63,14 +63,16 @@ try {
             why = `tile 3 changed in ${changed[2]} pixels`;
             return false;
         }
-        // At camera (96,128), cells (0..2,5) start at (64,122). Check every pixel.
+        // At camera (96,128), Ground starts at (64,122). Decor adds its (7,5) offset.
         // Ground blue, Decor blue (painted 2 = image cell 1), Decor red.
         const blue = [40, 60, 200];
         const expected = [blue, blue.map((v, k) => v * DYE[k]), [200, 40, 40]];
         const painted = [0, 0, 0];
         for (let cell = 0; cell < expected.length; cell++) {
-            for (let y = 122; y < 154; y++) {
-                for (let x = 64 + cell * 32; x < 96 + cell * 32; x++) {
+            const left = 64 + cell * 32 + (cell === 0 ? 0 : 7);
+            const top = cell === 0 ? 122 : 127;
+            for (let y = top; y < top + 32; y++) {
+                for (let x = left; x < left + 32; x++) {
                     const i = (y * 320 + x) * 4;
                     if (!expected[cell].every((v, k) => Math.abs(p[i + k] - v) <= 2)) {
                         why = `painted cell ${cell} at (${x},${y}) is ${p.slice(i, i + 3)}, expected ${expected[cell]}`;

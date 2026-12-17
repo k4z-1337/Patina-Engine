@@ -2185,12 +2185,24 @@ impl WgpuViewportRenderer {
                     && !filter.layer.trim().is_empty()
                     && filter.layer == layer.name
             });
+            // Translate the viewport back into the layer's grid. Round outward on both
+            // sides so sub-tile offsets still draw the cells crossing the view's edges.
+            let offset = IVec2::from(layer.px_offset).as_i64vec2();
+            let step = glam::I64Vec2::splat(i64::from(grid));
+            let first = (IVec2::new(min_tx, min_ty).as_i64vec2() + (-offset).div_euclid(step))
+                .max(IVec2::MIN.as_i64vec2());
+            let last = (IVec2::new(max_tx, max_ty).as_i64vec2() - offset.div_euclid(step))
+                .min(IVec2::MAX.as_i64vec2());
+
             // Tiles repeated in this layer share the same shaded image cell. Resolve the
             // material and its page once per distinct selected cell this frame.
             let mut pages = HashMap::new();
-            for ty in min_ty..=max_ty {
-                for tx in min_tx..=max_tx {
-                    let Some(id) = layer.get_atlas_tile(IVec2::new(tx, ty)) else {
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
+                    // Both axes are intersected with the i32 domain above. Even
+                    // i32::MIN * u32::MAX + i32::MIN fits in i64 before projection.
+                    let cell = glam::I64Vec2::new(tx, ty);
+                    let Some(id) = layer.get_atlas_tile(cell.as_ivec2()) else {
                         continue;
                     };
                     let Some(uv) = AtlasUv::tileset_cell(id, grid, width, height) else {
@@ -2216,7 +2228,7 @@ impl WgpuViewportRenderer {
                     } else {
                         None
                     };
-                    let (bmin, bsize, mode) = tile_box(tx, ty);
+                    let (bmin, bsize, mode) = tile_box_at((cell * step + offset).as_vec2());
                     renderer.push_uv_shaped_with_atlas(
                         Some(shaded.unwrap_or(&key)),
                         bmin,
