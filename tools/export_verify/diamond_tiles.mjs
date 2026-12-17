@@ -13,7 +13,9 @@ assert.equal(scene.properties.game_projection, 'isometric_2_to_1');
 assert.equal(scene.tile_size, 32);
 const layer = name => scene.tile_layers.find(l => l.name === name);
 assert.deepEqual(layer('Decor').px_offset, [7, 5]);
-for (const name of ['Ground', 'Decor']) assert.equal(layer(name).tileset_rel_path, 'art/tiles.png');
+assert.deepEqual(layer('Pebbles').px_offset, [3, -1]);
+assert.equal(layer('Pebbles').int_grid_size, 16);
+for (const name of ['Ground', 'Decor', 'Pebbles']) assert.equal(layer(name).tileset_rel_path, 'art/tiles.png');
 const components = Object.values(scene.entities).map(e => e.components);
 const filter = 'engine.tile_surface_filter';
 const entity = components.find(c => c[filter]?.target === 'entity');
@@ -52,7 +54,7 @@ async function reference(path, width) {
 function samples(tiles, aseprite) {
     const dye = [0.1, 0.6, 0.7];
     const points = [];
-    const counts = {ground: 0, decor: 0, neighbor: 0, surround: 0,
+    const counts = {ground: 0, decor: 0, neighbor: 0, surround: 0, pebbles: 0,
         plain: [0, 0, 0, 0], dyed: [0, 0, 0, 0], rotated: [0, 0, 0, 0]};
     // A flat or symmetric reference would miss transposed or mirrored UVs.
     for (const column of [0, 32]) {
@@ -88,6 +90,13 @@ function samples(tiles, aseprite) {
             add(x, y, tiles, (v * 64 + u + (blue ? 32 : 0)) * 4, decor && blue, label);
             counts[label]++;
         }
+        // Cell (12,10) on a separate 16px grid, offset (3,-1), uses
+        // tile 7, image column 2 of row 1. Its projected top is (194,120.5).
+        if (mx >= 195 && mx < 211 && my >= 159 && my < 175) {
+            const u = 32 + Math.floor(mx - 195), v = 16 + Math.floor(my - 159);
+            add(x, y, tiles, (v * 64 + u) * 4, false, 'Pebbles');
+            counts.pebbles++;
+        }
         // Two 2x2 maps of 16px cells. Undo R(90 degrees)*S(2,1) on the third.
         map(x, y, 'plain', mx - 122, my - 60);
         map(x, y, 'dyed', mx - 186, my - 60);
@@ -95,6 +104,7 @@ function samples(tiles, aseprite) {
     }
     assert.deepEqual([counts.ground, counts.decor, counts.neighbor], [256, 256, 256]);
     for (const name of ['plain', 'dyed']) assert.deepEqual(counts[name], [64, 64, 64, 64]);
+    assert.equal(counts.pebbles, 64);
     assert.deepEqual(counts.rotated, [128, 128, 128, 128]);
     return {points, counts};
 }
