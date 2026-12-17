@@ -45,10 +45,10 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         script: Option<ScriptCheck>,
     },
-    Save,
-    Close,
-    Reopen,
-    Restart,
+    Save {},
+    Close {},
+    Reopen {},
+    Restart {},
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,24 +144,24 @@ impl Journey {
                 u64::try_from(i).expect("bounded actions")
             );
             let op = match action {
-                Step::Save => "save",
-                Step::Close => "close",
-                Step::Reopen => "reopen",
+                Step::Save {} => "save",
+                Step::Close {} => "close",
+                Step::Reopen {} => "reopen",
                 Step::Advance { .. } => "advance",
                 Step::Check { .. } => "check",
-                Step::Restart => "restart",
+                Step::Restart {} => "restart",
             };
             if let Some(next) = required
                 && next != op
             {
                 return Err(invalid(&path, next, json!(op)));
             }
-            if required.is_none() && matches!(action, Step::Close | Step::Reopen) {
+            if required.is_none() && matches!(action, Step::Close {} | Step::Reopen {}) {
                 return Err(invalid(&path, "save, close, reopen in order", json!(op)));
             }
             required = match action {
-                Step::Save => Some("close"),
-                Step::Close => Some("reopen"),
+                Step::Save {} => Some("close"),
+                Step::Close {} => Some("reopen"),
                 _ => None,
             };
             match action {
@@ -377,6 +377,59 @@ pub fn first_divergence(a: &[Sample], b: &[Sample]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_width_journey_and_prefix_golden() {
+        let wire = json!({"seed":"0","steps":[
+            {"op":"check","name":"start","cell":[0,0]},
+            {"op":"advance","ticks":1,"movement":[-0.5,1.0],"interact":true},
+            {"op":"save"},{"op":"close"},{"op":"reopen"},
+            {"op":"check","name":"end","script":{"entity":"18446744073709551615","field":"finished","value":true}},
+            {"op":"restart"}
+        ]});
+        let schedule: Journey = serde_json::from_value(wire.clone()).unwrap();
+        schedule.validate().unwrap();
+        assert_eq!(serde_json::to_value(&schedule).unwrap(), wire);
+        assert_eq!(
+            schedule.input_digest().unwrap(),
+            "d4c1c31d243172eb29640c2499553bc45e87535aef763ea55a9158e75bdb7e52"
+        );
+        let previous = Sample::new(None, 0, 0, "00".repeat(32));
+        let sample = Sample::new(Some(&previous), 1u64 << 32, u64::MAX, "ff".repeat(32));
+        assert_eq!(
+            sample.prefix_digest,
+            "1bb2e4bff9df0793591bbc40c59534a0b6f2bc226330ff928fcd5a8dc1968ec7"
+        );
+        let value = serde_json::to_value(&sample).unwrap();
+        assert_eq!(value["tick"], "4294967296");
+        assert_eq!(value["script_tick"], "18446744073709551615");
+    }
+
+    #[test]
+    fn unsupported_fields_and_out_of_range_values_are_not_discarded() {
+        for op in ["save", "close", "reopen", "restart"] {
+            assert!(serde_json::from_value::<Step>(json!({"op":op,"ticks":2})).is_err());
+        }
+        for step in [
+            json!({"op":"advance","ticks":601}),
+            json!({"op":"advance","ticks":1,"movement":[0,2]}),
+            json!({"op":"check","name":"unchecked"}),
+            json!({"op":"check","name":"again","script":{"entity":"01","field":"key","value":true}}),
+        ] {
+            let schedule: Journey = serde_json::from_value(json!({"seed":"0","steps":[
+                {"op":"check","name":"start","cell":[0,0]},step
+            ]}))
+            .unwrap();
+            assert_eq!(schedule.validate().unwrap_err()["mutated"], false);
+        }
+        let mut schedule: Journey = serde_json::from_value(json!({"seed":"0",
+            "steps":[{"op":"check","name":"start","cell":[0,0]}],"captures":["start"]}))
+        .unwrap();
+        schedule.crop = Some([u32::MAX, 0, 1, 1]);
+        assert_eq!(schedule.validate().unwrap_err()["path"], "journey.crop");
+        schedule.crop = Some([0, 0, 640, 360]);
+        schedule.validate().unwrap();
+    }
 
     #[test]
     fn static_colliders_and_patrols_are_restorable_but_sensor_pairs_are_not() {
