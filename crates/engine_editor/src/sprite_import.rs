@@ -232,10 +232,7 @@ impl SpriteImportWizard {
         });
         if !paths.is_empty() {
             self.source_panel.position = drop_world
-                .unwrap_or_else(|| {
-                    (studio.cursor_tile.as_vec2() + glam::Vec2::splat(0.5))
-                        * studio.doc.tile_size as f32
-                })
+                .unwrap_or_else(|| studio.cursor_cell_center())
                 .to_array();
             let legacy = paths.iter().any(|p| {
                 p.extension()

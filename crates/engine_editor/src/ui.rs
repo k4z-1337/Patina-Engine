@@ -952,6 +952,9 @@ fn draw_title_menu_bar(
                             studio.execute_command_action(CommandAction::ResetCameraView);
                             ui.close();
                         }
+                        ui.separator();
+                        draw_game_projection_menu(ui, studio);
+                        ui.separator();
                         draw_projection_menu(ui, studio);
                         ui.separator();
                         if ui.button("Edit Ground Layer  (Alt+1)").clicked() {
@@ -3834,12 +3837,9 @@ fn draw_central_workspace(
             let pointer_at_cursor =
                 hovered.is_some_and(|world| studio.world_to_tile(world) == studio.cursor_tile);
             ui_state.hovered_world_pos = if map_has_focus || response.has_focus() {
-                hovered.filter(|_| pointer_at_cursor).or_else(|| {
-                    Some(
-                        studio.paint_grid_origin()
-                            + (studio.cursor_tile.as_vec2() + Vec2::splat(0.5)) * ts,
-                    )
-                })
+                hovered
+                    .filter(|_| pointer_at_cursor)
+                    .or_else(|| Some(studio.cursor_cell_center()))
             } else {
                 hovered
             };
@@ -3912,6 +3912,45 @@ fn icon_for_tool(tool: StudioTool) -> StudioIcon {
     }
 }
 
+/// The saved game and the temporary editor view offer the same reflected choices.
+fn projection_options() -> impl Iterator<Item = (&'static str, GridProjection, &'static str)> {
+    let variants = match engine_scene::metadata::GAME_PROJECTION.kind {
+        FieldKind::Enum(variants) => variants,
+        _ => &[],
+    };
+    variants.iter().filter_map(|&value| {
+        let projection = GridProjection::try_from(value.to_owned()).ok()?;
+        let label = match projection {
+            GridProjection::Orthogonal => "Top down",
+            GridProjection::Isometric2to1 => "Diamond isometric",
+        };
+        Some((value, projection, label))
+    })
+}
+
+fn draw_game_projection_menu(ui: &mut Ui, studio: &mut StudioState) {
+    let field = engine_scene::metadata::GAME_PROJECTION;
+    ui.strong(field.label).on_hover_text(field.tooltip);
+    ui.add_enabled_ui(studio.pie.is_none(), |ui| {
+        for (value, projection, label) in projection_options() {
+            let active = studio.game_projection() == projection;
+            if ui
+                .selectable_label(active, format!("Game · {label}"))
+                .on_hover_text(field.tooltip)
+                .clicked()
+            {
+                if !active {
+                    studio.last_error_banner = studio
+                        .set_scene_property(field.name, Some(json!(value)))
+                        .err()
+                        .map(|error| error.to_string());
+                }
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Shared by Map, the compact toolbar's More menu and the wide projection picker.
 fn draw_projection_menu(ui: &mut Ui, studio: &mut StudioState) {
     use engine_scene::viewport::ViewportOp;
@@ -3924,13 +3963,12 @@ fn draw_projection_menu(ui: &mut Ui, studio: &mut StudioState) {
         }
     };
     let mut choice = None;
-    for (label, projection) in [
-        ("Top down", GridProjection::Orthogonal),
-        ("Diamond isometric", GridProjection::Isometric2to1),
-    ] {
+    ui.strong("Editor view only  (I)")
+        .on_hover_text("Switch this tab's view independently of the saved game projection.");
+    for (_, projection, label) in projection_options() {
         if ui
             .selectable_label(status.projection == projection, label)
-            .on_hover_text("Press I in Edit mode to switch projection")
+            .on_hover_text("Press I in Edit mode to change this tab's view. The game projection stays the same.")
             .clicked()
         {
             choice = Some(ViewportOp::SetProjection { projection });
@@ -4437,13 +4475,29 @@ fn handle_viewport_authoring_pointer(
         }
         StudioTool::Move => {
             if response.drag_started_by(egui::PointerButton::Primary) {
-                if let Some(hit) = studio.pick_entity_at(world_pos) {
+                // Egui reports a drag only after crossing the movement threshold.
+                // Use the initial press so even a fast drag of a tall sprite keeps
+                // the grabbed point under the cursor.
+                let press = if studio.camera().projection == GridProjection::Isometric2to1 {
+                    let delta = ctx.input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .zip(i.pointer.interact_pos())
+                            .map_or(egui::Vec2::ZERO, |(start, now)| now - start)
+                    });
+                    let movement = Vec2::new(delta.x, delta.y) * ctx.pixels_per_point()
+                        / studio.camera().effective_px_scale();
+                    world_pos - studio.camera().projection.to_logical(movement)
+                } else {
+                    world_pos
+                };
+                if let Some(hit) = studio.pick_entity_at(press) {
                     if !studio.selected_entities().contains(&hit) {
                         studio.select_entity(Some(hit), false);
                     }
                     ui_state.drag_offset = studio
                         .resolve_effective_components(hit)
-                        .map(|components| world_pos - extract_xy(&components))
+                        .map(|components| press - extract_xy(&components))
                         .unwrap_or_default();
                     ui_state.dragging_entity = Some(hit);
                 } else if let Some(sel) = studio.selected_entity {

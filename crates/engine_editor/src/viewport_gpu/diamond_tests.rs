@@ -28,19 +28,8 @@ fn quadrant(x: i32, y: i32) -> [u8; 4] {
     }
 }
 
-#[test]
-fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
-    let Some((_guard, gpu)) = test_gpu() else {
-        return;
-    };
-    let mut renderer =
-        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
-    let dir = tempfile::tempdir().unwrap();
-    let mut png = png::Encoder::new(
-        std::fs::File::create(dir.path().join("checker.png")).unwrap(),
-        32,
-        32,
-    );
+fn write_checker(path: PathBuf) {
+    let mut png = png::Encoder::new(std::fs::File::create(path).unwrap(), 32, 32);
     png.set_color(png::ColorType::Rgba);
     png.set_depth(png::BitDepth::Eight);
     let mut writer = png.write_header().unwrap();
@@ -49,6 +38,17 @@ fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
         .collect();
     writer.write_image_data(&pixels).unwrap();
     writer.finish().unwrap();
+}
+
+#[test]
+fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let dir = tempfile::tempdir().unwrap();
+    write_checker(dir.path().join("checker.png"));
 
     let mut studio = scene();
     studio.delete_selected_entity().unwrap();
@@ -140,4 +140,93 @@ fn picking_and_pixels_agree_on_projected_feet_and_explicit_layers() {
     studio.start_play().unwrap();
     assert!(above == shot(&gpu, &mut renderer, &studio));
     assert_eq!(studio.pick_entity_at(chest), Some(player));
+}
+
+#[test]
+fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let dir = tempfile::tempdir().unwrap();
+    write_checker(dir.path().join("checker.png"));
+    let recipe = json!({
+        "version":1,"id":"flags","name":"Flags",
+        "sources":[{"id":"flag","path":"checker.png"}],
+        "layout":{"kind":"images"},
+        "clips":[{"id":"default","name":"Wave","frames":[
+            {"frame":"flag","pivot":[8,24]},
+            {"frame":"flag","pivot":[24,8]}
+        ]}]
+    });
+    std::fs::write(dir.path().join("flags.sprite.json"), recipe.to_string()).unwrap();
+    let mut studio = scene();
+    studio.delete_selected_entity().unwrap();
+    studio.files.project_root = Some(dir.path().into());
+    studio.scene_path = dir.path().join("map.scene.json");
+    let pos = Vec2::new(-240., 96.);
+    let sprite = engine_scene::sprite_source::SpriteSource {
+        source: "flags.sprite.json".into(),
+        ..Default::default()
+    };
+    let actor = studio.doc.next_placement_id().unwrap();
+    engine_sprite::project::place_sprite(dir.path(), pos.to_array(), sprite)
+        .unwrap()
+        .execute(
+            &mut studio.undo,
+            &mut studio.doc,
+            &studio.registry,
+            &studio.prefabs,
+            None,
+        )
+        .unwrap();
+    studio
+        .set_entity_property(actor, "engine.transform", "rotation_deg", json!(90.), None)
+        .unwrap();
+    studio
+        .set_entity_property(actor, "engine.transform", "scale_xy", json!([2., 1.]), None)
+        .unwrap();
+    let mut check = |studio: &StudioState, pivot: IVec2| {
+        let center = ISO.to_view(pos);
+        assert_eq!(game_frame_center(studio), center);
+        let pixels = shot(&gpu, &mut renderer, studio);
+        // Rotation takes (2 * (u - px), v - py) to (py - v, 2 * (u - px)).
+        for (i, pixel) in pixels.chunks_exact(4).enumerate() {
+            let i = i32::try_from(i).unwrap();
+            let (x, y) = (i % 320 - 160, i / 320 - 90);
+            let (u, v) = (pivot.x + y.div_euclid(2), pivot.y - 1 - x);
+            if (0..32).contains(&u) && (0..32).contains(&v) {
+                assert_eq!(pixel, quadrant(u, v), "{pivot:?} at ({x},{y})");
+            } else {
+                assert_eq!(pixel, &pixels[..4], "{pivot:?} spill at ({x},{y})");
+            }
+        }
+        for (probe, expected) in [
+            (Vec2::new(20., 32.), pivot.x == 8),
+            (Vec2::new(-20., -32.), pivot.x == 24),
+        ] {
+            assert_eq!(
+                studio.pick_entity_at(ISO.to_logical(center + probe)),
+                expected.then_some(actor)
+            );
+        }
+    };
+    check(&studio, IVec2::new(8, 24));
+    studio.start_play().unwrap();
+    check(&studio, IVec2::new(8, 24));
+    for _ in 0..3 {
+        studio.step_play(0.05, Vec2::ZERO);
+    }
+    check(&studio, IVec2::new(24, 8));
+    studio.step_play(0.05, Vec2::X);
+    let play = studio.pie.as_ref().unwrap();
+    let moved = play
+        .session
+        .world()
+        .get::<&Transform>(play.player_entity)
+        .unwrap()
+        .xy();
+    let delta = ISO.to_view(moved - pos);
+    assert!(delta.x > 0. && delta.y.abs() < 0.001, "{delta:?}");
 }

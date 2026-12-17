@@ -2463,7 +2463,7 @@ impl WgpuViewportRenderer {
                 // At i32::MAX even a whole tile disappears if its world
                 // position is rounded to f32 before subtracting the camera.
                 // Match the flat view's three guard cells in wider arithmetic.
-                let center = active_cam_center.as_dvec2();
+                let center = active_cam_center.as_dvec2() - studio.paint_grid_origin().as_dvec2();
                 let tile = f64::from(ts);
                 let half = vp_size.as_dvec2() * 0.5 / f64::from(zoom);
                 let pad = glam::DVec2::splat(3.);
@@ -3532,16 +3532,18 @@ impl WgpuViewportRenderer {
                     let uv = atlas_uvs::palette_tile(studio.selected_tile_id);
                     for dy in 0..span {
                         for dx in 0..span {
-                            let (cmin, csize, mode) =
-                                tile_box(tc.x + dx - span_half, tc.y + dy - span_half);
+                            let Some(cell) =
+                                tc.checked_add(IVec2::new(dx - span_half, dy - span_half))
+                            else {
+                                continue;
+                            };
+                            let (cmin, csize, mode) = tile_box(cell.x, cell.y);
                             self.push_uv_shaped(cmin, csize, uv, [1.0, 1.0, 1.0, 0.78], mode);
                         }
                     }
                     if !is_iso {
-                        let omin = Vec2::new(
-                            (tc.x - span_half) as f32 * ts,
-                            (tc.y - span_half) as f32 * ts,
-                        );
+                        let min = tc.as_i64vec2() - glam::I64Vec2::splat(i64::from(span_half));
+                        let omin = studio.paint_grid_origin() + min.as_vec2() * ts;
                         let osize = Vec2::splat(span as f32 * ts);
                         self.push_outline_rect(
                             omin,

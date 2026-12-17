@@ -595,11 +595,7 @@ pub fn draw_files_panel_contents(
         });
 
     if let Some(prefab_id) = pending_place_prefab {
-        let ts = studio.doc.tile_size.max(1) as f32;
-        let pos = glam::Vec2::new(
-            studio.cursor_tile.x as f32 * ts + ts * 0.5,
-            studio.cursor_tile.y as f32 * ts + ts * 0.5,
-        );
+        let pos = studio.cursor_cell_center();
         let _ = studio.place_prefab_at(&prefab_id, pos);
         studio.scripts.surface = WorkspaceSurface::Map;
     }

@@ -49,6 +49,35 @@ fn shortcut_and_map_menu_share_view_history_and_preserve_scene_undo() {
 }
 
 #[test]
+fn map_game_projection_is_one_scene_edit_and_i_only_changes_the_view() {
+    let mut studio = StudioState::new_with_sample();
+    let initial = studio.doc.clone();
+    let mut window = Window::new(
+        |ui, ctx, studio, state| {
+            handle_global_shortcuts(ctx, studio, state, false);
+            draw_title_menu_bar(ui, studio, state);
+        },
+        vec2(1600., 900.),
+    );
+    window.wait(&mut studio, 2);
+    window.click(&mut studio, "Map");
+    window.click(&mut studio, "Game · Diamond isometric");
+    assert_eq!(studio.game_projection(), GridProjection::Isometric2to1);
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
+    assert_eq!(studio.view_revision(), 0);
+    let authored = studio.doc.clone();
+    window.key(&mut studio, Key::I, Modifiers::NONE);
+    assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    assert_eq!(studio.doc, authored);
+    studio.undo().unwrap();
+    assert_eq!(studio.doc, initial);
+    studio.redo().unwrap();
+    assert_eq!(studio.doc, authored);
+    assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    assert_eq!(studio.view_revision(), 1);
+}
+
+#[test]
 fn compact_toolbar_surfaces_refusal_then_applies_explicit_target() {
     let mut studio = StudioState::new_with_sample();
     let mut window = Window::new(
