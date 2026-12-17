@@ -34,6 +34,54 @@ Start the local Patina MCP host on your project. A writer can use the following 
 
 In Rust, native authoring tools can enable `engine_sprite/import-authoring` and use `engine_sprite::project::SpriteDocument`. Both Studio and MCP use this API. The playable engine uses `aseprite-native` or `sprite-import` and the scene source descriptor. [PNG recipe schema](../crates/engine_sprite_import/src/recipe.schema.json) · [Upstream Aseprite fixture provenance](../testdata/aseprite/README.md)
 
+## Check a sprite against an art brief
+
+On this branch you can supply an optional `manifest` to `sprite_import_stage`,
+`sprite_import_edit` and `sprite_reimport`. Request `sprite_import_schema`
+with `{"format":"manifest"}` to discover the fields. Keep the brief with
+your source artwork and pass it again when checking edits. It stays outside
+the saved sprite definition.
+
+For example, copy `testdata/aseprite/basic-16x16.png` and its licence from
+the SDK into a new project as source art. Send this to `sprite_import_stage`.
+
+```json
+{
+  "name":"token",
+  "paths":["basic-16x16.png"],
+  "manifest":{
+    "style":"Three-color 16 px pixel art",
+    "images":[{
+      "name":"basic-16x16.png",
+      "provider":"Alpine Alpaca Games",
+      "provenance":"Asset-Hoard/ah-asefile 43b15fa3f535f012c9316c879b54e522f768a7d2 tests/data/basic-16x16.png",
+      "license":"MIT",
+      "sha256":"61ce34f37041e860fd3152a54a8548b2f59f92fba55d4c21625455d871235735",
+      "size":[16,16]
+    }],
+    "palette":["#00396D","#134C4C","#EA323C"],
+    "pivot":[8,16]
+  }
+}
+```
+
+Inspect `art_review.contact_sheet` and the PNG in the second content block.
+Check the frame order, silhouette and pivot against the brief. The importer
+verifies source identity, dimensions, visible palette and pivots including
+trimmed frames. The provider, provenance, licence and style are declarations
+for review. A person still checks the rights and art direction.
+
+Use the staged `source` and `definition` in `sprite_import_edit`. Supply the
+same manifest, the current revision and `preview.source_digest` as
+`expected_source_digest`. Preview the replacement before applying it. Persist
+through `sprite_import_history`. If a source changes, inspect the actual art
+and correct the declaration before retrying. A failed review preserves the
+draft and its history.
+
+Limits are 16 images, 256 distinct RGB swatches and 32 KiB of manifest JSON.
+A sheet fits 32 frames, 1,024 pixels per side and 262,144 pixels total.
+Review smaller groups if the frame sheet would exceed these bounds.
+
 ## Place art and publish a playable scene
 
 Drop a sprite on the map, choose its sheet and clip, and click **Save and place sprite on canvas**. The position fields show world coordinates at the drop. Studio selects the new entity. Scene Undo and Redo remove and restore that placement with its original ID. Import Undo and Redo control the asset settings separately. Play mode animates the selected clips. The viewport reloads changed project sources and keeps the last good pixels if a replacement cannot be decoded.

@@ -117,6 +117,8 @@ Studio can be the host instead. Start it with `--share`, or choose Share Map wit
 
 [Play Meadowbrook and repair a blocked path](docs/authoring-checks.md) with `playtest_bot_run` and matching Studio and MCP executables. Check a saved scene at named ticks, compare a strip of up to four game images with the sampled state, save and reopen supported starter worlds, and replay the same inputs after Undo. `scene_validate` can check the peak CPU cost of a Studio Play step. These checks are available from source and are outside the current public download.
 
+[Check sprite art before saving](docs/sprite-import.md#check-a-sprite-against-an-art-brief) on this branch. Declare the source, licence, style, palette and pivot. Inspect the returned contact sheet and diagnose changed bytes or off-palette pixels. People still review rights and style.
+
 A reader attached to Studio can call [`game_frame`](docs/adr/0012-local-scene-command-transport.md#capture-studios-game-frame) with `{}` for a 640 × 360 PNG of the shared map through its game camera, including unsaved edits. The reply names the revision, backend and adapter. On this branch, add `state:true` for the camera, actors and diagnostics from the same frame. Use `crop:[x,y,width,height]` to inspect a region. Standalone MCP returns `game_frame_unavailable`.
 
 The [Studio sharing test](crates/engine_mcp/tests/cases/studio_session.rs) (Scenario A) runs a real MCP agent against a headless Studio session. It has passed in Linux and Windows CI. On macOS, the session attachment test and the MCP stdio suite that includes Scenario A have passed in CI. Manual checks on Windows and macOS remain open.

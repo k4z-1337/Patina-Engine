@@ -10,6 +10,9 @@ All notable changes to the engine repository are documented in this file.
 - The [authoring guide](docs/authoring-checks.md) covers staged `transaction_apply.review`, reachability, CPU budgets, `game_frame` crops and deterministic `playtest_bot_run` journeys. Use matching MCP and Studio binaries for isolated Play.
 - Embedded hosts can implement `Lender::observe_game_frame` for cropped or paired readback. Existing image-only hosts still serve the empty request.
 
+- Optional sprite import manifests check source identity, size, visible colors and pivot before the edit commits. Inspect the PNG contact sheet with the matching frame rectangles.
+- MCP refusals include repair and mutation information. Read `scene_validate.diagnostics` for repair suggestions alongside the existing problem list. Check `omitted_diagnostics` for truncated results.
+
 ### Playable diamond maps
 
 - Choose the saved game projection in Studio or `scene.property.set`. The [Firefly Crossing guide](docs/isometric.md) covers movement, collision, export, projected picks and combinations that require top-down play.
