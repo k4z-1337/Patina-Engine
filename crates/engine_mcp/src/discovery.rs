@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 mod diagnostic;
 mod docs;
-pub(crate) use diagnostic::tool_error;
+pub(crate) use diagnostic::{alternatives, tool_error};
 pub(crate) use docs::docs;
 
 const WORKFLOW: [&str; 10] = [

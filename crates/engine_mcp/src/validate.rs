@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 mod budget;
+mod diagnostics;
 mod journey;
 mod routes;
 
@@ -102,9 +103,17 @@ fn with_checks(problems: &[ValidationProblem], revision: u64, checks: &[Value]) 
     // Two independently allocated, non-zero-sized slices fit in u64 even at
     // the allocation limit on a 64-bit host. A request adds only bounded checks.
     let total = count(problems.len()) + count(checks.len());
+    let rows = checks
+        .iter()
+        .cloned()
+        .chain(problems.iter().map(problem_json))
+        .take(MAX_REPORTED_PROBLEMS)
+        .collect::<Vec<_>>();
+    let diagnostics = diagnostics::collect(&rows, revision);
+    // Diagnostics are a prefix of rows, which is a prefix of all findings.
+    let omitted = total - count(diagnostics.len());
     json!({
-        "problems": checks.iter().cloned().chain(problems.iter().map(problem_json))
-            .take(MAX_REPORTED_PROBLEMS).collect::<Vec<_>>(),
+        "problems":rows,"diagnostics":diagnostics,"omitted_diagnostics":omitted,"mutated":false,
         "total": total,
         "errors": severity_count(engine_scene::preview::ProblemSeverity::Error)+count(checks.len()),
         "warnings": severity_count(engine_scene::preview::ProblemSeverity::Warning),
@@ -223,6 +232,5 @@ pub(crate) fn inspect(
     if let Some(routes) = routes {
         out["routes"] = routes;
     }
-    out["mutated"] = json!(false);
     Ok(out)
 }
