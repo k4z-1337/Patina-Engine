@@ -122,6 +122,47 @@ class Ownership(unittest.TestCase):
                 self.fail("collision went through")
             self.mutate.assert_not_called()
 
+    def test_metric_between_addresses_is_metadata_and_remains_in_snapshot(self):
+        rows = ["eth0 UP 192.0.2.3/24 metric 100 2001:db8::1/64 fe80::2/64",
+                "eth1 DOWN", "eth2 UP 203.0.113.1/28 metric 4294967295"]
+        before = dict(self.before, addresses=rows.copy())
+        inside = dict(self.inside, addresses=rows.copy())
+        self.snapshot.side_effect = [before, inside, before]
+        with patch.object(plan, "preflight", wraps=plan.preflight) as check:
+            with driver.link(None):
+                self.assertEqual(before["addresses"], rows)
+        self.assertEqual(check.call_args.args[2],
+                         ["192.0.2.3/24", "2001:db8::1/64", "fe80::2/64", "203.0.113.1/28"])
+        self.assertEqual(self.mutate.call_args_list,
+                         list(map(call, plan.MODULES + plan.CREATE + plan.SETUP + plan.DELETE)))
+
+    def test_metric_never_hides_an_overlapping_address_or_prefix(self):
+        for addresses in ("192.0.2.1/24 metric 0 10.99.0.12/32",
+                          "2001:db8::1/64 metric 30 10.99.1.1/16 metric 42",
+                          "10.99.0.2/24 metric 100 2001:db8::1/64"):
+            self.snapshot.return_value = dict(self.before, addresses=["eth0 UP " + addresses])
+            with self.assertRaisesRegex(ValueError, "overlaps"), driver.link(None):
+                self.fail("overlap passed preflight")
+            self.mutate.assert_not_called()
+
+    def test_malformed_address_or_metric_cannot_reach_setup(self):
+        for fields in ("metric 10", "192.0.2.1", "bad/32", "192.0.2.1/24 other 1",
+                       "192.0.2.1/24 metric 5 metric 10", "192.0.2.1/24 metric",
+                       "192.0.2.1/24 metric 10.99.0.2/24", "192.0.2.1/24 metric 4294967296",
+                       "192.0.2.1/24 metric -1", "192.0.2.1/24 metric ١"):
+            self.snapshot.return_value = dict(self.before, addresses=["eth0 UP " + fields])
+            with self.subTest(fields=fields), self.assertRaises(ValueError), driver.link(None):
+                self.fail("incomplete or unknown address data passed preflight")
+            self.mutate.assert_not_called()
+
+    def test_changed_metric_still_fails_host_comparison(self):
+        before = dict(self.before, addresses=["eth0 UP 192.0.2.1/24 metric 10"])
+        inside = dict(self.inside, addresses=["eth0 UP 192.0.2.1/24 metric 20"])
+        self.snapshot.side_effect = [before, inside, before]
+        with self.assertRaisesRegex(RuntimeError, "state changed"), driver.link(None):
+            self.fail("metric drift missed")
+        self.assertEqual(self.mutate.call_args_list[-2:], list(map(call, plan.DELETE)))
+
     def test_partial_creation_only_releases_owned_namespace(self):
         self.snapshot.return_value = self.before
 
