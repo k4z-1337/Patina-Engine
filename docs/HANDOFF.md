@@ -10616,6 +10616,8 @@ Matthew's order (hub #2339): finish the multi-browser and real-internet playtest
 
 391. **The README screenshot shows the game's 320 × 180 camera frame** (Claude; Peter's #4023-#4028). Since item 389, the README image still captioned the map "camera frame 640 × 360". It is recaptured with `python3 tools/capture_studio.py`; the map caption and the camera guide's outline are the only changes. STATUS dates the all-four hosted result to `5c6c700` with its four runs. Checked: the tool's size, decode and Files/Play/meadow checks, a visual review at README width against the expected differences, and the distribution unittest.
 
+392. **CI checks Studio's game frame pixel for pixel on both software backends** (Claude; Peter's #4000, #4002, #4017 and the later go). `engine_editor --test game_view_frame` (item 389) now runs on GL in the Studio GL fallback job, where engine_editor is already built. That step sets `WGPU_BACKEND=gl`, `PATINA_EXPECT_GPU_BACKEND=gl`, surfaceless EGL and software GL. On Vulkan it runs in the gpu-tests lavapipe leg only (`if: matrix.backend == 'vulkan'`). Either leg fails rather than skips if the expected adapter is missing. Before this, the test ran only in the workspace suites, which install no Mesa and set no expected backend, so it could skip silently. Checked locally on GL and Vulkan llvmpipe with the expected backend set.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 No parallel 3D planning or implementation: finish 2D. Work these in order, slice by slice. Crumbs are taken only when they are crashes, data loss, security, or block a goal.
