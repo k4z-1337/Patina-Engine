@@ -161,8 +161,15 @@ impl Server {
                 // A failed journey can still have captured the failing checkpoint.
                 // Send that PNG exactly once, just as for a passing journey.
                 let image = if name == "playtest_bot_run"
-                    || (!is_error && matches!(name, "animator_sample" | "game_frame"))
-                {
+                    || (!is_error
+                        && matches!(
+                            name,
+                            "animator_sample"
+                                | "game_frame"
+                                | "sprite_import_stage"
+                                | "sprite_reimport"
+                                | "sprite_import_edit"
+                        )) {
                     data.as_object_mut().and_then(|v| v.remove("image"))
                 } else {
                     None

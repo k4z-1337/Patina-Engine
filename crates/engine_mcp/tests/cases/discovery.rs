@@ -312,3 +312,34 @@ fn installed_guides_and_live_schemas_match_the_running_catalogue() {
     );
     assert_eq!(next, rerun);
 }
+
+#[test]
+fn current_specialist_tools_share_the_installed_manifest_schema() {
+    let root = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = client(root.path(), false, false, false, None);
+    let mut schema = |name: &str| {
+        c.call("tool_search", json!({"name":name}), true)["matches"][0]["inputSchema"].clone()
+    };
+    assert_eq!(
+        schema("sprite_import_schema")["properties"]["format"]["enum"],
+        json!(["native", "png", "manifest"])
+    );
+    let stage = schema("sprite_import_stage");
+    let manifest = &stage["properties"]["manifest"];
+    assert_eq!(manifest["type"], "object");
+    for name in ["sprite_import_edit", "sprite_reimport"] {
+        assert_eq!(schema(name)["properties"]["manifest"], *manifest);
+    }
+    let guide = c.call(
+        "docs_search",
+        json!({"kind":"skill","query":"review_sprite_art"}),
+        true,
+    );
+    assert_eq!(
+        guide["matches"][0]["steps"][0]["arguments"]["format"],
+        "manifest"
+    );
+}

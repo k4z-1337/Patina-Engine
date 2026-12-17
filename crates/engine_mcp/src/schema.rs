@@ -248,7 +248,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_edit",
-        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule.",
+        "Preview or commit sprite import settings. Preview or commit sprite settings, PNG clips and per-frame or clip rectangle hitboxes. Null removes a hitbox rule. Supply manifest to check the proposed art and inspect its contact sheet before committing.",
     ),
     (
         "project_files",
@@ -272,7 +272,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_reimport",
-        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest.",
+        "Re-cook a sprite's source images. Re-cook source images: stable frame and clip IDs, durations, atlas pixel digests and source digest. An optional manifest checks the reimported art and returns its contact sheet.",
     ),
     (
         "profile_get",
@@ -344,7 +344,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_stage",
-        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together.",
+        "Stage source images as a new sprite bundle. Stage one native source or ordered project PNGs as a new sprites/name bundle; save publishes its files and metadata together. Use the manifest to check declared style, provenance, provider, license, SHA-256, image dimensions, visible #RRGGBB palette and pivot against the imported art. Review the bounded contact sheet and frame rectangles before saving.",
     ),
     (
         "transaction_apply",
@@ -425,7 +425,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "sprite_import_schema",
-        "Get the complete native Aseprite settings or PNG recipe schema.",
+        "Get the complete native Aseprite settings or PNG recipe schema. Request format manifest for the installed art review schema.",
     ),
     (
         "sprite_import_read",
@@ -562,6 +562,12 @@ pub fn tools() -> Vec<Tool> {
                 );
                 t.input["not"] =
                     json!({"required":["entity","state"],"properties":{"state":{"const":false}}});
+            }
+            "sprite_import_stage" | "sprite_reimport" | "sprite_import_edit" => {
+                t.input["properties"]["manifest"] = crate::sprite::manifest_schema();
+            }
+            "sprite_import_schema" => {
+                t.input["properties"]["format"]["enum"] = json!(["native", "png", "manifest"]);
             }
             "scene_validate" => t.input = crate::validate::input_schema(),
             "playtest_bot_run" => {
