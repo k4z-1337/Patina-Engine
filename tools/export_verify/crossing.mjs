@@ -8,24 +8,16 @@ import {mkdir, readFile, writeFile} from 'node:fs/promises';
 import {dirname, resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath, pathToFileURL} from 'node:url';
 import {openGame} from '../browser_verify/game.mjs';
 import {browserName, watchDevice} from '../browser_verify/engines.mjs';
 
 const [input, backend, output = process.env.PATINA_BROWSER_ARTIFACTS] = process.argv.slice(2);
-assert.ok(input && ['webgpu', 'webgl2', 'vulkan'].includes(backend),
-    'Supply a crossing web export and webgpu or webgl2, or its Linux executable and vulkan');
-const dir = backend === 'vulkan' ? dirname(resolve(input)) : input;
-const {scene, manifest} = JSON.parse(await readFile(resolve(dir, 'assets/scene.json'), 'utf8'));
-assert.equal(scene.properties.game_projection, 'isometric_2_to_1');
-assert.equal(scene.tile_size, 32);
-const atlasFile = resolve(dir, 'assets/patina/starter_atlas.png');
 const W = 320, H = 180, scale = 3;
 const size = {width: W * scale, height: H * scale};
 const proof = name => resolve(output, 'crossing-' + backend + '-' + name);
-if (output) await mkdir(output, {recursive: true});
 
-async function chromium() {
+async function chromium(dir, manifest, atlasFile) {
     assert.equal(browserName(), 'chromium');
     const files = {'/assets/scene.json': 'application/json'};
     for (const name of Object.keys(manifest.files))
@@ -68,7 +60,7 @@ async function chromium() {
     }
 }
 
-async function vulkan() {
+async function vulkan(atlasFile) {
     const atlas = execFileSync('ffmpeg', ['-loglevel', 'error', '-i', atlasFile,
         '-pix_fmt', 'rgba', '-threads', '1', '-f', 'rawvideo', '-']);
     const helper = fileURLToPath(new URL('crossing_desktop.py', import.meta.url));
@@ -125,7 +117,7 @@ function same(a, i, b, j, tolerance = 2) {
         Math.abs(a[i + 2] - b[j + 2]) <= tolerance;
 }
 
-function probes(atlas) {
+export function probes(atlas) {
     assert.equal(atlas.length, 512 * 256 * 4);
     function sprite(u, v, width, height, left, top) {
         const points = [];
@@ -137,15 +129,34 @@ function probes(atlas) {
     }
     // At pixel centres, the inverse of ((x-y)/2,(x+y)/4) lands exactly on
     // half-texels. Verify the edges of each diamond as well as its interior.
-    function diamond(u, cx, cy) {
+    function diamond(u, cx, cy, v = 64) {
         const points = [];
         for (let y = -8; y < 8; y++) for (let x = -16; x < 16; x++) {
             const sx = 17 + x + 2 * y, sy = 16 - x + 2 * y;
             if (sx < 0 || sy < 0 || sx >= 32 || sy >= 32) continue;
-            const t = texel(u + sx, 64 + sy);
+            const t = texel(u + sx, v + sy);
             if (atlas[t + 3] === 255) points.push({x: cx + x, y: cy + y, t});
         }
         return points;
+    }
+    // The right half of meadow (4,-5) is clear of the cottage, stones
+    // and grass transitions. It spans four bands and the unlit outer edge.
+    const meadow = diamond(192, 304, 82, 32).filter(p => p.x >= 304);
+    function lantern(frame) {
+        // World (112,-144) projects to (288,74) with the spawn camera.
+        const bands = [0, 0, 0, 0, 0];
+        for (const {x, y, t} of meadow) {
+            const distance = Math.hypot(x + .5 - 288, y + .5 - 74);
+            const band = Math.ceil(8 * Math.max(0, 1 - distance / 28));
+            const gain = 255 * .4 * band / 8;
+            const expected = [1, .71, .32].map((c, k) => Math.min(255, atlas[t + k] + Math.round(gain * c)));
+            const i = pixel(x, y);
+            assert.ok(same(frame, i, expected, 0),
+                `Porch lantern at (${x},${y}) band ${band}, expected ${expected}, got ${frame.subarray(i, i + 3)}`);
+            bands[band]++;
+        }
+        assert.deepEqual(bands, [14, 28, 44, 36, 6], 'Incomplete porch meadow');
+        return {lit: meadow.length - bands[0], bands};
     }
     const hero = sprite(0, 96, 31, 66, 145, 24);
     const guide = sprite(64, 96, 27, 72, 195, 26);
@@ -201,7 +212,26 @@ function probes(atlas) {
         const head = hero.filter(p => p.y < 58);
         return head.filter(({x, y, t}) => same(frame, pixel(x, y), atlas, t)).length / head.length;
     }
-    return {start, crossing, stopped};
+    return {start, lantern, crossing, stopped};
+}
+
+// Idle only. The two projected emitter origins are (64,98) and (224,146).
+// Spread, lift and drift over 145 ticks fit within these separate windows.
+// A normal alpha blend cannot raise green above .93 or blue above .46.
+// Require both a local change and a rise above at least one of those maxima.
+export function fireflies(initial, idle) {
+    function pulses(cx, cy) {
+        let count = 0;
+        for (let y = cy - 28; y <= cy + 7; y++) for (let x = cx - 22; x <= cx + 22; x++) {
+            const i = pixel(x, y);
+            if (idle[i] >= initial[i] + 24 && idle[i + 1] >= initial[i + 1] + 16 &&
+                idle[i + 2] >= initial[i + 2] + 8 && (idle[i + 1] >= 241 || idle[i + 2] >= 121)) count++;
+        }
+        // Even the opening burst plus periodic births fit nine 2x2 sprites.
+        assert.ok(count <= 36, 'Unexpected broad changes during idle');
+        return count;
+    }
+    return {oaks: pulses(64, 98), reeds: pulses(224, 146)};
 }
 
 // Match the creek and bridge in the lower strip against their presented positions
@@ -248,7 +278,21 @@ async function exercise(game) {
             assert.ok(Date.now() < ready, 'Missing spawn landmarks ' + JSON.stringify(landmarks));
             await delay(100);
         } while (true);
-        await keep('01-spawn', {landmarks});
+        await keep('01-spawn', {landmarks, lantern: probe.lantern(initial)});
+
+        // Wait for the tiny additive quads to move before sending any input.
+        // Keep the original spawn frame for the camera and depth checks below.
+        const idleDeadline = Date.now() + 5000;
+        while (true) {
+            await delay(450);
+            const idle = await frame();
+            const flashes = fireflies(initial, idle);
+            if (flashes.oaks >= 2 && flashes.reeds >= 2) {
+                await keep('01-fireflies', {flashes, lantern: probe.lantern(idle)});
+                break;
+            }
+            assert.ok(Date.now() < idleDeadline, 'Missing additive fireflies ' + JSON.stringify(flashes));
+        }
 
         // Pulse Right, then measure displacement and occlusion after camera ease.
         // Movement is real keyboard input. Shorter pulses cover slow startup on
@@ -315,9 +359,19 @@ async function exercise(game) {
     }
 }
 
-const game = backend === 'vulkan' ? await vulkan() : await chromium();
-try {
-    await exercise(game);
-} finally {
-    await game.close();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+    assert.ok(input && ['webgpu', 'webgl2', 'vulkan'].includes(backend),
+        'Supply a crossing web export and webgpu or webgl2, or its Linux executable and vulkan');
+    const dir = backend === 'vulkan' ? dirname(resolve(input)) : input;
+    const {scene, manifest} = JSON.parse(await readFile(resolve(dir, 'assets/scene.json'), 'utf8'));
+    assert.equal(scene.properties.game_projection, 'isometric_2_to_1');
+    assert.equal(scene.tile_size, 32);
+    const atlasFile = resolve(dir, 'assets/patina/starter_atlas.png');
+    if (output) await mkdir(output, {recursive: true});
+    const game = backend === 'vulkan' ? await vulkan(atlasFile) : await chromium(dir, manifest, atlasFile);
+    try {
+        await exercise(game);
+    } finally {
+        await game.close();
+    }
 }
