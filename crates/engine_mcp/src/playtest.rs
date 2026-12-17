@@ -1,7 +1,63 @@
-//! Only built-in scenarios can execute. The last completed capture is scoped to one server session.
+//! Built-in scenarios and isolated Play runs share session-local IDs.
 use crate::session::{arguments, failure};
+use engine_playtest::journey::issue;
+use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::path::Path;
+
+/// Studio and the host identify the same build, even when invoked separately.
+pub fn journey_build_id() -> String {
+    crate::discovery::build_id()
+}
+
+/// Identify the saved map as the session sees it, plus the project manifest, resolved prefabs,
+/// scripts and source assets. This check is shared by the host, the child and budget evidence.
+pub fn content_digest(
+    root: &Path,
+    scene: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+) -> Result<String, Value> {
+    let stale = |why: &str| {
+        issue(
+            "journey_content",
+            "scene",
+            "the current saved project",
+            why,
+            "Save any drafts and reopen the matching scene before playing.",
+        )
+    };
+    let rel = engine_scene::project_path::plain_rel(scene)
+        .ok_or_else(|| stale("invalid project path"))?;
+    let path = engine_scene::project::default_scene_in(root, &rel)
+        .ok_or_else(|| stale("missing or outside project"))?;
+    let text = crate::session::read_scene(&path).map_err(|e| stale(&e.to_string()))?;
+    let saved = SceneDocument::from_json(&text).map_err(|e| stale(&e.to_string()))?;
+    if &saved != doc {
+        return Err(stale("scene differs on disk"));
+    }
+    let manifest =
+        engine_scene::project::read_manifest_value(root).map_err(|e| stale(&e.to_string()))?;
+    let folder = rel.rsplit_once('/').map_or("", |(folder, _)| folder);
+    let resolved = engine_sprite::project::export::play_content_digest(
+        root,
+        Some(folder),
+        doc,
+        registry,
+        prefabs,
+    )
+    .map_err(|err| {
+        let mut value = json!(err);
+        value["mutated"] = json!(false);
+        value
+    })?;
+    engine_core::digest::canonical_digest(json!({
+        "scene":rel,"manifest":manifest,"authored":doc,"resolved":resolved
+    }))
+    .map_err(|e| stale(&e))
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
