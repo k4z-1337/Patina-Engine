@@ -5,6 +5,7 @@
 pub mod animator;
 #[cfg(all(feature = "animator", feature = "sprite-import"))]
 pub use animator::hitbox_player;
+pub mod art_review;
 mod bundle;
 pub mod diamond;
 pub use diamond::{DiamondDepth, pick_entity_at, pick_entity_at_frames, pick_entity_at_time};
@@ -222,7 +223,16 @@ impl SpriteDocument {
             .or_else(|| native(&self.source).then(|| json!(ImportSettings::default())))
     }
     pub fn inspect(&self) -> Value {
-        json!({"source":self.source,"metadata":self.metadata,"revision":self.revision().to_string(),"dirty":self.history.is_dirty(),"definition":self.definition(),"undo_count":self.history.undo_len(),"redo_count":self.history.redo_len()})
+        // A live history entry occupies addressable memory. Every supported
+        // host can therefore represent the number of entries as a u64.
+        fn count(n: usize) -> u64 {
+            u64::try_from(n).expect("a history count fits in 64 bits on supported hosts")
+        }
+        json!({
+            "source":self.source,"metadata":self.metadata,"revision":self.revision().to_string(),
+            "dirty":self.history.is_dirty(),"definition":self.definition(),
+            "undo_count":count(self.history.undo_len()),"redo_count":count(self.history.redo_len())
+        })
     }
     pub fn preview(&self) -> Result<Preview, String> {
         self.preview_checked().map_err(OpenError::message)
