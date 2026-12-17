@@ -489,3 +489,45 @@ fn empty_and_upgrade_only_projects_use_the_same_verified_manual_build() {
         assert!(stale.get("hits").is_none());
     }
 }
+
+#[test]
+fn a_misspelled_tool_points_back_to_the_granted_catalogue_over_stdio_and_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let scene = Path::new("map.scene.json");
+    initial().save_to_path(&dir.path().join(scene)).unwrap();
+    let mut c = client(dir.path(), false, false, false, None);
+    for (args, code) in [
+        (json!({"name":"tile_raed","arguments":{}}), "unknown_tool"),
+        (
+            json!({"name":"tile_get","arguments":[]}),
+            "invalid_arguments",
+        ),
+    ] {
+        let response = c.rpc("tools/call", args.clone());
+        let failure = &response["error"];
+        assert_eq!(failure["code"], -32602);
+        let issue = &failure["data"];
+        assert_eq!(issue["code"], code);
+        assert_eq!(issue["mutated"], false);
+        assert_eq!(issue["repair"]["tool"], "tool_search");
+        assert!(
+            !issue["alternatives"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("scene_save"))
+        );
+        let retry = c.call("tool_search", issue["repair"]["arguments"].clone(), true);
+        assert!(retry["total"].as_u64().unwrap() > 0);
+        let err = engine_mcp::run_batch(
+            dir.path(),
+            scene,
+            Default::default(),
+            json!([args]).to_string().as_bytes(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        let error = err.to_string();
+        let details: Value = serde_json::from_str(error.split_once(": ").unwrap().1).unwrap();
+        assert_eq!(&details, issue);
+    }
+}
