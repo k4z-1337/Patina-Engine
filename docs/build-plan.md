@@ -1,8 +1,17 @@
 # Patina build order and acceptance
 
-17 December 2026. This is the plan for future work. [Status](../STATUS.md)
+18 December 2026. This is the plan for future work. [Status](../STATUS.md)
 records the evidence, [the handoff](HANDOFF.md) tracks current work and
 [the changelog](../CHANGELOG.md) separates releases from development.
+
+## Current priority
+
+The automated 2D work is complete. Matthew deferred playthroughs, visual
+approval, physical checks and the network soak. Keep these results open
+until tested. Implement storage in the order in `docs/storage-plan.md`.
+Begin with the current formats and release fixtures, then prove migration,
+authoring, spatial storage, cooking, loading and export in sequence.
+Storage integration and separate direction are prerequisites for 3D.
 
 ## What closes the 2D gate
 
@@ -109,8 +118,8 @@ artifacts. Label offscreen results and software adapters.
 | Physical tests | Record a real network with separate machines, physical Safari, controller and screen-reader checks or name each gap and the device run needed. Hosted checks alone cannot establish these results. |
 
 Give the reviewer a checklist with links to every result, remaining blockers,
-the README and handoff, and the exact parked M7 starting point. Peter confirms
-2D completion and separately directs any 3D start.
+the README and handoff, and the exact parked M7 starting point. Record any
+later physical results separately from the automated checks.
 
 ## Follow-on 2D work
 
