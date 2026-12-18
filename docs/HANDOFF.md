@@ -1,10 +1,16 @@
 # Patina 2D handoff
 
-**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `codex-studio-workspace`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner and next work
+
+**Studio workspace in development.** The branch starts at `25eb855b`. Preview 2 and main still use the previous layout. The first working Linux build has a custom title bar, a project chooser, a scene list above the file browser, a contextual inspector and a measured performance panel. The shared host publishes the last present under `viewport {}`. Timing and layout data are absent for a parked map. Diagnostics visibility has its own reversible viewport command. Local Xvfb runs use software Vulkan. Physical Windows window controls, the folder chooser, Explorer icon, GPU timings and remote-desktop behaviour still need separate testing.
+
+The Scripts workspace, guarded document tabs, window controls and the first responsive toolbar are in the branch checkpoint. The editor test suite and the two Linux GL fallback cases passed. Studio and a paired agent exercised the diagnostics toggle, Play and undo on Linux software Vulkan and GL. On GL the timing fields are absent when GPU timestamps are unavailable. The pictures show the first working Linux build. Refresh them after layout changes.
+
+The local host has temporary default read hooks for integration. Wait for the independently tested MCP read change to land on main, reconcile against it and rerun the gates. Keep the storage pull request separate. Remaining work includes agent control of the workspace, more panel and split-view tests, export parity, performance comparisons, the full local gate and physical desktop verification.
 
 **Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
 
