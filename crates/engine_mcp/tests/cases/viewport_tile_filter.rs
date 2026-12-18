@@ -92,6 +92,7 @@ fn dyed_by_tile(pixels: &[usize], plain: &[u8], got: &[u8], frame: [usize; 4]) -
 
 #[test]
 fn studios_viewport_shades_only_the_tiles_a_tile_surface_filter_selects() {
+    let _gpu_guard = super::hold_headless_gpu();
     let ink = json!({"material": "materials/ink.material.json",
         "overrides": {"color": [DYE[0], DYE[1], DYE[2], 1.0]}});
     let filter = |layer: &str, tile: i32| json!({"layer": layer, "tile_id": tile});
@@ -163,6 +164,7 @@ fn studios_viewport_shades_only_the_tiles_a_tile_surface_filter_selects() {
 /// target, including in Play and with cached surface pages.
 #[test]
 fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
+    let _gpu_guard = super::hold_headless_gpu();
     use engine_scene::{SceneDocument, TileLayerDoc};
 
     const MAP: &str = "scenes/filter.scene.json";

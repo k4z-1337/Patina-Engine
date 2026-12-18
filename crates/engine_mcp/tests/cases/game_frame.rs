@@ -180,6 +180,7 @@ pub(super) fn capture(
 
 #[test]
 fn attached_reader_gets_studios_actual_edit_play_and_parked_frames() {
+    let _gpu_guard = super::hold_headless_gpu();
     let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
     let Ok(gpu) = GpuContext::new_headless_blocking(&Default::default()) else {
         assert!(

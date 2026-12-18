@@ -106,6 +106,7 @@ fn dyed(frame: &[u8], sign: &[[u8; 4]], (x0, y0): (u32, u32)) -> (usize, usize, 
 
 #[test]
 fn studios_viewport_draws_a_signposts_surface_material_as_the_game_does() {
+    let _gpu_guard = super::hold_headless_gpu();
     let project = meadowbrook_copy();
     let root = project.path();
     write_ink(root);

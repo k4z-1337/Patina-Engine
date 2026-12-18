@@ -9,6 +9,14 @@ use std::{
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
+/// Software Vulkan can fault if two headless contexts are live at once,
+/// even when device creation is serialized. Bind this before the renderer and
+/// device so they both drop before the next test acquires the guard.
+fn hold_headless_gpu() -> std::sync::MutexGuard<'static, ()> {
+    static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DEVICE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 fn command(project: &Path, scene: &str, write: bool) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
     cmd.arg("--stdio")

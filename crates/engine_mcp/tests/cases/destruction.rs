@@ -983,6 +983,7 @@ fn interior_matches(art: &[u8], frame: &[u8]) -> (usize, usize) {
 
 #[test]
 fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
+    let _gpu_guard = super::hold_headless_gpu();
     let gpu = super::headless_gpu();
     let root = tempfile::tempdir().unwrap();
     let data_root = tempfile::tempdir().unwrap();
