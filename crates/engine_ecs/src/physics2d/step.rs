@@ -14,12 +14,48 @@ pub struct Character2d {
     position: Option<DVec2>,
 }
 
+/// Subpixel state for a controller that supplies a fresh velocity every tick.
+/// Contacts belong to the old world. Never persist entity handles in a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharacterCarry {
+    remainder: [u64; 2],
+    position: Option<[u64; 2]>,
+}
+
 impl Character2d {
     pub fn new(velocity: Vec2) -> Self {
         Self {
             velocity,
             ..Self::default()
         }
+    }
+
+    /// Preserve the fractional movement left over after snapping to the collision grid.
+    pub fn carry(&self) -> CharacterCarry {
+        CharacterCarry {
+            remainder: self.remainder.to_array().map(f64::to_bits),
+            position: self.position.map(|p| p.to_array().map(f64::to_bits)),
+        }
+    }
+
+    /// Restore the carry on a newly spawned actor before its first controlled tick.
+    pub fn from_carry(carry: CharacterCarry) -> Option<Self> {
+        let remainder = DVec2::from_array(carry.remainder.map(f64::from_bits));
+        if !remainder.is_finite() || remainder.abs().max_element() > 0.5 / SUBPIXELS {
+            return None;
+        }
+        let position = carry
+            .position
+            .map(|p| DVec2::from_array(p.map(f64::from_bits)));
+        if position.is_some_and(|p| snap(p) != Some(p)) {
+            return None;
+        }
+        Some(Self {
+            remainder,
+            position,
+            ..Self::default()
+        })
     }
 
     fn pivot(self, transform: &Transform) -> Option<DVec2> {

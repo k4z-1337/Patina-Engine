@@ -280,6 +280,12 @@ impl ReplayGame for StudioState {
         let mut state = json!({"player":player,"entities":entities,"script":pie.script_runtime.checkpoint(),"script_tick":pie.script_tick,
             "next_intent":pie.next_intent_seq,"interaction":pie.active_interaction,"dialogue":pie.scripted_dialogue,
             "patrols":pie.patrol_checkpoint(),"elapsed_bits":pie.elapsed_secs.to_bits(),"fixed_accumulator_bits":pie.fixed_tick_accum.to_bits()});
+        if let Some(checkpoint) = engine_scene::starter::platformer::Checkpoint::capture(
+            pie.session.world(),
+            pie.player_entity,
+        ) {
+            state["platformer"] = json!(checkpoint);
+        }
         if let Some((d, sim)) = self.play_destruction() {
             let (events, _) = d.journal();
             state["destruction"] =

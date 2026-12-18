@@ -53,6 +53,12 @@ fn skills() -> Vec<Value> {
             &["boss", "combat", "timers", "dialogue"],
             &["east_gate"],
         ),
+        recipe(
+            "platformer",
+            "Beacon Steps",
+            &["platformer", "jumping", "gravity", "collision"],
+            &["beacon_lit"],
+        ),
         json!({"skill":"inspect_scene","title":"Inspect a scene and one entity","steps":[
             {"tool":"session_info","arguments":{},"instruction":"Check the current map and revision."},
             {"tool":"scene_summary","arguments":{"limit":8},"instruction":"Choose an entity ID from the open map."},

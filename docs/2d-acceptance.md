@@ -56,11 +56,14 @@ The [separate tag run][tag] passed all six jobs on the same commit.
   identifies the transaction, bisects the runs and restores all four images
   byte for byte. The [WebGPU][encounters] and [WebGL2][encountersgl] checks
   cover the opening encounters.
-- [ ] **Complete the game examples.** Add platformer and top-down combat
-  games to the [recipe catalogue](../tools/distribution/recipes). Prove
-  creation from an empty folder, Play, save and reopen, ending and restart.
-  Firefly Crossing proves traversal. A complete isometric RPG still needs
-  an automated playthrough to its ending.
+- [x] **Platformer from an empty folder.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps)
+  checks a clean crossing and recovery from a fall. Both routes restore
+  a jump, reach the beacon and restart. The two routes cover 22 checks in
+  202 Play steps. This example follows Preview 2.
+- [ ] **Complete the game examples.** Add top-down combat and a complete
+  isometric RPG to the [recipe catalogue](../tools/distribution/recipes).
+  Prove creation from an empty folder, Play, save and reopen, ending and
+  restart. Firefly Crossing currently proves traversal.
 - [ ] **Human game review.** Matthew plays the games through their endings
   and records each build, where play stalled and what needs to change.
 

@@ -1,4 +1,4 @@
-//! Saved diamond Play uses the game's fixed sprite and collision systems. Bind the
+//! Diamond and platformer Play use the game's fixed sprite and collision systems. Bind the
 //! project's checked sources before the first tick, so loading latency never decides
 //! whether a movement step sees an obstacle.
 use super::{LivePieRuntime, SceneEntityId, SceneSdkError, StudioState};
@@ -58,7 +58,11 @@ pub(super) fn install(
         .add_system(Stage::FixedUpdate, engine_sprite::sync_hitboxes)
         .add_system(Stage::Update, engine_sprite::sync_animations)
         .add_system(Stage::FixedUpdate, drive_actor)
-        .add_plugin(Physics2dPlugin);
+        .add_plugin(Physics2dPlugin)
+        .add_system(
+            Stage::FixedPostUpdate,
+            engine_scene::starter::platformer::resolve_contacts,
+        );
     Ok(())
 }
 
@@ -168,7 +172,12 @@ pub(super) fn apply_density(world: &World, entity: Entity) {
 
 fn drive_actor(world: &mut World, res: &mut Resources) {
     if let (Some(input), Some(time)) = (res.get::<Drive>(), res.get::<Time>()) {
-        engine_sprite::drive_actor(world, input.actor, input.velocity, time.fixed_delta_secs());
+        engine_sprite::starter_play::drive_player(
+            world,
+            input.actor,
+            input.velocity,
+            time.fixed_delta_secs(),
+        );
     }
 }
 

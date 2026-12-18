@@ -135,7 +135,7 @@ def break_and_repair(client, goal, good, out, backend):
     print(f"  {tx['label']} changed step {step}. Undo restored the replay and pixels.")
 
 
-def export_game(client, out, first_line):
+def export_game(client, out, game, first_line):
     host = {"Linux": "linux", "Darwin": "macos", "Windows": "windows"}[platform.system()]
     for target in ("web", host):
         plan, saved = client.preview_apply("scene_export", {
@@ -160,6 +160,18 @@ def export_game(client, out, first_line):
             dialogue = [s for s in smoke.splitlines() if s.startswith("PATINA_DIALOGUE ")]
             require(len(dialogue) == 1 and dialogue[0].endswith(": " + first_line), smoke)
             saved["native_smoke"] = smoke
+            if game == "platformer":
+                # Start fresh each time. Holding Up through touchdown must
+                # produce one arc and a stable landing on the starting pier.
+                saved["jump"] = {}
+                for tick, y in [(1, 32), (22, -41.5), (100, 32)]:
+                    held = subprocess.check_output(
+                        [binary, "--smoke-ticks", str(tick), "--smoke-move", "0,-1"],
+                        text=True, timeout=120, cwd=out)
+                    require(any(line.startswith("PATINA_AUTHORED_SCENE_READY ")
+                                and f"player=-256,{y}" in line.split()
+                                for line in held.splitlines()), f"jump tick {tick}: {held}")
+                    saved["jump"][str(tick)] = held
         saved["first_dialogue"] = first_line
         record(out / f"export-{target}.json", saved)
         print(f"  {target} export verified at {entry}")

@@ -21,8 +21,8 @@ use engine::{
         scene_play::{self, ScenePlay},
     },
     sprite::{
-        SpriteAnimationPlugin, drive_actor,
-        starter_play::{spawn_starter_actors, speaker_name, step_starter_npcs},
+        SpriteAnimationPlugin,
+        starter_play::{drive_player, spawn_starter_actors, speaker_name, step_starter_npcs},
         stop_actor,
     },
     text::{BmFont, FixedGridFont, Font, Fonts, Text2d, TextPlugin},
@@ -1167,7 +1167,7 @@ fn interact(world: &mut World, res: &mut Resources) {
         Some((player, speed)) if player == active_actor => speed,
         _ => 96.,
     };
-    drive_actor(world, active_actor, movement * speed, dt);
+    drive_player(world, active_actor, movement * speed, dt);
     let listener_pos = world
         .get::<&Transform>(active_actor)
         .ok()
@@ -1721,6 +1721,10 @@ pub(crate) fn main() {
         .add_plugin(engine::render::material::MaterialPlugin)
         .add_plugin(SpriteAnimationPlugin)
         .add_plugin(Physics2dPlugin)
+        .add_system(
+            Stage::FixedPostUpdate,
+            starter::platformer::resolve_contacts,
+        )
         .add_system(Stage::Startup, begin)
         // After input and native sprite binding, before this frame's fixed steps.
         .add_system(Stage::PreUpdate, sprite_startup::controls)

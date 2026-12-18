@@ -30,6 +30,10 @@ Studio, MCP and Rust now share empty project creation, including a previewable d
 
 **2D acceptance remains open.** The [checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) separates automated checks from the outstanding art review, performance measurements and physical-device playtests. Windows on an RTX 5080, integrated graphics, Safari on Apple hardware, controllers and screen readers still need coverage. The [earlier RTX 5080 measurements](#windows-2d-renderer-measurements) used a different revision offscreen. The new network soak has not started.
 
+## Games after Preview 2
+
+Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps). Linux Studio reproduced both routes from an empty folder, including an airborne save, the landing after reopening, the beacon ending and a fresh start. One route also recovers from a missed jump. Chromium reached Ada with keyboard input and showed her instructions on WebGPU and WebGL2 using SwiftShader. These are software checks. Top-down combat, a full isometric RPG and Matthew’s playthroughs remain open.
+
 ## Earlier 2D checks
 
 **Local candidate check.** The Linux archive for `0.1.0-preview.2` passed its SHA-256 check. From that archive, Studio replayed the 60-tick starter and rendered a 640 × 360 frame on Mesa Vulkan. The extracted tools exported Meadowbrook and Firefly Crossing for Linux and web, and the SDK built a new web example.

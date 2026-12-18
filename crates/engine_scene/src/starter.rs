@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod maps;
+pub mod platformer;
 pub mod templates;
 
 use crate::document::SceneDocument;
@@ -470,6 +471,7 @@ pub fn is_starter_prefab(prefab: &PrefabDocument) -> bool {
 pub fn register_starter_pack(registry: &mut ComponentRegistry, prefabs: &mut PrefabRegistry) {
     registry.register(sample_npc_descriptor());
     registry.register(player_spawn_descriptor());
+    registry.register(platformer::descriptor());
     registry.register(sample_prop_descriptor());
 
     prefabs.register(
@@ -890,6 +892,8 @@ impl SceneValidator for StarterSceneValidator {
         }
 
         let mut has_player_spawn = false;
+        let mut spawns = platformer::PlayerSpawns::default();
+        let diamond = doc.game_projection().ok() == Some(GridProjection::Isometric2to1);
         let (bmin, bmax) = doc
             .tile_layers
             .iter()
@@ -910,6 +914,24 @@ impl SceneValidator for StarterSceneValidator {
             let Ok(resolved) = rec.resolve_components(registry, prefabs) else {
                 continue;
             };
+            if let Some(reason) = spawns.check(&resolved, diamond) {
+                out.push(ValidationProblem {
+                    severity: ProblemSeverity::Error,
+                    code: Some("platformer.player"),
+                    entity: Some(id),
+                    message: format!(
+                        "scene/entities/{}/components/sample.platformer — {reason}",
+                        id.0
+                    ),
+                    asset_ref: None,
+                    diagnostic: None,
+                    asset_kind: None,
+                    parameter: None,
+                    material: None,
+                    size: None,
+                    finding: None,
+                });
+            }
             if resolved.contains_key("sample.player_spawn")
                 || rec.prefab.as_deref().is_some_and(|p| {
                     p.eq_ignore_ascii_case("player.spawn")

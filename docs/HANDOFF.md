@@ -12,6 +12,8 @@
 
 The new network soak has not started. Peter reviews the checked-in plan before Matthew approves a run on a specific green main commit. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
 
+**Game examples in progress.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps) covers the platformer. Next come top-down combat and an isometric RPG built through the same MCP commands. Matthew's playthroughs remain open. Preview 2 predates these examples.
+
 ## Earlier 2D work (from 2026-12-11)
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
@@ -10707,6 +10709,8 @@ PATCH now includes the verified tag, following [GitHub CLI’s implementation](h
 Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked drafts. Main and manual builds exercise the packaging checks only.
 
 415. **Preview 2 published, 18 December 2026.** All four main workflows passed at `f6a57271`. Annotated tag `a81eaf9d` resolves to that commit. All six jobs in the [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) passed. The [publish job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811426618) released the verified draft automatically at 01:04 UTC. The public API confirmed the target commit, `draft=false`, `prerelease=true`, all three archive and checksum pairs and separate ZIP and tarball source links. See [Status](../STATUS.md#preview-2) for the published digests and remaining device checks.
+
+416. **Beacon Steps.** The platformer from `be9e9ead` joins the three Preview 2 games on main. The starter player's optional Platformer component uses shared fixed-tick collisions in Studio and both exported players. Play slot version 2 restores the jump edge, velocity, grace and input windows and subpixel movement. A version 1 walking slot keeps its world digest on upgrade. The two automated routes restore mid-jump and check the ending and restart. The second takes the recovery path below the dock. Run the [recipe checks](authoring-checks.md#jump-between-piers-in-beacon-steps) with matching Studio and MCP binaries.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

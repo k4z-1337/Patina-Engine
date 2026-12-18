@@ -13,7 +13,9 @@ use glam::{DVec2, IVec2, Vec2};
 use std::{collections::BTreeMap, sync::Arc};
 
 mod step;
-pub use step::{Character2d, Physics2dPlugin, SensorEvent2d, SensorPhase, step_physics2d};
+pub use step::{
+    Character2d, CharacterCarry, Physics2dPlugin, SensorEvent2d, SensorPhase, step_physics2d,
+};
 
 const SUBPIXELS: f64 = 256.0;
 // Within this range every sum, difference and subpixel face coordinate is exactly representable.

@@ -4,6 +4,8 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps) adds a platformer to the example catalogue. Attach `sample.platformer` to a starter player on an orthogonal map for gravity and jumping in Studio Play and desktop and web exports. Play checkpoints can resume mid-jump. Older walking checkpoints still load.
+
 ## [0.1.0-preview.2] - 2026-12-18
 
 Build a 2D game from an empty folder, try a diamond map in Firefly Crossing or export a scripted scene to the web and desktop. Start with the [authoring guide](docs/authoring-checks.md) and [project upgrade instructions](docs/project-upgrades.md). Back up older projects before upgrading. Preview 1 cannot open materials saved or upgraded with this version.

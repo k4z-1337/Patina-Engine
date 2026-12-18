@@ -74,6 +74,15 @@ fn tile_box(ts: f32, half_tiles: f32) -> Option<Aabb2d> {
     Aabb2d::new(centre - half, centre + half)
 }
 
+/// Both Studio and the native/web game use this fixed-tick input adapter.
+/// Ordinary players continue to use their full two-axis movement.
+pub fn drive_player(world: &mut World, actor: Entity, requested: Vec2, dt: f32) {
+    let velocity = world
+        .get::<&mut starter::platformer::Platformer>(actor)
+        .map_or(requested, |mut motor| motor.velocity(requested, dt));
+    crate::drive_actor(world, actor, velocity, dt);
+}
+
 /// Give a starter scene's player spawn, characters and props their sprites from `atlas` (the
 /// starter art), and their collision. `entities` lists the scene's live entities in scene
 /// order, which decides the player when a scene has more than one spawn.
@@ -130,16 +139,26 @@ fn setup_starter_actors(
                 let _ = world.insert(entity, (look, ysort, RenderLayer::ACTORS));
             }
             // An authored `engine.collider2d` wins over the default foot box.
-            if world.get::<&Collider2d>(entity).is_err()
-                && let Some(bounds) = tile_box(ts, PLAYER_HALF_TILES)
-            {
-                let _ = world.insert_one(
-                    entity,
-                    Collider2d {
-                        bounds,
-                        kind: CollisionKind::Solid,
-                    },
-                );
+            if world.get::<&Collider2d>(entity).is_err() {
+                let bounds = if world
+                    .get::<&starter::platformer::Platformer>(entity)
+                    .is_ok()
+                {
+                    // On a platform the soles touch the tile edge, rather than
+                    // colliding at the top-down foot box's centre.
+                    Aabb2d::new(Vec2::new(0.25, 0.125) * ts, Vec2::new(0.75, 1.) * ts)
+                } else {
+                    tile_box(ts, PLAYER_HALF_TILES)
+                };
+                if let Some(bounds) = bounds {
+                    let _ = world.insert_one(
+                        entity,
+                        Collider2d {
+                            bounds,
+                            kind: CollisionKind::Solid,
+                        },
+                    );
+                }
             }
             cast.player = Some(entity);
             cast.player_speed = spawn.move_speed.max(0.0) * ts;

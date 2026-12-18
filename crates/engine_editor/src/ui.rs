@@ -2865,6 +2865,51 @@ fn draw_inspector_panel(
     // Patina Script (`patina.behavior`) card + `+ Add behavior` picker (`T-21` S1)!
     crate::script_ui::draw_inspector_behavior_section(ui, studio, entity_id, &resolved, &ent_title);
 
+    if studio.pie.is_none() {
+        use engine_scene::starter::platformer::COMPONENT;
+        if rec_snapshot.components.contains_key(COMPONENT) {
+            if ui.button("Remove Platformer").clicked() {
+                let edit = engine_scene::command_bus::SceneEdit::RemoveComponent {
+                    entity: entity_id,
+                    component: COMPONENT.into(),
+                };
+                studio.last_error_banner = edit
+                    .execute(
+                        &mut studio.undo,
+                        &mut studio.doc,
+                        &studio.registry,
+                        &studio.prefabs,
+                        None,
+                    )
+                    .err()
+                    .map(|error| error.to_string());
+            }
+        } else if resolved.contains_key("sample.player_spawn")
+            && !resolved.contains_key(COMPONENT)
+            && studio.game_projection() == GridProjection::Orthogonal
+            && studio
+                .game_actor()
+                .is_some_and(|(id, _, _)| id == entity_id)
+            && let Some(desc) = studio.registry.get(COMPONENT)
+        {
+            let sensor = resolved
+                .get("engine.collider2d")
+                .is_some_and(|c| c["sensor"] == true);
+            if ui
+                .add_enabled(!sensor, egui::Button::new("Add Platformer"))
+                .on_disabled_hover_text("Disable Trigger area to let the player land.")
+                .on_hover_text("Use gravity and jump with Up or W. Paint a floor on Collision.")
+                .clicked()
+            {
+                let gravity = (desc.default_json)()["gravity"].clone();
+                studio.last_error_banner = studio
+                    .set_entity_property(entity_id, COMPONENT, "gravity", gravity, None)
+                    .err()
+                    .map(|error| error.to_string());
+            }
+        }
+    }
+
     ui_state.animator_panel.draw(
         ui,
         studio,
@@ -6947,6 +6992,49 @@ mod place_browser_tests {
             let after = std::fs::read(project.path().join(SECOND)).unwrap();
             assert_eq!(after, second, "{button}");
         }
+    }
+
+    #[test]
+    fn platformer_buttons_edit_the_spawn_and_undo_both_changes() {
+        use engine_scene::starter::platformer::COMPONENT;
+        let project = meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        let (player, _, _) = studio.game_actor().unwrap();
+        studio.selected_entity = Some(player);
+        let initial = studio.resolve_effective_components(player).unwrap();
+        let mut inspector = Window::new(
+            |ui, _, studio, state| {
+                draw_inspector_panel(ui, studio, state, egui::TextureId::default())
+            },
+            vec2(540., 1800.),
+        );
+        inspector.frame(&mut studio, vec![]);
+        inspector.click(&mut studio, "Add Platformer");
+        let added = studio.resolve_effective_components(player).unwrap();
+        assert_eq!(added[COMPONENT]["gravity"], 900.);
+        inspector.wait(&mut studio, 2);
+        assert!(
+            inspector
+                .nodes
+                .iter()
+                .any(|(name, value, ..)| name == "Jump speed"
+                    || value.as_deref() == Some("Jump speed")),
+            "{:?}",
+            inspector.nodes
+        );
+        inspector.click(&mut studio, "Remove Platformer");
+        assert_eq!(
+            studio.resolve_effective_components(player).unwrap(),
+            initial
+        );
+        studio.undo().unwrap();
+        assert_eq!(studio.resolve_effective_components(player).unwrap(), added);
+        studio.undo().unwrap();
+        assert_eq!(
+            studio.resolve_effective_components(player).unwrap(),
+            initial
+        );
     }
 
     /// Draws one Studio panel into a window.

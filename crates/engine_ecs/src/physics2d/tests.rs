@@ -14,6 +14,30 @@ fn setup() -> App {
     app.add_plugin(Physics2dPlugin);
     app
 }
+
+#[test]
+fn character_carry_keeps_subpixels_across_a_fresh_world_without_contacts() {
+    let mut a = setup();
+    let velocity = Vec2::new(54.125, -8.375);
+    let id = character(&mut a, Vec2::ZERO, velocity);
+    a.tick_frame_with_dt(Duration::from_millis(10));
+    let position = a.world.get::<&Transform>(id).unwrap().xy();
+    let carry = a.world.get::<&Character2d>(id).unwrap().carry();
+    let mut b = setup();
+    let resumed = character(&mut b, position, velocity);
+    let mut fresh = Character2d::from_carry(carry).unwrap();
+    assert_eq!(fresh.movement, Movement2d::default());
+    fresh.velocity = velocity;
+    b.world.insert_one(resumed, fresh).unwrap();
+    for _ in 0..32 {
+        a.tick_frame_with_dt(Duration::from_millis(10));
+        b.tick_frame_with_dt(Duration::from_millis(10));
+        assert_eq!(
+            a.world.get::<&Character2d>(id).unwrap().carry(),
+            b.world.get::<&Character2d>(resumed).unwrap().carry()
+        );
+    }
+}
 fn character(app: &mut App, pos: Vec2, velocity: Vec2) -> Entity {
     app.world.spawn((
         Transform::from_xyz(pos.x, pos.y, 7.0),
