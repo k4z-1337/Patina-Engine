@@ -369,24 +369,28 @@ _SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; 
 _RESULT = {"ok": "passed", "FAILED": "failed", "ignored": "ignored"}
 
 
-# Cargo can run two packages with identical integration target and test names
-# in the same invocation. Qualify ambiguous binaries with the crate from the
-# build path, never the changing fingerprint. Repeats in one crate stay red.
 _OWNER = re.compile(r"/build/([^/]+)/[0-9a-f]{16}/out/[^/]+$")
 
 
-def _binaries(lines):
-    headers, owners = {}, {}
+def _binaries(lines, errors):
+    """Package-qualify every binary in a multi-crate run.
+
+    Two crates can add identically named integration targets independently.
+    Qualifying only after a collision would rename the older target. Keep
+    hashes out of the manifest and never infer a package from a fingerprint.
+    """
+    headers, owners = {}, set()
     for line in lines:
         if start := _RUNNING.match(line):
-            name = f"{start[2]}:{start[1]}"
-            match = _OWNER.search(start[0])
-            owner = match[1] if match else None
-            owners.setdefault(name, set()).add(owner)
-            headers[line] = (name, owner)
-    # An unowned path cannot establish that two results came from different crates.
-    shared = {name for name, crates in owners.items() if None not in crates and len(crates) > 1}
-    return {line: f"{owner}/{name}" if name in shared else name
+            owner = _OWNER.search(start[0])
+            if owner:
+                owners.add(owner[1])
+            headers[line] = (f"{start[2]}:{start[1]}", owner)
+    if len(owners) > 1:
+        for name, owner in headers.values():
+            if owner is None:
+                errors.append(f"Missing Cargo package for {name} in a multi-crate run")
+    return {line: f"{owner[1]}/{name}" if owner and len(owners) > 1 else name
             for line, (name, owner) in headers.items()}
 
 
@@ -399,7 +403,7 @@ def parse_tests(log: str):
     binary = pending = announced = None
     waiting = False
     lines = _ANSI.sub("", log).splitlines()
-    binaries = _binaries(lines)
+    binaries = _binaries(lines, errors)
     for line in lines:
         start = binaries.get(line)
         doc = _DOC.match(line)
@@ -529,7 +533,14 @@ def _strict_images(log, step, expected, errors):
                         gpu_3d_m6=(*frames, "m6"))
 
     images = {}
+    harness = None
     for line in log.splitlines():
+        if start := _RUNNING.match(line):
+            harness = start
+            continue
+        if _DOC.match(line) or _SUMMARY.match(line):
+            harness = None
+            continue
         match = re.fullmatch(
             r"\[(gpu_\w+)\] STRICT (?:3D (\w+) golden )?SHA-256 verified on pinned driver: (.+)", line)
         if not match:
@@ -543,7 +554,15 @@ def _strict_images(log, step, expected, errors):
             flag = "true" if step == "mesh3d" else "false"
             if f"mesh3d={flag}" not in fields.split():
                 errors.append(f"Expected mesh3d={flag} for {producer}")
-        values = dict(re.findall(r"\b(\w+)=(\S+)", fields))
+        owner = _OWNER.search(harness[0]) if harness else None
+        if (not harness or harness[1] != f"tests/{producer}.rs" or harness[2] != producer
+                or (owner and owner[1] != "engine_render")):
+            errors.append(f"Strict image proof outside the {producer} harness")
+            continue
+        fields_seen = re.findall(r"\b(\w+)=(\S+)", fields)
+        values = dict(fields_seen)
+        if len(values) != len(fields_seen):
+            errors.append(f"Repeated strict image field for {producer}")
         if values.get("backend", "").lower() != expected:
             errors.append(f"Expected {expected} strict image proof for {producer}")
         if golden:

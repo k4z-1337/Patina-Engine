@@ -196,8 +196,8 @@ class HostedParity(unittest.TestCase):
             "wasi/t20": ["blast:tests/blast.rs::the_3d_wall_against_the_gates"],
             "wasi/t21": ["gate:tests/gate.rs::dump_trail"],
             "wasi/t34": ["engine_net:unittests src/lib.rs::dedicated::tests::v3_journal_cost"],
-            "vulkan/suites": ["gpu_look_post:tests/gpu_look_post.rs::post_stack_cost"],
-            "gl/suites": ["gpu_look_post:tests/gpu_look_post.rs::post_stack_cost"],
+            "vulkan/suites": ["engine_render/gpu_look_post:tests/gpu_look_post.rs::post_stack_cost"],
+            "gl/suites": ["engine_render/gpu_look_post:tests/gpu_look_post.rs::post_stack_cost"],
         })
 
     def test_drift_is_rejected(self):
@@ -374,23 +374,30 @@ BACKEND = "[gpu_backend] backend=Vulkan name=llvmpipe (LLVM 22.1.2, 256 bits) dr
 
 
 def strict_lines(mesh3d):
-    common = "SHA-256 verified on pinned driver:"
-    backend = "backend=Vulkan"
-    name = 'name="llvmpipe (LLVM 22.1.2, 256 bits)"'
+    message = "SHA-256 verified on pinned driver:"
+    adapter = 'backend=Vulkan name="llvmpipe (LLVM 22.1.2, 256 bits)"'
     digest = "ab" * 32
     pair = f"scene_sha256={digest} output_sha256={digest}"
     producers = ["gpu_2d_cross_build_pin"]
     if mesh3d:
-        producers.extend(["gpu_3d_m3", "gpu_3d_m4", "gpu_3d_m5", "gpu_3d_m6"])
-        yield f"[gpu_3d_m2] STRICT {common} {backend} {name} {pair}"
-        for num, label in [(4, "shadow"), (5, "M5"), (6, "M6")]:
-            yield (f"[gpu_3d_m{num}] STRICT 3D {label} golden {common} {backend} {name} "
-                   f"{label.lower()}_3d_output_sha256={digest}")
+        producers.extend(f"gpu_3d_m{num}" for num in range(2, 7))
     for producer in producers:
-        flag = f" mesh3d={str(mesh3d).lower()}" if producer == producers[0] else ""
-        for frame in ("canonical_d1", "frac_d2"):
-            extra = f" filt_output_sha256={digest}" if frame == "frac_d2" else ""
-            yield f"[{producer}] STRICT {common} frame={frame} {backend}{flag} {name} {pair}{extra}"
+        prefix = f"[{producer}] STRICT"
+        path = f"target/debug/build/engine_render/0123456789abcdef/out/{producer}-0123456789abcdef"
+        block = [f"     Running tests/{producer}.rs ({path})", "running 1 test", "test images ... ok"]
+        if producer == "gpu_3d_m2":
+            block.append(f"{prefix} {message} {adapter} {pair}")
+        else:
+            flag = f" mesh3d={str(mesh3d).lower()}" if producer == producers[0] else ""
+            for frame in ("canonical_d1", "frac_d2"):
+                extra = f" filt_output_sha256={digest}" if frame == "frac_d2" else ""
+                block.append(f"{prefix} {message} frame={frame} {adapter}{flag} {pair}{extra}")
+            label = {"gpu_3d_m4": "shadow", "gpu_3d_m5": "M5", "gpu_3d_m6": "M6"}.get(producer)
+            if label:
+                block.append(f"{prefix} 3D {label} golden {message} {adapter} "
+                             f"{label.lower()}_3d_output_sha256={digest}")
+        block.append("test result: ok. 1 passed; 0 failed; 0 ignored")
+        yield "\n".join(block)
 
 
 SUITE_MARKERS = [CPU, BACKEND, *strict_lines(False), "gpu_ui on Vulkan", "gpu_text on Vulkan",
@@ -441,11 +448,26 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
             row, errors = evidence("wasi", "t01", bad, baseline)
             self.assertTrue(row["missing_required"])
             self.assertTrue(errors)
+        self.assertIn("Missing Cargo package", str(parse_tests(first + second + OK)[3]))
         again = run("engine_gpu", "d" * 16)
         ignored = again.replace("... ok", "... ignored").replace(
             "1 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 1 ignored")
         for bad in (first + OK, first + again, first + second + again, first + second + ignored):
             self.assertIn("Duplicate libtest result", str(parse_tests(bad)[3]))
+
+    def test_new_target_cannot_rename_or_replace_an_existing_package(self):
+        def run(owner, target):
+            return OK.replace("debug/deps/", f"debug/build/{owner}/0123456789abcdef/out/").replace(
+                "camera_rig", target)
+
+        left = run("engine_gpu", "camera_rig")
+        right = run("engine_gpu_3d", "extra")
+        baseline = {"required": [f"engine_gpu/{NAME}"], "ignored": []}
+        addition = run("engine_gpu_3d", "camera_rig").replace("camera_view", "other")
+        for log in (left + right, left + right + addition):
+            self.assertFalse(evidence("wasi", "t01", log, baseline)[1])
+        moved = run("engine_gpu_3d", "camera_rig") + run("engine_gpu", "extra")
+        self.assertTrue(evidence("wasi", "t01", moved, baseline)[0]["missing_required"])
 
     def test_results_must_reconcile_even_when_the_total_looks_right(self):
         failed = OK.replace("... ok", "... FAILED").replace("ok. 1 passed; 0 failed",
@@ -557,6 +579,17 @@ class Backends(unittest.TestCase):
                     bad = log.replace(old, new)
                     self.assertNotEqual(log, bad)
                     self.assertTrue(evidence("vulkan", step, bad, ONE)[1])
+
+    def test_strict_proof_must_belong_to_its_test_binary(self):
+        good = OK + "\n".join(SUITE_MARKERS)
+        pin = next(line for line in good.splitlines() if "] STRICT " in line)
+        for bad in (good.replace(pin, "") + "\n" + pin,
+                    good.replace("tests/gpu_2d_cross_build_pin.rs", "tests/other.rs"),
+                    good.replace("/build/engine_render/", "/build/other/"),
+                    good.replace(pin, pin + " mesh3d=true"),
+                    good.replace(pin, pin + " output_sha256=" + "cd" * 32)):
+            with self.subTest(mutation=bad):
+                self.assertTrue(evidence("vulkan", "suites", bad, ONE)[1])
 
     def test_cpu_llvmpipe_and_mixed_adapters(self):
         good = OK + "\n".join(SUITE_MARKERS)
