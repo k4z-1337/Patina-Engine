@@ -148,6 +148,7 @@ fn mixed_sets_preview_commit_and_reverse_each_field_as_one_edit() {
             ViewStatus {
                 projection,
                 diagnostics_mode: mode,
+                studio_controls: None,
                 center_world: projection.project(panned).unwrap(),
                 revision,
                 can_undo,
@@ -357,15 +358,17 @@ fn viewport_ops_schema_matches_the_typed_commands() {
     assert_eq!(schema["type"], "array");
     assert_eq!(schema["minItems"], 1);
     assert_eq!(schema["maxItems"], 16);
+    assert_eq!(schema["items"]["type"], "object");
     let variants = schema["items"]["oneOf"].as_array().unwrap();
-    assert_eq!(variants.len(), 3);
+    assert_eq!(variants.len(), 4);
+    let studio = &variants[3];
     let (set, history, diagnostics) = (&variants[0], &variants[1], &variants[2]);
     for (variant, fields) in [
         (set, &["op", "projection"][..]),
         (history, &["op"]),
         (diagnostics, &["op", "mode"]),
+        (studio, &["op", "controls"]),
     ] {
-        assert_eq!(variant["type"], "object");
         assert_eq!(variant["additionalProperties"], false);
         assert_eq!(
             variant["properties"].as_object().unwrap().len(),
@@ -381,7 +384,13 @@ fn viewport_ops_schema_matches_the_typed_commands() {
     assert_eq!(modes.len(), 3);
     assert_eq!(projections.len(), 2);
     assert_eq!(history_ids.len(), 2);
-    for command in [FLAT, ISO, OFF, SUMMARY, PANEL, Undo {}, Redo {}] {
+    let desktop = ViewportOp::Studio {
+        controls: engine_scene::viewport::studio::StudioPatch {
+            mcp: Some(true),
+            ..Default::default()
+        },
+    };
+    for command in [FLAT, ISO, OFF, SUMMARY, PANEL, desktop, Undo {}, Redo {}] {
         let wire = serde_json::to_value(command).unwrap();
         assert_eq!(command.tier(), engine_scene::tier::Tier::Write);
         assert_eq!(
@@ -396,6 +405,11 @@ fn viewport_ops_schema_matches_the_typed_commands() {
             SetDiagnostics { .. } => {
                 assert_eq!(wire["op"], diagnostics["properties"]["op"]["const"]);
                 assert!(modes.contains(&wire["mode"]));
+            }
+            ViewportOp::Studio { .. } => {
+                assert_eq!(wire["op"], studio["properties"]["op"]["const"]);
+                assert_eq!(wire["controls"]["mcp"], true);
+                assert_eq!(studio["properties"]["controls"]["minProperties"], 1);
             }
             Undo {} | Redo {} => assert!(history_ids.contains(&wire["op"])),
         }

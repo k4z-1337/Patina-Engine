@@ -4,6 +4,9 @@
 //! coordinate never feeds back on a projection switch.
 //! Neither the viewport nor its history is part of a saved scene.
 
+pub mod studio;
+use studio::{StudioControls, StudioPatch};
+
 use crate::{
     Change, ChangeKind, ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack,
     tier::Tier,
@@ -52,6 +55,8 @@ pub enum ViewportOp {
     SetProjection { projection: GridProjection },
     #[serde(rename = "viewport.set_diagnostics")]
     SetDiagnostics { mode: DiagnosticsMode },
+    #[serde(rename = "viewport.studio")]
+    Studio { controls: StudioPatch },
     #[serde(rename = "viewport.undo")]
     Undo {},
     #[serde(rename = "viewport.redo")]
@@ -61,12 +66,16 @@ pub enum ViewportOp {
 impl ViewportOp {
     #[must_use]
     pub const fn tier(self) -> Tier {
-        Tier::Write
+        match self {
+            Self::Studio { controls } if controls.playing.is_some() => Tier::Execute,
+            _ => Tier::Write,
+        }
     }
 }
 
 /// The host supplies the current center and session context.
 /// Only the typed operations are command data.
+#[derive(Clone, Copy)]
 pub struct ViewRequest<'a> {
     pub ops: &'a [ViewportOp],
     pub logical_center: Vec2,
@@ -80,6 +89,9 @@ pub struct ViewRequest<'a> {
 pub struct ViewStatus {
     pub projection: GridProjection,
     pub diagnostics_mode: DiagnosticsMode,
+    /// Actual settings on a read and target settings in a Studio preview.
+    /// Absent when the map is parked or standalone.
+    pub studio_controls: Option<StudioControls>,
     /// Projected view-world pixels.
     pub center_world: Vec2,
     pub revision: u64,
@@ -102,6 +114,7 @@ struct Settings {
     projection: GridProjection,
     diagnostics_mode: DiagnosticsMode,
     projection_pinned: bool,
+    studio: StudioControls,
 }
 
 /// Only swap fields changed by this batch. An authored projection can change
@@ -110,10 +123,12 @@ struct Settings {
 struct ViewEdit {
     projection: Option<GridProjection>,
     diagnostics_mode: Option<DiagnosticsMode>,
+    studio: StudioPatch,
 }
 
 impl ViewEdit {
     fn swap(&mut self, view: &mut Settings) {
+        self.studio.swap(&mut view.studio);
         if let Some(projection) = &mut self.projection {
             std::mem::swap(&mut view.projection, projection);
             // Once a projection was chosen, undo and redo keep their own view.
@@ -127,6 +142,12 @@ impl ViewEdit {
 
 impl EditorCommand<Settings> for ViewEdit {
     fn label(&self) -> &str {
+        if self.studio.playing.is_some() {
+            return "Change Studio Play state";
+        }
+        if !self.studio.is_empty() {
+            return "Change Studio workspace";
+        }
         match (self.projection, self.diagnostics_mode) {
             (Some(_), None) => "Set viewport projection",
             (None, Some(_)) => "Set viewport diagnostics",
@@ -163,6 +184,7 @@ impl EditorCommand<Settings> for ViewEdit {
 pub struct Viewport {
     settings: Settings,
     history: UndoStack<Settings>,
+    last_tier: Tier,
 }
 
 impl Default for Viewport {
@@ -180,6 +202,7 @@ impl Viewport {
                 ..Settings::default()
             },
             history: UndoStack::local(),
+            last_tier: Tier::Read,
         }
     }
 
@@ -207,10 +230,16 @@ impl Viewport {
         self.history.log()
     }
 
+    /// Tier of the last committed action, including history navigation.
+    pub fn last_tier(&self) -> Tier {
+        self.last_tier
+    }
+
     pub fn status(&self, logical_center: Vec2) -> Result<ViewStatus, ViewError> {
         Ok(ViewStatus {
             projection: self.settings.projection,
             diagnostics_mode: self.settings.diagnostics_mode,
+            studio_controls: None,
             center_world: self.settings.projection.project(logical_center)?,
             revision: self.revision(),
             can_undo: self.history.undo_len() > 0,
@@ -225,6 +254,30 @@ impl Viewport {
         request: ViewRequest<'_>,
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
+    ) -> Result<ViewStatus, ViewError> {
+        self.run(request, registry, prefabs, None, false)
+    }
+
+    /// Execute against an active Studio desktop. The owner supplies its state
+    /// on every call, even on undo, so changes in other fields survive.
+    pub fn execute_hosted(
+        &mut self,
+        request: ViewRequest<'_>,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        current: StudioControls,
+        allow_execution: bool,
+    ) -> Result<ViewStatus, ViewError> {
+        self.run(request, registry, prefabs, Some(current), allow_execution)
+    }
+
+    fn run(
+        &mut self,
+        request: ViewRequest<'_>,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        current: Option<StudioControls>,
+        allow_execution: bool,
     ) -> Result<ViewStatus, ViewError> {
         let ViewRequest {
             ops,
@@ -260,6 +313,14 @@ impl Viewport {
             });
         }
         let mut result = self.status(logical_center)?;
+        result.studio_controls = current;
+        let unavailable = || ViewError {
+            code: "studio_unavailable",
+            path: "ops",
+            expected: "active shared Studio workspace".into(),
+            got: "standalone or parked map".into(),
+            hint: "Switch to the shared tab in Studio and read viewport again.",
+        };
         let within_limit = u32::try_from(ops.len()).is_ok_and(|n| n <= MAX_OPS);
         let invalid_batch = |reason: &str| ViewError {
             code: "invalid_view_batch",
@@ -311,10 +372,27 @@ impl Viewport {
                             edit.diagnostics_mode =
                                 (mode != self.settings.diagnostics_mode).then_some(mode);
                         }
+                        ViewportOp::Studio { controls } => {
+                            if current.is_none() {
+                                return Err(unavailable());
+                            }
+                            if controls.is_empty() {
+                                return Err(invalid_batch("empty Studio change"));
+                            }
+                            if controls.playing.is_some()
+                                && (ops.len() != 1 || !controls.play_only())
+                            {
+                                return Err(invalid_batch("send a Play change by itself"));
+                            }
+                            edit.studio.overlay(controls);
+                        }
                         ViewportOp::Undo {} | ViewportOp::Redo {} => {
                             return Err(invalid_batch("mixed history operations"));
                         }
                     }
+                }
+                if let Some(state) = current {
+                    edit.studio.remove_unchanged(&state);
                 }
                 if edit == ViewEdit::default() {
                     return Ok(result);
@@ -333,16 +411,38 @@ impl Viewport {
                 (ChangeKind::Edit, edit)
             }
         };
+        if !edit.studio.is_empty() && current.is_none() {
+            return Err(unavailable());
+        }
+        // Check the *stored* inverse too. Undo and redo cannot be used to
+        // start a simulation through a connection without execute permission.
+        let tier = if edit.studio.playing.is_some() {
+            if !dry_run && !allow_execution {
+                return Err(ViewError {
+                    code: "permission_denied",
+                    path: "ops",
+                    expected: "writer with execute permission".into(),
+                    got: "no execute grant".into(),
+                    hint: "Preview the change or connect with --write --execute.",
+                });
+            }
+            Tier::Execute
+        } else {
+            Tier::Write
+        };
         self.history.next_revision().map_err(history_error)?;
         let mut target = self.settings;
+        target.studio = current.unwrap_or_default();
         let mut preview = edit;
         preview.swap(&mut target);
+        result.studio_controls = current.map(|_| target.studio);
         result.projection = target.projection;
         result.diagnostics_mode = target.diagnostics_mode;
         result.center_world = target.projection.project(logical_center)?;
         if dry_run {
             return Ok(result);
         }
+        self.settings.studio = current.unwrap_or_default();
         self.history.set_actor(actor);
         match kind {
             ChangeKind::Edit => self
@@ -358,6 +458,9 @@ impl Viewport {
                 .map(|_| ()),
         }
         .map_err(history_error)?;
-        self.status(logical_center)
+        self.last_tier = tier;
+        let mut status = self.status(logical_center)?;
+        status.studio_controls = current.map(|_| self.settings.studio);
+        Ok(status)
     }
 }

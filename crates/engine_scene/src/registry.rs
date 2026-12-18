@@ -742,20 +742,25 @@ impl ComponentRegistry {
     pub fn viewport_ops_schema() -> Value {
         use crate::viewport::{DiagnosticsMode, GridProjection, MAX_OPS, ViewportOp};
         let id = |op: ViewportOp| json!(op)["op"].take();
-        json!({"type":"array", "minItems":1, "maxItems":MAX_OPS, "items":{"oneOf":[
-            {"type":"object","additionalProperties":false,
+        json!({"type":"array", "minItems":1, "maxItems":MAX_OPS, "items":{"type":"object","oneOf":[
+            {"additionalProperties":false,
              "properties":{
                 "op":{"const":id(ViewportOp::SetProjection { projection: GridProjection::Orthogonal })},
                 "projection":{"enum":[GridProjection::Orthogonal,GridProjection::Isometric2to1]}
              }, "required":["op","projection"]},
-            {"type":"object","additionalProperties":false,
+            {"additionalProperties":false,
              "properties":{"op":{"enum":[id(ViewportOp::Undo {}), id(ViewportOp::Redo {})]}},
              "required":["op"]},
-            {"type":"object","additionalProperties":false,
+            {"additionalProperties":false,
              "properties":{
                 "op":{"const":id(ViewportOp::SetDiagnostics { mode: DiagnosticsMode::Off })},
                 "mode":{"enum":[DiagnosticsMode::Off,DiagnosticsMode::Summary,DiagnosticsMode::Panel]}
-             }, "required":["op","mode"]}
+             }, "required":["op","mode"]},
+            {"additionalProperties":false,
+             "properties":{
+                "op":{"const":id(ViewportOp::Studio { controls: Default::default() })},
+                "controls":{"type":"object","minProperties":1}
+             }, "required":["op","controls"]}
         ]}})
     }
 

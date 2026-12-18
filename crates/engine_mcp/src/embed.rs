@@ -156,6 +156,8 @@ pub struct OpenedMap {
 
 /// Validated arguments supplied by the session. The owner provides the center.
 pub struct ViewEdit<'a> {
+    /// The authenticated connection's own execution grant, including the host ceiling.
+    pub allow_execution: bool,
     pub ops: &'a [engine_scene::viewport::ViewportOp],
     pub expected_revision: u64,
     pub dry_run: bool,

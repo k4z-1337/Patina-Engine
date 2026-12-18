@@ -4,7 +4,6 @@ use super::{Disk, Session, ToolResult, decimal, failure};
 use crate::embed::{LentFiles, ViewEdit};
 use engine_scene::{
     ComponentRegistry,
-    tier::Tier,
     viewport::{MAX_OPS, ViewError, ViewportOp},
 };
 use glam::{DVec2, IVec2, Vec2};
@@ -159,6 +158,7 @@ impl Session {
             }
             self.require_revision_in(history, &edit.expected_revision)?;
             Some(ViewEdit {
+                allow_execution: self.executable(),
                 ops: &edit.ops,
                 expected_revision: decimal(&edit.expected_view_revision, "expected_view_revision")?,
                 actor: &self.actor,
@@ -241,6 +241,7 @@ impl Session {
                 }
                 _ => return Err(unavailable()),
             };
+        let tier = viewport.last_tier();
         let audit: Vec<_> = viewport
             .audit()
             .map(|c| {
@@ -270,9 +271,13 @@ impl Session {
                 {
                     "Viewport projection"
                 }
+                Some([ViewportOp::Studio { controls }]) if controls.playing.is_some() => {
+                    "Studio Play state"
+                }
+                Some([ViewportOp::Studio { .. }]) => "Studio workspace",
                 _ => "Viewport settings",
             };
-            self.record_at(revision, "viewport", label, Tier::Write);
+            self.record_at(revision, "viewport", label, tier);
             if let Some(action) = self.audit.back_mut() {
                 action["scene"] = json!(scene);
                 action["view_revision"] = json!(view_revision);
@@ -284,6 +289,8 @@ impl Session {
             "logical_axes_in_view":status.projection.matrix().to_cols_array_2d(),
             "projection":status.projection, "logical_center":center.to_array(),
             "diagnostics_mode":status.diagnostics_mode,
+            "studio_controls":status.studio_controls,
+            "studio_controls_schema":ComponentRegistry::studio_controls_schema(),
             "center_world":status.center_world.to_array(),"display":display,
             "can_undo":status.can_undo, "can_redo":status.can_redo, "audit":audit,
             "ops_schema":ComponentRegistry::viewport_ops_schema()});
