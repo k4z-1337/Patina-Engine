@@ -535,7 +535,7 @@ def prove(directory, work):
     check(screen.manifest(project) == files, "Fixture copy differs")
     icds = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
     check(icds and icds[0].is_file(), "Missing lavapipe ICD")
-    options = SimpleNamespace(size=(1280, 800), geometry=screen.GEOMETRY, startup_timeout=45,
+    options = SimpleNamespace(size=(1280, 800), geometry=screen.GEOMETRY, paired_baseline=None, startup_timeout=45,
                               xvfb="/usr/bin/Xvfb", icd=icds[0], expect_adapter="llvmpipe")
     env = screen.environment(work, options, work / "cache")
     # All processes share this private cwd. A short relative session
