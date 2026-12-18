@@ -377,6 +377,7 @@ fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
         for dry_run in [true, false] {
             for bad in [
                 controls(json!({"grid":null})),
+                controls(json!({"comment_paused":null})),
                 controls(json!({"lighting_gizmos":null})),
                 controls(json!({"spline_gizmos":"on"})),
                 controls(json!({"theme":"sepia"})),
@@ -418,6 +419,8 @@ fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
             for op in [
                 controls(json!({"theme":"dark"})),
                 controls(json!({"files_focus":"search"})),
+                controls(json!({"drawer":"comments","focus":false})),
+                controls(json!({"comment_paused":true})),
                 json!({"op":"viewport.undo"}),
             ] {
                 let error = writer.viewport(studio, request(&parked, op, dry_run), false);
@@ -449,7 +452,28 @@ fn hosted_writer_can_undo_a_tab_during_play_but_cannot_stop_it() {
         let start = request(&before, controls(json!({"playing":true})), false);
         let running = player.viewport(studio, start, true);
 
-        let tool = request(&running, controls(json!({"tool":"eraser"})), false);
+        // Revealing Comments changes the workspace only. The writer can
+        // undo the reveal without obtaining permission to stop Play.
+        let reveal = controls(json!({"drawer":"comments","focus":false}));
+        let preview = viewer.viewport(studio, request(&running, reveal.clone(), true), true);
+        assert_eq!(preview["studio_controls"]["drawer"], "comments");
+        assert_eq!(
+            viewer.read(studio)["studio_controls"],
+            running["studio_controls"]
+        );
+        let open = request(&running, reveal, false);
+        assert_eq!(
+            viewer.viewport(studio, open.clone(), false)["code"],
+            "permission_denied"
+        );
+        let opened = writer.viewport(studio, open, true);
+        assert_eq!(opened["studio_controls"], preview["studio_controls"]);
+        assert_eq!(opened["studio_controls"]["playing"], true);
+        let undo = request(&opened, json!({"op":"viewport.undo"}), false);
+        let back = writer.viewport(studio, undo, true);
+        assert_eq!(back["studio_controls"], running["studio_controls"]);
+
+        let tool = request(&back, controls(json!({"tool":"eraser"})), false);
         let denied = viewer.viewport(studio, tool.clone(), false);
         assert_eq!(denied["code"], "permission_denied");
         assert_eq!(denied["mutated"], false);
@@ -644,6 +668,142 @@ fn hosted_files_focus_never_leaks_through_play() {
             playing["view_revision"]
         );
         assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        player.close(studio);
+    });
+}
+
+#[test]
+fn hosted_comment_pause_requires_execution_lease_and_preserves_the_focus_inverse() {
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        let mut player = Client::with_grants(studio, sessions, "player", true, true);
+        let mut view = viewer.read(studio);
+        assert_eq!(
+            view["studio_controls_schema"]["properties"]["comment_paused"]["type"],
+            "boolean"
+        );
+        let pause = controls(json!({"comment_paused":true}));
+        let resume = controls(json!({"comment_paused":false}));
+        for op in [pause.clone(), resume.clone()] {
+            for preview in [true, false] {
+                let edit = request(&view, op.clone(), preview);
+                let error = player.viewport(studio, edit, false);
+                assert_eq!(error["code"], "studio_not_playing", "{error}");
+                assert_eq!(error["mutated"], false);
+            }
+        }
+        let play = request(&view, controls(json!({"playing":true})), false);
+        view = player.viewport(studio, play, true);
+        let focus = request(
+            &view,
+            controls(json!({"drawer":"console","focus":true})),
+            false,
+        );
+        view = writer.viewport(studio, focus, true);
+        let focused = view["studio_controls"].clone();
+        assert_eq!(focused["focus"], true);
+        assert_eq!(focused["drawer"], "console");
+
+        for edit in [
+            request(
+                &view,
+                controls(json!({"comment_paused":true,"grid":true})),
+                false,
+            ),
+            with_diagnostics(&view, pause.clone(), true),
+        ] {
+            assert_eq!(
+                player.viewport(studio, edit, false)["code"],
+                "invalid_view_batch"
+            );
+        }
+        let held = studio.lease_command("acquire", None, false).unwrap();
+        let blocked = request(&view, pause.clone(), false);
+        assert_eq!(
+            player.viewport(studio, blocked, false)["code"],
+            "lease_held"
+        );
+        studio
+            .lease_command("release", held["lease"]["lease_id"].as_str(), false)
+            .unwrap();
+
+        let undo = json!({"op":"viewport.undo"});
+        let redo = json!({"op":"viewport.redo"});
+        let mut paused = focused.clone();
+        paused["comment_paused"] = json!(true);
+        paused["focus"] = json!(false);
+        paused["drawer"] = json!("comments");
+        let mut resumed = paused.clone();
+        resumed["comment_paused"] = json!(false);
+        for (op, target) in [
+            (pause, &paused),
+            (undo.clone(), &focused),
+            (redo.clone(), &paused),
+            (resume, &resumed),
+            (undo, &paused),
+            (redo, &resumed),
+        ] {
+            let preview = request(&view, op.clone(), true);
+            let proposed = viewer.viewport(studio, preview, true);
+            assert_eq!(&proposed["studio_controls"], target);
+            assert_eq!(proposed["view_revision"], view["view_revision"]);
+            let commit = request(&view, op, false);
+            let denied = writer.viewport(studio, commit.clone(), false);
+            assert_eq!(denied["code"], "permission_denied", "{denied}");
+            assert_eq!(denied["mutated"], false);
+            let current = viewer.read(studio);
+            assert_eq!(current["studio_controls"], view["studio_controls"]);
+            assert_eq!(current["audit"], view["audit"]);
+            let result = player.viewport(studio, commit, true);
+            view = viewer.read(studio);
+            assert_eq!(&result["studio_controls"], target);
+            assert_eq!(&view["studio_controls"], target);
+            assert_eq!(view["revision"], current["revision"]);
+        }
+        // A repeated explicit target is still execute-tier. An authorized
+        // no-op never consumes history or reopens a drawer.
+        let same = request(&view, controls(json!({"comment_paused":false})), false);
+        assert_eq!(
+            writer.viewport(studio, same.clone(), false)["code"],
+            "permission_denied"
+        );
+        let unchanged = player.viewport(studio, same, true);
+        assert_eq!(unchanged["view_revision"], view["view_revision"]);
+        assert_eq!(unchanged["audit"], view["audit"]);
+        let log = actions(&mut viewer, studio);
+        assert_eq!(log.len(), 8);
+        for action in &log[2..] {
+            assert_eq!(action["tier"], "execute");
+            assert_eq!(action["actor"], "stdio:player");
+        }
+        // Switching maps ends the preview outside the viewport command.
+        // Old pause history remains navigable when the map returns. No
+        // pause inverse can start Play or report a paused Edit session.
+        studio.open_project_file(OTHER);
+        assert!(studio.pie.is_none());
+        studio.open_project_file(MAIN);
+        view = viewer.read(studio);
+        let undo = json!({"op":"viewport.undo"});
+        for (op, drawer, focus) in [
+            (undo.clone(), "comments", false),
+            (undo, "console", true),
+            (json!({"op":"viewport.redo"}), "comments", false),
+        ] {
+            let edit = request(&view, op, false);
+            assert_eq!(
+                writer.viewport(studio, edit.clone(), false)["code"],
+                "permission_denied"
+            );
+            view = player.viewport(studio, edit, true);
+            let current = &view["studio_controls"];
+            assert_eq!(current["drawer"], drawer);
+            assert_eq!(current["focus"], focus);
+            assert_eq!(current["playing"], false);
+            assert_eq!(current["comment_paused"], false);
+            assert!(studio.pie.is_none());
+        }
+        viewer.close(studio);
+        writer.close(studio);
         player.close(studio);
     });
 }

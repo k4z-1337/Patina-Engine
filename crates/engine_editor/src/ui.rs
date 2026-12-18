@@ -841,8 +841,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
         });
 
         ui.menu_button("View", |ui| {
-            if ui.button("Comments (#DBG)").clicked() {
-                crate::comments::open_dock(studio);
+            if ui.button("Comments (#DBG)").clicked() && crate::comments::open_dock(studio) {
                 ui.close();
             }
             if ui

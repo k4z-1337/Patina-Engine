@@ -65,6 +65,10 @@ pub(super) fn zoom_at(index: usize) -> Zoom {
 }
 
 impl StudioState {
+    pub(crate) fn comment_paused(&self) -> bool {
+        self.pie.as_ref().is_some_and(|pie| pie.comment_paused)
+    }
+
     pub(crate) fn controls(&self) -> StudioControls {
         let w = &self.workspace;
         let camera = self.camera();
@@ -101,6 +105,7 @@ impl StudioState {
             camera_frame: camera.show_camera_frame,
             zoom: zoom_at(camera.zoom_index),
             playing: self.pie.is_some(),
+            comment_paused: self.comment_paused(),
         }
     }
 
@@ -156,7 +161,13 @@ impl StudioState {
     }
 
     pub(super) fn apply_controls(&mut self, old: StudioControls, next: StudioControls) {
-        if old == next || old.playing != next.playing {
+        if old == next {
+            return;
+        }
+        if let Some(pie) = &mut self.pie {
+            pie.comment_paused = next.comment_paused;
+        }
+        if old.playing != next.playing {
             return;
         }
         self.theme = next.theme.into();

@@ -83,6 +83,7 @@ pub(super) fn drawer(
     atlas: egui::TextureId,
 ) {
     ui.horizontal(|ui| {
+        let comments_only = s.pie.is_some() || !surfaces::active(s).supports_drawer;
         for (tab, label) in [
             (BottomTab::Problems, "Problems"),
             (BottomTab::Console, "Console"),
@@ -90,11 +91,18 @@ pub(super) fn drawer(
             (BottomTab::Comments, "Comments"),
             (BottomTab::TilePalette, "Tile palette"),
         ] {
+            if comments_only && tab != BottomTab::Comments {
+                continue;
+            }
             if ui.selectable_label(s.bottom_tab == tab, label).clicked() {
-                s.set_workspace(StudioPatch {
-                    drawer: Some(tab.into()),
-                    ..Default::default()
-                });
+                if tab == BottomTab::Comments {
+                    crate::comments::open_dock(s);
+                } else {
+                    s.set_workspace(StudioPatch {
+                        drawer: Some(tab.into()),
+                        ..Default::default()
+                    });
+                }
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

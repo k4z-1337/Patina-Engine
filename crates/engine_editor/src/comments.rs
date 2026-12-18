@@ -1,6 +1,6 @@
 //! Studio's 20 Hz local play adapter and stable scene-object comment dock.
 use crate::{
-    BottomTab, StudioState, UiMode, WorkspaceSurface,
+    StudioState,
     replay::{self, StudioIntent},
 };
 use engine_core::{Transform, ViewportConfig, jobs::JobCancelToken};
@@ -32,7 +32,7 @@ struct PlayLog {
     cancel: JobCancelToken,
     tick: u64,
     accumulator: f64,
-    interactions: usize,
+    interactions: u64,
 }
 struct Entry {
     path: PathBuf,
@@ -44,7 +44,6 @@ pub(crate) struct StudioComments {
     prefix: String,
     entries: Vec<Entry>,
     play: Option<PlayLog>,
-    paused: bool,
     request: bool,
     note: String,
     category: PinCategory,
@@ -52,12 +51,27 @@ pub(crate) struct StudioComments {
     edit_note: String,
     edit_category: PinCategory,
 }
-pub(crate) fn open_dock(studio: &mut StudioState) {
-    studio.ui_mode = UiMode::Advanced;
-    studio.focus_map_view = false;
-    studio.scripts.surface = WorkspaceSurface::Map;
-    studio.bottom_tab = BottomTab::Comments;
+
+/// Opening the drawer must leave the current document and any drafts in place.
+pub(crate) fn open_dock(studio: &mut StudioState) -> bool {
+    use engine_scene::viewport::{
+        ViewportOp,
+        studio::{Drawer, StudioPatch},
+    };
+    let op = ViewportOp::Studio {
+        controls: StudioPatch {
+            drawer: Some(Drawer::Comments),
+            focus: Some(false),
+            ..Default::default()
+        },
+    };
+    if let Err(error) = studio.apply_viewport(&[op], studio.view_revision(), false) {
+        studio.last_error_banner = Some(error.to_string());
+        return false;
+    }
+    true
 }
+
 impl StudioComments {
     fn data_root(&self) -> PathBuf {
         self.data.clone().unwrap_or_else(resolve_data_root)
@@ -103,13 +117,17 @@ impl StudioComments {
             .unwrap_or_default();
         let id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
         let dir = self.root().join(&id);
+        let Ok(starting_unix_secs) = i64::try_from(now.as_secs()) else {
+            studio.last_error_banner = Some("System clock out of range for recording.".into());
+            return;
+        };
         let header = SessionHeader {
             schema_version: 1,
             fixed_hz: 20,
             session_seed: 0,
             encounter_seed: 0,
             starting_area: studio.doc.name.clone(),
-            starting_unix_secs: now.as_secs() as i64,
+            starting_unix_secs,
             build: Default::default(),
         };
         let (writer, recording_error) = match replay::start_recording(&dir, studio, header) {
@@ -130,19 +148,14 @@ impl StudioComments {
     }
     pub fn stop(&mut self) {
         self.play = None;
-        self.paused = false;
         self.request = false;
     }
     pub fn toggle(&mut self, studio: &mut StudioState) {
-        if studio.pie.is_none() {
-            return;
-        }
-        self.paused = !self.paused;
-        if self.paused {
-            open_dock(studio);
-            if let Some(play) = &mut self.play {
-                play.interactions = 0;
-            }
+        if studio.pie.is_some() {
+            studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+                comment_paused: Some(!studio.comment_paused()),
+                ..Default::default()
+            });
         }
     }
     pub fn advance(&mut self, studio: &mut StudioState, dt: f32, movement: Vec2, interact: bool) {
@@ -165,14 +178,24 @@ impl StudioComments {
         // The menu's audio decoder needs frames even while the game is paused.
         studio.pump_menu_audio();
         // Under the scene's game menu, Play stands still: no fixed or script tick runs.
-        if self.paused || studio.game_menu_open() || !dt.is_finite() {
+        if studio.comment_paused() || studio.game_menu_open() || !dt.is_finite() {
             return;
         }
+        let Some(pending) = play.interactions.checked_add(u64::from(interact)) else {
+            studio.last_error_banner =
+                Some("Too many pending interactions. Start a new preview.".into());
+            return;
+        };
+        play.interactions = pending;
         play.accumulator += f64::from(dt.clamp(0., 0.1));
-        play.interactions += usize::from(interact);
         while play.accumulator >= 0.05 {
+            let Some(next_tick) = play.tick.checked_add(1) else {
+                studio.last_error_banner =
+                    Some("Recording tick limit reached. Start a new preview.".into());
+                return;
+            };
             play.accumulator -= 0.05;
-            play.tick += 1;
+            play.tick = next_tick;
             studio.step_play(0.05, movement);
             let mut intents = Vec::new();
             for _ in 0..std::mem::take(&mut play.interactions) {
@@ -232,7 +255,10 @@ impl StudioComments {
     }
     pub fn save(&mut self, studio: &StudioState, frame: &RgbaImage) -> Result<(), String> {
         let play = self.play.as_ref().ok_or("No recorded Play session")?;
-        if !self.paused {
+        if play.cancel.is_cancelled() {
+            return Err("Recording ended. Wait for a fresh Play frame before saving a pin.".into());
+        }
+        if !studio.comment_paused() {
             return Err("Pause a recorded Play session before saving a pin".into());
         }
         let xy = Self::point(studio)?;
@@ -357,7 +383,7 @@ impl StudioComments {
         ui.horizontal(|ui| {
             if studio.pie.is_some()
                 && ui
-                    .button(if self.paused {
+                    .button(if studio.comment_paused() {
                         "Resume (F9)"
                     } else {
                         "Pause and pin (F9)"
@@ -376,7 +402,7 @@ impl StudioComments {
                 }
             }
         });
-        if self.paused {
+        if studio.comment_paused() {
             let selected = studio
                 .selected_entity
                 .map_or("Preview player".into(), |id| {
@@ -538,6 +564,167 @@ mod coordinates;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f9_refusal_preserves_the_recording_and_pending_input_until_the_dock_can_open() {
+        use crate::ui::{StudioUiInteraction, draw_studio_ui};
+        use egui::{Context, Event, Key, Modifiers, Pos2, RawInput, Rect, TextureId, vec2};
+
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            focus: Some(true),
+            drawer: Some(engine_scene::viewport::studio::Drawer::Console),
+            ..Default::default()
+        });
+        let mut state = StudioUiInteraction::new();
+        state.comments.data = Some(data.path().to_owned());
+        state.comments.advance(&mut studio, 0., Vec2::ZERO, true);
+        let ctx = Context::default();
+        let frame = |studio: &mut StudioState, state: &mut StudioUiInteraction, pressed| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                events: vec![Event::Key {
+                    key: Key::F9,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let texture = TextureId::default();
+            ctx.run_ui(input, |ui| {
+                draw_studio_ui(ui, studio, state, texture, texture, 0.)
+            })
+            .textures_delta
+            .clear();
+        };
+        frame(&mut studio, &mut state, false);
+        let gesture = studio.start_gesture();
+        let controls = studio.controls();
+        let revision = studio.view_revision();
+        frame(&mut studio, &mut state, true);
+        assert!(
+            studio
+                .last_error_banner
+                .as_deref()
+                .unwrap()
+                .contains("view_gesture_active")
+        );
+        assert_eq!(studio.controls(), controls);
+        assert_eq!(studio.view_revision(), revision);
+        assert!(!state.visible_panels.contains(&"comments"));
+        assert!(!studio.comment_paused());
+        assert_eq!(state.comments.play.as_ref().unwrap().interactions, 1);
+
+        studio.undo.end_gesture(gesture);
+        frame(&mut studio, &mut state, false);
+        frame(&mut studio, &mut state, true);
+        assert!(state.visible_panels.contains(&"comments"));
+        assert!(studio.comment_paused());
+        assert_eq!(state.comments.play.as_ref().unwrap().interactions, 1);
+        let opened = studio.view_revision();
+        assert_eq!(opened, revision.checked_add(1).unwrap());
+        frame(&mut studio, &mut state, false);
+        frame(&mut studio, &mut state, true);
+        assert!(!studio.comment_paused());
+        assert_eq!(studio.view_revision(), opened.checked_add(1).unwrap());
+        let undo = engine_scene::viewport::ViewportOp::Undo {};
+        studio
+            .apply_viewport(&[undo], studio.view_revision(), false)
+            .unwrap();
+        assert!(studio.comment_paused());
+        studio
+            .apply_viewport(&[undo], studio.view_revision(), false)
+            .unwrap();
+        assert!(controls.focus);
+        assert_eq!(studio.controls(), controls);
+        assert_eq!(state.comments.play.as_ref().unwrap().interactions, 1);
+    }
+
+    #[test]
+    fn comment_pause_keeps_partial_ticks_and_inputs_until_a_successful_stop() {
+        use engine_scene::viewport::{ViewportOp, studio::StudioPatch};
+
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.start_play().unwrap();
+        let mut dock = StudioComments {
+            data: Some(data.path().to_owned()),
+            ..Default::default()
+        };
+        dock.advance(&mut studio, 0.02, Vec2::ZERO, true);
+        let pending = |dock: &StudioComments| {
+            let log = dock.play.as_ref().unwrap();
+            (log.tick, log.accumulator.to_bits(), log.interactions)
+        };
+        let before = pending(&dock);
+        assert_eq!(before, (0, f64::from(0.02_f32).to_bits(), 1));
+        dock.toggle(&mut studio);
+        dock.advance(&mut studio, 0.1, Vec2::X, true);
+        studio.step_play(0.1, Vec2::X);
+        assert_eq!(
+            studio.pie.as_ref().unwrap().elapsed_secs.to_bits(),
+            0_f32.to_bits()
+        );
+        assert_eq!(pending(&dock), before);
+
+        let undo = ViewportOp::Undo {};
+        studio
+            .apply_viewport(&[undo], studio.view_revision(), false)
+            .unwrap();
+        assert!(!studio.comment_paused());
+        dock.advance(&mut studio, 0.04, Vec2::ZERO, false);
+        assert_eq!(pending(&dock).0, 1);
+        assert_eq!(pending(&dock).2, 0);
+        dock.advance(&mut studio, 0., Vec2::ZERO, true);
+        studio
+            .apply_viewport(&[ViewportOp::Redo {}], studio.view_revision(), false)
+            .unwrap();
+        assert!(studio.comment_paused());
+
+        let live = studio.controls();
+        let before = pending(&dock);
+        assert_eq!(before.2, 1);
+        let token = studio.pie.as_ref().unwrap().session.cancel_token.clone();
+        let stop = ViewportOp::Studio {
+            controls: StudioPatch {
+                playing: Some(false),
+                ..Default::default()
+            },
+        };
+        let revision = studio.view_revision();
+        let proposed = studio
+            .apply_viewport(&[stop], revision, true)
+            .unwrap()
+            .studio_controls
+            .unwrap();
+        assert!(!proposed.playing && !proposed.comment_paused);
+        let gesture = studio.start_gesture();
+        let refusal = studio.apply_viewport(&[stop], revision, false).unwrap_err();
+        assert_eq!(refusal.code, "view_gesture_active");
+        studio.undo.end_gesture(gesture);
+        assert_eq!(studio.controls(), live);
+        assert_eq!(studio.view_revision(), revision);
+        assert!(!token.is_cancelled());
+        assert_eq!(pending(&dock), before);
+
+        studio.apply_viewport(&[stop], revision, false).unwrap();
+        assert!(token.is_cancelled());
+        assert!(!studio.comment_paused());
+        // Stop and Undo Stop can both arrive before the next UI frame.
+        studio
+            .apply_viewport(&[undo], studio.view_revision(), false)
+            .unwrap();
+        assert_eq!(studio.controls(), live);
+        let stale = dock.save(&studio, &RgbaImage::solid(640, 360, [0, 0, 0, 255]));
+        assert!(stale.unwrap_err().contains("Recording ended"));
+        dock.advance(&mut studio, 0.1, Vec2::ZERO, true);
+        assert_eq!(pending(&dock), (0, 0_f64.to_bits(), 0));
+        assert!(!dock.play.as_ref().unwrap().cancel.is_cancelled());
+    }
 
     /// Without a running preview, advancing the recorder does nothing.
     #[test]

@@ -431,6 +431,9 @@ enum PlayFeedback {
 
 /// Live Play-In-Editor runtime wrapping an isolated `PreviewSession` (`S4`).
 pub struct LivePieRuntime {
+    // The F9 pause belongs to this preview. Its only setter is the hosted
+    // viewport command, independent of the game menu.
+    comment_paused: bool,
     /// Isolated ECS `App` + `World` forked from `SceneDocument`.
     pub session: PreviewSession,
     /// Controlled player entity inside `session.world()`.
@@ -5301,6 +5304,7 @@ impl StudioState {
 
         self.clear_file_focus_request();
         self.pie = Some(LivePieRuntime {
+            comment_paused: false,
             session,
             player_entity,
             npc_patrols,
@@ -5490,6 +5494,9 @@ impl StudioState {
         let Some(pie) = &mut self.pie else {
             return;
         };
+        if pie.comment_paused {
+            return;
+        }
         // The map as Play started on it, not as edited since.
         let ts = pie.map.tile_size;
         let projection = pie.map.projection;

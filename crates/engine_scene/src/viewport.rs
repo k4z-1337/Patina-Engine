@@ -67,7 +67,7 @@ impl ViewportOp {
     #[must_use]
     pub const fn tier(self) -> Tier {
         match self {
-            Self::Studio { controls } if controls.playing.is_some() => Tier::Execute,
+            Self::Studio { controls } if controls.needs_execution() => Tier::Execute,
             _ => Tier::Write,
         }
     }
@@ -129,6 +129,12 @@ struct ViewEdit {
 impl ViewEdit {
     fn swap(&mut self, view: &mut Settings) {
         self.studio.swap(&mut view.studio);
+        // A map switch stops Play outside viewport history. A stored pause
+        // can still restore its drawer and focus on return, but can never
+        // pause a missing session or start Play implicitly.
+        if !view.studio.playing {
+            view.studio.comment_paused = false;
+        }
         if let Some(projection) = &mut self.projection {
             std::mem::swap(&mut view.projection, projection);
             // Once a projection was chosen, undo and redo keep their own view.
@@ -144,6 +150,9 @@ impl EditorCommand<Settings> for ViewEdit {
     fn label(&self) -> &str {
         if self.studio.playing.is_some() {
             return "Change Studio Play state";
+        }
+        if self.studio.comment_paused.is_some() {
+            return "Change Studio comment pause";
         }
         if !self.studio.is_empty() {
             return "Change Studio workspace";
@@ -327,9 +336,9 @@ impl Viewport {
             path: "ops",
             expected: format!("1 to {MAX_OPS} sets or one undo or redo"),
             got: reason.into(),
-            hint: "Send a history operation by itself.",
+            hint: "Send history, playing or comment_paused changes individually.",
         };
-        let (kind, edit) = match ops {
+        let (kind, mut edit) = match ops {
             [] => return Err(invalid_batch("empty batch")),
             _ if !within_limit => return Err(invalid_batch("too many operations")),
             [op @ (ViewportOp::Undo {} | ViewportOp::Redo {})] => {
@@ -384,6 +393,11 @@ impl Viewport {
                             {
                                 return Err(invalid_batch("send a Play change by itself"));
                             }
+                            if controls.comment_paused.is_some()
+                                && (ops.len() != 1 || !controls.pause_only())
+                            {
+                                return Err(invalid_batch("send a comment pause change by itself"));
+                            }
                             edit.studio.overlay(controls);
                         }
                         ViewportOp::Undo {} | ViewportOp::Redo {} => {
@@ -391,23 +405,6 @@ impl Viewport {
                         }
                     }
                 }
-                if let Some(state) = current {
-                    edit.studio.remove_unchanged(&state);
-                }
-                if edit == ViewEdit::default() {
-                    return Ok(result);
-                }
-                if self.history.undo_len() >= HISTORY_LIMIT {
-                    return Err(ViewError {
-                        code: "view_history_full",
-                        path: "ops",
-                        expected: "room for a viewport change".into(),
-                        got: "4096 live edits".into(),
-                        hint: "Undo a viewport change first.",
-                    });
-                }
-                result.can_undo = true;
-                result.can_redo = false;
                 (ChangeKind::Edit, edit)
             }
         };
@@ -416,7 +413,7 @@ impl Viewport {
         }
         // Check the *stored* inverse too. Undo and redo cannot be used to
         // start a simulation through a connection without execute permission.
-        let tier = if edit.studio.playing.is_some() {
+        let tier = if edit.studio.needs_execution() {
             if !dry_run && !allow_execution {
                 return Err(ViewError {
                     code: "permission_denied",
@@ -430,6 +427,48 @@ impl Viewport {
         } else {
             Tier::Write
         };
+        if matches!(kind, ChangeKind::Edit)
+            && edit.studio.comment_paused.is_some()
+            && !current.is_some_and(|state| state.playing)
+        {
+            return Err(ViewError {
+                code: "studio_not_playing",
+                path: "ops[0].controls.comment_paused",
+                expected: "an active Play session".into(),
+                got: "Edit mode".into(),
+                hint: "Start Play before pausing or resuming it.",
+            });
+        }
+        if matches!(kind, ChangeKind::Edit) {
+            if let Some(state) = current {
+                // Pause reveals the dock in the same command. Store just the
+                // changed fields so undo restores the exact drawer and focus.
+                // Resume leaves them alone. Never re-expand a stored inverse.
+                if edit.studio.comment_paused == Some(true) && !state.comment_paused {
+                    edit.studio.drawer = Some(studio::Drawer::Comments);
+                    edit.studio.focus = Some(false);
+                }
+                // Undo Stop starts a fresh session in its former pause mode.
+                if edit.studio.playing == Some(false) && state.comment_paused {
+                    edit.studio.comment_paused = Some(false);
+                }
+                edit.studio.remove_unchanged(&state);
+            }
+            if edit == ViewEdit::default() {
+                return Ok(result);
+            }
+            if self.history.undo_len() >= HISTORY_LIMIT {
+                return Err(ViewError {
+                    code: "view_history_full",
+                    path: "ops",
+                    expected: "room for a viewport change".into(),
+                    got: "4096 live edits".into(),
+                    hint: "Undo a viewport change first.",
+                });
+            }
+            result.can_undo = true;
+            result.can_redo = false;
+        }
         self.history.next_revision().map_err(history_error)?;
         let mut target = self.settings;
         target.studio = current.unwrap_or_default();

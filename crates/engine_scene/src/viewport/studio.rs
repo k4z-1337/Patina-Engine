@@ -121,9 +121,23 @@ controls! {
     camera_frame: bool => flag(),
     zoom: Zoom => Zoom::schema(),
     playing: bool => flag(),
+    comment_paused: bool => flag(),
 }
 
 impl StudioPatch {
+    pub(super) const fn needs_execution(&self) -> bool {
+        self.playing.is_some() || self.comment_paused.is_some()
+    }
+
+    pub(super) fn pause_only(&self) -> bool {
+        self.comment_paused.is_some()
+            && Self {
+                comment_paused: None,
+                ..*self
+            }
+            .is_empty()
+    }
+
     /// Play starts or stops a live simulation and is always a separate command.
     pub fn play_only(&self) -> bool {
         self.playing.is_some()

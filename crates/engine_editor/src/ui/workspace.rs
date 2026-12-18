@@ -225,10 +225,11 @@ pub(super) fn draw(
             .exact_size(30.)
             .show(root, |ui| diagnostics::summary(ui, s.current_stats()));
     }
+    // The Comments dock can accompany a script or the running game.
+    // Neither requires switching tabs or revealing other editing tools.
     if s.ui_mode == UiMode::Advanced
         && !s.focus_map_view
-        && surface.supports_drawer
-        && s.pie.is_none()
+        && (s.bottom_tab == BottomTab::Comments || (surface.supports_drawer && s.pie.is_none()))
     {
         panel(root, &OUTPUT, s, state, atlas, 0.);
     }

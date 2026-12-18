@@ -280,6 +280,9 @@ impl Session {
                 Some([ViewportOp::Studio { controls }]) if controls.playing.is_some() => {
                     "Studio Play state"
                 }
+                Some([ViewportOp::Studio { controls }]) if controls.comment_paused.is_some() => {
+                    "Studio comment pause"
+                }
                 Some([ViewportOp::Studio { .. }]) => "Studio workspace",
                 _ => "Viewport settings",
             };

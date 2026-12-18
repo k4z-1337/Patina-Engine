@@ -325,6 +325,58 @@ fn status_and_drawer_buttons_share_the_typed_view_history() {
 }
 
 #[test]
+fn comments_menu_reveals_the_drawer_and_preserves_the_active_script_draft_through_undo() {
+    let mut s = StudioState::new_with_sample();
+    let script = "behaviors/guide.pscript";
+    s.open_project_file(script);
+    let source = format!("{}\n# draft\n", s.scripts.active_doc().unwrap().source);
+    s.update_active_script_source(source.clone());
+    let tab = s.files.active_tab;
+    let history = s.document_history_counts();
+    let scene = s.undo.revision();
+    let mut w = window(1280.);
+    w.wait(&mut s, 2);
+    assert!(w.shows("script"));
+    apply(
+        &mut w,
+        &mut s,
+        ViewportOp::Studio {
+            controls: StudioPatch {
+                focus: Some(true),
+                ..Default::default()
+            },
+        },
+    );
+    let before = s.view_status().unwrap();
+    let open = ViewportOp::Studio {
+        controls: StudioPatch {
+            drawer: Some(Drawer::Comments),
+            focus: Some(false),
+            ..Default::default()
+        },
+    };
+    let preview = s.apply_viewport(&[open], s.view_revision(), true).unwrap();
+    assert_eq!(s.view_status().unwrap(), before);
+    w.click(&mut s, "View");
+    w.click(&mut s, "Comments (#DBG)");
+    w.wait(&mut s, 2);
+    assert_eq!(s.controls(), preview.studio_controls.unwrap());
+    assert_eq!(s.view_revision(), before.revision.checked_add(1).unwrap());
+    assert!(w.shows("script") && w.shows("comments"));
+    assert!(!s.controls().focus);
+    apply(&mut w, &mut s, ViewportOp::Undo {});
+    assert_eq!(s.controls(), before.studio_controls.unwrap());
+    assert!(w.shows("script") && !w.shows("drawer"));
+    apply(&mut w, &mut s, ViewportOp::Redo {});
+    assert!(w.shows("script") && w.shows("comments"));
+    assert_eq!(s.files.active_tab, tab);
+    assert_eq!(s.scripts.active_doc().unwrap().source, source);
+    assert!(s.is_project_path_dirty(script));
+    assert_eq!(s.document_history_counts(), history);
+    assert_eq!(s.undo.revision(), scene);
+}
+
+#[test]
 fn a_brush_stroke_updates_the_canvas_label_and_saved_state_in_its_own_frame() {
     use egui::{Event, Modifiers, PointerButton};
 
