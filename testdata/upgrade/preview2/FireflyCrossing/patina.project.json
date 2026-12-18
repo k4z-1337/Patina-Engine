@@ -1,0 +1,6 @@
+{
+  "default_scene": "scenes/main.scene.json",
+  "format_version": 1,
+  "include_sample_assets": false,
+  "name": "Firefly Crossing"
+}

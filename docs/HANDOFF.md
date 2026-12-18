@@ -1,10 +1,12 @@
 # Patina 2D handoff
 
-**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `codex-2d-game-recipes`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner and next work
+
+**Storage baseline on this branch.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
 **Storage plan on main.** `docs/storage-plan.md` sets the implementation order. Start with the reader and writer inventory, frozen release inputs and measurements. No file format or shipped behavior changed. Finish storage integration before 3D. SQLite saves are a later project.
 
@@ -10749,6 +10751,10 @@ All three public archives and their checksum files matched the publication recor
 424. **Storage design for review.** The baseline `6b58cd84` passed [CI](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438713), [Browser 2D](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438633), [frame budgets](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438721) and [download checks](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438656) on the first attempt. All 39 required jobs passed, including Terrain Painter on both browser renderers. Only tag publication skipped.
 
 The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuffers in indexed packs. It separates undo from cold reopen, restoration from migration and range checks from whole-file verification. Ground and Decor in the Firefly Crossing template each span the proposed inline limit of 4,096 cells. The suggested layouts, thresholds and checks still need implementation and measurement. Matthew deferred the five unverified 2D checks. They no longer block storage work.
+
+425. **Release inputs and storage baseline.** Both Preview 2 templates matched the verified Linux archive and its SDK copy. Native and WASI tests pin the original five files and six tile grids. MCP reports the exact eight format chains and opens both starters without changing them. The recorded Meadowbrook replay passed at tick 60. Studio and MCP produced identical files with the real Linux and web players.
+
+The storage verification tool checked 24 launches across Preview 2 and the local build. It rehashed every output file and captured each spawn and movement on llvmpipe Vulkan, SwiftShader WebGPU and WebGL2. The warm browser runs fetched the Wasm payload again. The samples include capture overhead and do not establish timings for physical devices. Full Firefly Crossing walks passed on the same three backends. The deferred hardware and network checks remain unverified.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

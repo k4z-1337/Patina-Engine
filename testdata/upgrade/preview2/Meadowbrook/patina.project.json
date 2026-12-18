@@ -1,0 +1,5 @@
+{
+  "default_scene": "scenes/meadowbrook.scene.json",
+  "format_version": 1,
+  "include_sample_assets": true
+}

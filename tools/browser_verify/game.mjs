@@ -73,19 +73,23 @@ export async function openGame(name, logicalSize, bundle, backend, beforeLoad, b
             await receipt(label,lastScreenshot);
             throw Error('Missing presented '+label+' on '+backend+': '+errors.join('\n'));
         };
-        const adapter = async () => canvas.evaluate((node,kind)=>{
-            if(kind==='webgpu'){
-                const configuration=node.getContext('webgpu')?.getConfiguration?.();
-                if(!configuration)return null;
-                const info=configuration.device.adapterInfo;
-                return info?.description || info?.architecture || null;
-            }
-            const gl=node.getContext('webgl2'),ext=gl?.getExtension('WEBGL_debug_renderer_info');
-            if(!gl||navigator.gpu)throw Error('WebGL2 fallback missing');
-            return ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);
-        },backend).then(name=>name||selected.adapter);
+        const adapter = () => canvasAdapter(canvas, backend, selected);
         return {browser,page,canvas,errors,logs,read,adapter,selected};
     } catch(error) {await browser.close();throw error;}
+}
+
+export async function canvasAdapter(canvas, backend, selected) {
+    return canvas.evaluate((node,kind)=>{
+        if(kind==='webgpu'){
+            const configuration=node.getContext('webgpu')?.getConfiguration?.();
+            if(!configuration)return null;
+            const info=configuration.device.adapterInfo;
+            return info?.description || info?.architecture || null;
+        }
+        const gl=node.getContext('webgl2'),ext=gl?.getExtension('WEBGL_debug_renderer_info');
+        if(!gl||navigator.gpu)throw Error('WebGL2 fallback missing');
+        return ext?gl.getParameter(ext.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);
+    },backend).then(name=>name||selected.adapter);
 }
 
 // Chromium keeps the historical receipt names so existing CI evidence paths stay stable.

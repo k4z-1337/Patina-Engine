@@ -24,10 +24,11 @@ separately directed project.
 | Shipped content | Verified FlatBuffers payloads inside indexed packs, zstd per chunk | A player and the packs its game needs |
 | Local progress, later | SQLite per game profile | Slots, migration and portable transfer through the existing save interface |
 
-**First deliverable.** Freeze fixtures and prove a
-read-only path through the existing upgrade and command APIs. Do not
-change the default writer or ship a new player until each has a verified
-reader, migration and rollback path.
+**First deliverable.** The [compatibility baseline](storage-baseline.md)
+records original project bytes, reader and writer paths, command checks,
+startup observations and export receipts. Keep the existing default
+writer and player until each replacement has a verified reader,
+migration and rollback path.
 
 ## Where the work starts
 

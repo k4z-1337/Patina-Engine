@@ -66,6 +66,155 @@ fn upgrade(c: &mut Client, args: Value, success: bool) -> Value {
     c.call("project_upgrade", args, success)
 }
 
+fn assert_unchanged(source: &Path, copy: &Path) {
+    assert!(
+        super::holds_the_same(source, copy),
+        "changed or missing source file"
+    );
+    assert!(super::holds_the_same(copy, source), "unexpected new file");
+    assert!(!copy.join(engine_upgrade::fs::UPGRADE_DIR).exists());
+}
+
+fn report_for<'a>(reports: &'a [Value], key: &str, value: &str) -> &'a Value {
+    reports
+        .iter()
+        .find(|r| r[key] == value)
+        .unwrap_or_else(|| panic!("missing {key} {value}"))
+}
+
+#[test]
+fn dry_run_reports_every_format_and_only_the_steps_each_file_needs() {
+    const SETTINGS: &str = "hero.aseprite.import.json";
+    const LIGHTING: &str = "lamp.lighting.json";
+    const LOOP: &str = "sounds/bell.wav.meta.json";
+
+    // One file per format. The old map and prefab start a step later than the registry does.
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    copy_dir(&fixture("floodgate"), root);
+    copy_dir(
+        &fixture("../constructed/tile-filter-v1/prefabs"),
+        &root.join("prefabs"),
+    );
+    copy_dir(&fixture("../constructed/sound-loop-v0"), root);
+    for path in [
+        "materials/heat.material.json",
+        "../../animator/courier.sprite.json",
+    ] {
+        let file = fixture(path);
+        fs::copy(&file, root.join(file.file_name().unwrap())).unwrap();
+    }
+    fs::write(root.join(SETTINGS), r#"{"schema_version":1}"#).unwrap();
+    let lights = r#"{"version":1,"units":"world_px","objects":{}}"#;
+    fs::write(root.join(LIGHTING), lights).unwrap();
+
+    let project = tempfile::tempdir().unwrap();
+    copy_dir(root, project.path());
+    let mut c = on_folder(project.path(), false, false, None);
+    let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+    assert_eq!(dry["plan"]["status"], "ready", "{}", dry["report_text"]);
+    assert_eq!(
+        dry["plan"]["counts"],
+        json!({"current":3,"upgrade":5,"blocked":0})
+    );
+    let formats = dry["formats"].as_array().unwrap();
+    let files = dry["plan"]["files"].as_array().unwrap();
+    let expected = [
+        // Format, path, oldest supported version, version on disk, current version.
+        ("patina.project", "patina.project.json", 0_u64, 0_u64, 1_u64),
+        ("patina.scene", "Maps/gatehouse.scene.json", 0, 1, 3),
+        ("patina.prefab", LOOM_PREFAB, 0, 1, 2),
+        ("patina.sprite_recipe", "courier.sprite.json", 1, 1, 1),
+        ("patina.sprite_import_settings", SETTINGS, 1, 1, 1),
+        ("patina.lighting_sidecar", LIGHTING, 1, 1, 1),
+        ("patina.material", "heat.material.json", 0, 0, 1),
+        ("patina.audio_loop_sidecar", LOOP, 0, 0, 1),
+    ];
+    assert_eq!(formats.len(), expected.len());
+    assert_eq!(files.len(), expected.len());
+    for (id, path, oldest, found, current) in expected {
+        let format = report_for(formats, "id", id);
+        let file = report_for(files, "path", path);
+        assert_eq!(file["format"], id, "{path}");
+        assert_eq!(format["oldest_upgradable"], oldest, "{id}");
+        assert_eq!(file["found"], found, "{path}");
+        for (report, start) in [(format, oldest), (file, found)] {
+            assert_eq!(report["current"], current, "{id}");
+            let steps: Vec<_> = report["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| (s["from"].as_u64().unwrap(), s["to"].as_u64().unwrap()))
+                .collect();
+            assert_eq!(
+                steps,
+                (start..current).map(|v| (v, v + 1)).collect::<Vec<_>>(),
+                "{id}"
+            );
+        }
+    }
+    drop(c);
+    assert_unchanged(root, project.path());
+}
+
+#[test]
+fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
+    for (name, scene, projection) in [
+        ("Meadowbrook", "scenes/meadowbrook.scene.json", None),
+        (
+            "FireflyCrossing",
+            "scenes/main.scene.json",
+            Some(json!("isometric_2_to_1")),
+        ),
+    ] {
+        let source = fixture("../preview2").join(name);
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        copy_dir(&source, root);
+        let mut c = on_folder(root, false, false, None);
+        let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+        let plan = &dry["plan"];
+        assert_eq!(plan["status"], "current", "{name}");
+        assert_eq!(plan["counts"], json!({"current":2,"upgrade":0,"blocked":0}));
+        assert_eq!(dry["interrupted"], json!([]));
+        assert_eq!(dry["skipped_count"], 0);
+        for (path, version) in [("patina.project.json", 1), (scene, 3)] {
+            let file = report_for(plan["files"].as_array().unwrap(), "path", path);
+            assert_eq!(file["found"], version);
+            assert_eq!(file["current"], version);
+            assert_eq!(file["steps"], json!([]));
+        }
+
+        let properties = c.call("scene_properties", json!({}), true);
+        assert_eq!(
+            properties["properties"].get("game_projection"),
+            projection.as_ref()
+        );
+        if name == "Meadowbrook" {
+            let script = "behaviors/guide.pscript";
+            let read = c.call("script_read", json!({"path":script}), true);
+            assert_eq!(
+                read["text"],
+                fs::read_to_string(source.join(script)).unwrap()
+            );
+        }
+        let validation = c.call("scene_validate", json!({}), true);
+        assert_eq!(validation["problems"], json!([]), "{name}");
+        let info = c.call("session_info", json!({}), true);
+        assert_eq!(info["scene"], scene);
+        assert_eq!(info["dirty"], false);
+        assert_eq!(info["revision"], "0");
+        drop(c);
+        assert_unchanged(&source, root);
+
+        let mut reopened = on_folder(root, false, false, None);
+        let again = upgrade(&mut reopened, json!({"operation":"dry_run"}), true);
+        assert_eq!(again, dry, "{name}");
+        drop(reopened);
+        assert_unchanged(&source, root);
+    }
+}
+
 const LOOM_MAP: &str = "scenes/loom.scene.json";
 const LOOM_PREFAB: &str = "prefabs/loom.prefab.json";
 
