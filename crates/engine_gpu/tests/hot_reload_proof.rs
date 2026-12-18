@@ -126,14 +126,63 @@ fn draw_and_sample_center(
     ]
 }
 
+/// Opens the headless device for a live proof in this file. Every caller is ignored unless
+/// `cfg(engine_gpu_tests)` is on, so a run that reaches this always requires a GPU.
+///
+/// - A set but blank or non-UTF-8 `PATINA_EXPECT_GPU_BACKEND` panics.
+/// - No adapter panics, naming the expected backend and the device error.
+/// - On success it prints the `[gpu_backend]` evidence line and fails closed when the adapter is
+///   not the backend `PATINA_EXPECT_GPU_BACKEND` names.
+fn require_gpu(site: &str, policy: &NegotiationPolicy) -> GpuDevice {
+    let named = std::env::var_os("PATINA_EXPECT_GPU_BACKEND").map(|raw| {
+        raw.to_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "[gpu_required] {site}: PATINA_EXPECT_GPU_BACKEND is set but blank or not \
+                     UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+                )
+            })
+            .to_owned()
+    });
+    let gpu = GpuDevice::new_headless_blocking(policy).unwrap_or_else(|err| {
+        panic!(
+            "[gpu_required] {site}: expected a headless GPU device for \
+             PATINA_EXPECT_GPU_BACKEND={named:?}, got error: {err}. Fix: install Mesa lavapipe \
+             (vulkan) or llvmpipe EGL (gl) and set WGPU_BACKEND to the same backend"
+        )
+    });
+    let caps = gpu.capabilities();
+    println!(
+        "[gpu_backend] backend={:?} name={} driver={}",
+        caps.backend,
+        caps.adapter_name,
+        gpu.diagnostic_report().driver
+    );
+    if let Err(err) =
+        engine_gpu::validate_expected_backend(caps.backend, &caps.adapter_name, named.as_deref())
+    {
+        panic!(
+            "[gpu_required] {site}: adapter does not match PATINA_EXPECT_GPU_BACKEND={named:?}: \
+             got {:?} ({}): {err}. Fix: set WGPU_BACKEND to the backend PATINA_EXPECT_GPU_BACKEND \
+             names",
+            caps.backend, caps.adapter_name
+        );
+    }
+    gpu
+}
+
 #[test]
 #[cfg_attr(
     not(engine_gpu_tests),
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hot-reload proof"
 )]
 fn hot_reload_preserves_last_good_on_error_and_swaps_in_place_on_valid_wgsl() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "hot_reload_preserves_last_good_on_error_and_swaps_in_place_on_valid_wgsl",
+        &NegotiationPolicy::default(),
+    );
 
     let initial_contract = ShaderContract {
         name: "live_tint".to_owned(),
