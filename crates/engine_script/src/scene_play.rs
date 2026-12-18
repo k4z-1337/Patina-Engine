@@ -20,6 +20,25 @@ pub const LOCAL_SESSION: &str = "local";
 /// Largest `.pscript` source a scene may carry, in bytes.
 pub const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
 
+/// The starter player's logical centre on the world grid, measured from
+/// (0, 0) in scene tiles. Layer offsets and the camera affect drawing only.
+/// At half-cell boundaries the cell on the right or below owns the point.
+pub fn player_cell(
+    world: &engine_core::World,
+    player: engine_core::Entity,
+    tile_size: f32,
+) -> Option<[i32; 2]> {
+    if !tile_size.is_finite() || tile_size <= 0. {
+        return None;
+    }
+    let pos = world.get::<&engine_core::Transform>(player).ok()?.xy();
+    let cell = (pos.as_dvec2() / f64::from(tile_size) + glam::DVec2::splat(0.5)).floor();
+    cell.to_array()
+        .iter()
+        .all(|v| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(v))
+        .then(|| cell.as_ivec2().to_array())
+}
+
 /// Compiler registry for scene scripts: Patina's built-in verbs, as Studio's Script Workspace
 /// uses.
 pub fn script_registry() -> BehaviorRegistry {
@@ -573,6 +592,11 @@ impl ScenePlay {
         self.runtime.set_menu_answers(answers);
     }
 
+    /// Update the read-only position for `patina.player_in_area` before the next tick.
+    pub fn set_player_cell(&mut self, cell: Option<[i32; 2]>) {
+        self.runtime.set_player_cell(cell);
+    }
+
     /// Whether `entity` runs a script.
     pub fn is_scripted(&self, entity: u64) -> bool {
         self.runtime.instances().contains_key(&entity)
@@ -632,6 +656,59 @@ mod tests {
 
     const GUIDE: &str =
         include_str!("../../../tools/distribution/templates/Meadowbrook/behaviors/guide.pscript");
+
+    #[test]
+    fn player_area_uses_the_current_cell_including_negative_edges() {
+        let mut world = engine_core::World::new();
+        let actor = world.spawn((engine_core::Transform::from_xy(-48., 16.),));
+        assert_eq!(player_cell(&world, actor, 32.), Some([-1, 1]));
+        assert_eq!(player_cell(&world, actor, 0.), None);
+        let distant = world.spawn((engine_core::Transform::from_xy(f32::MAX, 0.),));
+        assert_eq!(player_cell(&world, distant, 1.), None);
+        let watch = Attachment {
+            entity: 2,
+            asset: "watch.pscript".into(),
+            params: BTreeMap::new(),
+        };
+        let source = r#"object Watch
+  on interact(player)
+    if patina.player_in_area(left: -1, top: -2, right: 2, bottom: 1)
+      say "inside" to player
+    else
+      say "outside" to player
+    end
+  end
+end"#;
+        let start = |source: &str| {
+            ScenePlay::start(
+                &BTreeMap::from([(watch.asset.clone(), source.to_owned())]),
+                std::slice::from_ref(&watch),
+                1,
+            )
+            .unwrap()
+        };
+        let mut play = start(source);
+        for (cell, expected) in [
+            (None, "outside"),
+            (player_cell(&world, actor, 32.), "inside"),
+            (Some([2, -2]), "inside"),
+            (Some([-2, 1]), "outside"),
+            (Some([0, 2]), "outside"),
+            (Some([i32::MIN, i32::MAX]), "outside"),
+        ] {
+            play.set_player_cell(cell);
+            play.interact(2);
+            let out = play.step();
+            assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+            assert_eq!(out.dialogue[0].text, expected);
+        }
+        let mut invalid = start(&source.replace("left: -1", "left: 3"));
+        invalid.interact(2);
+        let refused = invalid.step();
+        assert!(refused.dialogue.is_empty());
+        assert_eq!(refused.diagnostics[0].code, "PS0201");
+        assert!(refused.diagnostics[0].message.contains("left <= right"));
+    }
 
     #[test]
     fn menu_answer_queries_share_the_latest_snapshot() {

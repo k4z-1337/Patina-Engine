@@ -125,6 +125,8 @@ Studio can be the host instead. Start it with `--share`, or choose Share Map wit
 
 **On main since Preview 2.** In [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps), jump across four piers and light the beacon for a mail boat. Add the Platformer component to an orthogonal map’s player spawn to tune gravity and jump speed in Studio or over MCP.
 
+**On the game examples branch.** [River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch) adds a top-down duel. Dodge onto the flowers and counter three sweeps to win the bell. A script can check the player’s tile with `patina.player_in_area` in Studio and both exported players.
+
 [Check sprite art before saving](docs/sprite-import.md#check-a-sprite-against-an-art-brief) with the sprite importer. Declare the source, licence, style, palette and pivot. Inspect the returned contact sheet and diagnose changed bytes or off-palette pixels. People still review rights and style.
 
 A reader attached to Studio can call [`game_frame`](docs/adr/0012-local-scene-command-transport.md#capture-studios-game-frame) with `{}` for a 640 × 360 PNG of the shared map through its game camera, including unsaved edits. The reply names the revision, backend and adapter. Add `state:true` for the camera, actors and diagnostics from the same frame. Use `crop:[x,y,width,height]` to inspect a region. Standalone MCP returns `game_frame_unavailable`.

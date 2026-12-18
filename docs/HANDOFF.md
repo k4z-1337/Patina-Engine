@@ -1,6 +1,6 @@
 # Patina 2D handoff
 
-**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `codex-2d-game-recipes`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
@@ -12,7 +12,7 @@
 
 The new network soak has not started. Peter reviews the checked-in plan before Matthew approves a run on a specific green main commit. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
 
-**Game examples in progress.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps) covers the platformer. Next come top-down combat and an isometric RPG built through the same MCP commands. Matthew's playthroughs remain open. Preview 2 predates these examples.
+**Game examples in progress.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps) is on main. [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch) covers top-down combat on this branch. The isometric RPG follows. Matthew's playthroughs remain open. Preview 2 predates these examples.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10711,6 +10711,8 @@ Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked 
 415. **Preview 2 published, 18 December 2026.** All four main workflows passed at `f6a57271`. Annotated tag `a81eaf9d` resolves to that commit. All six jobs in the [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) passed. The [publish job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811426618) released the verified draft automatically at 01:04 UTC. The public API confirmed the target commit, `draft=false`, `prerelease=true`, all three archive and checksum pairs and separate ZIP and tarball source links. See [Status](../STATUS.md#preview-2) for the published digests and remaining device checks.
 
 416. **Beacon Steps.** The platformer from `be9e9ead` joins the three Preview 2 games on main. The starter player's optional Platformer component uses shared fixed-tick collisions in Studio and both exported players. Play slot version 2 restores the jump edge, velocity, grace and input windows and subpixel movement. A version 1 walking slot keeps its world digest on upgrade. The two automated routes restore mid-jump and check the ending and restart. The second takes the recovery path below the dock. Run the [recipe checks](authoring-checks.md#jump-between-piers-in-beacon-steps) with matching Studio and MCP binaries.
+
+417. **River Watch.** The shared script registry exposes `patina.player_in_area` to Studio and MCP. Studio Play and both players sample the logical player cell for the current script tick. Adding a query to the full registry originally changed Meadowbrook's replay digest at tick 60. The compiler now includes this additive signature only in scripts that call it, including transitive dependencies. The unmodified bundled replay and all four prior games keep their digests. The two combat routes check position at both the sweep and the strike, pending timers at reopen, loss, retry, the bell and restart.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

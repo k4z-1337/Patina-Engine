@@ -60,10 +60,13 @@ The [separate tag run][tag] passed all six jobs on the same commit.
   checks a clean crossing and recovery from a fall. Both routes restore
   a jump, reach the beacon and restart. The two routes cover 22 checks in
   202 Play steps. This example follows Preview 2.
-- [ ] **Complete the game examples.** Add top-down combat and a complete
-  isometric RPG to the [recipe catalogue](../tools/distribution/recipes).
-  Prove creation from an empty folder, Play, save and reopen, ending and
-  restart. Firefly Crossing currently proves traversal.
+- [x] **Top-down combat from an empty folder.** [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch)
+  checks dodges, counterattacks, a knockout and a retry. Both routes
+  restore a pending sweep, win the bell and restart. The two routes
+  cover 36 checks in 854 Play steps. This example follows Preview 2.
+- [ ] **Complete the isometric RPG.** Firefly Crossing proves traversal.
+  Add a complete game to the [recipe catalogue](../tools/distribution/recipes).
+  Prove creation from an empty folder, Play, save and reopen, ending and restart.
 - [ ] **Human game review.** Matthew plays the games through their endings
   and records each build, where play stalled and what needs to change.
 

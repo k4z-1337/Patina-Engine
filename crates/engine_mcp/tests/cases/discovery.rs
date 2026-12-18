@@ -271,13 +271,20 @@ fn installed_guides_and_live_schemas_match_the_running_catalogue() {
         ("branching", "dialogue"),
         ("combat", "boss"),
         ("jumping", "platformer"),
+        ("dodging", "combat"),
     ] {
         let results = c.call(
             "docs_search",
             json!({"query":system,"kind":"skill","expected_build":build}),
             true,
         );
-        let row = &results["matches"][0];
+        let skill = format!("recipe_{id}");
+        let row = results["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["skill"] == skill)
+            .unwrap_or_else(|| panic!("Missing {skill} in {results}"));
         let path = format!("tools/distribution/recipes/{id}/recipe.json");
         assert_eq!(row["recipe"], path);
         let bytes = std::fs::read(

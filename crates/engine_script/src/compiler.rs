@@ -994,6 +994,7 @@ fn compile_one_object(
     }
 
     let checker = BodyChecker {
+        used_queries: Default::default(),
         object_name: &ast.object.name,
         parent,
         registry,
@@ -1286,11 +1287,12 @@ fn compile_one_object(
         handler.uses_shared_world = graph.reaches_shared(&handler.body);
     }
 
-    // Compute transitive `artifact_hash` (`source + parent.artifact_hash + registry.schema_hash()`):
-    // Editing ANY parent procedure changes `parent.artifact_hash` and therefore invalidates every derived artifact!
+    // The parent hash already covers inherited queries. A new built-in used
+    // by a procedure therefore invalidates all its dependents as well.
     let mut h = 0xcbf29ce484222325u64;
     h = hash_bytes(h, &SUPPORTED_LANGUAGE_MAJOR.to_le_bytes());
-    h = hash_bytes(h, &registry.schema_hash().to_le_bytes());
+    let signatures = registry.artifact_schema_hash(&checker.used_queries.into_inner());
+    h = hash_bytes(h, &signatures.to_le_bytes());
     if let Some(p) = parent {
         h = hash_bytes(h, &p.artifact_hash.to_le_bytes());
     }
@@ -1403,6 +1405,7 @@ fn block_guarantees_return(stmts: &[IrStmt]) -> bool {
 }
 
 struct BodyChecker<'a> {
+    used_queries: std::cell::RefCell<BTreeSet<&'a str>>,
     object_name: &'a str,
     parent: Option<&'a CompiledBehavior>,
     registry: &'a BehaviorRegistry,
@@ -2395,6 +2398,7 @@ impl<'a> BodyChecker<'a> {
                         });
                         return None;
                     };
+                    self.used_queries.borrow_mut().insert(&q.id);
                     if q.access == AccessFootprint::SharedWorld {
                         *uses_shared = true;
                     }

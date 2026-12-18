@@ -25,7 +25,8 @@ compact older listing. Each list response fits 32 KiB. Use a short request ID.
 ## Build three games from empty directories
 
 Preview 2 includes the three games in the table. Newer source builds use
-the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps).
+the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps)
+and [River Watch](#counter-the-sentry-in-river-watch).
 
 Use Python 3.10 or newer and a matching Studio and MCP build. The recipe
 runner is an ordinary client. It previews changes, writes scripts and named
@@ -121,6 +122,47 @@ reopen, land on the same pier, light the beacon and restart with it dark.
 The runner repeats both paths from a new MCP process. With `--export`,
 inspect `proof/platformer/export-<host>.json` for the native player's
 height at ticks 1, 22 and 100 with Up held.
+
+## Counter the sentry in River Watch
+
+Use a matching source build after Preview 2. Run the following commands
+in a source checkout to build [River Watch](../tools/distribution/recipes/combat/recipe.json)
+and open its arena.
+
+```sh
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --out target/river --recipe combat
+target/debug/patina-studio --project "$PWD/target/river/combat"
+```
+
+Walk right to Rue and press E. The flower patches are one tile diagonally
+from Rue. Start at the top right, go to the bottom right and finish at
+the top left. Use the arrows or WASD to move around the sentry post.
+Reach each patch in three seconds to dodge the sweep. Press E **on those
+flowers** in the next four seconds to strike. Each hit starts the next
+sweep immediately. Three hits win the bell. Miss a dodge or let the
+opening expire and you lose a heart. Press E for the result and again
+to continue. Lose both hearts and the next bout starts at full health.
+
+The [sentry script](../tools/distribution/recipes/combat/behaviors/sentry.pscript)
+reads the player's position twice. A timer checks the dodge. The next
+interaction checks the strike. For example, this expression tests just
+the flower patch one tile right and one tile up from the origin.
+
+```text
+patina.player_in_area(left: 1, top: -1, right: 1, bottom: -1)
+```
+
+Each bound is an `Int` in logical world tiles. The rectangle includes
+both edges. The query reads the cell containing the local player's centre
+at the current script tick. It ignores the camera and screen projection.
+It returns false without a player. Reversing either pair of bounds stops
+the handler with `PS0201`. Search `docs_search` for `player_in_area` to see
+the signature, or for `dodging` with `kind` set to `skill` to find the game.
+
+The `counterattack` route tries an early strike and a strike from the wrong
+tile. The `second_wind` route takes a hit, lets an opening expire and
+tries again. Both save before the sweep, reopen, win, wait out the old
+timers and restart. Check the four frames in each strip under `proof/combat`.
 
 ## Reach a checkpoint, close the world and return
 

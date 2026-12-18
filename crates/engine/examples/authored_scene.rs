@@ -886,6 +886,11 @@ fn run_scripts(world: &mut World, res: &mut Resources) {
     let mut damage = Vec::new();
     while scripts.pending_ns >= SCRIPT_TICK_NS {
         scripts.pending_ns -= SCRIPT_TICK_NS;
+        scripts.play.set_player_cell(scene_play::player_cell(
+            world,
+            scripts.player,
+            scripts.tile_size,
+        ));
         let out = scripts.play.step();
         let tick = scripts.play.ticks();
         let hits = engine::script::damage::destruction_damage(&out);
@@ -965,6 +970,57 @@ fn shake_camera(world: &mut World, res: &mut Resources) {
     for cam in world.query::<&mut Camera2d>().iter() {
         cam.position += delta;
     }
+}
+
+#[test]
+fn exported_sentry_samples_the_dodge_on_the_sweep_and_the_counter_on_interact() {
+    use engine::scene_sdk::{InstantiatedScene, SceneEntityId};
+    let mut world = World::new();
+    let player = world.spawn((Transform::from_xy(-32., 0.),));
+    let mut map = InstantiatedScene::default();
+    map.scene_to_ecs.insert(SceneEntityId(1), player);
+    map.scene_to_ecs
+        .insert(SceneEntityId(2), world.spawn((Transform::default(),)));
+    let mut res = Resources::new();
+    res.insert(AssetServer::default());
+    let sentry = scene_play::Attachment {
+        entity: 2,
+        asset: "sentry.pscript".into(),
+        params: Default::default(),
+    };
+    let source =
+        include_str!("../../../tools/distribution/recipes/combat/behaviors/sentry.pscript");
+    start_scripts(
+        &mut world,
+        &mut res,
+        &[(sentry.asset.clone(), source.into())].into(),
+        &[sentry],
+        Some((player, 0.)),
+        32,
+        (ComponentRegistry::default(), map, Ok(Default::default())),
+    );
+    let mut step = |x, y, ticks, interact| {
+        *world.get::<&mut Transform>(player).unwrap() = Transform::from_xy(x, y);
+        let scripts = res.get_mut::<Scripts>().unwrap();
+        if interact {
+            let (target, _) = in_reach(&world, scripts).unwrap();
+            scripts.play.interact(target);
+        }
+        scripts.pending_ns = SCRIPT_TICK_NS * ticks;
+        run_scripts(&mut world, &mut res);
+        res.get_mut::<Banner>()
+            .unwrap()
+            .line
+            .take()
+            .unwrap_or_default()
+    };
+    assert!(step(-32., 0., 1, true).contains("Top right flowers"));
+    assert!(step(-32., 0., 59, false).is_empty());
+    assert!(step(32., -32., 1, false).is_empty());
+    assert!(step(32., 0., 1, true).contains("Strike only"));
+    assert!(step(32., -32., 1, true).contains("Hit! Bottom right"));
+    assert!(step(32., -32., 60, false).is_empty());
+    assert!(step(32., 32., 1, true).contains("One heart left"));
 }
 
 #[test]

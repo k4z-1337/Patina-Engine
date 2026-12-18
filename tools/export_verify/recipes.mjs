@@ -7,7 +7,7 @@ import {openGame} from '../browser_verify/game.mjs';
 const [root, backend] = process.argv.slice(2);
 const asJson = async path => JSON.parse(await readFile(path, 'utf8'));
 const games = (await readdir(join(root, 'proof'))).sort();
-assert.deepEqual(games, ['boss', 'dialogue', 'inventory', 'platformer']);
+assert.deepEqual(games, ['boss', 'combat', 'dialogue', 'inventory', 'platformer']);
 for (const id of games) {
     const receipt = await asJson(join(root, 'proof', id, 'export-web.json'));
     const dir = join(root, id, receipt.directory);

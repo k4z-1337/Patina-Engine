@@ -32,7 +32,11 @@ Studio, MCP and Rust now share empty project creation, including a previewable d
 
 ## Games after Preview 2
 
-Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps). Linux Studio reproduced both routes from an empty folder, including an airborne save, the landing after reopening, the beacon ending and a fresh start. One route also recovers from a missed jump. Chromium reached Ada with keyboard input and showed her instructions on WebGPU and WebGL2 using SwiftShader. These are software checks. Top-down combat, a full isometric RPG and Matthew’s playthroughs remain open.
+Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps). Linux Studio reproduced both routes from an empty folder, including an airborne save, the landing after reopening, the beacon ending and a fresh start. One route also recovers from a missed jump.
+
+The game examples branch adds [River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch). A sentry checks which tile the player occupies at the sweep and again at the counterattack. The automated routes cover victory, a knockout, a retry and restoring a pending sweep. The exported player also checks a last-tick dodge and a late arrival. The four previous games keep their reopen digests.
+
+Across these five source examples, Vulkan and GL produced identical checkpoint images and digests for nine routes. Chromium reached each opening encounter using keyboard input on WebGPU and WebGL2 with SwiftShader. These are software checks. A full isometric RPG and Matthew’s playthroughs remain open.
 
 ## Earlier 2D checks
 
