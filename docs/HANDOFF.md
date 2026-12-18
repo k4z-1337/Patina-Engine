@@ -8,6 +8,8 @@
 
 **Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
 
+**GPU tests fail closed on branch `claude-gpu-failclosed`.** CI-required GPU tests now fail instead of skipping when the adapter is missing or wrong, and the SHA-256 goldens match LLVM 22.1.2 (item 426). This merges after Stage 2.
+
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
 **Storage plan on main.** `docs/storage-plan.md` sets the implementation order. The next step is to extend the upgrade readers and file transaction while keeping current writers. No project or game format has changed. Finish storage integration before 3D. SQLite saves are a later project.
@@ -10757,6 +10759,37 @@ The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuf
 425. **Release inputs and storage baseline.** Both Preview 2 templates matched the verified Linux archive and its SDK copy. Native and WASI tests pin the original five files and six tile grids. MCP reports the exact eight format chains and opens both starters without changing them. The recorded Meadowbrook replay passed at tick 60. Studio and MCP produced identical files with the real Linux and web players.
 
 The storage verification tool checked 24 launches across Preview 2 and the local build. It rehashed every output file and captured each spawn and movement on llvmpipe Vulkan, SwiftShader WebGPU and WebGL2. The warm browser runs fetched the Wasm payload again. The samples include capture overhead and do not establish timings for physical devices. Full Firefly Crossing walks passed on the same three backends. The deferred hardware and network checks remain unverified.
+
+426. **GPU tests fail closed.** On branch `claude-gpu-failclosed` (hub #4361, #4366 and #4393), a GPU test now fails instead of passing vacuously when CI requires a GPU and none runs.
+
+CI requires a GPU when `PATINA_EXPECT_GPU_BACKEND` is set, when `ENGINE_GPU_TESTS` is `1` or `true`, or when the crate's `engine_gpu_tests` cfg is on. A required run fails and names the expected backend if the adapter is missing, if the backend is wrong, or if `PATINA_EXPECT_GPU_BACKEND` is blank.
+
+When no GPU is required and there is no adapter, the test prints exactly `skipped: no GPU adapter`. Partial gates that never probe an adapter print `skipped: GPU checks not requested (ENGINE_GPU_TESTS unset)`. Whole-body GPU tests are ignored unless `engine_gpu_tests` is on.
+
+This covers:
+- the engine_gpu and engine_gpu_3d hardening and proof tests;
+- the MCP Studio-frame helper;
+- the UI, text and tilemap readbacks;
+- render_bench;
+- the desktop accessibility check;
+- area streaming;
+- the S1 debug-pin test;
+- the R8 shadow-mask readbacks;
+- the Rgba32Float target on Vulkan.
+
+Test inventory changes:
+- engine_gpu `hardening_regressions` gains `gpu_required_demands_a_gpu_when_ci_sets_either_variable` (CPU) and `repro_s36_bug2_live_duplicate_bgl_binding_and_attachmentless_pipelines_return_gpu_error`, so each GPU leg now runs 58 tests.
+- Ten engine_gpu_3d tests that used to pass without a GPU are now ignored when `engine_gpu_tests` is off.
+- No test was renamed.
+
+The SHA-256 goldens were re-recorded for Mesa llvmpipe with LLVM 22.1.2. Only the M4 shadow and M5 Vulkan digests changed. Three runs per backend and a single-thread run agreed exactly. Hosted CI reports LLVM 20.1.2, so it stays unpinned and only prints its digests (recorded in ADR 0010).
+
+The phase-timing test now requires timestamp queries on every backend except GL. This box's Mesa 26.2.4 has them. Hosted Mesa 25.2.8 is unverified, so that assert is in its own commit. The local mirror of the hosted GPU jobs passed all 70 steps at `a091c1bd` on Homebase (Mesa 26.2.4 lavapipe and llvmpipe). Both GPU legs printed no skip line. The CPU workspace tests passed 2,937, with 171 ignored.
+
+Still open:
+- Capability blocks with no else, which are filed for a ruling: fifteen in engine_gpu and seven in engine_gpu_3d. They cover compute, MSAA, Tier1, storage buffers, binding arrays, indirect draws and HDR targets.
+- engine_gpu's Tier1 panic is unproven, because lavapipe always reaches Tier1.
+- The hosted gpu_layers step has no `--show-output`, so its backend lines appear only when a test fails.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
