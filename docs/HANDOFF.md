@@ -10,7 +10,7 @@
 
 **Storage step 2 on main.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. New Project and upgrades share the same no-clobber file publication. Default project formats and bytes are unchanged.
 
-**Upgrade verification.** [Pull request 2](https://github.com/k4z-1337/Patina-Engine/pull/2) passed all 34 hosted checks on `48c626ff` and independent review, and merged at `f412704d`. The GPU test requirements landed next (item 427). The MCP reads for Studio follow. The desktop redesign remains separate. Verify the merged revision before landing the next change.
+**Upgrade verification.** [Pull request 2](https://github.com/k4z-1337/Patina-Engine/pull/2) passed all 34 hosted checks on `48c626ff` and independent review, and merged at `f412704d`. The GPU test requirements (item 427) and the MCP reads for Studio (item 428) landed next. The desktop redesign remains separate. Verify the merged revision before landing the next change.
 
 **GPU tests fail closed on main.** CI-required GPU tests now fail instead of skipping when the adapter is missing or wrong, guaranteed GPU capabilities are asserted with a refusal check elsewhere, and the SHA-256 goldens match LLVM 22.1.2 (item 427). The branch `claude-gpu-failclosed` at `6fc67a65` merged after Stage 2.
 
@@ -10851,6 +10851,19 @@ Still open:
 - engine_gpu's Tier1 panic is unproven, because lavapipe always reaches Tier1.
 - The dead guard in engine_gpu hardening near the old line 3432 is left as it is, by ruling.
 - The hosted gpu_layers step has no `--show-output`, so its backend and skip lines appear only when a test fails.
+
+428. **Agents read Studio's stats and interface live over MCP (MCP side).** On main from `claude-studio-stats-mcp` at `e8306a54` (hub #4466, #4486), `viewport {}` reads `display.stats` and `display.studio` for the shared map. They follow Codex's written contracts, Studio stats v1 (hub #4470) and Studio interface v1 (hub #4478).
+
+How it works:
+- `LentFiles` gains two default hooks, `studio_stats()` and `studio_interface()`. Each returns `None`. The read calls them before it lends the view and passes each value through unchanged. MCP never invents a sample or rewrites one, and a value it gets is never silently dropped.
+- A standalone session still has `display: null`. A host without a sample reports both as null.
+- `docs_search("viewport")` describes both snapshots. The short tools/list description now reads "View or pick on map; read Studio stats."
+- Reads and dry runs change no scene revision, undo history, view history, audit or file.
+- `tests/cases/studio_stats.rs` drives a real `patina-mcp --stdio` agent through `EmbeddedHost::pump_with` with a fake display host. It covers null before a present, exact pass-through of a v1 sample with u64 decimal strings, a repeated `frame_id`, a dry-run preview, a newer sample, a host that stops reporting, a standalone session and docs discovery. Forcing `stats` to null in the read made the hosted test fail.
+
+Still open:
+- Codex owns the producer: `engine_debug::studio_stats`, Studio's `SharedMap` implementation of both hooks, the panel, and `viewport.set_diagnostics`. Until that lands, Studio reports null for both, so the README claims nothing yet.
+- The MCP stdio test binary hits the parallel llvmpipe SIGSEGV already recorded for the editor library. It happens with `viewport_material::` and both `viewport_tile_filter::` Studio-viewport GPU tests still running. On Homebase the same `-p engine_mcp --test stdio` binary crashed in 2 of 12 runs on main `f412704d`, 1 of 12 with the GPU change and 1 of 12 with this change. Every completed test passed. The cause is unknown and the crash is not hidden.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
