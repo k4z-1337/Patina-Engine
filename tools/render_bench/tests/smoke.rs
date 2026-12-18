@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use render_bench::current::Current;
-use render_bench::report::Report;
+use render_bench::report::{Environment, Report};
 use render_bench::{Bench, Options, run};
 /// `scene` is a generated scene's name, or `file:DIR` for a scene file.
 fn options(scene: &str, table_mode: &str, presorted: bool) -> Options {
@@ -37,21 +37,37 @@ fn options(scene: &str, table_mode: &str, presorted: bool) -> Options {
 }
 
 /// The backend wgpu picked is the one CI asked for (`PATINA_EXPECT_GPU_BACKEND`), when it asks.
-fn expect_backend(report: &Report) {
-    if let Ok(expect) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
-        assert_eq!(
-            report.environment.backend.to_ascii_lowercase(),
-            expect.to_ascii_lowercase(),
-            "{} ran on another backend",
-            report.renderer
-        );
-    }
+fn expect_backend(environment: &Environment, renderer: &str) {
+    let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") else {
+        return;
+    };
+    // A set variable always demands a backend; a blank one would otherwise pass anywhere.
+    let expected = raw
+        .to_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            panic!("PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it")
+        });
+    assert!(
+        environment.backend.eq_ignore_ascii_case(expected),
+        "PATINA_EXPECT_GPU_BACKEND={expected:?} but {renderer} ran on {} ({}); set WGPU_BACKEND={} so only that backend is enumerated",
+        environment.backend,
+        environment.adapter,
+        expected
+    );
+}
+
+/// `renderer`, once its device is on the backend CI asked for.
+fn checked(renderer: Current) -> Current {
+    expect_backend(&renderer.environment(), Current::RENDERER);
+    renderer
 }
 
 fn current(scene: &str, presorted: bool) -> Report {
     let report = run::<Current>(&options(scene, "native", presorted), Instant::now())
         .expect("current renderer");
-    expect_backend(&report);
+    expect_backend(&report.environment, &report.renderer);
     report
 }
 
@@ -116,8 +132,9 @@ fn current_draws_the_same_frame_through_a_resize_and_back() {
     let options = options("tilemap", "native", true);
     let mut scene = render_bench::scene::build("tilemap").expect("known scene");
     scene.presort();
-    let mut renderer =
-        Current::new(Current::device(false).expect("device"), &scene, &options).expect("current");
+    let mut renderer = checked(
+        Current::new(Current::device(false).expect("device"), &scene, &options).expect("current"),
+    );
     let before = draw(&mut renderer);
     renderer.resize(640, 360).expect("resize");
     assert_eq!(draw(&mut renderer).len(), 640 * 360 * 4);
@@ -131,12 +148,14 @@ fn current_draws_the_same_frame_through_a_resize_and_back() {
 fn current_recovers_a_lost_device_to_the_same_pixels() {
     for name in ["textures-256", "ui-hud", "lights-64"] {
         let scene = render_bench::scene::build(name).expect("known scene");
-        let mut current = Current::new(
-            Current::device(false).expect("device"),
-            &scene,
-            &options(name, "native", false),
-        )
-        .expect("current");
+        let mut current = checked(
+            Current::new(
+                Current::device(false).expect("device"),
+                &scene,
+                &options(name, "native", false),
+            )
+            .expect("current"),
+        );
         let before = draw(&mut current);
         current.lose_and_recover_device().expect("recovery");
         let after = draw(&mut current);
@@ -168,6 +187,7 @@ fn pipelined_frames_run_and_missing_gpu_time_is_explained() {
         Options::parse(a.into_iter().map(str::to_owned)).expect("options")
     };
     let current = run::<Current>(&args(false), Instant::now()).expect("current renderer");
+    expect_backend(&current.environment, &current.renderer);
     let pipelined = current.pipelined.expect("pipelined frames");
     assert_eq!((pipelined.frames, pipelined.frames_in_flight), (6, 2));
     assert!(pipelined.frame_interval_ns.max > 0);
@@ -209,13 +229,16 @@ fn current_texture_arrays_match_bounded_order_and_fall_back_over_capacity() {
         let gpu = Current::device(false).expect("device");
         let arrays_supported = gpu.supports_sprite_arrays();
         let arrays = arrays_supported && name != "textures-257";
-        let mut native = Current::new(gpu, &scene, &options(source, "native", false)).unwrap();
-        let mut bounded = Current::new(
-            Current::device(false).unwrap(),
-            &scene,
-            &options(source, "bounded", false),
-        )
-        .unwrap();
+        let mut native =
+            checked(Current::new(gpu, &scene, &options(source, "native", false)).unwrap());
+        let mut bounded = checked(
+            Current::new(
+                Current::device(false).unwrap(),
+                &scene,
+                &options(source, "bounded", false),
+            )
+            .unwrap(),
+        );
         let reference = draw(&mut bounded);
         let bounded_draws = bounded.frame().unwrap();
         let expected = if arrays { 2 } else { bounded_draws };

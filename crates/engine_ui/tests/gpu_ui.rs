@@ -138,6 +138,31 @@ fn viewport() -> ViewportConfig {
     }
 }
 
+/// Fails closed on the backend CI asked for: a set `PATINA_EXPECT_GPU_BACKEND` must name the
+/// adapter wgpu picked, or this readback would pass on the wrong driver.
+fn expect_backend(info: &wgpu::AdapterInfo) {
+    let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") else {
+        return;
+    };
+    // A set variable always demands a backend; a blank one would otherwise pass anywhere.
+    let expected = raw
+        .to_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            panic!("PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it")
+        });
+    assert!(
+        info.backend.to_str().eq_ignore_ascii_case(expected),
+        "PATINA_EXPECT_GPU_BACKEND={expected:?} but wgpu picked {:?} ({}, driver {} {}); set WGPU_BACKEND={} so only that backend is enumerated",
+        info.backend,
+        info.name,
+        info.driver,
+        info.driver_info,
+        expected
+    );
+}
+
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn nine_slice_panel_renders_exact_pixels_in_the_ui_layer() {
@@ -190,7 +215,9 @@ fn nine_slice_panel_renders_exact_pixels_in_the_ui_layer() {
 
     let gpu = GpuContext::new_headless_blocking(&RenderSettings::default())
         .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    eprintln!("gpu_ui on {:?}", gpu.adapter.get_info().backend);
+    let info = gpu.adapter.get_info();
+    eprintln!("gpu_ui on {:?}", info.backend);
+    expect_backend(&info);
     let mut res = Resources::new();
     res.insert(assets);
     let mut render_world = Resources::new();

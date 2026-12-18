@@ -28,6 +28,52 @@ fn command(project: &Path, scene: &str, write: bool) -> Command {
     cmd
 }
 
+/// A headless GPU for Studio's game frame, failing closed. When CI asks for a GPU
+/// (`PATINA_EXPECT_GPU_BACKEND`, or `ENGINE_GPU_TESTS` = `1`/`true` as the GPU crates' build
+/// scripts read it), no adapter or another backend panics, naming both. Otherwise a host with
+/// no adapter prints `skipped: no GPU adapter` and gets `None`.
+fn headless_gpu() -> Option<engine_render::GpuContext> {
+    // A set variable always demands a GPU on a named backend; a blank one is a CI mistake.
+    let expected = std::env::var_os("PATINA_EXPECT_GPU_BACKEND").map(|raw| {
+        raw.to_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                panic!("PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it")
+            })
+    });
+    let gpu_tests = std::env::var("ENGINE_GPU_TESTS").ok();
+    let required = expected.is_some()
+        || gpu_tests
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let gpu = match engine_render::GpuContext::new_headless_blocking(&Default::default()) {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            assert!(
+                !required,
+                "GPU required (PATINA_EXPECT_GPU_BACKEND={expected:?}, ENGINE_GPU_TESTS={gpu_tests:?}) \
+                 but no adapter: {e}; install Mesa lavapipe/llvmpipe and set WGPU_BACKEND, or unset both"
+            );
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  headless GPU: {e}");
+            return None;
+        }
+    };
+    if let Some(expected) = expected {
+        let info = gpu.adapter.get_info();
+        assert!(
+            info.backend.to_str().eq_ignore_ascii_case(&expected),
+            "PATINA_EXPECT_GPU_BACKEND={expected:?} but wgpu picked {:?} ({}); set WGPU_BACKEND={} so only that backend is enumerated",
+            info.backend,
+            info.name,
+            expected
+        );
+    }
+    Some(gpu)
+}
+
 /// Stub players for every agent, made once in Cargo's scratch folder: written to a folder of
 /// their own and renamed into place, so a test process never reads a half-written one. A folder
 /// already there is used only when it holds exactly what this process made: CI restores

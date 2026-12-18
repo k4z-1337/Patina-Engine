@@ -930,21 +930,20 @@ fn studio_art(studio: &StudioState, focus: [f32; 2]) -> Vec<u8> {
 }
 
 /// Studio's own Play frame, rendered by its GPU viewport at the game camera centred on
-/// `focus`, or `None` on a host with no GPU adapter.
-fn studio_frame(studio: &mut StudioState, focus: [f32; 2]) -> Option<Vec<u8>> {
+/// `focus`, or `None` without `gpu`: the test probes it once with `headless_gpu`, which fails
+/// closed when a GPU is required and otherwise prints its one skip line.
+fn studio_frame(
+    studio: &mut StudioState,
+    gpu: Option<&engine_render::GpuContext>,
+    focus: [f32; 2],
+) -> Option<Vec<u8>> {
     use engine_editor::viewport_gpu::{StudioAtlasData, WgpuViewportRenderer};
-    let gpu = match engine_render::GpuContext::new_headless_blocking(&Default::default()) {
-        Ok(gpu) => gpu,
-        Err(e) => {
-            eprintln!("skipped Studio's GPU frame: {e}");
-            return None;
-        }
-    };
+    let gpu = gpu?;
     studio.set_camera_center(glam::Vec2::from(focus)).unwrap();
     let mut renderer =
         WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
     let texture = renderer.render_game_frame_to_texture(&gpu.device, &gpu.queue, studio, 320, 180);
-    Some(engine_render::read_texture_rgba8(&gpu, &texture).unwrap())
+    Some(engine_render::read_texture_rgba8(gpu, &texture).unwrap())
 }
 
 /// Every opaque pixel of `art` whose neighbours are opaque too (away from crop edges, where
@@ -984,6 +983,7 @@ fn interior_matches(art: &[u8], frame: &[u8]) -> (usize, usize) {
 
 #[test]
 fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
+    let gpu = super::headless_gpu();
     let root = tempfile::tempdir().unwrap();
     let data_root = tempfile::tempdir().unwrap();
     let (doc, wall, turned) = walled_project(root.path());
@@ -1105,7 +1105,7 @@ fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
         }
         assert!(drawn >= 128 * 64 / 2, "{when}: {drawn}");
         // And Studio's GPU viewport puts the same art in the same places.
-        if let Some(frame) = studio_frame(studio, focus) {
+        if let Some(frame) = studio_frame(studio, gpu.as_ref(), focus) {
             let (interior, shown) = interior_matches(&art, &frame);
             assert!(interior > 4000, "{when}: {interior}");
             assert!(
@@ -1204,7 +1204,7 @@ fn studio_play_and_mcp_capture_draw_a_breaking_wall_from_its_own_art() {
         [focus[0] - 160.0, focus[1] - 90.0],
     );
     let full = studio_art(&studio, focus);
-    if let Some(frame) = studio_frame(&mut studio, focus) {
+    if let Some(frame) = studio_frame(&mut studio, gpu.as_ref(), focus) {
         // Each tilted pixel as the full drawing shows it (other bricks may cover it).
         let mut want = vec![0u8; 320 * 180 * 4];
         for (i, m) in mask.as_chunks::<4>().0.iter().enumerate() {
