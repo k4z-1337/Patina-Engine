@@ -40,6 +40,8 @@ Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-s
 
 The six source games now cover 11 routes, 155 checks and 2,438 Play steps. A new MCP process reproduced each route. Linux Vulkan and GL produced identical checkpoint images and reopen digests. The Linux and web exports passed their opening checks. Chromium reached each opening encounter using keyboard input on WebGPU and WebGL2 with SwiftShader. Separate keyboard runs finished Beacon Steps and River Watch and reached both isometric endings and all four follow-up lines on each browser backend. These are software checks. Matthew’s playthroughs remain open.
 
+**Game example verification.** The first merge at `ccd52808` failed [workspace tests](https://github.com/k4z-1337/Patina-Engine/actions/runs/50217898935/job/154878063332) and the [browser encounters](https://github.com/k4z-1337/Patina-Engine/actions/runs/50217898914/job/154878063743). Exact decimal reads now apply inside the scene reader. Keeping the workspace JSON defaults lets an existing overflow test pass alongside the saved-coordinate test. The browser check releases Right before taking a screenshot. With Right held, a slow screenshot could leave Pip on the lower bank by the time the test tried to speak to Ada.
+
 ## Earlier 2D checks
 
 **Local candidate check.** The Linux archive for `0.1.0-preview.2` passed its SHA-256 check. From that archive, Studio replayed the 60-tick starter and rendered a 640 × 360 frame on Mesa Vulkan. The extracted tools exported Meadowbrook and Firefly Crossing for Linux and web, and the SDK built a new web example.

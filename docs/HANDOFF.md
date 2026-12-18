@@ -6,6 +6,8 @@
 
 ## Current owner and next work
 
+**Game example verification.** See item 419 for the failed checks on `ccd52808` and the corrections. Confirm all four workflows on the replacement merge before moving on to visual review.
+
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
 **2D acceptance remains open.** Start with the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate and 3D paused.
@@ -10717,6 +10719,12 @@ Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked 
 418. **Firefly Crossing at Dusk.** Build the isometric quest with `--recipe isometric` and the [authoring runner](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk). The runner applies the template's commands in reviewed batches and adds the quest through the same MCP session. The two routes check both keeper roles, follow-up dialogue and restart. All eleven routes reproduced their digests after a fresh process opened each scene. The packaged SDK matched the source run, and each Vulkan checkpoint strip matched its GL counterpart byte for byte. Chromium reached all six opening encounters on WebGPU and WebGL2. Keyboard runs on both backends lit the beacon, won the river bell and reached both isometric endings.
 
 Two precision bugs surfaced during the quest. The scene reader could change the last bit of an authored coordinate, making a clean scene look dirty to Play. Exact JSON float reads preserve that coordinate on native and Wasm. Play slot version 3 also keeps the fractional movement left after rounding each diagonal step to the collision grid. The [bridge regression](../crates/engine_mcp/tests/journey.rs) compares the resumed walk with uninterrupted Play. Constructed v1 and v2 slots upgrade with unchanged world digests. The runner owns these temporary slots. Project files and player saves keep their formats.
+
+419. **Scene numbers and browser input.** Cargo combined the scene reader's exact-float feature with other packages. That changed how a typed single-precision field handled `1e100` in an existing regression test. The scene loader now uses the original JSON tokens for decimal values after normal syntax, depth and version checks. Integer IDs stay integers. The overflow fixture and the coordinate test both pass locally. No file format changed.
+
+Both hosted browser encounter steps failed on `ccd52808`. WebGPU reported a missing platformer line. The fallback job gave no recipe detail. A local delay while holding Right reproduced the missed conversation on both backends. Pip passed Ada and fell to the lower bank. The check now uses short key presses, confirms a stationary prompt and requires both the visible dialogue and the exact expected line in the game log. With the rebuilt player all six encounters passed on both backends. The eleven Studio routes kept their reopen digests.
+
+One local four-thread workspace run stopped with SIGSEGV in the renderer regression binary after the original failing test had passed. The cause is unknown. Without changing the binary, the complete serial and four-thread workspace runs each passed 2,938 tests with 160 ignored. The browser checks also passed with a 1.25-second delay at every prompt.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
