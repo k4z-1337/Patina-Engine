@@ -86,8 +86,9 @@ Art review and performance coverage are partial.
   matching hats and yellow shirts. Their silhouettes merge during the
   second crossing. Review feet, contact shadows, lighting and camera motion.
   Keep approved reference frames, new captures and differences with timings.
-  Track the [existing top-down differences](../STATUS.md#earlier-2d-checks)
-  separately, including the one-pixel hero offset and Studio-only shadow strips.
+  The [top-down starter fixes](../STATUS.md#games-after-preview-2) address
+  the one-pixel hero offset and Studio-only shadow strips in source. Both
+  differences remain in the Preview 2 download.
 - [ ] **Physical GPUs.** Play the same build on a Windows RTX 5080 PC and
   an integrated GPU. Record the adapter, driver, backend, resolution and
   worst frame. The [earlier RTX 5080 benchmark](../STATUS.md#windows-2d-renderer-measurements)

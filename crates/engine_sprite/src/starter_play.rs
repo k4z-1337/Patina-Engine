@@ -41,6 +41,15 @@ pub struct StarterCast {
     pub solid_props: Vec<Entity>,
 }
 
+/// Pivot in starter atlas pixels relative to the cell's top left. Pick
+/// the middle column of odd-width art once, before translating the cell.
+/// Studio and the exported player then snap the same world-space origin.
+#[must_use]
+pub fn top_down_pivot(size: Vec2, tile_size: f32) -> Vec2 {
+    let foot = starter::foot_offset(tile_size);
+    Vec2::new((size.x * 0.5 - foot.x).floor(), size.y - foot.y)
+}
+
 fn sprite(
     atlas: &Handle<ImageAsset>,
     [x, y, width, height]: AtlasRect,
@@ -56,15 +65,8 @@ fn sprite(
     });
     let [r, g, b, a] = tint;
     sprite.tint = Color::rgba(r, g, b, a);
-    // Feet on the bottom centre of the tile: the entity sits at the tile's top-left corner.
-    let foot = starter::foot_offset(ts);
-    // Atlas rectangles are at most 512 px, so the conversions are exact.
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "starter atlas sizes are at most 512"
-    )]
-    let size = Vec2::new(width as f32, height as f32);
-    sprite.pivot = Vec2::new((size.x * 0.5 - foot.x).floor(), size.y - foot.y);
+    // Atlas rectangles are at most 512 px, so these dimensions are exact.
+    sprite.pivot = top_down_pivot(glam::UVec2::new(width, height).as_vec2(), ts);
     sprite
 }
 

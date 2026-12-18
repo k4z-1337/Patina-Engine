@@ -2562,7 +2562,6 @@ impl WgpuViewportRenderer {
                 draw_size: Vec2,
                 uv: AtlasUv,
                 tint: [f32; 4],
-                sample_oval_shadow: bool,
                 axes: Option<Mat2>,
             },
             TriggerZone {
@@ -2610,7 +2609,6 @@ impl WgpuViewportRenderer {
                         draw_size,
                         uv,
                         tint: [1.0, 1.0, 1.0, 1.0],
-                        sample_oval_shadow: false,
                         axes: None,
                     },
                 }
@@ -2849,7 +2847,6 @@ impl WgpuViewportRenderer {
                                         .map_or([1., 1., 1., draw.alpha], |m| {
                                             [m[0], m[1], m[2], m[3] * draw.alpha]
                                         }),
-                                    sample_oval_shadow: false,
                                     axes,
                                 },
                             });
@@ -2985,7 +2982,6 @@ impl WgpuViewportRenderer {
                                 draw_size: size,
                                 uv,
                                 tint: [1.0, 1.0, 1.0, 1.0],
-                                sample_oval_shadow: false,
                                 axes: None,
                             },
                         });
@@ -3129,7 +3125,6 @@ impl WgpuViewportRenderer {
                             draw_size: size,
                             uv,
                             tint: [1.0, 1.0, 1.0, 1.0],
-                            sample_oval_shadow: false,
                             axes: None,
                         },
                     });
@@ -3235,13 +3230,13 @@ impl WgpuViewportRenderer {
                 }
             } else {
                 let sprite_size = glam::UVec2::from(uv.px_size).as_vec2();
-                let offset = -sprite_size * Vec2::new(0.5, 1.);
                 let (draw_min, axes) = if diamond {
+                    let offset = -sprite_size * Vec2::new(0.5, 1.);
                     let (origin, axes) =
                         diamond::billboard(foot_center, *linear, offset, sprite_size);
                     (origin, Some(axes))
                 } else {
-                    ((foot_center + offset).round(), None)
+                    (starter_origin(projection, pos, sprite_size, ts), None)
                 };
                 drawables.push(DrawableEntity {
                     scene_id: Some(id),
@@ -3254,7 +3249,6 @@ impl WgpuViewportRenderer {
                         draw_size: sprite_size,
                         uv,
                         tint,
-                        sample_oval_shadow: !diamond,
                         axes,
                     },
                 });
@@ -3264,13 +3258,9 @@ impl WgpuViewportRenderer {
         // Temporary preview explorer spawned when an empty template has no `PlayerSpawn` entity yet.
         for p in extra_pie_actors {
             let foot = p + engine_scene::starter::game_foot_offset(projection, ts);
-            let foot_center = projection.to_view(foot);
             let uv = atlas_uvs::PLAYER_SOUTH;
-            let sprite_size = Vec2::new(uv.px_size[0] as f32, uv.px_size[1] as f32);
-            let draw_min = Vec2::new(
-                (foot_center.x - sprite_size.x * 0.5).round(),
-                (foot_center.y - sprite_size.y).round(),
-            );
+            let sprite_size = glam::UVec2::from(uv.px_size).as_vec2();
+            let draw_min = starter_origin(projection, p, sprite_size, ts);
             drawables.push(DrawableEntity {
                 scene_id: None,
                 foot_pos: foot,
@@ -3282,7 +3272,6 @@ impl WgpuViewportRenderer {
                     draw_size: sprite_size,
                     uv,
                     tint: [1.0, 1.0, 1.0, 1.0],
-                    sample_oval_shadow: true,
                     axes: None,
                 },
             });
@@ -3359,18 +3348,9 @@ impl WgpuViewportRenderer {
                     draw_size,
                     uv,
                     tint,
-                    sample_oval_shadow,
                     axes,
                 } => {
                     let anchor = projection.to_view(d.foot_pos);
-                    if *sample_oval_shadow {
-                        let shadow_w = (draw_size.x * 0.72).min(ts * 1.6);
-                        self.push_solid_rect(
-                            Vec2::new(anchor.x - shadow_w * 0.5, anchor.y - 5.0),
-                            Vec2::new(shadow_w, 6.0),
-                            srgb_u8_to_linear([18, 56, 26, 86]),
-                        );
-                    }
                     self.push_uv_shaped_with_atlas(
                         atlas_key.as_deref(),
                         *draw_min,
@@ -4044,6 +4024,19 @@ fn srgb_u8_to_linear([r, g, b, a]: [u8; 4]) -> [f32; 4] {
     ]
 }
 
+/// Match the exported sprite's translation minus pivot and its 1x texel snap.
+/// Rounding the centred frame directly moves negative half pixels to the left.
+fn starter_origin(projection: GridProjection, pos: Vec2, size: Vec2, tile_size: f32) -> Vec2 {
+    if projection == GridProjection::Isometric2to1 {
+        // Temporary diamond view of a top-down game. Keep the schematic
+        // billboard attached to the projected cell, including in Play.
+        let foot = pos + engine_scene::starter::game_foot_offset(projection, tile_size);
+        return (projection.to_view(foot) - size * Vec2::new(0.5, 1.)).round();
+    }
+    let pivot = engine_sprite::starter_play::top_down_pivot(size, tile_size);
+    (pos - pivot + Vec2::splat(0.5)).floor()
+}
+
 #[cfg(test)]
 fn test_gpu() -> Option<(
     std::sync::MutexGuard<'static, ()>,
@@ -4069,6 +4062,77 @@ fn test_gpu() -> Option<(
         assert_eq!(format!("{:?}", info.backend).to_lowercase(), expected);
     }
     Some((guard, gpu))
+}
+
+#[test]
+fn starter_snap_is_translation_invariant_and_keeps_the_temporary_diamond_view() {
+    let size = Vec2::new(31., 66.);
+    let flat = |pos| starter_origin(GridProjection::Orthogonal, pos, size, 32.);
+    for x in [-64., 0., 64.] {
+        let pos = Vec2::new(x, -32.);
+        assert_eq!(flat(pos), Vec2::new(x + 1., -66.));
+        assert_eq!(flat(pos - Vec2::splat(0.5)), flat(pos));
+        assert_eq!(flat(pos + Vec2::splat(0.5)), flat(pos) + Vec2::ONE);
+    }
+    let schematic = starter_origin(
+        GridProjection::Isometric2to1,
+        Vec2::new(-64., -32.),
+        size,
+        32.,
+    );
+    assert_eq!(schematic, Vec2::new(-32., -82.));
+}
+
+#[test]
+fn starter_game_frame_matches_the_exported_pivot_and_clear_ground() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let atlas = StudioAtlasData::build();
+    let mut renderer = WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &atlas);
+    let [u, v, w, h] = engine_scene::starter::sprite_rects::PLAYER_SOUTH;
+    assert_eq!((w, h), (31, 66));
+    // A 32 px cell puts this frame's exported pivot at (-1, 34). The
+    // camera follows the foot to (160, 90) on either side of world zero.
+    for x in [-64., 64.] {
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Starter feet", 32);
+        let player = studio.selected_entity.unwrap();
+        studio
+            .move_entity_to(player, Vec2::new(x, -32.), None)
+            .unwrap();
+        for play in [false, true] {
+            if play {
+                studio.start_play().unwrap();
+            }
+            let frame =
+                renderer.render_game_frame_to_texture(&gpu.device, &gpu.queue, &studio, 320, 180);
+            let bytes = engine_render::read_texture_rgba8(&gpu, &frame).unwrap();
+            let (pixels, _) = bytes.as_chunks::<4>();
+            let (texels, _) = atlas.rgba.as_chunks::<4>();
+            let mut errors = [0_u32; 2];
+            for row in 0..=h {
+                for col in 0..w {
+                    let i = usize::try_from((24 + row) * 320 + 145 + col).unwrap();
+                    let texel = if row == h {
+                        [0; 4]
+                    } else {
+                        texels[usize::try_from((v + row) * ATLAS_W + u + col).unwrap()]
+                    };
+                    // The row below the soles and the transparent gaps
+                    // between them must show the unmodified ground.
+                    let clear = texel[3] == 0;
+                    let want = if clear { pixels[0] } else { texel };
+                    if (clear || texel[3] == 255)
+                        && pixels[i].iter().zip(want).any(|(a, b)| a.abs_diff(b) > 1)
+                    {
+                        errors[usize::from(clear)] += 1;
+                    }
+                }
+            }
+            assert_eq!(errors, [0, 0], "x={x}, play={play}, [art, ground]");
+        }
+    }
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

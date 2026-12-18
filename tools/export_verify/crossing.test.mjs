@@ -39,6 +39,26 @@ const meadow = Buffer.from([96, 135, 72, 255]);
 const still = () => Buffer.alloc(320 * 180 * 4, meadow);
 const offset = (x, y) => (y * 320 + x) * 4;
 
+test('feet compare the soles to the atlas and the exposed path to its later location', () => {
+    const atlas = Buffer.alloc(512 * 256 * 4, meadow);
+    const shoe = [241, 170, 44, 255];
+    const sand = [244, 195, 158, 255];
+    for (let y = 157; y < 162; y++) atlas.fill(0, 4 * 512 * y, 4 * (512 * y + 31));
+    atlas.set(shoe, 4 * (512 * 161 + 4));
+    const {feet} = probes(atlas);
+    const initial = still(), held = still();
+    initial.set(shoe, offset(149, 89));
+    initial.set(sand, offset(152, 90));
+    held.set(sand, offset(48, 90));
+    assert.deepEqual(feet(initial, held, 104), {soles: 1, ground: 185});
+    assert.throws(() => feet(initial, held, 103), /Ground/);
+    initial.set([18, 56, 26, 255], offset(158, 88));
+    assert.throws(() => feet(initial, held, 104), /Ground/);
+    initial.set(meadow, offset(158, 88));
+    initial.set(meadow, offset(149, 89));
+    assert.throws(() => feet(initial, held, 104), /Shoe/);
+});
+
 test('the porch check rejects an absent or offset lantern and checks outside its radius', () => {
     const {lantern} = probes(Buffer.alloc(512 * 256 * 4, meadow));
     assert.throws(() => lantern(still()), /Porch lantern/);
