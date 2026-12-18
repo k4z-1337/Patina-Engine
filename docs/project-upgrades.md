@@ -68,6 +68,8 @@ New projects start current. New empty projects, Studio's sample project and the 
 
 **Filesystem locks.** Even opening an existing project read-only requires working locks. If `upgrade.lock_failed` reports `ENOLCK` (no locks available), Patina refuses to proceed without a lock. Preserve unsaved work and wait for all writers to finish. Copy the entire project, including the hidden `.patina-upgrade/` journal directory, to a local volume that supports locking. Open the copy and check its upgrade status.
 
+On Windows, a reader on a writable project shares the root folder with ordinary saves. The first upgrade can create `.patina-upgrade/access` only after all readers release the folder. A read-only account can still inspect a pristine project. A different account trying to write there may have to wait for that read to finish. After the access file exists, readers and writers coordinate on that file.
+
 **Inspect.** Studio and MCP scan regular project files, including source art. They skip links, dot folders, host locks and the top-level `exports` and `target` folders. The report notes unreadable entries, non-UTF-8 names and folders deeper than 32 levels. A link or folder at a required file path blocks creation.
 
 Each registered owner reads its document, reports the version and runs adjacent steps on a copy in memory. The owner reopens the proposed bytes before offering them. Unknown versions, unreadable input, ambiguous owners, invalid output or unresolved decisions block the entire operation. Recover or discard any `<file>.autosave.json` beside a file that would change. A warning on a current document leaves it current.
@@ -92,11 +94,13 @@ File contents must sync successfully on every host. Unix hosts also sync parent 
 
 For these errors MCP reports `mutated: null` and `mutation: "possibly_partial"`. Check `project_upgrade` with `operation: "status"` and `operation: "history"` before retrying. If the record is interrupted, resolve any conflicts and run `operation: "restore"` with that `record` ID in a writable session. Check status again before resuming work.
 
-**Busy folder.** If `upgrade.busy` names `.patina-upgrade/lock`, let the other writer finish. After an older writer stops unexpectedly, allow ten minutes for its lock to expire. An incomplete marker uses its last modification time. A running writer still holds an operating system lock. Keep the journal in place.
+**Busy folder.** If `upgrade.busy` names `.patina-upgrade/lock`, let the other writer finish. After an older writer stops unexpectedly, allow ten minutes for its lock to expire. An incomplete marker or a timestamp ahead of the local clock uses the file’s last modification time. A running writer still holds an operating system lock. Keep the journal in place.
 
 **Undo.** Restore validates the backup and affected paths, works in reverse publication order, removes created files and reinstates retired files. It refuses to overwrite an unrelated edit. With the same inputs, options and build, the next inspection offers the original plan ID. Recovery supports [version 1 journals](../testdata/upgrade/constructed/upgrade-record-v1/README.md). New journals use version 2 to track retired files, directory creation and interrupted restores. Use the same or a newer build for recovery.
 
 Earlier records may include names such as `scenes/aux.scene.json` that Windows cannot open. Their history remains readable. If restore reports `upgrade.unsafe_path`, restore the project and its backup on the original filesystem before renaming the file. An upgrade can replace an existing primary document under its exact name on a filesystem that supports it. A conflicting spelling, including a directory that differs only in case, blocks the review. New files and all companions require portable paths.
+
+Preview 2 could record a literal backslash in a Unix filename. A completed version 1 record with an unambiguous name such as `scenes/chapter\intro.scene.json` can be read as history. Automatic restore refuses that name on every platform. Preserve the journal and recover the original file from the backup on the original Unix filesystem. Ambiguous names, including paths that would traverse a parent directory or alias another file, can still block opening.
 
 ## In Studio and over MCP
 
@@ -112,16 +116,29 @@ Studio and the MCP server run the same `engine_upgrade` operations with the same
 
   Failures carry the upgrade's own codes (such as `upgrade.stale_plan` or `upgrade.changed_since_upgrade`) with a hint, and `unsaved_changes` or `permission_denied` from the session.
 - **Opening a project.** A project without a default map can open for upgrade with just `project_upgrade` and `docs_search`. Supplying `--scene` selects a specific map. During an interruption, even an explicit selection waits in the recovery workspace. Restore the named record in a writable session. Patina then opens the selected map, or the manifest’s default when there was no selection. The server announces the full tool list when a map opens. If a writable apply or restore has no map to open, check `scene_error`. A read-only `status` request stays in the upgrade workspace until a map is available. A broken default map is still an error on ordinary startup.
-- **After another window upgrades the project.** If `upgrade.generation_changed` blocks a read-only session, run `project_upgrade` with `operation: "status"` and retry the read. If the selected map cannot be loaded, `upgrade.refresh_failed` preserves the prior session. Correct the file and retry status. For writable or Studio-hosted sessions, preserve edits and reopen the project. Studio can undo to a clean state or save the scene outside the project. Check other drafts separately before closing.
+- **After another window upgrades the project.** If `upgrade.generation_changed` blocks a read-only session, run `project_upgrade` with `operation: "status"` and retry the read. If the selected map cannot be loaded, `upgrade.refresh_failed` preserves the prior session. Correct the file and retry status. For writable or Studio-hosted sessions, preserve edits and reopen the project. Studio can undo edits in the active document. If a script tab is inaccessible, use Save Scene As in an empty folder outside the project to copy the current map and edited scripts. Check other drafts separately before closing.
 - **If the project folder disappears.** `upgrade.project_missing` means the folder has moved or its drive is disconnected. Leave Studio open to keep unsaved changes in memory. Restore the folder to its original path, then check `project_upgrade` with `operation: "status"` and retry the save. Studio skips autosaves while disconnected.
-- **Before a session opens.** A busy writer, a missing or damaged journal or a journal from a newer build can block startup. Wait and retry for `upgrade.busy`. For `upgrade.no_record` or `upgrade.backup_damaged`, keep the journal directory and recover the originals from a trusted copy. Use the newer build for `upgrade.future_record`. Only an interrupted transaction with readable records opens the in-tool recovery path.
-- **If reopening fails.** The files have changed by then. MCP returns `reopen_failed` with what was done in `result`, and keeps the session's archive and writer lock. Studio keeps the project open as it was, so the upgrade can still be restored from the window.
+- **Before a session opens.** A project writer lock or upgrade error at startup produces one JSON line on stderr, exit status 1 and empty stdout in stdio, batch and host modes. For `project.writer_lock_failed`, check write access to `.patina-mcp.lock`, competing writers and filesystem locking. For `upgrade.busy`, wait for the named operation to finish and retry. A new project needs no recovery journal. A populated backup folder without a readable record can block startup. For `upgrade.no_record` or `upgrade.backup_damaged`, keep the journal directory and recover the originals from a trusted copy. Use the newer build for `upgrade.future_record`. Only an interrupted transaction with readable records opens the in-tool recovery path.
+- **New Project.** If `project_history` with `operation: "persist"` saves the files but cannot open the scene, `mutated: true` confirms the save. Keep the files and resolve the reported cause before reopening. If publication may have left incomplete files, `mutated: null` and `mutation: "possibly_partial"` mean you should back up and inspect the folder. In either case `project_info` can still read the creation draft.
+- **If reopening after an upgrade fails.** The files have changed by then. MCP returns `reopen_failed` with what was done in `result`, and keeps the session's archive and writer lock. Studio keeps the project open as it was, so the upgrade can still be restored from the window.
 
 ## Adding a format or a version
 
 The owning crate implements `engine_upgrade::Format`. Register a stable ID, name, paths, version rules and adjacent `Step` functions. Use `required_path` to synthesize a missing document and `advise` for warnings that need no migration.
 
 The default `decode` reads JSON. The default `encode` uses `finish` to validate the result and return text. Alternate codecs can use the original bytes supplied to `encode` to retain annotations. Return `EncodedDocument` with a text or binary primary. Declare the namespace with `owns_companion` before proposing a `Companion`. A replacement or retirement must identify the original by SHA-256. Decode the complete document so that a step can preserve unknown keys. When a companion fails validation, the issue’s `path` identifies that file and `expected` and `got` explain the mismatch. Overlapping paths, private folders and paths outside the project are refused.
+
+Check the issue code before retrying an upgrade.
+
+| Issue | What to check |
+| --- | --- |
+| `upgrade.not_json` or a format’s own decode error | Check the source bytes and the decoder for this version. |
+| `upgrade.step_failed` | Check the failing adjacent version step. |
+| `upgrade.result_invalid` | The encoder failed or the owner could not reopen the result at the current version. |
+| `upgrade.invalid_output_path`, `upgrade.output_conflict` | Give each output a safe, distinct path. |
+| `upgrade.unowned_output` | Check the primary document’s companion reference and the owner’s claim. |
+| `upgrade.stale_output`, `upgrade.unreadable` | Check the companion’s existence, contents, access and expected hash. |
+| `upgrade.file_too_large`, `upgrade.transaction_too_large` | Check the per-file and combined byte limits above. |
 
 For a complete review use `UpgradePlan::outputs` and `output_bytes(path)`. `writes()` remains the text-only view. For an existing project, a native host should hold `engine_upgrade::fs::project_read` for the whole load. Use `with_project_read` only if the operation also handles a missing folder. It runs the closure without a guard when the folder is absent. Release the guard before applying or restoring.
 

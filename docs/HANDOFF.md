@@ -10,9 +10,11 @@
 
 **Storage step 2 on this branch.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. New Project and upgrades share the same no-clobber file publication. Default project formats and bytes are unchanged.
 
+**Remaining checks for the upgrade work.** The broader Linux gate passed at `6ca2b37e`. The corrections below still need hosted Windows and macOS tests and independent review before merge.
+
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
-**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. Step 2 changes the recovery journal from version 1 to version 2. The project, scene and game save formats are unchanged. The first 3D authoring milestone follows the upgrade work. JSONC authoring files, TOML preferences and the remaining storage steps are still planned.
+**Storage order.** `docs/storage-plan.md` describes the formats. On this branch step 2 changes the recovery journal from version 1 to version 2. The project, scene and game save formats are unchanged. The first 3D authoring milestone follows the upgrade work. JSONC authoring files, TOML preferences and the remaining storage steps are still planned.
 
 **Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
 
@@ -10770,13 +10772,21 @@ The recovery changes starting at `ca5dab18` passed 75 native upgrade tests and 1
 
 Linux fault tests ran with hard links denied, then with no-replace rename also unavailable. Nine Preview 1 tests and both MCP creation tests passed in each configuration. The MCP host upgraded Meadowbrook, then restored the original bytes and removed the new manifest. The 45 sync failure cases separated unsupported directory sync from file errors and checked the status after rollback. A fresh MCP process recovered the original bytes and dry-run ID after each of five persistent I/O failures. A volume without locking refused both read-only and writable opens without changing the project.
 
-The Windows tests and strict Clippy passed cross-compilation for `x86_64-pc-windows-msvc`. Windows execution is a separate check. The tests cover working directories, shared handles, readers and writers across processes, and junctions. Inspect test output for unavailable WOF or symlink fixtures. Physical removable storage and OneDrive Files On-Demand remain unverified.
+The Windows tests and strict Clippy passed cross-compilation for `x86_64-pc-windows-msvc`. The Windows desktop job now requires evidence of a WOF byte round trip and refusal of journal junctions and both kinds of symlink. Missing fixtures fail that step. Physical removable storage, preservation of compression metadata and OneDrive Files On-Demand remain unverified.
 
 Read-only MCP sessions recover from another host’s upgrade through status. The explicit scene, archive and permissions survive a reload. The MCP changes in `6aa4e7e5` passed 39 unit and 593 stdio checks. Studio and MCP also exported identical Meadowbrook projects using the installed Linux and browser players.
 
 The Studio fixes in `af66d598` protect Files, Save, Reload, autosave and export from using stale project documents. Two-window regressions reproduced both direct prefab failures. Save and Reload now keep the newer window’s recovery file and the older window’s draft and undo history intact. Script tabs read newly arrived files without substituting template text. The 380 Studio tests passed, along with three separate installed-player and OpenGL checks. Both windowed and headless GL rendered Meadowbrook without Vulkan. The README capture uses the current Studio build.
 
 The portable tests compare the exact review ID and migrated journal bytes. Native fault tests stop or fail each publication in both directions, detect competing saves, preserve later edits, reject damaged backups and verify the original bytes, absences and review ID after restore. The reviewed map, prefab and material produced identical bytes in Studio and MCP. No published archive changed.
+
+At `6ca2b37e` all 94 Linux checks passed, including 3,041 workspace tests, 34 web example sizes, five frame budgets and a replay from the extracted Linux bundle. Review identified a possible Windows conflict between the first read and a root-level save, a missing macOS fallback and unstructured MCP startup diagnostics.
+
+A reader can now hold a writable project open for normal saves. The first upgrade must exclude existing readers before creating its access file. On Windows the tests cover a save from a second process, replacement from the working directory, repeated upgrade refusals, directory watchers and subsequent upgrades. Read-only accounts can still block a concurrent writer until the first read ends. Close older development hosts before using the updated protocol. The native upgrade library stages files with `tempfile`. On Unix it uses the already locked `libc` crate for the platform’s error codes. Both unsupported-operation codes allow exclusive creation and best-effort directory sync. File sync remains mandatory.
+
+MCP reports project writer and upgrade startup errors as one JSON line on stderr. New Project distinguishes an incomplete save from a saved project that could not open. Studio checks the generation before validating or applying material text and shows the lock path once when it skips autosave. If a closed Preview 2 record contains a literal Unix backslash, an unambiguous name remains available in history. Automatic restore refuses it before changing the journal or project files.
+
+The focused Linux checks after review passed 81 upgrade tests, 72 scene tests, nine Preview 1 migrations, 16 export tests, 383 Studio tests and 649 MCP tests. The three separate player and GL checks passed too. Wasmtime passed 13 upgrade and 56 scene tests. Both workspace Clippy checks, the Windows cross-check and 53 distribution tests passed. The startup fault cases covered five read or write opens and six writer-lock failures across stdio, batch and host modes. The diagnostics preserved the operating system error, the project files and an empty stdout. New Project tests covered incomplete publication, rollback and both post-save lock failures.
 
 Open limits include a content diff for the dry run, a bounded way to check journal history and a read-only snapshot design for volumes without locks. Review currently shows actions, sizes and hashes. Reads check all records for interrupted work even though history lists only the newest 256.
 
