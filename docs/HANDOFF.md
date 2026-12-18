@@ -6,6 +6,8 @@
 
 ## Current owner and next work
 
+**Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
+
 **Storage baseline on this branch.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
 **Storage plan on main.** `docs/storage-plan.md` sets the implementation order. Start with the reader and writer inventory, frozen release inputs and measurements. No file format or shipped behavior changed. Finish storage integration before 3D. SQLite saves are a later project.
