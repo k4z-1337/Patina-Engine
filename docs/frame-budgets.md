@@ -42,6 +42,8 @@ Three local repetitions of `7dd5a2c1` on 17 December 2026 used Linux on a Ryzen 
 
 Across the three Vulkan runs, CPU p95 ranged from 2.433 to 4.058 ms. On the slowest observed WebGPU submission, drawing the 2D world took 4.23 ms and upscaling took 2.27 ms. The workflow enforces the p95 limits above and keeps the peak evidence for review. The short software runs cannot establish a worst-case bound or physical GPU performance.
 
+On 18 December, the `b89e68e1` visual review repeated the 15 measurements at the same size. Vulkan CPU p95 reached 12.925 ms, with one 17.492 ms frame above the 60 Hz target. The highest moving WebGPU GPU p95 was 13.382 ms and the slowest completed submission took 16.416 ms. All runs passed the p95 checks. The CPU spike did not recur in four alternating comparisons with the earlier player. See `docs/firefly-review.md` in the source checkout for both series and the camera comparisons.
+
 ## Local measurements
 
 Measured on Homebase on December 11, after the GPU window started skipping warm-up frames. Linux llvmpipe (Mesa 26.2.4) ran the native Vulkan scenes. Chromium used Dawn SwiftShader for WebGPU and ANGLE SwiftShader for WebGL2. Each table entry is a p95 in milliseconds. Browser GPU entries rest on 19–21 completed readbacks from frames 66–125, so they vary between runs by a few milliseconds.

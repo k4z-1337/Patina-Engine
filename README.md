@@ -123,6 +123,8 @@ Studio can be the host instead. Start it with `--share`, or choose Share Map wit
 
 [Build three small games from scratch](docs/authoring-checks.md#build-three-games-from-empty-directories) with the Preview 2 SDK recipe runner. Craft a lantern, guide a boat to either of two beacons or defeat Thorn Crown. Each example creates an editable project and checks its ending, save, reopen and restart. In Studio and the exported game, E or Space reaches a scripted actor within 1.85 tiles. A tie goes to the lower scene ID.
 
+**On main**, Studio uses the exported game’s pivot for top-down starter sprites and leaves the ground visible between the hero’s feet. Preview 2 can show the hero one pixel farther left in Studio and adds a shadow strip there.
+
 **Main adds three more games after Preview 2.** In [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps), jump across four piers and light the beacon for a mail boat. Add the Platformer component to an orthogonal map’s player spawn to tune gravity and jump speed in Studio or over MCP.
 
 [River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch) adds a top-down duel. Dodge onto the flowers and counter three sweeps to win the bell. A script can check the player’s tile with `patina.player_in_area` in Studio and both exported players.

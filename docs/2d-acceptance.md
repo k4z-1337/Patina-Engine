@@ -77,17 +77,20 @@ Art review and performance coverage are partial.
 
 - [x] **Software measurements.** The [art brief](sprite-import.md#check-a-sprite-against-an-art-brief)
   connects provenance, palette, pivot and contact sheet to in-game pixels.
-  Across 15 [software runs](frame-budgets.md#firefly-crossing) at `7dd5a2c1`
-  and 960 × 540, peak CPU time was 5.101 ms. The slowest completed WebGPU
-  submission took 10.102 ms while moving. WebGL2 supplied no GPU timestamps.
-  [Hosted limits](frame-budgets.md#read-a-report) differ from the 16.67 ms
-  target for 60 Hz.
-- [ ] **Visual approval.** In the saved WebGPU frames, Pip and Bram wear
-  matching hats and yellow shirts. Their silhouettes merge during the
-  second crossing. Review feet, contact shadows, lighting and camera motion.
-  Keep approved reference frames, new captures and differences with timings.
-  Track the [existing top-down differences](../STATUS.md#earlier-2d-checks)
-  separately, including the one-pixel hero offset and Studio-only shadow strips.
+  All 15 [software runs](firefly-review.md#frame-times) at `b89e68e1`
+  passed the [p95 limits](frame-budgets.md#read-a-report) at 960 × 540.
+  One Vulkan CPU frame took 17.492 ms, above the 16.67 ms target for 60 Hz.
+  The slowest completed moving WebGPU submission took 16.416 ms.
+  WebGL2 supplied no GPU timestamps.
+- [ ] **Visual approval.** [Review Firefly Crossing](firefly-review.md)
+  at walking speed and compare the captures, contact sheets and differences.
+  Pip and Bram wear matching hats and yellow shirts. Their silhouettes
+  merge during the second crossing despite correct draw order. Review feet,
+  contact shadows, lighting and camera motion. Keep the approved frames,
+  hashes and approval date. The earlier comparison frames are unapproved.
+  The [top-down starter fixes](../STATUS.md#games-after-preview-2) address
+  the one-pixel hero offset and Studio-only shadow strips in source. Both
+  differences remain in the Preview 2 download.
 - [ ] **Physical GPUs.** Play the same build on a Windows RTX 5080 PC and
   an integrated GPU. Record the adapter, driver, backend, resolution and
   worst frame. The [earlier RTX 5080 benchmark](../STATUS.md#windows-2d-renderer-measurements)

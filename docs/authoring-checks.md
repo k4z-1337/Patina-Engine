@@ -59,10 +59,10 @@ press leaves the actor alone. Each ending has an assertion on gameplay state,
 an image and a check after restart. Open the finished projects to try them
 yourself. The automated paths cannot tell you whether the game is fun.
 
-When comparing the three Preview 2 exports, allow for two existing differences.
-The starter hero spawns one pixel farther right in these exported recipes, and
-Studio draws six-pixel shadow strips under starter art that exports omit. See
-[the verification notes](../STATUS.md).
+In the Preview 2 download, the hero starts one pixel farther left in Studio
+than in these exports. Studio also draws six-pixel shadow strips under starter
+art. The newer source uses the exported pivot and shows the same ground below
+the feet. See [the verification notes](../STATUS.md#games-after-preview-2).
 
 Inspect `proof/<recipe>` inside the output. Each run records its map and
 input digests, named checks, 20 Hz Play steps, image strip and CPU budget.

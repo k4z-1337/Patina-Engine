@@ -233,7 +233,25 @@ export function probes(atlas) {
         const head = hero.filter(p => p.y < 58);
         return head.filter(({x, y, t}) => same(frame, pixel(x, y), atlas, t)).length / head.length;
     }
-    return {start, lantern, crossing, stopped};
+    // The unshadowed starter has a five-row shoe band and clear ground
+    // below it. After the walk the same path is 104 logical pixels left.
+    function feet(initial, held, dx) {
+        let soles = 0, ground = 0;
+        for (let y = 85; y <= 90; y++) for (let x = 145; x < 176; x++) {
+            const i = pixel(x, y);
+            const t = texel(x - 145, 96 + y - 24);
+            if (y < 90 && atlas[t + 3] === 255) {
+                assert.ok(same(initial, i, atlas, t), `Shoe at (${x},${y}) differs from the atlas`);
+                soles++;
+            } else if (y === 90 || atlas[t + 3] === 0) {
+                assert.ok(same(initial, i, held, pixel(x - dx, y)),
+                    `Ground at (${x},${y}) differs after walking away`);
+                ground++;
+            }
+        }
+        return {soles, ground};
+    }
+    return {start, lantern, crossing, stopped, feet};
 }
 
 // Idle only. The two projected emitter origins are (64,98) and (224,146).
@@ -366,8 +384,10 @@ async function exercise(game) {
         const held = await frame();
         const motion = camera(held, initial);
         const player = probe.stopped(held);
-        await keep('06-held', {motion, player});
         assert.ok(motion.dx === 104 && motion.score >= .85 && player >= .95, 'Moved past the corner');
+        const feet = probe.feet(initial, held, motion.dx);
+        assert.deepEqual(feet, {soles: 83, ground: 103}, 'Unexpected starter shoe coverage');
+        await keep('06-held', {motion, player, feet});
         await right(false);
         if (output) await writeFile(proof('report.json'), JSON.stringify(report, null, 2) + '\n');
         console.log(JSON.stringify(report));
