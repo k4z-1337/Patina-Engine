@@ -10874,7 +10874,7 @@ Still open:
 430. **3D-1 C1 slices land one at a time.** Each slice was reviewed on its own branch under Peter's #4626, #4637 and #4665 rulings. They are landing in order under #4719:
 - `claude-c1-rotation`: C1.1, `engine_scene::rotation`, the YXZ Euler conversions (contract #7, 3-16.5). **Landed in main at `8a52a2ae`.**
 - `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary. **Landed in main at `81b07da7`.**
-- `claude-c1-fieldkinds`, stacked on rotation: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception. Still on its review branch.
+- `claude-c1-fieldkinds`: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception. **Landed in main at `7f4ef126`.** Rebasing it onto build-digest added `vec2_bounded`, `vec3` and `quat` to the field-kind vocabulary that `docs_search` serves and `build_id` hashes. The vocabulary's exhaustive name test requires every kind to be listed. `FIELD_SCHEMA_VERSION` stays 1, because no keyword changed meaning.
 
 Notes for `claude-c1-fieldkinds`:
 - **Rule 6 exception (#14).** Before 3D-1 C1.3, a scene or prefab Float or Vec2 value whose nearest f32 is ±infinity (|v| ≥ 2^128 − 2^103) was silently infinite at runtime. Such a file still opens and is never rewritten. Validation, Play, preview, prefab save and export now refuse it with `f32_overflow`. Fix the value with `component.set` or `prefab_edit`. Preserving the old infinite runtime value is impossible by design. The constructed fixture is `testdata/upgrade/constructed/f32-overflow-v3`.
@@ -10889,7 +10889,7 @@ Open, with the C4 CI slice:
 - The rotation goldens and the registry tests pass under Wasmtime locally only. CI's wasip1 job runs `engine_scene --lib command_bus` alone, so CI does not cover them.
 - The C4 CI slice must add separate `--test rotation` and `--lib registry` invocations. A single positional filter would also filter the rotation binary.
 - It must also show from the CI log that the named tests ran, with counts, and land as its own gated commit (hub #4665).
-- Its basis is the `claude-c1-fieldkinds` tip, because the registry tests exist only there. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests. It stays parked until fieldkinds is in main and Peter directs it (#4711, #4713).
+- Its basis is main from `7f4ef126` on, because the registry tests arrived with fieldkinds. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests. It stays parked until fieldkinds is in main and Peter directs it (#4711, #4713).
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
