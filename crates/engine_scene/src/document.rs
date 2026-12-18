@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use crate::registry::{ComponentRegistry, SceneSdkError};
 use crate::upgrade::{TILE_FILTER, add_tile_target};
 
+mod numbers;
 mod save;
 
 /// Current `*.scene.json` schema version. Version 3 adds the optional game projection.
@@ -650,6 +651,7 @@ impl SceneDocument {
                 max_supported: SCENE_SCHEMA_VERSION,
             });
         }
+        numbers::restore_floats(&mut raw, json_str)?;
         // The upgrade registry treats an absent version as 1. Keep invalid fields for the
         // typed reader to reject rather than substituting a version for them.
         if let Some(obj) = raw.as_object_mut() {

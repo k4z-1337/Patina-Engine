@@ -1,10 +1,12 @@
 # Patina 2D handoff
 
-**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `codex-2d-game-recipes`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner and next work
+
+**Verification on the game examples branch.** See item 419 for the failed checks on `ccd52808` and the corrections. Confirm all four workflows on the replacement merge before moving on to visual review.
 
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
@@ -10717,6 +10719,12 @@ Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked 
 418. **Firefly Crossing at Dusk.** Build the isometric quest with `--recipe isometric` and the [authoring runner](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk). The runner applies the template's commands in reviewed batches and adds the quest through the same MCP session. The two routes check both keeper roles, follow-up dialogue and restart. All eleven routes reproduced their digests after a fresh process opened each scene. The packaged SDK matched the source run, and each Vulkan checkpoint strip matched its GL counterpart byte for byte. Chromium reached all six opening encounters on WebGPU and WebGL2. Keyboard runs on both backends lit the beacon, won the river bell and reached both isometric endings.
 
 Two precision bugs surfaced during the quest. The scene reader could change the last bit of an authored coordinate, making a clean scene look dirty to Play. Exact JSON float reads preserve that coordinate on native and Wasm. Play slot version 3 also keeps the fractional movement left after rounding each diagonal step to the collision grid. The [bridge regression](../crates/engine_mcp/tests/journey.rs) compares the resumed walk with uninterrupted Play. Constructed v1 and v2 slots upgrade with unchanged world digests. The runner owns these temporary slots. Project files and player saves keep their formats.
+
+419. **Scene numbers and browser input.** Cargo combined the scene reader's exact-float feature with other packages. That changed how a typed single-precision field handled `1e100` in an existing regression test. The scene loader now uses the original JSON tokens for decimal values after normal syntax, depth and version checks. Integer IDs stay integers. The overflow fixture and the coordinate test both pass locally. No file format changed.
+
+Both hosted browser encounter steps failed on `ccd52808`. WebGPU reported a missing platformer line. The fallback job gave no recipe detail. A local delay while holding Right reproduced the missed conversation on both backends. Pip passed Ada and fell to the lower bank. The check now uses short key presses, confirms a stationary prompt and requires both the visible dialogue and the exact expected line in the game log. With the rebuilt player all six encounters passed on both backends. The eleven Studio routes kept their reopen digests.
+
+One local four-thread workspace run stopped with SIGSEGV in the renderer regression binary after the original failing test had passed. The cause is unknown. Without changing the binary, the complete serial and four-thread workspace runs each passed 2,938 tests with 160 ignored. The browser checks also passed with a 1.25-second delay at every prompt.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

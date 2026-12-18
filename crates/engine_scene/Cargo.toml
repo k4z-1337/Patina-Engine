@@ -27,7 +27,7 @@ save = ["dep:engine_save"]
 # The composed starter art atlas (PNG decode and encode); Studio and export, not games.
 starter-art = ["dep:png"]
 # Studio's project Files tree and its file operations, shared by Studio and MCP; not games.
-project-files = ["serde_json/raw_value", "dep:same-file"]
+project-files = ["dep:same-file"]
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 same-file = { version = "1", optional = true }
@@ -49,8 +49,8 @@ png = { workspace = true, optional = true }
 engine_ecs.workspace = true
 glam.workspace = true
 serde.workspace = true
-# A saved transform must compare exactly with its live JSON number on reopen.
-serde_json = { workspace = true, features = ["float_roundtrip"] }
+# Borrow number tokens for the scene reader without changing how other crates read f32.
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 web-time.workspace = true
 

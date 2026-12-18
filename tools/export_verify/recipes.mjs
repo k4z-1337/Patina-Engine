@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFile, readdir} from 'node:fs/promises';
 import {join} from 'node:path';
-import {openGame} from '../browser_verify/game.mjs';
+import {annotate, openGame} from '../browser_verify/game.mjs';
 
 const [root, backend] = process.argv.slice(2);
 const asJson = async path => JSON.parse(await readFile(path, 'utf8'));
@@ -36,13 +36,19 @@ for (const id of games) {
             }
             return colors.size > 64;
         }, id + '-spawn');
-        await page.keyboard.down('ArrowRight');
-        const hint = await read(banner, pixels => {
-            const {dark, white} = stats(pixels);
-            return dark > 0.5 && white > 10 && white;
-        }, id + '-in-reach');
-        await page.keyboard.up('ArrowRight');
-        await page.keyboard.press('KeyE');
+        // A screenshot can take longer than the walk past Ada and off the
+        // pier. Release before observing. At four tiles/s a 175 ms pulse
+        // requests 0.7 tiles of movement, well within talk range.
+        const prompt = ({dark, white}) => dark > 0.5 && white > 10 && white;
+        for (let pulse = 0; pulse < 12; pulse++) {
+            await page.keyboard.press('ArrowRight', {delay: 175});
+            const frame = await read(banner, stats, id + '-approach');
+            if (prompt(frame)) break;
+        }
+        // Confirm a fresh presented prompt while stationary. Do not accept
+        // a transient overlap or a loading screen as the encounter.
+        const hint = await read(banner, pixels => prompt(stats(pixels)), id + '-in-reach');
+        await page.keyboard.press('KeyE', {delay: 85});
         const spoken = await read(banner, pixels => {
             const {dark, white} = stats(pixels);
             return dark > 0.5 && white > hint && white;
@@ -52,6 +58,12 @@ for (const id of games) {
         assert.deepEqual(errors, []);
         console.log(JSON.stringify({id, backend, adapter:await adapter(), hint, spoken,
             line:receipt.first_dialogue}));
+    } catch (error) {
+        if (process.env.GITHUB_ACTIONS) annotate(`Recipe ${id} on ${backend}`, {
+            message: error.message, expected: receipt.first_dialogue,
+            dialogue: logs.filter(line => line.includes('PATINA_DIALOGUE ')).slice(-3),
+        });
+        throw error;
     } finally {
         await browser.close();
     }

@@ -188,8 +188,10 @@ target/debug/patina-studio --project "$PWD/target/dusk/isometric"
 2. Step left to line up with the bridge. Hold **Down** and **Left** together
    to cross the planks. Walk through both gold pools among the flowers,
    one just past the bridge and one farther down the trail.
-3. Speak to Lark beside the second pool. Retrace the path with **Up** and
-   **Right**, then walk right to Wren. Press **E** for the choice.
+3. Speak to Lark beside the second pool. If the interaction prompt is
+   missing, step up and left toward Lark. Return to the flowers, retrace
+   the path with **Up** and **Right**, then walk right to Wren. Press
+   **E** for the choice.
 4. Press **E** again for the bridge ending. For the ferry ending, walk
    right to the stones, approach Bram, hear his request and return to
    Wren. Entering the area by Bram commits Pip to the ferry. Press **E**
