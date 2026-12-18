@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-**Visual review ready for Matthew.** See `docs/firefly-review.md` in the source checkout. Items 420 and 421 cover the starter art corrections, both crossings, same-scene comparisons and profiling. A Vulkan CPU peak exceeded the 60 Hz target once. No physical result or visual approval has been recorded. The next step is the physical-device walkthrough.
+**Physical review on main.** Use the published Preview 2 build with `docs/physical-proof.md`. Copy `docs/physical-proof-record.md` for each device. Item 422 records the software rehearsal and its limits. See items 420 and 421 for the visual review. Matthew’s playthroughs and visual approval are still open.
 
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
@@ -10733,6 +10733,10 @@ All 39 viewport tests, the Game frame scale test, the saved diamond walk and the
 421. **Firefly Crossing review.** `docs/firefly-review.md` compares seven fresh WebGPU frames from the `b89e68e1` renderer with seven earlier unapproved frames. The guide and villager overlaps drew in the expected order at all 1,114 and 883 distinguishable pixels. Pip and Bram still read as a single silhouette for part of the second crossing. The camera settled at 104 logical pixels. Both browsers and the Vulkan player checked the shoes, clear path, porch light and particles. Run `node tools/export_verify/review.mjs docs/visual-review/reference docs/visual-review/current target/crossing-comparison` with the browser workflow’s Playwright setup and a fresh output path.
 
 All 15 release-profile runs passed their p95 budgets. A 17.492 ms Vulkan CPU frame exceeded the 16.67 ms goal once. Four alternating comparisons against the saved `7dd5a2c1` player on identical scene and atlas bytes did not reproduce that spike. The cause is unknown. The slowest moving WebGPU submission took 16.416 ms. The WebGL2 adapter supplied no GPU timings. Keep Matthew’s visual judgement and the physical GPU, browser, controller and screen-reader checks open.
+
+422. **Physical review of Preview 2.** `docs/physical-proof.md` and `docs/physical-proof-record.md` cover the RTX 5080 and integrated Windows passes, Safari, a controller and two spoken menu runs. Compare driver inventory with the selected adapter in each launch log. Measure the exported game's maximum interval between Present calls separately from the engine's CPU and GPU reports. The Harbor pause menu comes from the shipped SDK and goes into a fresh copy through a validated MCP transaction.
+
+All three public archives and their checksum files matched the publication record. The released Linux Studio and exported game ran with software Vulkan. The Linux player passed the rendered walk. Chromium passed on WebGPU and WebGL2 with the web player from each of the Windows and Linux archives. Both sets of archive checks ran on Linux. Their export steps used the released Linux MCP tool with Linux as the desktop target. On Linux the game stayed paused through both Harbor pages. The accessibility tree contained both status captions. The name field exposed no AT-SPI Text interface, so the restored `Ari7` value was checked on screen. Still needed are the physical runs, real frame traces and what NVDA and VoiceOver actually say. No checklist box changed.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

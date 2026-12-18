@@ -91,15 +91,18 @@ Art review and performance coverage are partial.
   The [top-down starter fixes](../STATUS.md#games-after-preview-2) address
   the one-pixel hero offset and Studio-only shadow strips in source. Both
   differences remain in the Preview 2 download.
-- [ ] **Physical GPUs.** Play the same build on a Windows RTX 5080 PC and
-  an integrated GPU. Record the adapter, driver, backend, resolution and
-  worst frame. The [earlier RTX 5080 benchmark](../STATUS.md#windows-2d-renderer-measurements)
+- [ ] **Physical GPUs.** [Run Preview 2](physical-proof.md) on a Windows
+  RTX 5080 PC and an integrated GPU. Use a [record](physical-proof-record.md)
+  per device for the adapter, driver, backend, resolution, worst frame
+  interval and screenshots. The [earlier RTX 5080 benchmark](../STATUS.md#windows-2d-renderer-measurements)
   ran offscreen on `d951922c`. At 100,000 sprites both APIs exceeded 16.67 ms
   at p95.
-- [ ] **Safari and input.** Walk the web export in Safari on real Apple
-  hardware and record which backend ran. Check a physical controller and
-  [spoken menu navigation](game-accessibility.md#repeat-the-checks) with
-  NVDA on Windows and VoiceOver on Apple hardware.
+- [ ] **Safari and input.** [Walk the web export in Safari](physical-proof.md#walk-in-safari)
+  on real Apple hardware and record which backend ran. Check a
+  [physical controller](physical-proof.md#try-a-controller) and
+  [spoken menu navigation](physical-proof.md#listen-with-nvda-and-voiceover)
+  with NVDA on Windows and VoiceOver on Apple hardware. Keep the
+  [automated menu checks](game-accessibility.md#repeat-the-checks) separate.
 
 ## Release and handoff
 
