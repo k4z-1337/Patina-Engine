@@ -188,14 +188,37 @@ jobs:
         env:
           PATINA_REQUIRE_WINDOWS_REPARSE: '1'
         run: |
-          cargo test --locked -p engine_upgrade --test owner_outputs native::windows_reparse:: -- --nocapture --test-threads=1 | Tee-Object -Variable evidence
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Keep stdout as the only source of proof. Capture stderr too so panics are
+          # visible in the public check even when the full job log needs a sign-in.
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked -p engine_upgrade --test owner_outputs native::windows_reparse:: -- --nocapture --test-threads=1 2>&1 |
+            Tee-Object -Variable transcript | ForEach-Object { Write-Output "cargo | $_" }
+          $status = $LASTEXITCODE
+          $evidence = @($transcript | Where-Object { $_ -is [string] })
           # Cargo succeeds with zero matching tests. Require each completed fixture.
-          foreach ($fixture in 'WOF', 'junction', 'directory symlink', 'file symlink') {
-            if (-not ($evidence -like "*Verified Windows $fixture*")) {
-              throw "Missing Windows $fixture evidence from engine_upgrade."
-            }
+          $missing = foreach ($fixture in 'WOF', 'junction', 'directory symlink', 'file symlink') {
+            if (-not ($evidence -like "*Verified Windows $fixture*")) { $fixture }
           }
+          function Format-FixtureOutput([string[]]$lines) {
+            $plain = ($lines -join "`n") -replace "\x1b\[[0-9;]*m", ""
+            return $plain.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          }
+          $markers = $evidence -match 'Verified Windows|Windows WOF before inspection|windows_reparse::|running \d+ tests?|test result:'
+          if ($status -ne 0 -or $missing) {
+            function Write-FixtureError([string]$title, [string[]]$lines) {
+              $message = Format-FixtureOutput $lines
+              Write-Output "::error title=$($title)::$message"
+            }
+            $summary = "Cargo exit $status. Missing Windows evidence [$($missing -join ', ')]."
+            Write-FixtureError 'Windows upgrade fixtures' (@($summary) + $markers)
+            # Keep the panic together even if stdout overtakes stderr in the pipeline.
+            $stderr = $transcript | Where-Object { $_ -isnot [string] }
+            if ($stderr) { Write-FixtureError 'Windows fixture stderr' ($stderr | Select-Object -Last 40) }
+            Write-FixtureError 'Windows fixture output tail' ($transcript | Select-Object -Last 40)
+            if ($status -ne 0) { exit $status }
+            exit 1
+          }
+          Write-Output "::notice title=Windows upgrade fixtures::$(Format-FixtureOutput $markers)"
 
   gpu-tests:
     # T-137 P1a-0: the GPU readback suites, which are `#[ignore]`d unless `ENGINE_GPU_TESTS=1`

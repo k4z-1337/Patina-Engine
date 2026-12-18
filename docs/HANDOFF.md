@@ -10,7 +10,7 @@
 
 **Storage step 2 on this branch.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. New Project and upgrades share the same no-clobber file publication. Default project formats and bytes are unchanged.
 
-**Remaining checks for the upgrade work.** The broader Linux gate passed at `6ca2b37e`. The corrections below still need hosted Windows and macOS tests and independent review before merge.
+**Remaining checks for the upgrade work.** The broader Linux gate passed at `6ca2b37e`. The [Windows fixture failure](https://github.com/k4z-1337/Patina-Engine/actions/runs/50347585087/job/155316120855) on `f18a48d5` occurred after the workspace suite passed. All three link checks passed. `compact.exe` reported success, but the ordinary file attributes were `0x20`. The correction needs fresh hosted checks and independent review.
 
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
@@ -10773,6 +10773,8 @@ The recovery changes starting at `ca5dab18` passed 75 native upgrade tests and 1
 Linux fault tests ran with hard links denied, then with no-replace rename also unavailable. Nine Preview 1 tests and both MCP creation tests passed in each configuration. The MCP host upgraded Meadowbrook, then restored the original bytes and removed the new manifest. The 45 sync failure cases separated unsupported directory sync from file errors and checked the status after rollback. A fresh MCP process recovered the original bytes and dry-run ID after each of five persistent I/O failures. A volume without locking refused both read-only and writable opens without changing the project.
 
 The Windows tests and strict Clippy passed cross-compilation for `x86_64-pc-windows-msvc`. The Windows desktop job now requires evidence of a WOF byte round trip and refusal of journal junctions and both kinds of symlink. Missing fixtures fail that step. Physical removable storage, preservation of compression metadata and OneDrive Files On-Demand remain unverified.
+
+The WOF test now checks the file on either side of read-only inspection. [WofIsExternalFile](https://learn.microsoft.com/en-us/windows/win32/api/wofapi/nf-wofapi-wofisexternalfile) must confirm external backing by the file provider with XPRESS4K. The test records the attributes and queries the raw tag separately. If Windows reports no reparse point and the attribute bit is clear, the provider and algorithm checks still have to pass. Any exposed tag must be WOF. The Windows SDK bindings are a test-only dependency. A failure publishes the fixture results, standard error and output tail as check annotations.
 
 Read-only MCP sessions recover from another host’s upgrade through status. The explicit scene, archive and permissions survive a reload. The MCP changes in `6aa4e7e5` passed 39 unit and 593 stdio checks. Studio and MCP also exported identical Meadowbrook projects using the installed Linux and browser players.
 

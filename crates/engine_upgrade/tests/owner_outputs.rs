@@ -471,6 +471,9 @@ fn bad_input_bad_output_and_future_versions_never_migrate() {
 }
 
 #[cfg(not(target_family = "wasm"))]
+mod windows_wof;
+
+#[cfg(not(target_family = "wasm"))]
 mod native {
     use super::*;
     use engine_upgrade::fs::{self, Fault, UpgradeError};
@@ -568,37 +571,86 @@ mod native {
             eprintln!("SKIP Windows fixture. {reason}");
         }
 
-        #[test]
-        fn wof_regular_file_round_trips_whole_bytes_when_available() {
-            const REPARSE_POINT: u32 = 0x400;
-            const SIZE: u64 = 1 << 20;
-            let dir = tempfile::tempdir().unwrap();
+        fn compressed_file(
+            base: &Path,
+            before: &[u8],
+        ) -> Result<(tempfile::TempDir, String), String> {
+            let dir =
+                tempfile::tempdir_in(base).map_err(|e| format!("Create fixture folder: {e}"))?;
             let root = dir.path();
             let path = root.join(RAW);
-            let mut before = vec![0x5a; usize::try_from(SIZE).unwrap()];
-            before[..2].copy_from_slice(b"\xff\x01");
-            disk::write(&path, &before).unwrap();
-            if disk::symlink_metadata(&path).unwrap().file_attributes() & REPARSE_POINT != 0 {
-                return unavailable("WOF needs a fresh file without a reparse point.");
+            disk::write(&path, before).map_err(|e| format!("Create fixture: {e}"))?;
+            if disk::symlink_metadata(&path)
+                .map_err(|e| e.to_string())?
+                .file_attributes()
+                & 0x400
+                != 0
+            {
+                return Err("WOF needs a fresh file without a reparse point.".into());
             }
-            let compact = match Command::new("compact.exe")
-                .args(["/C", "/EXE:XPRESS4K", RAW])
+            windows_wof::ordinary(&path)?;
+            let compact = Command::new("compact.exe")
+                .args(["/C", "/F", "/EXE:XPRESS4K", RAW])
                 .current_dir(root)
                 .output()
-            {
-                Ok(output) => output,
-                Err(e) => return unavailable(format_args!("WOF could not run compact.exe ({e}).")),
-            };
-            let meta = disk::symlink_metadata(&path).unwrap();
-            if !compact.status.success() || meta.file_attributes() & REPARSE_POINT == 0 {
-                return unavailable(format_args!(
-                    "compact.exe /C /EXE:XPRESS4K did not produce a WOF reparse file on the temporary volume ({}, attributes {:#x}). {} {}",
+                .map_err(|e| format!("Cannot run compact.exe: {e}"))?;
+            let output = || {
+                format!(
+                    "compact.exe ({}) {} {}",
                     compact.status,
-                    meta.file_attributes(),
                     String::from_utf8_lossy(&compact.stdout),
-                    String::from_utf8_lossy(&compact.stderr),
-                ));
+                    String::from_utf8_lossy(&compact.stderr)
+                )
+            };
+            if !compact.status.success() {
+                return Err(output());
             }
+            let proof = windows_wof::verified(&path).map_err(|e| format!("{e}. {}", output()))?;
+            Ok((dir, proof))
+        }
+
+        #[test]
+        fn wof_regular_file_round_trips_whole_bytes_when_available() {
+            const SIZE: u64 = 1 << 20;
+            let mut before = vec![0x5a; usize::try_from(SIZE).unwrap()];
+            before[..2].copy_from_slice(b"\xff\x01");
+            // The runner's workspace, job temp and per-user temp can live on
+            // different volumes. Only try another location during fixture setup.
+            let mut bases = vec![std::env::temp_dir()];
+            for key in ["RUNNER_TEMP", "GITHUB_WORKSPACE", "LOCALAPPDATA"] {
+                if let Some(value) = std::env::var_os(key) {
+                    let mut path = std::path::PathBuf::from(value);
+                    if key == "LOCALAPPDATA" {
+                        path.push("Temp");
+                    }
+                    if path.is_absolute() && !bases.contains(&path) {
+                        bases.push(path);
+                    }
+                }
+            }
+            let mut errors = Vec::new();
+            let Some((dir, proof)) =
+                bases
+                    .iter()
+                    .find_map(|base| match compressed_file(base, &before) {
+                        Ok(fixture) => Some(fixture),
+                        Err(e) => {
+                            let volume = base
+                                .components()
+                                .next()
+                                .map(|s| s.as_os_str())
+                                .unwrap_or_default();
+                            errors.push(format!("WOF on {volume:?}: {e}"));
+                            None
+                        }
+                    })
+            else {
+                return unavailable(errors.join("\n"));
+            };
+            println!("Windows WOF before inspection: {proof}");
+            let root = dir.path();
+            let path = root.join(RAW);
+            let meta = disk::symlink_metadata(&path).unwrap();
             assert!(meta.is_file() && !meta.is_symlink());
             assert_eq!(meta.len(), SIZE);
             let reg = registry(None);
@@ -610,8 +662,8 @@ mod native {
             let input = review.inputs[0].before.as_ref().unwrap();
             assert_eq!(input.bytes, SIZE);
             assert_eq!(input.sha256, sha256_hex(&before));
-            let reviewed = disk::symlink_metadata(&path).unwrap();
-            assert_ne!(reviewed.file_attributes() & REPARSE_POINT, 0);
+            let reviewed =
+                windows_wof::verified(&path).expect("Inspection must preserve WOF backing");
             assert!(disk::read(&path).unwrap() == before);
             let mut after = before.clone();
             after[1] = 2;
@@ -634,8 +686,7 @@ mod native {
                 review.plan_id
             );
             println!(
-                "Verified Windows WOF round trip for {SIZE} bytes with attributes {:#x} and original SHA-256 {}",
-                reviewed.file_attributes(),
+                "Verified Windows WOF round trip for {SIZE} bytes with {reviewed} and original SHA-256 {}",
                 input.sha256
             );
         }
