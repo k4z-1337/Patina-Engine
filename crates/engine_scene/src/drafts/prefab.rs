@@ -5,7 +5,8 @@
 //! stale revision, can preview it as a dry run, and records one undo entry per edit (or per
 //! gesture, for Studio's drags). [`PrefabDrafts::save`] writes a draft only over the file it
 //! was read from. Drafts are in-memory state of the process that holds them.
-use crate::{ComponentRegistry, PrefabDocument};
+use crate::registry::FieldRefusal;
+use crate::{ComponentRegistry, PrefabDocument, SceneSdkError};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -179,8 +180,9 @@ pub enum PrefabOp {
     Redo,
 }
 
-/// A refusal, with what an agent or Studio needs to fix it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A refusal, with what an agent or Studio needs to fix it. `PartialEq` only: a typed
+/// [`Self::refusal`] carries `f64` parameters.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PrefabDraftError {
     /// Stable code, such as `prefab_field_invalid`.
     pub code: &'static str,
@@ -191,10 +193,14 @@ pub struct PrefabDraftError {
     pub field: &'static str,
     /// What to do about it.
     pub hint: &'static str,
-    /// What was expected, when the refusal compares two values.
-    pub expected: Option<String>,
+    /// What was expected, when the refusal compares two values. A boxed `str`, so the error
+    /// stays small with [`Self::refusal`] beside it.
+    pub expected: Option<Box<str>>,
     /// What was found.
     pub actual: Option<String>,
+    /// The typed field refusal behind a `prefab_field_invalid` (an edit's value, or a field a
+    /// save checks), when the field's check gave one ([`SceneSdkError::FieldInvalid`]).
+    pub refusal: Option<Box<FieldRefusal>>,
 }
 
 impl PrefabDraftError {
@@ -211,7 +217,16 @@ impl PrefabDraftError {
             hint,
             expected: None,
             actual: None,
+            refusal: None,
         }
+    }
+
+    /// `self` with the typed refusal `e` carries, if any.
+    fn with_refusal(mut self, e: SceneSdkError) -> Self {
+        if let SceneSdkError::FieldInvalid(refusal) = e {
+            self.refusal = Some(refusal);
+        }
+        self
     }
 }
 
@@ -341,7 +356,8 @@ fn changed(
                         .iter()
                         .map(|f| f.name)
                         .collect::<Vec<_>>()
-                        .join(", "),
+                        .join(", ")
+                        .into(),
                 ),
                 actual: Some(field.clone()),
                 ..PrefabDraftError::new(
@@ -351,14 +367,17 @@ fn changed(
                     "Name one of the component's fields (schema_describe lists them).",
                 )
             })?;
-            spec.validate(&component, &value).map_err(|e| PrefabDraftError {
-                actual: Some(value.to_string()),
-                ..PrefabDraftError::new(
-                    "prefab_field_invalid",
-                    e.to_string(),
-                    "value",
-                    "Send a value the field accepts (schema_describe gives its type and range).",
-                )
+            spec.validate(&component, &value).map_err(|e| {
+                PrefabDraftError {
+                    actual: Some(value.to_string()),
+                    ..PrefabDraftError::new(
+                        "prefab_field_invalid",
+                        e.to_string(),
+                        "value",
+                        "Send a value the field accepts (schema_describe gives its type and range).",
+                    )
+                }
+                .with_refusal(e)
             })?;
             component_fields(&mut out, &component)?.insert(field, value);
         }
@@ -407,7 +426,7 @@ fn changed(
     let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
     if bytes > MAX_PREFAB_EDIT_BYTES {
         return Err(PrefabDraftError {
-            expected: Some(format!("at most {MAX_PREFAB_EDIT_BYTES} bytes")),
+            expected: Some(format!("at most {MAX_PREFAB_EDIT_BYTES} bytes").into()),
             actual: Some(bytes.to_string()),
             ..PrefabDraftError::new(
                 "prefab_too_large",
@@ -519,7 +538,7 @@ impl PrefabDrafts {
             && expected != draft.revision
         {
             return Err(PrefabDraftError {
-                expected: Some(expected.to_string()),
+                expected: Some(expected.to_string().into()),
                 actual: Some(draft.revision.to_string()),
                 ..PrefabDraftError::new(
                     "revision_conflict",
@@ -780,7 +799,7 @@ mod disk {
                 && owner != rel
             {
                 return Err(PrefabDraftError {
-                    expected: Some(owner.to_owned()),
+                    expected: Some(owner.into()),
                     actual: Some(rel.to_owned()),
                     ..PrefabDraftError::new(
                         "prefab_id_duplicate",
@@ -827,7 +846,7 @@ mod disk {
             })?;
             if doc.prefab_id != held.saved.prefab_id {
                 return Err(PrefabDraftError {
-                    expected: Some(held.saved.prefab_id.clone()),
+                    expected: Some(held.saved.prefab_id.as_str().into()),
                     actual: Some(doc.prefab_id),
                     ..PrefabDraftError::new(
                         "prefab_id_changed",
@@ -909,6 +928,7 @@ mod disk {
                             "component",
                             "Fix the value or use Unset (unset_field) on the named field before saving.",
                         )
+                        .with_refusal(e)
                     })?;
                 }
             }
@@ -916,7 +936,7 @@ mod disk {
                 SceneSdkError::UpgradeRequired {
                     found, required, ..
                 } => PrefabDraftError {
-                    expected: Some(format!("schema {required} or newer")),
+                    expected: Some(format!("schema {required} or newer").into()),
                     actual: Some(format!("schema {found}")),
                     ..PrefabDraftError::new(
                         SceneSdkError::UPGRADE_REQUIRED,
@@ -1095,6 +1115,40 @@ mod tests {
         );
     }
 
+    /// A field value its check refuses for a typed reason carries that refusal (code, axis,
+    /// original JSON); a legacy refusal carries none. Nothing changes either way.
+    #[test]
+    fn a_typed_field_refusal_rides_on_the_prefab_refusal() {
+        let mut d = PrefabDrafts::new();
+        d.hold(
+            REL,
+            PrefabDocument::new("prop.far", "Far", "Props")
+                .with_component("engine.transform", json!({"xy": [0.0, 0.0]})),
+            false,
+        );
+        let xy = |value| PrefabOp::Field {
+            component: "engine.transform".into(),
+            field: "xy".into(),
+            value,
+        };
+        let before = d.get(REL).unwrap().clone();
+        let e = d
+            .apply(REL, None, xy(json!([0.0, -1e39])), &registry(), None, false)
+            .unwrap_err();
+        assert_eq!(e.code, "prefab_field_invalid");
+        assert_eq!(e.actual.as_deref(), Some("[0.0,-1e+39]"));
+        let r = e.refusal.expect("typed");
+        assert_eq!((r.index, &r.got), (Some(1), &json!(-1e39)));
+        assert_eq!(r.detail.code(), "f32_overflow");
+        assert_eq!(d.get(REL).unwrap().value(), before.value());
+        assert_eq!(d.get(REL).unwrap().revision(), before.revision());
+        let legacy = d
+            .apply(REL, None, xy(json!("left")), &registry(), None, false)
+            .unwrap_err();
+        assert_eq!(legacy.code, "prefab_field_invalid");
+        assert!(legacy.refusal.is_none());
+    }
+
     /// A stale revision is refused naming both revisions; a dry run answers as the edit would
     /// and changes nothing; every change gets a new revision, and undo and redo walk back and
     /// forth.
@@ -1131,7 +1185,7 @@ mod tests {
             .apply(REL, Some(r0), PrefabOp::Undo, &registry(), None, false)
             .unwrap_err();
         assert_eq!(stale.code, "revision_conflict");
-        assert_eq!(stale.expected, Some(r0.to_string()));
+        assert_eq!(stale.expected.as_deref(), Some(r0.to_string().as_str()));
         assert_eq!(stale.actual, Some(r1.to_string()));
 
         // Setting the same value again is no edit.

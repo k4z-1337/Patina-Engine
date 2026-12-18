@@ -29,7 +29,7 @@ fn a_component_that_validates_but_does_not_apply_is_refused_before_anything_is_w
     let cases = [
         (MAIN, "2", 2, json!({"size": [0.0, 16.0]})),
         (MAIN, "2", 2, json!({"size": [-4.0, 16.0]})),
-        (MAIN, "2", 2, json!({"offset": [1e39, 0.0]})),
+        (MAIN, "2", 2, json!({"offset": [1e30, 0.0]})),
         (KIT, "", 12, json!({"size": [0.0, 16.0]})),
         (MAIN, "12", 12, json!({"size": [16.0, 0.0]})),
     ];
@@ -150,6 +150,15 @@ fn values_their_fields_refuse_are_refused_by_export_in_plays_words() {
             json!({"settings": {"points": []}}),
             "Invalid value for `engine.spline_terrain_2d.settings`: spline terrain requires 2..=128 control points",
         ),
+        // Past the f32 range (3D-1 #14, review 3-16.7): refused by its field, not by apply.
+        (
+            MAIN,
+            "2",
+            2,
+            COLLIDER,
+            json!({"offset": [1e39, 0.0]}),
+            "Invalid value for `engine.collider2d.offset`: item 0: value 1e+39 does not fit in an f32 (it would round to infinity)",
+        ),
         (
             MAIN,
             "2",
@@ -200,7 +209,11 @@ fn values_their_fields_refuse_are_refused_by_export_in_plays_words() {
         );
         let case = format!("{component} {value} in {file}#{entity}");
         let want = format!("Scene entity {id} component {component}: {words}");
-        let own = json!({"severity": "error", "entity": id.to_string(), "asset_ref": null, "message": words});
+        let mut own = json!({"severity": "error", "entity": id.to_string(), "asset_ref": null, "message": words});
+        // A typed field refusal also carries its stable code.
+        if words.contains("does not fit in an f32") {
+            own["code"] = json!("f32_overflow");
+        }
         let mut c = open(&root, true);
         assert_eq!(mcp_problems(&mut c), std::slice::from_ref(&own), "{case}");
         assert_eq!(export_error(&mut c), Some(want.clone()), "{case}");

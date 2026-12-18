@@ -11,16 +11,49 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
-/// A shared-store refusal as MCP's structured error.
+/// A shared-store refusal as MCP's structured error. A typed field refusal adds its detail,
+/// component, field and axis, points `path` at the value (`value[k]` for an edit, the field's
+/// JSON pointer `/components/<component>/<field>/<k>` for a save), and makes `expected` the
+/// field's schema object rather than a string; `actual` stays the legacy string. A save's
+/// `hint` is the detail's, followed by the save's own advice (Unset).
 pub(crate) fn refusal(e: PrefabDraftError) -> Value {
     let mut v = failure(e.code, e.message, e.field, e.hint);
     if let Some(expected) = e.expected {
         v["expected"] = json!(expected);
     }
+    if let Some(r) = e.refusal {
+        let mut path = if e.field == "value" {
+            "value".to_owned()
+        } else {
+            format!(
+                "/components/{}/{}",
+                pointer(&r.component),
+                pointer(&r.field)
+            )
+        };
+        if let Some(k) = r.index {
+            path.push_str(&if e.field == "value" {
+                format!("[{k}]")
+            } else {
+                format!("/{k}")
+            });
+        }
+        let got = r.got.clone();
+        crate::session::field_invalid(&mut v, &r, path, got);
+        if e.field != "value" {
+            // A save: the detail's repair, then the save's own advice, as Studio shows it.
+            v["hint"] = json!(format!("{} {}", r.detail.hint(), e.hint));
+        }
+    }
     if let Some(actual) = e.actual {
         v["actual"] = json!(actual);
     }
     v
+}
+
+/// `key` escaped as one JSON pointer token.
+fn pointer(key: &str) -> String {
+    key.replace('~', "~0").replace('/', "~1")
 }
 
 /// A count as a decimal string, as every MCP count that may grow is sent.

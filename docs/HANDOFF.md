@@ -10876,6 +10876,13 @@ Still open:
 - `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary. **Landed in main at `81b07da7`.**
 - `claude-c1-fieldkinds`, stacked on rotation: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception. Still on its review branch.
 
+Notes for `claude-c1-fieldkinds`:
+- **Rule 6 exception (#14).** Before 3D-1 C1.3, a scene or prefab Float or Vec2 value whose nearest f32 is ±infinity (|v| ≥ 2^128 − 2^103) was silently infinite at runtime. Such a file still opens and is never rewritten. Validation, Play, preview, prefab save and export now refuse it with `f32_overflow`. Fix the value with `component.set` or `prefab_edit`. Preserving the old infinite runtime value is impossible by design. The constructed fixture is `testdata/upgrade/constructed/f32-overflow-v3`.
+- **Where the typed refusal (`detail.code`, axis, got, hint) reaches:** MCP `invalid_edit`, `prefab_field_invalid` and `scene_validate`; the export issue's `refusal`; and MCP Play (`debug_session` start).
+- **Still prose only:**
+  - `playtest_bot_run` (engine_editor `journey/game.rs`).
+  - Studio's inspector messages. These need `state.rs` and are parked for S2 (hub #4665).
+
 S2, C2.2–C2.7, C3.2, C4.1 and C4.2 stay parked until Peter signals.
 
 Open, with the C4 CI slice:

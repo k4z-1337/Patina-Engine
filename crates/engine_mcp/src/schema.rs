@@ -54,6 +54,15 @@ pub fn field(kind: FieldKind) -> Value {
         FieldKind::Int { min, max } => bounded("integer", min, max),
         FieldKind::Bool => json!({"type":"boolean"}),
         FieldKind::Vec2 => array(json!({"type":"number"}), 2),
+        // The bounds apply to every axis, so they sit on `items`.
+        FieldKind::BoundedVec2 { min, max } => array(bounded("number", min, max), 2),
+        FieldKind::Vec3 { min, max } => array(bounded("number", min, max), 3),
+        FieldKind::Quat => {
+            let mut schema = array(json!({"type":"number"}), 4);
+            schema["x-patina-quat"] = json!({"order":"xyzw",
+                "unit_tolerance":engine_scene::rotation::QUAT_UNIT_TOLERANCE});
+            schema
+        }
         FieldKind::IVec2 => array(json!({"type":"integer"}), 2),
         FieldKind::Color => array(json!({"type":"number","minimum":0,"maximum":1}), 4),
         FieldKind::Enum(values) => json!({"type":"string","enum":values}),
@@ -199,7 +208,27 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "docs_search",
         "field_kind",
-        "A schema match for a built-in field kind (float, float_bounded, int, bool, vec2, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
+        "A schema match for a built-in field kind (float, float_bounded, int, bool, vec2, vec2_bounded, vec3, quat, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
+    ),
+    (
+        "transaction_apply",
+        "detail",
+        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32) or quat_not_unit (norm, tolerance, after_f32: the [x, y, z, w] norm must be within tolerance of 1 as sent and once rounded to f32; never normalized). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
+    ),
+    (
+        "scene_export",
+        "refusal",
+        "On an issue a field's typed check caused: an object with component, field, axis (the array item, when a vector), detail (code out_of_range, f32_overflow, non_finite or quat_not_unit, with its parameters, as transaction_apply's detail), got (the JSON refused) and hint. Absent otherwise. code, path, entity, expected, got and message keep their meaning.",
+    ),
+    (
+        "debug_session",
+        "refusal",
+        "On debug_session_error from start when Play refuses a scene value for a typed reason: the same object as scene_export's refusal, with entity, the decimal ID validation names for it (a prefab instance included). Fix the value with component.set or prefab_edit, then start again.",
+    ),
+    (
+        "prefab_edit",
+        "expected",
+        "On prefab_field_invalid with detail (codes as transaction_apply's detail): an object, the field's schema, with component, field, axis and path value[k] for a field edit or /components/<component>/<field>/<k> for a save; got is the JSON at path. Without detail: a string. actual stays the refused value as a string.",
     ),
 ];
 

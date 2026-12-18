@@ -1,0 +1,52 @@
+{
+  "schema_version": 3,
+  "name": "Far",
+  "tile_size": 16,
+  "next_entity_id": 3,
+  "tile_layers": [
+    {
+      "name": "Ground",
+      "elevation": 0.0,
+      "chunks": {}
+    },
+    {
+      "name": "Decor",
+      "elevation": 0.0,
+      "chunks": {}
+    },
+    {
+      "name": "Collision",
+      "elevation": 0.0,
+      "kind": "int_grid",
+      "chunks": {}
+    }
+  ],
+  "entities": {
+    "1": {
+      "id": 1,
+      "prefab": null,
+      "components": {
+        "engine.name": {
+          "value": "Runaway"
+        },
+        "engine.transform": {
+          "rotation_deg": 0.0,
+          "scale_xy": [
+            1.0,
+            1.0
+          ],
+          "xy": [
+            1e+39,
+            0.0
+          ],
+          "z": 0.0
+        }
+      }
+    },
+    "2": {
+      "id": 2,
+      "prefab": "prop.far_beacon",
+      "components": {}
+    }
+  }
+}

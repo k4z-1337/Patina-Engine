@@ -174,9 +174,21 @@ impl IsolatedSim {
         hz: u32,
         root: Option<&Path>,
     ) -> Result<Self, String> {
+        let preview = PreviewSession::start(doc, registry, prefabs).map_err(|e| e.to_string())?;
+        Self::with_preview(preview, doc, registry, prefabs, hz, root)
+    }
+
+    /// [`Self::new`] on a preview already started, so a caller that started it keeps the
+    /// typed refusal `PreviewSession::start` gave.
+    fn with_preview(
+        mut preview: PreviewSession,
+        doc: &SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        hz: u32,
+        root: Option<&Path>,
+    ) -> Result<Self, String> {
         let hz = hz.max(1);
-        let mut preview =
-            PreviewSession::start(doc, registry, prefabs).map_err(|e| e.to_string())?;
         preview.app.resources.insert(Time::new(f64::from(hz)));
         preview
             .app
@@ -980,12 +992,11 @@ impl ActiveDebugSession {
     fn start(
         project_root: &Path,
         doc: &SceneDocument,
-        registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
-        hz: u32,
+        sim: IsolatedSim,
         frozen: bool,
     ) -> Result<Self, String> {
-        let sim = IsolatedSim::new(doc, registry, prefabs, hz, Some(project_root))?;
+        let hz = sim.hz;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
@@ -1117,6 +1128,39 @@ fn debug_err(code: &str, msg: impl ToString, path: &str, hint: &str) -> Value {
     failure(code, msg, path, hint)
 }
 
+/// `debug_session` start refused because Play refuses the scene (`PreviewSession::start`),
+/// with the message it always gave. A typed field refusal adds `refusal` (component, field,
+/// axis, detail with its stable code, the stored JSON as got, and the detail's hint: the
+/// object export issues carry) and the `entity` validation names for the same refusal.
+fn start_refused(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    e: &engine_scene::SceneSdkError,
+) -> Value {
+    let mut error = debug_err(
+        "debug_session_error",
+        e,
+        "debug_session",
+        "Check scene validity.",
+    );
+    if let Some(refusal) = e.field_refusal() {
+        error["refusal"] = json!(engine_sprite::project::export::ExportFieldRefusal::of(
+            refusal
+        ));
+        let message = e.to_string();
+        // Play names no entity; validation judges each entity's components alike and names it.
+        if let Some(id) = engine_scene::preview::validate_scene(doc, registry, prefabs, &[])
+            .into_iter()
+            .find(|p| p.message == message)
+            .and_then(|p| p.entity)
+        {
+            error["entity"] = json!(id.0.to_string());
+        }
+    }
+    error
+}
+
 pub struct DebugContext<'a> {
     pub project_root: &'a Path,
     pub scene_relative: &'a Path,
@@ -1148,22 +1192,28 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                     "Use 20 (Studio default) or 60.",
                 ));
             }
-            let active = ActiveDebugSession::start(
-                project_root,
-                doc,
-                registry,
-                prefabs,
-                hz,
-                a.frozen.unwrap_or(false),
-            )
-            .map_err(|e| {
-                debug_err(
-                    "debug_session_error",
-                    e,
-                    "debug_session",
-                    "Check scene validity.",
-                )
-            })?;
+            // Started here, so a scene whose data Play refuses keeps its typed refusal.
+            let preview = PreviewSession::start(doc, registry, prefabs)
+                .map_err(|e| start_refused(doc, registry, prefabs, &e))?;
+            let active =
+                IsolatedSim::with_preview(preview, doc, registry, prefabs, hz, Some(project_root))
+                    .and_then(|sim| {
+                        ActiveDebugSession::start(
+                            project_root,
+                            doc,
+                            prefabs,
+                            sim,
+                            a.frozen.unwrap_or(false),
+                        )
+                    })
+                    .map_err(|e| {
+                        debug_err(
+                            "debug_session_error",
+                            e,
+                            "debug_session",
+                            "Check scene validity.",
+                        )
+                    })?;
             let digest = active.sim.state_digest().map_err(|e| {
                 debug_err("debug_session_error", e, "debug_session", "Retry start.")
             })?;

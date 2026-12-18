@@ -6,7 +6,7 @@ mod projection;
 pub use projection::check_projection;
 pub(crate) mod tile_filters;
 use super::{SpriteDocument, files};
-pub use issue::ExportIssue;
+pub use issue::{ExportFieldRefusal, ExportIssue};
 use tile_filters::TileFilters;
 type ExportResult<T> = Result<T, Box<ExportIssue>>;
 use engine_core::digest::sha256_hex;
@@ -1118,6 +1118,7 @@ fn prepare(
                     invalid(format!(
                         "Scene entity {id} has an engine.transform the game cannot place: {e}"
                     ))
+                    .refused_by(&e)
                 })?;
             }
             if name == "engine.tweens" {
@@ -1129,6 +1130,7 @@ fn prepare(
                         invalid(format!(
                             "Scene entity {id} has tween clips the game cannot play: {e}"
                         ))
+                        .refused_by(&e)
                     })?;
             }
             if name == "engine.material2d" {
@@ -1202,7 +1204,7 @@ fn prepare(
                     | "engine.rig_2d"
                     | "engine.spline_terrain_2d"
             ) {
-                for (kind, path) in settings_files(registry, id, name, value).map_err(invalid)? {
+                for (kind, path) in settings_files(registry, id, name, value)? {
                     let bytes = read_asset(&root, &path, MAX_ASSET_FILE_BYTES).map_err(at)?;
                     verify_digest(&mut verified, &path, sha256_hex(&bytes)).map_err(at)?;
                     if diamond
@@ -1395,6 +1397,7 @@ fn prepare(
                             name,
                             component_refusal(record.id.0, name, &e),
                         )
+                        .refused_by(&e)
                     })?;
             }
         }
@@ -1621,17 +1624,17 @@ fn component_refusal(id: u64, name: &str, err: &engine_scene::SceneSdkError) -> 
 
 /// The files entity `id`'s component `name` names ([`component_files`]), or, when its settings
 /// do not read or validate, the refusal Play and validation give for them, in their words
-/// ([`component_refusal`]): judged by the registry's `ComponentDescriptor::attach` on a
-/// scratch world dropped here. The registry refuses every setting `component_files` refuses
-/// (and more, such as unknown properties, which export's final attach pass reports); should it
-/// ever accept what `component_files` refuses, export keeps its own words rather than shipping
-/// settings the game would not read.
+/// ([`component_refusal`]), with its typed field refusal when it has one: judged by the
+/// registry's `ComponentDescriptor::attach` on a scratch world dropped here. The registry
+/// refuses every setting `component_files` refuses (and more, such as unknown properties, which
+/// export's final attach pass reports); should it ever accept what `component_files` refuses,
+/// export keeps its own words rather than shipping settings the game would not read.
 fn settings_files(
     registry: &ComponentRegistry,
     id: u64,
     name: &str,
     value: &Value,
-) -> Result<Vec<(&'static str, String)>, String> {
+) -> ExportResult<Vec<(&'static str, String)>> {
     component_files(name, value).map_err(|own| {
         let mut scratch = engine_core::World::new();
         let entity = scratch.spawn(());
@@ -1639,8 +1642,10 @@ fn settings_files(
             .get(name)
             .map(|d| d.attach(&mut scratch, entity, value))
         {
-            Some(Err(err)) => component_refusal(id, name, &err),
-            _ => own,
+            Some(Err(err)) => {
+                ExportIssue::component(id, name, component_refusal(id, name, &err)).refused_by(&err)
+            }
+            _ => ExportIssue::component(id, name, own),
         }
     })
 }

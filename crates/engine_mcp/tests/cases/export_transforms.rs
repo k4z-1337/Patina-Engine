@@ -191,6 +191,35 @@ fn an_invalid_or_null_transform_is_refused_before_anything_is_written() {
     }
 }
 
+/// A position past the f32 range, which the game would hold as infinity, is refused by
+/// preflight, export and Play in the registry's words, and validation reports it as an error
+/// (3D-1 #14, review 3-16.7); nothing is written. Validation's bounds check still warns of the
+/// infinite position as well.
+#[test]
+fn a_position_past_the_f32_range_is_refused_before_anything_is_written() {
+    let words = "Invalid value for `engine.transform.xy`: item 0: value 1e+308 does not fit in an f32 (it would round to infinity)";
+    let (_p, root) = with_transform("2", Some(json!({"xy": [1e308, 1e308]})));
+    let map = std::fs::read(root.join(MAIN)).unwrap();
+    let want = refusal(2, words);
+    let mut c = open(&root, true);
+    assert_eq!(export_error(&mut c), Some(want.clone()));
+    assert_eq!(export(&mut c, "0", false)["message"], json!(want));
+    let own = json!({"severity": "error", "entity": "2", "asset_ref": null, "message": words, "code": "f32_overflow"});
+    let mcp = mcp_problems(&mut c);
+    assert!(mcp.contains(&own), "{mcp:?}");
+    drop(c);
+    assert_eq!(studio_preflight(&root), Some(want.clone()));
+    assert_eq!(studio_export(&root), Err(want));
+    let mut s = studio(&root);
+    assert_eq!(studio_problems(&s), mcp);
+    assert_eq!(
+        s.start_play().map(|_| ()).map_err(|e| e.to_string()),
+        Err(words.to_owned())
+    );
+    assert!(!root.join("exports").exists());
+    assert_eq!(std::fs::read(root.join(MAIN)).unwrap(), map);
+}
+
 /// A good transform, an empty one (every field defaults), and none at all export as before in
 /// both hosts, the game carrying the resolved transform; a far-off position stays validation's
 /// warning alone. Play starts.
@@ -202,10 +231,10 @@ fn good_empty_and_absent_transforms_export_as_before() {
         (Some(json!({})), full(0.0, 0.0), Vec::new()),
         (None, full(0.0, 0.0), Vec::new()),
         (
-            Some(json!({"xy": [1e308, 1e308]})),
-            full(1e308, 1e308),
+            Some(json!({"xy": [1e30, 1e30]})),
+            full(1e30, 1e30),
             vec![json!(
-                "Rowan (#2) is at (inf, inf), outside map bounds (±1024 px)."
+                "Rowan (#2) is at (1000000015047466219876688855040, 1000000015047466219876688855040), outside map bounds (±1024 px)."
             )],
         ),
     ];

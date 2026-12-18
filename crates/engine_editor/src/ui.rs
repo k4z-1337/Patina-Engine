@@ -3226,7 +3226,7 @@ pub(crate) fn render_field_widget(
                 return Some((json!(b), None));
             }
         }
-        FieldKind::Vec2 => {
+        FieldKind::Vec2 | FieldKind::BoundedVec2 { .. } => {
             let arr = current_val.as_array();
             let mut x = arr
                 .and_then(|a| a.first())
@@ -3251,6 +3251,33 @@ pub(crate) fn render_field_widget(
                         .get_or_insert_with(alloc_group),
                 );
                 return Some((json!([x, y]), grp));
+            }
+        }
+        // Raw axes (a quaternion's xyzw). Not clamped: the bus refuses a bad value.
+        FieldKind::Vec3 { .. } | FieldKind::Quat => {
+            let n = if field.kind == FieldKind::Quat { 4 } else { 3 };
+            let arr = current_val.as_array();
+            let orig: Vec<f64> = (0..n)
+                .map(|i| {
+                    arr.and_then(|a| a.get(i))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                })
+                .collect();
+            let (mut v, mut changed) = (orig.clone(), false);
+            ui.horizontal(|ui| {
+                for (c, axis) in v.iter_mut().zip(["X: ", "Y: ", "Z: ", "W: "]) {
+                    let drag = egui::DragValue::new(c).prefix(axis);
+                    changed |= ui.add(drag.speed(field.step.unwrap_or(0.1))).changed();
+                }
+            });
+            if changed && v.iter().zip(&orig).any(|(a, b)| (a - b).abs() > 1e-6) {
+                let grp = Some(
+                    *ui_state
+                        .active_pointer_group
+                        .get_or_insert_with(alloc_group),
+                );
+                return Some((json!(v), grp));
             }
         }
         FieldKind::IVec2 => {

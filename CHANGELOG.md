@@ -4,6 +4,27 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Reflected fields can use three new kinds:
+  - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;
+  - `Quat`, a unit `[x, y, z, w]`. Its norm must be within 1e-4 of 1, checked before and after rounding to `f32`. It is never normalized and its sign is kept.
+  - `schema_describe` and the inspector show all three.
+  - Exhaustive matches on `FieldKind` need the new arms.
+- Refused numeric fields return `SceneSdkError::FieldInvalid`. It carries the component, field, axis, the value sent and a stable `detail.code`:
+  - `out_of_range`. Float range violations now arrive this way instead of as `ValidationFailed`, with the same message.
+  - `f32_overflow`, `non_finite` and `quat_not_unit`.
+  - MCP `invalid_edit`, `prefab_field_invalid` and `scene_validate` report the same code.
+  - Exhaustive matches on `SceneSdkError` need the `FieldInvalid` arm.
+  - `FieldRefusal` and `FieldLocation` are `#[non_exhaustive]`: read their fields, do not build them. `FieldRefusal.cause` holds the stored field's own refusal when `entities.move` names an entity whose data a field check refuses.
+- MCP replies around field refusals change:
+  - `invalid_edit` for a `Float` range refusal takes its `hint` from `detail`. The message is unchanged.
+  - A `prefab_edit` save refused at a field has `path` `/components/<component>/<field>`, with `/<k>` for an axis, instead of `component`. Its `hint` is the detail's, then the Unset advice Studio shows.
+  - An `entity.spawn` refused by a field check, typed or legacy, has `path` `edits[i].components.<component>.<field>` (`edits[i].position` for the transform's `xy`) and the JSON sent as `got`.
+  - `entities.move` refusals keep `expected` as a string. When a typed check refuses a listed entity's stored data, the refusal has that check's `detail` and a `cause` naming the stored field.
+  - `scene_export` issues and a refused `debug_session` start carry `refusal`: the component, field, axis, detail, got and hint. `debug_session` also names the `entity`. `ExportIssue` gains the `refusal` field.
+- `PrefabDraftError` now implements `PartialEq` but not `Eq`. It gains a `refusal` field, and `expected` is now `Option<Box<str>>`.
+- A scene or prefab `Float` or `Vec2` value whose nearest `f32` is infinite (magnitude at least 2^128 − 2^103) is now refused with `f32_overflow`. This affects validation, Play, preview, prefab save and export.
+  - Earlier versions silently ran such a value as infinity.
+  - The file still opens and is never rewritten. Fix the value with `component.set` or `prefab_edit`.
 - `engine_scene::rotation` converts between unit quaternions `[x, y, z, w]` and Y-up intrinsic YXZ Euler angles `[yaw, pitch, roll]` in degrees, the same order as `glam::EulerRot::YXZ`. It uses `f64` and `libm` trig, so results do not depend on the platform math library; golden bits are pinned natively and match under Wasmtime (wasm32-wasip1). A hint picks the nearest equivalent angles, and its roll is kept whenever that roll still rebuilds the stored rotation within `f32` precision, so a typed roll stays put after a save near the pole. At a pole, roll is 0, or the hint's roll if one is given. Invalid input gets a typed `non_finite`, `quat_not_unit` or `hint_out_of_range` error, and input is never normalized.
 - `docs_search` now finds each built-in field kind (`vec2`, `color`, `json` and the rest) with its schema and `schema_version`. The MCP `build_id` hashes that vocabulary too, so its value changes with this release.
 - A project writer lock or upgrade failure at MCP startup now returns one JSON diagnostic on stderr, exit status 1 and empty stdout. Check `project.writer_lock_failed` for a competing writer, denied access or unavailable filesystem locks. The unsaved-work lock now uses the same `upgrade.lock_failed` code as other upgrade locks. Older servers may return `upgrade_lock_failed`.

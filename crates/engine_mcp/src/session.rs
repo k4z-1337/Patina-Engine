@@ -85,6 +85,74 @@ fn tile_refusal(
     }
 }
 
+/// Points `error` at a typed field refusal ([`SceneSdkError::FieldInvalid`]): `path` (with
+/// `[k]` for an axis where the caller's path form takes it), the component, field and `axis`,
+/// the `detail` (its stable code and parameters), the field's schema as `expected`, the raw
+/// JSON the agent sent at that path as `got`, and the detail's repair hint.
+pub(crate) fn field_invalid(
+    error: &mut Value,
+    refusal: &engine_scene::registry::FieldRefusal,
+    path: String,
+    got: Value,
+) {
+    error["path"] = json!(path);
+    error["component"] = json!(refusal.component);
+    error["field"] = json!(refusal.field);
+    if let Some(axis) = refusal.index {
+        error["axis"] = json!(axis);
+    }
+    error["detail"] = json!(refusal.detail);
+    error["expected"] = schema::field(refusal.kind);
+    error["got"] = got;
+    error["hint"] = json!(refusal.detail.hint());
+}
+
+/// The entity's own stored field an op-level refusal is caused by (`cause` of an
+/// `entities.move` refusal): its component, field, `axis`, the stored JSON as `got`, and the
+/// field's schema as `expected`.
+fn stored_field(cause: &engine_scene::registry::FieldRefusal) -> Value {
+    let mut stored = json!({"component": cause.component, "field": cause.field,
+        "got": cause.got, "expected": schema::field(cause.kind)});
+    if let Some(axis) = cause.index {
+        stored["axis"] = json!(axis);
+    }
+    stored
+}
+
+/// `value` at `index`, the axis a refusal names, or all of `value` when it names none.
+fn at_axis(value: &Value, index: Option<u32>) -> Value {
+    match index.and_then(|k| usize::try_from(k).ok()) {
+        Some(k) => value.get(k).cloned().unwrap_or(Value::Null),
+        None => value.clone(),
+    }
+}
+
+/// For a refused `entity.spawn` whose component data a field check refused: the path of that
+/// field in the edit the agent sent (`components.<component>.<field>`, or `position` for the
+/// transform position it sets), with `[k]` for an axis, and the raw JSON there.
+fn spawn_refusal(
+    edit: &SceneEdit,
+    source: &SceneSdkError,
+    sent: &Value,
+) -> Option<(String, Value)> {
+    let SceneEdit::SpawnEntity { .. } = edit else {
+        return None;
+    };
+    let at = source.field_location()?;
+    let (mut path, value) = if at.component == "engine.transform" && at.field == "xy" {
+        ("position".to_owned(), &sent["position"])
+    } else {
+        (
+            format!("components.{}.{}", at.component, at.field),
+            &sent["components"][at.component][at.field],
+        )
+    };
+    if let Some(k) = at.index {
+        path.push_str(&format!("[{k}]"));
+    }
+    Some((path, at_axis(value, at.index)))
+}
+
 /// For a refused `entities.move` or `entities.delete`: the field the agent sent that the refusal is about
 /// (`entities`, `entities[k]` or `delta`), its value, and what was expected.
 fn group_refusal(
@@ -106,6 +174,21 @@ fn group_refusal(
                 format!("entities[{k}]"),
                 id_at(k),
                 "an entity of the open map",
+            ))
+        }
+        // A moved position past the f32 range, or the entity's own stored data refused by a
+        // field's typed check: the entity's place in the list (the axis is the refusal's index).
+        SceneSdkError::FieldInvalid(refusal) if refusal.component == op => {
+            let k = refusal
+                .field
+                .strip_prefix("entities[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()?;
+            Some((
+                refusal.field.clone(),
+                id_at(k),
+                "an entity whose transform stays valid once moved by delta",
             ))
         }
         SceneSdkError::ValidationFailed {
@@ -1957,6 +2040,27 @@ impl Session {
                     error["got"] = got;
                     error["expected"] = json!(expected);
                     error["hint"] = json!("List the map's entities with scene_summary and read one with entity_get; list each entity once, then preview again.");
+                    if let Some(refusal) = source.field_refusal() {
+                        let got = error["got"].take();
+                        field_invalid(&mut error, refusal, format!("edits[{i}].{field}"), got);
+                        // Op-level: got is the entity ID the agent listed, so expected stays what
+                        // that entity must be, not the field's schema.
+                        error["expected"] = json!(expected);
+                        if let Some(cause) = refusal.cause.as_deref() {
+                            error["cause"] = stored_field(cause);
+                        }
+                    }
+                } else if let Some((field, got)) = a.edits.get(i).and_then(|e| spawn_refusal(e, &source, &args["edits"][i])) {
+                    let path = format!("edits[{i}].{field}");
+                    if let Some(refusal) = source.field_refusal() {
+                        field_invalid(&mut error, refusal, path, got);
+                    } else if let Some(at) = source.field_location() {
+                        error["path"] = json!(path);
+                        error["got"] = got;
+                        if let Some(spec) = self.registry.get(at.component).and_then(|c| c.field(at.field)) {
+                            error["expected"] = schema::field(spec.kind);
+                        }
+                    }
                 } else if let Some(SceneEdit::SetTileset {layer, path}) = a.edits.get(i)
                     && matches!(source, SceneSdkError::ValidationFailed {..} | SceneSdkError::UnknownLayer(_))
                 {
@@ -1967,6 +2071,14 @@ impl Session {
                     error["got"] = if on_layer { json!(layer) } else { json!(path) };
                     error["expected"] = json!(if on_layer {"the name of a visual tile layer of the map"} else {"a .png path, /-separated and relative to the scene's folder, or null to clear"});
                     error["hint"] = json!("Read the map's layers with scene_summary, then preview again.");
+                } else if let Some(refusal) = source.field_refusal() {
+                    // component.set: the legacy path, with `[k]` for an axis.
+                    let mut path = format!("edits[{index}].{}.{}", refusal.component, refusal.field);
+                    if let Some(k) = refusal.index {
+                        path.push_str(&format!("[{k}]"));
+                    }
+                    let got = at_axis(&args["edits"][i]["value"], refusal.index);
+                    field_invalid(&mut error, refusal, path, got);
                 } else if let SceneSdkError::ValidationFailed {component, field, ..} = source {
                     error["path"] = json!(format!("edits[{index}].{component}.{field}"));
                     if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)).or_else(|| (component=="scene.properties").then(||engine_scene::metadata::FIELDS.iter().find(|f|f.name==field)).flatten()) {

@@ -172,6 +172,27 @@ pub(super) const CANONICAL_KINDS: &[CanonicalKind] = &[
     ),
     ("bool", "true or false.", FieldKind::Bool),
     ("vec2", "Two numbers, [x, y].", FieldKind::Vec2),
+    (
+        "vec2_bounded",
+        "Two numbers, [x, y], each within an inclusive minimum and maximum.",
+        FieldKind::BoundedVec2 {
+            min: Some(0.0),
+            max: Some(1.0),
+        },
+    ),
+    (
+        "vec3",
+        "Three numbers, [x, y, z].",
+        FieldKind::Vec3 {
+            min: None,
+            max: None,
+        },
+    ),
+    (
+        "quat",
+        "Unit quaternion, [x, y, z, w], never normalized. x-patina-quat gives the order and the unit tolerance.",
+        FieldKind::Quat,
+    ),
     ("ivec2", "Two integers, [x, y].", FieldKind::IVec2),
     (
         "color",

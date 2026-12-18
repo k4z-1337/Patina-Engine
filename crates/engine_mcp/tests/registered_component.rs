@@ -1,6 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
+use engine_mcp::Permissions;
 use engine_scene::{
-    ComponentDescriptor, ComponentRegistry, EntityRecord, FieldKind, FieldSpec, SceneDocument,
+    ComponentDescriptor, ComponentRegistry, EntityRecord, FieldKind, FieldSpec, PrefabDocument,
+    SceneDocument,
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -131,4 +133,911 @@ fn custom_game_type_flows_through_discovery_docs_validation_history_and_readback
     assert_eq!(data(9)["components"], json!({}));
     assert_eq!(data(10)["matches"][0]["name"], "entity_get");
     assert_eq!(data(10)["matches"][0]["annotations"]["readOnlyHint"], true);
+}
+
+/// Runs `calls` (tool name, arguments) on one writable stdio session over `scene` in `root`,
+/// returning each reply's `(isError, structuredContent)`.
+/// Prefab draft revisions come from one counter for the whole process (engine_scene's
+/// `drafts::prefab::NEXT_REVISION`), so the tests that open prefabs hold this lock and start
+/// from [`next_prefab_revision`] instead of assuming the counter is fresh.
+static PREFAB_DRAFTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The revision the next opened prefab draft gets: a throwaway read takes the one before it.
+/// Call with [`PREFAB_DRAFTS`] held.
+fn next_prefab_revision(
+    root: &Path,
+    scene: &Path,
+    registry: ComponentRegistry,
+    prefab: &str,
+) -> impl Fn(u64) -> String {
+    let probe = session(
+        root,
+        scene,
+        registry,
+        &[("prefab_read", json!({"path":prefab}))],
+    );
+    assert!(!probe[0].0, "{}", probe[0].1);
+    let taken: u64 = probe[0].1["revision"].as_str().unwrap().parse().unwrap();
+    move |k| taken.checked_add(k).unwrap().to_string()
+}
+
+fn session(
+    root: &Path,
+    scene: &Path,
+    registry: ComponentRegistry,
+    calls: &[(&str, Value)],
+) -> Vec<(bool, Value)> {
+    let write = Permissions {
+        write: true,
+        execute: false,
+    };
+    session_with(root, scene, write, registry, calls)
+}
+
+/// [`session`] with the owner's `permissions` (execute, for `debug_session`).
+fn session_with(
+    root: &Path,
+    scene: &Path,
+    permissions: Permissions,
+    registry: ComponentRegistry,
+    calls: &[(&str, Value)],
+) -> Vec<(bool, Value)> {
+    let mut input = vec![
+        json!({"jsonrpc":"2.0","method":"initialize","id":"init","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-game","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    ];
+    for (id, (name, args)) in calls.iter().enumerate() {
+        input.push(json!({"jsonrpc":"2.0","method":"tools/call","id":u32::try_from(id).unwrap(),"params":{"name":name,"arguments":args}}));
+    }
+    let stream = input.iter().map(|v| format!("{v}\n")).collect::<String>();
+    let mut output = Vec::new();
+    engine_mcp::serve_with_permissions(
+        root,
+        scene,
+        permissions,
+        registry,
+        stream.as_bytes(),
+        &mut output,
+    )
+    .unwrap();
+    std::str::from_utf8(&output)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let reply = serde_json::from_str::<Value>(l).unwrap()["result"].clone();
+            (reply["isError"] == true, reply["structuredContent"].clone())
+        })
+        .collect()
+}
+
+/// A test game's 3D-style component: fields of each 3D-1 kind, bounded and not. The MCP server
+/// has no knowledge of it.
+fn flight_descriptor() -> ComponentDescriptor {
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "offset",
+            label: "Offset",
+            tooltip: "Glider offset from its perch.",
+            category: "Flight",
+            default_value: || json!([0.0, 0.0]),
+            step: Some(1.0),
+            hidden: false,
+            kind: FieldKind::BoundedVec2 {
+                min: Some(-100.0),
+                max: Some(100.0),
+            },
+        },
+        FieldSpec {
+            name: "velocity",
+            label: "Velocity",
+            tooltip: "Glider velocity in metres per second.",
+            category: "Flight",
+            default_value: || json!([0.0, 0.0, 0.0]),
+            step: Some(0.1),
+            hidden: false,
+            kind: FieldKind::Vec3 {
+                min: Some(-50.0),
+                max: Some(50.0),
+            },
+        },
+        FieldSpec {
+            name: "heading",
+            label: "Heading",
+            tooltip: "Glider heading as a unit quaternion.",
+            category: "Flight",
+            default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+            step: None,
+            hidden: false,
+            kind: FieldKind::Quat,
+        },
+        FieldSpec {
+            name: "drift",
+            label: "Drift",
+            tooltip: "Unbounded glider drift.",
+            category: "Flight",
+            default_value: || json!([0.0, 0.0]),
+            step: None,
+            hidden: false,
+            kind: FieldKind::Vec2,
+        },
+        FieldSpec {
+            name: "gust",
+            label: "Gust",
+            tooltip: "Unbounded wind gust on the glider.",
+            category: "Flight",
+            default_value: || json!([0.0, 0.0, 0.0]),
+            step: None,
+            hidden: false,
+            kind: FieldKind::Vec3 {
+                min: None,
+                max: None,
+            },
+        },
+    ];
+    ComponentDescriptor {
+        stable_id: "fixture.flight",
+        display_name: "Glider flight",
+        category: "Flight",
+        fields: FIELDS,
+        default_json: || json!({"offset":[0.0,0.0],"velocity":[0.0,0.0,0.0],"heading":[0.0,0.0,0.0,1.0],"drift":[0.0,0.0],"gust":[0.0,0.0,0.0]}),
+        serialize_entity: |_, _| None,
+        apply_to_entity: |_, _, _| Ok(()),
+    }
+}
+
+/// BoundedVec2, Vec3 and Quat fields of a game component are discoverable, settable, previewed,
+/// read back and undone over MCP, and refused with typed detail (code, path to the axis,
+/// expected schema, the JSON sent), changing nothing, with zero MCP code for the component.
+#[test]
+fn three_d_field_kinds_flow_through_discovery_validation_history_and_readback() {
+    let temp = tempfile::tempdir().unwrap();
+    let scene = Path::new("map.scene.json");
+    let mut doc = SceneDocument::new_template("Sky", 16);
+    let id = doc.allocate_entity_id();
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            extra: Default::default(),
+            id,
+            prefab: None,
+            components: Default::default(),
+        },
+    );
+    doc.save_to_path(&temp.path().join(scene)).unwrap();
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(flight_descriptor());
+    let e = id.0.to_string();
+    let set = |rev: &str, dry_run: bool, edits: Value| json!({"label":"Trim glider","expected_revision":rev,"dry_run":dry_run,"edits":edits});
+    let edit = |field: &str, value: Value| json!({"op":"component.set","entity":e,"component":"fixture.flight","field":field,"value":value});
+    let good = json!([
+        edit("offset", json!([-100.0, 100.0])),
+        edit("velocity", json!([1.5, -2.0, 50.0])),
+        edit("heading", json!([0.0, 0.0, -0.6, 0.8])),
+    ]);
+    let read = json!({"entity":e});
+    let calls = [
+        ("schema_describe", json!({"component":"fixture.flight"})),
+        ("docs_search", json!({"query":"glider heading"})),
+        (
+            "transaction_apply",
+            set(
+                "0",
+                true,
+                json!([edit("velocity", json!([0.0, 0.0, 60.0]))]),
+            ),
+        ),
+        (
+            "transaction_apply",
+            set(
+                "0",
+                true,
+                json!([edit("heading", json!([0.0, 0.0, 0.0, 2.0]))]),
+            ),
+        ),
+        (
+            "transaction_apply",
+            set("0", true, json!([edit("drift", json!([1e39, 0.0]))])),
+        ),
+        (
+            "transaction_apply",
+            set("0", true, json!([edit("offset", json!([1.0, 2.0, 3.0]))])),
+        ),
+        ("transaction_apply", set("0", true, good.clone())),
+        ("entity_get", read.clone()),
+        ("transaction_apply", set("0", false, good)),
+        ("entity_get", read.clone()),
+        ("undo", json!({"expected_revision":"1"})),
+        ("entity_get", read.clone()),
+        ("redo", json!({"expected_revision":"2"})),
+        ("entity_get", read),
+        (
+            "transaction_apply",
+            set(
+                "3",
+                true,
+                json!([{"op":"entity.spawn","position":[0.0,0.0],
+            "components":{"fixture.flight":{"velocity":[0.0, 0.0, -99.0]}}}]),
+            ),
+        ),
+    ];
+    let replies = session(temp.path(), scene, registry, &calls);
+    let data = |i: usize| &replies[i].1;
+    // Discover: each kind's schema form.
+    let fields = data(0)["fields"].as_array().unwrap();
+    let schema = |key: &str| fields.iter().find(|f| f["key"] == key).unwrap()["schema"].clone();
+    assert_eq!(
+        schema("offset"),
+        json!({"type":"array","items":{"type":"number","minimum":-100.0,"maximum":100.0},"minItems":2,"maxItems":2})
+    );
+    assert_eq!(
+        schema("velocity"),
+        json!({"type":"array","items":{"type":"number","minimum":-50.0,"maximum":50.0},"minItems":3,"maxItems":3})
+    );
+    assert_eq!(
+        schema("heading"),
+        json!({"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,
+            "x-patina-quat":{"order":"xyzw","unit_tolerance":0.0001}})
+    );
+    assert_eq!(
+        schema("drift"),
+        json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2})
+    );
+    assert!(
+        data(1)["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["field"] == "heading"),
+        "{}",
+        data(1)
+    );
+    // Validate: typed refusals, each pointing at the axis the agent sent, nothing changed.
+    for (i, code, path, axis, got) in [
+        (
+            2,
+            "out_of_range",
+            "edits[0].fixture.flight.velocity[2]",
+            json!(2),
+            json!(60.0),
+        ),
+        (
+            3,
+            "quat_not_unit",
+            "edits[0].fixture.flight.heading",
+            Value::Null,
+            json!([0.0, 0.0, 0.0, 2.0]),
+        ),
+        (
+            4,
+            "f32_overflow",
+            "edits[0].fixture.flight.drift[0]",
+            json!(0),
+            json!(1e39),
+        ),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["code"], "invalid_edit", "{d}");
+        assert_eq!(d["detail"]["code"], code, "{d}");
+        assert_eq!(d["path"], path, "{d}");
+        assert_eq!(d["axis"], axis, "{d}");
+        assert_eq!(d["got"], got, "{d}");
+        assert_eq!(d["component"], "fixture.flight", "{d}");
+        assert!(d["expected"].is_object(), "{d}");
+        assert!(!d["hint"].as_str().unwrap().is_empty(), "{d}");
+        assert_eq!(d["mutated"], false, "{d}");
+    }
+    assert_eq!(
+        data(2)["detail"],
+        json!({"code":"out_of_range","min":-50.0,"max":50.0})
+    );
+    assert_eq!(data(2)["expected"], schema("velocity"));
+    assert_eq!(data(3)["detail"]["after_f32"], false);
+    assert_eq!(data(3)["detail"]["norm"], 2.0);
+    // A wrong shape stays the legacy refusal, with the field's schema as expected.
+    assert!(replies[5].0);
+    assert_eq!(data(5)["path"], "edits[0].fixture.flight.offset");
+    assert_eq!(data(5)["expected"], schema("offset"));
+    assert!(data(5).get("detail").is_none());
+    // Dry run, write, read back, undo, redo.
+    assert!(!replies[6].0, "{}", data(6));
+    assert_eq!(data(6)["revision"], "0");
+    assert_eq!(data(7)["components"], json!({}));
+    assert_eq!(data(8)["revision"], "1");
+    let flight = json!({"offset":[-100.0, 100.0],"velocity":[1.5, -2.0, 50.0],"heading":[0.0, 0.0, -0.6, 0.8]});
+    assert_eq!(data(9)["components"]["fixture.flight"], flight);
+    assert!(!replies[10].0, "{}", data(10));
+    assert_eq!(data(11)["components"], json!({}));
+    assert!(!replies[12].0, "{}", data(12));
+    assert_eq!(data(13)["components"]["fixture.flight"], flight);
+    // A spawn's refused component data is pointed at inside the spawn edit.
+    let (is_error, d) = &replies[14];
+    assert!(is_error, "{d}");
+    assert_eq!(
+        d["path"], "edits[0].components.fixture.flight.velocity[2]",
+        "{d}"
+    );
+    assert_eq!(d["got"], -99.0, "{d}");
+    assert_eq!(d["detail"]["code"], "out_of_range", "{d}");
+}
+
+/// The constructed `f32-overflow-v3` fixture's files.
+const FAR_FILES: [&str; 2] = ["scenes/far.scene.json", "prefabs/far_beacon.prefab.json"];
+
+/// The bytes of the fixture's file `rel`, as committed.
+fn far_fixture(rel: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/upgrade/constructed/f32-overflow-v3")
+            .join(rel),
+    )
+    .unwrap()
+}
+
+/// Copies the constructed `f32-overflow-v3` project (a map entity at xy 1e39 and a prefab at
+/// -1e39) to a temporary project with a manifest.
+fn far_project() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    for rel in FAR_FILES {
+        std::fs::create_dir_all(temp.path().join(rel).parent().unwrap()).unwrap();
+        std::fs::write(temp.path().join(rel), far_fixture(rel)).unwrap();
+    }
+    std::fs::write(
+        temp.path().join("patina.project.json"),
+        r#"{"default_scene":"scenes/far.scene.json","format_version":1}"#,
+    )
+    .unwrap();
+    temp
+}
+
+/// 3D-1 #14: a map and a prefab whose positions round to f32 infinity still open over MCP and
+/// are never rewritten. First, on an untouched copy, project_upgrade's status (inspect) and
+/// dry run neither refuse nor change either file. Then validation, export and Play
+/// (`debug_session` start) refuse them with f32_overflow, naming the map entity and, once that
+/// is fixed, the prefab instance (entity 2); a move of the stored entity keeps the code, with
+/// the stored field as its cause, and one whose result overflows is non_finite. Last, prefab
+/// edit and save refuse with typed detail and the save's Unset advice, and prefab_edit fixes
+/// the prefab.
+#[test]
+fn positions_past_the_f32_range_open_are_refused_and_are_fixed_over_mcp() {
+    let temp = far_project();
+    let root = temp.path();
+    let scene = Path::new("scenes/far.scene.json");
+    let registry = ComponentRegistry::with_engine_defaults;
+    // No upgrade step: inspecting and a dry run neither refuse nor change the files.
+    let read = Permissions {
+        write: false,
+        execute: false,
+    };
+    let upgrade = session_with(
+        root,
+        scene,
+        read,
+        registry(),
+        &[
+            ("project_upgrade", json!({"operation":"status"})),
+            ("project_upgrade", json!({"operation":"dry_run"})),
+        ],
+    );
+    for (is_error, d) in &upgrade {
+        assert!(!is_error, "{d}");
+    }
+    let (status, dry) = (&upgrade[0].1, &upgrade[1].1);
+    assert_eq!(status["status"], "current", "{status}");
+    assert_eq!(dry["plan"]["status"], "current", "{dry}");
+    for counts in [&status["counts"], &dry["plan"]["counts"]] {
+        assert_eq!(counts["upgrade"], 0, "{counts}");
+        assert_eq!(counts["blocked"], 0, "{counts}");
+    }
+    for rel in FAR_FILES {
+        assert_eq!(
+            std::fs::read(root.join(rel)).unwrap(),
+            far_fixture(rel),
+            "{rel}"
+        );
+    }
+
+    let map = std::fs::read(root.join(scene)).unwrap();
+    let prefab = "prefabs/far_beacon.prefab.json";
+    let xy = |rev: &str, dry: bool, value: Value| {
+        json!({"label":"Place","expected_revision":rev,"dry_run":dry,"edits":[
+            {"op":"component.set","entity":"1","component":"engine.transform","field":"xy","value":value}]})
+    };
+    let mv = |rev: &str, delta: Value| {
+        json!({"label":"Move","expected_revision":rev,"dry_run":true,"edits":[
+            {"op":"entities.move","entities":["1"],"delta":delta}]})
+    };
+    let pe = |rev: &str, extra: Value| {
+        let mut args = json!({"path":prefab,"expected_revision":rev,"dry_run":false});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let export = |rev: &str| json!({"expected_revision":rev,"target":"web","dry_run":true});
+    let play = json!({"op":"start"});
+    let _drafts = PREFAB_DRAFTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let draft = next_prefab_revision(root, scene, registry(), prefab);
+    let calls = [
+        ("scene_validate", json!({})),
+        ("scene_export", export("0")),
+        ("debug_session", play.clone()),
+        ("transaction_apply", xy("0", true, json!([1e39, 0.0]))),
+        ("transaction_apply", mv("0", json!([1.0, 0.0]))),
+        ("transaction_apply", xy("0", false, json!([3.0e38, 0.0]))),
+        ("scene_export", export("1")),
+        ("debug_session", play),
+        ("transaction_apply", mv("1", json!([3.0e38, 0.0]))),
+        ("prefab_read", json!({"path":prefab})),
+        (
+            "prefab_edit",
+            pe(&draft(1), json!({"op":"display_name","text":"Farther"})),
+        ),
+        ("prefab_edit", pe(&draft(2), json!({"op":"save"}))),
+        (
+            "prefab_edit",
+            pe(
+                &draft(2),
+                json!({"op":"field","component":"engine.transform","field":"xy","value":[0.0, -1e39]}),
+            ),
+        ),
+        (
+            "prefab_edit",
+            pe(
+                &draft(2),
+                json!({"op":"field","component":"engine.transform","field":"xy","value":[0.0, 5.0]}),
+            ),
+        ),
+        ("prefab_edit", pe(&draft(3), json!({"op":"save"}))),
+        ("scene_validate", json!({})),
+    ];
+    let play_and_write = Permissions {
+        write: true,
+        execute: true,
+    };
+    let replies = session_with(root, scene, play_and_write, registry(), &calls);
+    let data = |i: usize| &replies[i].1;
+    let overflow_errors = |i: usize| {
+        data(i)["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["severity"] == "error" && p["code"] == "f32_overflow")
+            .map(|p| {
+                let message = p["message"].as_str().unwrap();
+                assert!(message.contains("does not fit in an f32"), "{p}");
+                p["entity"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    // Export refuses in its own words and carries the typed refusal: the entity, the field,
+    // the axis and the stored number.
+    let exported = |i: usize, entity: &str, axis: u32, got: f64| {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["code"], "export_component_invalid", "{d}");
+        assert_eq!(d["entity"], entity, "{d}");
+        assert_eq!(d["component"], "engine.transform", "{d}");
+        assert_eq!(d["path"], format!("scene/entities/{entity}"), "{d}");
+        let words = format!(
+            "Scene entity {entity} has an engine.transform the game cannot place: Invalid value for `engine.transform.xy`: item {axis}: value "
+        );
+        assert!(d["message"].as_str().unwrap().starts_with(&words), "{d}");
+        let r = &d["refusal"];
+        assert_eq!(r["detail"], json!({"code":"f32_overflow"}), "{d}");
+        assert_eq!(
+            (&r["component"], &r["field"]),
+            (&json!("engine.transform"), &json!("xy")),
+            "{d}"
+        );
+        assert_eq!((&r["axis"], &r["got"]), (&json!(axis), &json!(got)), "{d}");
+        assert!(r["hint"].as_str().unwrap().contains("component.set"), "{d}");
+    };
+    // Play refuses in the words it always gave, with the same refusal and the entity.
+    let played = |i: usize, entity: &str, axis: u32, got: f64| {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["code"], "debug_session_error", "{d}");
+        let words = format!("Invalid value for `engine.transform.xy`: item {axis}: value ");
+        assert!(d["message"].as_str().unwrap().starts_with(&words), "{d}");
+        assert_eq!(d["entity"], entity, "{d}");
+        let r = &d["refusal"];
+        assert_eq!(r["detail"]["code"], "f32_overflow", "{d}");
+        assert_eq!((&r["axis"], &r["got"]), (&json!(axis), &json!(got)), "{d}");
+    };
+    // Opened, and validation refuses both the entity's own position and the prefab's.
+    assert_eq!(overflow_errors(0), ["1", "2"], "{}", data(0));
+    exported(1, "1", 0, 1e39);
+    played(2, "1", 0, 1e39);
+    // component.set of the same value is refused with the axis and the original number.
+    let (is_error, d) = &replies[3];
+    assert!(is_error, "{d}");
+    assert_eq!(d["detail"]["code"], "f32_overflow", "{d}");
+    assert_eq!(d["path"], "edits[0].engine.transform.xy[0]", "{d}");
+    assert_eq!((&d["axis"], &d["got"]), (&json!(0), &json!(1e39)), "{d}");
+    assert_eq!(
+        d["expected"],
+        json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2}),
+        "{d}"
+    );
+    // Moving the stored entity names it, keeps the stored field's code and names that field as
+    // the cause; expected stays what the listed entity must be.
+    let moved = "an entity whose transform stays valid once moved by delta";
+    let (is_error, d) = &replies[4];
+    assert!(is_error, "{d}");
+    assert_eq!(d["path"], "edits[0].entities[0]", "{d}");
+    assert_eq!(d["detail"], json!({"code":"f32_overflow"}), "{d}");
+    assert_eq!((&d["axis"], &d["got"]), (&json!(0), &json!("1")), "{d}");
+    assert_eq!(d["expected"], moved, "{d}");
+    let cause = &d["cause"];
+    assert_eq!(
+        (&cause["component"], &cause["field"]),
+        (&json!("engine.transform"), &json!("xy")),
+        "{d}"
+    );
+    assert_eq!(
+        (&cause["axis"], &cause["got"]),
+        (&json!(0), &json!(1e39)),
+        "{d}"
+    );
+    assert!(cause["expected"].is_object(), "{d}");
+    assert!(
+        d["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Invalid value for `entities.move.entities[0]`: entity 1: Invalid value for `engine.transform.xy`: item 0: value "),
+        "{d}"
+    );
+    // component.set fixes it; export and Play then refuse the prefab instance, entity 2.
+    assert!(!replies[5].0, "{}", data(5));
+    assert_eq!(data(5)["revision"], "1");
+    exported(6, "2", 1, -1e39);
+    played(7, "2", 1, -1e39);
+    // A move whose result overflows is non_finite on that axis.
+    let (is_error, d) = &replies[8];
+    assert!(is_error, "{d}");
+    assert_eq!(d["detail"], json!({"code":"non_finite"}), "{d}");
+    assert_eq!(d["path"], "edits[0].entities[0]", "{d}");
+    assert_eq!((&d["axis"], &d["got"]), (&json!(0), &json!("1")), "{d}");
+    assert_eq!(d["component"], "entities.move", "{d}");
+    assert_eq!(d["expected"], moved, "{d}");
+    assert!(d.get("cause").is_none(), "{d}");
+    // The prefab opens; its save is refused at the field, with the schema as expected and the
+    // save's Unset advice after the detail's hint, as Studio shows it.
+    assert!(!replies[9].0, "{}", data(9));
+    assert_eq!(data(9)["revision"], draft(1), "{}", data(9));
+    assert!(!replies[10].0, "{}", data(10));
+    let (is_error, d) = &replies[11];
+    assert!(is_error, "{d}");
+    assert_eq!(d["code"], "prefab_field_invalid", "{d}");
+    assert_eq!(d["detail"]["code"], "f32_overflow", "{d}");
+    assert_eq!(d["path"], "/components/engine.transform/xy/1", "{d}");
+    assert_eq!((&d["axis"], &d["got"]), (&json!(1), &json!(-1e39)), "{d}");
+    assert!(d["expected"].is_object(), "{d}");
+    let hint = d["hint"].as_str().unwrap();
+    assert!(hint.starts_with("Send a finite number"), "{d}");
+    assert!(
+        hint.ends_with(
+            "Fix the value or use Unset (unset_field) on the named field before saving."
+        ),
+        "{d}"
+    );
+    // An edit to the same value is refused at the value's axis; actual stays a string.
+    let (is_error, d) = &replies[12];
+    assert!(is_error, "{d}");
+    assert_eq!(d["path"], "value[1]", "{d}");
+    assert_eq!(d["actual"], "[0.0,-1e+39]", "{d}");
+    assert!(d["expected"].is_object(), "{d}");
+    // prefab_edit fixes it and saves.
+    assert!(!replies[13].0, "{}", data(13));
+    assert!(!replies[14].0, "{}", data(14));
+    assert_eq!(data(14)["saved_as"], "written", "{}", data(14));
+    assert!(overflow_errors(15).is_empty(), "{}", data(15));
+    // Never rewritten: the map on disk is the fixture's bytes (it was not saved).
+    assert_eq!(std::fs::read(root.join(scene)).unwrap(), map);
+    assert_eq!(map, far_fixture(FAR_FILES[0]));
+}
+
+/// A saved map in `root` at `scene` with one entity and no components; that entity's ID.
+fn empty_map(root: &Path, scene: &Path) -> String {
+    let mut doc = SceneDocument::new_template("Sky", 16);
+    let id = doc.allocate_entity_id();
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            extra: Default::default(),
+            id,
+            prefab: None,
+            components: Default::default(),
+        },
+    );
+    doc.save_to_path(&root.join(scene)).unwrap();
+    id.0.to_string()
+}
+
+/// The 3D-1 kinds' typed refusals over component.set that the discovery test leaves out: a
+/// BoundedVec2 axis out of range, a Vec3 and a Quat component past the f32 range, and a
+/// quaternion that is a unit as sent but not once rounded to f32. Each names the axis, keeps
+/// the JSON sent and changes nothing; a near-unit quaternion that stays one is accepted.
+#[test]
+fn three_d_field_kinds_refuse_each_typed_code_over_component_set() {
+    let temp = tempfile::tempdir().unwrap();
+    let scene = Path::new("map.scene.json");
+    let e = empty_map(temp.path(), scene);
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(flight_descriptor());
+    let set = |field: &str, value: Value| {
+        json!({"label":"Trim glider","expected_revision":"0","dry_run":true,"edits":[
+            {"op":"component.set","entity":e,"component":"fixture.flight","field":field,"value":value}]})
+    };
+    // Python's struct packing gives the same numbers as Rust's f32 rounding (ties to even):
+    // [0, 0, 0.6, 0.800124985] has f64 norm 1.000099990811544, within 1e-4 of 1. Rounded to
+    // f32, 0.6 is 0.6000000238418579 and 0.800124985 is 0.800125002861023, so the norm is
+    // 1.0001000194048504, past 1 + 1e-4: refused with after_f32. [0, 0, 0.6, 0.80008] has norm
+    // 1.0000640011519262 as sent and 1.0000640165395387 once rounded: accepted.
+    let after_f32 = json!([0.0, 0.0, 0.6, 0.800_124_985]);
+    let calls = [
+        ("transaction_apply", set("offset", json!([-100.5, 0.0]))),
+        ("transaction_apply", set("gust", json!([0.0, 1e39, 0.0]))),
+        (
+            "transaction_apply",
+            set("heading", json!([1e39, 0.0, 0.0, 1.0])),
+        ),
+        ("transaction_apply", set("heading", after_f32.clone())),
+        (
+            "transaction_apply",
+            set("heading", json!([0.0, 0.0, 0.6, 0.80008])),
+        ),
+        ("entity_get", json!({"entity":e})),
+    ];
+    let replies = session(temp.path(), scene, registry, &calls);
+    let data = |i: usize| &replies[i].1;
+    for (i, code, path, axis, got) in [
+        (
+            0,
+            "out_of_range",
+            "edits[0].fixture.flight.offset[0]",
+            json!(0),
+            json!(-100.5),
+        ),
+        (
+            1,
+            "f32_overflow",
+            "edits[0].fixture.flight.gust[1]",
+            json!(1),
+            json!(1e39),
+        ),
+        (
+            2,
+            "f32_overflow",
+            "edits[0].fixture.flight.heading[0]",
+            json!(0),
+            json!(1e39),
+        ),
+        (
+            3,
+            "quat_not_unit",
+            "edits[0].fixture.flight.heading",
+            Value::Null,
+            after_f32.clone(),
+        ),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["code"], "invalid_edit", "{d}");
+        assert_eq!(d["detail"]["code"], code, "{d}");
+        assert_eq!(d["path"], path, "{d}");
+        assert_eq!(d["axis"], axis, "{d}");
+        assert_eq!(d["got"], got, "{d}");
+        assert_eq!(d["component"], "fixture.flight", "{d}");
+        assert!(d["expected"].is_object(), "{d}");
+        assert!(!d["hint"].as_str().unwrap().is_empty(), "{d}");
+        assert_eq!(d["mutated"], false, "{d}");
+    }
+    assert_eq!(
+        data(0)["detail"],
+        json!({"code":"out_of_range","min":-100.0,"max":100.0})
+    );
+    assert_eq!(
+        data(0)["expected"]["items"],
+        json!({"type":"number","minimum":-100.0,"maximum":100.0})
+    );
+    assert_eq!(
+        data(1)["expected"],
+        json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3})
+    );
+    assert_eq!(data(2)["expected"]["x-patina-quat"]["order"], "xyzw");
+    let detail = &data(3)["detail"];
+    assert_eq!(detail["after_f32"], true, "{detail}");
+    assert_eq!(detail["tolerance"], 0.0001, "{detail}");
+    let norm = detail["norm"].as_f64().unwrap();
+    assert!((norm - 1.000_100_019_404_850_4).abs() < 1e-12, "{detail}");
+    assert!(!replies[4].0, "{}", data(4));
+    assert_eq!(data(4)["revision"], "0");
+    assert_eq!(data(5)["components"], json!({}));
+}
+
+/// scene_validate reports a stored value of each 3D-1 kind that its check refuses as an error
+/// carrying the refusal's stable code: a BoundedVec2 and a Vec3 axis out of range, a Vec3 and a
+/// Quat component past the f32 range, and a quaternion that is not a unit. The map opens and
+/// is not rewritten.
+#[test]
+fn scene_validate_reports_stored_three_d_values_with_their_codes() {
+    let temp = tempfile::tempdir().unwrap();
+    let scene = Path::new("map.scene.json");
+    let mut doc = SceneDocument::new_template("Sky", 16);
+    let stored = [
+        (json!({"offset": [200.0, 0.0]}), "out_of_range"),
+        (json!({"velocity": [0.0, 0.0, 60.0]}), "out_of_range"),
+        (json!({"gust": [0.0, 1e39, 0.0]}), "f32_overflow"),
+        (json!({"heading": [1e39, 0.0, 0.0, 1.0]}), "f32_overflow"),
+        (json!({"heading": [0.0, 0.0, 0.0, 2.0]}), "quat_not_unit"),
+    ];
+    let mut want = Vec::new();
+    for (flight, code) in &stored {
+        let id = doc.allocate_entity_id();
+        doc.entities.insert(
+            id,
+            EntityRecord {
+                extra: Default::default(),
+                id,
+                prefab: None,
+                components: [("fixture.flight".to_owned(), flight.clone())]
+                    .into_iter()
+                    .collect(),
+            },
+        );
+        want.push((id.0.to_string(), *code));
+    }
+    doc.save_to_path(&temp.path().join(scene)).unwrap();
+    let map = std::fs::read(temp.path().join(scene)).unwrap();
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(flight_descriptor());
+    let replies = session(
+        temp.path(),
+        scene,
+        registry,
+        &[("scene_validate", json!({}))],
+    );
+    let (is_error, d) = &replies[0];
+    assert!(!is_error, "{d}");
+    let problems = d["problems"].as_array().unwrap();
+    for (entity, code) in &want {
+        assert!(
+            problems.iter().any(|p| p["entity"] == entity.as_str()
+                && p["severity"] == "error"
+                && p["code"] == *code
+                && p["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Invalid value for `fixture.flight.")),
+            "entity {entity}, {code}: {d}"
+        );
+    }
+    assert_eq!(std::fs::read(temp.path().join(scene)).unwrap(), map);
+}
+
+/// prefab_edit on a game prefab: each 3D-1 kind's typed refusal of a field edit, at the value's
+/// axis, with the field's schema as expected; a save of a stored value its check refuses is
+/// refused at the field's JSON pointer, its hint the detail's and then the save's Unset advice,
+/// as Studio shows it; fixed, the prefab saves.
+#[test]
+fn prefab_edit_refuses_three_d_kinds_and_its_save_keeps_the_unset_advice() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scene = Path::new("scenes/sky.scene.json");
+    let prefab = "prefabs/glider.prefab.json";
+    for dir in ["scenes", "prefabs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    SceneDocument::new_template("Sky", 16)
+        .save_to_path(&root.join(scene))
+        .unwrap();
+    let glider = PrefabDocument::new("prop.glider", "Glider", "Props")
+        .with_component("fixture.flight", json!({"offset": [0.0, 500.0]}));
+    std::fs::write(root.join(prefab), glider.to_json_pretty().unwrap()).unwrap();
+    std::fs::write(
+        root.join("patina.project.json"),
+        r#"{"default_scene":"scenes/sky.scene.json","format_version":1}"#,
+    )
+    .unwrap();
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(flight_descriptor());
+    let pe = |rev: &str, extra: Value| {
+        let mut args = json!({"path":prefab,"expected_revision":rev,"dry_run":false});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let field = |name: &str, value: Value| json!({"op":"field","component":"fixture.flight","field":name,"value":value});
+    let _drafts = PREFAB_DRAFTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let draft = next_prefab_revision(root, scene, registry.clone(), prefab);
+    // Unit as sent, not once rounded to f32 (the numbers are in the component.set test).
+    let after_f32 = json!([0.0, 0.0, 0.6, 0.800_124_985]);
+    let calls = [
+        ("prefab_read", json!({"path":prefab})),
+        (
+            "prefab_edit",
+            pe(&draft(1), field("heading", after_f32.clone())),
+        ),
+        (
+            "prefab_edit",
+            pe(&draft(1), field("gust", json!([1e39, 0.0, 0.0]))),
+        ),
+        (
+            "prefab_edit",
+            pe(&draft(1), field("velocity", json!([0.0, 0.0, -50.5]))),
+        ),
+        (
+            "prefab_edit",
+            pe(&draft(1), json!({"op":"display_name","text":"Glider two"})),
+        ),
+        ("prefab_edit", pe(&draft(2), json!({"op":"save"}))),
+        (
+            "prefab_edit",
+            pe(&draft(2), field("offset", json!([0.0, 50.0]))),
+        ),
+        ("prefab_edit", pe(&draft(3), json!({"op":"save"}))),
+    ];
+    let replies = session(root, scene, registry, &calls);
+    let data = |i: usize| &replies[i].1;
+    assert!(!replies[0].0, "{}", data(0));
+    assert_eq!(data(0)["revision"], draft(1), "{}", data(0));
+    for (i, code, path, axis) in [
+        (1, "quat_not_unit", "value", Value::Null),
+        (2, "f32_overflow", "value[0]", json!(0)),
+        (3, "out_of_range", "value[2]", json!(2)),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["code"], "prefab_field_invalid", "{d}");
+        assert_eq!(d["detail"]["code"], code, "{d}");
+        assert_eq!((&d["path"], &d["axis"]), (&json!(path), &axis), "{d}");
+        assert_eq!(d["component"], "fixture.flight", "{d}");
+        assert!(d["expected"].is_object(), "{d}");
+        assert!(d["actual"].is_string(), "{d}");
+    }
+    assert_eq!(data(1)["detail"]["after_f32"], true, "{}", data(1));
+    assert_eq!(data(1)["got"], after_f32);
+    assert_eq!(data(2)["got"], json!(1e39));
+    assert_eq!(
+        (&data(3)["got"], &data(3)["detail"]),
+        (
+            &json!(-50.5),
+            &json!({"code":"out_of_range","min":-50.0,"max":50.0})
+        )
+    );
+    assert!(!replies[4].0, "{}", data(4));
+    let (is_error, d) = &replies[5];
+    assert!(is_error, "{d}");
+    assert_eq!(d["code"], "prefab_field_invalid", "{d}");
+    assert_eq!(d["path"], "/components/fixture.flight/offset/1", "{d}");
+    assert_eq!((&d["axis"], &d["got"]), (&json!(1), &json!(500.0)), "{d}");
+    assert_eq!(d["detail"]["code"], "out_of_range", "{d}");
+    let hint = d["hint"].as_str().unwrap();
+    assert!(
+        hint.starts_with("Send a number within the field's minimum and maximum"),
+        "{d}"
+    );
+    assert!(
+        hint.ends_with(
+            "Fix the value or use Unset (unset_field) on the named field before saving."
+        ),
+        "{d}"
+    );
+    assert!(!replies[6].0, "{}", data(6));
+    assert!(!replies[7].0, "{}", data(7));
+    assert_eq!(data(7)["saved_as"], "written", "{}", data(7));
+    let saved =
+        PrefabDocument::from_json(&std::fs::read_to_string(root.join(prefab)).unwrap()).unwrap();
+    assert_eq!(
+        saved.components["fixture.flight"]["offset"],
+        json!([0.0, 50.0])
+    );
 }

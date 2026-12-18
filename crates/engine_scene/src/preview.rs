@@ -531,7 +531,10 @@ impl SceneValidator for BuiltInSceneValidator {
                                         continue;
                                     }
                                     out.push(ValidationProblem {
-                                        code: params.then_some(SCRIPT_PARAM_INVALID),
+                                        // A typed field refusal carries its stable code.
+                                        code: params.then_some(SCRIPT_PARAM_INVALID).or_else(
+                                            || err.field_refusal().map(|r| r.detail.code()),
+                                        ),
                                         diagnostic: None,
                                         asset_kind: None,
                                         parameter: None,

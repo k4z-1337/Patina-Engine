@@ -21,6 +21,11 @@ pub enum SceneSdkError {
         /// Property name.
         field: String,
     },
+    /// A numeric property value was refused for a typed reason: out of range, not representable
+    /// as `f32`, not finite, or not a unit quaternion ([`FieldRefusal`], [`FieldDetail`]). Its
+    /// message is the one [`Self::ValidationFailed`] gave for the same refusal before.
+    #[error("{0}")]
+    FieldInvalid(Box<FieldRefusal>),
     /// Property value violated its `FieldSpec` type, range, or enum constraint.
     #[error("Invalid value for `{component}.{field}`: {reason}")]
     ValidationFailed {
@@ -179,6 +184,203 @@ impl SceneSdkError {
     pub const MAP_TARGET_EXISTS: &'static str = "scene_target_exists";
     /// Stable code of [`Self::LdtkOutOfRange`].
     pub const LDTK_OUT_OF_RANGE: &'static str = "ldtk_out_of_range";
+
+    /// The component, field and axis a field refusal names: [`Self::FieldInvalid`], or the
+    /// legacy [`Self::ValidationFailed`] (no axis). `None` for any other error.
+    #[must_use]
+    pub fn field_location(&self) -> Option<FieldLocation<'_>> {
+        match self {
+            Self::FieldInvalid(refusal) => Some(FieldLocation {
+                component: &refusal.component,
+                field: &refusal.field,
+                index: refusal.index,
+            }),
+            Self::ValidationFailed {
+                component, field, ..
+            } => Some(FieldLocation {
+                component,
+                field,
+                index: None,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The typed refusal of [`Self::FieldInvalid`], if this is one.
+    #[must_use]
+    pub fn field_refusal(&self) -> Option<&FieldRefusal> {
+        match self {
+            Self::FieldInvalid(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
+}
+
+/// Where a field refusal points ([`SceneSdkError::field_location`]). Built only by
+/// `engine_scene`; more context may be added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FieldLocation<'a> {
+    /// Component stable ID, or an op tag (`entities.move`) for an op-level refusal.
+    pub component: &'a str,
+    /// Property name, or the op's argument (`entities[j]`).
+    pub field: &'a str,
+    /// The axis (array item) refused, when the field is a vector.
+    pub index: Option<u32>,
+}
+
+/// Why a numeric field value was refused. Each variant has a stable [`Self::code`]; parameters
+/// are fixed-width. Serialized with the code as its `code` key. New codes may be added.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FieldDetail {
+    /// Outside the field's inclusive bounds, which apply to every axis.
+    OutOfRange {
+        /// Inclusive minimum, if any.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        min: Option<f64>,
+        /// Inclusive maximum, if any.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+    },
+    /// Rounding the number to the nearest `f32` gives an infinity ([`f32_of`]): its magnitude
+    /// is at least `2^128 - 2^103`.
+    F32Overflow,
+    /// A computed value (such as a moved position) is not finite. JSON input cannot hold one.
+    NonFinite,
+    /// The quaternion's `f64` norm is not within `tolerance` of 1, checked on the value as
+    /// given and, when `after_f32`, again once each component is rounded to `f32`. Never
+    /// normalized for you.
+    QuatNotUnit {
+        /// The norm found.
+        norm: f64,
+        /// [`crate::rotation::QUAT_UNIT_TOLERANCE`].
+        tolerance: f64,
+        /// Whether only the `f32`-rounded components failed.
+        after_f32: bool,
+    },
+}
+
+impl FieldDetail {
+    /// Stable error code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::OutOfRange { .. } => "out_of_range",
+            Self::F32Overflow => "f32_overflow",
+            Self::NonFinite => "non_finite",
+            Self::QuatNotUnit { .. } => "quat_not_unit",
+        }
+    }
+
+    /// What to change to make the value accepted.
+    #[must_use]
+    pub const fn hint(&self) -> &'static str {
+        match self {
+            Self::OutOfRange { .. } => {
+                "Send a number within the field's minimum and maximum (expected); the bounds apply to every axis."
+            }
+            Self::F32Overflow => {
+                "Send a finite number whose magnitude fits an f32 (below about 3.4e38), with component.set or prefab_edit."
+            }
+            Self::NonFinite => {
+                "The computed result is not a finite f32: use a smaller change or move the entity nearer the origin."
+            }
+            Self::QuatNotUnit { .. } => {
+                "Send a unit quaternion [x, y, z, w] whose norm is within 0.0001 of 1; Patina does not normalize it for you."
+            }
+        }
+    }
+
+    /// The reason in words, as an error message ends.
+    fn reason(&self, index: Option<u32>, got: &Value) -> String {
+        let at = index.map_or_else(String::new, |k| format!("item {k}: "));
+        let num = got
+            .as_f64()
+            .map_or_else(|| got.to_string(), |n| n.to_string());
+        match *self {
+            Self::OutOfRange { min, max } => match (min, got.as_f64()) {
+                (Some(lo), Some(n)) if n < lo => format!("{at}value {num} is below minimum {lo}"),
+                _ => format!(
+                    "{at}value {num} exceeds maximum {}",
+                    max.map_or_else(String::new, |hi| hi.to_string())
+                ),
+            },
+            Self::F32Overflow => {
+                format!("{at}value {got} does not fit in an f32 (it would round to infinity)")
+            }
+            Self::NonFinite => format!("{at}the computed value is not a finite f32"),
+            Self::QuatNotUnit {
+                norm,
+                tolerance,
+                after_f32,
+            } => format!(
+                "quaternion {got} has norm {norm}{}, expected 1 ± {tolerance}",
+                if after_f32 {
+                    " once rounded to f32"
+                } else {
+                    ""
+                }
+            ),
+        }
+    }
+}
+
+/// A field value refused for a typed reason ([`SceneSdkError::FieldInvalid`]). Built only by
+/// `engine_scene`; read its fields, and expect more to be added.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct FieldRefusal {
+    /// Component stable ID, or an op tag (`entities.move`) for an op-level refusal.
+    pub component: String,
+    /// Property name, or the op's argument (`entities[j]`).
+    pub field: String,
+    /// The axis (array item) refused, when the field is a vector.
+    pub index: Option<u32>,
+    /// The kind the value was checked against, for its schema.
+    pub kind: FieldKind,
+    /// Why.
+    pub detail: FieldDetail,
+    /// The JSON refused: the item at `index` when there is one, else the whole value. For an
+    /// op-level refusal, the argument `field` names (an entity ID for `entities[j]`).
+    pub got: Value,
+    /// For an op-level refusal of an entity's stored data (an `entities.move` of an entity
+    /// whose own transform is refused): the stored field's own refusal, whose `detail`,
+    /// `index` and `kind` this one repeats. `None` otherwise.
+    pub cause: Option<Box<FieldRefusal>>,
+}
+
+impl std::fmt::Display for FieldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Invalid value for `{}.{}`: ", self.component, self.field)?;
+        match &self.cause {
+            // The entity, then its stored field's own refusal: the words the legacy
+            // `ValidationFailed` gave the same refusal.
+            Some(cause) => {
+                let entity = self
+                    .got
+                    .as_str()
+                    .map_or_else(|| self.got.to_string(), str::to_owned);
+                write!(f, "entity {entity}: {cause}")
+            }
+            None => f.write_str(&self.detail.reason(self.index, &self.got)),
+        }
+    }
+}
+
+impl std::error::Error for FieldRefusal {}
+
+/// `v` rounded to the nearest `f32` (ties to even), or `None` when that rounding gives an
+/// infinity: exactly when `|v| >= 2^128 - 2^103` (or `v` is not finite). `f32::MAX` and the
+/// `f64` just below `2^128 - 2^103` round to `f32::MAX`.
+#[must_use]
+pub fn f32_of(v: f64) -> Option<f32> {
+    // Rust's `as` rounds an f64 to the nearest f32, ties to even, and gives an infinity past
+    // the f32 range; that infinity is what is refused here, so no value is silently changed.
+    #[allow(clippy::cast_possible_truncation)]
+    let narrowed = v as f32;
+    narrowed.is_finite().then_some(narrowed)
 }
 
 /// Schema and semantic validation for a structured JSON property.
@@ -197,7 +399,8 @@ impl PartialEq for JsonField {
 /// Widget & validation kind for an editable property in the Inspector.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FieldKind {
-    /// Floating-point number with optional inclusive `[min, max]` bounds.
+    /// Floating-point number with optional inclusive `[min, max]` bounds, used as an `f32`: a
+    /// number whose nearest `f32` is infinite is refused ([`f32_of`]).
     Float {
         /// Minimum allowed value.
         min: Option<f64>,
@@ -213,8 +416,28 @@ pub enum FieldKind {
     },
     /// Checkbox boolean.
     Bool,
-    /// `[x, y]` float vector.
+    /// `[x, y]` float vector with no bounds, used as `f32`s ([`f32_of`]).
     Vec2,
+    /// `[x, y]` float vector, used as `f32`s, with optional inclusive bounds that apply to
+    /// every axis, checked on the number as sent.
+    BoundedVec2 {
+        /// Minimum allowed value of each axis.
+        min: Option<f64>,
+        /// Maximum allowed value of each axis.
+        max: Option<f64>,
+    },
+    /// `[x, y, z]` float vector, used as `f32`s, with optional inclusive bounds that apply to
+    /// every axis, checked on the number as sent.
+    Vec3 {
+        /// Minimum allowed value of each axis.
+        min: Option<f64>,
+        /// Maximum allowed value of each axis.
+        max: Option<f64>,
+    },
+    /// `[x, y, z, w]` unit quaternion, used as `f32`s. Its norm must be within
+    /// [`crate::rotation::QUAT_UNIT_TOLERANCE`] of 1 as sent and once rounded to `f32`; it is
+    /// never normalized and its sign is kept.
+    Quat,
     /// `[x, y]` integer grid vector.
     IVec2,
     /// `[r, g, b, a]` normalized colour picker.
@@ -259,12 +482,51 @@ pub struct FieldSpec {
 impl FieldSpec {
     /// Validates `val` against this `FieldSpec`'s type, range, and enum constraints.
     pub fn validate(&self, component_id: &str, val: &Value) -> Result<(), SceneSdkError> {
-        let fail = |reason: String| {
-            Err(SceneSdkError::ValidationFailed {
+        let invalid = |reason: String| SceneSdkError::ValidationFailed {
+            component: component_id.to_owned(),
+            field: self.name.to_owned(),
+            reason,
+        };
+        let fail = |reason: String| Err(invalid(reason));
+        let refuse = |index: Option<usize>, detail: FieldDetail| {
+            let got = match index {
+                Some(k) => val.get(k).cloned().unwrap_or(Value::Null),
+                None => val.clone(),
+            };
+            Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
                 component: component_id.to_owned(),
                 field: self.name.to_owned(),
-                reason,
-            })
+                // An axis of an array of at most four items.
+                index: index.map(|k| u32::try_from(k).expect("axis below 4")),
+                kind: self.kind,
+                detail,
+                got,
+                cause: None,
+            })))
+        };
+        // Range, then f32 representability, for the number at `index` (None: the whole value).
+        let number = |index: Option<usize>, num: f64, min: Option<f64>, max: Option<f64>| {
+            if min.is_some_and(|lo| num < lo) || max.is_some_and(|hi| num > hi) {
+                return refuse(index, FieldDetail::OutOfRange { min, max });
+            }
+            if f32_of(num).is_none() {
+                return refuse(index, FieldDetail::F32Overflow);
+            }
+            Ok(())
+        };
+        // Exactly `len` numbers, each in range and representable, first offender reported.
+        let vector = |len: usize, shape: &str, min: Option<f64>, max: Option<f64>| {
+            let nums = val
+                .as_array()
+                .filter(|a| a.len() == len)
+                .and_then(|a| a.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>());
+            let Some(nums) = nums else {
+                return Err(invalid(format!("expected exactly {len} numbers {shape}")));
+            };
+            for (k, &num) in nums.iter().enumerate() {
+                number(Some(k), num, min, max)?;
+            }
+            Ok(nums)
         };
 
         match self.kind {
@@ -275,17 +537,7 @@ impl FieldSpec {
                 if !num.is_finite() {
                     return fail("number must be finite".into());
                 }
-                if let Some(lo) = min
-                    && num < lo
-                {
-                    return fail(format!("value {num} is below minimum {lo}"));
-                }
-                if let Some(hi) = max
-                    && num > hi
-                {
-                    return fail(format!("value {num} exceeds maximum {hi}"));
-                }
-                Ok(())
+                number(None, num, min, max)
             }
             FieldKind::Int { min, max } => {
                 let Some(num) = val.as_i64() else {
@@ -314,11 +566,43 @@ impl FieldSpec {
                 let Some(arr) = val.as_array() else {
                     return fail("expected [x, y] float array".into());
                 };
-                if arr.len() == 2 && arr.iter().all(|v| v.as_f64().is_some()) {
-                    Ok(())
-                } else {
-                    fail("expected exactly 2 finite numbers [x, y]".into())
+                let Some(nums) = (arr.len() == 2)
+                    .then(|| arr.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>())
+                    .flatten()
+                else {
+                    return fail("expected exactly 2 finite numbers [x, y]".into());
+                };
+                for (k, &num) in nums.iter().enumerate() {
+                    number(Some(k), num, None, None)?;
                 }
+                Ok(())
+            }
+            FieldKind::BoundedVec2 { min, max } => vector(2, "[x, y]", min, max).map(drop),
+            FieldKind::Vec3 { min, max } => vector(3, "[x, y, z]", min, max).map(drop),
+            FieldKind::Quat => {
+                let q = vector(4, "[x, y, z, w]", None, None)?;
+                let q = [q[0], q[1], q[2], q[3]];
+                // As sent, then as the runtime holds it; the sign is kept and nothing is
+                // normalized.
+                let narrowed = q.map(|c| f32_of(c).map_or(f64::INFINITY, f64::from));
+                for (q, after_f32) in [(q, false), (narrowed, true)] {
+                    match crate::rotation::check_unit_quat(q) {
+                        Ok(_) => {}
+                        Err(crate::rotation::RotationError::QuatNotUnit { norm, tolerance }) => {
+                            return refuse(
+                                None,
+                                FieldDetail::QuatNotUnit {
+                                    norm,
+                                    tolerance,
+                                    after_f32,
+                                },
+                            );
+                        }
+                        // Unreachable for JSON numbers, which are finite; refused all the same.
+                        Err(other) => return fail(other.to_string()),
+                    }
+                }
+                Ok(())
             }
             FieldKind::IVec2 => {
                 let Some(arr) = val.as_array() else {
@@ -761,5 +1045,340 @@ fn builtin_visibility_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, Visibility { visible: vis });
             Ok(())
         },
+    }
+}
+
+#[cfg(test)]
+mod field_kind_tests {
+    //! The 3D-1 field kinds and typed refusals (C1.2, C1.3). Pure; run on native and on
+    //! `wasm32-wasip1` under Wasmtime (`cargo test -p engine_scene --lib registry`).
+    use super::*;
+
+    fn spec(kind: FieldKind) -> FieldSpec {
+        FieldSpec {
+            name: "v",
+            label: "V",
+            tooltip: "",
+            category: "Test",
+            default_value: || Value::Null,
+            step: None,
+            hidden: false,
+            kind,
+        }
+    }
+
+    /// The typed refusal of `kind` for `val`, or a panic naming what was returned instead.
+    fn refusal(kind: FieldKind, val: Value) -> FieldRefusal {
+        match spec(kind).validate("fixture.c", &val) {
+            Err(SceneSdkError::FieldInvalid(r)) => *r,
+            other => panic!("{kind:?} {val}: expected FieldInvalid, got {other:?}"),
+        }
+    }
+
+    fn ok(kind: FieldKind, val: Value) {
+        assert!(
+            spec(kind).validate("fixture.c", &val).is_ok(),
+            "{kind:?} {val}"
+        );
+    }
+
+    fn shape_refused(kind: FieldKind, val: Value) {
+        assert!(
+            matches!(
+                spec(kind).validate("fixture.c", &val),
+                Err(SceneSdkError::ValidationFailed { .. })
+            ),
+            "{kind:?} {val}"
+        );
+    }
+
+    /// `2^128 - 2^103`, the smallest magnitude whose nearest `f32` is infinite.
+    fn boundary() -> f64 {
+        2f64.powi(128) - 2f64.powi(103)
+    }
+
+    const FLOAT: FieldKind = FieldKind::Float {
+        min: None,
+        max: None,
+    };
+    const BOUNDED: FieldKind = FieldKind::BoundedVec2 {
+        min: Some(0.001),
+        max: Some(10_000.0),
+    };
+    const VEC3: FieldKind = FieldKind::Vec3 {
+        min: Some(-10_000.0),
+        max: Some(10_000.0),
+    };
+
+    #[test]
+    fn f32_of_refuses_exactly_what_rounds_to_infinity() {
+        let b = boundary();
+        let below = f64::from_bits(b.to_bits() - 1);
+        assert_eq!(f32_of(f64::from(f32::MAX)), Some(f32::MAX));
+        assert_eq!(f32_of(below), Some(f32::MAX));
+        assert_eq!(f32_of(-below), Some(-f32::MAX));
+        assert_eq!(f32_of(b), None);
+        assert_eq!(f32_of(-b), None);
+        assert_eq!(f32_of(1e39), None);
+        assert_eq!(f32_of(f64::INFINITY), None);
+        assert_eq!(f32_of(f64::NAN), None);
+        assert_eq!(f32_of(0.1), Some(0.1));
+        for kind in [FLOAT, FieldKind::Vec2] {
+            let item = |n: f64| match kind {
+                FieldKind::Vec2 => json!([0.0, n]),
+                _ => json!(n),
+            };
+            ok(kind, item(f64::from(f32::MAX)));
+            ok(kind, item(-below));
+            let r = refusal(kind, item(b));
+            assert_eq!(r.detail, FieldDetail::F32Overflow);
+            assert_eq!(r.got, json!(b), "the original number");
+            assert_eq!(r.index, (kind == FieldKind::Vec2).then_some(1));
+        }
+    }
+
+    /// Range violations of every bounded float kind are `out_of_range`, and Float's message is
+    /// exactly the one `ValidationFailed` gave.
+    #[test]
+    fn range_refusals_are_typed_and_keep_their_message() {
+        let z = FieldKind::Float {
+            min: Some(-10_000.0),
+            max: Some(10_000.0),
+        };
+        let r = refusal(z, json!(20_000.0));
+        assert_eq!(
+            r.detail,
+            FieldDetail::OutOfRange {
+                min: Some(-10_000.0),
+                max: Some(10_000.0)
+            }
+        );
+        assert_eq!(r.index, None);
+        let e = SceneSdkError::FieldInvalid(Box::new(r));
+        assert_eq!(
+            e.to_string(),
+            "Invalid value for `fixture.c.v`: value 20000 exceeds maximum 10000"
+        );
+        assert_eq!(
+            SceneSdkError::FieldInvalid(Box::new(refusal(z, json!(-10_000.5)))).to_string(),
+            "Invalid value for `fixture.c.v`: value -10000.5 is below minimum -10000"
+        );
+        // Out of range wins over f32 overflow, so an old refusal keeps its code.
+        assert!(matches!(
+            refusal(z, json!(1e39)).detail,
+            FieldDetail::OutOfRange { .. }
+        ));
+        let loc = e.field_location().unwrap();
+        assert_eq!(
+            (loc.component, loc.field, loc.index),
+            ("fixture.c", "v", None)
+        );
+        assert_eq!(e.field_refusal().unwrap().detail.code(), "out_of_range");
+    }
+
+    /// Bounds are inclusive and apply to every axis; the first offending axis is named with
+    /// the number as sent.
+    #[test]
+    fn bounded_vectors_check_each_axis_against_one_inclusive_range() {
+        ok(BOUNDED, json!([0.001, 10_000.0]));
+        ok(VEC3, json!([-10_000.0, 0, 10_000]));
+        for (kind, val, index, got) in [
+            (BOUNDED, json!([0.0005, 1.0]), 0, json!(0.0005)),
+            (BOUNDED, json!([1.0, 10_000.5]), 1, json!(10_000.5)),
+            (
+                VEC3,
+                json!([0.0, 0.0, 10_000.000_001]),
+                2,
+                json!(10_000.000_001),
+            ),
+            (VEC3, json!([20_000.0, -20_000.0, 0.0]), 0, json!(20_000.0)),
+        ] {
+            let r = refusal(kind, val.clone());
+            assert_eq!(r.detail.code(), "out_of_range", "{val}");
+            assert_eq!(r.index, Some(index), "{val}");
+            assert_eq!(r.got, got, "{val}");
+            assert_eq!(r.kind, kind);
+            assert!(
+                SceneSdkError::FieldInvalid(Box::new(r))
+                    .to_string()
+                    .contains(&format!("item {index}: value")),
+                "{val}"
+            );
+        }
+        let open = FieldKind::Vec3 {
+            min: None,
+            max: None,
+        };
+        ok(open, json!([1e30, -1e30, 0.0]));
+        let r = refusal(open, json!([0.0, -1e39, 0.0]));
+        assert_eq!((r.detail, r.index), (FieldDetail::F32Overflow, Some(1)));
+        for bad in [
+            json!([1.0]),
+            json!([1.0, 2.0, 3.0, 4.0]),
+            json!("x"),
+            json!([1, "y", 2]),
+        ] {
+            shape_refused(VEC3, bad);
+        }
+        shape_refused(BOUNDED, json!([1.0, 2.0, 3.0]));
+    }
+
+    /// A quaternion is checked as sent and once rounded to f32, at QUAT_UNIT_TOLERANCE, with
+    /// its sign kept and nothing normalized.
+    #[test]
+    fn quaternions_must_be_unit_before_and_after_f32_rounding() {
+        let q = FieldKind::Quat;
+        ok(q, json!([0.0, 0.0, 0.0, 1.0]));
+        ok(q, json!([0.0, 0.0, 0.0, -1.0]));
+        ok(q, json!([0.0, 0.0, -0.6, 0.800_05]));
+        ok(q, json!([0.5, -0.5, 0.5, -0.5]));
+        let r = refusal(q, json!([0.0, 0.0, 0.0, 1.0002]));
+        let FieldDetail::QuatNotUnit {
+            norm,
+            tolerance,
+            after_f32,
+        } = r.detail
+        else {
+            panic!("{:?}", r.detail)
+        };
+        assert!((norm - 1.0002).abs() < 1e-12);
+        assert_eq!(tolerance, crate::rotation::QUAT_UNIT_TOLERANCE);
+        assert!(!after_f32);
+        assert_eq!(r.index, None);
+        assert_eq!(r.got, json!([0.0, 0.0, 0.0, 1.0002]));
+        // 1.0001 is within 1e-4 of 1 as an f64 but its nearest f32, 1 + 839 * 2^-23, is not.
+        let r = refusal(q, json!([0.0, 0.0, 0.0, 1.0001]));
+        assert!(matches!(
+            r.detail,
+            FieldDetail::QuatNotUnit {
+                after_f32: true,
+                ..
+            }
+        ));
+        assert_eq!(r.detail.code(), "quat_not_unit");
+        ok(q, json!([0.0, 0.0, 0.0, 1.00009]));
+        let r = refusal(q, json!([1e39, 0.0, 0.0, 1.0]));
+        assert_eq!((r.detail, r.index), (FieldDetail::F32Overflow, Some(0)));
+        for bad in [
+            json!([0.0, 0.0, 1.0]),
+            json!([0, 0, 0, 1, 0]),
+            json!({"w": 1}),
+        ] {
+            shape_refused(q, bad);
+        }
+    }
+
+    #[test]
+    fn details_serialize_with_their_code() {
+        assert_eq!(
+            serde_json::to_value(FieldDetail::OutOfRange {
+                min: Some(0.001),
+                max: None
+            })
+            .unwrap(),
+            json!({"code": "out_of_range", "min": 0.001})
+        );
+        assert_eq!(
+            serde_json::to_value(FieldDetail::F32Overflow).unwrap(),
+            json!({"code": "f32_overflow"})
+        );
+        assert_eq!(
+            serde_json::to_value(FieldDetail::NonFinite).unwrap(),
+            json!({"code": "non_finite"})
+        );
+        assert_eq!(
+            serde_json::to_value(FieldDetail::QuatNotUnit {
+                norm: 2.0,
+                tolerance: 1e-4,
+                after_f32: false
+            })
+            .unwrap(),
+            json!({"code": "quat_not_unit", "norm": 2.0, "tolerance": 1e-4, "after_f32": false})
+        );
+        let legacy = SceneSdkError::ValidationFailed {
+            component: "c".into(),
+            field: "f".into(),
+            reason: "r".into(),
+        };
+        assert_eq!(legacy.field_location().unwrap().field, "f");
+        assert!(legacy.field_refusal().is_none());
+        assert!(SceneSdkError::UnknownEntity(1).field_location().is_none());
+    }
+
+    /// The constructed `f32-overflow-v3` fixture (a map at `xy` 1e39, a prefab at -1e39) still
+    /// opens unchanged; validation refuses both positions with the f32_overflow code, and Play
+    /// (instantiate) refuses the map entity's own position and then, once that is fixed, the
+    /// prefab instance's (entity 2), each with its axis and the stored number.
+    #[test]
+    fn a_map_and_prefab_past_the_f32_range_open_and_are_refused_by_validation() {
+        const MAP: &str = include_str!(
+            "../../../testdata/upgrade/constructed/f32-overflow-v3/scenes/far.scene.json"
+        );
+        const PREFAB: &str = include_str!(
+            "../../../testdata/upgrade/constructed/f32-overflow-v3/prefabs/far_beacon.prefab.json"
+        );
+        let registry = ComponentRegistry::with_engine_defaults();
+        let doc = crate::SceneDocument::from_json(MAP).unwrap();
+        let prefab = crate::PrefabDocument::from_json(PREFAB).unwrap();
+        assert_eq!(
+            doc.to_json_pretty().unwrap(),
+            MAP,
+            "opened without a rewrite"
+        );
+        assert_eq!(prefab.to_json_pretty().unwrap(), PREFAB);
+        let transform = registry.get("engine.transform").unwrap();
+        let own = &doc.entities[&crate::SceneEntityId(1)].components["engine.transform"];
+        let r = match transform.validate_object(own) {
+            Err(SceneSdkError::FieldInvalid(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            (r.field.as_str(), r.index, &r.got),
+            ("xy", Some(0), &json!(1e39))
+        );
+        let r = match transform.validate_object(&prefab.components["engine.transform"]) {
+            Err(SceneSdkError::FieldInvalid(r)) => r,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((r.index, &r.got), (Some(1), &json!(-1e39)));
+        let mut prefabs = crate::PrefabRegistry::new();
+        prefabs.register(prefab);
+        let problems = crate::preview::validate_scene(&doc, &registry, &prefabs, &[]);
+        for id in [1, 2] {
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p.entity == Some(crate::SceneEntityId(id))
+                        && p.code == Some("f32_overflow")
+                        && p.message.contains("does not fit in an f32")),
+                "entity {id}: {problems:?}"
+            );
+        }
+        let played = |doc: &crate::SceneDocument| match doc.instantiate(
+            &mut World::new(),
+            &registry,
+            &prefabs,
+        ) {
+            Err(SceneSdkError::FieldInvalid(r)) => *r,
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        let r = played(&doc);
+        assert_eq!(
+            (r.detail, r.index, &r.got),
+            (FieldDetail::F32Overflow, Some(0), &json!(1e39))
+        );
+        let mut fixed = doc.clone();
+        fixed
+            .entities
+            .get_mut(&crate::SceneEntityId(1))
+            .unwrap()
+            .components
+            .insert("engine.transform".into(), json!({"xy": [0.0, 0.0]}));
+        let r = played(&fixed);
+        assert_eq!(
+            (r.detail, r.index, &r.got),
+            (FieldDetail::F32Overflow, Some(1), &json!(-1e39))
+        );
+        assert_eq!(r.component, "engine.transform");
     }
 }

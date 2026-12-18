@@ -6,11 +6,15 @@ use serde_json::{Value, json};
 
 use crate::commands::EditorCommand;
 use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId};
-use crate::registry::{ComponentRegistry, SceneSdkError};
+use crate::registry::{ComponentRegistry, FieldDetail, FieldKind, FieldRefusal, SceneSdkError};
 
 /// The op name group-move refusals carry as their `component`, so a host can point at the edit.
 /// Their `field` is the edit's field at fault: `entities`, `entities[k]` (the `k`th listed
-/// entity, whose own data the move cannot keep valid) or `delta`.
+/// entity, whose own data the move cannot keep valid) or `delta`. A moved position past the
+/// `f32` range is a [`SceneSdkError::FieldInvalid`] `non_finite` on `entities[k]`, its axis the
+/// index. An entity whose own data a field's typed check refuses (a stored position already
+/// past the `f32` range) is a `FieldInvalid` on `entities[k]` with that check's detail and the
+/// stored field's refusal as its `cause`, in the words the legacy refusal gave.
 pub const MOVE_OP: &str = "entities.move";
 
 /// Moves every listed entity by `delta`, as one undo entry: each one's effective transform
@@ -90,16 +94,50 @@ impl MoveEntitiesCommand {
                 .get(&id)
                 .ok_or(SceneSdkError::UnknownEntity(id.0))?;
             // What is wrong with this entity's own data (its prefab, its transform), named by
-            // its place in the list.
-            let at_entity = |e: SceneSdkError| SceneSdkError::ValidationFailed {
-                component: MOVE_OP.into(),
-                field: format!("entities[{k}]"),
-                reason: format!("entity {}: {e}", id.0),
+            // its place in the list. A typed field refusal keeps its detail, the stored field's
+            // refusal as the cause, so its code reaches the host; its message is the legacy one.
+            let at_entity = |e: SceneSdkError| match e {
+                SceneSdkError::FieldInvalid(cause) => {
+                    SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+                        component: MOVE_OP.into(),
+                        field: format!("entities[{k}]"),
+                        index: cause.index,
+                        kind: cause.kind,
+                        detail: cause.detail,
+                        got: json!(id.0.to_string()),
+                        cause: Some(cause),
+                    }))
+                }
+                e => SceneSdkError::ValidationFailed {
+                    component: MOVE_OP.into(),
+                    field: format!("entities[{k}]"),
+                    reason: format!("entity {}: {e}", id.0),
+                },
             };
-            let [x, y] = xy(&record
+            let resolved = record
                 .resolve_components(registry, prefabs)
-                .map_err(at_entity)?);
+                .map_err(at_entity)?;
+            let [x, y] = xy(&resolved);
+            if !(x.is_finite() && y.is_finite()) {
+                // The stored position is past the f32 range already: its own refusal.
+                if let Some(stored) = resolved.get("engine.transform") {
+                    transform.validate_object(stored).map_err(at_entity)?;
+                }
+            }
             let pos = [x + self.delta[0], y + self.delta[1]];
+            // A computed position past the f32 range: named by the entity's place in the list
+            // and the axis (`non_finite`, raised only for computed values).
+            if let Some(axis) = pos.iter().position(|p| !p.is_finite()) {
+                return Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+                    component: MOVE_OP.into(),
+                    field: format!("entities[{k}]"),
+                    index: Some(u32::try_from(axis).expect("axis of a 2D position")),
+                    kind: transform.field("xy").map_or(FieldKind::Vec2, |f| f.kind),
+                    detail: FieldDetail::NonFinite,
+                    got: json!(id.0.to_string()),
+                    cause: None,
+                })));
+            }
             let mut edited = record.clone();
             let tf = edited
                 .components
@@ -462,5 +500,70 @@ mod tests {
         // A zero move is checked too.
         let zero = MoveEntitiesCommand::new(ids, [0.0, 0.0], None);
         assert!(zero.check(&doc, &registry, &prefabs).is_err());
+    }
+
+    /// A move whose result is past the f32 range is `non_finite` on the entity and axis; one
+    /// whose stored position is already past it names that field. Nothing changes.
+    #[test]
+    fn a_move_past_the_f32_range_is_refused_with_the_entity_and_axis() {
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Far", 32);
+        entity(&mut doc, 4, json!({"xy": [0.0, 0.0]}));
+        entity(&mut doc, 5, json!({"xy": [1.0, 3.0e38]}));
+        entity(&mut doc, 6, json!({"xy": [1e39, 0.0]}));
+        let before = doc.clone();
+        let ids = vec![SceneEntityId(4), SceneEntityId(5)];
+        let mut history = UndoStack::new();
+        let err = history
+            .execute(
+                &mut doc,
+                &registry,
+                &prefabs,
+                MoveEntitiesCommand::new(ids, [0.0, 1.0e38], None),
+            )
+            .unwrap_err();
+        let r = err.field_refusal().expect("typed");
+        assert_eq!(
+            (r.component.as_str(), r.field.as_str(), r.index),
+            (MOVE_OP, "entities[1]", Some(1))
+        );
+        assert_eq!(r.detail, FieldDetail::NonFinite);
+        assert_eq!(r.got, json!("5"));
+        let stored = MoveEntitiesCommand::new(vec![SceneEntityId(6)], [1.0, 0.0], None)
+            .check(&doc, &registry, &prefabs)
+            .unwrap_err();
+        // The stored field's own refusal rides as the cause, its code kept, in the legacy words.
+        let r = stored.field_refusal().expect("typed");
+        assert_eq!(
+            (r.component.as_str(), r.field.as_str(), r.index),
+            (MOVE_OP, "entities[0]", Some(0))
+        );
+        assert_eq!(r.detail, FieldDetail::F32Overflow);
+        assert_eq!(r.got, json!("6"));
+        let cause = r.cause.as_deref().expect("the stored field's refusal");
+        assert_eq!(
+            (cause.component.as_str(), cause.field.as_str(), &cause.got),
+            ("engine.transform", "xy", &json!(1e39))
+        );
+        assert_eq!(
+            stored.to_string(),
+            format!("Invalid value for `entities.move.entities[0]`: entity 6: {cause}")
+        );
+        assert!(
+            stored
+                .to_string()
+                .starts_with("Invalid value for `entities.move.entities[0]`: entity 6: Invalid value for `engine.transform.xy`: item 0: value "),
+            "{stored}"
+        );
+        assert!(
+            stored.to_string().contains("does not fit in an f32"),
+            "{stored}"
+        );
+        assert_eq!(
+            doc.to_json_pretty().unwrap(),
+            before.to_json_pretty().unwrap()
+        );
+        assert!(history.next_undo_id().is_none());
     }
 }

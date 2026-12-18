@@ -15,6 +15,43 @@ pub struct ExportIssue {
     pub got: String,
     pub message: String,
     pub hint: String,
+    /// The typed field refusal behind the issue, when a field's check refused a value for a
+    /// stable reason (`SceneSdkError::FieldInvalid`). Absent otherwise; it adds to the fields
+    /// above and changes none of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Box<ExportFieldRefusal>>,
+}
+
+/// A typed field refusal as an export issue carries it: the component, field and `axis` (the
+/// array item, when the field is a vector), the `detail` with its stable `code`
+/// (`out_of_range`, `f32_overflow`, `non_finite`, `quat_not_unit`) and parameters, the JSON
+/// refused as `got`, and the detail's repair `hint`. MCP's `debug_session` start carries the
+/// same object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ExportFieldRefusal {
+    pub component: String,
+    pub field: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axis: Option<u32>,
+    pub detail: serde_json::Value,
+    pub got: serde_json::Value,
+    pub hint: &'static str,
+}
+
+impl ExportFieldRefusal {
+    /// `refusal` as an export issue carries it.
+    #[must_use]
+    pub fn of(refusal: &engine_scene::registry::FieldRefusal) -> Self {
+        Self {
+            component: refusal.component.clone(),
+            field: refusal.field.clone(),
+            axis: refusal.index,
+            // A detail's parameters are finite numbers and flags, so it always serializes.
+            detail: serde_json::to_value(refusal.detail).unwrap_or(serde_json::Value::Null),
+            got: refusal.got.clone(),
+            hint: refusal.detail.hint(),
+        }
+    }
 }
 
 impl std::fmt::Display for ExportIssue {
@@ -44,7 +81,16 @@ impl ExportIssue {
             got: message.clone(),
             message,
             hint: hint.into(),
+            refusal: None,
         })
+    }
+
+    /// `self` with the typed field refusal `e` carries, if it is one; nothing else changes.
+    pub(super) fn refused_by(mut self: Box<Self>, e: &engine_scene::SceneSdkError) -> Box<Self> {
+        if let Some(refusal) = e.field_refusal() {
+            self.refusal = Some(Box::new(ExportFieldRefusal::of(refusal)));
+        }
+        self
     }
 
     pub fn unsupported_target(reason: &str) -> Box<Self> {

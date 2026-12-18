@@ -186,17 +186,12 @@ fn a_body_placed_beyond_the_solvers_range_is_found_with_its_hinge() {
     let mut doc = SceneDocument::new_template("Far", 16);
     add(&mut doc, body("pin", Some([0.0, 0.0])));
     add(&mut doc, body("far", Some([2_000_000.0, 0.0])));
-    // Beyond f32's range: the transform holds infinity.
-    let mut huge = body("huge", None);
-    huge["engine.transform"] = json!({"xy": [1e39, 0.0]});
-    add(&mut doc, huge);
     add(&mut doc, joint("j", "pin", "far"));
     let (issues, findings) = both(&doc);
     assert_eq!(
         issues,
         vec![
             "invalid or duplicate body far",
-            "invalid or duplicate body huge",
             "j: missing second joint endpoint",
         ]
     );
@@ -210,15 +205,24 @@ fn a_body_placed_beyond_the_solvers_range_is_found_with_its_hinge() {
                 "scene/entities/2/components/engine.transform/xy"
             ),
             (
-                "dynamics.out_of_range",
-                "scene/entities/3/components/engine.transform/xy"
-            ),
-            (
                 "dynamics.missing_endpoint",
-                "scene/entities/4/components/engine.joint_2d/settings/second"
+                "scene/entities/3/components/engine.joint_2d/settings/second"
             ),
         ]
     );
+    // Beyond f32's range the transform itself is refused (3D-1 #14, review 3-16.7): Play
+    // cannot load it, so the solver never sees it.
+    let mut huge = body("huge", None);
+    huge["engine.transform"] = json!({"xy": [1e39, 0.0]});
+    add(&mut doc, huge);
+    let error = doc
+        .instantiate(
+            &mut engine_core::World::new(),
+            &ComponentRegistry::with_engine_defaults(),
+            &PrefabRegistry::default(),
+        )
+        .unwrap_err();
+    assert_eq!(error.field_refusal().unwrap().detail.code(), "f32_overflow");
 }
 
 /// Past the solver's hinge limit, the hinges last in ID order are refused, before Play as in it;

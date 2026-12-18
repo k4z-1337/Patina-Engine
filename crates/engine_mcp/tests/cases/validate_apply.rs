@@ -43,7 +43,7 @@ fn cases() -> Vec<(&'static str, &'static str, u64, &'static str, Value, String)
             "12",
             12,
             "engine.collider2d",
-            json!({"offset": [1e39, 0.0]}),
+            json!({"offset": [1e30, 0.0]}),
             apply("engine.collider2d", no_size),
         ),
         (
