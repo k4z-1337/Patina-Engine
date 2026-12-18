@@ -25,6 +25,18 @@ fn gpu_required(
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// [`gpu_required`] for this process: `PATINA_EXPECT_GPU_BACKEND` presence,
+/// `ENGINE_GPU_TESTS` and `cfg(engine_gpu_tests)`. [`gpu_or_skip`] and the ungated checks that
+/// decide whether a capability is guaranteed both read it here, so they cannot disagree.
+#[cfg(not(target_family = "wasm"))]
+fn gpu_run_required() -> bool {
+    gpu_required(
+        std::env::var_os("PATINA_EXPECT_GPU_BACKEND").as_deref(),
+        std::env::var_os("ENGINE_GPU_TESTS").as_deref(),
+        cfg!(engine_gpu_tests),
+    )
+}
+
 /// Opens the headless `engine_gpu` device for every live check in this file, whether it
 /// runs without `cfg(engine_gpu_tests)` or only with it.
 ///
@@ -52,7 +64,7 @@ fn gpu_or_skip(
     let expect = std::env::var_os("PATINA_EXPECT_GPU_BACKEND");
     let gpu_tests = std::env::var_os("ENGINE_GPU_TESTS");
     let built = cfg!(engine_gpu_tests);
-    let required = gpu_required(expect.as_deref(), gpu_tests.as_deref(), built);
+    let required = gpu_run_required();
     let wanted = expect.as_deref().map_or_else(
         || "any backend (PATINA_EXPECT_GPU_BACKEND unset)".to_owned(),
         |raw| format!("PATINA_EXPECT_GPU_BACKEND={:?}", raw.to_string_lossy()),
@@ -5362,11 +5374,7 @@ fn repro_s47_bug1_compute_workgroup_and_binding_limits_capture_ring_open_encoder
     //    return structured `Err(GpuError)` instead of panicking inside `wgpu`! This test is not
     //    `cfg_attr`-ignored (desktop-build runs it on any adapter), so compute is only
     //    guaranteed when a GPU run is required as well.
-    let required = gpu_required(
-        std::env::var_os("PATINA_EXPECT_GPU_BACKEND").as_deref(),
-        std::env::var_os("ENGINE_GPU_TESTS").as_deref(),
-        cfg!(engine_gpu_tests),
-    );
+    let required = gpu_run_required();
     if capability_or_skip(
         "repro_s47_bug1 compute",
         "compute_shaders",
