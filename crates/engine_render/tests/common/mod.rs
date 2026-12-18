@@ -1,6 +1,19 @@
 //! Shared fail-closed GPU backend verification, pinned-driver `SHA-256` policy, and
-//! conformant-rasterizer two-frame 2D & Milestone `M4`/`M5` 3D golden assertions for
-//! `gpu_2d_cross_build_pin`, `gpu_3d_m2`, `gpu_3d_m3`, `gpu_3d_m4`, and `gpu_3d_m5`.
+//! conformant-rasterizer two-frame 2D & Milestone `M4`/`M5`/`M6` 3D golden assertions for
+//! `gpu_2d_cross_build_pin`, `gpu_3d_m2`, `gpu_3d_m3`, `gpu_3d_m4`, `gpu_3d_m5`, and `gpu_3d_m6`.
+//!
+//! Exact digests are pinned to one software rasterizer, `PINNED_REFERENCE`: any `llvmpipe`
+//! adapter whose strings carry the exact `PINNED_LLVM_TOKEN`. A pinned adapter always runs
+//! `STRICT`. Any other adapter prints the `SKIP` banner, or fails closed under
+//! `PATINA_REQUIRE_PINNED_SHA256=1`, which is meant for the Homebase local GPU mirror and is never
+//! set by hosted CI. Hosted CI (`ubuntu-24.04`, last recorded Mesa 25.2.8 / `LLVM 20.1.2`) is
+//! unpinned, so it never enforces the exact digests; it only reports them in the `SKIP` banner.
+//!
+//! To re-record after a driver change: run the `mesh3d` GPU step on Vulkan and `GL` with
+//! `PATINA_SIMULATE_UNPINNED_FOR_TEST=1`, copy each `*_sha256=` value from the `SKIP` banners,
+//! confirm repeated runs (and one with `LP_NUM_THREADS=1`) print identical digests, then change
+//! the constants and `PINNED_LLVM_TOKEN` together. Never re-record a 2D constant that the
+//! CPU-synthesised frames check (the `gpu_2d_cross_build_pin` CPU self-test).
 #![allow(dead_code)]
 
 use engine_assets::{AssetServer, ImageAsset};
@@ -11,64 +24,81 @@ use engine_render::{Camera2d, GpuContext, RenderSettings, Sprite, wgpu};
 use glam::{IVec2, UVec2, Vec2};
 
 /// Checked-in 64-hex `SHA-256` of Frame 1's `66×38` `Rgba8Unorm` `SceneTarget` (`10,032` bytes),
-/// `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
+/// `STRICT` on the pinned reference (`PINNED_REFERENCE`) across `Vulkan` (Lavapipe) and `GL`.
+/// Verified on Mesa 26.0.8 (`LLVM 21.1.8`) and unchanged on Mesa 26.2.4 (`LLVM 22.1.2`). It equals
+/// the CPU-synthesised analytic frame, so never re-record it from GPU output.
 pub const EXPECTED_2D_SCENE_SHA256: &str =
     "45f4d3b9ef7c85a11fdc58461f8f1d785f34fd65fdc0a7f7af8184400be504bb";
 
 /// Checked-in 64-hex `SHA-256` of Frame 1's `128×72` `2×` `Rgba8Unorm` composite output (`36,864` bytes),
-/// `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
+/// `STRICT` on the pinned reference (`PINNED_REFERENCE`) across `Vulkan` (Lavapipe) and `GL`.
+/// Verified on Mesa 26.0.8 (`LLVM 21.1.8`) and unchanged on Mesa 26.2.4 (`LLVM 22.1.2`). It equals
+/// the CPU-synthesised analytic frame, so never re-record it from GPU output.
 pub const EXPECTED_2D_OUTPUT_SHA256: &str =
     "d1a5b420af3ab98d2ca252cd8662d3724da306d90e44cc506f58da0d973d1c91";
 
 /// Checked-in 64-hex `SHA-256` of Frame 2's (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`)
-/// `130×74` `Rgba8Unorm` `SceneTarget` (`38,480` bytes), `STRICT` on Homebase Mesa `llvmpipe`
-/// (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
+/// `130×74` `Rgba8Unorm` `SceneTarget` (`38,480` bytes), `STRICT` on the pinned reference
+/// (`PINNED_REFERENCE`) across `Vulkan` (Lavapipe) and `GL`.
+/// Verified on Mesa 26.0.8 (`LLVM 21.1.8`) and unchanged on Mesa 26.2.4 (`LLVM 22.1.2`). It equals
+/// the CPU-synthesised analytic frame, so never re-record it from GPU output.
 pub const EXPECTED_2D_FRAC_D2_SCENE_SHA256: &str =
     "43dd6fc9f3cd4e141fbe3cbeab9124b5427b5212b348e6999af5db1e3aa24b85";
 
 /// Checked-in 64-hex `SHA-256` of Frame 2's (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`,
 /// `shift = (1, 2)`) `256×144` `Rgba8Unorm` composite output (`147,456` bytes), `STRICT` on
-/// Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` (Lavapipe) and `GL`.
+/// the pinned reference (`PINNED_REFERENCE`) across `Vulkan` (Lavapipe) and `GL`.
+/// Verified on Mesa 26.0.8 (`LLVM 21.1.8`) and unchanged on Mesa 26.2.4 (`LLVM 22.1.2`). It equals
+/// the CPU-synthesised analytic frame, so never re-record it from GPU output.
 pub const EXPECTED_2D_FRAC_D2_OUTPUT_SHA256: &str =
     "5db01419dd22726de236b01b22c79e87aaaebdaa13144d1dd2317566d0dd97c5";
 
 /// Checked-in 64-hex `SHA-256` of Frame 2's (`scene_density: 2`, fractional `Camera2d(32.25, 18.375)`,
 /// `sub_texel_frac = (0.5, 0.75)`) `192×108` `1.5×` sharp-bilinear `Rgba8Unorm` composite output
-/// (`82,944` bytes), `STRICT` on Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) across `Vulkan` and `GL`.
+/// (`82,944` bytes), `STRICT` on the pinned reference (`PINNED_REFERENCE`) across `Vulkan` and
+/// `GL`. Verified on Mesa 26.0.8 (`LLVM 21.1.8`); unchanged on Mesa 26.2.4 (`LLVM 22.1.2`).
 pub const EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256: &str =
     "e19466b74a28e780fba7c2b1be733db9cad409b4a176134ad5a2961c8deefe4f";
 
 /// Checked-in 64-hex `SHA-256` of Milestone `M4`'s deterministic `320×180` 2-cascade `3×3` PCF
-/// shadowed 3D courtyard output on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `Vulkan` (Lavapipe).
+/// shadowed 3D courtyard output on the pinned reference (`PINNED_REFERENCE`) `Vulkan` (Lavapipe).
+/// Re-recorded on Mesa 26.2.4 (`LLVM 22.1.2`); the Mesa 26.0.8 (`LLVM 21.1.8`) value was
+/// `80d272cde5426ecdcf0f9408155b0bea11f75fa0dd13cb0b9bed9c53a12f2ae1`.
 pub const EXPECTED_3D_M4_SHADOW_VULKAN_SHA256: &str =
-    "80d272cde5426ecdcf0f9408155b0bea11f75fa0dd13cb0b9bed9c53a12f2ae1";
+    "eaa449d50092e3679724e155aaf36dca2593e3d693e52dd82ab7d7c7b1b8ffd3";
 
 /// Checked-in 64-hex `SHA-256` of Milestone `M4`'s deterministic `320×180` 2-cascade `3×3` PCF
-/// shadowed 3D courtyard output on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `GL`.
+/// shadowed 3D courtyard output on the pinned reference (`PINNED_REFERENCE`) `GL`. Verified on
+/// Mesa 26.0.8 (`LLVM 21.1.8`); unchanged on Mesa 26.2.4 (`LLVM 22.1.2`).
 pub const EXPECTED_3D_M4_SHADOW_GL_SHA256: &str =
     "51502d048216f59a16a76eae5a8e73277ac298684c44395dedfdbab313409ed7";
 
 /// Checked-in 64-hex `SHA-256` of Milestone `M5`'s deterministic `320×180` local-light +
-/// MikkTSpace normal-map + emissive `PostBloom` 3D courtyard output on pinned Homebase Mesa
-/// `llvmpipe` (`LLVM 21.1.8`) `Vulkan` (Lavapipe).
+/// MikkTSpace normal-map + emissive `PostBloom` 3D courtyard output on the pinned reference
+/// (`PINNED_REFERENCE`) `Vulkan` (Lavapipe). Re-recorded on Mesa 26.2.4 (`LLVM 22.1.2`); the
+/// Mesa 26.0.8 (`LLVM 21.1.8`) value was
+/// `cc548b7fbe026d0eeda2ecab5cb40cc2122edb0ed50c2f3976a3964c8c2e69d1`.
 pub const EXPECTED_3D_M5_VULKAN_SHA256: &str =
-    "cc548b7fbe026d0eeda2ecab5cb40cc2122edb0ed50c2f3976a3964c8c2e69d1";
+    "f1a7878c186ba450e2397aa14f20950497057e9677efa8c0dc883cd903e6d57a";
 
 /// Checked-in 64-hex `SHA-256` of Milestone `M5`'s deterministic `320×180` local-light +
-/// MikkTSpace normal-map + emissive `PostBloom` 3D courtyard output on pinned Homebase Mesa
-/// `llvmpipe` (`LLVM 21.1.8`) `GL`.
+/// MikkTSpace normal-map + emissive `PostBloom` 3D courtyard output on the pinned reference
+/// (`PINNED_REFERENCE`) `GL`. Verified on Mesa 26.0.8 (`LLVM 21.1.8`); unchanged on Mesa 26.2.4
+/// (`LLVM 22.1.2`).
 pub const EXPECTED_3D_M5_GL_SHA256: &str =
     "a4615269343641639872ff72ebdf5eb86f88345020f7f5062190218a9bb1955e";
 
 /// Checked-in 64-hex `SHA-256` of Milestone `M6`'s deterministic `320×180` procedural sky-dome +
 /// analytical 3D exponential height-fog (`Environment::weather().fog_density`) courtyard output
-/// on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `Vulkan` (Lavapipe).
+/// on the pinned reference (`PINNED_REFERENCE`) `Vulkan` (Lavapipe). Verified on Mesa 26.0.8
+/// (`LLVM 21.1.8`); unchanged on Mesa 26.2.4 (`LLVM 22.1.2`).
 pub const EXPECTED_3D_M6_VULKAN_SHA256: &str =
     "3bc44f797350a5ed0dcd363f8f1b7bab327b13fbad76b0a81b16d544b0122395";
 
 /// Checked-in 64-hex `SHA-256` of Milestone `M6`'s deterministic `320×180` procedural sky-dome +
 /// analytical 3D exponential height-fog (`Environment::weather().fog_density`) courtyard output
-/// on pinned Homebase Mesa `llvmpipe` (`LLVM 21.1.8`) `GL`.
+/// on the pinned reference (`PINNED_REFERENCE`) `GL`. Verified on Mesa 26.0.8 (`LLVM 21.1.8`);
+/// unchanged on Mesa 26.2.4 (`LLVM 22.1.2`).
 pub const EXPECTED_3D_M6_GL_SHA256: &str =
     "0cd09549cb7d4a0534f75bcfa9f0b2a680aa49d8e1692645c9781f0a3aa02b90";
 
@@ -151,27 +181,41 @@ pub fn check_expected_backend(
     }
 }
 
-pub fn has_exact_llvm_21_1_8_token(s: &str) -> bool {
-    const TOKEN: &str = "LLVM 21.1.8";
-    s.match_indices(TOKEN).any(|(idx, _)| {
-        let before_ok = idx == 0
-            || !s[..idx]
+/// Exact `llvmpipe` LLVM token of the reference rasterizer the `EXPECTED_*_SHA256` goldens were
+/// recorded or re-verified on (Homebase Mesa 26.2.4, Vulkan Lavapipe and `GL`). The pin identity
+/// is this LLVM token only, not the Mesa release. Hosted `ubuntu-24.04` (last recorded Mesa
+/// 25.2.8 / `LLVM 20.1.2`) is unpinned and prints the `SKIP` banner.
+pub const PINNED_LLVM_TOKEN: &str = "LLVM 22.1.2";
+
+/// The reference named by the strict-mode error and every unpinned `SKIP` banner. It contains
+/// `PINNED_LLVM_TOKEN` (asserted in the `gpu_2d_cross_build_pin` CPU self-test).
+pub const PINNED_REFERENCE: &str = "Mesa llvmpipe (LLVM 22.1.2)";
+
+/// `true` when `s` contains a non-empty `token` that is not preceded by an ASCII alphanumeric or
+/// `_` and not followed by a digit or `.`, so `LLVM 22.1.20`, `LLVM 22.1.2.1` and `XLLVM 22.1.2`
+/// do not match `LLVM 22.1.2`. Indices are in-memory only and come from `match_indices`, so both
+/// slice ends are char boundaries within `s`.
+pub fn has_exact_version_token(s: &str, token: &str) -> bool {
+    !token.is_empty()
+        && s.match_indices(token).any(|(idx, matched)| {
+            let before_ok = !s[..idx]
                 .chars()
                 .next_back()
                 .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        let after_ok = !s[idx + TOKEN.len()..]
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_digit() || ch == '.');
-        before_ok && after_ok
-    })
+            let after_ok = !s[idx + matched.len()..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit() || ch == '.');
+            before_ok && after_ok
+        })
 }
 
-/// Returns `true` strictly on Homebase's pinned Mesa software rasterizer (`llvmpipe` +
-/// `LLVM 21.1.8`, covering both `Vulkan` Lavapipe and `GL` llvmpipe).
-pub fn is_pinned_llvmpipe_llvm_21_1_8(info: &wgpu::AdapterInfo) -> bool {
+/// Returns `true` only on the reference rasterizer: an `llvmpipe` adapter (Vulkan Lavapipe or
+/// `GL`) whose `name`/`driver`/`driver_info` carry the exact `PINNED_LLVM_TOKEN`.
+pub fn is_pinned_reference_llvmpipe(info: &wgpu::AdapterInfo) -> bool {
     let combined = format!("{} {} {}", info.name, info.driver, info.driver_info);
-    combined.to_ascii_lowercase().contains("llvmpipe") && has_exact_llvm_21_1_8_token(&combined)
+    combined.to_ascii_lowercase().contains("llvmpipe")
+        && has_exact_version_token(&combined, PINNED_LLVM_TOKEN)
 }
 
 pub fn parse_require_pinned_sha256(raw: Option<&str>) -> Result<bool, String> {
@@ -210,15 +254,25 @@ pub fn enforce_pinned_sha256_policy_with_sim(
 ) -> Result<bool, String> {
     let require_pinned = parse_require_pinned_sha256(raw_require)?;
     let simulated_unpinned = parse_simulate_unpinned_for_test(raw_simulate_unpinned)?;
-    let is_pinned = !simulated_unpinned && is_pinned_llvmpipe_llvm_21_1_8(info);
+    let is_pinned = !simulated_unpinned && is_pinned_reference_llvmpipe(info);
     if require_pinned && !is_pinned {
         return Err(format!(
             concat!(
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), ",
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned {}, ",
                 "got unpinned adapter (simulated_unpinned={}): ",
-                "backend={:?} name={:?} driver={:?} driver_info={:?}"
+                "backend={:?} name={:?} driver={:?} driver_info={:?}; ",
+                "fix: run on {}, unset PATINA_REQUIRE_PINNED_SHA256 to report digests ",
+                "in the SKIP banner, ",
+                "or re-record the EXPECTED_*_SHA256 goldens and PINNED_LLVM_TOKEN in ",
+                "crates/engine_render/tests/common/mod.rs"
             ),
-            simulated_unpinned, info.backend, info.name, info.driver, info.driver_info
+            PINNED_REFERENCE,
+            simulated_unpinned,
+            info.backend,
+            info.name,
+            info.driver,
+            info.driver_info,
+            PINNED_REFERENCE
         ));
     }
     Ok(is_pinned)
@@ -243,11 +297,14 @@ pub fn resolve_pinned_sha256_policy_from_env(info: &wgpu::AdapterInfo) -> bool {
 pub fn gpu_with_info() -> (GpuContext, wgpu::AdapterInfo) {
     let patina_env = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
     let wgpu_env = std::env::var("WGPU_BACKEND").ok();
-    if let Err(msg) = resolve_expected_backend(patina_env.as_deref(), wgpu_env.as_deref()) {
-        panic!("{msg}");
-    }
+    let (source, expected) = resolve_expected_backend(patina_env.as_deref(), wgpu_env.as_deref())
+        .unwrap_or_else(|msg| panic!("{msg}"));
     let gpu = pollster::block_on(GpuContext::new_headless(&RenderSettings::default()))
-        .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
+        .unwrap_or_else(|err| {
+            panic!(
+                "GPU test fail-closed: {source} requires a {expected:?} adapter, but no GPU adapter was found: {err}"
+            )
+        });
     let info = gpu.adapter.get_info();
     println!(
         "[gpu_backend] backend={:?} name={} driver={} driver_info={}",
@@ -287,8 +344,15 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x5be0cd19,
     ];
 
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity(data.len() + 72);
+    let bit_len = u64::try_from(data.len())
+        .ok()
+        .and_then(|len| len.checked_mul(8))
+        .expect("SHA-256 input length in bits must fit in u64 (FIPS 180-4 limit)");
+    let padded_capacity = data
+        .len()
+        .checked_add(72)
+        .expect("SHA-256 padded buffer capacity must fit in usize");
+    let mut padded = Vec::with_capacity(padded_capacity);
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -970,15 +1034,18 @@ pub fn sample_adapter_info(
     }
 }
 
-/// Formats the centralized informative `SKIP` banner printed on unpinned adapters/drivers
-/// (including GitHub Actions `ubuntu-24.04` software Mesa and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1`
-/// probes), using single-space separators (`concat!`) and reporting both `scene_sha256` and
-/// `output_sha256` alongside `digest_matches_pinned=<bool>`.
+/// Rewrites a caller's "pins verified" note to "invariants verified", so an unpinned `SKIP`
+/// banner never claims that exact pins were verified.
 fn sanitize_unpinned_invariants_note(note: &str) -> String {
     note.replace("pins verified", "invariants verified")
         .replace("pins +", "invariants +")
 }
 
+/// Formats the centralized informative `SKIP` banner printed on unpinned adapters/drivers
+/// (including GitHub Actions `ubuntu-24.04` software Mesa, last recorded Mesa 25.2.8 /
+/// `LLVM 20.1.2`, and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` probes), using single-space separators
+/// (`concat!`) and reporting both `scene_sha256` and `output_sha256` alongside
+/// `digest_matches_pinned=<bool>` and the pinned reference (`PINNED_REFERENCE`).
 pub fn format_unpinned_2d_sha256_skip_banner_expected(
     suite_tag: &str,
     info: &wgpu::AdapterInfo,
@@ -995,7 +1062,7 @@ pub fn format_unpinned_2d_sha256_skip_banner_expected(
             "backend={:?} mesh3d={} name={:?} driver={:?} driver_info={:?} ",
             "scene_sha256={} output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference {})"
         ),
         suite_tag,
         info.backend,
@@ -1007,6 +1074,7 @@ pub fn format_unpinned_2d_sha256_skip_banner_expected(
         out_sha,
         digest_matches_pinned,
         clean_note,
+        PINNED_REFERENCE,
     )
 }
 
@@ -1048,7 +1116,7 @@ pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
             "backend={:?} mesh3d={} name={:?} driver={:?} driver_info={:?} ",
             "scene_sha256={} output_sha256={} filt_output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference {})"
         ),
         suite_tag,
         info.backend,
@@ -1061,6 +1129,7 @@ pub fn format_unpinned_2d_frac_d2_sha256_skip_banner(
         filt_out_sha,
         digest_matches_pinned,
         clean_note,
+        PINNED_REFERENCE,
     )
 }
 
@@ -1083,7 +1152,7 @@ pub fn format_unpinned_3d_m4_shadow_sha256_skip_banner(
             "backend={:?} mesh3d=true name={:?} driver={:?} driver_info={:?} ",
             "shadow_3d_output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference {})"
         ),
         suite_tag,
         info.backend,
@@ -1093,6 +1162,7 @@ pub fn format_unpinned_3d_m4_shadow_sha256_skip_banner(
         shadow_out_sha,
         digest_matches_pinned,
         clean_note,
+        PINNED_REFERENCE,
     )
 }
 
@@ -1116,7 +1186,7 @@ pub fn format_unpinned_3d_m5_sha256_skip_banner(
             "backend={:?} mesh3d=true name={:?} driver={:?} driver_info={:?} ",
             "m5_3d_output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference {})"
         ),
         suite_tag,
         info.backend,
@@ -1126,6 +1196,7 @@ pub fn format_unpinned_3d_m5_sha256_skip_banner(
         m5_out_sha,
         digest_matches_pinned,
         clean_note,
+        PINNED_REFERENCE,
     )
 }
 
@@ -1149,7 +1220,7 @@ pub fn format_unpinned_3d_m6_sha256_skip_banner(
             "backend={:?} mesh3d=true name={:?} driver={:?} driver_info={:?} ",
             "m6_3d_output_sha256={} ",
             "digest_matches_pinned={} ",
-            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference Mesa llvmpipe LLVM 21.1.8)"
+            "({}; exact SHA-256 pins not enforced on unpinned adapter, reference {})"
         ),
         suite_tag,
         info.backend,
@@ -1159,5 +1230,6 @@ pub fn format_unpinned_3d_m6_sha256_skip_banner(
         m6_out_sha,
         digest_matches_pinned,
         clean_note,
+        PINNED_REFERENCE,
     )
 }
