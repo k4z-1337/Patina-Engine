@@ -1,14 +1,16 @@
 # Patina 2D handoff
 
-**Branch** `main`. Preview 1 is published at `fa0551e`. Animation states, sprite and tile material surfaces, panic replay, frame budgets, the Navigation Town bot and the empty-project workflow landed after this preview. Use main for these features.
+**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner and next work
 
-The [release workflow](../tools/distribution/README.md#prepare-a-release) in this revision publishes automatically on a tag push after it verifies the draft, target SHA and six files. The [original Preview 2 run](../STATUS.md#preview-2) at `60b2e824` verified the three packages and failed before attaching them. Use the matching run’s archive hashes when checking a public release. Physical Windows play on the RTX 5080 and Safari testing remain open.
+**Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
-Follow the [2D acceptance and build order](build-plan.md). The private network test on `c340375` passed all 36 resumes. Replay verification covers the retained tail only. See [Status](../STATUS.md) for local results and known differences. Keep the four held changes separate and 3D paused.
+**2D acceptance remains open.** Start with the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate and 3D paused.
+
+The new network soak has not started. Peter reviews the checked-in plan before Matthew approves a run on a specific green main commit. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10684,17 +10686,17 @@ The browser check now reads the screenshot at its original resolution and uses t
 
 410. **Preview 2 candidate, 17 December 2026.** All four hosted workflows passed on `0d38380a` before the packaging changes. The three native test runs and all three desktop download checks passed. Browser verification passed on WebGPU and WebGL2, including the crossing and the first encounter in each recipe. See [Status](../STATUS.md) for the runs, the known top-down drawing differences and the limits of the device checks.
 
-The [candidate notes](../CHANGELOG.md#010-preview2---candidate) keep Cargo at `0.1.0` and leave Unreleased empty. The [packaging workflow](../tools/distribution/README.md) gives main and blank manual runs a numbered development version. A manual version takes precedence over a tag reference. Only a tag push takes its version from the reference. Development builds cannot become drafts.
+The [release notes](../CHANGELOG.md#010-preview2---2026-12-18) keep Cargo at `0.1.0` and leave Unreleased empty. The [packaging workflow](../tools/distribution/README.md) gives main and blank manual runs a numbered development version. A manual version takes precedence over a tag reference. Only a tag push takes its version from the reference. Development builds cannot become drafts.
 
 All six version selections passed locally. Tests with sample files checked three archive and checksum pairs and rejected missing, extra, renamed and damaged files. The Linux candidate passed extraction, starter replay, Studio rendering, both template exports and a fresh web build from the installed SDK. The [explicit candidate run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50139856666) then passed on all three platforms at `60b2e824`. The manual run skipped the draft job.
 
-411. **Preview 2 draft blocked, 17 December 2026.** Matthew approved the prerelease. The original annotated tag `v0.1.0-preview.2` (object `567823ad`) pointed to `60b2e824`. The [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) passed version selection, all three desktop bundle checks and the separate check of all six files. The [original archive hashes](../STATUS.md#preview-2) apply only to that run. The earlier manual run produced different archives.
+411. **Preview 2 draft blocked, 17 December 2026.** Matthew approved the prerelease. The original annotated tag `v0.1.0-preview.2` (object `567823ad`) pointed to `60b2e824`. The [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) passed version selection, all three desktop bundle checks and the separate check of all six files. Its [archive hashes](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154675988093) apply only to that failed attempt. The earlier manual run produced different archives.
 
 The [draft job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1) downloaded the artifacts successfully. Matthew’s signed-in log shows `v0.1.0-preview.2 draft disappeared or was replaced` in step 5. The first metadata check in `release_guard.py` failed after the draft write and before the upload. The owner confirmed the draft had no bundle assets. The earlier RTX 5080 measurements covered `d951922` offscreen. Physical Windows/RTX 5080 and Safari testing of this tag remains open.
 
 412. **Draft verification after creation.** The failed check means the listing either omitted the tag or returned a different draft ID. A delayed listing is the leading explanation, consistent with [GitHub CLI issue 6599](https://github.com/cli/cli/issues/6599). The response itself is unavailable. The [guard](../tools/distribution/README.md#prepare-a-release) now allows up to five verification attempts before upload and five after it. It verifies the tag against the checkout again before upload and still rejects a conflicting ID or unexpected metadata.
 
-All 42 distribution tests passed on Python 3.12, 3.13 and 3.14. A separate offline command-line test delayed the release listing and then one checksum file. The original guard failed before upload. The revised guard wrote the draft once, uploaded once and verified all six files. These checks used a simulated service. The changed guard has yet to run on GitHub.
+All 42 distribution tests passed on Python 3.12, 3.13 and 3.14. A separate offline command-line test delayed the release listing and then one checksum file. The original guard failed before upload. The revised guard wrote the draft once, uploaded once and verified all six files. These checks used a simulated service.
 
 413. **Updating an existing draft.** The [second attempt](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154684137394#step:5:1) failed at line 102 of `release_guard.py` on `60b2e824`. The PATCH payload omitted `tag_name`. [GitHub CLI maintainers confirmed](https://github.com/cli/cli/pull/5422#issuecomment-1095153700) that this can remove the draft’s tag association. A simulated update reproduced the tag mismatch on both `60b2e824` and `12f263c2` with the draft flag and ID unchanged. Changing just the flag or just the ID produced the same exception. The original response was never logged, so the historical field cannot be confirmed.
 
@@ -10702,7 +10704,9 @@ PATCH now includes the verified tag, following [GitHub CLI’s implementation](h
 
 414. **Automatic publication after verification.** A matching tag push can publish the exact draft ID after checking the tag against the checkout, the full `target_commitish`, metadata and all six uploaded names, sizes and SHA-256 values. The guard can update a tagged draft or recover the empty Preview 2 draft if the old PATCH cleared its pending tag. It rejects an existing published release, an ambiguous match, an unexpected file or a changed commit. A failed publish response is terminal. Check the public by-tag result before deciding how to proceed.
 
-Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked drafts. The public result for Preview 2 should have `draft=false`, `prerelease=true`, the verified commit, exactly six uploaded files and two separate GitHub source archive links. Main and manual builds exercise the packaging checks only.
+Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked drafts. Main and manual builds exercise the packaging checks only.
+
+415. **Preview 2 published, 18 December 2026.** All four main workflows passed at `f6a57271`. Annotated tag `a81eaf9d` resolves to that commit. All six jobs in the [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) passed. The [publish job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811426618) released the verified draft automatically at 01:04 UTC. The public API confirmed the target commit, `draft=false`, `prerelease=true`, all three archive and checksum pairs and separate ZIP and tarball source links. See [Status](../STATUS.md#preview-2) for the published digests and remaining device checks.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

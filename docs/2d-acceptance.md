@@ -1,22 +1,25 @@
 # 2D acceptance and 3D readiness
 
-**17 December 2026 · [main `cca6221e`][main] · 2D remains open. Keep 3D parked.**
-The playable diamond map and the automated authoring loop pass. Human review,
-device testing, network evidence and a public Preview 2 download remain open.
-Peter confirms [2D completion](build-plan.md#what-closes-the-2d-gate) and
-separately directs any 3D start.
+**18 December 2026 · [Preview 2 source `f6a57271`][main] · 2D acceptance is open.**
+
+[Preview 2][release] is public. The playable diamond map and automated authoring
+loop pass. Game coverage, visual review, frame-time measurements, physical
+devices and network testing still need work. Matthew makes the final
+[2D acceptance decision](build-plan.md#what-closes-the-2d-gate).
+Keep 3D parked pending separate direction.
 
 ## Checks on the same commit
 
-All four automatic runs passed on their first attempt. Of 40 jobs, 39
-passed and the tag-only draft job skipped as expected.
+All four main workflows passed on their first attempt at `f6a57271`.
+Of 40 jobs, 39 passed and the tag-only publish job skipped as expected.
+The [separate tag run][tag] passed all six jobs on the same commit.
 
 | Check | Result | Evidence |
 | --- | --- | --- |
 | [CI][ci] | 7/7 | Linux, [Windows][windows] and macOS tests, Mesa GL and Vulkan, WASI, web sizes and licenses |
 | [Browser 2D][browser] | 22/22 | Chromium selected WebGPU and fallback WebGL2, including the [authored game][walk] |
 | [Frame budgets][budgets] | 5/5 | [Firefly Crossing][timing], Dynamics Depot, Echo Quarry, Navigation Town and Town Day |
-| [Patina download][download] | 5/5 required | Each runner verified and extracted its `0.1.0-dev.366` archive, replayed the starter and exported a web game. Linux also rendered. [Six files verified][hashes] across Windows x64, Linux x64 and macOS arm64. |
+| [Patina download][download] | 5/5 required | Each runner verified and extracted its `0.1.0-dev.367` archive, replayed the starter and exported a web game. Linux also rendered. [Six files verified][hashes] across Windows x64, Linux x64 and macOS arm64. |
 
 ## Play, author and repair
 
@@ -30,8 +33,8 @@ passed and the tag-only draft job skipped as expected.
   [Studio walk](../crates/engine_editor/tests/diamond_crossing.rs) at
   `9020e242` on Mesa Vulkan and GL, Pip passed behind Wren at tick 17,
   in front of Bram at tick 28 and stopped at the stones by tick 60.
-  The [Linux export][export] on `cca6221e` held the same logical position
-  `(104, -104)` at tick 180. [WebGPU and WebGL2][walk] check the walk,
+  The [Linux export][export] on `f6a57271` held the same logical position
+  `(104, -104)` at tick 180. [WebGPU][walk] and [WebGL2][fallback] check the walk,
   camera, painted and imported tiles, lighting, particles and hitboxes.
   [Repeat the walk](../tools/export_verify/README.md#walk-a-diamond-map)
   or inspect the [Linux frame](screenshots/firefly-crossing.png).
@@ -51,15 +54,21 @@ passed and the tag-only draft job skipped as expected.
   closes, reopens, reaches endings and restarts. Blocking Mira's path in
   Lantern Workshop caused a divergence at step 4. The [repair check](../tools/authoring_verify/play.py)
   identifies the transaction, bisects the runs and restores all four images
-  byte for byte. [Export CI][encounters] checks the opening encounters.
-- [ ] **Finish the game review.** The [recipe catalogue](../tools/distribution/recipes)
-  still needs platformer and top-down combat coverage. Firefly Crossing
-  proves traversal. A finished isometric RPG and a person's assessment of
-  the games through their endings remain open. Record the build and feedback.
+  byte for byte. The [WebGPU][encounters] and [WebGL2][encountersgl] checks
+  cover the opening encounters.
+- [ ] **Complete the game examples.** Add platformer and top-down combat
+  games to the [recipe catalogue](../tools/distribution/recipes). Prove
+  creation from an empty folder, Play, save and reopen, ending and restart.
+  Firefly Crossing proves traversal. A complete isometric RPG still needs
+  an automated playthrough to its ending.
+- [ ] **Human game review.** Matthew plays the games through their endings
+  and records each build, where play stalled and what needs to change.
 
 ## Art, performance and devices
 
-- [x] **Measured proof.** The [art brief](sprite-import.md#check-a-sprite-against-an-art-brief)
+Art review and performance coverage are partial.
+
+- [x] **Software measurements.** The [art brief](sprite-import.md#check-a-sprite-against-an-art-brief)
   connects provenance, palette, pivot and contact sheet to in-game pixels.
   Across 15 [software runs](frame-budgets.md#firefly-crossing) at `7dd5a2c1`
   and 960 × 540, peak CPU time was 5.101 ms. The slowest completed WebGPU
@@ -84,20 +93,18 @@ passed and the tag-only draft job skipped as expected.
 
 ## Release and handoff
 
-- [ ] **Network.** No soak has started or run on `cca6221e`. After all
-  four checks pass on pushed main, a new run still requires fresh approval
-  for that exact commit and [plan](netem-soak.md).
+- [ ] **Network.** The new [network soak](netem-soak.md) has not started.
+  Peter reviews the checked-in plan. Execution requires Matthew’s fresh
+  approval for the exact plan and green main commit.
   The [earlier private run](../STATUS.md#earlier-2d-checks) on `c3403757`
   passed all 36 reconnects on one host. Replay covered only 2,013 retained ticks.
   Separate machines and real internet conditions remain unverified.
-- [ ] **Preview 2 is unpublished.** [Preview 1 is the only public release][releases].
-  The [candidate][candidate] and [`v0.1.0-preview.2` tag build][tag] at
-  `60b2e824` each verified three archive and checksum pairs. Both attempts
-  to prepare the draft stopped before upload. Use the
-  [tag build hashes](../STATUS.md#preview-2) only for that run.
-  The [guard fix][main] is merged and tested offline. The tag still contains
-  the old guard. Automatic publication at [`1e8df971`][held] remains unmerged
-  and on hold for Matthew's direct decision. A public download check is outstanding.
+- [x] **Preview 2 published.** All six [tag jobs][tag] passed. The [publish
+  job][publish] released [`v0.1.0-preview.2`][release] automatically on
+  18 December 2026 at 01:04 UTC. The prerelease has three desktop archives
+  and their three `.sha256` files. The [published hashes](../STATUS.md#preview-2)
+  match the [tag checksum job][taghashes]. GitHub lists the source ZIP
+  and tarball separately.
 - [x] **Four changes excluded.** Session selection `189e40aa`, selection
   follow-up `2f2460ea`, tool list headroom `ae004313` and Studio change
   feed `37d35b50` remain outside both main and the tag.
@@ -110,21 +117,23 @@ Studio and compared in Play and both exports for image quality and frame cost.
 See the [conditional sequence](build-plan.md#conditional-3d-sequence),
 [README](../README.md) and [current handoff](HANDOFF.md#current-owner-and-next-work).
 
-[main]: https://github.com/k4z-1337/Patina-Engine/commit/cca6221e3e61e1b322fd2c3e443167c9415865b0
-[ci]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485475
-[windows]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485475/job/154720408592
-[vk]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485475/job/154720408700#step:12:1
-[gl]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485475/job/154720408346#step:10:1
-[replay]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485475/job/154720408700#step:14:1
-[browser]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485466
-[export]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485466/job/154720410696#step:11:1
-[walk]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485466/job/154720410696#step:27:1
-[encounters]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485466/job/154720410696#step:33:1
-[budgets]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485699
-[timing]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485699/job/154720409388
-[download]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485900
-[hashes]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50171485900/job/154738267319
-[candidate]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50139856666
-[tag]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914
-[held]: https://github.com/k4z-1337/Patina-Engine/commit/1e8df971b606fa6c281110280e607df175eee6c1
-[releases]: https://github.com/k4z-1337/Patina-Engine/releases
+[main]: https://github.com/k4z-1337/Patina-Engine/commit/f6a57271fdbf84b42ba5e879fc82046962e70461
+[ci]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141928
+[windows]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141928/job/154764402440
+[vk]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141928/job/154764402480#step:12:1
+[gl]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141928/job/154764402404#step:10:1
+[replay]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141928/job/154764402480#step:14:1
+[browser]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141820
+[export]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141820/job/154764403044#step:11:1
+[walk]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141820/job/154764403044#step:27:1
+[fallback]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141820/job/154764403044#step:28:1
+[encounters]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141820/job/154764403044#step:33:1
+[encountersgl]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141820/job/154764403044#step:34:1
+[budgets]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141648
+[timing]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141648/job/154764401749
+[download]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141781
+[hashes]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50184141781/job/154780333774
+[tag]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495
+[taghashes]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811319869
+[publish]: https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811426618
+[release]: https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2
