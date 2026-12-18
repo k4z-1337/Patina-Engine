@@ -163,7 +163,7 @@ MESA_EGL = Path("/usr/share/glvnd/egl_vendor.d/50_mesa.json")
 MESA_PACKAGES = ("mesa-vulkan-drivers", "libgl1-mesa-dri", "libegl-mesa0")
 STRIP_PREFIXES = (
     "PATINA_", "WGPU_", "VK_", "EGL_", "LIBGL_", "MESA_", "LP_", "GALLIUM_",
-    "__EGL_", "__GLX_", "RUST_TEST_",
+    "__EGL_", "__GLX_", "RUST_TEST_", "CARGO_PROFILE_",
 )
 STRIP_KEYS = {
     "ENGINE_GPU_TESTS", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
@@ -172,6 +172,8 @@ STRIP_KEYS = {
     "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_RUSTDOCFLAGS", "CARGO_BUILD_RUSTC",
     "CARGO_BUILD_RUSTDOC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     "CARGO_BUILD_TARGET", "PYTHONOPTIMIZE",
+    # These optional proof writers are outside the hosted test receipt.
+    "M2_PROOF_PNG", "M3_PROOF_PNG", "M4_PROOF_PNG", "M5_PROOF_PNG", "M6_PROOF_PNG",
 }
 
 
@@ -452,16 +454,20 @@ _MARKERS = {
     "llvmpipe": "^" + _BACKEND + r" on (\w+)",
     "strip": r'offscreen strip on "(\w+)"',
     "studio": r"Patina Studio GPU backend: (\w+)",
-    "layers": r"\[(?:stencil|render_formats)_proof\] ok: backend=(\w+)",
+    "stencil": r"\[stencil_proof\] ok: backend=(\w+)",
+    "render_formats": r"\[render_formats_proof\] ok: backend=(\w+)",
     "layers_3d": r"\[gpu_3d_proof\][^\n]*?\bbackend=(\w+)",
     "gpu_adapter": r"engine_gpu adapter: [^\n]+? \((\w+), (\w+)\)",
     "bench": r"^(\w+) engine_render \(scale .+\): \d+ sprites, \d+ draws",
     "modern": r"modern text on (\w+):",
-    "raster": r"\bgpu_(?:ui|chunk|palette_cycle|text) on (\w+)",
+    "ui": r"\bgpu_ui on (\w+)",
+    "chunk": r"\bgpu_chunk on (\w+)",
+    "palette_cycle": r"\bgpu_palette_cycle on (\w+)",
+    "text": r"\bgpu_text on (\w+)",
 }
 _PROBES = {key: re.compile(pattern, re.MULTILINE) for key, pattern in _MARKERS.items()}
 _REQUIRED = {
-    "suites": ("gpu_backend", "adapter"),
+    "suites": ("gpu_backend", "adapter", "ui", "chunk", "palette_cycle", "text"),
     "phase_timing": ("gpu_backend",),
     "mesh3d": ("gpu_backend",),
     "area_streaming": ("adapter",),
@@ -470,7 +476,7 @@ _REQUIRED = {
     "diamond": ("viewport", "adapter"),
     "game_frame": ("llvmpipe",),
     "journey_observation": ("strip",),
-    "gpu_layers": ("layers", "layers_3d"),
+    "gpu_layers": ("gpu_adapter", "stencil", "render_formats", "layers_3d"),
     "render_bench": ("bench",),
     "modern_text": ("modern",),
     "atspi_run": ("adapter",),
@@ -500,7 +506,7 @@ def _gpu(log, leg, step, passed, errors):
                 errors.append(f"Expected {expected}, observed {line[:200]}")
             if key == "llvmpipe" and hit[2] != "llvmpipe":
                 errors.append(f"Expected llvmpipe, observed {line[:200]}")
-            if key == "adapter" and hit[2] != "Cpu":
+            if key in ("adapter", "gpu_adapter") and hit[2] != "Cpu":
                 errors.append(f"Expected a software adapter, observed {line[:200]}")
             if key == "gpu_backend" and step == "suites" and not re.search(
                     r"\bname=.*\bllvmpipe\b.* driver=", line):

@@ -227,6 +227,9 @@ class EnvironmentTests(unittest.TestCase):
             LIBGL_ALWAYS_SOFTWARE MESA_GL_VERSION_OVERRIDE LP_NUM_THREADS GALLIUM_DRIVER
             DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS ENGINE_GPU_TESTS RUST_LOG PYTHONOPTIMIZE
             RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER
+            CARGO_PROFILE_TEST_OVERFLOW_CHECKS CARGO_PROFILE_DEV_DEBUG_ASSERTIONS
+            CARGO_PROFILE_RELEASE_OPT_LEVEL CARGO_PROFILE_WASM_RELEASE_LTO
+            M2_PROOF_PNG M3_PROOF_PNG M4_PROOF_PNG M5_PROOF_PNG M6_PROOF_PNG
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS CARGO_TARGET_WASM32_WASIP1_RUNNER
             CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS""".split()
         inherited = dict.fromkeys(bad, "unexpected")
@@ -234,7 +237,7 @@ class EnvironmentTests(unittest.TestCase):
         before = inherited.copy()
         env = gate.base_environment(inherited)
         self.assertEqual(inherited, before)
-        self.assertFalse(set(bad).intersection(env))
+        self.assertEqual(set(bad).intersection(env), set())
         self.assertEqual(env["RUSTUP_TOOLCHAIN"], "1.100.1")
         self.assertEqual(env["CARGO_TERM_COLOR"], "never")
         self.assertEqual(env["PATH"], "/home/test/.cargo/bin:/bin:/usr/bin")
@@ -368,6 +371,8 @@ ONE = {"required": [NAME], "ignored": []}
 OK = f"{HEADER}\nrunning 1 test\ntest camera_view ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
 CPU = "engine_render adapter: llvmpipe (LLVM 22.1.2, 256 bits) (Vulkan, Cpu)"
 BACKEND = "[gpu_backend] backend=Vulkan name=llvmpipe (LLVM 22.1.2, 256 bits) driver=llvmpipe"
+SUITE_MARKERS = [CPU, BACKEND, "gpu_ui on Vulkan", "gpu_text on Vulkan",
+                 "gpu_chunk on Vulkan: llvmpipe", "gpu_palette_cycle on Vulkan: llvmpipe"]
 
 
 class Harness(unittest.TestCase):
@@ -452,7 +457,7 @@ class Backends(unittest.TestCase):
 
     def test_gpu_steps_need_each_class_of_evidence(self):
         cases = {
-            "suites": [CPU, BACKEND],
+            "suites": SUITE_MARKERS,
             "phase_timing": [BACKEND],
             "mesh3d": [BACKEND],
             "area_streaming": [CPU],
@@ -463,7 +468,8 @@ class Backends(unittest.TestCase):
             "journey_observation": ['offscreen strip on "vulkan" "llvmpipe"'],
             "modern_text": ["modern text on Vulkan: intersection 72"],
             "render_bench": ["Vulkan engine_render (scale 1, bounded): 256 sprites, 10 draws"],
-            "gpu_layers": ["[stencil_proof] ok: backend=Vulkan", "[gpu_3d_proof] backend=Vulkan"],
+            "gpu_layers": [CPU.replace("engine_render", "engine_gpu"), "[stencil_proof] ok: backend=Vulkan",
+                           "[render_formats_proof] ok: backend=Vulkan", "[gpu_3d_proof] backend=Vulkan"],
         }
         for step, lines in cases.items():
             for leg in ("gl", "vulkan"):
@@ -474,7 +480,8 @@ class Backends(unittest.TestCase):
                     self.assertFalse(errors, errors)
                     self.assertTrue(row["backend_evidence"])
                     for line in obs:
-                        self.assertTrue(evidence(leg, step, log.replace(line, ""), ONE)[1])
+                        with self.subTest(missing=line):
+                            self.assertTrue(evidence(leg, step, log.replace(line, ""), ONE)[1])
                     other = "Gl" if leg == "vulkan" else "Vulkan"
                     self.assertTrue(evidence(leg, step, log + "viewport: " + other + " llvmpipe", ONE)[1])
 
@@ -488,8 +495,10 @@ class Backends(unittest.TestCase):
                 self.assertTrue(errors)
 
     def test_cpu_llvmpipe_and_mixed_adapters(self):
-        good = OK + CPU + "\n" + BACKEND
+        good = OK + "\n".join(SUITE_MARKERS)
+        self.assertFalse(evidence("vulkan", "suites", good, ONE)[1])
         for bad in [good.replace("Cpu", "Other"), good.replace("llvmpipe", "unknown"),
+                    good + "\nengine_gpu adapter: dedicated (Vulkan, DiscreteGpu)",
                     good + "\n" + BACKEND.replace("Vulkan", "Gl"),
                     good + '\n{"backend": "gl"}',
                     good + "\n[gpu_3d_m3] STRICT SHA-256 verified on pinned driver: backend=Gl",
