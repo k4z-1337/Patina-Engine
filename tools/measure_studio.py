@@ -13,7 +13,7 @@ Run the 1280x800 Studio workspace in the dark theme from the repository root:
     --cold 5 --warm 10 --active 5 --reps 5
 
 When the layout changes, run with --layout-only and a fresh output path.
-Use --step move:525,280 --step click:525,280 to inspect the brush and tile,
+Use --step move:311,266 --step click:311,266 to inspect the brush and tile,
 or --step key:F5 --step key:Escape to inspect the Play and Edit screens.
 Use --print-geometry to get the coordinate template. Supply overrides as a
 JSON object via --geometry. Points use [x,y], rectangles [x,y,width,height],
@@ -26,6 +26,8 @@ percentiles over completed runs only. A failed or interrupted run is not a
 score. Use --summarize to read an existing successful timing report offline.
 Older Files/Tiles times cover a different action from the current Files/Objects
 tabs. Compare like-for-like interactions and review the saved layout images.
+The first brush hover starts at the initial pointer. Repeat hovers start at
+Undo. Both are included in brush_hover_ms and also summarized separately.
 """
 import argparse
 import contextlib
@@ -54,8 +56,10 @@ GEOMETRY = {
     "play_button": [918, 48, 82, 31],
     "play_pixel": [924, 52],
     "selected_map": [14, 182, 238, 34],
-    "brush": [525, 280],
-    "tile_pixel": [527, 277],
+    # Ground (-10,-6), translated with the meadow by (-214,-14) from the
+    # baseline brush [525,280] and sample [527,288]. Both use 100% zoom.
+    "brush": [311, 266],
+    "tile_pixel": [313, 274],
     "dirty_pixel": [17, 782],
     "undo": [166, 63],
     "objects_tab": [123, 291],
@@ -448,7 +452,9 @@ def pan(p, child, g, seconds):
 
 def exercise(p, child, work, args, run, proof):
     g = args.geometry
-    run.update(latency_ms={}, latency_damage_counts={}, windows={})
+    run.update(latency_ms={}, latency_damage_counts={}, windows={},
+               latency_full_damage_counts={}, latency_partial_damage_counts={},
+               paint_observed_ms={"dirt_tile": [], "dirty_marker": []})
 
     def capture(label):
         if proof:
@@ -467,7 +473,7 @@ def exercise(p, child, work, args, run, proof):
         p.drain()
         if ready():
             raise RuntimeError(f"Already in target state before {label}")
-        count = 0
+        full_count = partial_count = 0
         start = CLOCK()
         action()
         while CLOCK() - start < args.input_timeout * 1e9:
@@ -483,19 +489,30 @@ def exercise(p, child, work, args, run, proof):
                 full, partial = p.drain()
                 if not full and not partial:
                     raise RuntimeError(f"No XDamage for the visible transition {label}")
-            count += len(full) + partial
+            full_count += len(full)
+            partial_count += partial
             if ready():
                 run["latency_ms"].setdefault(label, []).append(elapsed(start))
-                run["latency_damage_counts"].setdefault(label, []).append(count)
-                return
+                run["latency_damage_counts"].setdefault(label, []).append(full_count + partial_count)
+                run["latency_full_damage_counts"].setdefault(label, []).append(full_count)
+                run["latency_partial_damage_counts"].setdefault(label, []).append(partial_count)
+                return start
         raise TimeoutError(f"No expected pixels after {label}")
 
     def pixel(name):
         return p.pixels(*g[name], 1, 1)[:3]
 
-    def painted():
+    def painted(first=None):
         b, green, r = pixel("tile_pixel")
-        return r-green >= 26 and green-b >= 45 and pixel("dirty_pixel")[2] > 200
+        dirt = r-green >= 26 and green-b >= 45
+        if first is not None and dirt:
+            first.setdefault("dirt_tile", CLOCK())
+        # Read the marker independently even if dirt has yet to appear. The
+        # timed action still requires both thresholds in the same check.
+        dirty = pixel("dirty_pixel")[2] > 200
+        if first is not None and dirty:
+            first.setdefault("dirty_marker", CLOCK())
+        return dirt and dirty
 
     def grass():
         b, green, r = pixel("tile_pixel")
@@ -534,7 +551,12 @@ def exercise(p, child, work, args, run, proof):
     for i in range(args.reps):
         measure("brush_hover", lambda: p.move(*g["brush"]), hover)
         time.sleep(0.04)
-        measure("paint_tile", p.click, painted)
+        first = {}
+        start = measure("paint_tile", p.click, lambda: painted(first))
+        for key, values in run["paint_observed_ms"].items():
+            # A threshold already met by the pre-click hover has no latency.
+            seen = first[key]
+            values.append(round((seen-start) / 1e6, 3) if seen >= start else None)
         time.sleep(0.05)
         settle("undo")
         if not painted():
@@ -615,6 +637,14 @@ def analyze(runs):
         return out
     for field in active[0]["latency_ms"]:
         out[field + "_ms"] = summary(v for r in active for v in r["latency_ms"][field])
+    hovers = [r["latency_ms"]["brush_hover"] for r in active if r["latency_ms"].get("brush_hover")]
+    if hovers:
+        out["brush_hover_first_ms"] = summary(row[0] for row in hovers)
+        out["brush_hover_repeat_ms"] = summary(v for row in hovers for v in row[1:])
+    for key in ("dirt_tile", "dirty_marker"):
+        samples = [v for r in active for v in r.get("paint_observed_ms", {}).get(key, [])]
+        if samples:
+            out[f"paint_{key}_observed_ms"] = summary(v for v in samples if v is not None)
     for name in active[0]["windows"]:
         rows = [r["windows"][name] for r in active]
         for key in ("damage_intervals_ms", "edge_intervals_ms"):
@@ -729,6 +759,11 @@ def measure(args):
             "Settled layout also requires the selected map row.",
             "Input timing includes local XTest injection and XGetImage after XDamage. Click targets "
             "are positioned first. Paint and Undo require both a tile and a dirty-state transition.",
+            "Latency damage counts include full and partial XDamage notifications. Several can "
+            "arrive together. They do not count distinct frames.",
+            "Paint samples dirt then the dirty marker in separate one-pixel reads. This adds one "
+            "marker read when dirt is absent. Times record first observation, with null for a "
+            "threshold already met before the click. The two reads can straddle a presentation.",
             "Pan targets 200 Hz pointer input. Edge intervals require a visible meadow movement. "
             "Full-window XDamage timestamps have 1 ms resolution and include unchanged redraws.",
             "Child CPU from /proc, 100% per logical CPU. Private virtual display only. "
