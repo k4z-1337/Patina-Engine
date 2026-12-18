@@ -4,7 +4,7 @@ The local `patina-mcp` host shares the Studio brush and property Inspector comma
 
 The `tween_gatehouse` example runs reflected tween tracks from a script interaction. Native and Wasmtime reproduce the same gate, panel and lantern state across the replay.
 
-**Last updated:** 2026-12-17
+**Last updated:** 2026-12-18
 **Repository:** <https://github.com/k4z-1337/Patina-Engine>  
 **Roadmap & Remaining Work:** [`TODO.md`](TODO.md)
 
@@ -14,25 +14,21 @@ Studio, MCP and Rust now share empty project creation, including a previewable d
 
 ## Preview 2
 
-Use the [public releases page](https://github.com/k4z-1337/Patina-Engine/releases) to check availability of `v0.1.0-preview.2` and download the matching archives and checksums. The first Preview 2 build at [`60b2e824`](https://github.com/k4z-1337/Patina-Engine/commit/60b2e82477028a9d5ceed149483d44c2e56cdfaf) never reached publication.
+**[Download Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2)**, published on 18 December 2026 at 01:04 UTC from [`f6a57271`](https://github.com/k4z-1337/Patina-Engine/commit/f6a57271fdbf84b42ba5e879fc82046962e70461). All six jobs in the [tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) passed. The [release notes](CHANGELOG.md#010-preview2---2026-12-18) cover the changes since Preview 1.
 
-**The draft job failed twice on 17 December 2026.** The [first attempt](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154676190160#step:5:1) could not confirm the draft ID in the release listing after the write. The [second attempt](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154684137394#step:5:1) rejected the identity returned by the update. Both stopped before uploading release assets. The owner found an empty draft.
+**Package checks.** Each platform runner downloaded its archive, verified the checksum, extracted the files, confirmed `VERSION` was `0.1.0-preview.2`, replayed the starter and exported a web game. Linux also rendered Studio. The [checksum job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811319869) verified these archives and their matching `.sha256` files.
 
-**Automatic publication.** For tags containing this revision the [release guard](tools/distribution/README.md#prepare-a-release) waits for delayed listings and preserves the selected tag when updating a draft. It verifies the draft ID, target commit, release notes and prerelease setting. After upload it checks the exact six names, sizes and SHA-256 values and confirms the tag still points at the checkout. It then publishes that same release by ID. A published release blocks another attempt. The offline tests cover both new and resumed drafts. The [original Preview 2 run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) used the earlier code.
+| Published archive | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `patina-0.1.0-preview.2-linux-x86_64.tar.gz` | 109,481,485 | `6783af5be30e85ead336537b0977a7d74320e366307450694d852408f2e43886` |
+| `patina-0.1.0-preview.2-macos-aarch64.tar.gz` | 93,594,301 | `c8e6f4cbfc1e68f83dd611a6820f459fcf5e18c3d3b607a032aca8d8795718fd` |
+| `patina-0.1.0-preview.2-windows-x86_64.zip` | 105,832,007 | `3badc9c8edc1aa5ff23472e94c62ac8675f13492198387148d7b309147f42c76` |
 
-**Package verification passed.** After version selection, the Linux x86-64, macOS Apple Silicon and Windows x86-64 runners each downloaded their own archive, checked its SHA-256, extracted it and confirmed that `VERSION` contained `0.1.0-preview.2`. All three replayed the starter and exported a web game. Linux also rendered Studio. The [checksum job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914/job/154675988093) verified exactly these three archives and their matching `.sha256` files before the draft step.
+**Automatic publication.** The [publish job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495/job/154811426618) verified the tag, commit, draft metadata and the names, sizes and SHA-256 values of all six assets before publishing the same draft by ID. The [public release API](https://api.github.com/repos/k4z-1337/Patina-Engine/releases/tags/v0.1.0-preview.2) confirmed `draft=false`, `prerelease=true`, the target commit and all three pairs. GitHub supplies two additional source downloads, a ZIP and a tarball.
 
-These hashes belong only to the original build at `60b2e824`. A later build has its own checksum files.
+**Earlier builds.** The [manual candidate](https://github.com/k4z-1337/Patina-Engine/actions/runs/50139856666) and the [first tag run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50150247914) used `60b2e824`. Both draft attempts on that revision stopped before upload. Use only the published hashes above to verify Preview 2. The workspace version remains `0.1.0`. Main and manual builds without a version use numbered development versions.
 
-| Original build archive | SHA-256 |
-|---|---|
-| `patina-0.1.0-preview.2-linux-x86_64.tar.gz` | `46191be77708c7047e97c73f821373be393368070142162c45bcb28399bcbae5` |
-| `patina-0.1.0-preview.2-macos-aarch64.tar.gz` | `6c45faa47cb96e68ae7511d5b02ad2b54e20c4fac3bc8843b5972c6753b49999` |
-| `patina-0.1.0-preview.2-windows-x86_64.zip` | `e1566a9ff287f8eed49f06a7f12e7dbbfce198e6101397fae11bfe0d16fe1576` |
-
-The [manual candidate run](https://github.com/k4z-1337/Patina-Engine/actions/runs/50139856666) also passed on all three platforms. It produced separate archives and skipped the draft job. The [candidate notes](CHANGELOG.md#010-preview2---candidate) cover the changes since Preview 1. The workspace version remains `0.1.0`. Main and manual builds without a version use a numbered development version.
-
-**Device checks remain open.** The tagged build still needs playtesting on a Windows PC with an RTX 5080 and in Safari on physical hardware. The [earlier RTX 5080 measurements](#windows-2d-renderer-measurements) used a different revision offscreen.
+**2D acceptance remains open.** The [checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) separates automated checks from the outstanding art review, performance measurements and physical-device playtests. Windows on an RTX 5080, integrated graphics, Safari on Apple hardware, controllers and screen readers still need coverage. The [earlier RTX 5080 measurements](#windows-2d-renderer-measurements) used a different revision offscreen. The new network soak has not started.
 
 ## Earlier 2D checks
 

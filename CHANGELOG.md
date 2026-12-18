@@ -4,7 +4,7 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
-## [0.1.0-preview.2] - Candidate
+## [0.1.0-preview.2] - 2026-12-18
 
 Build a 2D game from an empty folder, try a diamond map in Firefly Crossing or export a scripted scene to the web and desktop. Start with the [authoring guide](docs/authoring-checks.md) and [project upgrade instructions](docs/project-upgrades.md). Back up older projects before upgrading. Preview 1 cannot open materials saved or upgraded with this version.
 

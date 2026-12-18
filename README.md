@@ -8,17 +8,13 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 ## Download Patina Studio
 
-[Download published builds](https://github.com/k4z-1337/Patina-Engine/releases). Choose the archive for Windows x86-64, macOS Apple Silicon or Linux x86-64 and its matching `.sha256` file. Each archive includes Studio, the engine SDK, the MCP server, project tools and the Meadowbrook starter. [Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1) was published on 10 December 2026.
+**[Download Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2)** for Windows x86-64, macOS Apple Silicon or Linux x86-64. Choose your platform archive and its matching `.sha256` file. Each archive includes Studio, the engine SDK, the MCP server, project tools, the Meadowbrook starter and players for web and same-OS desktop exports.
 
-**Preview 2.** The original build from [`60b2e824`](https://github.com/k4z-1337/Patina-Engine/commit/60b2e82477028a9d5ceed149483d44c2e56cdfaf) passed its package checks and stopped before uploading release files. See [release status and remaining Windows and Safari tests](STATUS.md#preview-2). Verify a download against the checksum file attached to that same release.
+The [release workflow](tools/distribution/README.md#prepare-a-release) published this prerelease automatically on 18 December 2026 at 01:04 UTC after verifying the tag, commit and all six files. See [archive hashes and remaining device checks](STATUS.md#preview-2).
 
-For tags containing this revision, the [release workflow](tools/distribution/README.md#prepare-a-release) publishes automatically after checking the tag, target commit, draft metadata and all six files. It can resume an existing draft. Main and manual builds only produce test downloads.
+**[What’s new since Preview 1](CHANGELOG.md#010-preview2---2026-12-18)** — Export a game with scripts, explore the editable [Firefly Crossing](docs/isometric.md) map or build three games from empty folders with the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Other additions include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, shared Studio sessions, draft recovery and project upgrades.
 
-Build from source to try the [changes since Preview 1](CHANGELOG.md#010-preview2---candidate). Export a game with scripts, explore the editable [Firefly Crossing](docs/isometric.md) map or build three games from empty folders with the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Other additions include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, shared Studio sessions, draft recovery and project upgrades.
-
-The candidate includes players for web and same-OS desktop exports. The SDK supports QUIC and WebTransport. Building a Rust game, the dedicated network server or additional examples requires the Rust toolchain.
-
-Preview 1’s MCP server covers tile and property edits, materials, bot playtests, scene undo and save. Use matching builds of Studio and MCP for the newer tools. Back up your project before upgrading. Preview 1 cannot open materials saved or upgraded in this revision.
+Use matching versions of Studio and MCP. Back up older projects before upgrading. [Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1) cannot open materials saved or upgraded in Preview 2. The SDK supports QUIC and WebTransport. Building a Rust game, the dedicated network server or additional examples requires the Rust toolchain.
 
 **Desktop graphics.** Studio tries Vulkan, Metal or Direct3D 12 first with wgpu's default device limits. On Windows and Linux, the window and headless capture can fall back to OpenGL. OpenGL uses wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. Studio reports the bytes needed and the device limit if a PNG capture exceeds the readback buffer limit. Both fallback paths were tested on Linux with Mesa software rendering only. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares. Preview 1 predates this fallback.
 
@@ -155,7 +151,7 @@ cargo run --locked -p engine --example first_light_3d --features mesh3d         
 
 ## New renderer crates (in progress, not yet wired in)
 
-The candidate SDK includes the source for two standalone graphics crates. They use WebGPU first and support a WebGL2 fallback. Patina’s current renderer, Studio and MCP do not yet use them. Preview 1 predates both crates.
+The Preview 2 SDK includes the source for two standalone graphics crates. They use WebGPU first and support a WebGL2 fallback. Patina’s current renderer, Studio and MCP do not yet use them. Preview 1 predates both crates.
 
 - [`engine_gpu`](crates/engine_gpu/README.md): the GPU device layer, with shader tiers, resource handles, frame capture and a frame profiler (GPU timestamps are opt-in).
 - [`engine_gpu_3d`](crates/engine_gpu_3d/README.md): a clustered forward 3D renderer with PBR materials, shadows, `.glb` import, skinning and post-processing.
@@ -176,7 +172,7 @@ Native adapters that grant non-uniform texture indexing and 256 bindings draw pl
 ## Project guides
 
 - The [build plan](docs/build-plan.md) describes how to verify a complete 2D game and which work comes later. See [project status](STATUS.md) for tested builds and [the changelog](CHANGELOG.md) for release contents.
-- [Build and verify the combined Studio and SDK download](tools/distribution/README.md). The candidate keeps Studio at the top level, command-line tools in `tools/` and the playable Overworld example in `examples/`. Copy Meadowbrook or Firefly Crossing from `templates/` to start a project. The SDK has separate copies for its tests. Preview 1 uses the older flat layout.
+- [Build and verify the combined Studio and SDK download](tools/distribution/README.md). Preview 2 keeps Studio at the top level, command-line tools in `tools/` and the playable Overworld example in `examples/`. Copy Meadowbrook or Firefly Crossing from `templates/` to start a project. The SDK has separate copies for its tests. Preview 1 uses the older flat layout.
 - Choose runtime crates and features, or inspect the frame lifecycle. [Architecture](ARCHITECTURE.md)
 - Import PNG, native Aseprite, and layered PSD sprites with hitboxes, particles, audio and unified export. [Sprite import & export](docs/sprite-import.md)
 - Rig 2D skeletal characters (FK, 2-bone IK, skinning, sprite swaps) and sculpt 2D spline terrain. [2D rigging](docs/rig2d.md) · [Spline terrain](docs/spline-terrain.md)

@@ -6,7 +6,7 @@ These packaging and release instructions require a Git checkout. The bundled SDK
 
 ## Prepare a release
 
-Preview 2 uses `v0.1.0-preview.2` and the workspace stays at `0.1.0`. See [release status](../../STATUS.md#preview-2), [candidate notes](../../CHANGELOG.md#010-preview2---candidate) and [published downloads](https://github.com/k4z-1337/Patina-Engine/releases).
+Preview 2 uses `v0.1.0-preview.2` and the workspace stays at `0.1.0`. See [release status](../../STATUS.md#preview-2), [release notes](../../CHANGELOG.md#010-preview2---2026-12-18) and [Preview 2 downloads](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2).
 
 For a new release, match the workspace version in `Cargo.toml` and add a `## [version]` section to `CHANGELOG.md`. A prerelease can use the base workspace version and fall back to nonempty `[Unreleased]` notes. Only a generated development build can proceed without release notes. The release guard refuses to draft development builds.
 
