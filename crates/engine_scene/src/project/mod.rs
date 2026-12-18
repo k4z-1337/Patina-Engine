@@ -159,6 +159,11 @@ struct Manifest {
 
 /// The manifest as JSON, if the project has one: a regular file of at most 1 MiB.
 pub fn read_manifest_value(root: &Path) -> io::Result<Option<Value>> {
+    engine_upgrade::fs::with_project_read(root, || read_manifest_bytes(root))
+        .map_err(io::Error::other)?
+}
+
+fn read_manifest_bytes(root: &Path) -> io::Result<Option<Value>> {
     use std::io::Read;
     let p = root.join(MANIFEST);
     let meta = match fs::symlink_metadata(&p) {
@@ -207,10 +212,17 @@ pub fn check_manifest_version(manifest: &Value) -> Result<(), String> {
 }
 
 /// Refuses to open a project whose manifest a newer Patina wrote ([`check_manifest_version`]).
-/// A project without a readable manifest passes; opening it reports anything else.
+/// Older projects may have no readable manifest. An unfinished transaction must
+/// be recovered before opening even when the caller supplies a map path.
 pub fn refuse_newer_project(root: &Path) -> Result<(), crate::SceneSdkError> {
     match read_manifest_value(root) {
         Ok(Some(raw)) => check_manifest_version(&raw).map_err(crate::SceneSdkError::NewerProject),
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<engine_upgrade::fs::UpgradeError>()) =>
+        {
+            Err(crate::SceneSdkError::Io(e.to_string()))
+        }
         _ => Ok(()),
     }
 }

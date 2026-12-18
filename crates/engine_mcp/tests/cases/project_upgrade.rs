@@ -82,6 +82,13 @@ fn report_for<'a>(reports: &'a [Value], key: &str, value: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {key} {value}"))
 }
 
+fn byte_report(bytes: &[u8]) -> Value {
+    json!({
+        "bytes": u64::try_from(bytes.len()).unwrap(),
+        "sha256": engine_core::digest::sha256_hex(bytes)
+    })
+}
+
 #[test]
 fn dry_run_reports_every_format_and_only_the_steps_each_file_needs() {
     const SETTINGS: &str = "hero.aseprite.import.json";
@@ -176,9 +183,16 @@ fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
         let plan = &dry["plan"];
         assert_eq!(plan["status"], "current", "{name}");
         assert_eq!(plan["counts"], json!({"current":2,"upgrade":0,"blocked":0}));
+        assert_eq!(plan["outputs"], json!([]));
+        assert_eq!(plan["storage"], json!({"backup_bytes":0,"staged_bytes":0}));
         assert_eq!(dry["interrupted"], json!([]));
         assert_eq!(dry["skipped_count"], 0);
         for (path, version) in [("patina.project.json", 1), (scene, 3)] {
+            let input = report_for(plan["inputs"].as_array().unwrap(), "path", path);
+            assert_eq!(
+                input["before"],
+                byte_report(&fs::read(source.join(path)).unwrap())
+            );
             let file = report_for(plan["files"].as_array().unwrap(), "path", path);
             assert_eq!(file["found"], version);
             assert_eq!(file["current"], version);
@@ -217,6 +231,7 @@ fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
 
 const LOOM_MAP: &str = "scenes/loom.scene.json";
 const LOOM_PREFAB: &str = "prefabs/loom.prefab.json";
+const LOOM_MATERIAL: &str = "materials/ink.material.json";
 
 fn loom_project() -> tempfile::TempDir {
     let project = tempfile::tempdir().unwrap();
@@ -230,6 +245,180 @@ fn loom_project() -> tempfile::TempDir {
     )
     .unwrap();
     project
+}
+
+#[test]
+fn a_current_manifest_edit_invalidates_the_same_review_in_both_hosts() {
+    let project = loom_project();
+    let root = project.path();
+    let manifest = root.join("patina.project.json");
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let mut c = Client::with_capabilities(command(root, LOOM_MAP, true), "review", json!({}));
+    let tool = c.call("tool_search", json!({"name":"project_upgrade"}), true);
+    let schema = &tool["matches"][0]["inputSchema"];
+    assert_eq!(
+        schema["properties"]["operation"]["enum"],
+        json!(["status", "dry_run", "apply", "restore", "history", "report"])
+    );
+    let docs = c.call("docs_search", json!({"query":"staging bytes"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["tool"] == "project_upgrade"
+                && h["details"].as_str().is_some_and(|d| d.contains("SHA-256")))
+    );
+    let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+    let reviewed = studio.inspect_project_upgrade().unwrap().plan;
+    assert_eq!(dry["plan"], reviewed.to_json());
+    let map = fs::read(root.join(LOOM_MAP)).unwrap();
+    let mut edited = fs::read(&manifest).unwrap();
+    edited.extend_from_slice(b" \n");
+    fs::write(&manifest, &edited).unwrap();
+    let stale = upgrade(
+        &mut c,
+        json!({"operation":"apply","plan_id":reviewed.plan_id}),
+        false,
+    );
+    assert_eq!(stale["code"], "upgrade.stale_plan");
+    assert_eq!(stale["mutated"], false);
+    assert_eq!(stale["got"], reviewed.plan_id);
+    assert_eq!(
+        stale["repair"],
+        json!({"tool":"project_upgrade","arguments":{"operation":"dry_run"}})
+    );
+    let fresh = upgrade(&mut c, stale["repair"]["arguments"].clone(), true);
+    assert_ne!(fresh["plan"]["plan_id"], reviewed.plan_id);
+    assert_eq!(fresh["plan"]["outputs"], dry["plan"]["outputs"]);
+    let manifest_input = report_for(
+        fresh["plan"]["inputs"].as_array().unwrap(),
+        "path",
+        "patina.project.json",
+    );
+    assert_eq!(manifest_input["before"], byte_report(&edited));
+    drop(c);
+    let refused = studio.apply_project_upgrade(&reviewed.plan_id).unwrap_err();
+    assert!(refused.contains("upgrade.stale_plan"), "{refused}");
+    assert_eq!(
+        studio.inspect_project_upgrade().unwrap().plan.to_json(),
+        fresh["plan"]
+    );
+    assert_eq!(fs::read(root.join(LOOM_MAP)).unwrap(), map);
+    assert_eq!(fs::read(&manifest).unwrap(), edited);
+    assert!(studio.project_upgrade_history().unwrap().is_empty());
+}
+
+#[test]
+fn an_open_reader_refuses_stale_documents_after_both_apply_and_restore() {
+    let project = loom_project();
+    let root = project.path();
+    let mut old = on_folder(root, false, false, None);
+    let mut writer = on_folder(root, true, false, None);
+    let plan_id =
+        upgrade(&mut old, json!({"operation":"dry_run"}), true)["plan"]["plan_id"].clone();
+    old.call("scene_summary", json!({}), true);
+    upgrade(
+        &mut writer,
+        json!({"operation":"apply","plan_id":plan_id}),
+        true,
+    );
+    let stale = old.call("scene_summary", json!({}), false);
+    assert_eq!(stale["code"], "upgrade.generation_changed");
+    assert_eq!(stale["mutated"], false);
+    assert_ne!(stale["expected"], stale["got"]);
+    assert_eq!(
+        stale["repair"],
+        json!({"tool":"project_upgrade","arguments":{"operation":"status"}})
+    );
+    assert_eq!(
+        upgrade(&mut old, stale["repair"]["arguments"].clone(), true)["status"],
+        "current"
+    );
+    let mut current = on_folder(root, false, false, None);
+    current.call("scene_summary", json!({}), true);
+    upgrade(
+        &mut writer,
+        json!({"operation":"restore","record":"1"}),
+        true,
+    );
+    let stale_current = current.call("scene_summary", json!({}), false);
+    assert_eq!(stale_current["code"], "upgrade.generation_changed");
+    assert_eq!(stale_current["got"], stale["expected"]);
+    assert_eq!(stale_current["expected"], stale["got"]);
+    assert_eq!(
+        upgrade(&mut current, json!({"operation":"status"}), true)["plan_id"],
+        plan_id
+    );
+    // The original bytes and their generation are back.
+    old.call("scene_summary", json!({}), true);
+    writer.call("scene_summary", json!({}), true);
+}
+
+#[test]
+fn interrupted_publication_only_offers_recovery_even_with_an_explicit_scene() {
+    use engine_upgrade::fs::{Fault, apply_with_fault, inspect};
+    let project = loom_project();
+    let root = project.path();
+    let originals = [LOOM_MAP, LOOM_PREFAB, LOOM_MATERIAL]
+        .map(|path| (path, fs::read(root.join(path)).unwrap()));
+    let registry = engine_sprite::upgrade::project_registry().unwrap();
+    let plan = inspect(root, &registry).unwrap().plan;
+    let mut existing = on_folder(root, false, false, None);
+    existing.call("scene_summary", json!({}), true);
+    apply_with_fault(
+        root,
+        &registry,
+        &plan.plan_id,
+        "test",
+        Fault::StopAfterRenames(1),
+    )
+    .unwrap();
+    let blocked = existing.call("scene_summary", json!({}), false);
+    assert_eq!(blocked["code"], "upgrade.interrupted");
+    assert_eq!(blocked["repair"]["tool"], "project_upgrade");
+    drop(existing);
+
+    let mut reader = on_folder(root, false, false, None);
+    assert_eq!(tool_names(&mut reader), ["project_upgrade", "docs_search"]);
+    let dry = upgrade(&mut reader, json!({"operation":"dry_run"}), true);
+    assert_eq!(dry["interrupted"][0]["record"], "1");
+    assert_eq!(dry["interrupted"][0]["status"], "applying");
+    assert_eq!(
+        upgrade(
+            &mut reader,
+            json!({"operation":"restore","record":"1"}),
+            false
+        )["code"],
+        "permission_denied"
+    );
+    drop(reader);
+
+    let mut writer = Client::launch(command(root, LOOM_MAP, true));
+    assert_eq!(tool_names(&mut writer), ["project_upgrade", "docs_search"]);
+    let status = upgrade(&mut writer, json!({"operation":"status"}), true);
+    assert_eq!(status["interrupted"], dry["interrupted"]);
+    let record = upgrade(
+        &mut writer,
+        json!({"operation":"report","record":"1"}),
+        true,
+    );
+    assert_eq!(record["report"], plan.to_json());
+    let restored = upgrade(
+        &mut writer,
+        json!({"operation":"restore","record":"1"}),
+        true,
+    );
+    tools_changed(&mut writer);
+    assert_eq!(restored["scene"], LOOM_MAP);
+    writer.call("scene_summary", json!({}), true);
+    let restored_plan = upgrade(&mut writer, json!({"operation":"dry_run"}), true);
+    assert_eq!(restored_plan["plan"], plan.to_json());
+    assert_eq!(restored_plan["interrupted"], json!([]));
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(root.join(path)).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -377,22 +566,33 @@ fn a_legacy_map_cannot_silently_rebind_a_filter_inherited_from_a_newer_prefab() 
 
 #[test]
 fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
-    use engine_scene::material::TILE_FILTER;
+    use engine_scene::material::{MaterialDef, TILE_FILTER};
     let project = loom_project();
     let root = project.path();
     let peer = loom_project();
     let mut studio = engine_editor::StudioState::new_with_sample();
     studio.open_project_directory(peer.path()).unwrap();
     let mut c = Client::launch(command(root, LOOM_MAP, true));
-    let before = [LOOM_MAP, LOOM_PREFAB].map(|p| (p, fs::read(root.join(p)).unwrap()));
+    let before =
+        [LOOM_MAP, LOOM_PREFAB, LOOM_MATERIAL].map(|p| (p, fs::read(root.join(p)).unwrap()));
     let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
     let plan = dry["plan"]["plan_id"].as_str().unwrap();
     assert_eq!(plan, studio.project_upgrade_offer().unwrap().plan.plan_id);
     let report = dry["report_text"].as_str().unwrap();
+    let reviewed = studio.inspect_project_upgrade().unwrap().plan;
+    assert_eq!(dry["plan"], reviewed.to_json());
+    assert_eq!(report, reviewed.to_text());
+    assert!(
+        !dry.to_string().contains("x_loom"),
+        "no scene or prefab payloads"
+    );
+    let outputs = dry["plan"]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), before.len());
     for phrase in [
         "target on entity 1",
         "target on entity 2",
         "prefab's tile surface filter target",
+        "Recorded material version 1.",
     ] {
         assert!(report.contains(phrase), "{report}");
     }
@@ -401,15 +601,52 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
     }
     let applied = upgrade(&mut c, json!({"operation":"apply","plan_id":plan}), true);
     assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["plan_id"], plan);
+    assert_eq!(applied["storage"], dry["plan"]["storage"]);
+    assert!(!applied.to_string().contains("x_loom"));
     studio.apply_project_upgrade(plan).unwrap();
+    let record = upgrade(&mut c, json!({"operation":"report","record":"1"}), true);
+    assert_eq!(record["report"], dry["plan"]);
+    assert!(!record.to_string().contains("x_loom"));
+    assert_eq!(
+        studio.project_upgrade_report(1).unwrap()["report"],
+        dry["plan"]
+    );
+    let (mut backup, mut staged) = (0_u64, 0_u64);
     for (p, bytes) in &before {
         let current = fs::read(root.join(p)).unwrap();
         assert_eq!(current, fs::read(peer.path().join(p)).unwrap());
+        let output = report_for(outputs, "path", p);
+        assert_eq!(
+            *output,
+            json!({
+                "path":p, "owner":p, "action":"replace", "encoding":"text",
+                "before":byte_report(bytes), "after":byte_report(&current)
+            })
+        );
+        backup = backup
+            .checked_add(u64::try_from(bytes.len()).unwrap())
+            .unwrap();
+        staged = staged
+            .checked_add(u64::try_from(current.len()).unwrap())
+            .unwrap();
         assert_eq!(
             fs::read(root.join(".patina-upgrade/1/before").join(p)).unwrap(),
             *bytes
         );
         let mut expected: Value = serde_json::from_slice(bytes).unwrap();
+        if *p == LOOM_MATERIAL {
+            // The v0 definition gains a version and the writer spells out default fields.
+            assert!(expected.get("version").is_none());
+            let def = MaterialDef::from_file_json(bytes).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&current).unwrap()["version"],
+                1
+            );
+            assert_eq!(MaterialDef::from_file_json(&current).unwrap(), def);
+            assert_eq!(current, def.file_json().unwrap().as_bytes());
+            continue;
+        }
         expected["schema_version"] = if *p == LOOM_MAP {
             json!(engine_scene::SCENE_SCHEMA_VERSION)
         } else {
@@ -424,6 +661,10 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
         }
         assert_eq!(serde_json::from_slice::<Value>(&current).unwrap(), expected);
     }
+    assert_eq!(
+        dry["plan"]["storage"],
+        json!({"backup_bytes":backup,"staged_bytes":staged})
+    );
     for (id, tile) in [(1, 3), (2, 0), (3, -1)] {
         let effective = studio
             .resolve_effective_components(engine_scene::SceneEntityId(id))
@@ -440,6 +681,11 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
     let restored = upgrade(&mut c, json!({"operation":"restore","record":"1"}), true);
     assert_eq!(restored["status"], "restored");
     studio.restore_project_upgrade(1).unwrap();
+    assert_eq!(studio.inspect_project_upgrade().unwrap().plan, reviewed);
+    assert_eq!(
+        upgrade(&mut c, json!({"operation":"dry_run"}), true)["plan"],
+        dry["plan"]
+    );
     for (p, bytes) in before {
         for dir in [root, peer.path()] {
             assert_eq!(fs::read(dir.join(p)).unwrap(), bytes);
@@ -483,6 +729,13 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
 
     let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
     let plan_id = dry["plan"]["plan_id"].as_str().unwrap().to_owned();
+    assert_eq!(status["storage"], dry["plan"]["storage"]);
+    let source = report_for(
+        dry["plan"]["inputs"].as_array().unwrap(),
+        "path",
+        "patina.project.json",
+    );
+    assert_eq!(source.get("before"), Some(&Value::Null));
     let manifest = &dry["plan"]["files"][0];
     assert_eq!(
         (manifest["path"].as_str(), manifest["creates"].as_bool()),
@@ -523,6 +776,18 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
     tools_changed(&mut c);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["record"], "1");
+    let created = report_for(
+        dry["plan"]["outputs"].as_array().unwrap(),
+        "path",
+        "patina.project.json",
+    );
+    assert_eq!(
+        *created,
+        json!({
+            "path":"patina.project.json", "owner":"patina.project.json", "action":"create",
+            "encoding":"text", "before":null, "after":byte_report(&fs::read(root.join("patina.project.json")).unwrap())
+        })
+    );
     assert_eq!(
         applied["files"],
         json!(["patina.project.json", "scenes/meadowbrook.scene.json"])

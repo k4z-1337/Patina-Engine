@@ -79,6 +79,30 @@ fn offending_field<'a>(schema: &'a Value, args: &'a Value) -> Option<&'a str> {
 }
 
 fn repair(name: &str, code: &str, path: &str, edit: &Value, cold: bool) -> Value {
+    if code == "upgrade.generation_changed" {
+        return read("project_upgrade", json!({"operation":"status"}));
+    }
+    // The recovery workspace has project_upgrade even before it can open a scene.
+    if code == "upgrade.interrupted"
+        || (name == "project_upgrade"
+            && matches!(
+                code,
+                "upgrade.stale_plan" | "missing_plan_id" | "upgrade.blocked"
+            ))
+    {
+        return read("project_upgrade", json!({"operation":"dry_run"}));
+    }
+    if name == "project_upgrade"
+        && matches!(
+            code,
+            "invalid_record"
+                | "upgrade.no_record"
+                | "upgrade.rollback_incomplete"
+                | "upgrade.restore_failed"
+        )
+    {
+        return read("project_upgrade", json!({"operation":"history"}));
+    }
     if cold {
         return read("docs_search", json!({"query":name}));
     }
@@ -204,6 +228,9 @@ pub(crate) fn tool_error(
         if denied {
             return json!(permission);
         }
+        if code == "upgrade.stale_plan" {
+            return json!("the plan_id of a fresh dry_run on unchanged input files");
+        }
         if !shape.is_null() {
             return shape.clone();
         }
@@ -230,6 +257,8 @@ pub(crate) fn tool_error(
             actual.clone()
         } else if denied {
             json!({"write":host.writable(),"execute":host.executable()})
+        } else if code == "upgrade.stale_plan" {
+            short(&args["plan_id"])
         } else if code == "invalid_arguments" && field != "arguments" && shape.is_null() {
             json!(field)
         } else if let Some(value) = args.get(field) {
@@ -267,7 +296,7 @@ pub(crate) fn tool_error(
     // or diagnostics. A failed reopen can follow a successful publication.
     if matches!(
         code.as_str(),
-        "rollback_incomplete" | "upgrade.restore_failed"
+        "rollback_incomplete" | "upgrade.rollback_incomplete" | "upgrade.restore_failed"
     ) {
         output
             .entry("mutation")

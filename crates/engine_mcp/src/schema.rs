@@ -332,7 +332,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_upgrade",
-        "Upgrade an older Patina project, backed up and undoable. Upgrade an older Patina project: status, dry_run (report, plan_id), apply a plan (backed up), restore (undo), history, report.",
+        "Upgrade an older Patina project, backed up and undoable. Check status, then review dry_run for input and output SHA-256 hashes, create/replace/retire actions, backup and staging bytes. Use apply with the exact plan_id. Any input change needs a new dry_run. Read history or report and restore an interrupted upgrade before opening the project.",
     ),
     (
         "scene_export",

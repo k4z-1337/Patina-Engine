@@ -63,7 +63,7 @@ fn tier(command: &str) -> &'static str {
 const APPLY: &str = "project.upgrade.apply";
 const RESTORE: &str = "project.upgrade.restore";
 
-fn upgrade_failure(e: UpgradeError) -> Value {
+pub(crate) fn upgrade_failure(e: UpgradeError) -> Value {
     failure(
         e.code,
         e.message,
@@ -171,7 +171,7 @@ pub(crate) fn call(
         Operation::Status => {
             let i = fs::inspect(root, &registry).map_err(upgrade_failure)?;
             json!({"status": i.plan.status, "counts": i.plan.counts, "plan_id": i.plan.plan_id,
-                "interrupted": records(&i.interrupted), "skipped_count": i.skipped_count})
+                "storage": i.plan.storage, "interrupted": records(&i.interrupted), "skipped_count": i.skipped_count})
         }
         Operation::DryRun => {
             let i = fs::inspect(root, &registry).map_err(upgrade_failure)?;
@@ -195,6 +195,7 @@ pub(crate) fn call(
             let r = fs::apply(root, &registry, &plan_id, actor).map_err(upgrade_failure)?;
             let v = json!({"status": "applied", "tier": tier(APPLY),
                 "record": r.record.to_string(), "backup": r.backup,
+                "plan_id": r.plan.plan_id, "storage": r.plan.storage,
                 "files": r.files, "report_text": r.plan.to_text()});
             let label = format!("Apply upgrade {}", r.record);
             return Ok((

@@ -60,6 +60,42 @@ fn errors_in(doc: &SceneDocument) -> Vec<String> {
 }
 
 #[test]
+fn manifest_and_explicit_scene_open_require_recovery_of_a_partial_generation() {
+    let dir = project_copy("meadowbrook");
+    let root = dir.path();
+    let registry = project_registry().unwrap();
+    let plan = fs::inspect(root, &registry).unwrap().plan;
+    fs::apply_with_fault(
+        root,
+        &registry,
+        &plan.plan_id,
+        "test",
+        fs::Fault::StopAfterRenames(1),
+    )
+    .unwrap();
+
+    for err in [
+        project::read_manifest_value(root).unwrap_err(),
+        project::manifest_scene(root).unwrap_err(),
+    ] {
+        let issue = err
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<fs::UpgradeError>()
+            .unwrap();
+        assert_eq!(issue.code, "upgrade.interrupted");
+    }
+    assert!(project::refuse_newer_project(root).is_err());
+    let id = fs::inspect(root, &registry).unwrap().interrupted[0].id;
+    fs::restore(root, id, "test").unwrap();
+    assert_eq!(project::manifest_scene(root).unwrap(), None);
+    assert_eq!(
+        fs::inspect(root, &registry).unwrap().plan.plan_id,
+        plan.plan_id
+    );
+}
+
+#[test]
 fn the_preview_1_meadowbrook_project_upgrades_and_opens_by_its_manifest() {
     let dir = project_copy("meadowbrook");
     let root = dir.path();

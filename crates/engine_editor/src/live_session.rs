@@ -120,6 +120,9 @@ impl StudioState {
                 return refused(self, words);
             }
         };
+        // An open Studio window may predate an upgrade by another host. Check
+        // after taking the writer lock and before lending any retained documents.
+        let _generation = self.active_project_read().map_err(|e| e.to_string())?;
         let grant = Permissions {
             write: true,
             execute: true,

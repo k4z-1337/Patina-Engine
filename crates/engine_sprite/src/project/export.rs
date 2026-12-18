@@ -1742,6 +1742,20 @@ pub fn read_script(root: &Path, asset: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{asset} is not UTF-8 text"))
 }
 
+// Hold one reviewed generation through the last source read. A stopped upgrade
+// cannot become the input to a playable archive or a playtest identity.
+fn read_generation(root: &Path) -> ExportResult<engine_upgrade::fs::ProjectRead> {
+    engine_upgrade::fs::project_read(root).map_err(|e| {
+        ExportIssue::new(
+            e.code,
+            e.path.unwrap_or_else(|| "project".into()),
+            e.message,
+            e.hint,
+        )
+        .values("a complete project generation", e.code)
+    })
+}
+
 /// Native authoring tools use the same resolved scene, attached scripts and source files
 /// as export. No installed player, write or renderer is needed to identify a playtest.
 pub fn play_content_digest(
@@ -1752,6 +1766,7 @@ pub fn play_content_digest(
     prefabs: &PrefabRegistry,
 ) -> ExportResult<String> {
     let root = root.canonicalize().map_err(ExportIssue::project)?;
+    let _generation = read_generation(&root)?;
     let prepared = prepare(&root, scene_folder, doc, registry, prefabs)?;
     let mut size = u64::try_from(prepared.payload.len()).map_err(ExportIssue::internal)?;
     let mut assets = BTreeMap::new();
@@ -1790,6 +1805,7 @@ pub fn preflight_export(
         return Err(ExportIssue::unsupported_target(reason));
     }
     let root = root.canonicalize().map_err(ExportIssue::project)?;
+    let _generation = read_generation(&root)?;
     let prepared = prepare(&root, scene_folder, doc, registry, prefabs)?;
     let too_big = ExportIssue::too_big;
     let mut bytes = u64::try_from(prepared.payload.len()).map_err(|_| too_big())?;
@@ -1875,6 +1891,7 @@ pub fn export_scene(
         return Err(ExportIssue::unsupported_target(reason));
     }
     let root = root.canonicalize().map_err(ExportIssue::project)?;
+    let _generation = read_generation(&root)?;
     let template = template.canonicalize().map_err(ExportIssue::player)?;
     let _lock = files::lock(&root).map_err(ExportIssue::destination)?;
     let Prepared {

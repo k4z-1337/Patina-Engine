@@ -1239,6 +1239,12 @@ pub struct StudioState {
     /// The open project's upgrade offer, judged when it opened ([`crate::project_upgrade`]).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) upgrade_offer: Option<engine_upgrade::fs::Inspection>,
+    /// A folder refused at open. It is available to recovery only, never to the Files panel.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) upgrade_recovery_root: Option<PathBuf>,
+    /// Project and applied upgrades from the last successful grouped load.
+    #[cfg(not(target_family = "wasm"))]
+    loaded_generation: Option<(PathBuf, String)>,
     /// Whether the Project upgrade window should open on its own for a fresh offer.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) upgrade_prompt: bool,
@@ -1449,6 +1455,10 @@ impl StudioState {
             recovery_offer: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             upgrade_offer: None,
+            #[cfg(not(target_family = "wasm"))]
+            upgrade_recovery_root: None,
+            #[cfg(not(target_family = "wasm"))]
+            loaded_generation: None,
             #[cfg(not(target_family = "wasm"))]
             upgrade_prompt: false,
             modal: None,
@@ -1674,15 +1684,21 @@ impl StudioState {
     /// no file loads nothing.
     #[cfg(not(target_family = "wasm"))]
     fn load_unheld_script(&mut self, rel: &str) {
+        if self.scripts.drafts.documents.contains_key(rel) {
+            return;
+        }
+        let Ok(_generation) = self.active_project_read() else {
+            // The read failure is already visible in the banner.
+            return;
+        };
         let root = self
             .files
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        let held = self.scripts.drafts.documents.contains_key(rel);
         self.scripts
             .load_missing_drafts_from(&root, &[rel.to_owned()]);
-        if !held && self.scripts.drafts.documents.contains_key(rel) {
+        if self.scripts.drafts.documents.contains_key(rel) {
             // Problems judged the file Studio could not load; judge the copy it now holds.
             self.refresh_validation();
         }
@@ -2137,6 +2153,7 @@ impl StudioState {
         self.refuse_taken_replacement(&pending)?;
         if pending == PendingDestructiveAction::RecoverAutosave {
             self.check_active_lease(None, false)?;
+            let _generation = self.active_project_read()?;
             let recovered = self.read_recovery()?;
             self.apply_map_animators()?;
             // Both revisions must survive a crash between saving this work and adopting recovery.
@@ -4100,6 +4117,8 @@ impl StudioState {
         // Spelled before the write, with the folders it makes judged as they will resolve.
         let spelled = self.save_as_spelling(path);
         self.check_active_lease(Some(&spelled), false)?;
+        let target = self.scene_read_root(&spelled);
+        let read = self.checked_project_read(&target)?;
         if let Err(err) = self.ensure_map_target_available(&spelled) {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
@@ -4136,6 +4155,9 @@ impl StudioState {
             self.files.project_root.is_none(),
         );
         // The map is on disk whatever its scripts' saves did.
+        if self.files.project_root.is_none() {
+            self.remember_generation(&target, read.as_ref());
+        }
         self.scene_path = spelled;
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
@@ -4172,6 +4194,88 @@ impl StudioState {
         path: &Path,
         discard_edits: bool,
     ) -> Result<(), SceneSdkError> {
+        let root = self.scene_read_root(path);
+        let read = self.checked_project_read(&root)?;
+        self.load_scene(path, discard_edits)?;
+        self.remember_generation(&root, read.as_ref());
+        self.dismiss_upgrade_recovery();
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn remember_generation(&mut self, root: &Path, read: Option<&engine_upgrade::fs::ProjectRead>) {
+        self.loaded_generation = read.map(|r| (root.to_owned(), r.generation().to_owned()));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn generation_changed(
+        &self,
+        root: &Path,
+        read: Option<&engine_upgrade::fs::ProjectRead>,
+    ) -> bool {
+        self.loaded_generation
+            .as_ref()
+            .is_some_and(|(loaded, generation)| {
+                read.is_none_or(|r| r.generation() != generation) && same_folder(loaded, root)
+            })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn checked_project_read(
+        &mut self,
+        root: &Path,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        let read = self.project_read(root)?;
+        if self.generation_changed(root, read.as_ref()) {
+            let reason = format!(
+                "upgrade.generation_changed: {} was upgraded or restored. Preserve any unsaved edits and reopen the folder before continuing.",
+                root.display()
+            );
+            self.last_error_banner = Some(reason.clone());
+            return Err(SceneSdkError::Io(reason));
+        }
+        Ok(read)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn active_project_read(
+        &mut self,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        let Some(root) = self
+            .loaded_generation
+            .as_ref()
+            .map(|(root, _)| root.clone())
+        else {
+            return Ok(None);
+        };
+        self.checked_project_read(&root)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn scene_read_root(&self, path: &Path) -> PathBuf {
+        if let Some(root) = &self.files.project_root
+            && path.starts_with(root)
+        {
+            return root.clone();
+        }
+        // A crash can leave the manifest absent. Look as far up as the ordinary loose
+        // scene resolver, stopping at the first project, including one in recovery.
+        for dir in path.ancestors().skip(1).take(4) {
+            if dir.join(engine_upgrade::fs::UPGRADE_DIR).is_dir()
+                || dir.join(engine_scene::project::MANIFEST).exists()
+            {
+                return if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir.to_owned()
+                };
+            }
+        }
+        ScriptWorkspaceState::project_root_for_scene(path)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn load_scene(&mut self, path: &Path, discard_edits: bool) -> Result<(), SceneSdkError> {
         let old_path = self.current_map_path();
         // A map of the current project is held under the project's spelling of its path (one
         // key however its folder is spelled); any other path is held as written.
@@ -4604,6 +4708,8 @@ impl StudioState {
             return Ok(existing.session.fork_duration_us);
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = self.active_project_read()?;
         let projection = self.doc.game_projection()?;
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
@@ -6596,6 +6702,15 @@ end
         if current == rel {
             return Ok(());
         }
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = {
+            let root = self
+                .files
+                .project_root
+                .clone()
+                .unwrap_or_else(|| self.scene_read_root(Path::new(rel)));
+            self.checked_project_read(&root)?
+        };
         let mut next = if let Some(map) = self.parked_maps.remove(rel) {
             map
         } else {
@@ -6743,6 +6858,7 @@ end
     /// first that fails, leaving the rest unsaved.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_unsaved_drafts(&mut self) -> Result<(), String> {
+        let _generation = self.active_project_read().map_err(|e| e.to_string())?;
         self.guard_animator_saves().map_err(|e| e.to_string())?;
         // Save & Continue saves these drafts before it calls confirm_save_and_continue.
         // Check the pending action before writing even an unrelated panel's first draft.
@@ -7163,6 +7279,8 @@ end
     #[cfg(not(target_family = "wasm"))]
     fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
         // Reopen only scene data. Loading the whole project would replace sibling script drafts.
+        let root = self.scene_read_root(&self.scene_path);
+        let _generation = self.checked_project_read(&root)?;
         let saved = self.known_maps.load(&self.scene_path).map_err(|err| {
             SceneSdkError::Io(format!(
                 "Failed restoring map `{}`: {err}",
@@ -7196,6 +7314,7 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_document(&mut self, tab: &OpenTabKind) -> Result<(), SceneSdkError> {
+        let _generation = self.active_project_read()?;
         match tab {
             OpenTabKind::MapScene { rel_path } => {
                 self.check_tab_lease(rel_path, false)?;
@@ -7239,6 +7358,7 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
+        let _generation = self.active_project_read()?;
         self.guard_animator_saves()?;
         let active = self.current_map_path();
         let mut dirty_maps = self.dirty_map_paths();
@@ -7410,6 +7530,7 @@ end
         &mut self,
         project_dir: &Path,
     ) -> Result<(), SceneSdkError> {
+        let _generation = self.checked_project_read(project_dir)?;
         self.check_shared_lease(true)?;
         let scenes_dir = project_dir.join("scenes");
         let behaviors_dir = project_dir.join("behaviors");
@@ -7456,6 +7577,8 @@ end
     /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
     #[cfg(not(target_family = "wasm"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
+        let read = self.project_read(project_dir)?;
+        let changed = self.generation_changed(project_dir, read.as_ref());
         // A newer Patina's project is refused plainly, before anything is read or opened.
         engine_scene::project::refuse_newer_project(project_dir)?;
         let manifest = crate::project_files::read_project_manifest(project_dir).and_then(|txt| {
@@ -7514,26 +7637,33 @@ end
             .unwrap_or_else(|_| "scenes/meadowbrook.scene.json".to_owned());
         // The current project's folder reached through any spelling (as written, or another
         // that resolves to it: a `..` segment, a symlink, a relative path) reopens it.
-        if self
-            .files
-            .project_root
-            .as_deref()
-            .is_some_and(|root| same_folder(root, project_dir))
+        if !changed
+            && self
+                .files
+                .project_root
+                .as_deref()
+                .is_some_and(|root| same_folder(root, project_dir))
         {
             self.activate_map_document(&rel_scene)?;
             self.files.open_or_focus_tab(OpenTabKind::MapScene {
                 rel_path: rel_scene,
             });
             self.scripts.surface = WorkspaceSurface::Map;
+            self.dismiss_upgrade_recovery();
             return Ok(());
         }
         if self.has_any_unsaved_changes() {
-            return Err(self.map_change_error(
-                "Save or discard the current project's edits before opening another project.",
-            ));
+            return Err(self.map_change_error(if changed {
+                "upgrade.generation_changed: this project changed on disk. Preserve or discard your unsaved work before reopening its folder."
+            } else {
+                "Save or discard the current project's edits before opening another project."
+            }));
         }
         self.check_shared_lease(true)?;
         let loaded = self.known_maps.load(&scene_to_open)?;
+        if changed {
+            self.material_drafts.close_saved(project_dir);
+        }
         self.clear_project_documents();
         // A new project starts with its own asset catalog. Legacy sample projects list the
         // built-in library and prefabs. Files start from the built-in folders, and a sample
@@ -7588,6 +7718,7 @@ end
         self.scripts
             .load_missing_drafts_from(project_dir, &discovered_scripts);
 
+        self.remember_generation(project_dir, read.as_ref());
         self.install_loaded_scene(&scene_to_open, loaded);
 
         // List as Missing every `patina.behavior` asset the map names that the project lacks, as
@@ -7627,7 +7758,7 @@ end
             self.files.project_name.clone(),
             project_dir.display().to_string(),
         );
-        #[cfg(not(target_family = "wasm"))]
+        self.upgrade_recovery_root = None;
         self.refresh_project_upgrade_offer();
         Ok(())
     }

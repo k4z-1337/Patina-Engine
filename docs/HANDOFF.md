@@ -8,11 +8,11 @@
 
 **Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
 
-**Storage step 2 on this branch.** The upgrade core now reviews text and binary outputs and can resume an interrupted restore. Its 39 native and seven WASI tests passed. Host integration is next. Current project writers are unchanged.
+**Storage step 2 on this branch.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. Current project writers are unchanged.
 
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
-**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. The next step is to extend the upgrade readers and file transaction while keeping current writers. No project or game format has changed. Finish storage integration before 3D. SQLite saves are a later project.
+**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. The next format changes are the JSONC project profile and, separately, TOML preferences. No project or game format has changed. Finish storage integration before 3D. SQLite saves are a later project.
 
 **Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
 
@@ -10759,6 +10759,10 @@ The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuf
 425. **Release inputs and storage baseline.** Both Preview 2 templates matched the verified Linux archive and its SDK copy. Native and WASI tests pin the original five files and six tile grids. MCP reports the exact eight format chains and opens both starters without changing them. The recorded Meadowbrook replay passed at tick 60. Studio and MCP produced identical files with the real Linux and web players.
 
 The storage verification tool checked 24 launches across Preview 2 and the local build. It rehashed every output file and captured each spawn and movement on llvmpipe Vulkan, SwiftShader WebGPU and WebGL2. The warm browser runs fetched the Wasm payload again. The samples include capture overhead and do not establish timings for physical devices. Full Firefly Crossing walks passed on the same three backends. The deferred hardware and network checks remain unverified.
+
+426. **Reviewed upgrades and recovery.** The upgrade core at `d953c7c4` adds owner codecs, binary companions, staged publication and a version 2 journal with a version 1 migration. Studio and `project_upgrade` review the same inputs, output hashes, actions and byte totals. Project reads, playtest identity and export refuse an interrupted generation. Restore the named record, then reopen the project. See [project upgrades](project-upgrades.md#how-an-upgrade-runs).
+
+The focused checks passed 39 native upgrade tests and seven under Wasmtime. The portable tests compare the exact review ID and migrated journal bytes. Native fault tests stop or fail each publication in both directions, detect competing saves, preserve later edits, reject damaged backups and verify the original bytes, absences and review ID after restore. Studio, stdio MCP, Preview 1 and Preview 2 fixtures and export checks passed. The reviewed map, prefab and material produced identical bytes in both hosts. No project writer switched and no published archive changed.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

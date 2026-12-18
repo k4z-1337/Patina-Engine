@@ -31,8 +31,8 @@ enum Workspace {
         registry: ComponentRegistry,
         draft: ProjectDraft,
     },
-    /// An older project with no map to open yet (no manifest, or one naming no map): only its
-    /// upgrade can run. Applying it opens the map the upgraded manifest names. A writable one
+    /// An older project with no map to open yet, or one with an interrupted upgrade. Applying
+    /// or restoring opens the map the resulting manifest names. A writable one
     /// holds the project's writer lock, as a writable scene session does.
     Upgrade {
         root: PathBuf,
@@ -40,8 +40,26 @@ enum Workspace {
     },
     Scene(Box<Session>),
 }
-impl Host {
-    pub fn open(
+impl Workspace {
+    fn upgrade_only(
+        root: &Path,
+        archive: Option<&Path>,
+        permissions: Permissions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if archive.is_some() {
+            return Err("Upgrade or restore the project before selecting an archive.".into());
+        }
+        let writer = permissions
+            .write
+            .then(|| crate::session::take_writer_lock(root))
+            .transpose()?;
+        Ok(Self::Upgrade {
+            root: root.to_owned(),
+            writer,
+        })
+    }
+
+    fn load(
         root: &Path,
         scene: Option<&Path>,
         archive: Option<&Path>,
@@ -54,35 +72,45 @@ impl Host {
             Some(s) => Ok(Some(s.to_owned())),
             None => project::manifest_scene(root),
         };
-        let base = registry.clone();
-        let state = if let Ok(Some(scene)) = &relative {
+        if let Ok(Some(scene)) = &relative {
             let mut s = Session::open(root, scene, permissions, registry)?;
             s.archive = archive.map(|p| ArchiveSession::open(root, p)).transpose()?;
-            Workspace::Scene(Box::new(s))
+            Ok(Self::Scene(Box::new(s)))
         } else if scene.is_none() && names_no_map(root) && crate::upgrade::offers_upgrade(root) {
-            if archive.is_some() {
-                return Err("Upgrade the project before selecting an archive.".into());
-            }
-            let writer = if permissions.write {
-                Some(crate::session::take_writer_lock(root)?)
-            } else {
-                None
-            };
-            Workspace::Upgrade {
-                root: root.to_owned(),
-                writer,
-            }
+            Self::upgrade_only(root, archive, permissions)
         } else {
             relative?;
             if archive.is_some() {
                 return Err("Open a saved project before selecting an archive.".into());
             }
             project::check_destination(root)?;
-            Workspace::Cold {
+            Ok(Self::Cold {
                 root: root.to_owned(),
                 registry,
                 draft: ProjectDraft::default(),
+            })
+        }
+    }
+}
+impl Host {
+    pub fn open(
+        root: &Path,
+        scene: Option<&Path>,
+        archive: Option<&Path>,
+        permissions: Permissions,
+        registry: ComponentRegistry,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let base = registry.clone();
+        // Hold one generation from manifest selection through the map, prefabs and archive.
+        // A partially published manifest must not bypass recovery, even with --scene.
+        let state = match engine_upgrade::fs::with_project_read(root, || {
+            Workspace::load(root, scene, archive, permissions, registry)
+        }) {
+            Ok(state) => state?,
+            Err(e) if e.code == "upgrade.interrupted" => {
+                Workspace::upgrade_only(root, archive, permissions)?
             }
+            Err(e) => return Err(e.into()),
         };
         let tools = match &state {
             Workspace::Cold { .. } => cold_tools(),
@@ -193,7 +221,13 @@ impl Host {
                 draft,
             } => (root, registry, draft),
             Workspace::Upgrade { .. } => return upgrade_workspace_call(name, args),
-            Workspace::Scene(s) => return s.call_with(name, access, args, lender),
+            Workspace::Scene(s) => {
+                // Tool documentation is embedded and remains available for recovery.
+                let _generation = (name != "docs_search")
+                    .then(|| s.current_project_read())
+                    .transpose()?;
+                return s.call_with(name, access, args, lender);
+            }
         };
         let fail = |e: String| {
             failure(
@@ -327,21 +361,12 @@ impl Host {
         let crate::upgrade::Effect::FilesChanged { command, label } = effect else {
             return Ok(value);
         };
-        // The files changed on disk either way; a failure here carries what was done.
-        // The session keeps its writer lock (and its writes) when the reopen fails.
-        let reopen_failed = |e: String, done: &Value| {
-            let mut f = failure(
-                "reopen_failed",
-                format!("The project files changed, but the project could not be reopened: {e}"),
-                "project",
-                "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",
-            );
-            f["result"] = done.clone();
-            f
-        };
+        // The exclusive operation is over. Guard the entire reopen independently.
+        let _generation = engine_upgrade::fs::project_read(&root)
+            .map_err(|e| reopen_failed(e.to_string(), &value))?;
         // The fresh session opens without taking the writer lock; the one it replaces hands its
         // lock over once it has opened, so no other host can take the lock in between. When it
-        // cannot open, the old session still holds the lock and writes as before.
+        // cannot open, the old session keeps the lock so recovery is still possible.
         let open = |scene: &Path| {
             Session::open_for_handover(&root, scene, self.permissions, self.registry.clone()).map(
                 |mut s| {
@@ -399,6 +424,18 @@ impl Host {
         value["workspace"] = json!("scene");
         Ok(value)
     }
+}
+
+// The files changed on disk either way. Keep the writer lock, and report what was done.
+fn reopen_failed(e: String, done: &Value) -> Value {
+    let mut f = failure(
+        "reopen_failed",
+        format!("The project files changed, but the project could not be reopened: {e}"),
+        "project",
+        "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",
+    );
+    f["result"] = done.clone();
+    f
 }
 
 /// Whether the project at `root` names no map to open: no manifest, or one without a

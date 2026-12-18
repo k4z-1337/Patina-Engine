@@ -30,6 +30,8 @@ Studio, MCP and Rust now share empty project creation, including a previewable d
 
 **Automated 2D work is complete.** Matthew deferred the remaining playtests and approved work on project storage and cooked exports. These changes will land in stages. Preview 2 still uses the original formats. The [checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) separates automated checks from the outstanding art review, performance measurements and physical-device playtests. Windows on an RTX 5080, integrated graphics, Safari on Apple hardware, controllers and screen readers still need coverage. The [earlier RTX 5080 measurements](#windows-2d-renderer-measurements) used a different revision offscreen. The new network soak has not started.
 
+On this branch, [project upgrade reviews](docs/project-upgrades.md#how-an-upgrade-runs) cover unchanged inputs and binary companion files. The recovery journal can resume an interrupted restore. Existing project writers still produce the same files. These changes are outside Preview 2.
+
 Main adds a [physical test guide](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/physical-proof.md) and blank run record for the published build. The guide covers the Firefly Crossing walk, Windows frame intervals, Safari backend selection, controller input and spoken menus. The Linux rehearsal used software graphics and checked the menu on screen. Physical measurements and speech results remain open.
 
 ## Games after Preview 2

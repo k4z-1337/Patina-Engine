@@ -407,6 +407,8 @@ mod viewport;
 
 pub struct Session {
     pub archive: Option<crate::progress::ArchiveSession>,
+    /// Applied upgrade records when this document and its dependencies were loaded.
+    generation: String,
     doc: SceneDocument,
     history: UndoStack,
     registry: ComponentRegistry,
@@ -576,6 +578,7 @@ impl Session {
         mut registry: ComponentRegistry,
         lock: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let generation = engine_upgrade::fs::project_read(root)?;
         let MapPaths {
             root,
             relative,
@@ -598,7 +601,7 @@ impl Session {
         for warning in prefabs.load_project_prefabs(&root) {
             eprintln!("{warning}");
         }
-        Ok(Self::assemble(
+        let mut session = Self::assemble(
             MapPaths {
                 root,
                 relative,
@@ -612,9 +615,11 @@ impl Session {
                 bytes: baseline,
                 viewport: Box::default(),
             },
-            writer,
+            &generation,
             permissions,
-        ))
+        );
+        session.adopt_writer(writer);
+        Ok(session)
     }
 
     /// A session for a map another program holds and lends for each batch of requests
@@ -626,6 +631,7 @@ impl Session {
         relative: &Path,
         permissions: crate::Permissions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let generation = engine_upgrade::fs::project_read(root)?;
         let paths = MapPaths::check(root, relative)?;
         Ok(Self::assemble(
             paths,
@@ -638,7 +644,7 @@ impl Session {
                 animators: Vec::new(),
                 saved: false,
             },
-            None,
+            &generation,
             permissions,
         ))
     }
@@ -649,7 +655,7 @@ impl Session {
         registry: ComponentRegistry,
         prefabs: PrefabRegistry,
         disk: Disk,
-        writer: Option<LockGuard>,
+        generation: &engine_upgrade::fs::ProjectRead,
         permissions: crate::Permissions,
     ) -> Self {
         let MapPaths {
@@ -677,7 +683,8 @@ impl Session {
             relative,
             path,
             disk,
-            writer,
+            generation: generation.generation().to_owned(),
+            writer: None,
             audit: VecDeque::new(),
             events: None,
             execute: permissions.execute,
@@ -905,6 +912,25 @@ impl Session {
     /// The project folder, canonical.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// A session can outlive another host's upgrade, even after the publication lock
+    /// is gone. Keep the old session intact for inspection of the upgrade and recovery.
+    pub(crate) fn current_project_read(&self) -> Result<engine_upgrade::fs::ProjectRead, Value> {
+        let read = engine_upgrade::fs::project_read(&self.root)
+            .map_err(crate::upgrade::upgrade_failure)?;
+        if read.generation() != self.generation {
+            let mut error = failure(
+                "upgrade.generation_changed",
+                "The project's applied upgrades changed after this session opened.",
+                "project",
+                "Check project_upgrade status and reopen this project before using scene tools.",
+            );
+            error["expected"] = json!(self.generation);
+            error["got"] = json!(read.generation());
+            return Err(error);
+        }
+        Ok(read)
     }
     /// What this session holds unsaved, which a project upgrade would leave out of date: the
     /// map's edits and any unsaved material or sprite drafts. `None` when everything is saved.
