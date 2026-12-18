@@ -15,11 +15,12 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::thread;
 
 const ENGINE_PACKAGE_NAME: &str = "engine";
 const DEFAULT_EXAMPLE: &str = "clear";
 const DEFAULT_PORT: u16 = 8080;
-const DEFAULT_MAX_BROTLI_BYTES: usize = 5 * 1024 * 1024;
+const DEFAULT_MAX_BROTLI_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExampleTarget {
@@ -46,7 +47,7 @@ enum CliCommand {
     },
     SizeReport {
         release: bool,
-        max_brotli_bytes: usize,
+        max_brotli_bytes: u64,
     },
     WebServe {
         example: String,
@@ -98,9 +99,9 @@ fn main() -> ExitCode {
                     "Built `{}` -> {} (raw: {:.1} KB, brotli: {:.1} KB / {:.3} MB)",
                     stats.example,
                     stats.out_dir.display(),
-                    stats.raw_bytes as f64 / 1024.0,
-                    stats.brotli_bytes as f64 / 1024.0,
-                    stats.brotli_bytes as f64 / (1024.0 * 1024.0),
+                    display_bytes(stats.raw_bytes) / 1024.0,
+                    display_bytes(stats.brotli_bytes) / 1024.0,
+                    display_bytes(stats.brotli_bytes) / (1024.0 * 1024.0),
                 );
                 ExitCode::SUCCESS
             }
@@ -118,10 +119,15 @@ fn main() -> ExitCode {
                 let examples =
                     parse_package_examples_from_metadata_json(&metadata, ENGINE_PACKAGE_NAME)?;
                 let target_dir = target_from_metadata(&metadata)?;
-                examples
-                    .iter()
-                    .map(|ex| build_web_example_target(&root, &target_dir, ex, release))
-                    .collect()
+                score_examples(
+                    &examples,
+                    allow_score_pair(
+                        env::var_os("CARGO_BUILD_JOBS").as_deref(),
+                        thread::available_parallelism().is_ok_and(|n| n.get() >= 2),
+                    ),
+                    |ex| prepare_web_example(&root, &target_dir, ex, release),
+                    score_web_example,
+                )
             });
             emit_size_report(
                 rows,
@@ -311,8 +317,8 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
-fn parse_max_brotli_bytes(raw: &str) -> Result<usize, String> {
-    raw.parse::<usize>().map_err(|_| {
+fn parse_max_brotli_bytes(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>().map_err(|_| {
         format!("Invalid `--max-brotli-bytes` value `{raw}`: expected non-negative integer bytes")
     })
 }
@@ -320,7 +326,7 @@ fn parse_max_brotli_bytes(raw: &str) -> Result<usize, String> {
 /// Finish stdout before emitting a failure, including when the two streams are redirected together.
 fn emit_size_report(
     rows: Result<Vec<BuildStats>, String>,
-    budget: usize,
+    budget: u64,
     out: &mut impl Write,
     err: &mut impl Write,
 ) -> std::io::Result<ExitCode> {
@@ -343,7 +349,7 @@ fn emit_size_report(
 
 fn evaluate_size_report(
     rows: &[BuildStats],
-    max_brotli_bytes: usize,
+    max_brotli_bytes: u64,
 ) -> Result<String, (String, String)> {
     if rows.is_empty() {
         return Err((
@@ -375,9 +381,9 @@ fn evaluate_size_report(
             table,
             "| `{}` | {:.1} KB | {:.1} KB ({:.3} MB) | {} |",
             stats.example,
-            stats.raw_bytes as f64 / 1024.0,
-            stats.brotli_bytes as f64 / 1024.0,
-            stats.brotli_bytes as f64 / (1024.0 * 1024.0),
+            display_bytes(stats.raw_bytes) / 1024.0,
+            display_bytes(stats.brotli_bytes) / 1024.0,
+            display_bytes(stats.brotli_bytes) / (1024.0 * 1024.0),
             if ok { "PASS" } else { "OVER" }
         );
     }
@@ -392,30 +398,45 @@ fn evaluate_size_report(
                     "`{}` ({} B / {:.1} KB / {:.3} MB >= budget {} B / {:.3} MB)",
                     s.example,
                     s.brotli_bytes,
-                    s.brotli_bytes as f64 / 1024.0,
-                    s.brotli_bytes as f64 / (1024.0 * 1024.0),
+                    display_bytes(s.brotli_bytes) / 1024.0,
+                    display_bytes(s.brotli_bytes) / (1024.0 * 1024.0),
                     max_brotli_bytes,
-                    max_brotli_bytes as f64 / (1024.0 * 1024.0),
+                    display_bytes(max_brotli_bytes) / (1024.0 * 1024.0),
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let (Ok(over), Ok(total)) = (u64::try_from(over_budget.len()), u64::try_from(rows.len()))
+        else {
+            return Err((String::new(), "Size report counts exceed u64".to_owned()));
+        };
         let summary = format!(
-            "Brotli .wasm size budget exceeded ({}/{} example(s) over {} B limit): {}",
-            over_budget.len(),
-            rows.len(),
-            max_brotli_bytes,
-            details
+            "Brotli .wasm size budget exceeded ({over}/{total} example(s) over {max_brotli_bytes} B limit): {details}"
         );
         Err((table, summary))
     }
 }
 
+// Reproduce binary64 rounding for the printed units only. Both halves
+// and the scale are exact. The strict budget compares integer bytes.
+fn display_bytes(bytes: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = bytes.to_be_bytes();
+    f64::from(u32::from_be_bytes([a, b, c, d])) * 4_294_967_296.0
+        + f64::from(u32::from_be_bytes([e, f, g, h]))
+}
+
+struct PreparedWeb {
+    example: String,
+    out_dir: PathBuf,
+    wasm_bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct BuildStats {
     example: String,
     out_dir: PathBuf,
-    raw_bytes: usize,
-    brotli_bytes: usize,
+    raw_bytes: u64,
+    brotli_bytes: u64,
 }
 
 fn bundled_sdk(exe: &Path) -> Result<Option<PathBuf>, String> {
@@ -493,15 +514,16 @@ fn build_web_example(
         name: example.to_owned(),
         required_features,
     };
-    build_web_example_target(&root, &target_from_metadata(&metadata)?, &target, release)
+    prepare_web_example(&root, &target_from_metadata(&metadata)?, &target, release)
+        .and_then(score_web_example)
 }
 
-fn build_web_example_target(
+fn prepare_web_example(
     root: &Path,
     target_dir: &Path,
     target: &ExampleTarget,
     release: bool,
-) -> Result<BuildStats, String> {
+) -> Result<PreparedWeb, String> {
     let example = target.name.as_str();
     let profile_arg = if release { "wasm-release" } else { "dev" };
     let profile_dir = if release { "wasm-release" } else { "debug" };
@@ -609,6 +631,19 @@ fn build_web_example_target(
     }
 
     let wasm_bytes = fs::read(&wasm_out).map_err(|e| e.to_string())?;
+    Ok(PreparedWeb {
+        example: example.to_owned(),
+        out_dir,
+        wasm_bytes,
+    })
+}
+
+fn score_web_example(web: PreparedWeb) -> Result<BuildStats, String> {
+    let PreparedWeb {
+        example,
+        out_dir,
+        wasm_bytes,
+    } = web;
     let mut brotli_out = Vec::new();
     {
         let mut writer = brotli::CompressorWriter::new(&mut brotli_out, 4096, 11, 22);
@@ -616,11 +651,68 @@ fn build_web_example_target(
     }
 
     Ok(BuildStats {
-        example: example.to_owned(),
+        raw_bytes: u64::try_from(wasm_bytes.len())
+            .map_err(|_| format!("Wasm size exceeds u64 for example `{example}`"))?,
+        brotli_bytes: u64::try_from(brotli_out.len())
+            .map_err(|_| format!("Brotli size exceeds u64 for example `{example}`"))?,
+        example,
         out_dir,
-        raw_bytes: wasm_bytes.len(),
-        brotli_bytes: brotli_out.len(),
     })
+}
+
+fn allow_score_pair(jobs: Option<&std::ffi::OsStr>, multiple_cpus: bool) -> bool {
+    // An abort cannot be caught to allow the started peer to finish.
+    cfg!(panic = "unwind")
+        && multiple_cpus
+        && jobs.is_none_or(|n| {
+            n.to_str()
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|n| n >= 2)
+        })
+}
+
+/// Only the CPU work on the final bytes can run concurrently. Cargo, bindgen,
+/// wasm-opt, bundle writes and reads stay on the calling thread in example order.
+/// If the first score fails, its partner may have been built, never a later pair.
+fn score_examples(
+    examples: &[ExampleTarget],
+    parallel: bool,
+    mut prepare: impl FnMut(&ExampleTarget) -> Result<PreparedWeb, String>,
+    score: impl Fn(PreparedWeb) -> Result<BuildStats, String> + Sync + std::panic::RefUnwindSafe,
+) -> Result<Vec<BuildStats>, String> {
+    let panic_error = |name: &str| format!("Brotli scoring panicked for example `{name}`");
+    let mut rows = Vec::with_capacity(examples.len());
+    for group in examples.chunks(if parallel { 2 } else { 1 }) {
+        let first = prepare(&group[0])?;
+        let Some(second) = group.get(1) else {
+            let result = std::panic::catch_unwind(|| score(first))
+                .map_err(|_| panic_error(&group[0].name))?;
+            rows.push(result?);
+            continue;
+        };
+        // A failure preparing the second example must not mask an earlier
+        // scoring error. Keep each result in its original position.
+        let pair = [(&group[0].name, Ok(first)), (&second.name, prepare(second))];
+        let results = thread::scope(|scope| {
+            let jobs = pair.map(|(name, input)| {
+                let job = input.and_then(|web| {
+                    thread::Builder::new()
+                        .spawn_scoped(scope, || score(web))
+                        .map_err(|e| {
+                            format!("Cannot start Brotli scoring for example `{name}`: {e}")
+                        })
+                });
+                (name, job)
+            });
+            // Array::map always visits both slots. Join both workers before
+            // inspecting errors, including when a peer could not even start.
+            jobs.map(|(name, job)| job?.join().map_err(|_| panic_error(name))?)
+        });
+        for row in results {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
 }
 
 fn serve_directory(dir: &Path, port: u16) -> Result<(), String> {
@@ -853,6 +945,220 @@ fn resolve_example_features(
 }
 
 #[cfg(test)]
+mod score_tests {
+    use super::{BuildStats, ExampleTarget, PreparedWeb, emit_size_report, score_examples};
+    use std::process::ExitCode;
+    use std::sync::{Mutex, mpsc};
+    use std::time::Duration;
+
+    const AB: &[&str] = &["A", "B"];
+    const ABC: &[&str] = &["A", "B", "C"];
+
+    fn run(
+        parallel: bool,
+        fail_prepare: Option<&str>,
+        expected_prepares: &[&str],
+        expected_returns: &[&str],
+        score: impl Fn(&str) -> Result<(), String> + Sync + std::panic::RefUnwindSafe,
+    ) -> Result<Vec<BuildStats>, String> {
+        let targets = ["A", "B", "C"].map(|name| ExampleTarget {
+            name: name.into(),
+            required_features: Vec::new(),
+        });
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let mut prepared = Vec::new();
+        let partner_prepared = AtomicBool::new(false);
+        let returned = Mutex::new(Vec::new());
+        let rows = score_examples(
+            &targets,
+            parallel,
+            |target| {
+                let name = &target.name;
+                prepared.push(name.clone());
+                if name == "B" {
+                    partner_prepared.store(true, Ordering::Release);
+                }
+                if fail_prepare == Some(name.as_str()) {
+                    return Err(format!("prepare {name}"));
+                }
+                if name == "C" {
+                    assert_eq!(returned.lock().unwrap().len(), 2, "unfinished pair");
+                }
+                Ok(PreparedWeb {
+                    example: name.clone(),
+                    out_dir: name.as_str().into(),
+                    wasm_bytes: name.as_bytes().to_vec(),
+                })
+            },
+            |web| {
+                if parallel {
+                    assert!(partner_prepared.load(Ordering::Acquire));
+                }
+                let result = score(&web.example);
+                returned.lock().unwrap().push(web.example.clone());
+                result?;
+                Ok(BuildStats {
+                    example: web.example,
+                    out_dir: web.out_dir,
+                    raw_bytes: u64::try_from(web.wasm_bytes.len()).unwrap(),
+                    brotli_bytes: 1,
+                })
+            },
+        );
+        assert_eq!(prepared, expected_prepares);
+        let mut returned = returned.into_inner().unwrap();
+        returned.sort();
+        assert_eq!(returned, expected_returns);
+        rows
+    }
+
+    fn failed(rows: Result<Vec<BuildStats>, String>, message: &str) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = emit_size_report(rows, 5, &mut out, &mut err).unwrap();
+        assert_eq!(status, ExitCode::FAILURE);
+        assert!(out.is_empty());
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            format!("error: {message}\n")
+        );
+    }
+
+    #[test]
+    fn score_error_finishes_only_the_started_pair_or_serial_example() {
+        let cases = [(true, "A", AB), (true, "B", AB), (false, "A", &AB[..1])];
+        for (parallel, fail, expected) in cases {
+            let message = format!("score {fail}");
+            let rows = run(parallel, None, expected, expected, |name| {
+                if name == fail {
+                    Err(message.clone())
+                } else {
+                    Ok(())
+                }
+            });
+            failed(rows, &message);
+        }
+    }
+
+    #[test]
+    fn overlapping_score_errors_join_both_and_prefer_the_first_example() {
+        // Both calls must start. A serial regression fails within a bounded wait.
+        let (a_started, wait_a) = mpsc::channel();
+        let (b_ready, wait_b) = mpsc::channel();
+        let (wait_a, wait_b) = (Mutex::new(wait_a), Mutex::new(wait_b));
+        let timeout = Duration::from_secs(10);
+        let rows = run(true, None, AB, AB, |name| {
+            if name == "A" {
+                a_started.send(()).unwrap();
+                wait_b.lock().unwrap().recv_timeout(timeout).unwrap();
+            } else {
+                wait_a.lock().unwrap().recv_timeout(timeout).unwrap();
+                b_ready.send(()).unwrap();
+            }
+            Err(format!("score {name}"))
+        });
+        failed(rows, "score A");
+    }
+
+    #[test]
+    fn second_score_panic_is_a_report_failure() {
+        let rows = run(true, None, AB, &["A"], |name| match name {
+            "B" => panic!("injected worker panic"),
+            _ => Ok(()),
+        });
+        failed(rows, "Brotli scoring panicked for example `B`");
+    }
+
+    #[test]
+    fn a_panic_also_fails_the_serial_case_and_odd_tail() {
+        let serial = run(false, None, &["A"], &[], |_| panic!("serial"));
+        failed(serial, "Brotli scoring panicked for example `A`");
+        let tail = run(true, None, ABC, AB, |name| {
+            assert_ne!(name, "C", "injected odd-tail panic");
+            Ok(())
+        });
+        failed(tail, "Brotli scoring panicked for example `C`");
+    }
+
+    #[test]
+    fn a_worker_panic_does_not_mask_an_earlier_error() {
+        let rows = run(true, None, AB, &["A"], |name| {
+            assert_ne!(name, "B", "injected panic");
+            Err("score A".to_owned())
+        });
+        failed(rows, "score A");
+    }
+
+    #[test]
+    fn preparation_failure_preserves_earlier_score_priority() {
+        let first = run(true, Some("A"), &["A"], &[], |_| Ok(()));
+        failed(first, "prepare A");
+        let second = run(true, Some("B"), AB, &["A"], |_| Ok(()));
+        failed(second, "prepare B");
+        let both = run(true, Some("B"), AB, &["A"], |_| Err("score A".into()));
+        failed(both, "score A");
+    }
+
+    #[test]
+    fn finished_scores_are_printed_in_example_order() {
+        let (b_done, receive_b) = mpsc::channel();
+        let receive_b = Mutex::new(receive_b);
+        let ready = Mutex::new(Vec::new());
+        let rows = run(true, None, ABC, ABC, |name| {
+            // Record when the score is ready, independent of thread teardown.
+            if name == "A" {
+                receive_b
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            ready.lock().unwrap().push(name.to_owned());
+            if name == "B" {
+                b_done.send(()).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(ready.into_inner().unwrap(), ["B", "A", "C"]);
+        let names: Vec<_> = rows.iter().map(|s| s.example.as_str()).collect();
+        assert_eq!(names, ABC);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = emit_size_report(Ok(rows), 1, &mut out, &mut err).unwrap();
+        assert_eq!(status, ExitCode::FAILURE);
+        for output in [out, err] {
+            let text = String::from_utf8(output).unwrap();
+            let [a, b, c] = ["`A`", "`B`", "`C`"].map(|n| text.find(n).unwrap());
+            assert!(a < b && b < c);
+        }
+    }
+
+    #[test]
+    fn first_score_panics_and_second_score_fails() {
+        let rows = run(true, None, AB, &["B"], |name| {
+            assert_ne!(name, "A", "injected scoring panic");
+            Err("score B".to_owned())
+        });
+        failed(rows, "Brotli scoring panicked for example `A`");
+    }
+
+    #[test]
+    fn odd_tail_keeps_serial_row_order_and_report_bytes() {
+        let report = |parallel| {
+            let rows = run(parallel, None, ABC, ABC, |_| Ok(())).unwrap();
+            let names: Vec<_> = rows.iter().map(|row| row.example.as_str()).collect();
+            assert_eq!(names, ABC);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let status = emit_size_report(Ok(rows), 5, &mut out, &mut err).unwrap();
+            assert_eq!(status, ExitCode::SUCCESS);
+            assert!(err.is_empty());
+            assert!(!out.is_empty());
+            out
+        };
+        assert_eq!(report(true), report(false));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         BuildStats, CliCommand, DEFAULT_MAX_BROTLI_BYTES, ENGINE_PACKAGE_NAME, ExampleTarget,
@@ -894,7 +1200,7 @@ mod tests {
         }
     }
 
-    fn make_stats(example: &str, raw_bytes: usize, brotli_bytes: usize) -> BuildStats {
+    fn make_stats(example: &str, raw_bytes: u64, brotli_bytes: u64) -> BuildStats {
         BuildStats {
             example: example.to_owned(),
             out_dir: PathBuf::from("/virtual/out"),
@@ -1135,6 +1441,158 @@ required-features = ["feat_a", "feat_b"]
                     required_features: Vec::new(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn score_pair_requires_two_cpus_and_a_sufficient_job_allowance() {
+        assert!(super::allow_score_pair(None, true));
+        for jobs in ["2", "3", "8"] {
+            assert!(super::allow_score_pair(Some(jobs.as_ref()), true));
+            assert!(!super::allow_score_pair(Some(jobs.as_ref()), false));
+        }
+        for jobs in ["1", "0", "-1", "", "auto"] {
+            assert!(!super::allow_score_pair(Some(jobs.as_ref()), true));
+        }
+    }
+
+    #[test]
+    fn serial_and_paired_counts_match_the_original_finished_writer() {
+        use super::{PreparedWeb, score_examples, score_web_example};
+        use std::io::Write;
+
+        let examples = [0, 4095, 4096, 4097, 8193].map(|len| ExampleTarget {
+            name: len.to_string(),
+            required_features: Vec::new(),
+        });
+        let prepare = |example: &ExampleTarget| {
+            let len = example.name.parse().unwrap();
+            Ok(PreparedWeb {
+                example: example.name.clone(),
+                out_dir: PathBuf::from(&example.name),
+                wasm_bytes: (0..=251).cycle().take(len).collect(),
+            })
+        };
+        let expected = examples
+            .iter()
+            .map(|target| {
+                let input = prepare(target).unwrap();
+                let mut compressed = Vec::new();
+                {
+                    let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 11, 22);
+                    writer.write_all(&input.wasm_bytes).unwrap();
+                }
+                BuildStats {
+                    example: input.example,
+                    out_dir: input.out_dir,
+                    raw_bytes: u64::try_from(input.wasm_bytes.len()).unwrap(),
+                    brotli_bytes: u64::try_from(compressed.len()).unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        for parallel in [false, true] {
+            let actual = score_examples(&examples, parallel, prepare, score_web_example).unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn wide_budgets_compare_exact_counts_even_when_display_values_round_together() {
+        let limit = 1_u64 << 32;
+        assert_eq!(
+            parse_cli_args(&vec_args(&["size-report", "--max-brotli-bytes=4294967296"])).unwrap(),
+            CliCommand::SizeReport {
+                release: false,
+                max_brotli_bytes: limit
+            }
+        );
+        assert_eq!(
+            super::parse_max_brotli_bytes("18446744073709551615"),
+            Ok(u64::MAX)
+        );
+        assert!(super::parse_max_brotli_bytes("18446744073709551616").is_err());
+        let rows = [
+            make_stats("equal", limit, limit),
+            make_stats("under", limit, limit - 1),
+            make_stats("over", limit, limit + 1),
+        ];
+        let (table, summary) = evaluate_size_report(&rows, limit).unwrap_err();
+        assert_eq!(table.matches("4194304.0 KB (4096.000 MB)").count(), 3);
+        assert_eq!(table.matches("| PASS |").count(), 1);
+        assert_eq!(table.matches("| OVER |").count(), 2);
+        assert!(summary.find("4294967296 B /").unwrap() < summary.find("4294967297 B /").unwrap());
+        assert!(!summary.contains("under"));
+        assert_eq!(
+            format!("{:.1}", super::display_bytes((1_u64 << 53) + 257) / 1024.0),
+            "8796093022208.2"
+        );
+        assert_eq!(
+            format!("{:.3}", super::display_bytes(u64::MAX) / 1_048_576.0),
+            "17592186044416.000"
+        );
+    }
+
+    #[test]
+    fn size_report_pins_decimal_ties_exact_byte_decisions_and_both_streams() {
+        use std::process::ExitCode;
+
+        fn expect(
+            rows: Result<Vec<BuildStats>, String>,
+            budget: u64,
+            code: ExitCode,
+            stdout: &str,
+            stderr: &str,
+        ) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let result = super::emit_size_report(rows, budget, &mut out, &mut err).unwrap();
+            assert_eq!(result, code);
+            assert_eq!(out.as_slice(), stdout.as_bytes());
+            assert_eq!(err.as_slice(), stderr.as_bytes());
+        }
+
+        // Halfway values round to even in both the KB and MB columns.
+        expect(
+            Ok(vec![
+                make_stats("down", 65_792, 65_536),
+                make_stats("up", 197_376, 196_608),
+            ]),
+            DEFAULT_MAX_BROTLI_BYTES,
+            ExitCode::SUCCESS,
+            concat!(
+                "| Example | Raw .wasm | Brotli .wasm | Under 5 MB Target |\n",
+                "|---|---:|---:|---|\n",
+                "| `down` | 64.2 KB | 64.0 KB (0.062 MB) | PASS |\n",
+                "| `up` | 192.8 KB | 192.0 KB (0.188 MB) | PASS |\n",
+            ),
+            "",
+        );
+
+        // The budget and its predecessor even convert to the same binary64 value.
+        // Deliberately put the larger overage first to catch reordered diagnostics.
+        let limit = 9_007_199_254_740_993_u64;
+        let raw = limit + 1024;
+        expect(
+            Ok(vec![
+                make_stats("over", raw, limit + 1),
+                make_stats("under", raw, limit - 1),
+                make_stats("equal", raw, limit),
+            ]),
+            limit,
+            ExitCode::FAILURE,
+            concat!(
+                "| Example | Raw .wasm | Brotli .wasm | Under 9007199254740993 B Target |\n",
+                "|---|---:|---:|---|\n",
+                "| `over` | 8796093022209.0 KB | 8796093022208.0 KB (8589934592.000 MB) | OVER |\n",
+                "| `under` | 8796093022209.0 KB | 8796093022208.0 KB (8589934592.000 MB) | PASS |\n",
+                "| `equal` | 8796093022209.0 KB | 8796093022208.0 KB (8589934592.000 MB) | OVER |\n",
+            ),
+            concat!(
+                "error: Brotli .wasm size budget exceeded (2/3 example(s) over 9007199254740993 B limit): ",
+                "`over` (9007199254740994 B / 8796093022208.0 KB / 8589934592.000 MB ",
+                ">= budget 9007199254740993 B / 8589934592.000 MB), ",
+                "`equal` (9007199254740993 B / 8796093022208.0 KB / 8589934592.000 MB ",
+                ">= budget 9007199254740993 B / 8589934592.000 MB)\n",
+            ),
         );
     }
 
