@@ -125,8 +125,9 @@ pub trait Format: Send + Sync {
     fn advise(&self, _doc: &Value) -> Vec<String> {
         Vec::new()
     }
-    /// Decode just enough to recognize the file and read its version. The default
-    /// keeps every existing JSON owner on the same reader.
+    /// Decode the complete document, preserving unknown keys. Adjacent steps
+    /// mutate this value and pass it to `encode`, so a version-only projection
+    /// would lose data. The default reads the entire JSON document.
     fn decode(&self, _path: &str, bytes: &[u8]) -> Result<Value, Issue> {
         serde_json::from_slice(bytes).map_err(|e| {
             Issue::new(
@@ -630,6 +631,13 @@ fn upgrade_one(
     (report, Some(encoded))
 }
 
+/// A failing check in an upgrade report or filesystem transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Comparison {
+    pub expected: String,
+    pub got: String,
+}
+
 /// A structured problem with one file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Issue {
@@ -637,6 +645,11 @@ pub struct Issue {
     pub code: &'static str,
     pub message: String,
     pub hint: String,
+    /// A failing output may be a companion of the report's primary file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Box<Comparison>>,
 }
 
 impl Issue {
@@ -645,7 +658,18 @@ impl Issue {
             code,
             message: message.into(),
             hint: hint.into(),
+            path: None,
+            comparison: None,
         }
+    }
+
+    fn at(mut self, path: &str, expected: impl Into<String>, got: impl Into<String>) -> Self {
+        self.path = Some(path.to_owned());
+        self.comparison = Some(Box::new(Comparison {
+            expected: expected.into(),
+            got: got.into(),
+        }));
+        self
     }
 }
 

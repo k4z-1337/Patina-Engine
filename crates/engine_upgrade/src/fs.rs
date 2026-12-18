@@ -55,28 +55,68 @@ pub struct UpgradeError {
     /// The project-relative file it concerns, if one.
     pub path: Option<String>,
     pub hint: String,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<Box<crate::Comparison>>,
 }
 
 impl UpgradeError {
+    /// Previously loaded documents belong to a different set of applied upgrades.
+    pub fn generation_changed() -> Self {
+        Self::new(
+            "upgrade.generation_changed",
+            "This project was upgraded or restored.",
+            "Reopen the project before continuing.",
+        )
+        .at(".")
+    }
+
+    /// A required project root is disconnected or has moved. An absent file
+    /// within an existing project is handled by the file's own operation.
+    pub fn missing_project() -> Self {
+        Self::new(
+            "upgrade.project_missing",
+            "The project folder is no longer available.",
+            "Reconnect the drive or restore the folder at its original path, then try again.",
+        )
+        .at(".")
+    }
+
     fn new(code: &'static str, message: impl Into<String>, hint: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             path: None,
             hint: hint.into(),
+            comparison: None,
         }
+    }
+    fn compare(mut self, expected: impl Into<String>, got: impl Into<String>) -> Self {
+        self.comparison = Some(Box::new(crate::Comparison {
+            expected: expected.into(),
+            got: got.into(),
+        }));
+        self
     }
     fn at(mut self, path: &str) -> Self {
         self.path = Some(path.to_owned());
         self
     }
     fn io(code: &'static str, path: &str, e: &io::Error) -> Self {
-        Self::new(
-            code,
-            format!("{path}: {e}"),
-            "Check the folder is writable and has space, then try again.",
-        )
-        .at(path)
+        use io::ErrorKind;
+        let hint = match e.kind() {
+            ErrorKind::InvalidInput | ErrorKind::Unsupported => {
+                "Check the file name and filesystem support for this operation. If necessary, copy the whole project and its journal to a local volume."
+            }
+            ErrorKind::PermissionDenied => {
+                "Check access to this path and whether the volume permits this operation. Keep the project and journal together if you move them."
+            }
+            ErrorKind::StorageFull => "Free space on the project volume and retry.",
+            _ if code == "upgrade.lock_failed" => {
+                "Check filesystem locking support. Copy the complete project and journal to a local volume with locking before retrying."
+            }
+            _ => "Check the reported path and volume for the filesystem error, then retry.",
+        };
+        Self::new(code, format!("{path}: {e}"), hint).at(path)
     }
     fn stale(rel: &str) -> Self {
         Self::new(
@@ -215,6 +255,12 @@ pub fn scan_with_notes(root: &Path) -> Result<Scan, UpgradeError> {
 // Every component below the approved root must be a real directory. A missing ancestor
 // denotes an absent target, never permission to follow a link when the file is created.
 fn check_parents(root: &Path, rel: &str) -> Result<(), UpgradeError> {
+    walk_parents(root, rel, None)
+}
+
+// Never recurse above the starting directory. A lost drive, moved project
+// or interrupted backup must not be reconstructed at its former location.
+fn walk_parents(root: &Path, rel: &str, create: Option<&'static str>) -> Result<(), UpgradeError> {
     let mut dir = root.to_path_buf();
     let mut components = rel.split('/').peekable();
     while let Some(component) = components.next() {
@@ -222,9 +268,26 @@ fn check_parents(root: &Path, rel: &str) -> Result<(), UpgradeError> {
             break;
         }
         dir.push(component);
-        match fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+        let mut meta = fs::symlink_metadata(&dir);
+        if matches!(&meta, Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            let Some(code) = create else { break };
+            if let Err(e) = fs::create_dir(&dir)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                if e.kind() == io::ErrorKind::NotFound
+                    && matches!(fs::metadata(root), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    return Err(UpgradeError::missing_project());
+                }
+                return Err(UpgradeError::io(code, rel, &e));
+            }
+            meta = fs::symlink_metadata(&dir);
+        }
+        // On Windows, std excludes name surrogates (including junctions)
+        // from both is_dir and is_file. Other reparse points such as
+        // ordinary cloud or compressed files retain their regular type.
+        match meta {
+            Ok(meta) if meta.is_dir() => {}
             Err(e) => return Err(UpgradeError::io("upgrade.read_failed", rel, &e)),
             Ok(_) => {
                 return Err(UpgradeError::new(
@@ -239,25 +302,12 @@ fn check_parents(root: &Path, rel: &str) -> Result<(), UpgradeError> {
     Ok(())
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.is_symlink()
-    }
-}
-
 /// Reads a regular file of at most [`MAX_UPGRADE_FILE_BYTES`].
 fn read_capped(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
     check_parents(root, rel).map_err(|e| e.message)?;
     let path = root.join(rel);
     let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || is_link(&meta) {
+    if !meta.is_file() {
         return Err("Not a regular file (a link, folder or device).".into());
     }
     if meta.len() > MAX_UPGRADE_FILE_BYTES {
@@ -375,8 +425,23 @@ fn busy() -> UpgradeError {
 
 struct Held(fs::File);
 
+fn root_error(error: &io::Error) -> UpgradeError {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            return busy();
+        }
+    }
+    if error.kind() == io::ErrorKind::NotFound {
+        UpgradeError::missing_project()
+    } else {
+        UpgradeError::io("upgrade.lock_failed", ".", error)
+    }
+}
+
 impl Held {
-    fn take(file: fs::File, write: bool) -> Result<Self, UpgradeError> {
+    fn take(file: fs::File, write: bool, path: &str) -> Result<Self, UpgradeError> {
         let lock = if write {
             file.try_lock()
         } else {
@@ -384,10 +449,12 @@ impl Held {
         };
         match lock {
             Ok(()) => Ok(Self(file)),
-            Err(fs::TryLockError::WouldBlock) => Err(busy()),
-            Err(fs::TryLockError::Error(e)) => {
-                Err(UpgradeError::io("upgrade.lock_failed", UPGRADE_DIR, &e))
-            }
+            Err(fs::TryLockError::WouldBlock) => Err(busy().at(path)),
+            Err(fs::TryLockError::Error(e)) => Err(UpgradeError::new(
+                "upgrade.lock_failed",
+                format!("Could not lock {path} for project access. {e}"),
+                "Check filesystem locking support. If the volume cannot take locks, copy the complete project and journal to a local filesystem with locking before retrying.",
+            ).at(path).compare("a working filesystem lock", e.to_string())),
         }
     }
 }
@@ -404,37 +471,44 @@ impl Drop for Held {
 // creation of the persistent access file.
 #[cfg(not(windows))]
 fn directory_guard(root: &Path, write: bool) -> Result<Held, UpgradeError> {
-    let dir = fs::File::open(root).map_err(|e| UpgradeError::io("upgrade.lock_failed", ".", &e))?;
-    Held::take(dir, write)
+    let dir = fs::File::open(root).map_err(|e| root_error(&e))?;
+    Held::take(dir, write, ".")
 }
 
 #[cfg(windows)]
 fn directory_guard(root: &Path, write: bool) -> Result<Held, UpgradeError> {
     use std::os::windows::fs::OpenOptionsExt;
-    // Windows byte-range locks do not work on directory handles. A reader opens
-    // the directory for listing. Excluding FILE_SHARE_READ conflicts in either order.
+    // A first reader denies only directory write access. FILE_ADD_FILE
+    // (the FILE_WRITE_DATA bit) conflicts with that handle in either order.
+    // The writer shares reads, including a working directory or watcher.
+    const FILE_LIST_DIRECTORY: u32 = 1;
+    const FILE_ADD_FILE: u32 = 2;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_READ: u32 = 1;
     const FILE_SHARE_WRITE: u32 = 2;
     const FILE_SHARE_DELETE: u32 = 4;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    let mut options = fs::OpenOptions::new();
-    options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-    if write {
-        options.share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-    }
-    options.open(root).map(Held).map_err(|e| {
-        if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
-            busy()
+    let share = FILE_SHARE_READ | FILE_SHARE_DELETE;
+    fs::OpenOptions::new()
+        .access_mode(if write {
+            FILE_ADD_FILE
         } else {
-            UpgradeError::io("upgrade.lock_failed", ".", &e)
-        }
-    })
+            FILE_LIST_DIRECTORY
+        })
+        .share_mode(if write {
+            share | FILE_SHARE_WRITE
+        } else {
+            share
+        })
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+        .map(Held)
+        .map_err(|e| root_error(&e))
 }
 
 fn regular_or_missing(root: &Path, rel: &str) -> Result<bool, UpgradeError> {
     check_parents(root, rel)?;
     match fs::symlink_metadata(root.join(rel)) {
-        Ok(m) if m.is_file() && !is_link(&m) => Ok(true),
+        Ok(m) if m.is_file() => Ok(true),
         Ok(_) => Err(UpgradeError::new(
             "upgrade.unsafe_path",
             format!("{rel} is not a regular project file."),
@@ -446,49 +520,92 @@ fn regular_or_missing(root: &Path, rel: &str) -> Result<bool, UpgradeError> {
     }
 }
 
-/// Return whether a leftover marker was actually observed. If no marker
-/// existed, a concurrent legacy writer can still win the exclusive create.
-fn stale_marker(root: &Path) -> Result<bool, UpgradeError> {
+/// Return the bytes of a stale marker, if one was observed. Hold the access
+/// lock or the first-reader directory guard while checking the marker.
+fn stale_marker(root: &Path) -> Result<Option<Vec<u8>>, UpgradeError> {
     let rel = format!("{UPGRADE_DIR}/{LOCK_FILE}");
     let Some(bytes) = read_optional(root, &rel)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    // Every current marker was created while holding the OS access lock. Once
-    // that lock is ours, a remaining current marker belongs to a stopped writer.
-    if bytes.starts_with(b"patina-v2:") {
-        return Ok(true);
+    let parsed = std::str::from_utf8(&bytes).ok().and_then(|text| {
+        // Legacy actors are one whitespace-free token. A separate tag
+        // distinguishes us even when a legacy actor is "patina-v2:live".
+        // Keep the timestamp last so legacy readers can still parse it.
+        let (holder, seconds) = text.strip_suffix('\n')?.rsplit_once(' ')?;
+        let (actor, current) = holder
+            .strip_prefix("patina-v2: ")
+            .map_or((holder, false), |name| (name, true));
+        if actor.chars().any(char::is_whitespace) || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some((current, seconds.parse::<u64>().ok()?))
+    });
+    let expired = match parsed {
+        // A current marker left behind while we hold the OS lock belongs to
+        // a stopped writer. A legacy marker relies on its recorded time.
+        Some((true, _)) => true,
+        Some((false, taken)) => unix_seconds().saturating_sub(taken) > LOCK_STALE_AFTER_S,
+        None => {
+            // Older writers could stop between creating the file and writing
+            // its timestamp. Give them the same grace period from last write.
+            let modified = fs::symlink_metadata(root.join(&rel))
+                .and_then(|m| m.modified())
+                .map_err(|e| UpgradeError::io("upgrade.lock_failed", &rel, &e))?;
+            modified
+                .elapsed()
+                .is_ok_and(|age| age.as_secs() > LOCK_STALE_AFTER_S)
+        }
+    };
+    if expired {
+        return Ok(Some(bytes));
     }
-    let taken = std::str::from_utf8(&bytes)
-        .ok()
-        .and_then(|s| s.split_whitespace().next_back()?.parse::<u64>().ok());
-    if taken.is_some_and(|t| unix_seconds().saturating_sub(t) > LOCK_STALE_AFTER_S) {
-        Ok(true)
+    let message = if parsed.is_none() {
+        "The upgrade lock marker is incomplete or malformed. A writer may still be starting."
     } else {
-        Err(busy())
+        "An earlier Patina may still be upgrading or restoring this project."
+    };
+    Err(UpgradeError::new(
+        "upgrade.busy",
+        message,
+        format!("Wait for the writer to finish. If it stopped, retry after the {LOCK_STALE_AFTER_S}-second lock timeout."),
+    ).at(&rel))
+}
+
+fn remove_stale_marker(root: &Path, expected: &[u8]) -> Result<(), UpgradeError> {
+    // A legacy writer can have replaced an empty marker with another
+    // empty marker. Recheck expiry as well as bytes before taking over.
+    if stale_marker(root)?.as_deref() != Some(expected) {
+        return Err(busy());
     }
+    let rel = format!("{UPGRADE_DIR}/{LOCK_FILE}");
+    fs::remove_file(root.join(&rel)).map_err(|e| UpgradeError::io("upgrade.lock_failed", &rel, &e))
 }
 
 struct ReadGuard {
-    _directory: Held,
-    _access: Option<Held>,
+    _pin: Held,
 }
 
 impl ReadGuard {
     fn take(root: &Path) -> Result<Self, UpgradeError> {
-        let directory = directory_guard(root, false)?;
         let rel = format!("{UPGRADE_DIR}/{ACCESS_FILE}");
-        let access = if regular_or_missing(root, &rel)? {
+        let access = || -> Result<Option<Held>, UpgradeError> {
+            if !regular_or_missing(root, &rel)? {
+                return Ok(None);
+            }
             let file = fs::File::open(root.join(&rel))
                 .map_err(|e| UpgradeError::io("upgrade.lock_failed", &rel, &e))?;
-            Some(Held::take(file, false)?)
-        } else {
-            None
+            Held::take(file, false, &rel).map(Some)
         };
-        stale_marker(root)?;
-        Ok(Self {
-            _directory: directory,
-            _access: access,
-        })
+        let pin = if let Some(file) = access()? {
+            file
+        } else {
+            let directory = directory_guard(root, false)?;
+            // A first writer may have created and locked the access file
+            // between the lookup and our directory open. Recheck while pinned.
+            access()?.unwrap_or(directory)
+        };
+        let _ = stale_marker(root)?;
+        Ok(Self { _pin: pin })
     }
 }
 
@@ -543,16 +660,17 @@ pub fn project_read(root: &Path) -> Result<ProjectRead, UpgradeError> {
 /// legacy marker's timeout. The marker still coordinates with older hosts.
 struct Lock {
     marker: PathBuf,
+    contents: String,
     _access: Held,
 }
 
 impl Lock {
     fn take(root: &Path, actor: &str) -> Result<Self, UpgradeError> {
         let rel = format!("{UPGRADE_DIR}/{ACCESS_FILE}");
+        fs::metadata(root).map_err(|e| root_error(&e))?;
+        walk_parents(root, &rel, Some("upgrade.backup_failed"))?;
         regular_or_missing(root, &rel)?;
         let base = root.join(UPGRADE_DIR);
-        fs::create_dir_all(&base)
-            .map_err(|e| UpgradeError::io("upgrade.backup_failed", UPGRADE_DIR, &e))?;
         let access = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -560,43 +678,62 @@ impl Lock {
             .truncate(false)
             .open(base.join(ACCESS_FILE))
             .map_err(|e| UpgradeError::io("upgrade.lock_failed", &rel, &e))?;
-        let access = Held::take(access, true)?;
+        let access = Held::take(access, true, &rel)?;
         // Any reader that saw no access file still holds the directory. All
         // later readers see the exclusively locked file, so let go of the
         // directory before listing it (important for Windows share modes).
         drop(directory_guard(root, true)?);
         let marker = base.join(LOCK_FILE);
-        if stale_marker(root)?
-            && let Err(e) = fs::remove_file(&marker)
-            && e.kind() != io::ErrorKind::NotFound
-        {
-            return Err(UpgradeError::io("upgrade.lock_failed", LOCK_FILE, &e));
-        }
-        let mut file = fs::File::create_new(&marker).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                busy()
-            } else {
-                UpgradeError::io("upgrade.lock_failed", LOCK_FILE, &e)
-            }
-        })?;
-        let held = Self {
-            marker,
-            _access: access,
-        };
+        let marker_rel = format!("{UPGRADE_DIR}/{LOCK_FILE}");
+        let lock_error = |e: io::Error| UpgradeError::io("upgrade.lock_failed", &marker_rel, &e);
+        let prior = stale_marker(root)?;
         let actor: String = actor
             .chars()
             .filter(|c| !c.is_whitespace())
             .take(100)
             .collect();
-        writeln!(file, "patina-v2:{actor} {}", unix_seconds())
-            .map_err(|e| UpgradeError::io("upgrade.lock_failed", LOCK_FILE, &e))?;
+        let contents = format!("patina-v2: {actor} {}\n", unix_seconds());
+        let mut staged = tempfile::Builder::new()
+            .prefix("lock-")
+            .suffix(TMP_SUFFIX)
+            .tempfile_in(&base)
+            .map_err(lock_error)?;
+        staged
+            .as_file_mut()
+            .write_all(contents.as_bytes())
+            .map_err(lock_error)?;
+        staged.as_file().sync_all().map_err(lock_error)?;
+
+        // Leave any writer that appeared while preparing our marker alone.
+        // A competing create after this check wins the name atomically.
+        if let Some(old) = prior {
+            remove_stale_marker(root, &old)?;
+        }
+        publish_new(staged.into_temp_path(), &marker, contents.as_bytes()).map_err(|e| {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                busy()
+            } else {
+                lock_error(e.error)
+            }
+        })?;
+        let held = Self {
+            marker,
+            contents,
+            _access: access,
+        };
+        sync_parent(&held.marker).map_err(lock_error)?;
         Ok(held)
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.marker);
+        // A legacy host can replace an expired marker. Never unlink its lock.
+        if let Some(base) = self.marker.parent()
+            && read_capped(base, LOCK_FILE).as_deref() == Ok(self.contents.as_bytes())
+        {
+            let _ = fs::remove_file(&self.marker);
+        }
     }
 }
 
@@ -627,8 +764,22 @@ pub enum Fault {
     StopAfterRenames(usize),
     /// A save to a dependency or to a path that was already published.
     EditPathBeforeRenameAt(usize, &'static str, &'static [u8]),
+    /// A dependency or another file disappears during publication.
+    RemovePathBeforeRenameAt(usize, &'static str),
     /// Damage a staged output before its read-back verification.
     CorruptStageAt(usize),
+    /// The active record has been renamed, but the directory sync fails.
+    FailStartSync,
+    /// Roll back a published file, then fail to replace the active journal.
+    FailUndoJournal,
+    /// Roll back a published file, then fail to sync the restored directory entry.
+    FailUndoSync,
+    /// The committed record is visible but its directory cannot be synced.
+    FailCommitSync,
+    /// The committed record cannot be synced or replaced with an active record.
+    FailCommitRecovery,
+    /// A directory still cannot be synced on a retry after a stopped rollback.
+    FailResumeSync,
 }
 
 /// Applies the reviewed plan. Refuses unless a fresh plan has the same `plan_id`, nothing
@@ -661,7 +812,8 @@ pub fn apply_with_fault(
             "upgrade.stale_plan",
             "The project changed since this plan was made, or the plan ID is wrong.",
             "Run the dry run again, review it, and apply its new plan_id.",
-        ));
+        )
+        .at("plan_id"));
     }
     match plan.status {
         PlanStatus::Current => {
@@ -755,11 +907,7 @@ fn backup_originals(dir: &Path, edits: &[Edit<'_>], report: &str) -> Result<(), 
         if let Some(before) = edit.before {
             let rel = format!("before/{}", edit.path);
             let dest = dir.join(&rel);
-            check_parents(dir, &rel)?;
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| UpgradeError::io("upgrade.backup_failed", edit.path, &e))?;
-            }
+            walk_parents(dir, &rel, Some("upgrade.backup_failed"))?;
             write_new(&dest, before)
                 .and_then(|()| sync_parent(&dest))
                 .map_err(|e| UpgradeError::io("upgrade.backup_failed", edit.path, &e))?;
@@ -793,7 +941,13 @@ fn check_review(
         let current = read_optional(root, &input.path)?;
         let identity = current.as_deref().map(sha256_hex);
         if identity.as_ref() != input.before.as_ref().map(|b| &b.sha256) {
-            return Err(UpgradeError::stale(&input.path));
+            return Err(UpgradeError::stale(&input.path).compare(
+                input
+                    .before
+                    .as_ref()
+                    .map_or("absent", |b| b.sha256.as_str()),
+                identity.as_deref().unwrap_or("absent"),
+            ));
         }
     }
     let mut expected: BTreeSet<_> = sources.iter().map(String::as_str).collect();
@@ -809,9 +963,20 @@ fn check_review(
     let scan = source_scan(root)?;
     let current: BTreeSet<_> = scan.files.iter().map(String::as_str).collect();
     if let Some(changed) = expected.symmetric_difference(&current).next() {
-        return Err(UpgradeError::stale(changed));
+        let (before, after) = if expected.contains(changed) {
+            ("present", "absent")
+        } else {
+            ("absent", "present")
+        };
+        return Err(UpgradeError::stale(changed).compare(before, after));
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct Rollback {
+    failed: Option<UpgradeError>,
+    unsynced: Option<UpgradeError>,
 }
 
 /// Both directions use the same prepare, publish, verify and rollback protocol.
@@ -824,24 +989,145 @@ struct Publication<'a> {
     fault: Fault,
 }
 
+/// A failed no-clobber publication. The caller owns recovery of its other files.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct CreateFailure {
+    /// The original filesystem error.
+    pub error: io::Error,
+    /// Publication started, but the final file could not be safely removed
+    /// or its directory entry could not be confirmed durable.
+    pub incomplete: bool,
+}
+
+impl From<io::Error> for CreateFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            incomplete: false,
+        }
+    }
+}
+
+/// For a command publishing a new project manifest. The caller has already
+/// validated the destination and owns the project directory. Never replace
+/// a competing creation, even on filesystems without hard links.
+#[doc(hidden)]
+pub fn publish_new_file(destination: &Path, reviewed: &[u8]) -> Result<(), CreateFailure> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing project directory."))?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".patina-new-")
+        .suffix(TMP_SUFFIX)
+        .tempfile_in(parent)?;
+    staged.write_all(reviewed)?;
+    staged.as_file().sync_all()?;
+    publish_new(staged.into_temp_path(), destination, reviewed)?;
+    sync_parent(destination).map_err(|error| CreateFailure {
+        error,
+        incomplete: true,
+    })
+}
+
+// Prefer atomic publication. Some Unix filesystems support neither
+// no-replace renames nor hard links. Never fall back for an existing target.
+fn publish_new(
+    stage: tempfile::TempPath,
+    dest: &Path,
+    reviewed: &[u8],
+) -> Result<(), CreateFailure> {
+    #[cfg(not(unix))]
+    let _ = reviewed;
+    match stage.persist_noclobber(dest) {
+        Ok(()) => Ok(()),
+        #[cfg(unix)]
+        Err(e) if matches!(e.error.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput)
+            || e.error.raw_os_error() == Some(1) /* EPERM for hard links */ => {
+            create_reviewed(dest, reviewed, |file| {
+                file.write_all(reviewed)?;
+                file.sync_all()
+            })
+        }
+        Err(e) => Err(e.error.into()),
+    }
+}
+
+#[cfg(unix)]
+fn create_reviewed(
+    dest: &Path,
+    reviewed: &[u8],
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> Result<(), CreateFailure> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .open(dest)?;
+    if let Err(error) = write(&mut file) {
+        let incomplete = remove_our_prefix(&mut file, dest, reviewed).is_err();
+        return Err(CreateFailure { error, incomplete });
+    }
+    Ok(())
+}
+
+// Keep the handle open so its inode cannot be reused. Refuse to unlink
+// a replacement, an in-place edit, or even a shorter matching prefix.
+#[cfg(unix)]
+fn remove_our_prefix(file: &mut fs::File, dest: &Path, reviewed: &[u8]) -> io::Result<()> {
+    use std::{io::Seek, os::unix::fs::MetadataExt};
+    let changed = || io::Error::other("The partial output changed.");
+    let written = file.stream_position()?;
+    let expected = usize::try_from(written)
+        .ok()
+        .and_then(|len| reviewed.get(..len))
+        .ok_or_else(changed)?;
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    (&*file).take(written).read_to_end(&mut bytes)?;
+    if bytes != expected {
+        return Err(changed());
+    }
+    let held = file.metadata()?;
+    let path = fs::symlink_metadata(dest)?;
+    if held.dev() != path.dev() || held.ino() != path.ino() || path.len() != written {
+        return Err(changed());
+    }
+    fs::remove_file(dest)?;
+    sync_parent(dest)
+}
+
 impl Publication<'_> {
     fn error(&self, path: &str, err: &io::Error) -> UpgradeError {
-        let code = if self.restoring {
+        UpgradeError::io(self.failure_code(), path, err)
+    }
+
+    fn failure_code(&self) -> &'static str {
+        if self.restoring {
             "upgrade.restore_failed"
         } else {
             "upgrade.write_failed"
-        };
-        UpgradeError::io(code, path, err)
+        }
     }
 
     fn check(&self, path: &str, expected: Option<&[u8]>) -> Result<(), UpgradeError> {
-        if read_optional(self.root, path)?.as_deref() == expected {
-            Ok(())
-        } else if self.restoring {
-            Err(changed(self.id, path))
-        } else {
-            Err(UpgradeError::stale(path))
+        let current = read_optional(self.root, path)?;
+        if current.as_deref() == expected {
+            return Ok(());
         }
+        let error = if self.restoring {
+            changed(self.id, path)
+        } else {
+            UpgradeError::stale(path)
+        };
+        Err(error.compare(
+            expected.map(sha256_hex).as_deref().unwrap_or("absent"),
+            current
+                .as_deref()
+                .map(sha256_hex)
+                .as_deref()
+                .unwrap_or("absent"),
+        ))
     }
 
     fn staged(&self, path: &str) -> String {
@@ -873,13 +1159,17 @@ impl Publication<'_> {
     }
 
     fn verify_stage(&self, edit: Edit<'_>) -> Result<(), UpgradeError> {
-        if let Some(bytes) = edit.after
-            && read_capped(self.dir, &self.staged(edit.path)).as_deref() != Ok(bytes)
-        {
-            return Err(self.error(
-                edit.path,
-                &io::Error::other("Staged data did not match its reviewed bytes."),
-            ));
+        if let Some(bytes) = edit.after {
+            let staged = read_capped(self.dir, &self.staged(edit.path));
+            if staged.as_deref() != Ok(bytes) {
+                let actual = staged.map_or_else(|reason| reason, |data| sha256_hex(&data));
+                return Err(self
+                    .error(
+                        edit.path,
+                        &io::Error::other("Staged data did not match its reviewed bytes."),
+                    )
+                    .compare(sha256_hex(bytes), actual));
+            }
         }
         Ok(())
     }
@@ -893,27 +1183,45 @@ impl Publication<'_> {
     fn place(&self, edit: Edit<'_>) -> Result<(), UpgradeError> {
         let dest = self.root.join(edit.path);
         let stage = self.dir.join(self.staged(edit.path));
-        if edit.before.is_none()
-            && let Some(parent) = dest.parent()
-        {
-            check_parents(self.root, edit.path)?;
-            fs::create_dir_all(parent).map_err(|e| self.error(edit.path, &e))?;
+        if edit.before.is_none() {
+            walk_parents(self.root, edit.path, Some(self.failure_code()))?;
         }
         self.verify_stage(edit)?;
         self.check(edit.path, edit.before)?;
         let result = match (edit.before, edit.after) {
-            // An exclusive create cannot replace a new save that lands after
-            // the absence check. Both names point at the verified staged file.
-            (None, Some(_)) => fs::hard_link(stage, dest),
+            // A save can win the name after the last absence check.
+            (None, Some(bytes)) => {
+                let stage = tempfile::TempPath::try_from_path(stage)
+                    .map_err(|e| self.error(edit.path, &e))?;
+                match publish_new(stage, &dest, bytes) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.incomplete => {
+                        let mut error = self.error(edit.path, &e.error);
+                        error.code = "upgrade.rollback_incomplete";
+                        return Err(error);
+                    }
+                    Err(e) => Err(e.error),
+                }
+            }
             (Some(_), Some(_)) => fs::rename(stage, dest),
             (Some(_), None) => fs::remove_file(dest),
             (None, None) => Ok(()),
         };
-        result.map_err(|e| self.error(edit.path, &e))
+        result.map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists && edit.before.is_none() {
+                if self.restoring {
+                    changed(self.id, edit.path)
+                } else {
+                    UpgradeError::stale(edit.path)
+                }
+            } else {
+                self.error(edit.path, &e)
+            }
+        })
     }
 
-    fn undo(&self, edits: &[Edit<'_>]) -> Option<String> {
-        let mut failed = None;
+    fn undo(&self, edits: &[Edit<'_>]) -> Rollback {
+        let mut rollback = Rollback::default();
         for edit in edits.iter().rev() {
             let result = (|| {
                 if read_optional(self.root, edit.path)?.as_deref() == edit.before {
@@ -928,33 +1236,81 @@ impl Publication<'_> {
                     path: edit.path,
                     before: edit.after,
                     after: edit.before,
-                })?;
-                sync_parent(&self.root.join(edit.path)).map_err(|e| self.error(edit.path, &e))
+                })
             })();
-            if result.is_err() && failed.is_none() {
-                failed = Some(edit.path.to_owned());
+            if let Err(mut error) = result {
+                error.path = Some(edit.path.to_owned());
+                rollback.failed.get_or_insert(error);
+            } else {
+                let sync = if self.fault == Fault::FailUndoSync {
+                    Err(io::Error::other(
+                        "Injected rollback directory sync failure.",
+                    ))
+                } else {
+                    sync_parent(&self.root.join(edit.path))
+                };
+                if let Err(e) = sync {
+                    rollback
+                        .unsynced
+                        .get_or_insert_with(|| self.error(edit.path, &e));
+                }
             }
         }
-        failed
+        rollback
     }
 
     fn inject(&self, index: usize, path: &str) -> Result<(), UpgradeError> {
         let write = match self.fault {
             Fault::EditBeforeRenameAt(i, text) if i == index => Some((path, text.as_bytes())),
             Fault::EditPathBeforeRenameAt(i, target, bytes) if i == index => Some((target, bytes)),
+            Fault::RemovePathBeforeRenameAt(i, target) if i == index => {
+                if !crate::valid_output_path(target) || !regular_or_missing(self.root, target)? {
+                    return Err(UpgradeError::stale(target));
+                }
+                return fs::remove_file(self.root.join(target)).map_err(|e| self.error(target, &e));
+            }
             Fault::FailRenameAt(i) if i == index => {
                 return Err(self.error(path, &io::Error::other("Injected publication failure.")));
             }
             _ => None,
         };
         if let Some((target, bytes)) = write {
-            if !crate::valid_output_path(target) {
+            let source = target
+                .strip_suffix(crate::RECOVERY_COPY_SUFFIX)
+                .unwrap_or(target);
+            if !crate::valid_output_path(source) {
                 return Err(UpgradeError::stale(target));
             }
             regular_or_missing(self.root, target)?;
             fs::write(self.root.join(target), bytes).map_err(|e| self.error(target, &e))?;
         }
         Ok(())
+    }
+
+    fn recovery_required(
+        &self,
+        original: &UpgradeError,
+        failure: &UpgradeError,
+        placed: usize,
+    ) -> UpgradeError {
+        let state = if placed == 0 {
+            "No project files were published."
+        } else {
+            "The files were rolled back."
+        };
+        UpgradeError::new(
+            "upgrade.recovery_required",
+            format!(
+                "{} {state} The journal could not be updated safely. {}",
+                original.message, failure.message
+            ),
+            format!(
+                "Check the volume, then run status. Restore upgrade {} if it is interrupted.",
+                self.id
+            ),
+        )
+        .at(&format!("{UPGRADE_DIR}/{}/record.json", self.id))
+        .compare("confirmed rollback and journal update", &failure.message)
     }
 
     fn run(
@@ -971,13 +1327,16 @@ impl Publication<'_> {
             "applying"
         };
         let mut placed = 0;
-        let mut started = false;
+        // Rename makes a journal visible before its directory sync can confirm
+        // durability. Only undo files under a visible, active journal.
+        let mut active_visible = false;
         let outcome: Result<bool, UpgradeError> = (|| {
             self.stage(edits)?;
             review(false)?;
             journal["status"] = json!(active);
-            write_record(self.dir, journal)?;
-            started = true;
+            publish_record(self.dir, journal)?;
+            active_visible = true;
+            sync_record(self.dir, self.fault == Fault::FailStartSync)?;
             for (i, &edit) in edits.iter().enumerate() {
                 if self.fault == Fault::StopAfterRenames(i) {
                     return Ok(false);
@@ -985,6 +1344,12 @@ impl Publication<'_> {
                 self.inject(i, edit.path)?;
                 self.place(edit)?;
                 placed = i + 1;
+                if matches!(self.fault, Fault::FailUndoSync | Fault::FailUndoJournal) {
+                    return Err(self.error(
+                        edit.path,
+                        &io::Error::other("Injected publication failure."),
+                    ));
+                }
                 sync_parent(&self.root.join(edit.path)).map_err(|e| self.error(edit.path, &e))?;
             }
             if self.fault == Fault::StopAfterRenames(placed) {
@@ -1003,7 +1368,41 @@ impl Publication<'_> {
                 journal["restored_by"] = json!(actor);
                 journal["restored_unix_s"] = json!(unix_seconds());
             }
-            write_record(self.dir, journal)?;
+            publish_record(self.dir, journal)?;
+            active_visible = false;
+            let fail = matches!(
+                self.fault,
+                Fault::FailCommitSync | Fault::FailCommitRecovery
+            );
+            if let Err(error) = sync_record(self.dir, fail) {
+                // The complete generation is already visible. If we can't first
+                // restore the recovery barrier, leave all the files together.
+                journal["status"] = json!(active);
+                if self.restoring
+                    && let Some(fields) = journal.as_object_mut()
+                {
+                    fields.remove("restored_by");
+                    fields.remove("restored_unix_s");
+                }
+                let reset = if self.fault == Fault::FailCommitRecovery {
+                    Err(record_failure(&io::Error::other(
+                        "Injected journal update failure.",
+                    )))
+                } else {
+                    write_record(self.dir, journal)
+                };
+                if let Err(reset) = reset {
+                    return Err(UpgradeError::new(
+                        "upgrade.record_unconfirmed",
+                        format!("All files were published. The journal update could not be confirmed. {} {}", error.message, reset.message),
+                        format!("Check the volume and run status before editing. Restore upgrade {} if it is interrupted.", self.id),
+                    )
+                    .at(&format!("{UPGRADE_DIR}/{}/record.json", self.id))
+                    .compare("a synced final journal", &error.message));
+                }
+                active_visible = true;
+                return Err(error);
+            }
             Ok(true)
         })();
         if matches!(outcome, Ok(false)) {
@@ -1014,20 +1413,35 @@ impl Publication<'_> {
         let Err(mut error) = outcome else {
             return outcome;
         };
-        if !started {
+        if !active_visible {
             return Err(error);
         }
-        let failed = self.undo(&edits[..placed]);
+        let rollback = self.undo(&edits[..placed]);
         self.clear_stages(edits);
+        if self.restoring
+            && let Some(fields) = journal.as_object_mut()
+        {
+            fields.remove("restored_by");
+            fields.remove("restored_unix_s");
+        }
         journal["error"] = json!(error.message);
-        if let Some(path) = failed {
+        if let Some(failure) = rollback
+            .failed
+            .as_ref()
+            .or_else(|| (error.code == "upgrade.rollback_incomplete").then_some(&error))
+        {
+            let path = failure.path.as_deref().unwrap_or("record.json");
             journal["status"] = json!(active);
             let _ = write_record(self.dir, journal);
             return Err(UpgradeError::new(
                 "upgrade.rollback_incomplete",
-                format!("{} Could not roll back {path} without risking a later edit.", error.message),
+                format!("Could not roll back {path}. {}", failure.message),
                 format!("Keep a copy of {path}. Compare it with upgrade {} and restore that upgrade to finish recovery.", self.id),
-            ).at(&path));
+            ).at(path));
+        }
+        if let Some(failure) = rollback.unsynced {
+            // Leave the existing active record in place for a safe retry.
+            return Err(self.recovery_required(&error, &failure, placed));
         }
         journal["status"] = if self.restoring || placed == 0 {
             prior
@@ -1037,12 +1451,17 @@ impl Publication<'_> {
         if !self.restoring {
             remove_empty_dirs(self.root, journal);
         }
-        if write_record(self.dir, journal).is_err() {
-            error.hint = format!(
-                "The files were rolled back. Restore upgrade {} to close the interrupted journal.",
-                self.id
-            );
-        } else if placed > 0 {
+        let close = if self.fault == Fault::FailUndoJournal {
+            Err(record_failure(&io::Error::other(
+                "Injected rollback journal update failure.",
+            )))
+        } else {
+            write_record(self.dir, journal)
+        };
+        if let Err(failure) = close {
+            return Err(self.recovery_required(&error, &failure, placed));
+        }
+        if placed > 0 {
             error.hint = format!("Every original was put back. {}", error.hint);
         }
         Err(error)
@@ -1052,7 +1471,20 @@ impl Publication<'_> {
 #[cfg(unix)]
 fn sync_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::File::open(parent)?.sync_all()?;
+        let dir = fs::File::open(parent)?;
+        if !dir.metadata()?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        // Some network and removable volumes don't implement directory sync.
+        // Never apply this exception to file contents or to an actual I/O failure.
+        if let Err(e) = dir.sync_all()
+            && !matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            )
+        {
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -1073,6 +1505,24 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn write_record(dir: &Path, record: &Value) -> Result<(), UpgradeError> {
+    publish_record(dir, record)?;
+    sync_record(dir, false)
+}
+
+fn record_failure(e: &io::Error) -> UpgradeError {
+    UpgradeError::io("upgrade.record_failed", "record.json", e)
+}
+
+fn sync_record(dir: &Path, fail: bool) -> Result<(), UpgradeError> {
+    if fail {
+        return Err(record_failure(&io::Error::other(
+            "Injected journal directory sync failure.",
+        )));
+    }
+    sync_parent(&dir.join("record.json")).map_err(|e| record_failure(&e))
+}
+
+fn publish_record(dir: &Path, record: &Value) -> Result<(), UpgradeError> {
     let text = crate::pretty_json(record).map_err(|e| {
         UpgradeError::new(
             "upgrade.record_failed",
@@ -1092,14 +1542,12 @@ fn write_record(dir: &Path, record: &Value) -> Result<(), UpgradeError> {
     let _ = fs::remove_file(&tmp);
     write_new(&tmp, text.as_bytes())
         .and_then(|()| fs::rename(&tmp, dir.join("record.json")))
-        .and_then(|()| sync_parent(&tmp))
-        .map_err(|e| UpgradeError::io("upgrade.record_failed", "record.json", &e))
+        .map_err(|e| record_failure(&e))
 }
 
 fn new_record_dir(root: &Path) -> Result<(u64, PathBuf), UpgradeError> {
     let base = root.join(UPGRADE_DIR);
-    fs::create_dir_all(&base)
-        .map_err(|e| UpgradeError::io("upgrade.backup_failed", UPGRADE_DIR, &e))?;
+    // Lock::take already created and pinned the journal directory.
     let mut next = record_ids(root)?
         .last()
         .copied()
@@ -1293,6 +1741,55 @@ fn charge(bytes: &[u8], remaining: &mut u64) -> Result<(), UpgradeError> {
     Ok(())
 }
 
+// An interruption during the very first v1 restore can leave an exact
+// prefix, even an empty file. Replace only that confirmed prefix with a
+// complete, synced copy. Appending to it could also modify a hard link.
+fn preserve_v1(dir: &Path, original: &Value) -> Result<(), UpgradeError> {
+    const COPY: &str = "record-v1.json";
+    let path = dir.join(COPY);
+    let failed = |e: io::Error| UpgradeError::io("upgrade.backup_failed", COPY, &e);
+    let mismatch =
+        || record::damaged("The version 1 journal backup differs from the original.").at(COPY);
+    let old = read_capped(dir, "record.json").map_err(record::damaged)?;
+    if serde_json::from_slice::<Value>(&old).ok().as_ref() != Some(original) {
+        return Err(record::damaged(
+            "The original version 1 journal changed during restore.",
+        ));
+    }
+    if regular_or_missing(dir, COPY)? {
+        let prefix = read_capped(dir, COPY).map_err(record::damaged)?;
+        if !old.starts_with(&prefix) {
+            return Err(mismatch());
+        }
+        if prefix.len() < old.len() {
+            let mut staged = tempfile::Builder::new()
+                .prefix("record-v1-")
+                .suffix(TMP_SUFFIX)
+                .tempfile_in(dir)
+                .map_err(failed)?;
+            staged
+                .write_all(&old)
+                .and_then(|()| staged.as_file().sync_all())
+                .map_err(failed)?;
+            if read_capped(dir, "record.json").as_deref() != Ok(old.as_slice())
+                || read_capped(dir, COPY).as_deref() != Ok(prefix.as_slice())
+            {
+                return Err(mismatch());
+            }
+            staged.persist(&path).map_err(|e| failed(e.error))?;
+        }
+    } else {
+        write_new(&path, &old).map_err(failed)?;
+    }
+    sync_parent(&path).map_err(failed)?;
+    if read_capped(dir, COPY).as_deref() != Ok(old.as_slice())
+        || read_capped(dir, "record.json").as_deref() != Ok(old.as_slice())
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 /// Undoes an applied or interrupted upgrade. A stopped restore is resumable
 /// with the same record ID. Already restored files are kept unchanged.
 pub fn restore(root: &Path, id: u64, actor: &str) -> Result<RestoreReceipt, UpgradeError> {
@@ -1325,7 +1822,9 @@ pub fn restore_with_fault(
         ));
     }
     let legacy = doc["format_version"] == 1;
+    let original = legacy.then(|| doc.clone());
     let (mut journal, entries) = record::for_restore(doc).map_err(record::damaged)?;
+    record::check_restore_paths(&entries)?;
     let dir = root.join(UPGRADE_DIR).join(id.to_string());
     let mut receipt = RestoreReceipt {
         record: id,
@@ -1339,6 +1838,7 @@ pub fn restore_with_fault(
     let mut actions = Vec::new();
     let mut unchanged = Vec::new();
     let mut conflict = None;
+    let mut unexpected_creation = false;
     let mut incomplete_backup = None;
     let mut remaining = crate::MAX_TRANSACTION_BYTES;
     for entry in &entries {
@@ -1348,21 +1848,25 @@ pub fn restore_with_fault(
             None => None,
             Some(expected) => {
                 let rel = format!("before/{}", entry.path);
-                let data = read_capped(&dir, &rel).and_then(|bytes| {
-                    if sha256_hex(&bytes) == *expected {
-                        Ok(bytes)
-                    } else {
-                        Err("The backup does not match its recorded hash.".into())
-                    }
-                });
+                let data = read_capped(&dir, &rel)
+                    .map_err(|reason| (reason, "unreadable".to_owned()))
+                    .and_then(|bytes| {
+                        let got = sha256_hex(&bytes);
+                        if got == *expected {
+                            Ok(bytes)
+                        } else {
+                            Err(("The backup does not match its recorded hash.".into(), got))
+                        }
+                    });
                 match data {
                     Ok(bytes) => Some(bytes),
-                    Err(reason) => {
+                    Err((reason, got)) => {
                         let error = record::damaged(format!(
                             "Cannot verify the backup of {}. {reason}",
                             entry.path
                         ))
-                        .at(&entry.path);
+                        .at(&entry.path)
+                        .compare(expected, got);
                         // V1 marked the journal applying before writing its backups.
                         // A stop there can be abandoned only if nothing was placed.
                         if legacy && journal["status"] == "applying" && hash != entry.after {
@@ -1389,14 +1893,64 @@ pub fn restore_with_fault(
             }
             actions.push((entry, now, before));
         } else {
-            conflict.get_or_insert_with(|| changed(id, &entry.path));
+            // A stopped exclusive copy can leave an incomplete new file
+            // even before the first full publication. Preserve that file
+            // and keep recovery open until it has been reconciled.
+            unexpected_creation |= !legacy && entry.before.is_none();
+            conflict.get_or_insert_with(|| {
+                changed(id, &entry.path).compare(
+                    entry.after.as_deref().unwrap_or("absent"),
+                    hash.as_deref().unwrap_or("absent"),
+                )
+            });
             receipt.unchanged.push(entry.path.clone());
         }
     }
-    let abandoned =
-        journal["status"] == "applying" && actions.is_empty() && journal["error"].is_null();
+    let abandoned = journal["status"] == "applying"
+        && actions.is_empty()
+        && !unexpected_creation
+        && journal["error"].is_null();
     if !abandoned && let Some(error) = incomplete_backup.or(conflict) {
         return Err(error);
+    }
+    if journal["status"] != "applied" {
+        // An earlier undo may have reached the original bytes but failed to
+        // sync their directory entries. Retry that barrier even when there
+        // are no renames left to do, before clearing an interrupted record.
+        let mut synced = BTreeSet::new();
+        for entry in &unchanged {
+            check_parents(root, &entry.path)?;
+            let dest = root.join(&entry.path);
+            let Some(parent) = dest.parent() else {
+                continue;
+            };
+            if !synced.insert(parent.to_owned()) {
+                continue;
+            }
+            let sync = if fault == Fault::FailResumeSync {
+                Err(io::Error::other(
+                    "Injected recovery directory sync failure.",
+                ))
+            } else {
+                sync_parent(&dest)
+            };
+            if let Err(error) = sync {
+                if error.kind() == io::ErrorKind::NotFound && entry.before.is_none() {
+                    // No directory was ever needed for this absent creation.
+                    continue;
+                }
+                return Err(UpgradeError::new(
+                    "upgrade.recovery_required",
+                    format!(
+                        "Could not confirm the directory entry for {}. {error}",
+                        entry.path
+                    ),
+                    format!("Check the volume and restore upgrade {id} again."),
+                )
+                .at(&entry.path)
+                .compare("a synced project directory", error.to_string()));
+            }
+        }
     }
     let tx = Publication {
         root,
@@ -1405,20 +1959,8 @@ pub fn restore_with_fault(
         restoring: true,
         fault,
     };
-    if legacy {
-        // The first explicit restore that updates a v1 journal keeps its
-        // exact old bytes in the same backup directory.
-        let old = read_capped(&dir, "record.json").map_err(record::damaged)?;
-        let backup = "record-v1.json";
-        if !regular_or_missing(&dir, backup)? {
-            write_new(&dir.join(backup), &old)
-                .map_err(|e| UpgradeError::io("upgrade.backup_failed", backup, &e))?;
-        }
-        if read_capped(&dir, backup).as_deref() != Ok(old.as_slice()) {
-            return Err(record::damaged(
-                "The version 1 journal backup differs from the original.",
-            ));
-        }
+    if let Some(original) = original {
+        preserve_v1(&dir, &original)?;
     }
     for entry in &entries {
         // A real crash can leave staged files. The v1 writer placed them
@@ -1454,8 +1996,12 @@ pub fn restore_with_fault(
         .collect();
     let done = tx.run(&mut journal, &edits, actor, |_| {
         for entry in &unchanged {
-            if read_optional(root, &entry.path)?.as_deref().map(sha256_hex) != entry.before {
-                return Err(changed(id, &entry.path));
+            let got = read_optional(root, &entry.path)?.as_deref().map(sha256_hex);
+            if got != entry.before {
+                return Err(changed(id, &entry.path).compare(
+                    entry.before.as_deref().unwrap_or("absent"),
+                    got.as_deref().unwrap_or("absent"),
+                ));
             }
         }
         Ok(())
@@ -1473,6 +2019,626 @@ pub fn restore_with_fault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_project_working_directory_and_watcher() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const PROJECT: &str = "PATINA_UPGRADE_TEST_CWD";
+        const ROLE: &str = "PATINA_UPGRADE_TEST_ROLE";
+        const MAP: &str = "windows-cwd.map";
+        const ORIGINAL: &[u8] = b"{ }\r\n";
+
+        // Keep cwd changes out of the test runner. The process holding the
+        // handle waits for the other one, so no timing or polling is needed.
+        fn run(root: &Path, role: &str) {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs::tests::windows_project_working_directory_and_watcher",
+                ])
+                .env(PROJECT, root)
+                .env(ROLE, role)
+                .current_dir(if role == "cwd" {
+                    root
+                } else {
+                    root.parent().unwrap()
+                })
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{role} child failed: {result:?}");
+        }
+
+        let Some(project) = std::env::var_os(PROJECT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(root.join(MAP), ORIGINAL).unwrap();
+            run(root, "cwd");
+            let records = history(root).unwrap();
+            assert_eq!(records.len(), 3);
+            assert!(records.iter().all(|r| r.status == "restored"));
+            assert_eq!(fs::read(root.join(MAP)).unwrap(), ORIGINAL);
+            return;
+        };
+        let root = Path::new(&project);
+        let registry = test_map_registry();
+        let round_trip = |path: &Path| {
+            let plan = inspect(path, &registry).unwrap().plan;
+            assert_eq!(plan.status, PlanStatus::Ready);
+            let receipt = apply(path, &registry, &plan.plan_id, "writer").unwrap();
+            assert_eq!(
+                fs::read(path.join(MAP)).unwrap(),
+                plan.edits()[0].after.unwrap()
+            );
+            assert_eq!(
+                inspect(path, &registry).unwrap().plan.status,
+                PlanStatus::Current
+            );
+            restore(path, receipt.record, "writer").unwrap();
+            assert_eq!(fs::read(path.join(MAP)).unwrap(), ORIGINAL);
+        };
+        match std::env::var(ROLE).unwrap().as_str() {
+            "blocked-writer" => {
+                assert!(!root.join(UPGRADE_DIR).exists());
+                let plan = inspect(root, &registry).unwrap().plan;
+                let err = apply(root, &registry, &plan.plan_id, "writer").unwrap_err();
+                assert_eq!(err.code, "upgrade.busy");
+                return;
+            }
+            "blocked-reader" => {
+                assert_eq!(
+                    with_project_read(root, || ()).unwrap_err().code,
+                    "upgrade.busy"
+                );
+                assert_eq!(history(root).unwrap_err().code, "upgrade.busy");
+                return;
+            }
+            "external-writer" => return round_trip(root),
+            "cwd" => assert_eq!(fs::canonicalize(".").unwrap(), root.canonicalize().unwrap()),
+            role => panic!("Unexpected child role {role}"),
+        }
+
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const FILE_LIST_DIRECTORY: u32 = 1;
+        const FILE_ADD_FILE: u32 = 2;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        let shared_handle = |access, flags| {
+            fs::OpenOptions::new()
+                .access_mode(access)
+                .share_mode(1 | 2 | 4) // read, write and delete
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | flags)
+                .open(root)
+                .unwrap()
+        };
+        let _generic = shared_handle(GENERIC_READ, 0);
+        let _watcher = shared_handle(FILE_LIST_DIRECTORY, FILE_FLAG_OVERLAPPED);
+        let cwd = Path::new(".");
+        let reader = project_read(cwd).unwrap();
+        assert!(!root.join(UPGRADE_DIR).exists());
+        run(root, "blocked-writer");
+        assert!(root.join(UPGRADE_DIR).join(ACCESS_FILE).is_file());
+        assert_eq!(fs::read(root.join(MAP)).unwrap(), ORIGINAL);
+        drop(reader);
+        {
+            let _writer = Lock::take(cwd, "writer").unwrap();
+            run(root, "blocked-reader");
+        }
+        // A different process can still upgrade while this one holds its
+        // ordinary directory handles and uses the project as its cwd.
+        run(root, "external-writer");
+        // Once the access file exists, readers need no directory share veto.
+        let _other = shared_handle(FILE_ADD_FILE, 0);
+        let reader = project_read(root).unwrap();
+        assert_eq!(restore(cwd, 1, "writer").unwrap_err().code, "upgrade.busy");
+        drop(reader);
+        round_trip(root);
+        round_trip(cwd);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn existing_linked_ancestor_is_never_scanned_read_or_written_through() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("data.bin"), b"sentinel").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+        #[cfg(windows)]
+        {
+            // Directory junctions work without symlink creation privileges.
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/D", "/C", "mklink", "/J", r"project\alias", "outside"])
+                .current_dir(temp.path())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        }
+        assert_eq!(fs::read(root.join("alias/data.bin")).unwrap(), b"sentinel");
+        assert!(
+            fs::symlink_metadata(root.join("alias"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(scan(&root).unwrap().is_empty());
+        assert_eq!(
+            read_optional(&root, "alias/data.bin").unwrap_err().code,
+            "upgrade.unsafe_path"
+        );
+        let error =
+            walk_parents(&root, "alias/new/part.bin", Some("upgrade.write_failed")).unwrap_err();
+        assert_eq!(error.code, "upgrade.unsafe_path");
+        assert!(!outside.join("new").exists());
+        #[cfg(windows)]
+        fs::remove_dir(root.join("alias")).unwrap();
+    }
+
+    #[test]
+    fn disconnected_project_is_never_created_by_inspect_apply_or_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let moved = dir.path().join("moved");
+        fs::create_dir(&root).unwrap();
+        let registry = Registry::new();
+        let plan = inspect(&root, &registry).unwrap().plan;
+        fs::rename(&root, &moved).unwrap();
+        assert!(project_read_if_present(&root).unwrap().is_none());
+        let inspect_error = inspect(&root, &registry).unwrap_err();
+        let apply_error = apply(&root, &registry, &plan.plan_id, "test").unwrap_err();
+        assert!(!root.exists(), "apply recreated a disconnected folder");
+        let restore_error = restore(&root, 1, "test").unwrap_err();
+        assert!(!root.exists(), "restore recreated a disconnected folder");
+        for error in [inspect_error, apply_error, restore_error] {
+            assert_eq!(error.code, "upgrade.project_missing");
+            assert_eq!(error.path.as_deref(), Some("."));
+            assert!(error.hint.contains("Reconnect"));
+        }
+        fs::rename(&moved, &root).unwrap();
+        assert_eq!(inspect(&root, &registry).unwrap().plan, plan);
+    }
+
+    #[test]
+    fn interrupted_prepare_cannot_recreate_the_root_or_its_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("missing");
+        let journal = root.join(UPGRADE_DIR).join("1");
+        assert!(new_record_dir(&root).is_err());
+        assert!(!root.exists());
+        let edit = Edit {
+            path: "a/b/data.bin",
+            before: Some(b"old"),
+            after: None,
+        };
+        assert!(backup_originals(&journal, &[edit], "test").is_err());
+        assert!(!root.exists());
+        let tx = Publication {
+            root: &root,
+            dir: &journal,
+            id: 1,
+            restoring: true,
+            fault: Fault::None,
+        };
+        assert!(
+            tx.place(Edit {
+                path: edit.path,
+                before: None,
+                after: edit.before
+            })
+            .is_err()
+        );
+        assert!(!root.exists());
+    }
+
+    fn expire(path: &Path) {
+        use std::time::{Duration, SystemTime};
+        let old = SystemTime::now()
+            .checked_sub(Duration::from_secs(LOCK_STALE_AFTER_S + 60))
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
+
+    #[test]
+    fn incomplete_lock_markers_block_while_fresh_then_expire_without_reader_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join(UPGRADE_DIR);
+        fs::create_dir(&base).unwrap();
+        let marker = base.join(LOCK_FILE);
+        for malformed in [
+            b"".as_slice(),
+            b"\xffbroken",
+            b"patina-v2:",
+            b"patina-v2:live 1",
+            b"legacy 1",
+        ] {
+            fs::write(&marker, malformed).unwrap();
+            let error = history(root).unwrap_err();
+            assert_eq!(error.code, "upgrade.busy");
+            assert_eq!(error.path.as_deref(), Some(".patina-upgrade/lock"));
+            assert!(error.hint.contains(&LOCK_STALE_AFTER_S.to_string()));
+            assert!(Lock::take(root, "new").is_err());
+            assert_eq!(fs::read(&marker).unwrap(), malformed);
+            expire(&marker);
+            history(root).unwrap();
+            assert_eq!(fs::read(&marker).unwrap(), malformed);
+            drop(Lock::take(root, "new").unwrap());
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn a_legacy_marker_is_respected_before_the_first_access_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join(UPGRADE_DIR);
+        fs::create_dir(&base).unwrap();
+        let marker = base.join(LOCK_FILE);
+        fs::write(&marker, format!("legacy {}\n", unix_seconds())).unwrap();
+        assert_eq!(history(root).unwrap_err().code, "upgrade.busy");
+        assert!(!base.join(ACCESS_FILE).exists());
+        let stale = "legacy 1\n";
+        fs::write(&marker, stale).unwrap();
+        let reader = project_read(root).unwrap();
+        assert!(!base.join(ACCESS_FILE).exists());
+        assert_eq!(restore(root, 1, "writer").unwrap_err().code, "upgrade.busy");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), stale);
+        drop(reader);
+        drop(Lock::take(root, "writer").unwrap());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_legacy_actor_matching_the_current_prefix_remains_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join(UPGRADE_DIR);
+        fs::create_dir(&base).unwrap();
+        let marker = base.join(LOCK_FILE);
+        for actor in ["patina-v2:", "patina-v2:live"] {
+            let live = format!("{actor} {}\n", unix_seconds());
+            fs::write(&marker, &live).unwrap();
+            assert_eq!(history(root).unwrap_err().code, "upgrade.busy");
+            assert_eq!(restore(root, 1, "writer").unwrap_err().code, "upgrade.busy");
+            assert_eq!(fs::read_to_string(&marker).unwrap(), live);
+        }
+    }
+
+    #[test]
+    fn a_new_empty_marker_cannot_be_mistaken_for_the_expired_empty_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join(UPGRADE_DIR);
+        fs::create_dir(&base).unwrap();
+        let _access = Held::take(
+            fs::File::create_new(base.join(ACCESS_FILE)).unwrap(),
+            true,
+            ACCESS_FILE,
+        )
+        .unwrap();
+        let marker = base.join(LOCK_FILE);
+        fs::write(&marker, b"").unwrap();
+        expire(&marker);
+        let observed = stale_marker(root).unwrap().unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(
+            remove_stale_marker(root, &observed).unwrap_err().code,
+            "upgrade.busy"
+        );
+        assert!(marker.is_file());
+    }
+
+    #[test]
+    fn process_exit_leaves_the_marker_for_the_next_writer() {
+        const CHILD: &str = "PATINA_TEST_STOPPED_UPGRADE_WRITER";
+        const STOPPED: i32 = 73;
+        if let Some(root) = std::env::var_os(CHILD) {
+            let _writer = Lock::take(Path::new(&root), "stopped").unwrap();
+            // Skip Drop. Only the OS can release the writer's access lock.
+            std::process::exit(STOPPED);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let registry = Registry::new();
+        let before = inspect(root, &registry).unwrap().plan;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "fs::tests::process_exit_leaves_the_marker_for_the_next_writer",
+            ])
+            .env(CHILD, root)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(STOPPED), "{child:?}");
+        let marker = root.join(UPGRADE_DIR).join(LOCK_FILE);
+        let stopped = fs::read_to_string(&marker).unwrap();
+        assert!(stopped.starts_with("patina-v2: stopped "));
+        let modified = marker.metadata().unwrap().modified().unwrap();
+        with_project_read(root, || ()).unwrap();
+        assert!(history(root).unwrap().is_empty());
+        assert_eq!(inspect(root, &registry).unwrap().plan, before);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), stopped);
+        assert_eq!(marker.metadata().unwrap().modified().unwrap(), modified);
+        {
+            let _next = Lock::take(root, "next").unwrap();
+            assert!(
+                fs::read_to_string(&marker)
+                    .unwrap()
+                    .starts_with("patina-v2: next ")
+            );
+        }
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn restore_charge_accepts_the_last_byte_and_refuses_overflow_without_debit() {
+        // Simulate a large transaction with just eight bytes left. Both
+        // the backup and the current file count towards conditional rollback.
+        let mut remaining = 8_u64;
+        charge(b"old", &mut remaining).unwrap();
+        assert_eq!(remaining, 5);
+        let error = charge(b"longer", &mut remaining).unwrap_err();
+        assert_eq!(error.code, "upgrade.transaction_too_large");
+        assert_eq!(remaining, 5);
+        charge(b"after", &mut remaining).unwrap();
+        charge(b"", &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(charge(b"x", &mut remaining).unwrap_err().code, error.code);
+        assert_eq!(remaining, 0);
+        for budget in [
+            crate::MAX_TRANSACTION_BYTES,
+            u64::from(u32::MAX) + 1,
+            u64::MAX,
+        ] {
+            let mut remaining = budget;
+            charge(b"x", &mut remaining).unwrap();
+            assert_eq!(remaining, budget - 1);
+        }
+    }
+
+    fn test_map_registry() -> Registry {
+        struct Map;
+        impl crate::Format for Map {
+            fn info(&self) -> crate::FormatInfo {
+                crate::FormatInfo {
+                    id: "test.map",
+                    name: "Map",
+                    current: 1,
+                }
+            }
+            fn owns(&self, path: &str) -> bool {
+                path.ends_with(".map")
+            }
+            fn version_of(&self, doc: &Value) -> Result<u32, String> {
+                crate::version_field(doc, "version", 0)
+            }
+            fn set_version(&self, doc: &mut Value, version: u32) {
+                doc["version"] = json!(version);
+            }
+            fn steps(&self) -> Vec<crate::Step> {
+                vec![crate::Step {
+                    from: 0,
+                    summary: "Set the map version.",
+                    apply: |_, _| Ok(crate::StepNotes::default()),
+                }]
+            }
+        }
+        let mut registry = Registry::new();
+        registry.register(Box::new(Map)).unwrap();
+        registry
+    }
+
+    #[test]
+    fn recovery_before_backup_mid_rollback_and_after_commit() {
+        // Exercise real journal transitions between the ordinary publication
+        // fault points, with two independently reversible files.
+        let registry = test_map_registry();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("a.map"), b"{}").unwrap();
+        fs::write(root.join("b.map"), b"{}\n").unwrap();
+        let before = inspect(root, &registry).unwrap().plan;
+        let edits = before.edits();
+        assert_eq!(edits.len(), 2);
+        let generation = || project_read(root).unwrap().generation().to_owned();
+        let initial = generation();
+        {
+            let _writer = Lock::take(root, "prepare").unwrap();
+            let (id, dir) = new_record_dir(root).unwrap();
+            let mut journal = record::new(id, "prepare", &before, &edits, &[]).unwrap();
+            journal["status"] = json!("abandoned");
+            write_record(&dir, &journal).unwrap();
+            // Stop before even the first original was backed up.
+        }
+        assert_eq!(history(root).unwrap()[0].status, "abandoned");
+        assert_eq!(generation(), initial);
+        assert_eq!(inspect(root, &registry).unwrap().plan, before);
+
+        for rollback in [true, false] {
+            let receipt = apply_with_fault(
+                root,
+                &registry,
+                &before.plan_id,
+                "writer",
+                Fault::StopAfterRenames(2),
+            )
+            .unwrap();
+            let id = receipt.record;
+            let dir = root.join(receipt.backup);
+            let writer = Lock::take(root, "writer").unwrap();
+            if rollback {
+                // Reverse only the last placement, leaving the journal active.
+                let tx = Publication {
+                    root,
+                    dir: &dir,
+                    id,
+                    restoring: false,
+                    fault: Fault::None,
+                };
+                let rollback = tx.undo(&edits[1..]);
+                assert!(rollback.failed.is_none() && rollback.unsynced.is_none());
+            } else {
+                // Durable commit, before the final private stage cleanup.
+                let mut journal = record::read(root, id).unwrap();
+                journal["status"] = json!("applied");
+                write_record(&dir, &journal).unwrap();
+            }
+            drop(writer);
+            if rollback {
+                assert_eq!(
+                    with_project_read(root, || ()).unwrap_err().code,
+                    "upgrade.interrupted"
+                );
+            } else {
+                assert_ne!(generation(), initial);
+                assert_eq!(
+                    inspect(root, &registry).unwrap().plan.status,
+                    PlanStatus::Current
+                );
+            }
+            let receipt = restore(root, id, "recover").unwrap();
+            assert_eq!(receipt.status, "restored");
+            if rollback {
+                assert_eq!(receipt.unchanged, ["b.map"]);
+                assert_eq!(receipt.restored, ["a.map"]);
+            } else {
+                assert!(receipt.unchanged.is_empty());
+                assert_eq!(receipt.restored, ["a.map", "b.map"]);
+            }
+            assert_eq!(generation(), initial);
+            assert_eq!(inspect(root, &registry).unwrap().plan, before);
+        }
+    }
+
+    #[test]
+    fn stopped_current_lock_recovers_immediately_but_live_writer_is_never_displaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base = root.join(UPGRADE_DIR);
+        fs::create_dir(&base).unwrap();
+        let marker = base.join(LOCK_FILE);
+        fs::write(base.join(format!("{LOCK_FILE}{TMP_SUFFIX}")), b"partial").unwrap();
+        fs::write(&marker, format!("patina-v2: stopped {}\n", unix_seconds())).unwrap();
+        let active = Lock::take(root, "live").unwrap();
+        let content = fs::read_to_string(&marker).unwrap();
+        assert!(content.starts_with("patina-v2: live ") && content.ends_with('\n'));
+        expire(&marker);
+        assert!(Lock::take(root, "other").is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), content);
+        let newer = format!("another-writer {}\n", unix_seconds());
+        fs::write(&marker, &newer).unwrap();
+        drop(active);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), newer);
+        assert!(Lock::take(root, "other").is_err());
+    }
+
+    #[test]
+    fn publication_moves_a_verified_new_stage_and_keeps_a_competing_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let journal = root.join(UPGRADE_DIR).join("1");
+        fs::create_dir_all(&journal).unwrap();
+        let tx = Publication {
+            root,
+            dir: &journal,
+            id: 1,
+            restoring: false,
+            fault: Fault::None,
+        };
+        let edit = Edit {
+            path: "assets/new/payload.bin",
+            before: None,
+            after: Some(b"\xff\0bytes"),
+        };
+        tx.stage(&[edit]).unwrap();
+        let temp = journal.join(tx.staged(edit.path));
+        tx.place(edit).unwrap();
+        let dest = root.join(edit.path);
+        assert_eq!(fs::read(&dest).unwrap(), edit.after.unwrap());
+        assert!(!temp.exists(), "create should consume the stage");
+        fs::remove_file(&dest).unwrap();
+        tx.stage(&[edit]).unwrap();
+        fs::write(&dest, "later").unwrap();
+        assert_eq!(tx.place(edit).unwrap_err().code, "upgrade.stale_plan");
+        // If the save landed between the check and publication, the final
+        // filesystem operation itself must still fail without replacing it.
+        assert_eq!(
+            publish_new(
+                tempfile::TempPath::try_from_path(temp).unwrap(),
+                &dest,
+                edit.after.unwrap()
+            )
+            .unwrap_err()
+            .error
+            .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"later");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_copy_fallback_never_clobbers_a_competing_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("new.bin");
+        let reviewed = b"\xff\0reviewed";
+        let write = |file: &mut fs::File| {
+            file.write_all(reviewed)?;
+            file.sync_all()
+        };
+        create_reviewed(&dest, reviewed, write).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), reviewed);
+        fs::write(&dest, b"rival").unwrap();
+        let error = create_reviewed(&dest, reviewed, write).unwrap_err();
+        assert_eq!(error.error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!error.incomplete);
+        assert_eq!(fs::read(dest).unwrap(), b"rival");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclusive_copy_failure_removes_only_its_own_acknowledged_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let reviewed = b"reviewed";
+        for prefix in [b"".as_slice(), b"rev", reviewed] {
+            let dest = dir.path().join("output");
+            let error = create_reviewed(&dest, reviewed, |file| {
+                file.write_all(prefix)?;
+                Err(io::Error::other("write or sync failed"))
+            })
+            .unwrap_err();
+            assert!(!error.incomplete);
+            assert!(!dest.exists());
+        }
+        // A replacement can have exactly the bytes we acknowledged. An
+        // in-place edit can retain the inode and even the length.
+        for (name, bytes) in [
+            ("replacement", b"rev".as_slice()),
+            ("edit", b"new"),
+            ("short", b"re"),
+        ] {
+            let dest = dir.path().join(name);
+            let error = create_reviewed(&dest, reviewed, |file| {
+                file.write_all(b"rev")?;
+                if name == "replacement" {
+                    fs::remove_file(&dest)?;
+                }
+                fs::write(&dest, bytes)?;
+                Err(io::Error::other("write or sync failed"))
+            })
+            .unwrap_err();
+            assert!(error.incomplete);
+            assert_eq!(fs::read(dest).unwrap(), bytes);
+        }
+    }
 
     #[test]
     fn active_readers_and_publication_exclude_each_other_even_before_the_first_journal() {

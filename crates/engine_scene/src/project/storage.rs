@@ -132,25 +132,35 @@ pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> io::Result<()
         return Err(e);
     }
     let published_scene = root.join(FIRST_SCENE);
-    let manifest_tmp = scenes.join(".patina-new-manifest");
     let mut created_scene = false;
-    let mut created_temp = false;
-    let result = (|| {
-        write_new(&published_scene, scene, &mut created_scene)?;
-        write_new(&manifest_tmp, manifest, &mut created_temp)?;
-        fs::hard_link(&manifest_tmp, root.join(MANIFEST))
-    })();
-    if created_temp {
-        let _ = fs::remove_file(&manifest_tmp);
-    }
-    if result.is_err() {
-        if created_scene {
-            let _ = fs::remove_file(&published_scene);
+    let error = match write_new(&published_scene, scene, &mut created_scene) {
+        Err(e) => e,
+        Ok(()) => {
+            // Publish the manifest last. If it may already refer to our scene,
+            // keep both files for recovery even when publication reported an error.
+            match engine_upgrade::fs::publish_new_file(&root.join(MANIFEST), manifest.as_bytes()) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.incomplete => {
+                    return Err(io::Error::new(
+                        e.error.kind(),
+                        format!(
+                            "Could not finish saving {MANIFEST} ({}). Kept {FIRST_SCENE}. \
+                             Back up this folder and check the manifest for incomplete or \
+                             existing data. Retry in a new folder.",
+                            e.error
+                        ),
+                    ));
+                }
+                Err(e) => e.error,
+            }
         }
-        let _ = fs::remove_dir(&scenes);
-        if created_root {
-            let _ = fs::remove_dir(root);
-        }
+    };
+    if created_scene {
+        let _ = fs::remove_file(&published_scene);
     }
-    result
+    let _ = fs::remove_dir(&scenes);
+    if created_root {
+        let _ = fs::remove_dir(root);
+    }
+    Err(error)
 }

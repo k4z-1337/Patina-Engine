@@ -19,6 +19,11 @@ const CURRENT: &[u8] = b"# ochre\r\n{\"v\" : 2}\r\n";
 const COMMENT: &[u8] = b"# umber\r\n{\"v\" : 2}\r\n";
 const OLD: &[u8] = b"\xfa\0old";
 const OBSOLETE: &[u8] = b"\0\xfdlegacy";
+const LEGACY_MAPS: [&str; 3] = [
+    "scenes/aux.map",
+    "scenes/Act 1: Start.map",
+    "scenes/.draft.map",
+];
 
 // The publication order is independent of both directory order and owner emission order.
 type Transition = (&'static str, Option<&'static [u8]>, Option<&'static [u8]>);
@@ -42,8 +47,16 @@ fn image(published: usize) -> Image {
     files
 }
 
+fn legacy_image(path: &'static str, published: usize) -> Image {
+    let mut files = image(published);
+    let data = files.remove(MAP).unwrap();
+    files.insert(path, data);
+    files
+}
+
 struct Owner {
-    extra: Option<String>,
+    extra: Vec<String>,
+    required: Option<&'static str>,
 }
 
 impl Format for Owner {
@@ -57,6 +70,10 @@ impl Format for Owner {
 
     fn owns(&self, path: &str) -> bool {
         path.ends_with(".map") || path == RAW
+    }
+
+    fn required_path(&self) -> Option<&'static str> {
+        self.required
     }
 
     fn owns_companion(&self, owner: &str, path: &str) -> bool {
@@ -87,11 +104,22 @@ impl Format for Owner {
     }
 
     fn steps(&self) -> Vec<Step> {
-        vec![Step {
+        let mut steps = vec![Step {
             from: 1,
             summary: "Update the board.",
             apply: |_, _| Ok(StepNotes::change("Use revision 2.")),
-        }]
+        }];
+        if self.required.is_some() {
+            steps.insert(
+                0,
+                Step {
+                    from: 0,
+                    summary: "Create the required board.",
+                    apply: |_, _| Ok(StepNotes::default()),
+                },
+            );
+        }
+        steps
     }
 
     fn encode(
@@ -100,7 +128,9 @@ impl Format for Owner {
         original: Option<&[u8]>,
         doc: Value,
     ) -> Result<EncodedDocument, String> {
-        let bytes = original.ok_or("missing board")?;
+        let Some(bytes) = original else {
+            return Ok(EncodedDocument::text(format!("# generated\r\n{doc}\r\n")));
+        };
         if ctx.path == RAW {
             let mut raw = bytes.to_vec();
             raw[1] = u8::try_from(self.version_of(&doc)?).map_err(|_| "bad version")?;
@@ -131,27 +161,36 @@ impl Format for Owner {
                 bytes: b"\xff\0new".to_vec(),
             },
         ];
-        if let Some(path) = &self.extra {
-            out.companions.push(Companion::Create {
-                path: path.clone(),
-                bytes: vec![0xff],
+        for path in &self.extra {
+            out.companions.push(if ctx.project_files.contains(path) {
+                Companion::Replace {
+                    path: path.clone(),
+                    expected_sha256: sha256_hex(OLD),
+                    bytes: vec![0xff],
+                }
+            } else {
+                Companion::Create {
+                    path: path.clone(),
+                    bytes: vec![0xff],
+                }
             });
         }
         Ok(out)
     }
 }
 
-fn registry(extra: Option<&str>) -> Registry {
+fn registry<'a>(extra: impl IntoIterator<Item = &'a str>) -> Registry {
     let mut registry = Registry::new();
     registry
         .register(Box::new(Owner {
-            extra: extra.map(str::to_owned),
+            extra: extra.into_iter().map(str::to_owned).collect(),
+            required: None,
         }))
         .unwrap();
     registry
 }
 
-fn plan(files: &Image, extra: Option<&str>) -> UpgradePlan {
+fn plan<'a>(files: &Image, extra: impl IntoIterator<Item = &'a str>) -> UpgradePlan {
     let paths: Vec<_> = files.keys().rev().map(|p| (*p).to_owned()).collect();
     registry(extra).plan(&paths, &mut |p| {
         files.get(p).map(|b| b.to_vec()).ok_or_else(|| p.into())
@@ -224,6 +263,13 @@ fn blocked(review: UpgradePlan, owner: &str, code: &str) {
     assert!(review.outputs.iter().all(|o| o.owner != owner));
 }
 
+fn comparison(error: &Value, path: &str, expected: &str, got: &str) {
+    assert_eq!(error["path"], path);
+    assert_eq!(error["expected"], expected);
+    assert_eq!(error["got"], got);
+    assert!(error.get("comparison").is_none());
+}
+
 #[test]
 fn reject_collisions_unsafe_names_and_unowned_companions() {
     for path in [
@@ -241,9 +287,14 @@ fn reject_collisions_unsafe_names_and_unowned_companions() {
         "/absolute",
         "parts\\tile",
         ".patina-upgrade/lock",
+        "parts/.draft.bin",
         "target/file",
         "parts/new.bin.autosave.json",
         "parts/NUL.bin",
+        "parts/aux.bin",
+        "parts/Act 1: Start.bin",
+        "parts/data.bin:stream",
+        "parts/LPT².bin",
     ] {
         blocked(
             plan(&image(0), Some(path)),
@@ -268,14 +319,127 @@ fn reject_collisions_unsafe_names_and_unowned_companions() {
 }
 
 #[test]
+fn generated_primary_requires_a_portable_name() {
+    for path in std::iter::once("scenes/board.map").chain(LEGACY_MAPS) {
+        let mut reg = Registry::new();
+        reg.register(Box::new(Owner {
+            extra: Vec::new(),
+            required: Some(path),
+        }))
+        .unwrap();
+        let review = reg.plan(&[DEP.to_owned()], &mut |p| {
+            assert_eq!(p, DEP);
+            Ok(CURRENT.to_vec())
+        });
+        if path == "scenes/board.map" {
+            assert_eq!(review.status, PlanStatus::Ready);
+            assert_eq!(review.outputs[0].action, "create");
+        } else {
+            blocked(review, path, "upgrade.invalid_output_path");
+        }
+    }
+}
+
+#[test]
+fn only_exact_readable_existing_primaries_may_keep_a_legacy_spelling() {
+    for path in LEGACY_MAPS {
+        let files = legacy_image(path, 0);
+        let reviewed = plan(&files, None);
+        assert_eq!(reviewed.status, PlanStatus::Ready, "{}", reviewed.to_text());
+        assert_eq!(reviewed.output_bytes(path), Some(EDITED.as_bytes()));
+        assert_eq!(
+            reviewed.writes()[path].original.as_deref(),
+            Some(ORIGINAL.as_bytes())
+        );
+        let names: Vec<_> = files.keys().map(|p| (*p).to_owned()).collect();
+        let unreadable = registry(None).plan(&names, &mut |p| {
+            if p == path {
+                Err("unavailable".into())
+            } else {
+                Ok(files[p].to_vec())
+            }
+        });
+        blocked(unreadable, path, "upgrade.unreadable");
+    }
+    for (path, other) in [
+        ("scenes/aux.map", "scenes/AUX.map"),
+        ("scenes/aux.map", "Scenes/other.map"),
+        ("scenes/.draft.map", "scenes/.DRAFT.map"),
+    ] {
+        let mut files = legacy_image(path, 0);
+        files.insert(other, CURRENT);
+        blocked(plan(&files, None), path, "upgrade.output_conflict");
+    }
+    for path in ["scenes/.hidden/a.map", "scenes/.PATINA-private.map"] {
+        blocked(
+            plan(&legacy_image(path, 0), None),
+            path,
+            "upgrade.invalid_output_path",
+        );
+    }
+    let mut files = image(0);
+    files.insert("parts/aux.bin", OLD);
+    blocked(
+        plan(&files, ["parts/aux.bin"]),
+        MAP,
+        "upgrade.invalid_output_path",
+    );
+}
+
+#[test]
+fn directory_spelling_must_match_even_when_leaf_names_differ() {
+    let mut files = image(0);
+    files.insert("Regions/Sea/low.tile", b"art");
+    for path in [
+        "regions/new.bin",
+        "Regions/SEA/high.bin",
+        "Regions/sea/inner/new.bin",
+    ] {
+        blocked(plan(&files, [path]), MAP, "upgrade.output_conflict");
+    }
+    for paths in [
+        ["new/East/a.bin", "new/east/b.bin"],
+        ["new/east/b.bin", "new/East/a.bin"],
+        ["Tiles/sub/a.bin", "tiles/other/b.bin"],
+    ] {
+        blocked(plan(&files, paths), MAP, "upgrade.output_conflict");
+    }
+    let valid = plan(
+        &files,
+        [
+            "Regions/Sea/high.bin",
+            "Regions/Sea/inner/a.bin",
+            "Regions/Lake/b.bin",
+        ],
+    );
+    assert_eq!(valid.status, PlanStatus::Ready, "{}", valid.to_text());
+    files.insert("Regions/sea/calm.tile", b"art");
+    blocked(
+        plan(&files, ["Regions/Sea/high.bin"]),
+        MAP,
+        "upgrade.output_conflict",
+    );
+}
+
+#[test]
 fn companion_requires_expected_presence_and_exact_original_hash() {
+    let stale = |source: &Image, path: &str, expected: &str, got: &str| {
+        let review = plan(source, None);
+        let report = review.to_json();
+        assert_eq!(report["files"][0]["path"], MAP);
+        comparison(&report["files"][0]["issue"], path, expected, got);
+        blocked(review, MAP, "upgrade.stale_output");
+    };
     for path in [CREATE, REPLACE, RETIRE] {
         let mut source = image(0);
+        let expected = source.get(path).map(|bytes| sha256_hex(bytes));
         source.insert(path, b"");
-        blocked(plan(&source, None), MAP, "upgrade.stale_output");
-        if path != CREATE {
+        if let Some(hash) = expected {
+            stale(&source, path, &hash, &sha256_hex(b""));
             source.remove(path);
-            blocked(plan(&source, None), MAP, "upgrade.stale_output");
+            stale(&source, path, &hash, "absent");
+        } else {
+            stale(&source, path, "absent", "present");
         }
     }
     let mut recovery = image(0);
@@ -341,6 +505,221 @@ mod native {
         fs::with_project_read(root, || ()).unwrap();
     }
 
+    /// Use an already hydrated file in a dedicated folder. Copying it to a
+    /// temporary directory could materialize an ordinary file and miss the case.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires PATINA_REPARSE_FIXTURE pointing to a real WOF or hydrated cloud b.raw"]
+    fn regular_windows_reparse_file_is_read_during_upgrade_review() {
+        use std::os::windows::fs::MetadataExt;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let path = std::path::PathBuf::from(
+            std::env::var_os("PATINA_REPARSE_FIXTURE")
+                .expect("Set PATINA_REPARSE_FIXTURE to the absolute path of b.raw"),
+        );
+        assert!(path.is_absolute());
+        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some(RAW));
+        let root = path.parent().unwrap();
+        let fixture = || {
+            let mut entries = disk::read_dir(root).unwrap();
+            assert_eq!(entries.next().unwrap().unwrap().file_name(), RAW);
+            assert!(
+                entries.next().is_none(),
+                "Use a folder containing only b.raw"
+            );
+            let meta = disk::symlink_metadata(&path).unwrap();
+            assert_ne!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT, 0);
+            assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
+            assert!(meta.len() <= engine_upgrade::MAX_UPGRADE_FILE_BYTES);
+            disk::read(&path).unwrap()
+        };
+        let before = fixture();
+        assert!(
+            before.starts_with(b"\xff\x01"),
+            "b.raw needs the two-byte FF 01 header"
+        );
+        let inspection = fs::inspect(root, &registry(None)).unwrap();
+        assert_eq!(inspection.skipped_count, 0);
+        let review = inspection.plan;
+        assert_eq!(review.status, PlanStatus::Ready, "{}", review.to_text());
+        assert_eq!(review.inputs[0].path, RAW);
+        assert_eq!(
+            review.inputs[0].before.as_ref().unwrap().sha256,
+            sha256_hex(&before)
+        );
+        assert!(fixture() == before, "review changed the source bytes");
+        let mut expected = before;
+        expected[1] = 2;
+        assert!(review.output_bytes(RAW) == Some(expected.as_slice()));
+    }
+
+    #[cfg(windows)]
+    mod windows_reparse {
+        use super::*;
+        use std::os::windows::fs::{MetadataExt, symlink_dir, symlink_file};
+        use std::process::Command;
+
+        #[test]
+        fn wof_regular_file_round_trips_whole_bytes_when_available() {
+            const REPARSE_POINT: u32 = 0x400;
+            const SIZE: u64 = 1 << 20;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join(RAW);
+            let mut before = vec![0x5a; usize::try_from(SIZE).unwrap()];
+            before[..2].copy_from_slice(b"\xff\x01");
+            disk::write(&path, &before).unwrap();
+            if disk::symlink_metadata(&path).unwrap().file_attributes() & REPARSE_POINT != 0 {
+                eprintln!("SKIP WOF: a fresh file on this volume is already a reparse point.");
+                return;
+            }
+            let compact = match Command::new("compact.exe")
+                .args(["/C", "/EXE:XPRESS4K", RAW])
+                .current_dir(root)
+                .output()
+            {
+                Ok(output) => output,
+                Err(e) => {
+                    eprintln!("SKIP WOF: compact.exe could not run: {e}");
+                    return;
+                }
+            };
+            let meta = disk::symlink_metadata(&path).unwrap();
+            if !compact.status.success() || meta.file_attributes() & REPARSE_POINT == 0 {
+                eprintln!(
+                    "SKIP WOF: compact.exe /C /EXE:XPRESS4K did not produce a reparse file on the temporary volume ({}; attributes {:#x}): {} {}",
+                    compact.status,
+                    meta.file_attributes(),
+                    String::from_utf8_lossy(&compact.stdout),
+                    String::from_utf8_lossy(&compact.stderr),
+                );
+                return;
+            }
+            assert!(meta.is_file() && !meta.is_symlink());
+            assert_eq!(meta.len(), SIZE);
+            let reg = registry(None);
+            let inspection = fs::inspect(root, &reg).unwrap();
+            assert_eq!(inspection.skipped_count, 0);
+            let review = inspection.plan;
+            assert_eq!(review.status, PlanStatus::Ready, "{}", review.to_text());
+            assert_eq!(review.inputs[0].path, RAW);
+            let input = review.inputs[0].before.as_ref().unwrap();
+            assert_eq!(input.bytes, SIZE);
+            assert_eq!(input.sha256, sha256_hex(&before));
+            let reviewed = disk::symlink_metadata(&path).unwrap();
+            assert_ne!(reviewed.file_attributes() & REPARSE_POINT, 0);
+            assert!(disk::read(&path).unwrap() == before);
+            let mut after = before.clone();
+            after[1] = 2;
+            assert!(review.output_bytes(RAW) == Some(after.as_slice()));
+
+            let applied = fs::apply(root, &reg, &review.plan_id, ACTOR).unwrap();
+            assert_eq!(applied.files, [RAW]);
+            let backup = root.join(applied.backup).join("before").join(RAW);
+            assert!(disk::read(backup).unwrap() == before);
+            assert!(disk::read(&path).unwrap() == after);
+            assert_eq!(
+                fs::inspect(root, &reg).unwrap().plan.status,
+                PlanStatus::Current
+            );
+            let restored = fs::restore(root, applied.record, ACTOR).unwrap();
+            assert_eq!(restored.restored, [RAW]);
+            assert!(disk::read(&path).unwrap() == before);
+            assert_eq!(
+                fs::inspect(root, &reg).unwrap().plan.plan_id,
+                review.plan_id
+            );
+        }
+
+        #[test]
+        fn upgrade_journal_refuses_a_junction() {
+            check_journal_link(|root, _| {
+                let result = Command::new("cmd.exe")
+                    .args([
+                        "/D",
+                        "/C",
+                        "mklink",
+                        "/J",
+                        r"project\.patina-upgrade",
+                        "outside",
+                    ])
+                    .current_dir(root.parent().unwrap())
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                true
+            });
+        }
+
+        #[test]
+        fn upgrade_journal_refuses_directory_and_file_symlinks_when_permitted() {
+            for directory in [true, false] {
+                check_journal_link(|root, outside| {
+                    let journal = root.join(fs::UPGRADE_DIR);
+                    let (kind, result) = if directory {
+                        ("directory", symlink_dir(outside, journal))
+                    } else {
+                        disk::create_dir(&journal).unwrap();
+                        (
+                            "file",
+                            symlink_file(outside.join("access"), journal.join("access")),
+                        )
+                    };
+                    if let Err(error) = result {
+                        // ERROR_PRIVILEGE_NOT_HELD when Developer Mode is unavailable.
+                        if error.raw_os_error() == Some(1314)
+                            || matches!(
+                                error.kind(),
+                                std::io::ErrorKind::PermissionDenied
+                                    | std::io::ErrorKind::Unsupported
+                            )
+                        {
+                            eprintln!("SKIP Windows {kind} symlink fixture: {error}");
+                            return false;
+                        }
+                        panic!("Could not create the {kind} symlink fixture: {error}");
+                    }
+                    true
+                });
+            }
+        }
+
+        fn check_journal_link(install: impl FnOnce(&Path, &Path) -> bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("project");
+            let outside = dir.path().join("outside");
+            disk::create_dir(&root).unwrap();
+            disk::create_dir(&outside).unwrap();
+            disk::write(root.join(RAW), b"\xff\x01board").unwrap();
+            disk::write(outside.join("access"), b"sentinel").unwrap();
+            let reg = registry(None);
+            let review = fs::inspect(&root, &reg).unwrap().plan;
+            assert_eq!(review.status, PlanStatus::Ready);
+            if !install(&root, &outside) {
+                return;
+            }
+            let journal = root.join(fs::UPGRADE_DIR);
+            assert_eq!(disk::read(journal.join("access")).unwrap(), b"sentinel");
+            for error in [
+                fs::inspect(&root, &reg).unwrap_err(),
+                fs::apply(&root, &reg, &review.plan_id, ACTOR).unwrap_err(),
+                fs::restore(&root, 1, ACTOR).unwrap_err(),
+            ] {
+                assert_eq!(error.code, "upgrade.unsafe_path", "{error}");
+                assert_eq!(error.path.as_deref(), Some(".patina-upgrade/access"));
+            }
+            assert_eq!(disk::read(root.join(RAW)).unwrap(), b"\xff\x01board");
+            assert_eq!(disk::read(outside.join("access")).unwrap(), b"sentinel");
+            assert_eq!(disk::read_dir(&outside).unwrap().count(), 1);
+            if disk::symlink_metadata(&journal).unwrap().is_symlink() {
+                disk::remove_dir(journal).unwrap();
+            } else {
+                disk::remove_file(journal.join("access")).unwrap();
+            }
+        }
+    }
+
     fn publications(restoring: bool) -> impl Iterator<Item = (usize, Transition)> {
         let mut order = OUTPUTS;
         if restoring {
@@ -396,6 +775,33 @@ mod native {
         assert_eq!(restored.removed, [CREATE]);
         assert!(restored.restored.iter().any(|p| p == RETIRE));
         original(root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exact_nonportable_primary_round_trips_on_its_original_host() {
+        for path in LEGACY_MAPS {
+            let dir = project();
+            let root = dir.path();
+            disk::create_dir(root.join("scenes")).unwrap();
+            disk::rename(root.join(MAP), root.join(path)).unwrap();
+            let reg = registry(None);
+            let reviewed = fs::inspect(root, &reg).unwrap().plan;
+            assert_eq!(reviewed, plan(&legacy_image(path, 0), None));
+            let receipt = fs::apply(root, &reg, &reviewed.plan_id, ACTOR).unwrap();
+            check(root, legacy_image(path, OUTPUTS.len()));
+            assert_eq!(
+                fs::inspect(root, &reg).unwrap().plan.status,
+                PlanStatus::Current
+            );
+            assert_eq!(
+                disk::read(root.join(receipt.backup).join("before").join(path)).unwrap(),
+                ORIGINAL.as_bytes()
+            );
+            fs::restore(root, receipt.record, ACTOR).unwrap();
+            check(root, legacy_image(path, 0));
+            assert_eq!(fs::inspect(root, &reg).unwrap().plan, reviewed);
+        }
     }
 
     #[test]
@@ -460,25 +866,119 @@ mod native {
             (stale.code, stale.path.as_deref()),
             ("upgrade.stale_plan", Some(DEP))
         );
+        comparison(
+            &json!(stale),
+            DEP,
+            &sha256_hex(CURRENT),
+            &sha256_hex(COMMENT),
+        );
         let mut expected = image(0);
         expected.insert(DEP, COMMENT);
         check(root, expected);
     }
 
     #[test]
-    fn damaged_retired_backup_blocks_the_whole_restore() {
-        let dir = project();
-        let root = dir.path();
-        let id = run(root, false, Fault::None).unwrap();
-        let path = root
-            .join(fs::UPGRADE_DIR)
-            .join(id.to_string())
-            .join("before")
-            .join(RETIRE);
-        disk::write(path, b"\xffdamaged").unwrap();
-        let error = fs::restore(root, id, ACTOR).unwrap_err();
-        assert_eq!(error.code, "upgrade.backup_damaged");
-        check(root, image(OUTPUTS.len()));
+    fn changes_to_the_scanned_file_set_during_publication_roll_back_all_outputs() {
+        let reg = registry(None);
+        for (path, remove) in [
+            ("notes.txt", false),
+            ("a.map.autosave.json", false),
+            ("notes.txt", true),
+        ] {
+            let dir = project();
+            let root = dir.path();
+            if remove {
+                disk::write(root.join(path), b"unowned").unwrap();
+            }
+            let before = fs::inspect(root, &reg).unwrap().plan;
+            // The injected path is neither an input digest nor a transaction output.
+            assert!(before.inputs.iter().all(|input| input.path != path));
+            let mut expected = image(0);
+            let fault = if remove {
+                Fault::RemovePathBeforeRenameAt(2, path)
+            } else {
+                expected.insert(path, EDIT.as_bytes());
+                Fault::EditPathBeforeRenameAt(2, path, EDIT.as_bytes())
+            };
+            let error =
+                fs::apply_with_fault(root, &reg, &before.plan_id, ACTOR, fault).unwrap_err();
+            assert_eq!(
+                (error.code, error.path.as_deref()),
+                ("upgrade.stale_plan", Some(path))
+            );
+            let detail = error.comparison.as_deref().unwrap();
+            let presence = if remove {
+                ("present", "absent")
+            } else {
+                ("absent", "present")
+            };
+            assert_eq!((detail.expected.as_str(), detail.got.as_str()), presence);
+            check(root, expected);
+            assert_eq!(fs::history(root).unwrap()[0].status, "rolled_back");
+            let retry = fs::inspect(root, &reg).unwrap();
+            assert!(retry.interrupted.is_empty());
+            assert_ne!(retry.plan.plan_id, before.plan_id);
+            if path.ends_with(engine_upgrade::RECOVERY_COPY_SUFFIX) {
+                assert_eq!(retry.plan.status, PlanStatus::Blocked);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_damaged_original_blocks_the_whole_restore() {
+        for (name, remove) in [(RETIRE, false), (RETIRE, true), (REPLACE, true)] {
+            let dir = project();
+            let root = dir.path();
+            let id = run(root, false, Fault::None).unwrap();
+            let record = root.join(fs::UPGRADE_DIR).join(id.to_string());
+            let path = record.join("before").join(name);
+            if remove {
+                disk::remove_file(path).unwrap();
+            } else {
+                disk::write(path, b"\xffdamaged").unwrap();
+            }
+            let error = fs::restore(root, id, ACTOR).unwrap_err();
+            assert_eq!(error.code, "upgrade.backup_damaged");
+            let got = if remove {
+                "unreadable".to_owned()
+            } else {
+                sha256_hex(b"\xffdamaged")
+            };
+            comparison(&json!(error), name, &sha256_hex(image(0)[name]), &got);
+            assert_eq!(fs::read_record(root, id).unwrap()["status"], "applied");
+            check(root, image(OUTPUTS.len()));
+        }
+    }
+
+    #[test]
+    fn changed_journal_checksum_or_destination_refuses_read_and_restore() {
+        for change_path in [true, false] {
+            let dir = project();
+            let root = dir.path();
+            let id = run(root, false, Fault::None).unwrap();
+            let path = root
+                .join(fs::UPGRADE_DIR)
+                .join(id.to_string())
+                .join("record.json");
+            let mut record = fs::read_record(root, id).unwrap();
+            if change_path {
+                record["files"][0]["path"] = json!("parts/other.bin");
+            } else {
+                record["files_sha256"] = json!(sha256_hex(b"changed"));
+            }
+            let bytes = serde_json::to_vec(&record).unwrap();
+            disk::write(&path, &bytes).unwrap();
+            assert_eq!(
+                fs::with_project_read(root, || ()).unwrap_err().code,
+                "upgrade.backup_damaged"
+            );
+            assert_eq!(
+                fs::restore(root, id, ACTOR).unwrap_err().code,
+                "upgrade.backup_damaged"
+            );
+            assert_eq!(disk::read(path).unwrap(), bytes);
+            check(root, image(OUTPUTS.len()));
+        }
     }
 
     #[test]
@@ -506,6 +1006,206 @@ mod native {
     }
 
     #[test]
+    fn partial_first_creation_cannot_be_abandoned_or_erased_as_an_untouched_project() {
+        for prefix in [b"".as_slice(), b"\xff"] {
+            let dir = project();
+            let root = dir.path();
+            let id = run(root, false, Fault::StopAfterRenames(0)).unwrap();
+            // An exclusive copy stopped after opening the destination or writing
+            // a prefix. On recovery those bytes could also be a different save.
+            disk::write(root.join(CREATE), prefix).unwrap();
+            let error = fs::restore(root, id, ACTOR).unwrap_err();
+            assert_eq!(error.code, "upgrade.changed_since_upgrade");
+            comparison(
+                &json!(error),
+                CREATE,
+                &sha256_hex(OUTPUTS[0].2.unwrap()),
+                &sha256_hex(prefix),
+            );
+            assert_eq!(
+                fs::with_project_read(root, || ()).unwrap_err().code,
+                "upgrade.interrupted"
+            );
+            let saved = tempfile::tempdir().unwrap();
+            let copy = saved.path().join("partial.bin");
+            disk::rename(root.join(CREATE), &copy).unwrap();
+            fs::restore(root, id, ACTOR).unwrap();
+            original(root);
+            assert_eq!(disk::read(copy).unwrap(), prefix);
+        }
+    }
+
+    #[test]
+    fn resumed_restore_rechecks_an_already_restored_file_before_commit() {
+        let dir = project();
+        let root = dir.path();
+        // The first reverse publication has already put the retired file back.
+        let id = run(root, true, Fault::StopAfterRenames(1)).unwrap();
+        check(root, image(OUTPUTS.len() - 1));
+        let fault = Fault::EditPathBeforeRenameAt(1, RETIRE, EDIT.as_bytes());
+        let error = fs::restore_with_fault(root, id, ACTOR, fault).unwrap_err();
+        assert_eq!(
+            (error.code, error.path.as_deref()),
+            ("upgrade.changed_since_upgrade", Some(RETIRE))
+        );
+        comparison(
+            &json!(error),
+            RETIRE,
+            &sha256_hex(OBSOLETE),
+            &sha256_hex(EDIT.as_bytes()),
+        );
+        let mut expected = image(OUTPUTS.len() - 1);
+        expected.insert(RETIRE, EDIT.as_bytes());
+        check(root, expected);
+        assert_eq!(fs::read_record(root, id).unwrap()["status"], "restoring");
+        assert_eq!(
+            fs::with_project_read(root, || ()).unwrap_err().code,
+            "upgrade.interrupted"
+        );
+    }
+
+    #[test]
+    fn failed_start_sync_recloses_the_prior_journal_without_publishing() {
+        for restoring in [false, true] {
+            let dir = project();
+            let root = dir.path();
+            let error = run(root, restoring, Fault::FailStartSync).unwrap_err();
+            assert_eq!(error.code, "upgrade.record_failed", "{error}");
+            let status = if restoring { "applied" } else { "abandoned" };
+            let id = check_closed_record(root, status);
+            if restoring {
+                fs::restore(root, id, ACTOR).unwrap();
+                original(root);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_commit_sync_rolls_back_after_the_active_journal_is_reinstated() {
+        for restoring in [false, true] {
+            let dir = project();
+            let root = dir.path();
+            let error = run(root, restoring, Fault::FailCommitSync).unwrap_err();
+            assert_eq!(error.code, "upgrade.record_failed", "{error}");
+            let status = if restoring { "applied" } else { "rolled_back" };
+            let id = check_closed_record(root, status);
+            if restoring {
+                fs::restore(root, id, ACTOR).unwrap();
+                original(root);
+            }
+        }
+    }
+
+    fn check_closed_record(root: &Path, status: &str) -> u64 {
+        let records = fs::history(root).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, status);
+        let journal = fs::read_record(root, records[0].id).unwrap();
+        for key in ["restored_by", "restored_unix_s"] {
+            assert_eq!(journal.get(key).is_some(), status == "restored", "{key}");
+        }
+        let expected = image(if status == "applied" {
+            OUTPUTS.len()
+        } else {
+            0
+        });
+        let seen = fs::inspect(root, &registry(None)).unwrap();
+        assert!(seen.interrupted.is_empty());
+        assert_eq!(seen.plan, plan(&expected, None));
+        fs::with_project_read(root, || check(root, expected)).unwrap();
+        records[0].id
+    }
+
+    #[test]
+    fn unconfirmed_commit_keeps_the_whole_published_generation_when_recovery_fails() {
+        for restoring in [false, true] {
+            let dir = project();
+            let root = dir.path();
+            let error = run(root, restoring, Fault::FailCommitRecovery).unwrap_err();
+            assert_eq!(error.code, "upgrade.record_unconfirmed", "{error}");
+            let status = if restoring { "restored" } else { "applied" };
+            let mut id = check_closed_record(root, status);
+            comparison(
+                &json!(error),
+                &format!("{}/{id}/record.json", fs::UPGRADE_DIR),
+                "a synced final journal",
+                "record.json: Injected journal directory sync failure.",
+            );
+            let hint = error.hint.to_lowercase();
+            assert!(
+                hint.contains("status") && hint.contains(&format!("restore upgrade {id}")),
+                "{error:?}"
+            );
+            if restoring {
+                assert_eq!(
+                    fs::restore(root, id, ACTOR).unwrap_err().code,
+                    "upgrade.nothing_to_restore"
+                );
+                id = run(root, false, Fault::None).unwrap();
+            }
+            fs::restore(root, id, ACTOR).unwrap();
+            original(root);
+        }
+    }
+
+    #[test]
+    fn rolled_back_files_need_recovery_if_sync_or_journal_close_fails() {
+        for restoring in [false, true] {
+            for fault in [Fault::FailUndoJournal, Fault::FailUndoSync] {
+                let dir = project();
+                let root = dir.path();
+                let error = run(root, restoring, fault).unwrap_err();
+                assert_eq!(
+                    error.code, "upgrade.recovery_required",
+                    "{restoring} {fault:?} {error}"
+                );
+                check(root, image(if restoring { OUTPUTS.len() } else { 0 }));
+                let records = fs::history(root).unwrap();
+                assert_eq!(records.len(), 1);
+                let id = records[0].id;
+                assert_eq!(
+                    records[0].status,
+                    if restoring { "restoring" } else { "applying" }
+                );
+                assert_eq!(
+                    fs::inspect(root, &registry(None)).unwrap().interrupted,
+                    records
+                );
+                let message = error.message.to_lowercase();
+                assert!(
+                    ["rolled back", "rollback", "put back"]
+                        .into_iter()
+                        .any(|phrase| message.contains(phrase)),
+                    "{error:?}"
+                );
+                assert!(error.hint.to_lowercase().contains("restore"), "{error:?}");
+                assert!(
+                    error
+                        .hint
+                        .split(|c: char| !c.is_ascii_digit())
+                        .any(|n| n.parse::<u64>() == Ok(id)),
+                    "{error:?}"
+                );
+                let read: Result<(), _> =
+                    fs::with_project_read(root, || panic!("read before recovery"));
+                assert_eq!(read.unwrap_err().code, "upgrade.interrupted");
+                if !restoring {
+                    let retry =
+                        fs::restore_with_fault(root, id, ACTOR, Fault::FailResumeSync).unwrap_err();
+                    assert_eq!(retry.code, "upgrade.recovery_required");
+                    assert_eq!(
+                        fs::inspect(root, &registry(None)).unwrap().interrupted,
+                        records
+                    );
+                    check(root, image(0));
+                }
+                fs::restore(root, id, ACTOR).unwrap();
+                original(root);
+            }
+        }
+    }
+
+    #[test]
     fn fail_each_publication_and_verify_every_staged_write_in_both_directions() {
         for restoring in [false, true] {
             let code = if restoring {
@@ -513,7 +1213,7 @@ mod native {
             } else {
                 "upgrade.write_failed"
             };
-            for (i, (_, before, after)) in publications(restoring) {
+            for (i, (path, before, after)) in publications(restoring) {
                 let write = if restoring { before } else { after };
                 for fault in [Fault::FailRenameAt(i), Fault::CorruptStageAt(i)] {
                     if write.is_none() && matches!(fault, Fault::CorruptStageAt(_)) {
@@ -523,6 +1223,14 @@ mod native {
                     let root = dir.path();
                     let error = run(root, restoring, fault).unwrap_err();
                     assert_eq!(error.code, code, "{restoring} {fault:?} {error}");
+                    if matches!(fault, Fault::CorruptStageAt(_)) {
+                        comparison(
+                            &json!(error),
+                            path,
+                            &sha256_hex(write.unwrap()),
+                            &sha256_hex(b""),
+                        );
+                    }
                     if restoring {
                         check(root, image(OUTPUTS.len()));
                         let id = fs::history(root).unwrap()[0].id;
@@ -569,14 +1277,23 @@ mod native {
             assert!(!error.hint.is_empty());
             let mut expected = image(if restoring { OUTPUTS.len() } else { 0 });
             expected.insert(path, EDIT.as_bytes());
-            check(root, expected);
+            check(root, expected.clone());
+            let pending = fs::inspect(root, &registry(None)).unwrap().interrupted;
+            assert_eq!(pending.len(), 1);
+            let id = pending[0].id;
             assert_eq!(
-                fs::inspect(root, &registry(None))
-                    .unwrap()
-                    .interrupted
-                    .len(),
-                1
+                fs::restore(root, id, ACTOR).unwrap_err().code,
+                "upgrade.changed_since_upgrade"
             );
+            check(root, expected);
+            // Both conflicting paths should be absent in the pre-operation generation.
+            // Keep the later save separately and let the journal finish recovery.
+            let saved = tempfile::tempdir().unwrap();
+            let copy = saved.path().join("later.bin");
+            disk::rename(root.join(path), &copy).unwrap();
+            fs::restore(root, id, ACTOR).unwrap();
+            original(root);
+            assert_eq!(disk::read(copy).unwrap(), EDIT.as_bytes());
         }
     }
 }

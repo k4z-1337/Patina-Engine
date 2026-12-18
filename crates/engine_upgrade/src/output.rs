@@ -77,9 +77,9 @@ pub struct ByteReport {
 
 impl ByteReport {
     pub(super) fn measure(path: &str, data: &[u8]) -> Result<Self, Issue> {
-        let bytes = u64::try_from(data.len()).map_err(|_| too_large(path))?;
+        let bytes = u64::try_from(data.len()).map_err(|_| too_large(path, "above u64 range"))?;
         if bytes > MAX_UPGRADE_FILE_BYTES {
-            return Err(too_large(path));
+            return Err(too_large(path, bytes.to_string()));
         }
         Ok(Self {
             bytes,
@@ -88,11 +88,16 @@ impl ByteReport {
     }
 }
 
-fn too_large(path: &str) -> Issue {
+fn too_large(path: &str, bytes: impl Into<String>) -> Issue {
     Issue::new(
         "upgrade.file_too_large",
         format!("`{path}` exceeds the {MAX_UPGRADE_FILE_BYTES}-byte upgrade file limit."),
         "Split the source into bounded files or upgrade it with a build that supports this size.",
+    )
+    .at(
+        path,
+        format!("at most {MAX_UPGRADE_FILE_BYTES} bytes"),
+        bytes,
     )
 }
 
@@ -123,6 +128,11 @@ pub struct StorageReport {
 impl StorageReport {
     fn add(&mut self, output: &OutputReport) -> Result<(), Issue> {
         let too_big = || {
+            let total = self
+                .backup_bytes
+                .checked_add(self.staged_bytes)
+                .and_then(|n| n.checked_add(output.before.as_ref().map_or(0, |b| b.bytes)))
+                .and_then(|n| n.checked_add(output.after.as_ref().map_or(0, |b| b.bytes)));
             Issue::new(
                 "upgrade.transaction_too_large",
                 format!(
@@ -131,6 +141,8 @@ impl StorageReport {
                 ),
                 "Reduce the project upgrade size or use a build that supports a larger transaction.",
             )
+            .at(&output.path, format!("at most {MAX_TRANSACTION_BYTES} bytes"),
+                total.map_or_else(|| "above u64 range".to_owned(), |n| n.to_string()))
         };
         let backup_bytes = self
             .backup_bytes
@@ -216,30 +228,70 @@ impl UpgradePlan {
     }
 }
 
-/// Apply one portable spelling on every host. A backup path must not alias a
-/// directory, a recovery copy, a Windows device, or the journal itself.
-pub(crate) fn valid_output_path(path: &str) -> bool {
+/// The scanner skips dot directories, but can own a file such as
+/// `scenes/.draft.scene.json`. Only an existing primary can retain that leaf.
+fn historical_leaf(leaf: &str) -> bool {
+    leaf.strip_prefix('.')
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(stem, suffix)| {
+            !stem.is_empty()
+                && !suffix.is_empty()
+                && !stem.starts_with("patina-")
+                && !matches!(stem, "patina" | "git" | "hg" | "svn" | "env")
+        })
+}
+
+/// The v1 scanner could record a Unix filename that Windows cannot open.
+/// Keep the root-relative boundary when reading those names on any host.
+pub(super) fn valid_recorded_path(path: &str, in_place: bool) -> bool {
     let lower = path.to_lowercase();
-    !lower.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
-        && !lower.chars().any(char::is_control)
-        && !matches!(lower.split('/').next(), Some("target" | "exports"))
-        && lower.split('/').all(|part| {
-            if part.is_empty()
-                || part.starts_with('.')
-                || part.ends_with(['.', ' '])
-                || part.ends_with(RECOVERY_COPY_SUFFIX)
-                || part.ends_with(".patina-upgrade-tmp")
-            {
+    let head = lower.split('/').next().unwrap_or_default();
+    let mut parts = lower.split('/');
+    let leaf = parts.next_back().unwrap_or_default();
+    let ordinary = |part: &str| {
+        !part.is_empty()
+            && !part.ends_with(RECOVERY_COPY_SUFFIX)
+            && !part.ends_with(".patina-upgrade-tmp")
+    };
+    !lower.contains(['\\', '\0'])
+        && !matches!(head, "target" | "exports")
+        && !matches!(head.as_bytes(), [b'a'..=b'z', b':'])
+        && ordinary(leaf)
+        && (!leaf.starts_with('.') || (in_place && historical_leaf(leaf)))
+        && parts.all(|dir| ordinary(dir) && !dir.starts_with('.'))
+}
+
+/// Every new output must be portable, including when authored on Unix.
+pub(crate) fn valid_output_path(path: &str) -> bool {
+    valid_windows_path(path, false)
+}
+
+fn valid_windows_path(path: &str, in_place: bool) -> bool {
+    valid_recorded_path(path, in_place)
+        && !path.contains([':', '*', '?', '"', '<', '>', '|'])
+        && !path.chars().any(char::is_control)
+        && path.split('/').all(|part| {
+            if part.ends_with(['.', ' ']) {
                 return false;
             }
-            let base = part.split('.').next().unwrap_or_default().trim_end();
-            !matches!(base, "con" | "prn" | "aux" | "nul")
-                && !base
-                    .strip_prefix("com")
-                    .or_else(|| base.strip_prefix("lpt"))
-                    .is_some_and(|num| {
-                        matches!(num, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-                    })
+            let base = part
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_ascii_lowercase();
+            !matches!(
+                base.as_str(),
+                "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
+            ) && !base
+                .strip_prefix("com")
+                .or_else(|| base.strip_prefix("lpt"))
+                .is_some_and(|num| {
+                    matches!(
+                        num,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                })
         })
 }
 
@@ -249,19 +301,57 @@ fn conflict(path: &str) -> Issue {
         format!("`{path}` overlaps another project file or upgrade output."),
         "Resolve the conflicting paths and inspect again. Keep a single owner for each file.",
     )
+    .at(path, "a distinct path with one owner", "overlapping paths")
 }
 
-fn stale(path: &str) -> Issue {
+fn stale(path: &str, expected: &str, got: &str) -> Issue {
     Issue::new(
         "upgrade.stale_output",
         format!("`{path}` does not match the expected presence or SHA-256 for this upgrade."),
         "Check the companion and its owner's reference together, then inspect again.",
     )
+    .at(path, expected, got)
+}
+
+/// Remember the spelling of each directory within its parent. Index individual
+/// components so a deeply nested input never stores every copy of its prefix.
+/// These indices only address the in-memory spelling table.
+#[derive(Default)]
+struct Directories {
+    children: BTreeMap<(Option<usize>, String), usize>,
+    spellings: Vec<Option<String>>,
+}
+
+impl Directories {
+    fn observe(&mut self, path: &str) -> bool {
+        let Some((parents, _)) = path.rsplit_once('/') else {
+            return true;
+        };
+        let mut parent = None;
+        for part in parents.split('/') {
+            let index = *self
+                .children
+                .entry((parent, part.to_lowercase()))
+                .or_insert_with(|| {
+                    let index = self.spellings.len();
+                    self.spellings.push(Some(part.to_owned()));
+                    index
+                });
+            if self.spellings[index].as_deref() != Some(part) {
+                // Neither spelling can safely receive an output.
+                self.spellings[index] = None;
+                return false;
+            }
+            parent = Some(index);
+        }
+        true
+    }
 }
 
 /// Index files once. A sorted prefix lookup also catches file/directory collisions.
 #[derive(Default)]
-struct Paths {
+pub(super) struct Paths {
+    directories: Directories,
     files: BTreeSet<String>,
     aliases: BTreeSet<String>,
     claimed: BTreeSet<String>,
@@ -271,6 +361,7 @@ impl Paths {
     fn new(names: &[String]) -> Self {
         let mut paths = Self::default();
         for name in names {
+            paths.directories.observe(name);
             let folded = name.to_lowercase();
             if !paths.files.insert(folded.clone()) {
                 paths.aliases.insert(folded);
@@ -279,17 +370,27 @@ impl Paths {
         paths
     }
 
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(super) fn claim_windows_restore(&mut self, path: &str, in_place: bool) -> bool {
+        valid_windows_path(path, in_place) && self.reserve(path, false).is_ok()
+    }
+
     fn claim(&mut self, path: &str, present: bool) -> Result<(), Issue> {
         if !valid_output_path(path) {
             return Err(Issue::new(
                 "upgrade.invalid_output_path",
                 format!("`{path}` is not a portable project output path."),
                 "Use an ordinary project-relative path outside reserved folders and recovery files.",
-            ));
+            ).at(path, "a portable project-relative path", path));
         }
+        self.reserve(path, present)
+    }
+
+    fn reserve(&mut self, path: &str, present: bool) -> Result<(), Issue> {
         let folded = path.to_lowercase();
         let prefix = format!("{folded}/");
-        if self.aliases.contains(&folded)
+        if !self.directories.observe(path)
+            || self.aliases.contains(&folded)
             || (!present && self.files.contains(&folded))
             || folded
                 .match_indices('/')
@@ -423,7 +524,17 @@ impl<'a> Review<'a> {
     ) -> Result<(), Issue> {
         let owner = report.path.as_str();
         let paths = self.paths.get_or_insert_with(|| Paths::new(self.names));
-        paths.claim(owner, original.is_some())?;
+        // Only an in-place primary can retain a historical spelling. Its exact
+        // name must be in the scan and its bytes must have loaded under that name.
+        // New primaries and every companion still go through the portable check.
+        if original.is_some() && valid_recorded_path(owner, true) {
+            if self.names.binary_search(&report.path).is_err() {
+                return Err(stale(owner, "an exact scanned primary", "absent"));
+            }
+            paths.reserve(owner, true)?;
+        } else {
+            paths.claim(owner, false)?;
+        }
         let (original, before) = original.unzip();
         let primary = Prepared::new(owner.to_owned(), owner, original, before, Some(doc.primary))?;
         let mut storage = self.storage;
@@ -457,10 +568,15 @@ impl<'a> Review<'a> {
                     "upgrade.unowned_output",
                     format!("`{owner}` has no ownership of `{path}`."),
                     "Check the source reference or fix the owner's companion rule.",
-                ));
+                )
+                .at(&path, "a companion claimed by its primary", owner));
             }
             if expected.is_some() != present {
-                return Err(stale(&path));
+                return Err(stale(
+                    &path,
+                    expected.as_deref().unwrap_or("absent"),
+                    if present { "present" } else { "absent" },
+                ));
             }
             let original = if present {
                 Some(read(&path).map_err(|e| {
@@ -469,6 +585,7 @@ impl<'a> Review<'a> {
                         format!("Could not read `{path}` for `{owner}`: {e}"),
                         "Restore or repair the companion, then inspect again.",
                     )
+                    .at(&path, "a readable companion", e)
                 })?)
             } else {
                 None
@@ -478,7 +595,11 @@ impl<'a> Review<'a> {
                 .map(|bytes| ByteReport::measure(&path, bytes))
                 .transpose()?;
             if before.as_ref().map(|b| &b.sha256) != expected.as_ref() {
-                return Err(stale(&path));
+                return Err(stale(
+                    &path,
+                    expected.as_deref().unwrap_or("absent"),
+                    before.as_ref().map_or("absent", |b| b.sha256.as_str()),
+                ));
             }
             let copy = format!("{path}{RECOVERY_COPY_SUFFIX}");
             if self.names.binary_search(&copy).is_ok() {
