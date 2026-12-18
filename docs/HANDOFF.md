@@ -1,10 +1,12 @@
 # Patina 2D handoff
 
-**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `codex-2d-game-recipes`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner and next work
+
+**Storage plan on this branch.** See `docs/storage-plan.md` for the approved formats, proposed migrations and release checks. No file format or shipped behavior changed. Implementation waits for Matthew’s 2D decision and Peter’s direction. Finish storage integration before 3D. SQLite saves are a later project.
 
 **Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
 
@@ -10743,6 +10745,10 @@ All three public archives and their checksum files matched the publication recor
 423. **Terrain Painter crossing.** The [Browser 2D job at `dfc0e51d`](https://github.com/k4z-1337/Patina-Engine/actions/runs/50242109386/job/154956911898) missed the WebGPU crossing after the two cells were erased. The public failure annotation recorded two contacts and edits through revision 6. The hosted image required authenticated access. Delaying the first local crossing screenshot by 3.2 seconds reproduced the timeout and every annotated log line. The old sample covered x = 278–341. By the time the screenshot arrived, all 17 coat pixels were at x = 426–432.
 
 `tools/terrain_verify/yard.mjs` checks the stones in both brushed cells and waits for a new collision and the complete coat at each stop. Three ordinary walks and one delayed observation per backend passed on Chromium WebGPU and WebGL2. Without a second Right press the test still timed out at the crossing. Both native example tests passed. The example, renderer and timeout are unchanged.
+
+424. **Storage design for review.** The baseline `6b58cd84` passed [CI](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438713), [Browser 2D](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438633), [frame budgets](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438721) and [download checks](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438656) on the first attempt. All 39 required jobs passed, including Terrain Painter on both browser renderers. Only tag publication skipped.
+
+The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuffers in indexed packs. It separates undo from cold reopen, restoration from migration and range checks from whole-file verification. Ground and Decor in the Firefly Crossing template each span the proposed inline limit of 4,096 cells. The suggested layouts, thresholds and checks still need implementation and measurement. The five open 2D checks stay open.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
