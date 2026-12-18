@@ -20,7 +20,13 @@
 //! 8. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
 #![cfg(not(target_family = "wasm"))]
 
-use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
+mod common;
+
+use common::expected_backend;
+use engine_gpu::{
+    BackendKind, BufferDesc, BufferUsage, GpuCapabilities, GpuDevice, GpuError, NegotiationPolicy,
+    ResourceTableMode, TextureFormat,
+};
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, ColorLut3d,
@@ -41,12 +47,6 @@ use engine_gpu_3d::{
     generate_uv_sphere, parse_glb, pick_scene_3d, pick_scene_all_3d, solve_fabrik_ik,
     solve_two_bone_ik, world_bounding_sphere_from_model,
 };
-
-fn gpu_tests_enabled() -> bool {
-    std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
 
 #[derive(Clone)]
 struct ShowcaseAssets {
@@ -413,29 +413,227 @@ fn rgb_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
 }
 
+/// The headless device for a live proof here. Every caller is ignored unless
+/// `cfg(engine_gpu_tests)` is on, so a run that reaches this always requires a GPU.
+///
+/// - A set but blank `PATINA_EXPECT_GPU_BACKEND` panics (through [`expected_backend`]).
+/// - No adapter panics, naming the expected backend and the device error.
+/// - On success it prints the `[gpu_backend]` evidence line and fails closed when the adapter is
+///   not the backend `PATINA_EXPECT_GPU_BACKEND` names.
+fn require_gpu(site: &str, policy: &NegotiationPolicy) -> GpuDevice {
+    let expected = expected_backend();
+    let named = std::env::var("PATINA_EXPECT_GPU_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_owned());
+    let gpu = GpuDevice::new_headless_blocking(policy).unwrap_or_else(|err| {
+        panic!(
+            "[gpu_required] {site}: expected a headless GPU device for {expected:?} \
+             (PATINA_EXPECT_GPU_BACKEND={named:?}), got error: {err}. Fix: install Mesa lavapipe \
+             (vulkan) or llvmpipe EGL (gl) and set WGPU_BACKEND to the same backend"
+        )
+    });
+    let caps = gpu.capabilities();
+    println!(
+        "[gpu_backend] backend={:?} name={} driver={}",
+        caps.backend,
+        caps.adapter_name,
+        gpu.diagnostic_report().driver
+    );
+    if let Err(err) =
+        engine_gpu::validate_expected_backend(caps.backend, &caps.adapter_name, named.as_deref())
+    {
+        panic!(
+            "[gpu_required] {site}: adapter does not match PATINA_EXPECT_GPU_BACKEND={named:?}: \
+             got {:?} ({}): {err}. Fix: set WGPU_BACKEND to the backend PATINA_EXPECT_GPU_BACKEND \
+             names",
+            caps.backend, caps.adapter_name
+        );
+    }
+    gpu
+}
+
+/// Ruling R1 (hub #4409): compute, storage buffers and indirect draw are required on every
+/// adapter that is not GL and either negotiated without a fallback or is the Vulkan run CI
+/// expects. Panics with a structured message naming `site` when a required capability is missing.
+fn require_r1_gpu_compute(caps: &GpuCapabilities, site: &str) {
+    let expected = expected_backend();
+    let required = caps.backend != BackendKind::Gl
+        && (caps.fallback_reason.is_none() || expected.as_deref() == Some("vulkan"));
+    if required {
+        assert!(
+            caps.has_compute && caps.has_storage_buffers && caps.has_indirect_draw,
+            "{site}: expected compute=true storage_buffers=true indirect_draw=true on {:?} \
+             (expected backend {expected:?}), got compute={} storage_buffers={} indirect_draw={} \
+             tier={:?} fallback_reason={:?}; fix: check the Vulkan ICD is lavapipe and the device \
+             did not take the forced_compat reduced retry",
+            caps.backend,
+            caps.has_compute,
+            caps.has_storage_buffers,
+            caps.has_indirect_draw,
+            caps.tier,
+            caps.fallback_reason
+        );
+    }
+}
+
+/// Ruling R3 (hub #4409, option (a)): on the run that expects vulkan, texture binding arrays and
+/// the `NativeBindingArray` table mode are required (CI pins Mesa lavapipe, which has them;
+/// the Vulkan spec alone does not guarantee them). Panics with a structured message otherwise.
+fn require_r3_binding_arrays(caps: &GpuCapabilities, site: &str) {
+    if expected_backend().as_deref() != Some("vulkan") {
+        return;
+    }
+    assert!(
+        caps.has_texture_binding_arrays,
+        "{site}: expected capability texture_binding_arrays on the vulkan run, got it \
+         unsupported (tier={:?}, backend={:?}, adapter={:?}, fallback_reason={:?}; \
+         max_binding_array_elements={} is the value engine_gpu reports whenever binding arrays \
+         are unavailable, not the adapter's limit); fix: check the Vulkan ICD is lavapipe \
+         (VK_ICD_FILENAMES)",
+        caps.tier,
+        caps.backend,
+        caps.adapter_name,
+        caps.fallback_reason,
+        caps.max_binding_array_elements
+    );
+    assert_eq!(
+        caps.resource_table_mode,
+        ResourceTableMode::NativeBindingArray,
+        "{site}: expected the NativeBindingArray resource table on the vulkan run \
+         (max_binding_array_elements={}, tier={:?}, adapter={:?}); fix: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)",
+        caps.max_binding_array_elements,
+        caps.tier,
+        caps.adapter_name
+    );
+}
+
+/// Asserts the structured `texture_binding_arrays` refusal of a 2D texture array layout on an
+/// adapter without binding arrays.
+fn assert_r3_refusal(gpu: &mut GpuDevice) {
+    let backend = gpu.capabilities().backend;
+    let refused = gpu.create_bind_group_layout(&engine_gpu::BindGroupLayoutDesc {
+        label: "r3_binding_array_refused".to_owned(),
+        entries: vec![engine_gpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: engine_gpu::ShaderStages::FRAGMENT,
+            kind: engine_gpu::BindingKind::Texture2d,
+            array_count: Some(2),
+        }],
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(GpuError::UnsupportedCapability {
+                capability: "texture_binding_arrays",
+                ..
+            })
+        ),
+        "expected create_bind_group_layout(array_count Some(2)) to refuse with \
+         UnsupportedCapability {{ capability: \"texture_binding_arrays\" }} on {backend:?}, got \
+         {refused:?}; fix: GpuDevice::create_bind_group_layout must check \
+         has_texture_binding_arrays"
+    );
+}
+
+/// Asserts that `engine_gpu` refuses each R1 capability the adapter lacks with a structured
+/// `UnsupportedCapability`: storage buffers, compute passes and, when `check_indirect`,
+/// indirect-draw buffers.
+fn assert_r1_refusals(gpu: &mut GpuDevice, check_indirect: bool) {
+    let caps = gpu.capabilities().clone();
+    if !caps.has_storage_buffers {
+        let refused = gpu.create_buffer(&BufferDesc {
+            label: "r1_storage_refused".to_owned(),
+            size_bytes: 256,
+            usage: BufferUsage::STORAGE,
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "storage_buffers",
+                    ..
+                })
+            ),
+            "expected create_buffer(STORAGE) to refuse with UnsupportedCapability {{ capability: \
+             \"storage_buffers\" }} on {:?}, got {refused:?}; fix: GpuDevice::create_buffer must \
+             check has_storage_buffers",
+            caps.backend
+        );
+    }
+    if !caps.has_compute {
+        let mut enc = gpu.create_encoder("r1_compute_refused");
+        let refused = enc.compute_pass(gpu, "r1_compute_refused", |_| Ok(()));
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "compute_shaders",
+                    ..
+                })
+            ),
+            "expected compute_pass to refuse with UnsupportedCapability {{ capability: \
+             \"compute_shaders\" }} on {:?}, got {refused:?}; fix: FrameEncoder::compute_pass must \
+             check has_compute",
+            caps.backend
+        );
+        gpu.try_submit(enc).unwrap();
+    }
+    if check_indirect && !caps.has_indirect_draw {
+        let refused = gpu.create_buffer(&BufferDesc {
+            label: "r1_indirect_refused".to_owned(),
+            size_bytes: 256,
+            usage: BufferUsage::INDIRECT,
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "indirect_draw",
+                    ..
+                })
+            ),
+            "expected create_buffer(INDIRECT) to refuse with UnsupportedCapability {{ capability: \
+             \"indirect_draw\" }} on {:?}, got {refused:?}; fix: GpuDevice::create_buffer must \
+             check has_indirect_draw",
+            caps.backend
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(engine_gpu_tests),
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping forward_plus_3d live test (set ENGINE_GPU_TESTS=1 to run)");
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice creation failed");
+    let mut gpu = require_gpu(
+        "forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live",
+        &NegotiationPolicy::default(),
+    );
     let caps = gpu.capabilities().clone();
     eprintln!(
-        "[gpu_3d_proof] backend={:?} tier={:?} compute={} hdr={} msaa_hdr={} table_mode={:?} adapter={:?}",
+        "[gpu_3d_proof] backend={:?} tier={:?} compute={} storage={} indirect={} hdr={} msaa_rgba8={} msaa_hdr={} binding_arrays={} max_binding_array_elements={} table_mode={:?} fallback={:?} adapter={:?}",
         caps.backend,
         caps.tier,
         caps.has_compute,
+        caps.has_storage_buffers,
+        caps.has_indirect_draw,
         caps.has_hdr_render_targets,
+        caps.max_msaa_samples_rgba8,
         caps.max_msaa_samples_hdr,
+        caps.has_texture_binding_arrays,
+        caps.max_binding_array_elements,
         caps.resource_table_mode,
+        caps.fallback_reason,
         caps.adapter_name
+    );
+    require_r3_binding_arrays(
+        &caps,
+        "forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live",
+    );
+    require_r1_gpu_compute(
+        &caps,
+        "GPU compute clusters, frustum culling and forced-Tier0 parity",
     );
 
     let width = 320u32;
@@ -537,10 +735,24 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         let cpu_masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &gpu_lights);
         assert!(gpu_masks.non_empty_clusters() > 20);
         assert_eq!(gpu_masks, cpu_masks);
+    } else {
+        eprintln!(
+            "skipped capability: compute clusters (compute+storage) unsupported on {:?}",
+            caps.backend
+        );
+        assert_r1_refusals(&mut gpu, false);
     }
 
     // 2b. GPU @compute frustum culling vs CPU IndirectBatch3d bit-exact parity!
-    if let Some(ind_buf) = renderer.indirect_draws_buffer() {
+    if expected_gpu_cull {
+        let ind_buf = renderer.indirect_draws_buffer().unwrap_or_else(|| {
+            panic!(
+                "GPU frustum culling: expected an indirect draws buffer on {:?} with compute, \
+                 storage and indirect draw, got None; fix: Renderer3d must build the compute \
+                 frustum cull when all three capabilities are present",
+                caps.backend
+            )
+        });
         let gpu_ind_bytes = gpu
             .readback_buffer(ind_buf)
             .expect("indirect draw buffer readback failed");
@@ -594,6 +806,18 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             "item 10 outline must be GPU-culled"
         );
         eprintln!("[gpu_3d_proof] gpu_frustum_cull_exact=true visible=9/11 gpu_culled=2");
+    } else {
+        assert!(
+            renderer.indirect_draws_buffer().is_none(),
+            "GPU frustum culling: expected no indirect draws buffer on {:?} without compute, \
+             storage and indirect draw, got Some; fix: Renderer3d must use CPU culling there",
+            caps.backend
+        );
+        eprintln!(
+            "skipped capability: GPU frustum culling (compute+storage+indirect) unsupported on {:?}",
+            caps.backend
+        );
+        assert_r1_refusals(&mut gpu, true);
     }
 
     // 3. Camera-relative f64 world shift (+100_000 m): 100% bit-identical RGBA!
@@ -1143,6 +1367,12 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .unwrap_or(0);
         assert_eq!(max_diff, 0);
         bounded_renderer.destroy(&mut gpu).unwrap();
+    } else {
+        eprintln!(
+            "skipped capability: NativeBindingArray texture binding arrays unsupported on {:?}",
+            caps.backend
+        );
+        assert_r3_refusal(&mut gpu);
     }
 
     // 7. Negotiated MSAA 4x HDR Forward+ resolve proof
@@ -1179,6 +1409,20 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         .render_frame(&mut gpu, &m_scene, None)
         .unwrap();
     assert_eq!(m_stats.msaa_samples, expected_msaa);
+    // Ruling R2 (hub #4409): wgpu-hal grants 4x MSAA on every Vulkan and GL adapter.
+    if matches!(caps.backend, BackendKind::Vulkan | BackendKind::Gl) {
+        assert_eq!(
+            expected_msaa,
+            4,
+            "4x MSAA: expected 4 samples on {:?}, got {expected_msaa} (hdr={} msaa_hdr={} \
+             msaa_rgba8={}); fix: Vulkan and GL always grant 4x, so check the adapter's format \
+             features in gpu.diagnostic_report()",
+            caps.backend,
+            caps.has_hdr_render_targets,
+            caps.max_msaa_samples_hdr,
+            caps.max_msaa_samples_rgba8
+        );
+    }
     let msaa_rgba = gpu
         .readback_rgba8(msaa_renderer.ldr_output_texture())
         .unwrap();
@@ -1194,6 +1438,11 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .count();
         eprintln!("[gpu_3d_proof] msaa4_edge_smoothed_pixels={edge_smoothed_px}");
         assert!(edge_smoothed_px > 200);
+    } else {
+        eprintln!(
+            "skipped capability: 4x MSAA unsupported on {:?}",
+            caps.backend
+        );
     }
     msaa_renderer.destroy(&mut gpu).unwrap();
 
@@ -1237,6 +1486,12 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .unwrap_or(0);
         assert!(max_diff <= 1);
         cpu_renderer.destroy(&mut gpu).unwrap();
+    } else {
+        eprintln!(
+            "skipped capability: forced-Tier0 CPU parity (compute+storage) unsupported on {:?}",
+            caps.backend
+        );
+        assert_r1_refusals(&mut gpu, false);
     }
 
     // 8b. Removable Ssao3dFeature proof (enable_ssao = false binds neutral AO = 1.0 fallback)
@@ -1329,12 +1584,10 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
 )]
 fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling_shadows_and_100km_invariance()
  {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live GPU 3D instancing proof (set ENGINE_GPU_TESTS=1 to run)");
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling_shadows_and_100km_invariance",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -1568,12 +1821,10 @@ fn hardware_instanced_3d_batch_renders_100_tinted_pillars_in_1_draw_with_culling
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_glb_scene() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live GPU double-sided + GLB scene proof (set ENGINE_GPU_TESTS=1)");
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_glb_scene",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -1832,12 +2083,10 @@ fn double_sided_materials_flip_backface_normals_cast_shadows_and_roundtrip_via_g
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invariance() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live GPU 3D debug lines proof (set ENGINE_GPU_TESTS=1)");
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invariance",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -2012,12 +2261,10 @@ fn debug_lines_3d_depth_tested_occlusion_xray_overlay_skeleton_and_100km_invaria
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_removal() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live GPU 3D SSR proof (set ENGINE_GPU_TESTS=1)");
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_removal",
+        &NegotiationPolicy::default(),
+    );
 
     let mut ssr_renderer = Renderer3d::new(
         &mut gpu,
@@ -2222,13 +2469,10 @@ fn ssr_3d_glossy_floor_reflects_overhead_spheres_and_respects_roughness_and_remo
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invariance() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live picking 3D proof (set ENGINE_GPU_TESTS=1 to run)");
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invariance",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -2484,11 +2728,6 @@ fn picking_3d_screen_rays_match_rendered_pixels_instances_gizmo_and_100km_invari
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live morph targets 3D proof (set ENGINE_GPU_TESTS=1 to run)");
-        return;
-    }
-
     // 1. Author a base box + 2 morph targets ("tower_stretch" + "crown_flare") and round-trip via .glb!
     let base = generate_box([0.55, 0.55, 0.55]);
     let mut tall = base.clone();
@@ -2540,8 +2779,10 @@ fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss()
         ],
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -2725,13 +2966,10 @@ fn morph_targets_3d_glb_roundtrip_deforms_mesh_shadow_and_survives_device_loss()
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live 3D billboards/particles proof (set ENGINE_GPU_TESTS=1 to run)");
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -3042,13 +3280,10 @@ fn billboards_trails_and_particles_3d_depth_occlusion_and_100km_invariance() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
-    if !gpu_tests_enabled() {
-        eprintln!("skipping live 3D terrain proof (set ENGINE_GPU_TESTS=1 to run)");
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice init failed");
+    let mut gpu = require_gpu(
+        "terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -3324,11 +3559,10 @@ fn terrain_3d_heightfield_biome_pbr_shadows_picking_and_100km_invariance() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers",
+        &NegotiationPolicy::default(),
+    );
     let w = 240u32;
     let h = 160u32;
     let mut renderer = Renderer3d::new(
@@ -3583,11 +3817,10 @@ fn gpu_compute_ibl_prefilter_and_post_fx_grading_work_across_tiers() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_100km",
+        &NegotiationPolicy::default(),
+    );
     let w = 240u32;
     let h = 160u32;
     let mut renderer = Renderer3d::new(
@@ -3786,12 +4019,10 @@ fn live_3d_environment_probe_captures_offscreen_walls_specular_and_sh_bounce_at_
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_hiz_occlusion_culling_parity_and_pixel_identity",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let cfg_hiz = Renderer3dConfig {
@@ -3972,6 +4203,7 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
         "hidden crimson sphere behind the wall must not leak onto screen, got {crimson_px} px"
     );
 
+    require_r1_gpu_compute(gpu.capabilities(), "GPU Hi-Z occlusion culling");
     let expect_gpu_hiz = gpu.capabilities().has_compute
         && gpu.capabilities().has_storage_buffers
         && gpu.capabilities().has_indirect_draw;
@@ -4120,6 +4352,12 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
             gpu_indirect_far, gpu_indirect,
             "Hi-Z IndirectBatch3d at +100 km must be bit-identical to origin!"
         );
+    } else {
+        eprintln!(
+            "skipped capability: GPU Hi-Z occlusion (compute+storage+indirect) unsupported on {:?}",
+            gpu.capabilities().backend
+        );
+        assert_r1_refusals(&mut gpu, true);
     }
 
     eprintln!(
@@ -4145,12 +4383,10 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let mut renderer = Renderer3d::new(
@@ -4466,12 +4702,10 @@ fn live_3d_projected_decals_conform_to_geometry_walls_fade_resize_and_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let mut renderer = Renderer3d::new(
@@ -4707,12 +4941,10 @@ fn live_3d_gerstner_water_waves_depth_absorption_contact_foam_resize_and_100km()
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -5062,12 +5294,10 @@ fn live_3d_procedural_atmospheric_sky_clouds_stars_and_probe_ibl() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -5333,12 +5563,10 @@ fn live_3d_volumetric_sun_god_rays_shadow_carving_mie_resize_and_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     // Use msaa_samples = 1 so FXAA 3.11 genuinely smooths real 1x WebGPU/WebGL2 diagonal aliasing!
     let mut renderer = Renderer3d::new(
@@ -5596,12 +5824,10 @@ fn live_3d_cinema_bokeh_dof_and_fxaa_311_resize_and_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -5892,12 +6118,10 @@ fn live_3d_gpu_wind_foliage_trample_csm_shadows_resize_and_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let mut renderer = Renderer3d::new(
@@ -6204,12 +6428,10 @@ fn live_3d_perspective_shadow_casting_spotlights_pbr_cel_skinned_and_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let mut renderer = Renderer3d::new(
@@ -6503,12 +6725,10 @@ fn live_3d_color_grading_cube_lut_presets_trilinear_recovery_and_resize() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let mut renderer = Renderer3d::new(
@@ -6799,11 +7019,10 @@ fn live_3d_omnidirectional_point_light_shadows_all_directions_pbr_cel_and_100km(
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -7221,11 +7440,10 @@ fn live_3d_gpu_object_id_picking_skinned_instanced_selection_outline_and_100km()
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -7616,11 +7834,10 @@ fn live_3d_pbr_clearcoat_triplanar_and_subsurface_at_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GpuDevice for destruction debris proof");
+    let mut gpu = require_gpu(
+        "live_3d_destruction_instanced_debris_budgets_lod_zero_alloc_and_100km",
+        &NegotiationPolicy::default(),
+    );
 
     let w = 320u32;
     let h = 180u32;
@@ -8122,12 +8339,10 @@ fn live_3d_destruction_chunk3_cues_preset_budgets_and_piece_key_picking() {
         generate_reference_collapse_chunks, pick_scene_with_debris_3d,
     };
 
-    if !gpu_tests_enabled() {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_destruction_chunk3_cues_preset_budgets_and_piece_key_picking",
+        &NegotiationPolicy::default(),
+    );
     let w = 320u32;
     let h = 180u32;
     let mut renderer = Renderer3d::new(
@@ -8826,11 +9041,10 @@ fn live_3d_cosmetic_destruction_fx_shards_dust_sparks_scorch_reset_and_100km() {
         generate_fractured_chunk_lod0, generate_fractured_chunk_lod1,
     };
 
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_cosmetic_destruction_fx_shards_dust_sparks_scorch_reset_and_100km",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (320u32, 180u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -9114,8 +9328,10 @@ fn live_3d_cosmetic_destruction_fx_shards_dust_sparks_scorch_reset_and_100km() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_upload_pbr_texture_set_error_paths_roll_back_slots_and_leak_zero_textures() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_upload_pbr_texture_set_error_paths_roll_back_slots_and_leak_zero_textures",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -9194,8 +9410,10 @@ fn live_3d_upload_pbr_texture_set_error_paths_roll_back_slots_and_leak_zero_text
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D SSAO skin_joint_base proof"
 )]
 fn live_3d_ssao_prepass_honors_nonzero_skin_joint_base() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_ssao_prepass_honors_nonzero_skin_joint_base",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (128u32, 96u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -9350,7 +9568,10 @@ fn live_3d_gpu_emissive_texture_maps_glb_roundtrip_bloom_triplanar_and_recovery(
     assert!(parsed_only_emi.build_pbr_texture_set(0).is_none());
     assert!(parsed_only_emi.build_emissive_image(0).is_some());
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "live_3d_gpu_emissive_texture_maps_glb_roundtrip_bloom_triplanar_and_recovery",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -9665,7 +9886,10 @@ fn live_3d_mirrored_negative_scale_frontface_cw_normal_maps_shadows_picking_and_
     let hier_wm = resolved_insts[0].world_matrix;
     let hier_override = Transform3dOverride::from_world_matrix_cols(&hier_wm);
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "live_3d_mirrored_negative_scale_frontface_cw_normal_maps_shadows_picking_and_transforms",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -10012,7 +10236,10 @@ fn live_3d_mirrored_negative_scale_frontface_cw_normal_maps_shadows_picking_and_
 fn live_3d_infinite_triplanar_scale_falls_back_cleanly_to_uv_sampling() {
     const W: u32 = 32;
     const H: u32 = 32;
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "live_3d_infinite_triplanar_scale_falls_back_cleanly_to_uv_sampling",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -10090,7 +10317,10 @@ fn live_3d_cutout_mask_shadows_upstream_pancaking_unlit_and_uv_transform_parity(
     const W: u32 = 96;
     const H: u32 = 96;
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "live_3d_cutout_mask_shadows_upstream_pancaking_unlit_and_uv_transform_parity",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -10486,10 +10716,10 @@ fn live_3d_cutout_mask_shadows_upstream_pancaking_unlit_and_uv_transform_parity(
     ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
 )]
 fn live_3d_tonemap_mode_none_clamped_linear_to_srgb_bypass_parity() {
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "live_3d_tonemap_mode_none_clamped_linear_to_srgb_bypass_parity",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (64_u32, 64_u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -10589,10 +10819,10 @@ fn live_3d_tonemap_mode_none_clamped_linear_to_srgb_bypass_parity() {
 fn live_3d_analytical_height_fog_cpu_parity_100km_and_npot_alpha_weighted_cutout_mips() {
     use engine_gpu_3d::{PbrTextureSet, linear_channel_to_srgb_3d};
 
-    if !gpu_tests_enabled() {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "live_3d_analytical_height_fog_cpu_parity_100km_and_npot_alpha_weighted_cutout_mips",
+        &NegotiationPolicy::default(),
+    );
     let (w, h) = (64_u32, 64_u32);
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -10778,11 +11008,12 @@ fn live_3d_analytical_height_fog_cpu_parity_100km_and_npot_alpha_weighted_cutout
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn live_3d_gpu_encode_to_target_subviewport_load_margin_srgb_parity_stylized_banded_and_25d_bridge()
 {
-    if !gpu_tests_enabled() {
-        return;
-    }
     use engine_gpu::{
         ClearColor, ColorAttachment, GpuError, RenderPassDesc, TextureDesc, TextureUsage,
     };
@@ -10791,8 +11022,10 @@ fn live_3d_gpu_encode_to_target_subviewport_load_margin_srgb_parity_stylized_ban
         directional_light_from_2d_az_el,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+    let mut gpu = require_gpu(
+        "live_3d_gpu_encode_to_target_subviewport_load_margin_srgb_parity_stylized_banded_and_25d_bridge",
+        &NegotiationPolicy::default(),
+    );
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -11280,8 +11513,10 @@ fn live_3d_clean_capture_s1_ring_and_100km_scissored_depth_pin_unprojection() {
         Renderer3d, Renderer3dConfig, Scene3d, generate_box,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_3d_clean_capture_s1_ring_and_100km_scissored_depth_pin_unprojection",
+        &NegotiationPolicy::default(),
+    );
     let baseline = gpu.resource_stats();
 
     let (vw, vh) = (96_u32, 72_u32);
@@ -11464,8 +11699,10 @@ fn proof_s44_renderer3d_oblique_shared_depth_100km_lamp_share_mrt_stencil_and_4w
         Renderer3dConfig, Scene3d, SharedDepthPhase3d, SharedDepthTarget3d, generate_box,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "proof_s44_renderer3d_oblique_shared_depth_100km_lamp_share_mrt_stencil_and_4way_occlusion",
+        &NegotiationPolicy::default(),
+    );
     let baseline = gpu.resource_stats();
 
     let (tw, th) = (98_u32, 74_u32);
@@ -11873,7 +12110,10 @@ fn proof_s45_adr0011_3d_100km_multiprojection_forward_pin_annotate_diff_and_zip_
         project_world_to_pixel_3d, unproject_pixel_depth_3d,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "proof_s45_adr0011_3d_100km_multiprojection_forward_pin_annotate_diff_and_zip_bundle",
+        &NegotiationPolicy::default(),
+    );
     let baseline = gpu.resource_stats();
 
     let mut renderer = Renderer3d::new(
@@ -12056,7 +12296,10 @@ fn proof_s46_rolling_profiler_async_timestamps_budget_breach_and_3d_hud_capture(
         Renderer3dConfig, Scene3d, TargetLoadOp3d, generate_box,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "proof_s46_rolling_profiler_async_timestamps_budget_breach_and_3d_hud_capture",
+        &NegotiationPolicy::default(),
+    );
     let baseline = gpu.resource_stats();
     assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
 
@@ -12219,11 +12462,14 @@ fn proof_s46_rolling_profiler_async_timestamps_budget_breach_and_3d_hud_capture(
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D renderer proof"
+)]
 fn proof_s47_hybrid_2p5d_pin_100km_and_rolling_prv1_capture() {
     use engine_gpu::{
-        CaptureRing, DEFAULT_ROLLING_HISTORY_MAX_BYTES, GpuDevice, NegotiationPolicy,
-        RollingCaptureHistory, TextureDesc, TextureFormat, TextureUsage,
-        build_allowlisted_debug_bundle_zip, sha256_bytes,
+        CaptureRing, DEFAULT_ROLLING_HISTORY_MAX_BYTES, NegotiationPolicy, RollingCaptureHistory,
+        TextureDesc, TextureFormat, TextureUsage, build_allowlisted_debug_bundle_zip, sha256_bytes,
     };
     use engine_gpu_3d::{
         CaptureMode3d, DirectionalLight3d, DrawItem3d, GpuObjectPick3d, Material3d,
@@ -12231,10 +12477,10 @@ fn proof_s47_hybrid_2p5d_pin_100km_and_rolling_prv1_capture() {
         generate_ground_plane,
     };
 
-    if std::env::var("ENGINE_GPU_TESTS").as_deref() != Ok("1") {
-        return;
-    }
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(
+        "proof_s47_hybrid_2p5d_pin_100km_and_rolling_prv1_capture",
+        &NegotiationPolicy::default(),
+    );
     let baseline = gpu.resource_stats();
     assert_eq!(gpu.memory_stats().total_live_vram_bytes(), 0);
 

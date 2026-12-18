@@ -293,16 +293,18 @@ fn shadow_mask_matches_cpu_mirror() {
     assert!(col0_hit, "off-screen caster E must hit mask column 0");
 
     let mask_tex = renderer.shadow_mask().expect("shadow mask allocated");
-    match read_texture_r8(renderer.gpu(), mask_tex) {
-        Ok(actual) => assert_eq!(
-            actual, expected,
-            "R8 shadow mask must match shadow_mask_cpu"
-        ),
-        Err(e) if renderer.gpu().backend() == wgpu::Backend::Gl => {
-            eprintln!("GL driver rejected R8 readback ({e}); verified via Test 2 resolve gate");
-        }
-        Err(e) => panic!("read_texture_r8 failed: {e}"),
-    }
+    // Hosted Mesa GL reads R8 back too (gpu_proxy_lighting and gpu_look_post unwrap it), so a
+    // failed readback fails on every backend.
+    let actual = read_texture_r8(renderer.gpu(), mask_tex).unwrap_or_else(|e| {
+        panic!(
+            "R8 shadow-mask readback failed on {:?}: {e}",
+            renderer.gpu().backend()
+        )
+    });
+    assert_eq!(
+        actual, expected,
+        "R8 shadow mask must match shadow_mask_cpu"
+    );
 }
 
 #[test]
@@ -534,14 +536,17 @@ fn shadow_mask_matches_cpu_mirror_at_scene_density_2() {
         wgpu::TextureFormat::Rgba8Unorm,
     );
     assert_eq!(renderer.scene_target().size(), UVec2::new(130, 74));
-    if let Ok(actual) = read_texture_r8(renderer.gpu(), renderer.shadow_mask().unwrap()) {
-        assert_eq!(
-            actual, expected,
-            "density 2 shadow mask must match CPU mirror"
-        );
-    } else {
-        assert_eq!(renderer.gpu().backend(), wgpu::Backend::Gl);
-    }
+    let actual =
+        read_texture_r8(renderer.gpu(), renderer.shadow_mask().unwrap()).unwrap_or_else(|e| {
+            panic!(
+                "density 2 R8 shadow-mask readback failed on {:?}: {e}",
+                renderer.gpu().backend()
+            )
+        });
+    assert_eq!(
+        actual, expected,
+        "density 2 shadow mask must match CPU mirror"
+    );
 }
 
 #[test]
@@ -691,29 +696,37 @@ fn shadow_mask_and_resolved_ground_are_uniform_art_blocks_at_density_2_and_3() {
             let target_origin = view.target_origin_texels();
             let d = density as i32;
 
-            if let Ok(actual_mask) =
-                read_texture_r8(renderer.gpu(), renderer.shadow_mask().unwrap())
-            {
-                assert_eq!(
-                    actual_mask, expected_mask,
-                    "density={density} cam={cam:?} R8 mask must match CPU mirror"
-                );
-                // Every D x D art block inside the R8 shadow mask must have 0 within-block differences!
-                let mut mask_blocks: std::collections::HashMap<(i32, i32), u8> =
-                    std::collections::HashMap::new();
-                for y in 0..size.y as i32 {
-                    for x in 0..size.x as i32 {
-                        let wt = target_origin + glam::IVec2::new(x, y);
-                        let art = (wt.x.div_euclid(d), wt.y.div_euclid(d));
-                        let m = actual_mask[(y as u32 * size.x + x as u32) as usize];
-                        if let Some(&prev) = mask_blocks.get(&art) {
-                            assert_eq!(
-                                m, prev,
-                                "density={density} cam={cam:?} non-uniform mask block {art:?}"
-                            );
-                        } else {
-                            mask_blocks.insert(art, m);
-                        }
+            let actual_mask = read_texture_r8(renderer.gpu(), renderer.shadow_mask().unwrap())
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "density={density} cam={cam:?} R8 shadow-mask readback failed on {:?}: {e}",
+                        renderer.gpu().backend()
+                    )
+                });
+            assert_eq!(
+                actual_mask, expected_mask,
+                "density={density} cam={cam:?} R8 mask must match CPU mirror"
+            );
+            // Every D x D art block inside the R8 shadow mask must have 0 within-block differences!
+            let mut mask_blocks: std::collections::HashMap<(i32, i32), u8> =
+                std::collections::HashMap::new();
+            // The casts below are lossless: the scene target is a few hundred texels a side.
+            assert!(
+                size.x <= 4096 && size.y <= 4096,
+                "unexpected target size {size:?}"
+            );
+            for y in 0..size.y as i32 {
+                for x in 0..size.x as i32 {
+                    let wt = target_origin + glam::IVec2::new(x, y);
+                    let art = (wt.x.div_euclid(d), wt.y.div_euclid(d));
+                    let m = actual_mask[(y as u32 * size.x + x as u32) as usize];
+                    if let Some(&prev) = mask_blocks.get(&art) {
+                        assert_eq!(
+                            m, prev,
+                            "density={density} cam={cam:?} non-uniform mask block {art:?}"
+                        );
+                    } else {
+                        mask_blocks.insert(art, m);
                     }
                 }
             }

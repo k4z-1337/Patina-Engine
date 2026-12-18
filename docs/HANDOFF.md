@@ -10,7 +10,9 @@
 
 **Storage step 2 on main.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. New Project and upgrades share the same no-clobber file publication. Default project formats and bytes are unchanged.
 
-**Upgrade verification.** [Pull request 2](https://github.com/k4z-1337/Patina-Engine/pull/2) passed all 34 hosted checks on `48c626ff` and independent review. The next changes in order are the GPU test requirements and the MCP reads for Studio. The desktop redesign remains separate. Verify the merged revision before landing the next change.
+**Upgrade verification.** [Pull request 2](https://github.com/k4z-1337/Patina-Engine/pull/2) passed all 34 hosted checks on `48c626ff` and independent review, and merged at `f412704d`. The GPU test requirements landed next (item 427). The MCP reads for Studio follow. The desktop redesign remains separate. Verify the merged revision before landing the next change.
+
+**GPU tests fail closed on main.** CI-required GPU tests now fail instead of skipping when the adapter is missing or wrong, guaranteed GPU capabilities are asserted with a refusal check elsewhere, and the SHA-256 goldens match LLVM 22.1.2 (item 427). The branch `claude-gpu-failclosed` at `6fc67a65` merged after Stage 2.
 
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
@@ -10793,6 +10795,62 @@ The focused Linux checks after review passed 81 upgrade tests, 72 scene tests, n
 The [original Windows check](https://github.com/k4z-1337/Patina-Engine/actions/runs/50347585087/job/155316120855) on `f18a48d5` could not establish backing from file attributes alone. The [Windows job](https://github.com/k4z-1337/Patina-Engine/actions/runs/50356392429/job/155346749894) on `48c626ff` verified external file backing with XPRESS4K before and after inspection. Windows reported attributes `0x20` without exposing a raw tag. The restored 1,048,576 bytes matched the original SHA-256. The tests also confirmed that inspection, apply and restore rejected a junction and both kinds of symlink without changing any files. The three pull request workflows passed on their first attempts for this revision, with [seven CI jobs](https://github.com/k4z-1337/Patina-Engine/actions/runs/50356392429), [22 browser jobs](https://github.com/k4z-1337/Patina-Engine/actions/runs/50356392422) and [five frame budgets](https://github.com/k4z-1337/Patina-Engine/actions/runs/50356392397).
 
 Open limits include a content diff for the dry run, a bounded way to check journal history and a read-only snapshot design for volumes without locks. Review currently shows actions, sizes and hashes. Reads check all records for interrupted work even though history lists only the newest 256.
+
+427. **GPU tests fail closed.** On main from `claude-gpu-failclosed` at `6fc67a65` (hub #4361, #4366 and #4393), a GPU test now fails instead of passing vacuously when CI requires a GPU and none runs.
+
+CI requires a GPU when `PATINA_EXPECT_GPU_BACKEND` is set, when `ENGINE_GPU_TESTS` is `1` or `true`, or when the crate's `engine_gpu_tests` cfg is on. A required run fails and names the expected backend if the adapter is missing, if the backend is wrong, or if `PATINA_EXPECT_GPU_BACKEND` is blank.
+
+When no GPU is required and there is no adapter, the test prints exactly `skipped: no GPU adapter`. Partial gates that never probe an adapter print `skipped: GPU checks not requested (ENGINE_GPU_TESTS unset)`. Whole-body GPU tests are ignored unless `engine_gpu_tests` is on.
+
+This covers:
+- the engine_gpu and engine_gpu_3d hardening and proof tests;
+- the MCP Studio-frame helper;
+- the UI, text and tilemap readbacks;
+- render_bench;
+- the desktop accessibility check;
+- area streaming;
+- the S1 debug-pin test;
+- the R8 shadow-mask readbacks;
+- the Rgba32Float target on Vulkan.
+
+Test inventory changes:
+- engine_gpu `hardening_regressions` gains `gpu_required_demands_a_gpu_when_ci_sets_either_variable` (CPU) and `repro_s36_bug2_live_duplicate_bgl_binding_and_attachmentless_pipelines_return_gpu_error`, so each GPU leg now runs 58 tests.
+- Ten engine_gpu_3d tests that used to pass without a GPU are now ignored when `engine_gpu_tests` is off.
+- No test was renamed.
+
+The SHA-256 goldens were re-recorded for Mesa llvmpipe with LLVM 22.1.2. Only the M4 shadow and M5 Vulkan digests changed. Three runs per backend and a single-thread run agreed exactly. Hosted CI reports LLVM 20.1.2, so it stays unpinned and only prints its digests (recorded in ADR 0010).
+
+The phase-timing test now requires timestamp queries on every backend except GL. This box's Mesa 26.2.4 has them. Hosted Mesa 25.2.8 is unverified, so that assert is in its own commit. The local mirror of the hosted GPU jobs passed all 70 steps at `a091c1bd` on Homebase (Mesa 26.2.4 lavapipe and llvmpipe). Both GPU legs printed no skip line. The CPU workspace tests passed 2,937, with 171 ignored.
+
+The capability blocks that had no else now follow Peter's rulings (hub #4409 on packet #4407). They are asserted where a capability is guaranteed. Elsewhere the test prints exactly `skipped capability: <capability> unsupported on <backend>` and asserts the structured `UnsupportedCapability` refusal engine_gpu returns.
+- Compute, storage buffers and indirect draws are required on any adapter that is not GL when no fallback was negotiated or the run expects vulkan. The ungated s47 check also needs a required GPU.
+- 4x MSAA on `Rgba8Unorm` is required on Vulkan and GL, and HDR targets on Vulkan.
+- Missing timestamp queries are accepted only on GL.
+- The listed plain device opens in the engine_gpu hardening, indirect/HDR/MSAA and resource-table tests, and five engine_gpu_3d hardening tests, go through the fail-closed helpers. The diagnostic `limits:` line gains `msaa_rgba8` and `msaa_hdr`.
+- Texture binding arrays, and the 3D proof's `NativeBindingArray` table mode, are required when the run expects vulkan. The Vulkan spec does not guarantee them, but CI pins lavapipe. This is commit `201817e6`, which can be reverted alone if the first hosted run shows an adapter without them.
+
+A follow-up (hub #4412) routes the remaining plain device opens too: engine_gpu hardening s35, s38, s40 and s44, and all 40 in the 3D proof. A second follow-up (hub #4415) does the same for the engine_gpu `gpu_proof`, `hot_reload_proof`, `render_formats_proof` and `stencil_proof` tests. Every device open in the engine_gpu and engine_gpu_3d test files now goes through a fail-closed helper that prints the `[gpu_backend]` line. A blank `PATINA_EXPECT_GPU_BACKEND` or a backend mismatch failed every newly routed test.
+
+A third follow-up (hub #4418) closes the review nits. Every expected-backend reader in these tests now reads `PATINA_EXPECT_GPU_BACKEND` first, else `WGPU_BACKEND`, and fails closed by itself. That includes the Tier1 gate and the resource-table proof. A set but blank value fails. So does any value that is not one exact backend name: the aliases `vk`, `gles` and `opengl`, or a list such as `vulkan,gl`. engine_render's backend resolver rejects those in both variables, and engine_gpu rejects the aliases in `PATINA_EXPECT_GPU_BACKEND`. Accepting `vk` would have made these tests the only gates that take it. The binding-array failure messages now say that `max_binding_array_elements` is 0 whenever binding arrays are unavailable, so it is not the adapter's limit. engine_gpu does not expose the adapter's real limit without the `raw-wgpu` feature.
+
+A fourth follow-up (hub #4421) moves that reader into one `tests/common` module in each crate. The two crates keep their own copy, so neither test tree depends on the other. A new `expected_backend_reader` binary in each crate unit-tests it with eight CPU tests. The device helpers `gpu_or_skip` and `require_gpu` stay in their own files.
+
+A closing audit (hub #4424) found no other reader copy and no device open outside the helpers. In engine_gpu's hardening tests, the s47 compute check now reads whether a GPU is required through the same `gpu_run_required` helper as `gpu_or_skip` (hub #4427).
+
+The engine itself now fails closed the same way (hub #4448, item D). When `GpuDevice` opens or recreates a device on native targets, it reads `PATINA_EXPECT_GPU_BACKEND` as raw bytes. A value that is set but not valid UTF-8 fails with `NoAdapter`, where it used to be ignored. `validate_expected_backend` now fails on a set but blank or whitespace-only value, where it used to allow any backend. An unset variable still allows any backend. Its errors name every value it accepts: `vulkan`, `gl`, `metal`, `dx12` and `webgpu`. Before, they named only `vulkan` and `gl`. The names and the error text come from one table. New unit tests in `device.rs` cover the non-UTF-8 and blank cases and the error text. The hardening test checks each accepted name, padded and uppercased, against a matching and a mismatched adapter. The native `lean_proof` example on lavapipe passes when the variable is unset or `vulkan`. It fails with the new error when the variable is empty, a single space, `vulkan` plus a 0xFF byte, or `gl`.
+
+`crates/engine_gpu/scripts/verify_browser.py` now keeps the promise its docstring makes (hub #4448, item A). It collects `Runtime.exceptionThrown` and error-level console messages (`console.error`, a failed `console.assert`) for the whole run. If any occurred, the gate fails after the screenshot, where before it printed them only on a timeout. `--backends` must name one or more distinct backends from `webgpu` and `webgl2`. An empty list, an unknown name or a repeat exits 2 before any browser starts. Before, `--backends ""` looped zero times and exited 0. A new `test_verify_browser.py` checks both without a browser. On Homebase, all six scene and backend gates still pass in Chromium on the existing bundles. The new script fails a wrapper bundle that throws or logs an error after the real `lean_proof` starts, on both backends, and the old script passed every one of them. A warning-only wrapper still passes. The GitHub workflow does not run this script.
+
+The native `debris_3d` and `forward_plus_3d` examples now assert what they print (hub #4448, item B), so exit 0 means the checks held. `debris_3d` asserts the four invariants the browser verifier enforces: `zero_cost_disabled_exact`, `piece_key_contract_exact`, `fx_golden_exact` and `steady_state_reallocations == 0`. A failure names the failing checks, the backend, the tier and the adapter. `forward_plus_3d` asserts that compute cluster culling ran exactly when the tier has compute and storage buffers, and that `cross_width_golden_digest` matches on this pointer width. `debris_3d`'s native summary no longer turns an oversized chunk count into 0. Its Wasm main still does (`unwrap_or(0)`). Both examples passed on lavapipe Vulkan and llvmpipe GL. A temporary flipped check made each one fail with exit 101; the flips were then reverted. No new pixel probes were added.
+
+On Homebase, the engine_gpu and engine_gpu_3d tests passed 344 per GPU leg. The Vulkan leg printed no capability skip. The GL leg printed 16 skip lines. Every refusal assert behind them passed. The timestamp and culled-strip skips have no single refusal to check. A temporary probe that turned binding arrays off showed the Vulkan assert failing. The probe was then deleted.
+
+Still open:
+- The hosted Mesa 25.2.8 capabilities are unmeasured. The first hosted run is the measurement for the R1, R2 and R3 asserts.
+- The MSAA and HDR refusal arms never run locally, because both local backends have 4x MSAA and HDR.
+- engine_gpu's Tier1 panic is unproven, because lavapipe always reaches Tier1.
+- The dead guard in engine_gpu hardening near the old line 3432 is left as it is, by ruling.
+- The hosted gpu_layers step has no `--show-output`, so its backend and skip lines appear only when a test fails.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

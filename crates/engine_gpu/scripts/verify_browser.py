@@ -8,7 +8,9 @@ Exercises BOTH browser backends:
 Asserts:
   1. Exact backend & capability tier selected by `engine_gpu` (fails if WebGPU falls back to GL!).
   2. Active execution path (`compute+storage+raster` on WebGPU vs `cpu+raster-fallback` on WebGL2).
-  3. Zero uncaught page/GPU errors.
+  3. Zero page errors: the run fails if the page throws an uncaught exception
+     (`Runtime.exceptionThrown`), logs an error-level console message (`console.error`, or a
+     failed `console.assert`), or sets `data-patina-gpu-error` on the canvas.
   4. Real rendered canvas screenshot pixel assertions covering clear, coral quad, 2x2 emerald/gold
      sampled texture, depth-tested near-cyan occluding later-drawn far-orange, and alpha blending.
 """
@@ -265,6 +267,52 @@ class CdpClient:
             pass
 
 
+BACKENDS = ("webgpu", "webgl2")
+
+# Console message types that count as page errors (`Runtime.consoleAPICalled` `type`).
+ERROR_CONSOLE_TYPES = ("error", "assert")
+
+
+def page_errors(events):
+    """Uncaught exceptions and error-level console messages among collected CDP events."""
+    errors = []
+    for event in events:
+        method = event.get("method")
+        params = event.get("params") or {}
+        if method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") or {}
+            exception = details.get("exception") or {}
+            text = exception.get("description") or details.get("text") or "uncaught exception"
+            errors.append(f"uncaught exception: {text}")
+        elif method == "Runtime.consoleAPICalled" and params.get("type") in ERROR_CONSOLE_TYPES:
+            parts = []
+            for arg in params.get("args") or []:
+                value = arg.get("value", arg.get("description", arg.get("type", "")))
+                parts.append(value if isinstance(value, str) else json.dumps(value))
+            errors.append(f"console.{params['type']}: {' '.join(parts)}")
+    return errors
+
+
+def fail_on_page_errors(label: str, events):
+    """Raises if the page threw or logged an error during the run."""
+    errors = page_errors(events)
+    if errors:
+        raise RuntimeError(f"{label}: {len(errors)} page error(s) during the run: {errors[:8]}")
+
+
+def parse_backends(raw: str):
+    """Splits `--backends`; raises ValueError unless it names one or more distinct known backends."""
+    names = [b.strip() for b in raw.split(",") if b.strip()]
+    if not names:
+        raise ValueError(f"--backends {raw!r} names no backend; name one or more of {', '.join(BACKENDS)}")
+    unknown = [b for b in names if b not in BACKENDS]
+    if unknown:
+        raise ValueError(f"--backends {raw!r}: unknown backend(s) {unknown}; expected one or more of {', '.join(BACKENDS)}")
+    if len(set(names)) != len(names):
+        raise ValueError(f"--backends {raw!r} names a backend twice")
+    return names
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
@@ -399,7 +447,9 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
             ]
             raise RuntimeError(f"timed out waiting for canvas ready; console={console_lines[-8:]}")
         if ready_state.get("error"):
-            raise RuntimeError(f"page reported GPU error: {ready_state['error']}")
+            raise RuntimeError(
+                f"page reported GPU error: {ready_state['error']}; page errors={page_errors(cdp.events)[:8]}"
+            )
 
         report = json.loads(ready_state["report"])
         caps = report["capabilities"]
@@ -489,6 +539,9 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
                 "clip": {"x": 0, "y": 0, "width": exp_w, "height": exp_h, "scale": 1},
             },
         )
+        # One more round trip, so every event the page emitted before it has been collected.
+        cdp.send("Runtime.evaluate", {"expression": "0"})
+        fail_on_page_errors(f"[{scene}:{backend}]", cdp.events)
         png_bytes = base64.b64decode(shot["data"])
         if save_png:
             save_png.parent.mkdir(parents=True, exist_ok=True)
@@ -558,17 +611,21 @@ def verify_backend(bundle_dir: Path, backend: str, scene: str, save_png: Path | 
         shutil.rmtree(user_data, ignore_errors=True)
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("bundle_dir", type=Path)
     parser.add_argument("--scene", default="lean_proof", choices=["lean_proof", "forward_plus_3d", "debris_3d"])
     parser.add_argument("--backends", default="webgpu,webgl2")
     parser.add_argument("--save-dir", type=Path, default=None)
     parser.add_argument("--max-cross-diff", type=int, default=4)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        backends = parse_backends(args.backends)
+    except ValueError as err:
+        parser.error(str(err))
 
     captures = {}
-    for backend in [b.strip() for b in args.backends.split(",") if b.strip()]:
+    for backend in backends:
         out_png = (args.save_dir / f"{args.scene}_{backend}.png") if args.save_dir else None
         captures[backend] = verify_backend(args.bundle_dir, backend, args.scene, out_png)
 

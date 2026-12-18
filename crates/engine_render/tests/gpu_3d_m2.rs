@@ -5,8 +5,9 @@
 //! 2. `extract_mesh3d` zero-3D / inactive-camera absence & active-camera `(order, Entity)` tie-break.
 //! 3. Vulkan & GL 2D byte-identity off-pin (`--features mesh3d` enabled, no active `Camera3d`,
 //!    conformant-rasterizer texel/overlap/margin-ring pins + same-driver 3D->2D round-trip
-//!    byte-identity on every backend; checked-in 64-hex `SHA-256` `STRICT` on Homebase Mesa
-//!    `llvmpipe` `LLVM 21.1.8` Vulkan + GL and centralized `SKIP` banner elsewhere).
+//!    byte-identity on every backend; checked-in 64-hex `SHA-256` `STRICT` on the pinned
+//!    reference rasterizer (`common::PINNED_REFERENCE`) Vulkan + GL and centralized `SKIP`
+//!    banner elsewhere).
 //! 4. `Route A2` (`PixelArtSceneTarget`) GPU `Depth24Plus` order-independent Z-occlusion,
 //!    inner `(1, 1)` `W*D × H*D` viewport / `1 px` untouched margin ring, `FrontFace::Cw`
 //!    mirrored-winding mesh draw, and `World2d` default-`Camera2d` 2D overlay coexistence
@@ -46,7 +47,7 @@ mod common;
 use common::{
     EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256, assert_conformant_canonical_2d_frame,
     build_canonical_2d_fixture, check_expected_backend, enforce_pinned_sha256_policy,
-    format_unpinned_2d_sha256_skip_banner, gpu, gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8,
+    format_unpinned_2d_sha256_skip_banner, gpu, gpu_with_info, is_pinned_reference_llvmpipe,
     resolve_expected_backend, resolve_pinned_sha256_policy_from_env, sample_adapter_info,
     sha256_hex,
 };
@@ -256,19 +257,19 @@ fn cpu_fail_closed_backend_and_pinned_llvmpipe_guard_self_test() {
     }
 
     let real_homebase_vk = sample_adapter_info(
-        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "llvmpipe (LLVM 22.1.2, 256 bits)",
         "llvmpipe",
-        "Mesa 26.0.8-1ubuntu0.3 (LLVM 21.1.8)",
+        "Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
         wgpu::Backend::Vulkan,
     );
     let real_homebase_gl = sample_adapter_info(
-        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "llvmpipe (LLVM 22.1.2, 256 bits)",
         "",
-        "4.5 (Core Profile) Mesa 26.0.8-1ubuntu0.3",
+        "4.6 (Core Profile) Mesa 26.2.4-1ubuntu1~26.04.1",
         wgpu::Backend::Gl,
     );
-    assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_vk));
-    assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_gl));
+    assert!(is_pinned_reference_llvmpipe(&real_homebase_vk));
+    assert!(is_pinned_reference_llvmpipe(&real_homebase_gl));
     assert!(enforce_pinned_sha256_policy(&real_homebase_vk, Some("1")).unwrap());
 
     for (name, driver_info) in [
@@ -277,16 +278,20 @@ fn cpu_fail_closed_backend_and_pinned_llvmpipe_guard_self_test() {
             "Mesa 25.2.8-0ubuntu0.24.04.1 (LLVM 20.1.2)",
         ),
         (
-            "llvmpipe (LLVM 21.1.80, 256 bits)",
-            "Mesa 26.0.8 (LLVM 21.1.80)",
+            "llvmpipe (LLVM 21.1.8, 256 bits)",
+            "Mesa 26.0.8-1ubuntu0.3 (LLVM 21.1.8)",
         ),
         (
-            "llvmpipe (LLVM 21.1.8.1, 256 bits)",
-            "Mesa 26.0.8 (LLVM 21.1.8.1)",
+            "llvmpipe (LLVM 22.1.20, 256 bits)",
+            "Mesa 26.2.4 (LLVM 22.1.20)",
+        ),
+        (
+            "llvmpipe (LLVM 22.1.2.1, 256 bits)",
+            "Mesa 26.2.4 (LLVM 22.1.2.1)",
         ),
     ] {
         let unpinned = sample_adapter_info(name, "llvmpipe", driver_info, wgpu::Backend::Vulkan);
-        assert!(!is_pinned_llvmpipe_llvm_21_1_8(&unpinned));
+        assert!(!is_pinned_reference_llvmpipe(&unpinned));
         assert!(enforce_pinned_sha256_policy(&unpinned, Some("1")).is_err());
     }
 
@@ -613,7 +618,7 @@ fn cross_build_2d_sha256_pin_holds_before_and_after_active_3d_frame() {
 
     // Render an active 3D Route A2 frame on the exact same `Renderer`, then verify the next 2D
     // frame is 100% byte-identical to `before_3d` (and matches the checked-in cross-build SHA-256
-    // constants on the pinned Mesa llvmpipe LLVM 21.1.8 driver).
+    // constants on the pinned reference driver, `common::PINNED_REFERENCE`).
     let mut world_3d = World::new();
     world_3d.spawn((
         Camera3d {

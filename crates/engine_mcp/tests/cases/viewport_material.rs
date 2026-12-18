@@ -40,7 +40,8 @@ fn sign_texels() -> Vec<[u8; 4]> {
     out
 }
 
-/// Studio's game frame of the open scene, or `None` without a GPU adapter.
+/// Studio's game frame of the open scene, or `None` on a host with no GPU adapter when none
+/// is required (see `headless_gpu`).
 pub(super) fn studio_frame(
     studio: &engine_editor::StudioState,
     renderer: &mut Option<(
@@ -50,13 +51,7 @@ pub(super) fn studio_frame(
 ) -> Option<Vec<u8>> {
     use engine_editor::viewport_gpu::{StudioAtlasData, WgpuViewportRenderer};
     if renderer.is_none() {
-        let gpu = match engine_render::GpuContext::new_headless_blocking(&Default::default()) {
-            Ok(gpu) => gpu,
-            Err(e) => {
-                eprintln!("skipped Studio's GPU frame: {e}");
-                return None;
-            }
-        };
+        let gpu = super::headless_gpu()?;
         let r = WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
         *renderer = Some((gpu, r));
     }

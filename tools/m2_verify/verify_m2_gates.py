@@ -1257,7 +1257,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 
@@ -1552,7 +1552,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 
@@ -1626,7 +1626,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 
@@ -1700,7 +1700,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 
@@ -1977,7 +1977,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 
@@ -2055,7 +2055,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 
@@ -2133,7 +2133,7 @@ def main() -> None:
             },
             expect_exit=101,
             require_substrings=[
-                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 21.1.8), got unpinned adapter"
+                "PATINA_REQUIRE_PINNED_SHA256=1 required pinned Mesa llvmpipe (LLVM 22.1.2), got unpinned adapter"
             ],
         )
 

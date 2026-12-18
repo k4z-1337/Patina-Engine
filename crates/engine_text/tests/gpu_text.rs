@@ -89,6 +89,31 @@ fn rgba(c: Rgba) -> Color {
     Color::from_rgba8(c[0], c[1], c[2], c[3])
 }
 
+/// Fails closed on the backend CI asked for: a set `PATINA_EXPECT_GPU_BACKEND` must name the
+/// adapter wgpu picked, or this readback would pass on the wrong driver.
+fn expect_backend(info: &wgpu::AdapterInfo) {
+    let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") else {
+        return;
+    };
+    // A set variable always demands a backend; a blank one would otherwise pass anywhere.
+    let expected = raw
+        .to_str()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            panic!("PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it")
+        });
+    assert!(
+        info.backend.to_str().eq_ignore_ascii_case(expected),
+        "PATINA_EXPECT_GPU_BACKEND={expected:?} but wgpu picked {:?} ({}, driver {} {}); set WGPU_BACKEND={} so only that backend is enumerated",
+        info.backend,
+        info.name,
+        info.driver,
+        info.driver_info,
+        expected
+    );
+}
+
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn text_line_with_shadow_renders_exact_pixels() {
@@ -123,7 +148,9 @@ fn text_line_with_shadow_renders_exact_pixels() {
 
     let gpu = GpuContext::new_headless_blocking(&RenderSettings::default())
         .expect("a GPU adapter is required for ENGINE_GPU_TESTS");
-    eprintln!("gpu_text on {:?}", gpu.adapter.get_info().backend);
+    let info = gpu.adapter.get_info();
+    eprintln!("gpu_text on {:?}", info.backend);
+    expect_backend(&info);
     let viewport = ViewportConfig {
         internal_size: LOGICAL,
         scaling_mode: ScalingMode::Letterbox,
@@ -253,13 +280,9 @@ fn msdf_world_matches_hinted_ui_coverage_and_preserves_counters() {
         scale: Some(1),
     });
     let gpu = GpuContext::new_headless_blocking(&RenderSettings::default()).unwrap();
-    let backend = gpu.adapter.get_info().backend;
-    if let Ok(requested) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
-        assert_eq!(
-            format!("{backend:?}").to_lowercase(),
-            requested.to_lowercase()
-        );
-    }
+    let info = gpu.adapter.get_info();
+    let backend = info.backend;
+    expect_backend(&info);
     let mut renderer = Renderer::new(gpu, None, &viewport);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let texture = renderer

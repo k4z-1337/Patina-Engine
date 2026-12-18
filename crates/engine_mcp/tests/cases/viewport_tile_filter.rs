@@ -227,19 +227,12 @@ fn studios_viewport_shades_only_the_selected_painted_layer_and_image_cells() {
         edit_and_play(studio, renderer)
     };
     let mut renderer = None;
-    let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    // `headless_gpu` fails closed when CI requires a GPU and asserts the backend it names.
     let Some(plain) = capture(&mut renderer) else {
-        assert!(
-            expected.is_none(),
-            "required adapter unavailable: {expected:?}"
-        );
         return;
     };
     let info = renderer.as_ref().unwrap().0.adapter.get_info();
     println!("Studio painted tiles on {:?} {}", info.backend, info.name);
-    if let Some(expected) = expected {
-        assert_eq!(format!("{:?}", info.backend).to_lowercase(), expected);
-    }
 
     // The camera clamps to the map's left edge and centres the 96 px height
     // inside the 320 x 180 frame. Check the actual offset rectangles pixel by pixel.

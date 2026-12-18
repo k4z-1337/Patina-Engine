@@ -8,6 +8,102 @@ use engine_gpu_3d::{
     generate_box, heightfield_to_normal_rgba8, parse_glb, solve_two_bone_ik,
 };
 
+/// True when this run must exercise a real adapter: built with `cfg(engine_gpu_tests)`
+/// (build.rs), `ENGINE_GPU_TESTS` is `1`/`true` (any case) at run time, or
+/// `PATINA_EXPECT_GPU_BACKEND` is present (CI `gpu-tests`).
+fn live_gpu_required() -> bool {
+    cfg!(engine_gpu_tests)
+        || std::env::var("ENGINE_GPU_TESTS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || std::env::var_os("PATINA_EXPECT_GPU_BACKEND").is_some()
+}
+
+/// Non-empty trimmed value of the env var `name`.
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Prints the adapter in engine_render's `[gpu_backend]` evidence format and fails closed
+/// if it is not the backend `PATINA_EXPECT_GPU_BACKEND` names (case-insensitive, trimmed).
+fn check_gpu_backend(gpu: &engine_gpu::GpuDevice, expected: Option<&str>) {
+    let caps = gpu.capabilities();
+    println!(
+        "[gpu_backend] backend={:?} name={} driver={}",
+        caps.backend,
+        caps.adapter_name,
+        gpu.diagnostic_report().driver
+    );
+    if let Err(err) =
+        engine_gpu::validate_expected_backend(caps.backend, &caps.adapter_name, expected)
+    {
+        panic!(
+            "GPU test fail-closed: wrong adapter backend: expected {expected:?}, got {:?} ({}): {err}",
+            caps.backend, caps.adapter_name
+        );
+    }
+}
+
+/// The headless device for a test that must run on a real adapter. Panics, naming the
+/// expected backend and what was got, when there is no adapter or the backend is wrong.
+fn require_gpu(
+    created: Result<engine_gpu::GpuDevice, engine_gpu::GpuError>,
+) -> engine_gpu::GpuDevice {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        // A set variable always names a backend; a blank one would otherwise pass anywhere.
+        assert!(
+            raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+            "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+        );
+    }
+    let expected = non_empty_env("PATINA_EXPECT_GPU_BACKEND");
+    match created {
+        Ok(gpu) => {
+            check_gpu_backend(&gpu, expected.as_deref());
+            gpu
+        }
+        Err(err) => {
+            let wgpu_backend = non_empty_env("WGPU_BACKEND");
+            let backend = expected
+                .as_deref()
+                .or(wgpu_backend.as_deref())
+                .unwrap_or("any");
+            let gpu_tests = std::env::var("ENGINE_GPU_TESTS").ok();
+            panic!(
+                "GPU test fail-closed: headless {backend} adapter unavailable: {err}; \
+                 PATINA_EXPECT_GPU_BACKEND={expected:?} WGPU_BACKEND={wgpu_backend:?} \
+                 ENGINE_GPU_TESTS={gpu_tests:?}; install Mesa lavapipe/llvmpipe or fix \
+                 WGPU_BACKEND, or unset ENGINE_GPU_TESTS and PATINA_EXPECT_GPU_BACKEND to skip"
+            )
+        }
+    }
+}
+
+/// The headless device for a test that also covers CPU paths. It fails closed when a live
+/// GPU is required; otherwise it prints `skipped: no GPU adapter` and returns `None`.
+fn gpu_or_skip(
+    created: Result<engine_gpu::GpuDevice, engine_gpu::GpuError>,
+) -> Option<engine_gpu::GpuDevice> {
+    if live_gpu_required() {
+        // require_gpu also rejects a set but blank PATINA_EXPECT_GPU_BACKEND.
+        return Some(require_gpu(created));
+    }
+    match created {
+        Ok(gpu) => {
+            check_gpu_backend(&gpu, None);
+            Some(gpu)
+        }
+        Err(err) => {
+            eprintln!("skipped: no GPU adapter");
+            let detail = err.to_string().replace('\n', " ");
+            eprintln!("  {detail}");
+            None
+        }
+    }
+}
+
 #[test]
 fn encode_glb_with_textures_never_panics_on_zero_dim_or_short_pbr_texture_set() {
     let mesh = generate_box([0.5, 0.5, 0.5]);
@@ -916,6 +1012,10 @@ fn repro_s25_bug4_selection_outline_and_picking_support_wide_u32_viewports_and_s
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s25_bug3_gpu_object_id_picking_and_outlines_discard_alpha_mask_cutout_holes() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_3d::{
@@ -923,14 +1023,9 @@ fn repro_s25_bug3_gpu_object_id_picking_and_outlines_discard_alpha_mask_cutout_h
         Renderer3dConfig, Scene3d, SelectionOutline3dSettings,
     };
 
-    if !std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -1064,18 +1159,17 @@ fn repro_s25_bug3_gpu_object_id_picking_and_outlines_discard_alpha_mask_cutout_h
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s25_bug5_renderer3d_resize_rejects_zero_and_oversized_and_preserves_small_viewports() {
     use engine_gpu::{GpuDevice, GpuError, NegotiationPolicy};
     use engine_gpu_3d::{Renderer3d, Renderer3dConfig, Scene3d};
 
-    if !std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let max_dim = gpu.capabilities().max_texture_dimension_2d;
     let mut renderer = Renderer3d::new(
         &mut gpu,
@@ -1127,6 +1221,10 @@ fn repro_s25_bug5_renderer3d_resize_rejects_zero_and_oversized_and_preserves_sma
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn orthographic_and_oblique2p5d_clustered_forward_plus_picking_and_100km_parity() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_3d::{
@@ -1135,14 +1233,9 @@ fn orthographic_and_oblique2p5d_clustered_forward_plus_picking_and_100km_parity(
         pick_scene_3d,
     };
 
-    if !std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let (w, h) = (128u32, 128u32);
     let mut renderer_gpu = Renderer3d::new(
         &mut gpu,
@@ -1399,6 +1492,10 @@ fn orthographic_and_oblique2p5d_clustered_forward_plus_picking_and_100km_parity(
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s26_bug2_decal_invalid_texture_handle_does_not_poison_future_slot_or_leak_bind_groups() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_3d::{
@@ -1407,14 +1504,9 @@ fn repro_s26_bug2_decal_invalid_texture_handle_does_not_poison_future_slot_or_le
         generate_ground_plane,
     };
 
-    if !std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -2366,10 +2458,7 @@ fn repro_s28_bug8_blast_push_inf_fractured_chunk_inf_and_renderer3d_lazy_foliage
     //    must roll back `tuft_vtx_buf` + `tuft_idx_buf` without leaking GPU handles, and `PostFx3dSettings`
     //    with NaN/Inf fields must render cleanly without poisoning `TonemapUniform3d`!
     #[cfg(not(target_family = "wasm"))]
-    if std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if live_gpu_required() {
         use engine_gpu::{GpuDevice, NegotiationPolicy};
         use engine_gpu_3d::{
             FoliageField3d, FoliageInstance3d, PostFx3dSettings, Renderer3d, Renderer3dConfig,
@@ -2380,7 +2469,7 @@ fn repro_s28_bug8_blast_push_inf_fractured_chunk_inf_and_renderer3d_lazy_foliage
             max_requested_buffer_bytes: 150_000,
             ..NegotiationPolicy::default()
         };
-        let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+        let mut gpu = require_gpu(GpuDevice::new_headless_blocking(&policy));
         let mut renderer = Renderer3d::new(
             &mut gpu,
             Renderer3dConfig {
@@ -2440,6 +2529,8 @@ fn repro_s28_bug8_blast_push_inf_fractured_chunk_inf_and_renderer3d_lazy_foliage
             px[c] > 0 || px[c + 1] > 0 || px[c + 2] > 0,
             "Scene3d with NaN PostFx3dSettings must sanitize uniforms so sky output does not collapse to NaN black"
         );
+    } else {
+        eprintln!("skipped: GPU checks not requested (ENGINE_GPU_TESTS unset)");
     }
 }
 
@@ -2536,11 +2627,12 @@ fn repro_s29_bug7_mesh_bounding_sphere_f64_procedural_geometry_inf_and_point_sha
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s29_bug8_renderer3d_lazy_water3d_and_resize_rollback_without_leaks() {
     #[cfg(not(target_family = "wasm"))]
-    if std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
     {
         use engine_gpu::{GpuDevice, NegotiationPolicy};
         use engine_gpu_3d::{Renderer3d, Renderer3dConfig, Scene3d, WaterPlane3d};
@@ -2553,7 +2645,7 @@ fn repro_s29_bug8_renderer3d_lazy_water3d_and_resize_rollback_without_leaks() {
             max_requested_buffer_bytes: 50_000,
             ..NegotiationPolicy::default()
         };
-        let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+        let mut gpu = require_gpu(GpuDevice::new_headless_blocking(&policy));
         let mut renderer = Renderer3d::new(
             &mut gpu,
             Renderer3dConfig {
@@ -2601,11 +2693,12 @@ fn repro_s29_bug8_renderer3d_lazy_water3d_and_resize_rollback_without_leaks() {
 }
 
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s29_bug9_foliage3d_height_fog_uses_falloff_param_z_and_max_opacity_w() {
     #[cfg(not(target_family = "wasm"))]
-    if std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
     {
         use engine_gpu::{GpuDevice, NegotiationPolicy};
         use engine_gpu_3d::{
@@ -2620,7 +2713,9 @@ fn repro_s29_bug9_foliage3d_height_fog_uses_falloff_param_z_and_max_opacity_w() 
         // Previously `FOLIAGE_3D_WGSL` read `frame.fog_params.y` (`0.0 - 10.0 = -10.0 <= 1e-5`) as
         // `fog_h_falloff`, disabling height falloff (`h_mult = 1.0`) and blanketing high-altitude
         // grass in thick bright white fog!
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+            &NegotiationPolicy::default(),
+        ));
         let mut renderer = Renderer3d::new(
             &mut gpu,
             Renderer3dConfig {
@@ -3115,16 +3210,13 @@ fn repro_s31_bug10_debug_lines3d_sanitizes_infinite_radii_spacings_and_non_finit
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s32_bug3_renderer3d_new_rolls_back_allocated_gpu_handles_on_mid_init_error() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_3d::{Renderer3d, Renderer3dConfig};
-
-    if !std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return;
-    }
 
     // `max_requested_buffer_bytes: 128` allows `GpuDevice` + 15 textures + 4 samplers + `TextureTable`
     // to allocate inside `Renderer3d::new`, then fails at the first uniform/ring buffer allocation!
@@ -3132,7 +3224,7 @@ fn repro_s32_bug3_renderer3d_new_rolls_back_allocated_gpu_handles_on_mid_init_er
         max_requested_buffer_bytes: 128,
         ..NegotiationPolicy::default()
     };
-    let mut gpu = GpuDevice::new_headless_blocking(&policy).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(&policy));
     let baseline = gpu.resource_stats();
 
     let res = Renderer3d::new(
@@ -3155,6 +3247,10 @@ fn repro_s32_bug3_renderer3d_new_rolls_back_allocated_gpu_handles_on_mid_init_er
 
 #[cfg(not(target_family = "wasm"))]
 #[test]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live 3D GPU hardening regressions"
+)]
 fn repro_s32_bug4_update_mesh_vertices_computes_f64_bounding_sphere_without_inf_or_nan_cull() {
     use engine_gpu::{GpuDevice, NegotiationPolicy};
     use engine_gpu_3d::{
@@ -3162,14 +3258,9 @@ fn repro_s32_bug4_update_mesh_vertices_computes_f64_bounding_sphere_without_inf_
         Renderer3d, Renderer3dConfig, Scene3d, Vertex3d,
     };
 
-    if !std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        return;
-    }
-
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut renderer = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -5102,7 +5193,9 @@ fn repro_s40_bug10_upload_mesh_and_parse_glb_validate_triangles_oob_and_pbr_fact
     );
 
     // 3. Renderer3d::upload_mesh must reject OOB vertex indices and non-multiple-of-3 triangle lists.
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r3d = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -5881,8 +5974,9 @@ fn repro_s44_bug7_orthographic_and_oblique2p5d_decals_and_stale_ssr_debug_guard(
             generate_box, generate_ground_plane,
         };
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-            .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+            &NegotiationPolicy::default(),
+        ));
         let mut renderer = Renderer3d::new(
             &mut gpu,
             Renderer3dConfig {
@@ -6457,7 +6551,8 @@ fn repro_s45_bug9_volumetric_and_water3d_support_orthographic_and_oblique2p5d_pr
         VolumetricLight3dSettings, WaterPlane3d, generate_box,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut renderer = Renderer3d::new(
@@ -6541,7 +6636,8 @@ fn repro_s45_bug10_probe_capture_sanitizes_projection_dof_gizmos_and_prepasses_i
         ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d, WaterPlane3d, generate_box,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut renderer = Renderer3d::new(
@@ -6692,7 +6788,8 @@ fn repro_s46_bug7_dof_keeps_in_focus_alpha_mask_cutouts_and_oblique2p5d_targets_
         ProjectionMode3d, Renderer3d, Renderer3dConfig, Scene3d, generate_box,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut renderer = Renderer3d::new(
@@ -6916,7 +7013,8 @@ fn repro_s46_bug9_foliage_cpu_gpu_trample_y_parity_inf_scale_cull_and_terrain_lo
         lod1.vertices[0].normal
     );
 
-    if let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    if let Some(mut gpu) = gpu_or_skip(created) {
         let mut renderer = Renderer3d::new(
             &mut gpu,
             Renderer3dConfig {
@@ -6959,7 +7057,8 @@ fn repro_s46_bug10_srgb_present_entry_points_external_target_ldr_parity_and_sele
         Scene3d, SelectionOutline3dSettings, TargetLoadOp3d, generate_box,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut renderer = Renderer3d::new(
@@ -7072,7 +7171,8 @@ fn repro_s47_bug7_oblique2p5d_csm_shadows_outline_fog_planar_transparent_sort_an
         generate_ground_plane,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut r = Renderer3d::new(
@@ -7227,7 +7327,8 @@ fn repro_s47_bug8_shared_depth_spot_point_cutout_instanced_shadows_mesh_bounds_a
         SharedDepthPhase3d, SharedDepthTarget3d, SpotLight3d, generate_box, generate_ground_plane,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut r = Renderer3d::new(
@@ -7516,7 +7617,8 @@ fn repro_s47_bug9_debris3d_spot_point_shadows_decal_ssao_ssr_hiz_prepasses_and_c
         generate_ground_plane,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut r = Renderer3d::new(
@@ -7739,7 +7841,8 @@ fn repro_s47_bug10_skinned_root_motion_culling_perspective_near_plane_project_an
         "point beyond `far` clip plane (ndc_z > 1) must return None in Perspective"
     );
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let created = GpuDevice::new_headless_blocking(&NegotiationPolicy::default());
+    let Some(mut gpu) = gpu_or_skip(created) else {
         return;
     };
     let mut r = Renderer3d::new(
@@ -7905,7 +8008,9 @@ fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
         f32::from_bits(f32_bits)
     }
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -7952,7 +8057,21 @@ fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
 
     // 1.Linear-light `TextureFormat::Rgba16Float` external target must receive linear `0.5`
     //   (not double-gamma sRGB `~0.735`) when rendering unlit `[0.5, 0.5, 0.5]` with `TonemapMode::None`.
-    if gpu.capabilities().has_hdr_render_targets {
+    // Ruling R2 (hub #4409): Vulkan core mandates a renderable, filterable `Rgba16Float`, so the
+    // HDR target is required there. GL exposes it only by extension, so GL may skip.
+    let backend = gpu.capabilities().backend;
+    let has_hdr = gpu.capabilities().has_hdr_render_targets;
+    if backend == engine_gpu::BackendKind::Vulkan {
+        assert!(
+            has_hdr,
+            "Rgba16Float HDR render target: expected has_hdr_render_targets=true on {backend:?}, \
+             got false (fallback_reason={:?}); fix: Vulkan core mandates a renderable, filterable \
+             Rgba16Float, so check the Vulkan ICD is lavapipe and NegotiationPolicy did not force \
+             Tier0WebGl2Compat",
+            gpu.capabilities().fallback_reason
+        );
+    }
+    if has_hdr {
         let hdr_ext = gpu
             .create_texture(&TextureDesc {
                 label: "hardening1_rgba16f_ext".to_owned(),
@@ -7989,6 +8108,28 @@ fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
             "Rgba16Float external target received gamma-encoded ({r_f32:.4}, {g_f32:.4}, {b_f32:.4}) instead of linear 0.5000!"
         );
         gpu.destroy_texture(hdr_ext).unwrap();
+    } else {
+        eprintln!("skipped capability: Rgba16Float HDR render target unsupported on {backend:?}");
+        let refused = gpu.create_texture(&TextureDesc {
+            label: "hardening1_rgba16f_ext_refused".to_owned(),
+            width: 32,
+            height: 32,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(engine_gpu::GpuError::UnsupportedCapability {
+                    capability: "hdr_render_targets",
+                    ..
+                })
+            ),
+            "Rgba16Float HDR render target: expected create_texture to refuse with \
+             UnsupportedCapability {{ capability: \"hdr_render_targets\" }} on {backend:?}, got \
+             {refused:?}; fix: GpuDevice::create_texture must check has_hdr_render_targets"
+        );
     }
 
     r.destroy(&mut gpu).unwrap();
@@ -8008,7 +8149,9 @@ fn repro_hardening1_multi_viewport_encode_to_target_preserves_inflight_ubos_and_
         ShadingStyle3d, TargetLoadOp3d, TonemapMode, generate_box,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -8478,7 +8621,9 @@ fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimi
         SharedDepthTarget3d, TargetLoadOp3d,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -8566,7 +8711,21 @@ fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimi
 
     // 3. 128x128 multisampled (`sample_count: 4`) target must fail upfront before resizing `r`!
     let mut msaa_tex_opt = None;
-    if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+    // Ruling R2 (hub #4409): wgpu-hal grants 4x `Rgba8Unorm` MSAA on every Vulkan and GL adapter.
+    let backend = gpu.capabilities().backend;
+    let msaa_rgba8 = gpu.capabilities().max_msaa_samples_rgba8;
+    if matches!(
+        backend,
+        engine_gpu::BackendKind::Vulkan | engine_gpu::BackendKind::Gl
+    ) {
+        assert!(
+            msaa_rgba8 >= 4,
+            "4x MSAA Rgba8Unorm: expected max_msaa_samples_rgba8 >= 4 on {backend:?}, got \
+             {msaa_rgba8}; fix: Vulkan and GL always grant 4x Rgba8Unorm, so check the adapter's \
+             Rgba8Unorm format features in gpu.diagnostic_report()"
+        );
+    }
+    if msaa_rgba8 >= 4 {
         let msaa4_128 = gpu
             .create_texture(&TextureDesc {
                 label: "h4_msaa4_128".to_owned(),
@@ -8600,6 +8759,29 @@ fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimi
             "rejected multisampled ExternalTarget3d must NOT resize Renderer3d before failing"
         );
         msaa_tex_opt = Some(msaa4_128);
+    } else {
+        eprintln!("skipped capability: 4x MSAA Rgba8Unorm unsupported on {backend:?}");
+        let refused = gpu.create_texture(&TextureDesc {
+            label: "h4_msaa4_128_refused".to_owned(),
+            width: 128,
+            height: 128,
+            sample_count: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "msaa_4x",
+                    ..
+                })
+            ),
+            "4x MSAA Rgba8Unorm: expected create_texture to refuse with UnsupportedCapability \
+             {{ capability: \"msaa_4x\" }} on {backend:?} (max_msaa_samples_rgba8={msaa_rgba8}), \
+             got {refused:?}; fix: GpuDevice::create_texture must check max_msaa_samples_rgba8"
+        );
     }
 
     // 4. Non-finite ClearColor on a valid 128x128 1x attachment must also fail upfront before resizing `r`!

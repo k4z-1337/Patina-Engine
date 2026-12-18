@@ -483,17 +483,56 @@ fn saved_paint_layers_resolve_scene_relative_atlases_extract_in_order_and_render
     extract_sprites(&app.world, &app.resources, &mut rw);
     extract_tilemaps(&app.world, &app.resources, &mut rw);
     assert_eq!(rw.get::<ExtractedSprites>().unwrap().sprites.len(), 5);
-    // GPU CI explicitly selects both a backend and the pixel-readback run. CPU runs still
-    // cover discovery, extraction, sort order, sparse chunks, and manifest deduplication.
-    if std::env::var("ENGINE_GPU_TESTS").as_deref() == Ok("1") {
+    // GPU CI asks for the pixel half: `PATINA_EXPECT_GPU_BACKEND` is present, or
+    // `ENGINE_GPU_TESTS` is `1`/`true` (any case, as the GPU crates' build scripts read it).
+    // Then a missing adapter or the wrong backend fails. CPU runs still cover discovery,
+    // extraction, sort order, sparse chunks, and manifest deduplication.
+    let expected = std::env::var_os("PATINA_EXPECT_GPU_BACKEND").map(|raw| {
+        let raw = raw.into_string().unwrap_or_else(|raw| {
+            panic!("PATINA_EXPECT_GPU_BACKEND={raw:?} is not UTF-8; name vulkan or gl")
+        });
+        let name = raw.trim().to_ascii_lowercase();
+        assert!(
+            !name.is_empty(),
+            "PATINA_EXPECT_GPU_BACKEND={raw:?} is set but blank; name vulkan or gl"
+        );
+        name
+    });
+    let gpu_tests = std::env::var("ENGINE_GPU_TESTS").ok();
+    let requested = expected.is_some()
+        || gpu_tests
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if requested {
         use engine::render::{
             ExternalTarget, GpuContext, RenderTarget, Renderer, read_texture_rgba8,
         };
-        let gpu = GpuContext::new_headless_blocking(&Default::default()).unwrap();
-        let backend = std::env::var("PATINA_EXPECT_GPU_BACKEND")
-            .or_else(|_| std::env::var("WGPU_BACKEND"))
-            .expect("select vulkan or gl for the GPU pixel test");
-        assert_eq!(format!("{:?}", gpu.backend()).to_ascii_lowercase(), backend);
+        let backend = expected
+            .clone()
+            .or_else(|| {
+                std::env::var("WGPU_BACKEND")
+                    .ok()
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "GPU pixel half requested (ENGINE_GPU_TESTS={gpu_tests:?}) but no backend is \
+                     named: set PATINA_EXPECT_GPU_BACKEND and WGPU_BACKEND to vulkan or gl"
+                )
+            });
+        let gpu = GpuContext::new_headless_blocking(&Default::default()).unwrap_or_else(|e| {
+            panic!(
+                "GPU pixel half requested (PATINA_EXPECT_GPU_BACKEND={expected:?}, \
+                 ENGINE_GPU_TESTS={gpu_tests:?}): expected a {backend:?} adapter but got none: {e}"
+            )
+        });
+        assert!(
+            gpu.backend().to_str().eq_ignore_ascii_case(&backend),
+            "the GPU pixel half expected backend {backend:?} but wgpu picked {:?}; set \
+             PATINA_EXPECT_GPU_BACKEND and WGPU_BACKEND to the same backend, exactly vulkan or gl",
+            gpu.backend()
+        );
         let viewport = app.resources.get::<ViewportConfig>().unwrap();
         let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("studio_painted_tiles"),
@@ -533,6 +572,8 @@ fn saved_paint_layers_resolve_scene_relative_atlases_extract_in_order_and_render
                 );
             }
         }
+    } else {
+        eprintln!("skipped: GPU checks not requested (ENGINE_GPU_TESTS unset)");
     }
 }
 

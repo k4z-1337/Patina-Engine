@@ -15,17 +15,20 @@ use common::{
     AZURE_RGBA, CANONICAL_CLEAR_RGBA, CANONICAL_OUTPUT_SIZE, CORAL_RGBA,
     EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256, EXPECTED_2D_FRAC_D2_OUTPUT_SHA256,
     EXPECTED_2D_FRAC_D2_SCENE_SHA256, EXPECTED_2D_OUTPUT_SHA256, EXPECTED_2D_SCENE_SHA256,
+    EXPECTED_3D_M4_SHADOW_GL_SHA256, EXPECTED_3D_M4_SHADOW_VULKAN_SHA256, EXPECTED_3D_M5_GL_SHA256,
+    EXPECTED_3D_M5_VULKAN_SHA256, EXPECTED_3D_M6_GL_SHA256, EXPECTED_3D_M6_VULKAN_SHA256,
     FRAC_D2_EXPECTED_SHIFT, FRAC_D2_FILT_OUTPUT_SIZE, FRAC_D2_INT_OUTPUT_SIZE, GOLD_RGBA,
-    assert_conformant_canonical_2d_frame, assert_conformant_fractional_density2_2d_frame,
-    build_2d_fixture_with_camera_and_density, build_canonical_2d_fixture,
-    build_fractional_density2_2d_fixture, canonical_ground_texel,
+    PINNED_LLVM_TOKEN, PINNED_REFERENCE, assert_conformant_canonical_2d_frame,
+    assert_conformant_fractional_density2_2d_frame, build_2d_fixture_with_camera_and_density,
+    build_canonical_2d_fixture, build_fractional_density2_2d_fixture, canonical_ground_texel,
     check_conformant_canonical_2d_frame, check_conformant_fractional_density2_2d_frame,
     check_expected_backend, enforce_pinned_sha256_policy, enforce_pinned_sha256_policy_with_sim,
     format_unpinned_2d_frac_d2_sha256_skip_banner, format_unpinned_2d_sha256_skip_banner,
-    gpu_with_info, is_pinned_llvmpipe_llvm_21_1_8, parse_require_pinned_sha256,
-    parse_simulate_unpinned_for_test, resolve_expected_backend,
-    resolve_pinned_sha256_policy_from_env, sample_adapter_info, sha256_hex,
-    synthesize_canonical_2d_buffers, synthesize_fractional_density2_2d_buffers,
+    format_unpinned_3d_m4_shadow_sha256_skip_banner, format_unpinned_3d_m5_sha256_skip_banner,
+    format_unpinned_3d_m6_sha256_skip_banner, gpu_with_info, has_exact_version_token,
+    is_pinned_reference_llvmpipe, parse_require_pinned_sha256, parse_simulate_unpinned_for_test,
+    resolve_expected_backend, resolve_pinned_sha256_policy_from_env, sample_adapter_info,
+    sha256_hex, synthesize_canonical_2d_buffers, synthesize_fractional_density2_2d_buffers,
 };
 use engine_core::Resources;
 use engine_render::{
@@ -216,22 +219,48 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
     assert!(parse_simulate_unpinned_for_test(Some("1")).unwrap());
     assert!(parse_simulate_unpinned_for_test(Some("true")).unwrap());
 
-    // 5. Real Homebase AdapterInfo strings, unpinned CI LLVM 17/19/20 & prefix/suffix tokens,
-    //    and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` behavior.
+    // 5. Real Homebase AdapterInfo strings (Mesa 26.2.4 / LLVM 22.1.2, as `[gpu_backend]` prints
+    //    them on both legs), the former Mesa 26.0.8 / LLVM 21.1.8 reference, unpinned CI LLVM
+    //    17/19/20, prefix/suffix tokens, and `PATINA_SIMULATE_UNPINNED_FOR_TEST=1` behavior. The pin
+    //    identity is the LLVM token only, so a different Mesa release with LLVM 22.1.2 stays pinned.
+    assert!(PINNED_REFERENCE.contains(PINNED_LLVM_TOKEN));
+    for (s, want) in [
+        ("llvmpipe (LLVM 22.1.2, 256 bits)", true),
+        ("Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)", true),
+        ("LLVM 22.1.2", true),
+        ("LLVM 22.1.20", false),
+        ("LLVM 22.1.2.1", false),
+        ("XLLVM 22.1.2", false),
+        ("_LLVM 22.1.2", false),
+        ("LLVM 21.1.8", false),
+        ("", false),
+    ] {
+        assert_eq!(has_exact_version_token(s, PINNED_LLVM_TOKEN), want, "{s:?}");
+    }
+    assert!(!has_exact_version_token("anything", ""));
+
     let real_homebase_vk = sample_adapter_info(
-        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "llvmpipe (LLVM 22.1.2, 256 bits)",
         "llvmpipe",
-        "Mesa 26.0.8-1ubuntu0.3 (LLVM 21.1.8)",
+        "Mesa 26.2.4-1ubuntu1~26.04.1 (LLVM 22.1.2)",
         wgpu::Backend::Vulkan,
     );
     let real_homebase_gl = sample_adapter_info(
-        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "llvmpipe (LLVM 22.1.2, 256 bits)",
         "",
-        "4.5 (Core Profile) Mesa 26.0.8-1ubuntu0.3",
+        "4.6 (Core Profile) Mesa 26.2.4-1ubuntu1~26.04.1",
         wgpu::Backend::Gl,
     );
-    assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_vk));
-    assert!(is_pinned_llvmpipe_llvm_21_1_8(&real_homebase_gl));
+    let llvm22_other_mesa = sample_adapter_info(
+        "llvmpipe (LLVM 22.1.2, 256 bits)",
+        "llvmpipe",
+        "Mesa 26.2.5 (LLVM 22.1.2)",
+        wgpu::Backend::Vulkan,
+    );
+    assert!(is_pinned_reference_llvmpipe(&real_homebase_vk));
+    assert!(is_pinned_reference_llvmpipe(&real_homebase_gl));
+    assert!(is_pinned_reference_llvmpipe(&llvm22_other_mesa));
+    assert!(enforce_pinned_sha256_policy(&llvm22_other_mesa, None).unwrap());
     assert!(enforce_pinned_sha256_policy(&real_homebase_vk, Some("1")).unwrap());
     assert!(enforce_pinned_sha256_policy(&real_homebase_gl, Some("true")).unwrap());
     assert!(
@@ -264,16 +293,34 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
         "Mesa 25.2.8-0ubuntu0.24.04.1 (LLVM 20.1.2)",
         wgpu::Backend::Vulkan,
     );
-    let llvm_21_1_80 = sample_adapter_info(
-        "llvmpipe (LLVM 21.1.80, 256 bits)",
+    let former_homebase_llvm21_vk = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.8, 256 bits)",
         "llvmpipe",
-        "Mesa 26.0.8 (LLVM 21.1.80)",
+        "Mesa 26.0.8-1ubuntu0.3 (LLVM 21.1.8)",
         wgpu::Backend::Vulkan,
     );
-    let llvm_21_1_8_1 = sample_adapter_info(
-        "llvmpipe (LLVM 21.1.8.1, 256 bits)",
+    let former_homebase_llvm21_gl = sample_adapter_info(
+        "llvmpipe (LLVM 21.1.8, 256 bits)",
+        "",
+        "4.5 (Core Profile) Mesa 26.0.8-1ubuntu0.3",
+        wgpu::Backend::Gl,
+    );
+    let llvm_22_1_20 = sample_adapter_info(
+        "llvmpipe (LLVM 22.1.20, 256 bits)",
         "llvmpipe",
-        "Mesa 26.0.8 (LLVM 21.1.8.1)",
+        "Mesa 26.2.4 (LLVM 22.1.20)",
+        wgpu::Backend::Vulkan,
+    );
+    let llvm_22_1_2_1 = sample_adapter_info(
+        "llvmpipe (LLVM 22.1.2.1, 256 bits)",
+        "llvmpipe",
+        "Mesa 26.2.4 (LLVM 22.1.2.1)",
+        wgpu::Backend::Gl,
+    );
+    let token_without_llvmpipe = sample_adapter_info(
+        "softpipe",
+        "softpipe",
+        "Mesa 26.2.4 (LLVM 22.1.2)",
         wgpu::Backend::Gl,
     );
     let hw_gpu = sample_adapter_info(
@@ -286,11 +333,14 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
         &gha_llvm17,
         &gha_llvm19,
         &noble_updates_llvm20,
-        &llvm_21_1_80,
-        &llvm_21_1_8_1,
+        &former_homebase_llvm21_vk,
+        &former_homebase_llvm21_gl,
+        &llvm_22_1_20,
+        &llvm_22_1_2_1,
+        &token_without_llvmpipe,
         &hw_gpu,
     ] {
-        assert!(!is_pinned_llvmpipe_llvm_21_1_8(unpinned));
+        assert!(!is_pinned_reference_llvmpipe(unpinned));
         assert!(!enforce_pinned_sha256_policy(unpinned, None).unwrap());
         assert!(enforce_pinned_sha256_policy(unpinned, Some("1")).is_err());
     }
@@ -337,6 +387,15 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
             "fail-closed error string must contain zero multi-space runs, got: {err_msg:?}"
         );
     }
+    let strict_err =
+        enforce_pinned_sha256_policy_with_sim(&real_homebase_vk, Some("1"), Some("1")).unwrap_err();
+    assert!(
+        strict_err.contains(&format!(
+            "required pinned {PINNED_REFERENCE}, got unpinned adapter (simulated_unpinned=true)"
+        )),
+        "strict error must name the pinned reference, got: {strict_err:?}"
+    );
+    assert!(strict_err.contains("fix: run on"), "{strict_err:?}");
     let skip_d2_ok = format_unpinned_2d_frac_d2_sha256_skip_banner(
         "gpu_2d_cross_build_pin",
         &noble_updates_llvm20,
@@ -367,17 +426,89 @@ fn cpu_backend_fail_closed_real_homebase_driver_and_two_frame_mutation_self_test
     );
     assert!(!skip_d2_bad_filt.contains("  "));
     assert!(skip_d2_bad_filt.contains("digest_matches_pinned=false"));
-    for banner in [
-        &skip_matching,
-        &skip_differing_out,
-        &skip_d2_ok,
-        &skip_d2_bad_filt,
-    ] {
+
+    // 7. The three 3D `SKIP` banners pick the backend's own golden (`GL` vs everything else) and
+    //    report the digest, `digest_matches_pinned=<bool>` and the pinned reference.
+    let unpinned_gl_llvm20 = sample_adapter_info(
+        "llvmpipe (LLVM 20.1.2, 256 bits)",
+        "",
+        "4.5 (Core Profile) Mesa 25.2.8-0ubuntu0.24.04.1",
+        wgpu::Backend::Gl,
+    );
+    type Banner3d = fn(&str, &wgpu::AdapterInfo, &str, &str) -> String;
+    let banners_3d: [(&str, &str, Banner3d, &str, &str); 3] = [
+        (
+            "gpu_3d_m4",
+            "shadow_3d_output_sha256",
+            format_unpinned_3d_m4_shadow_sha256_skip_banner,
+            EXPECTED_3D_M4_SHADOW_VULKAN_SHA256,
+            EXPECTED_3D_M4_SHADOW_GL_SHA256,
+        ),
+        (
+            "gpu_3d_m5",
+            "m5_3d_output_sha256",
+            format_unpinned_3d_m5_sha256_skip_banner,
+            EXPECTED_3D_M5_VULKAN_SHA256,
+            EXPECTED_3D_M5_GL_SHA256,
+        ),
+        (
+            "gpu_3d_m6",
+            "m6_3d_output_sha256",
+            format_unpinned_3d_m6_sha256_skip_banner,
+            EXPECTED_3D_M6_VULKAN_SHA256,
+            EXPECTED_3D_M6_GL_SHA256,
+        ),
+    ];
+    let mut all_banners = vec![
+        skip_matching,
+        skip_differing_out,
+        skip_d2_ok,
+        skip_d2_bad_filt,
+    ];
+    for (tag, field, format_banner, vk_sha, gl_sha) in banners_3d {
+        for (info, own_sha, other_sha) in [
+            (&noble_updates_llvm20, vk_sha, gl_sha),
+            (&unpinned_gl_llvm20, gl_sha, vk_sha),
+        ] {
+            let note = "conformant 3D invariants verified";
+            let matching = format_banner(tag, info, own_sha, note);
+            assert!(
+                matching.starts_with(&format!("[{tag}] SKIP exact SHA-256 digest check")),
+                "{matching:?}"
+            );
+            assert!(
+                matching.contains(&format!("{field}={own_sha} ")),
+                "{matching:?}"
+            );
+            assert!(
+                matching.contains("digest_matches_pinned=true"),
+                "{matching:?}"
+            );
+            let crossed = format_banner(tag, info, other_sha, note);
+            assert!(
+                crossed.contains("digest_matches_pinned=false"),
+                "{crossed:?}"
+            );
+            let altered = format_banner(tag, info, altered_sha, note);
+            assert!(
+                altered.contains("digest_matches_pinned=false"),
+                "{altered:?}"
+            );
+            all_banners.extend([matching, crossed, altered]);
+        }
+    }
+    for banner in &all_banners {
         assert!(
             !banner.contains("pins verified"),
             "unpinned SKIP banner must never claim `pins verified`, got: {banner:?}"
         );
         assert!(banner.contains("exact SHA-256 pins not enforced on unpinned adapter"));
+        assert!(
+            banner.ends_with(&format!("reference {PINNED_REFERENCE})")),
+            "unpinned SKIP banner must end with the pinned reference, got: {banner:?}"
+        );
+        assert!(!banner.contains("  "), "{banner:?}");
+        assert!(!banner.contains("21.1.8"), "{banner:?}");
     }
 }
 

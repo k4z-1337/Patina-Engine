@@ -11,7 +11,10 @@
 //! ```
 #![cfg(not(target_family = "wasm"))]
 
+mod common;
+
 use bytemuck::{Pod, Zeroable};
+use common::expected_backend;
 use engine_gpu::{
     AddressMode, BackendKind, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc,
     BindGroupLayoutEntry, BindingKind, BindingResource, BlendMode, BufferDesc, BufferUsage,
@@ -777,37 +780,87 @@ fn assert_rgba_near(label: &str, got: [u8; 4], expected: [u8; 4], tol: u8) {
     }
 }
 
+/// Opens the headless device for a live proof in this file. Every caller is ignored unless
+/// `cfg(engine_gpu_tests)` is on, so a run that reaches this always requires a GPU.
+///
+/// - A set but blank or non-UTF-8 `PATINA_EXPECT_GPU_BACKEND` panics.
+/// - No adapter panics, naming the expected backend and the device error.
+/// - On success it prints the `[gpu_backend]` evidence line and fails closed when the adapter is
+///   not the backend `PATINA_EXPECT_GPU_BACKEND` names.
+fn require_gpu(site: &str, policy: &NegotiationPolicy) -> GpuDevice {
+    let named = std::env::var_os("PATINA_EXPECT_GPU_BACKEND").map(|raw| {
+        raw.to_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "[gpu_required] {site}: PATINA_EXPECT_GPU_BACKEND is set but blank or not \
+                     UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+                )
+            })
+            .to_owned()
+    });
+    let gpu = GpuDevice::new_headless_blocking(policy).unwrap_or_else(|err| {
+        panic!(
+            "[gpu_required] {site}: expected a headless GPU device for \
+             PATINA_EXPECT_GPU_BACKEND={named:?}, got error: {err}. Fix: install Mesa lavapipe \
+             (vulkan) or llvmpipe EGL (gl) and set WGPU_BACKEND to the same backend"
+        )
+    });
+    let caps = gpu.capabilities();
+    println!(
+        "[gpu_backend] backend={:?} name={} driver={}",
+        caps.backend,
+        caps.adapter_name,
+        gpu.diagnostic_report().driver
+    );
+    if let Err(err) =
+        engine_gpu::validate_expected_backend(caps.backend, &caps.adapter_name, named.as_deref())
+    {
+        panic!(
+            "[gpu_required] {site}: adapter does not match PATINA_EXPECT_GPU_BACKEND={named:?}: \
+             got {:?} ({}): {err}. Fix: set WGPU_BACKEND to the backend PATINA_EXPECT_GPU_BACKEND \
+             names",
+            caps.backend, caps.adapter_name
+        );
+    }
+    gpu
+}
+
 #[test]
 #[cfg_attr(
     not(engine_gpu_tests),
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU proof"
 )]
 fn renders_real_scene_and_matches_between_modern_compute_and_tier0_fallback() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device must initialize when ENGINE_GPU_TESTS=1");
+    let mut gpu = require_gpu(
+        "renders_real_scene_and_matches_between_modern_compute_and_tier0_fallback",
+        &NegotiationPolicy::default(),
+    );
     println!("{}", gpu.diagnostic_report());
 
-    if let Ok(expected) = std::env::var("WGPU_BACKEND") {
-        let lower = expected.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "vulkan" => {
-                assert_eq!(gpu.capabilities().backend, BackendKind::Vulkan);
-                assert!(
-                    gpu.capabilities().tier >= GpuTier::Tier1WebGpuCore,
-                    "Vulkan must negotiate >= Tier1WebGpuCore, got {:?}",
-                    gpu.capabilities().tier
-                );
-                assert!(gpu.capabilities().has_compute);
-                assert!(gpu.capabilities().has_storage_buffers);
-            }
-            "gl" => {
-                assert_eq!(gpu.capabilities().backend, BackendKind::Gl);
-                assert_eq!(gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
-                assert!(!gpu.capabilities().has_compute);
-                assert!(!gpu.capabilities().has_storage_buffers);
-            }
-            _ => {}
+    // CI names the backend in PATINA_EXPECT_GPU_BACKEND and WGPU_BACKEND alike; pin its tier.
+    let expected = expected_backend();
+    match expected.as_deref() {
+        Some("vulkan") => {
+            assert_eq!(gpu.capabilities().backend, BackendKind::Vulkan);
+            assert!(
+                gpu.capabilities().tier >= GpuTier::Tier1WebGpuCore,
+                "Vulkan must negotiate >= Tier1WebGpuCore, got {:?}",
+                gpu.capabilities().tier
+            );
+            assert!(gpu.capabilities().has_compute);
+            assert!(gpu.capabilities().has_storage_buffers);
         }
+        Some("gl") => {
+            assert_eq!(gpu.capabilities().backend, BackendKind::Gl);
+            assert_eq!(gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
+            assert!(!gpu.capabilities().has_compute);
+            assert!(!gpu.capabilities().has_storage_buffers);
+        }
+        other => println!(
+            "tier pin skipped: no pinned tier for expected backend {other:?} (pinned: vulkan, gl)"
+        ),
     }
 
     let (base_pixels, used_compute) = render_dual_tier_scene(&mut gpu, false);
@@ -890,11 +943,13 @@ fn renders_real_scene_and_matches_between_modern_compute_and_tier0_fallback() {
     // 7. Cross-tier parity check: force Tier0WebGl2Compat on the same machine and verify
     //    that the raster-only CPU fallback produces identical pixels to the modern compute path!
     if used_compute {
-        let mut fallback_gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-            force_tier0_compat: true,
-            ..NegotiationPolicy::default()
-        })
-        .expect("forced Tier0WebGl2Compat device must initialize");
+        let mut fallback_gpu = require_gpu(
+            "renders_real_scene_and_matches_between_modern_compute_and_tier0_fallback tier0",
+            &NegotiationPolicy {
+                force_tier0_compat: true,
+                ..NegotiationPolicy::default()
+            },
+        );
         assert_eq!(fallback_gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
         assert!(!fallback_gpu.capabilities().has_compute);
 
@@ -920,11 +975,13 @@ fn renders_real_scene_and_matches_between_modern_compute_and_tier0_fallback() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU proof"
 )]
 fn stale_handles_and_tier0_compute_rejection_fail_safely_without_panicking() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-        force_tier0_compat: true,
-        ..NegotiationPolicy::default()
-    })
-    .expect("Tier0 device initializes");
+    let mut gpu = require_gpu(
+        "stale_handles_and_tier0_compute_rejection_fail_safely_without_panicking tier0",
+        &NegotiationPolicy {
+            force_tier0_compat: true,
+            ..NegotiationPolicy::default()
+        },
+    );
 
     // Attempting to allocate a STORAGE buffer on Tier0 must return structured UnsupportedCapability.
     let storage_err = gpu
@@ -1027,8 +1084,10 @@ fn captured_image_png_multi_block_roundtrip_and_sha256_parity() {
 fn live_capture_ring_subrect_bgra_swizzle_fifo_and_debug_pause_gate() {
     use engine_gpu::{CaptureFrameTag, CaptureRing};
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let mut gpu = require_gpu(
+        "live_capture_ring_subrect_bgra_swizzle_fifo_and_debug_pause_gate",
+        &NegotiationPolicy::default(),
+    );
     let baseline = gpu.resource_stats();
 
     let mut ring = CaptureRing::new(3);

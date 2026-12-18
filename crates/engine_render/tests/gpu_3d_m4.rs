@@ -22,9 +22,9 @@
 //!    shadow edge (killing XY texel-snap removal under both 1-tap and `3×3` PCF).
 //! 4. True `"Disabled = Zero Work & Zero Resident Atlas"` lifecycle (`0` compiled shadow pipelines
 //!    on unshadowed startup, `0` resident atlas bytes & `0` steady-state UBO writes when disabled,
-//!    `disabled() == absent` byte-identity), `STRICT` 3D shadow `SHA-256` golden on pinned Mesa
-//!    `llvmpipe` (`LLVM 21.1.8`) Vulkan & GL, two-frame 5-digest 2D off-pin round-trip recovery,
-//!    and `M4` 3-panel visual comparison strip (`M4_PROOF_PNG`).
+//!    `disabled() == absent` byte-identity), `STRICT` 3D shadow `SHA-256` golden on the pinned
+//!    reference `llvmpipe` (`common::PINNED_REFERENCE`) Vulkan & GL, two-frame 5-digest 2D
+//!    off-pin round-trip recovery, and `M4` 3-panel visual comparison strip (`M4_PROOF_PNG`).
 //! 5. Real `2048`-limit `wgpu::Limits::downlevel_webgl2_defaults()` GPU device clamp pin
 //!    (`2048->1024` 2-cascade & `4096->2048` 1-cascade with `0` `on_uncaptured_error` validation
 //!    errors across clamp, degenerate-camera drop, recovery, and second degenerate transition) plus

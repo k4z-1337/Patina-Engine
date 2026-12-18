@@ -690,14 +690,63 @@ fn headless_gpu_s1_pause_clean_external_capture_without_overlay_and_bundle_expor
 
     // Frame 1: initialize headless `Renderer` (Lavapipe Vulkan / software GL).
     app.tick_frame_with_dt(Duration::from_millis(16));
-    if !app.render_resources.contains::<Renderer>() {
-        // Only skip if no Vulkan/GL adapter is installed on the host.
+    // GPU checks are requested when `PATINA_EXPECT_GPU_BACKEND` is present or `ENGINE_GPU_TESTS`
+    // is `1`/`true` (any case, as the GPU crates' build scripts read it): then a missing Renderer
+    // or the wrong backend fails. Unrequested, the GPU half still runs when the host has an
+    // adapter, and is skipped when it has none.
+    let expected = std::env::var_os("PATINA_EXPECT_GPU_BACKEND").map(|raw| {
+        let raw = raw.into_string().unwrap_or_else(|raw| {
+            panic!("PATINA_EXPECT_GPU_BACKEND={raw:?} is not UTF-8; name vulkan or gl")
+        });
+        let name = raw.trim().to_ascii_lowercase();
         assert!(
-            std::env::var("ENGINE_GPU_TESTS").ok().as_deref() != Some("1"),
-            "ENGINE_GPU_TESTS=1 set but headless Renderer failed to initialize"
+            !name.is_empty(),
+            "PATINA_EXPECT_GPU_BACKEND={raw:?} is set but blank; name vulkan or gl"
+        );
+        name
+    });
+    let gpu_tests = std::env::var("ENGINE_GPU_TESTS").ok();
+    let requested = expected.is_some()
+        || gpu_tests
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let want = expected.clone().or_else(|| {
+        std::env::var("WGPU_BACKEND")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    });
+    let Some(backend) = app
+        .render_resources
+        .get::<Renderer>()
+        .map(|r| r.gpu().backend())
+    else {
+        assert!(
+            !requested,
+            "GPU checks requested (PATINA_EXPECT_GPU_BACKEND={expected:?}, \
+             ENGINE_GPU_TESTS={gpu_tests:?}): expected a {:?} adapter but the headless \
+             Renderer failed to initialize (no adapter); see the engine_render log above",
+            want.as_deref().unwrap_or("vulkan or gl")
+        );
+        eprintln!("skipped: no GPU adapter");
+        eprintln!(
+            "  GPU checks not requested: set PATINA_EXPECT_GPU_BACKEND or ENGINE_GPU_TESTS=1 to require one"
         );
         let _ = std::fs::remove_dir_all(&dir);
         return;
+    };
+    if requested {
+        let want = want.unwrap_or_else(|| {
+            panic!(
+                "GPU checks requested (ENGINE_GPU_TESTS={gpu_tests:?}) but no backend is named: \
+                 set PATINA_EXPECT_GPU_BACKEND and WGPU_BACKEND to vulkan or gl (got {backend:?})"
+            )
+        });
+        assert!(
+            backend.to_str().eq_ignore_ascii_case(&want),
+            "GPU checks expected backend {want:?} but the headless Renderer is on {backend:?}; \
+             set PATINA_EXPECT_GPU_BACKEND and WGPU_BACKEND to the same backend, exactly vulkan or gl"
+        );
     }
 
     // Trigger `F9` pause -> next frame captures `frame_clean` via `render_to_external` (without overlay).
