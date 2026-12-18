@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// Who Studio's upgrade records name.
 pub const STUDIO_ACTOR: &str = engine_scene::actor::STUDIO;
 
-fn message(e: UpgradeError) -> String {
+pub(crate) fn message(e: UpgradeError) -> String {
     match e.path.as_deref() {
         Some(path) if path != "." && !e.message.contains(path) => format!("{path}: {e}"),
         _ => e.to_string(),

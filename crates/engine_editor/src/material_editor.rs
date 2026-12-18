@@ -94,6 +94,21 @@ fn assign_material_to_entity(
 }
 
 impl MaterialEditor {
+    // Both validation and applying a revision load the project's shader.
+    fn apply_material(
+        studio: &mut StudioState,
+        root: &Path,
+        path: &str,
+        preview: bool,
+    ) -> Result<(), String> {
+        let _generation = studio.active_project_read().map_err(|e| e.to_string())?;
+        studio
+            .material_drafts
+            .get_mut(root, path)
+            .ok_or_else(|| format!("Reopen material `{path}` before applying."))?
+            .apply(preview)
+    }
+
     fn save_material(studio: &mut StudioState, root: &Path, path: &str) -> Result<(), String> {
         let _generation = studio.active_project_read().map_err(|e| e.to_string())?;
         studio
@@ -153,8 +168,9 @@ impl MaterialEditor {
                 });
                 let selected_entity = studio.selected_entity;
                 let playing = studio.pie.is_some();
-                // An assignment edits the scene, so it waits until the draft is no longer borrowed.
+                // Actions that need the project pin or scene wait until the draft borrow ends.
                 let mut assign = None;
+                let mut apply = None;
                 let mut save = false;
                 if let Some(draft) = studio.material_drafts.get_mut(&root, &self.selected) {
                     ui.heading(&self.selected);
@@ -218,13 +234,10 @@ impl MaterialEditor {
                     }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Validate").clicked() {
-                            self.status = draft
-                                .apply(true)
-                                .map(|()| "WGSL validated for WebGPU and WebGL2.".into())
-                                .unwrap_or_else(|e| e);
+                            apply = Some(true);
                         }
                         if ui.button("Apply").clicked() {
-                            self.status = draft.apply(false).err().unwrap_or_default();
+                            apply = Some(false);
                         }
                         for (label, redo) in [("Undo", false), ("Redo", true)] {
                             if ui.button(label).clicked() {
@@ -282,6 +295,13 @@ impl MaterialEditor {
                         }
                     });
                 }
+                if let Some(preview) = apply {
+                    self.status = match Self::apply_material(studio, &root, &self.selected, preview) {
+                        Ok(()) if preview => "WGSL validated for WebGPU and WebGL2.".into(),
+                        Ok(()) => String::new(),
+                        Err(e) => e,
+                    };
+                }
                 if save {
                     self.status = Self::save_material(studio, &root, &self.selected)
                         .map(|()| "Material saved.".into())
@@ -322,6 +342,52 @@ impl MaterialEditor {
 mod tests {
     use super::*;
     use engine_scene::drafts::{MaterialDraft, UnsavedDraft};
+
+    #[test]
+    fn stale_project_material_validate_and_apply_keep_pending_text_and_history() {
+        use crate::state::studio_history_tests::{
+            preview_before_upgrade, upgrade_in_another_window,
+        };
+        let (project, mut studio) = preview_before_upgrade();
+        let root = project.path();
+        let path = "river.material.json";
+        std::fs::write(
+            root.join("water.wgsl"),
+            include_str!("../../../testdata/materials/water.wgsl"),
+        )
+        .unwrap();
+        let text = include_str!("../../../testdata/materials/water.material.json");
+        studio
+            .material_drafts
+            .open(root, path)
+            .unwrap()
+            .set_text(text.into());
+        MaterialEditor::apply_material(&mut studio, root, path, true).unwrap();
+        let draft = studio.material_drafts.get_mut(root, path).unwrap();
+        assert!(draft.edited());
+        assert_eq!(draft.document().revision(), 0);
+        MaterialEditor::apply_material(&mut studio, root, path, false).unwrap();
+        MaterialEditor::save_material(&mut studio, root, path).unwrap();
+        upgrade_in_another_window(root);
+
+        let draft = studio.material_drafts.get_mut(root, path).unwrap();
+        let revision = draft.document().revision();
+        let pending = text.replace("2.0", "3.0");
+        draft.set_text(pending.clone());
+        for preview in [true, false] {
+            let reason =
+                MaterialEditor::apply_material(&mut studio, root, path, preview).unwrap_err();
+            assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+            let draft = studio.material_drafts.get_mut(root, path).unwrap();
+            assert!(draft.edited());
+            assert_eq!(draft.text(), pending);
+            assert_eq!(draft.document().revision(), revision);
+        }
+        let draft = studio.material_drafts.get_mut(root, path).unwrap();
+        draft.reset();
+        draft.history(false).unwrap();
+        assert_eq!(draft.text(), POST_TEMPLATE);
+    }
 
     #[test]
     fn stale_project_material_save_keeps_pending_text_and_history() {

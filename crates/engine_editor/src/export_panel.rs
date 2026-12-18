@@ -25,6 +25,39 @@ enum Kind {
 
 type ExportResult = Result<Value, Box<ExportIssue>>;
 
+fn generation_issue(error: engine_upgrade::fs::UpgradeError) -> Box<ExportIssue> {
+    let mut issue = ExportIssue::new(
+        error.code,
+        error.path.unwrap_or_else(|| "project".into()),
+        error.message,
+        error.hint,
+    );
+    if let Some(comparison) = error.comparison {
+        issue.expected = comparison.expected;
+        issue.got = comparison.got;
+        return issue;
+    }
+    // Keep the original filesystem diagnostic as the observed value when
+    // the guard provides no more specific comparison.
+    match issue.code {
+        "upgrade.generation_changed" => {
+            issue.expected = "the project generation loaded in Studio".into();
+            issue.got = "a different project generation on disk".into();
+        }
+        "upgrade.project_missing" => {
+            issue.expected = "the open project folder at its original path".into();
+            issue.got = "project folder missing".into();
+        }
+        "upgrade.interrupted" => {
+            issue.expected = "a completed upgrade or restore".into();
+            issue.got = format!("unfinished apply or restore recorded in {}", issue.path);
+        }
+        "upgrade.busy" => issue.expected = "a project available for shared reading".into(),
+        _ => issue.expected = "a readable project and upgrade journal".into(),
+    }
+    issue
+}
+
 struct Job {
     kind: Kind,
     rx: mpsc::Receiver<ExportResult>,
@@ -141,17 +174,7 @@ impl Panel {
         let generation = studio
             .project_generation_guard_typed()
             .and_then(|pin| pin.map_or_else(|| engine_upgrade::fs::project_read(&root), Ok))
-            .map_err(|error| {
-                let mut issue = ExportIssue::new(
-                    error.code,
-                    error.path.unwrap_or_else(|| "project".into()),
-                    error.message,
-                    error.hint,
-                );
-                issue.expected = "a complete project generation".into();
-                issue.got = error.code.into();
-                issue
-            })?;
+            .map_err(generation_issue)?;
         let template = template();
         let (doc, registry, prefabs) = (
             studio.doc.clone(),
@@ -767,7 +790,14 @@ mod tests {
         (dir, studio)
     }
 
-    fn refused_generation(panel: &mut Panel, studio: &StudioState, code: &str, hint: &str) {
+    fn refused_generation(
+        panel: &mut Panel,
+        studio: &StudioState,
+        code: &str,
+        expected: &str,
+        got: &str,
+        hint: &str,
+    ) {
         let target = ExportTarget::Web;
         panel.start_check_with(studio, target, || {
             panic!("selected a player from a stale map")
@@ -775,7 +805,8 @@ mod tests {
         assert!(!panel.busy());
         let issue = panel.plan.as_ref().unwrap().as_ref().unwrap_err().clone();
         assert_eq!(issue.code, code);
-        assert_eq!(issue.got, code);
+        assert_eq!(issue.expected, expected);
+        assert_eq!(issue.got, got);
         assert!(issue.hint.contains(hint), "{issue:?}");
         assert_eq!(panel.start_export(studio, target).unwrap_err(), issue);
         assert_eq!(panel.error, Some(issue));
@@ -898,11 +929,19 @@ mod tests {
             true
         );
         apply(&root, &registry, &id, "other").unwrap();
+        let loaded = studio.loaded_generation_id().unwrap().to_owned();
+        let current = engine_upgrade::fs::project_read(&root)
+            .unwrap()
+            .generation()
+            .to_owned();
+        assert_ne!(loaded, current);
         // Export must recheck a previously green plan.
         let issue = panel
             .start_export_with(&studio, target, || Ok(web.path().to_owned()))
             .unwrap_err();
         assert_eq!(issue.code, "upgrade.generation_changed");
+        assert_eq!(issue.expected, loaded);
+        assert_eq!(issue.got, current);
         assert!(issue.hint.contains("Reopen"));
         assert_eq!(panel.plan, Some(Err(issue)));
         let draft = "# unsaved guide";
@@ -913,6 +952,8 @@ mod tests {
             &mut panel,
             &studio,
             "upgrade.generation_changed",
+            &loaded,
+            &current,
             "Save Scene As",
         );
         assert_eq!(studio.scripts.drafts.documents[guide].source, draft);
@@ -942,6 +983,29 @@ mod tests {
     }
 
     #[test]
+    fn export_busy_project_keeps_the_lock_path_and_reason() {
+        let (dir, studio) = preview_project();
+        let root = dir.path().join("project");
+        let marker = ".patina-upgrade/lock";
+        std::fs::create_dir_all(root.join(".patina-upgrade")).unwrap();
+        std::fs::write(root.join(marker), b"").unwrap();
+        let Err(busy) = engine_upgrade::fs::project_read(&root) else {
+            panic!("a fresh upgrade lock must block project reads");
+        };
+        assert_eq!(busy.code, "upgrade.busy");
+        let mut panel = Panel::default();
+        refused_generation(
+            &mut panel,
+            &studio,
+            busy.code,
+            "a project available for shared reading",
+            &busy.message,
+            &busy.hint,
+        );
+        assert_eq!(panel.error.unwrap().path, marker);
+    }
+
+    #[test]
     fn export_distinguishes_a_disconnected_folder_from_an_interrupted_upgrade() {
         use engine_upgrade::fs::{Fault, apply_with_fault};
         let (dir, studio) = preview_project();
@@ -949,7 +1013,14 @@ mod tests {
         let offline = dir.path().join("offline");
         let mut panel = Panel::default();
         std::fs::rename(&root, &offline).unwrap();
-        refused_generation(&mut panel, &studio, "upgrade.project_missing", "Reconnect");
+        refused_generation(
+            &mut panel,
+            &studio,
+            "upgrade.project_missing",
+            "the open project folder at its original path",
+            "project folder missing",
+            "Reconnect",
+        );
         assert!(!root.exists());
         std::fs::rename(&offline, &root).unwrap();
         let registry = engine_sprite::upgrade::project_registry().unwrap();
@@ -966,6 +1037,8 @@ mod tests {
             &mut panel,
             &studio,
             "upgrade.interrupted",
+            "a completed upgrade or restore",
+            "unfinished apply or restore recorded in .patina-upgrade/1/record.json",
             "Restore upgrade 1",
         );
         assert_eq!(panel.error.unwrap().path, ".patina-upgrade/1/record.json");

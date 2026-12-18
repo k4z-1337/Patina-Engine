@@ -4245,7 +4245,11 @@ impl StudioState {
     fn changed_project_error(&self) -> engine_upgrade::fs::UpgradeError {
         let mut error = engine_upgrade::fs::UpgradeError::generation_changed();
         if self.has_any_unsaved_changes() {
-            error.hint = "Use Undo or Save Scene As to a new folder outside the project for this map and its scripts. Reopen the project when clean. To abandon remaining edits, quit Studio and choose Discard.".to_owned();
+            error.hint = "Use Save Scene As in a new folder outside the project to copy the \
+                          current map and all edited scripts, even if you can't switch to their \
+                          tabs. Undo only applies to the active document. Reopen the project \
+                          when clean. To abandon remaining edits, quit Studio and choose Discard."
+                .to_owned();
         }
         error
     }
@@ -4256,7 +4260,7 @@ impl StudioState {
     pub(crate) fn project_generation_guard_typed(
         &self,
     ) -> Result<Option<engine_upgrade::fs::ProjectRead>, engine_upgrade::fs::UpgradeError> {
-        let Some((root, _)) = &self.loaded_generation else {
+        let Some((root, generation)) = &self.loaded_generation else {
             return Ok(None);
         };
         let root = if root.as_os_str().is_empty() {
@@ -4265,8 +4269,13 @@ impl StudioState {
             root.as_path()
         };
         let read = engine_upgrade::fs::project_read(root)?;
-        if self.loaded_generation_id() != Some(read.generation()) {
-            return Err(self.changed_project_error());
+        if generation.as_str() != read.generation() {
+            let mut error = self.changed_project_error();
+            error.comparison = Some(Box::new(engine_upgrade::Comparison {
+                expected: generation.clone(),
+                got: read.generation().to_owned(),
+            }));
+            return Err(error);
         }
         Ok(Some(read))
     }
@@ -4280,7 +4289,11 @@ impl StudioState {
                 .loaded_generation
                 .as_ref()
                 .map_or(Path::new("."), |(path, _)| path.as_path());
-            SceneSdkError::Io(format!("{}: {error}", root.display()))
+            SceneSdkError::Io(format!(
+                "{}: {}",
+                root.display(),
+                crate::project_upgrade::message(error)
+            ))
         })
     }
 
@@ -4716,8 +4729,9 @@ impl StudioState {
         let _generation = match self.project_generation_guard() {
             Ok(read) => read,
             Err(e) => {
-                self.last_error_banner = Some(e.to_string());
-                self.log(LogLevel::Warn, format!("Autosave skipped: {e}"));
+                let reason = format!("Autosave skipped: {e}");
+                self.last_error_banner = Some(reason.clone());
+                self.log(LogLevel::Warn, reason);
                 return;
             }
         };
@@ -9106,6 +9120,28 @@ pub(crate) mod studio_history_tests {
             assert_eq!(held.scripts.drafts.documents[guide].source, text);
             let outside = tempfile::tempdir().unwrap();
             if save_as {
+                // The held script cannot be focused to undo it. The active map's
+                // Save Scene As must still copy that tab's pending script edits.
+                let script_tab = held.files.active_tab;
+                let map_tab = held
+                    .files
+                    .open_tabs
+                    .iter()
+                    .position(|tab| matches!(tab, OpenTabKind::MapScene { .. }))
+                    .unwrap();
+                held.activate_open_tab(map_tab);
+                held.last_error_banner = None;
+                held.activate_open_tab(script_tab);
+                assert_eq!(held.files.active_tab, map_tab);
+                let reason = held.last_error_banner.as_deref().unwrap();
+                for help in [
+                    "upgrade.generation_changed",
+                    "Undo only applies to the active document",
+                    "Save Scene As",
+                    "all edited scripts",
+                ] {
+                    assert!(reason.contains(help), "{reason}");
+                }
                 let copy = outside.path().join("map.scene.json");
                 held.save_scene_to(&copy).unwrap();
                 assert_eq!(SceneDocument::load_from_path(&copy).unwrap(), map);
@@ -9128,6 +9164,39 @@ pub(crate) mod studio_history_tests {
             assert!(held.project_upgrade_offer().is_none());
             assert!(held.project_generation_guard().unwrap().is_some());
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn busy_project_autosave_names_the_fresh_lock_and_retries() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        edit(&mut studio);
+        let copy = engine_scene::document::autosave_path_for(&studio.scene_path);
+        let marker = project.path().join(".patina-upgrade/lock");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        // A writer can be between creating the marker and writing its timestamp.
+        std::fs::write(&marker, b"").unwrap();
+        studio.tick_autosave(60.0);
+        let reason = studio.last_error_banner.as_deref().unwrap();
+        for help in ["Autosave skipped", "upgrade.busy", "Wait for the writer"] {
+            assert!(reason.contains(help), "{reason}");
+        }
+        assert_eq!(reason.matches(".patina-upgrade/lock").count(), 1);
+        assert_eq!(studio.console.last().unwrap().text, reason);
+        assert!(studio.undo.is_dirty());
+        assert!(!copy.exists());
+
+        std::fs::remove_file(marker).unwrap();
+        studio.tick_autosave(60.0);
+        assert_eq!(
+            engine_scene::document::recover_map(&studio.scene_path).unwrap(),
+            studio.doc
+        );
+        assert!(studio.undo.is_dirty());
     }
 
     #[cfg(not(target_family = "wasm"))]
