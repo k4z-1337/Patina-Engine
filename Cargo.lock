@@ -1682,6 +1682,7 @@ dependencies = [
  "engine_timeline",
  "engine_upgrade",
  "glam 0.34.3",
+ "libm",
  "png",
  "same-file",
  "serde",

@@ -48,6 +48,8 @@ engine_upgrade.workspace = true
 png = { workspace = true, optional = true }
 engine_ecs.workspace = true
 glam.workspace = true
+# Deterministic trig for `rotation` (bit-identical native and wasm32).
+libm.workspace = true
 serde.workspace = true
 # Borrow number tokens for the scene reader without changing how other crates read f32.
 serde_json = { workspace = true, features = ["raw_value"] }
