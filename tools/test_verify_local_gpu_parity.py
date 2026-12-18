@@ -680,7 +680,8 @@ class LocalMirror(unittest.TestCase):
         # step reports GL despite passing its test. GL must still run.
         def stub(leg, name, log, code=0):
             argv = (sys.executable, "-c", f"print({log!r}); raise SystemExit({code})")
-            return gate.Step(leg, name, "ci", name, argv, {})
+            env = {"ENGINE_GPU_TESTS": "1"} if leg in ("gl", "vulkan") else {}
+            return gate.Step(leg, name, "ci", name, argv, env)
 
         rows = [
             stub("wasi", "t01", OK, 9),
@@ -714,6 +715,32 @@ class LocalMirror(unittest.TestCase):
             {"run": run.output.name, "steps": ["wasi/t01", "vulkan/game_frame"]},
         ])
         self.assertIn("same tree failed", self.errors.getvalue())
+
+    def test_rendered_pixels_cannot_replace_the_required_gpu_environment(self):
+        # area_streaming still renders when just PATINA_EXPECT_GPU_BACKEND is set.
+        # Even genuine pixels and an exit code of zero must not hide a lost flag.
+        step = next(s for s in steps(ROOT, OUT, ICD, RUNNER)
+                    if s.leg == "vulkan" and s.name == "area_streaming")
+        run = local.Gate()
+        run.report["host"] = {}
+        _, env = gate.invocation(step, run.output)
+        argv = [sys.executable, "-c", f"print({(OK + CPU)!r})"]
+        run.execute(argv, env, step, ONE)
+        for key, value in (("ENGINE_GPU_TESTS", ""), ("ENGINE_GPU_TESTS", "true"),
+                           ("ENGINE_GPU_TESTS", None), ("PATINA_REQUIRE_PINNED_SHA256", "0"),
+                           ("RUSTFLAGS", ""), ("VK_DRIVER_FILES", None),
+                           ("PATINA_EXPECT_GPU_BACKEND", "gl")):
+            bad = env.copy()
+            if value is None:
+                del bad[key]
+            else:
+                bad[key] = value
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(local.StepFailed, key):
+                    run.execute(argv, bad, step, ONE)
+                row = run.report["steps"][-1]
+                self.assertEqual((row["status"], row["exit_code"], row["passed"]), ("failed", 0, 1))
+                self.assertIn("adapter", row["backend_evidence"])
 
     def test_real_timeout_is_red(self):
         run = local.Gate()

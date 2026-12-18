@@ -159,6 +159,15 @@ class Gate:
                 contents = log.read_text(encoding="utf-8", errors="replace")
                 details, errors = gpu.evidence(step.leg, step.name, contents, baseline)
                 row.update(details)
+                # Some tests still render with just the backend selector.
+                # A successful readback cannot prove the full GPU cfg was set.
+                required = step.env.copy()
+                if step.leg in ("gl", "vulkan"):
+                    required.update(ENGINE_GPU_TESTS="1", PATINA_REQUIRE_PINNED_SHA256="1")
+                for key, value in required.items():
+                    if env.get(key) != value:
+                        errors.append(f"Invalid environment evidence for {key}: "
+                                      f"expected {value!r}, got {env.get(key)!r}")
                 adapter = re.search(r"llvmpipe \(LLVM [^)]+\)", contents)
                 if adapter:
                     self.report["host"]["adapter"] = adapter.group()
