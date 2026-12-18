@@ -1,29 +1,40 @@
-//! Studio's native project folder dialog and shared cold-start creation draft.
-use crate::StudioState;
-use engine_scene::project::{EmptyProject, ProjectDraft, ProjectHistory, check_destination};
+//! Studio's native project picker and shared cold-start creation draft.
+use crate::{
+    RecentProjectEntry, StudioState, StudioTheme,
+    theme::{paint_focus_ring, palette_for, semibold},
+};
+use egui::{
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Rect,
+    RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, accesskit::Role, vec2,
+};
+use engine_scene::{
+    actor::STUDIO,
+    project::{
+        EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, check_destination,
+    },
+};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::{path::Path, process::Command};
 
-/// What a folder picker returns: the chosen path, `None` if cancelled, or why it failed.
+/// The chosen folder, cancellation, or a failure the user can act on.
 type PickResult = Result<Option<String>, String>;
 
 #[derive(Default)]
 pub(super) struct Panel {
     open: bool,
     create: bool,
+    focus_directory: bool,
     directory: String,
     name: String,
     tile_size: u32,
     draft: ProjectDraft,
     error: Option<String>,
-    /// The folder picker running on its own thread, if one is open.
-    browsing: Option<Receiver<PickResult>>,
+    // A manual edit made while the native chooser is open takes precedence.
+    browsing: Option<(String, Receiver<PickResult>)>,
 }
 
 impl Panel {
-    /// Run the folder `pick`er on a background thread: the desktop dialogs are separate
-    /// programs that block until the user closes them, which on the UI thread would freeze
-    /// Studio for as long as the dialog is open.
+    // A desktop dialog blocks its own thread until dismissed. Keep Studio responsive.
     fn start_browse(&mut self, pick: impl FnOnce() -> PickResult + Send + 'static) {
         if self.browsing.is_some() {
             return;
@@ -34,10 +45,10 @@ impl Panel {
             .spawn(move || {
                 let _ = tx.send(pick());
             }) {
-            Ok(_) => self.browsing = Some(rx),
+            Ok(_) => self.browsing = Some((self.directory.clone(), rx)),
             Err(e) => {
                 self.error = Some(format!(
-                    "Enter the directory path here. The folder picker could not start: {e}"
+                    "Enter the directory path here. The folder picker could not start ({e})."
                 ));
             }
         }
@@ -45,7 +56,7 @@ impl Panel {
 
     /// Apply a finished folder picker's result. Returns whether one is still open.
     fn poll_browse(&mut self) -> bool {
-        let Some(rx) = &self.browsing else {
+        let Some((before, rx)) = &self.browsing else {
             return false;
         };
         let result = match rx.try_recv() {
@@ -55,15 +66,18 @@ impl Panel {
                 Err("The folder picker stopped without an answer. Enter the path here.".into())
             }
         };
-        self.browsing = None;
-        match result {
-            Ok(Some(path)) => {
-                self.directory = path;
-                self.error = None;
+        if self.directory == *before {
+            match result {
+                Ok(Some(path)) => {
+                    self.directory = path;
+                    self.error = None;
+                    self.focus_directory = true;
+                }
+                Ok(None) => {}
+                Err(e) => self.error = Some(e),
             }
-            Ok(None) => {}
-            Err(e) => self.error = Some(e),
         }
+        self.browsing = None;
         false
     }
 
@@ -71,122 +85,450 @@ impl Panel {
         *self = Self {
             open: true,
             create,
+            focus_directory: true,
             name: "Untitled Project".into(),
             tile_size: 16,
             ..Self::default()
         };
     }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn modal_name(&self) -> Option<&'static str> {
+        self.open.then_some(if self.create {
+            "new_project"
+        } else {
+            "open_project"
+        })
+    }
+
     pub(super) fn show(&mut self, ctx: &egui::Context, studio: &mut StudioState) {
-        if !self.open {
+        if !self.is_open() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.open = false;
+            self.browsing = None;
             return;
         }
         if self.poll_browse() {
-            // Look again shortly: Studio otherwise sleeps until the next input event.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let mut opened = true;
-        let title = if self.create {
-            "New empty project"
-        } else {
-            "Open project"
-        };
-        egui::Window::new(title)
-            .open(&mut opened)
-            .collapsible(false)
-            .show(ctx, |ui| {
-                ui.label(if self.create {
-                    "New or empty project directory"
-                } else {
-                    "Project directory"
-                });
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.directory);
-                    let browsing = self.browsing.is_some();
-                    let label = if browsing { "Choosing…" } else { "Browse…" };
-                    if ui
-                        .add_enabled(!browsing, egui::Button::new(label))
-                        .clicked()
-                    {
-                        self.start_browse(choose_directory);
-                    }
-                });
-                let root = Path::new(self.directory.trim());
-                if self.create {
-                    let info = self.draft.inspect();
-                    let staged = !info["project"].is_null();
-                    ui.add_enabled_ui(!staged, |ui| {
-                        ui.label("Project name");
-                        ui.text_edit_singleline(&mut self.name);
-                        ui.horizontal(|ui| {
-                            ui.label("Tile size (pixels)");
-                            ui.add(egui::DragValue::new(&mut self.tile_size).range(1..=256));
-                        });
-                    });
-                    if staged {
-                        ui.label(format!("Main · {} px tiles · 0 entities", self.tile_size));
-                        if ui.button("Undo creation").clicked() {
-                            self.error = self
-                                .draft
-                                .history(
-                                    self.draft.revision(),
-                                    ProjectHistory::Undo,
-                                    engine_scene::actor::STUDIO,
-                                )
-                                .err();
-                        }
-                        if ui.button("Save and open project").clicked() {
-                            self.error = studio.open_staged_project(root, &self.draft).err();
-                            self.open = self.error.is_some();
-                        }
-                    } else {
-                        if ui.button("Stage empty project").clicked() {
-                            self.error = check_destination(root)
-                                .map_err(|e| e.to_string())
-                                .and_then(|()| {
-                                    self.draft.create(
-                                        self.draft.revision(),
-                                        EmptyProject {
-                                            name: self.name.clone(),
-                                            tile_size: self.tile_size,
-                                        },
-                                        false,
-                                        engine_scene::actor::STUDIO,
-                                    )
-                                })
-                                .err();
-                        }
-                        if info["can_redo"] == true && ui.button("Redo creation").clicked() {
-                            match self.draft.history(
-                                self.draft.revision(),
-                                ProjectHistory::Redo,
-                                engine_scene::actor::STUDIO,
-                            ) {
-                                Ok(receipt) => {
-                                    if let Ok(project) = serde_json::from_value::<EmptyProject>(
-                                        receipt["project"].clone(),
-                                    ) {
-                                        self.name = project.name;
-                                        self.tile_size = project.tile_size;
-                                        self.error = None;
-                                    }
-                                }
-                                Err(e) => self.error = Some(e),
-                            }
-                        }
-                    }
-                } else if ui.button("Open project").clicked() {
-                    self.error = studio
-                        .open_project_directory(root)
-                        .err()
-                        .map(|e| e.to_string());
-                    self.open = self.error.is_some();
-                }
-                if let Some(error) = &self.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+        let p = palette_for(studio.theme);
+        let screen = ctx.content_rect().size();
+        let pad = if screen.x < 720.0 { 16 } else { 28 };
+        let inset = 2.0 * f32::from(pad) + 32.0;
+        let width = (screen.x * 0.74)
+            .clamp(740.0, 916.0)
+            .min((screen.x - inset).max(1.0));
+        let frame = Frame::NONE
+            .fill(p.bg_panel)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, p.border_control))
+            .inner_margin(Margin::same(pad))
+            .shadow(egui::Shadow {
+                offset: [0, 12],
+                blur: 32,
+                spread: 0,
+                color: p.shadow,
             });
-        self.open &= opened;
+        egui::Modal::new(Id::unique(("project-picker", self.create)))
+            .frame(frame)
+            .show(ctx, |ui| {
+                // Modal's default centre area can clip the action row before
+                // ScrollArea observes the actual content extent. Reserve the body.
+                let height = if self.create {
+                    476.0
+                } else {
+                    (screen.y * 0.70).clamp(420., 670.)
+                };
+                let height = height.min((screen.y - inset).max(1.0));
+                ui.set_width(width);
+                ui.set_height(height);
+                egui::ScrollArea::vertical()
+                    .id_salt("project-picker-content")
+                    .max_height(height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| self.contents(ui, studio, screen.y));
+            });
+        if !self.open {
+            // A late reply belongs to this session only.
+            self.browsing = None;
+        }
     }
+
+    fn contents(&mut self, ui: &mut Ui, studio: &mut StudioState, height: f32) {
+        let theme = studio.theme;
+        let p = palette_for(theme);
+        let info = self.draft.inspect();
+        let staged = !info["project"].is_null();
+        let (title, guidance, primary) = if !self.create {
+            (
+                "Open project",
+                "Choose a folder containing patina.project.json, scenes or Maps.",
+                "Open project",
+            )
+        } else if staged {
+            (
+                "New empty project",
+                "Review the staged project. Undo creation to edit the name or tile size.",
+                "Save and open project",
+            )
+        } else {
+            (
+                "New empty project",
+                "Choose an empty folder or type a new folder name inside an existing directory.",
+                "Stage empty project",
+            )
+        };
+
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+            ui.painter().rect_filled(rect, 10, p.bg_selected);
+            folder(ui, rect.center(), p.accent_text, self.create);
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(semibold(title, 24.0).color(p.text_primary));
+                ui.label(RichText::new(guidance).color(p.text_secondary));
+            });
+        });
+        ui.add_space(9.0);
+        ui.separator();
+        ui.add_space(7.0);
+        let mut submit = self.directory_field(ui, theme);
+        if self.create {
+            ui.add_space(7.0);
+            submit |= self.project_fields(ui, theme, staged);
+        }
+        ui.add_space(8.0);
+        let ready = self.browsing.is_none() && !self.directory.trim().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            let action = ui.add_enabled(
+                ready,
+                Button::new(semibold(primary, 15.0).color(p.text_on_copper))
+                    .min_size(vec2(152.0, 40.0))
+                    .fill(p.copper)
+                    .stroke(Stroke::NONE),
+            );
+            paint_focus_ring(ui, &action, theme);
+            if ready && (action.clicked() || submit) {
+                self.error = self.submit(studio, staged).err();
+            }
+            if self.create && (staged || info["can_redo"] == true) {
+                let (label, op) = if staged {
+                    ("Undo creation", ProjectHistory::Undo)
+                } else {
+                    ("Redo creation", ProjectHistory::Redo)
+                };
+                let history = ui.add(Button::new(label).min_size(vec2(124.0, 40.0)));
+                paint_focus_ring(ui, &history, theme);
+                if history.clicked() {
+                    self.error = self.change_draft(op).err();
+                }
+            }
+            let cancel = ui.add(Button::new("Cancel").min_size(vec2(90.0, 40.0)));
+            paint_focus_ring(ui, &cancel, theme);
+            if cancel.on_hover_text("Cancel (Esc)").clicked() {
+                self.open = false;
+            }
+        });
+
+        if let Some(error) = &self.error {
+            ui.add_space(6.0);
+            ui.colored_label(p.error, error);
+            if !self.create {
+                let back = ui.button("Back to recent projects");
+                paint_focus_ring(ui, &back, theme);
+                if back.clicked() {
+                    self.error = None;
+                    self.focus_directory = true;
+                }
+            }
+        } else if !self.create {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            self.recent_projects(ui, studio, height);
+        }
+    }
+
+    fn directory_field(&mut self, ui: &mut Ui, theme: StudioTheme) -> bool {
+        let p = palette_for(theme);
+        let title = if self.create {
+            "New or empty project directory"
+        } else {
+            "Project directory"
+        };
+        let label = ui.label(semibold(title, 15.0).color(p.text_primary));
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x - 118.0).max(60.0);
+            let directory = ui
+                .add_sized(
+                    [width, 40.0],
+                    egui::TextEdit::singleline(&mut self.directory)
+                        .id(Id::unique(("project-directory", self.create)))
+                        .hint_text("Type or paste a folder path")
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(10, 9)),
+                )
+                .labelled_by(label.id);
+            if std::mem::take(&mut self.focus_directory)
+                || ui.input(|i| i.modifiers.command && i.key_pressed(Key::L))
+            {
+                directory.request_focus();
+            }
+            paint_focus_ring(ui, &directory, theme);
+            if directory.changed() {
+                self.error = None;
+            }
+            let choosing = self.browsing.is_some();
+            let browse = ui.add_enabled(
+                !choosing,
+                Button::new(if choosing { "Choosing…" } else { "Browse…" })
+                    .min_size(vec2(118.0, 40.0)),
+            );
+            paint_focus_ring(ui, &browse, theme);
+            if browse.clicked() {
+                self.start_browse(choose_directory);
+                ui.ctx().request_repaint();
+            }
+            directory.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+        })
+        .inner
+    }
+
+    fn project_fields(&mut self, ui: &mut Ui, theme: StudioTheme, staged: bool) -> bool {
+        let p = palette_for(theme);
+        let mut submit = false;
+        let tile_width = 170.0;
+        let wide = ui.available_width() >= 480.0;
+        ui.add_enabled_ui(!staged, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let width = if wide {
+                    ui.available_width() - tile_width - ui.spacing().item_spacing.x
+                } else {
+                    ui.available_width()
+                };
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    let label = ui.label(semibold("Project name", 15.0).color(p.text_primary));
+                    let name = ui
+                        .add_sized(
+                            [width, 40.0],
+                            egui::TextEdit::singleline(&mut self.name)
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(10, 9)),
+                        )
+                        .labelled_by(label.id);
+                    paint_focus_ring(ui, &name, theme);
+                    if name.changed() {
+                        self.error = None;
+                    }
+                    submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                });
+                ui.vertical(|ui| {
+                    let label =
+                        ui.label(semibold("Tile size (pixels)", 15.0).color(p.text_primary));
+                    let size = ui
+                        .add_sized(
+                            [tile_width, 40.0],
+                            egui::DragValue::new(&mut self.tile_size).range(1..=256),
+                        )
+                        .labelled_by(label.id);
+                    paint_focus_ring(ui, &size, theme);
+                    if size.changed() {
+                        self.error = None;
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+        Frame::NONE
+            .fill(p.bg_sunken)
+            .stroke(Stroke::new(1.0, p.border_default))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    semibold(
+                        format!("Main · {} px tiles · 0 entities", self.tile_size),
+                        16.0,
+                    )
+                    .color(p.accent_text),
+                );
+                ui.label(
+                    RichText::new(format!("{MANIFEST}   ·   {FIRST_SCENE}"))
+                        .monospace()
+                        .color(p.text_secondary),
+                );
+                ui.label(
+                    RichText::new(if staged {
+                        "Ready to save. Both files will be created in the folder above."
+                    } else {
+                        "Staging is reversible. Files are created only when you save."
+                    })
+                    .color(p.text_secondary),
+                );
+            });
+        submit
+    }
+
+    fn recent_projects(&mut self, ui: &mut Ui, studio: &mut StudioState, height: f32) {
+        let theme = studio.theme;
+        let p = palette_for(theme);
+        ui.label(semibold("Recent projects", 16.0).color(p.text_primary));
+        if studio.recent_projects.is_empty() {
+            ui.label(RichText::new("Projects you open will appear here.").color(p.text_secondary));
+            return;
+        }
+        let recent = egui::ScrollArea::vertical()
+            .id_salt("project-picker-recents")
+            .max_height((height - 400.0).clamp(142.0, 328.0))
+            .show(ui, |ui| {
+                let mut chosen = None;
+                ui.add_enabled_ui(self.browsing.is_none(), |ui| {
+                    for (index, entry) in studio.recent_projects.iter().enumerate() {
+                        if recent_row(ui, theme, entry) {
+                            chosen = Some((index, entry.path.clone()));
+                        }
+                    }
+                });
+                chosen
+            })
+            .inner;
+        if let Some((index, path)) = recent {
+            self.error = studio
+                .open_recent_project_entry(path, Some(index))
+                .err()
+                .map(|e| e.to_string());
+            self.open = self.error.is_some();
+        }
+    }
+
+    fn submit(&mut self, studio: &mut StudioState, staged: bool) -> Result<(), String> {
+        let root = Path::new(self.directory.trim());
+        if !self.create {
+            studio
+                .open_project_directory(root)
+                .map_err(|e| e.to_string())?;
+        } else if staged {
+            studio.open_staged_project(root, &self.draft)?;
+        } else {
+            check_destination(root).map_err(|e| e.to_string())?;
+            self.draft.create(
+                self.draft.revision(),
+                EmptyProject {
+                    name: self.name.clone(),
+                    tile_size: self.tile_size,
+                },
+                false,
+                STUDIO,
+            )?;
+            return Ok(());
+        }
+        self.open = false;
+        Ok(())
+    }
+
+    fn change_draft(&mut self, op: ProjectHistory) -> Result<(), String> {
+        let receipt = self.draft.history(self.draft.revision(), op, STUDIO)?;
+        if matches!(op, ProjectHistory::Redo) {
+            let project: EmptyProject =
+                serde_json::from_value(receipt["project"].clone()).map_err(|e| e.to_string())?;
+            self.name = project.name;
+            self.tile_size = project.tile_size;
+        }
+        Ok(())
+    }
+}
+
+fn folder(ui: &Ui, center: egui::Pos2, ink: Color32, new: bool) {
+    let painter = ui.painter();
+    let tab = Rect::from_min_size(center - vec2(15.0, 12.0), vec2(14.0, 9.0));
+    let body = Rect::from_center_size(center + vec2(0.0, 2.0), vec2(30.0, 19.0));
+    painter.rect_filled(tab, 3, ink);
+    painter.rect_filled(body, 3, ink);
+    let c = body.center();
+    let stroke = Stroke::new(2.0, ui.visuals().panel_fill);
+    if new {
+        painter.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke);
+        painter.line_segment([c - vec2(0.0, 5.0), c + vec2(0.0, 5.0)], stroke);
+    } else {
+        let fold = c - vec2(8.0, 4.0);
+        painter.line_segment([body.left_bottom() + vec2(2.0, 0.0), fold], stroke);
+        painter.line_segment([fold, body.right_top() + vec2(0.0, 5.5)], stroke);
+    }
+}
+
+/// Keep the full name and path available to keyboard and screen reader users
+/// even where a long path must be clipped to one line on screen.
+fn recent_row(ui: &mut Ui, theme: StudioTheme, entry: &RecentProjectEntry) -> bool {
+    let p = palette_for(theme);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            Role::Button,
+            response.enabled(),
+            format!("Open recent project {} ({})", entry.name, entry.path),
+        )
+    });
+    let hover = response.hovered() || response.has_focus();
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7, if hover { p.bg_selected } else { p.bg_raised });
+    painter.rect_stroke(
+        rect,
+        7,
+        Stroke::new(1.0, if hover { p.accent } else { p.border_default }),
+        StrokeKind::Inside,
+    );
+    let tint = if entry.is_missing {
+        p.warning
+    } else {
+        p.accent_text
+    };
+    folder(ui, rect.left_center() + vec2(31.0, 0.0), tint, false);
+    let caption = if entry.is_missing {
+        "Missing"
+    } else {
+        "Open →"
+    };
+    painter.text(
+        rect.right_center() - vec2(18.0, 0.0),
+        Align2::RIGHT_CENTER,
+        caption,
+        FontId::proportional(14.0),
+        tint,
+    );
+    let area = Rect::from_min_max(
+        rect.left_top() + vec2(60.0, 0.0),
+        rect.right_bottom() - vec2(90.0, 0.0),
+    );
+    let text = painter.with_clip_rect(area);
+    text.text(
+        area.left_center() - vec2(0.0, 11.0),
+        Align2::LEFT_CENTER,
+        &entry.name,
+        FontId::proportional(16.0),
+        p.text_primary,
+    );
+    text.text(
+        area.left_center() + vec2(0.0, 11.0),
+        Align2::LEFT_CENTER,
+        &entry.path,
+        FontId::monospace(13.0),
+        p.text_secondary,
+    );
+    paint_focus_ring(ui, &response, theme);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(&entry.path)
+        .clicked()
 }
 
 impl StudioState {
@@ -203,6 +545,86 @@ impl StudioState {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn choose_directory() -> PickResult {
+    use std::os::windows::process::CommandExt;
+
+    // Windows PowerShell ships with .NET Framework. Use Explorer's resizable
+    // Common Item Dialog on its STA. Keep the script constant, with no paths
+    // or other user input interpolated into it. Cancel returns empty stdout.
+    const PICKER: &str = r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class PatinaFolders {
+    [ComImport, Guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")]
+    class FileOpenDialog {}
+
+    // IFileDialog in shell order through GetResult. Unused slots are never called.
+    [ComImport, Guid("42F85136-DB7E-439C-85F1-E4075D135FC8"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IFileDialog {
+        [PreserveSig] int Show(IntPtr owner);
+        void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex();
+        void Advise(); void Unadvise();
+        void SetOptions(uint flags); uint GetOptions();
+        void SetDefaultFolder(); void SetFolder(); void GetFolder(); void GetCurrentSelection();
+        void SetFileName(); void GetFileName();
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel(); void SetFileNameLabel();
+        IShellItem GetResult();
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItem {
+        void BindToHandler(); void GetParent();
+        [return: MarshalAs(UnmanagedType.LPWStr)] string GetDisplayName(uint type);
+    }
+
+    public static string Choose() {
+        const uint PICKFOLDERS = 0x20, FORCEFILESYSTEM = 0x40, NOCHANGEDIR = 8;
+        const uint FILESYSPATH = 0x80058000;
+        const int CANCELLED = unchecked((int)0x800704C7);
+        var dialog = (IFileDialog)new FileOpenDialog();
+        try {
+            dialog.SetOptions(dialog.GetOptions() | PICKFOLDERS | FORCEFILESYSTEM | NOCHANGEDIR);
+            dialog.SetTitle("Choose a Patina project folder");
+            int result = dialog.Show(IntPtr.Zero);
+            if (result == CANCELLED) return String.Empty;
+            Marshal.ThrowExceptionForHR(result);
+            var item = dialog.GetResult();
+            try { return item.GetDisplayName(FILESYSPATH); }
+            finally { Marshal.ReleaseComObject(item); }
+        } finally { Marshal.ReleaseComObject(dialog); }
+    }
+}
+'@
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+[Console]::Write([PatinaFolders]::Choose())
+"#;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", PICKER])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| {
+            format!("Could not start the Windows folder picker ({e}). Enter the path here.")
+        })?;
+    if !output.status.success() {
+        return Err(
+            "Windows could not open the folder picker. Type or paste the project folder path here."
+                .into(),
+        );
+    }
+    let path = String::from_utf8(output.stdout)
+        .map_err(|_| "The selected path could not be read. Type or paste it here.")?;
+    Ok((!path.is_empty()).then_some(path))
+}
+
+#[cfg(not(target_os = "windows"))]
 fn choose_directory() -> PickResult {
     #[cfg(target_os = "linux")]
     let dialogs: &[(&str, &[&str])] = &[
@@ -224,16 +646,6 @@ fn choose_directory() -> PickResult {
             ],
         ),
     ];
-    #[cfg(target_os = "windows")]
-    let dialogs: &[(&str, &[&str])] = &[(
-        "powershell.exe",
-        &[
-            "-NoProfile",
-            "-STA",
-            "-Command",
-            "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; if ($f.ShowDialog() -eq 'OK') { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); [Console]::Write($f.SelectedPath) }",
-        ],
-    )];
     #[cfg(target_os = "macos")]
     let dialogs: &[(&str, &[&str])] = &[(
         "osascript",
@@ -242,7 +654,7 @@ fn choose_directory() -> PickResult {
             "POSIX path of (choose folder with prompt \"Choose a project directory\")",
         ],
     )];
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let dialogs: &[(&str, &[&str])] = &[];
     for (program, args) in dialogs {
         match Command::new(program).args(*args).output() {
@@ -292,5 +704,117 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(panel.error.as_deref(), Some("no dialog"));
+    }
+
+    #[test]
+    fn cancelled_and_stale_picks_keep_the_typed_path() {
+        let mut panel = Panel::default();
+        panel.begin(false);
+        panel.directory = "manual".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.browsing = Some((panel.directory.clone(), rx));
+        tx.send(Ok(None)).unwrap();
+        assert!(!panel.poll_browse());
+        assert_eq!(panel.directory, "manual");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.browsing = Some((panel.directory.clone(), rx));
+        panel.directory = "changed".into();
+        tx.send(Ok(Some("late".into()))).unwrap();
+        assert!(!panel.poll_browse());
+        assert_eq!(panel.directory, "changed");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        panel.browsing = Some((panel.directory.clone(), rx));
+        panel.begin(true);
+        assert!(tx.send(Ok(Some("late".into()))).is_err());
+        assert!(!panel.poll_browse());
+        assert!(panel.directory.is_empty());
+    }
+
+    // Use the same AccessKit input driver as the Start screen and menu tests.
+    use crate::ui::{StudioUiInteraction, place_browser_tests::Window};
+
+    fn picker<const CREATE: bool>(
+        _: &mut Ui,
+        ctx: &egui::Context,
+        studio: &mut StudioState,
+        ui: &mut StudioUiInteraction,
+    ) {
+        if ui.new_project.tile_size == 0 {
+            crate::theme::apply_studio_theme(ctx, studio.theme);
+            ui.new_project.begin(CREATE);
+        }
+        ui.new_project.show(ctx, studio);
+    }
+
+    #[test]
+    fn recent_project_row_opens_the_recorded_folder_in_both_layouts() {
+        for (size, theme) in [
+            (vec2(1024.0, 640.0), StudioTheme::PatinaDark),
+            (vec2(1440.0, 900.0), StudioTheme::PatinaLight),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut draft = ProjectDraft::default();
+            draft
+                .create(
+                    0,
+                    EmptyProject {
+                        name: "Copper Coast".into(),
+                        tile_size: 32,
+                    },
+                    false,
+                    STUDIO,
+                )
+                .unwrap();
+            draft.persist(draft.revision(), root.path()).unwrap();
+            let mut studio = StudioState::new_with_sample();
+            studio.theme = theme;
+            studio.record_recent_project("Copper Coast", root.path().display().to_string());
+            let path = &studio.recent_projects[0].path;
+            let label = format!("Open recent project Copper Coast ({path})");
+            let mut window = Window::new(picker::<false>, size);
+            window.wait(&mut studio, 3);
+            let field = window.rect_where("path", |_, _, text| text);
+            let browse = window.rect_where("browse", |name, _, _| name == "Browse…");
+            let row = window.rect_where("recent project", |name, _, _| name == label);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            assert!(
+                field.width() > 550.0 && row.width() > 700.0,
+                "{field:?} {row:?}"
+            );
+            assert!(screen.contains_rect(row) && screen.contains_rect(browse));
+            assert!(field.right() < browse.left());
+            window.click(&mut studio, &label);
+            assert_eq!(studio.doc.name, "Main");
+            assert_eq!(studio.doc.tile_size, 32);
+            assert_eq!(
+                studio.files.project_root.unwrap().canonicalize().unwrap(),
+                root.path().canonicalize().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn new_project_keyboard_stage_undo_redo_and_explicit_save() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("New project");
+        let mut studio = StudioState::new_with_sample();
+        let mut window = Window::new(picker::<true>, vec2(1024.0, 640.0));
+        window.wait(&mut studio, 3);
+        window.frame(
+            &mut studio,
+            vec![egui::Event::Text(root.display().to_string())],
+        );
+        window.key(&mut studio, Key::Enter, egui::Modifiers::NONE);
+        assert!(!root.exists());
+        window.click(&mut studio, "Undo creation");
+        window.click(&mut studio, "Redo creation");
+        assert!(!root.exists());
+        window.click(&mut studio, "Save and open project");
+        assert!(root.join(MANIFEST).is_file());
+        assert!(root.join(FIRST_SCENE).is_file());
+        assert_eq!(studio.files.project_root.as_deref(), Some(root.as_path()));
+        assert_eq!(studio.doc.name, "Main");
     }
 }
