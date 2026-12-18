@@ -390,7 +390,7 @@ fn main() {
 
     let summary = DebrisProofSummary {
         tier_budget,
-        input_chunks: u32::try_from(chunks.len()).unwrap_or(0),
+        input_chunks: u32::try_from(chunks.len()).expect("debris chunk count fits in u32"),
         structural_drawn: stats.debris_structural_drawn,
         rubble_drawn: stats.debris_rubble_drawn,
         cosmetic_drawn: stats.debris_cosmetic_drawn,
@@ -428,6 +428,36 @@ fn main() {
             .expect("PNG data write failed");
         println!("Saved {out_path} ({WIDTH}x{HEIGHT})");
     }
+
+    // The same invariants `verify_browser.py --scene debris_3d` enforces on both browser
+    // backends, so a native exit 0 means they held here too.
+    let checks = [
+        ("zero_cost_disabled_exact", summary.zero_cost_disabled_exact),
+        ("piece_key_contract_exact", summary.piece_key_contract_exact),
+        ("fx_golden_exact", summary.fx_golden_exact),
+        (
+            "steady_state_reallocations == 0",
+            summary.steady_state_reallocations == 0,
+        ),
+    ];
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(name, _)| *name)
+        .collect();
+    let caps = gpu.capabilities();
+    assert!(
+        failed.is_empty(),
+        "debris_3d native proof failed {failed:?} on {:?} {:?} ({}): expected every check true; \
+         fx_digest={} (expected {:016x}), steady_state_reallocations={}. See the summary above",
+        caps.backend,
+        caps.tier,
+        caps.adapter_name,
+        summary.fx_digest,
+        engine_gpu_3d::EXPECTED_COSMETIC_FX_GOLDEN_DIGEST_3D,
+        summary.steady_state_reallocations,
+    );
+    println!("debris_3d native proof: all {} checks passed", checks.len());
 
     renderer.destroy(&mut gpu).expect("renderer destroy failed");
 }

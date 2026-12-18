@@ -426,6 +426,32 @@ fn main() {
         println!("Saved {out_path} ({WIDTH}x{HEIGHT})");
     }
 
+    // The width-independent checks `verify_browser.py --scene forward_plus_3d` enforces: compute
+    // cluster culling runs exactly when the tier has compute and storage buffers (WebGPU yes,
+    // WebGL2 no), and the cross-width golden digest matches on this pointer width too.
+    let caps = gpu.capabilities();
+    let expect_compute_clusters = caps.has_compute && caps.has_storage_buffers;
+    assert_eq!(
+        stats.used_compute_clusters, expect_compute_clusters,
+        "forward_plus_3d native proof: used_compute_clusters on {:?} {:?} ({}) with \
+         has_compute={} has_storage_buffers={}",
+        caps.backend, caps.tier, caps.adapter_name, caps.has_compute, caps.has_storage_buffers,
+    );
+    let digest = engine_gpu_3d::cross_width_golden_digest();
+    assert_eq!(
+        digest,
+        engine_gpu_3d::EXPECTED_CROSS_WIDTH_DIGEST,
+        "forward_plus_3d native proof: cross-width golden digest on {}-bit {:?}: got {digest:#018x}, \
+         expected {:#018x}",
+        usize::BITS,
+        caps.backend,
+        engine_gpu_3d::EXPECTED_CROSS_WIDTH_DIGEST,
+    );
+    println!(
+        "forward_plus_3d native proof: used_compute_clusters={} and cross-width digest {digest:#018x} passed",
+        stats.used_compute_clusters
+    );
+
     renderer.destroy(&mut gpu).expect("renderer destroy failed");
 }
 
