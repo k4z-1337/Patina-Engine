@@ -63,13 +63,30 @@ fn tier(command: &str) -> &'static str {
 const APPLY: &str = "project.upgrade.apply";
 const RESTORE: &str = "project.upgrade.restore";
 
+/// The project bytes and journal together determine the outcome. Even if the
+/// bytes were put back, an unresolved record can still require recovery.
+pub(crate) fn uncertain_outcome(code: &str) -> bool {
+    matches!(
+        code,
+        "upgrade.rollback_incomplete"
+            | "upgrade.restore_failed"
+            | "upgrade.recovery_required"
+            | "upgrade.record_unconfirmed"
+    )
+}
+
 pub(crate) fn upgrade_failure(e: UpgradeError) -> Value {
-    failure(
+    let mut error = failure(
         e.code,
         e.message,
         e.path.as_deref().unwrap_or("project"),
         &e.hint,
-    )
+    );
+    if let Some(check) = e.comparison {
+        error["expected"] = json!(check.expected);
+        error["got"] = json!(check.got);
+    }
+    error
 }
 
 fn registry() -> Result<engine_upgrade::Registry, Value> {
@@ -154,12 +171,18 @@ pub(crate) fn call(
                     "Ask the person using Patina Studio to save or discard their edits, then try again.",
                 ));
             }
+            // The project can disappear while this session holds its writer
+            // lease. Preserve permission and draft refusals above and only
+            // classify a confirmed missing folder as a disconnect.
+            Err(_) if matches!(root.try_exists(), Ok(false)) => {
+                return Err(upgrade_failure(UpgradeError::missing_project()));
+            }
             Err(e) => {
                 return Err(failure(
                     "upgrade_lock_failed",
                     format!("Could not check for unsaved work in Patina Studio: {e}"),
-                    "project",
-                    "Check the project folder is writable, then try again.",
+                    engine_scene::project::UNSAVED_LOCK,
+                    "Check access and filesystem locking support. If locking is unavailable, copy the complete project and journal to a local volume with locking.",
                 ));
             }
         })

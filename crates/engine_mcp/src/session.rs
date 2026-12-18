@@ -924,13 +924,59 @@ impl Session {
                 "upgrade.generation_changed",
                 "The project's applied upgrades changed after this session opened.",
                 "project",
-                "Check project_upgrade status and reopen this project before using scene tools.",
+                if self.writer.is_none() && !self.is_lent() {
+                    "Run project_upgrade status to reload this read-only session, then retry."
+                } else {
+                    "Preserve any edits and reopen this project before using scene tools."
+                },
             );
             error["expected"] = json!(self.generation);
             error["got"] = json!(read.generation());
             return Err(error);
         }
         Ok(read)
+    }
+
+    /// A status read can refresh a clean reader after a different host
+    /// published an upgrade. Load first. A failed reload must leave the
+    /// selected map, archive, authority and connection intact.
+    pub(crate) fn refresh_reader(
+        &mut self,
+        read: &engine_upgrade::fs::ProjectRead,
+        permissions: crate::Permissions,
+        registry: &ComponentRegistry,
+    ) -> Result<bool, Value> {
+        if self.generation == read.generation()
+            || permissions.write
+            || self.writer.is_some()
+            || self.is_lent()
+        {
+            return Ok(false);
+        }
+        self.check_retained_upgrade()?;
+        if let Some(what) = self.unsaved_summary() {
+            return Err(failure(
+                "unsaved_changes",
+                format!("Reloading would discard {what}."),
+                "project",
+                "Preserve your edits before reopening this project.",
+            ));
+        }
+        engine_scene::project::refuse_newer_project(&self.root).map_err(|e| {
+            crate::project::refresh_failed(Path::new("patina.project.json"), &e.to_string())
+        })?;
+        let mut fresh = Self::open(&self.root, &self.relative, permissions, registry.clone())
+            .map_err(|e| crate::project::refresh_failed(&self.relative, &e.to_string()))?;
+        fresh.set_actor(&self.actor);
+        fresh.set_grant(self.grant);
+        fresh.archive = self.archive.take();
+        fresh.audit = std::mem::take(&mut self.audit);
+        fresh.events = self.events.take();
+        fresh.present = self.present.take();
+        fresh.binding = self.binding.take();
+        fresh.lease = std::mem::take(&mut self.lease);
+        *self = fresh;
+        Ok(true)
     }
     /// What this session holds unsaved, which a project upgrade would leave out of date: the
     /// map's edits and any unsaved material or sprite drafts. `None` when everything is saved.

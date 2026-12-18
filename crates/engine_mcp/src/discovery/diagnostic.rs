@@ -79,7 +79,15 @@ fn offending_field<'a>(schema: &'a Value, args: &'a Value) -> Option<&'a str> {
 }
 
 fn repair(name: &str, code: &str, path: &str, edit: &Value, cold: bool) -> Value {
-    if code == "upgrade.generation_changed" {
+    if matches!(code, "upgrade.lock_failed" | "upgrade_lock_failed") {
+        // Status and history both need a working filesystem lock. Embedded
+        // documentation remains readable while the project is inaccessible.
+        return read("docs_search", json!({"query":"project_upgrade"}));
+    }
+    if matches!(
+        code,
+        "upgrade.generation_changed" | "upgrade.project_missing" | "upgrade.refresh_failed"
+    ) {
         return read("project_upgrade", json!({"operation":"status"}));
     }
     // The recovery workspace has project_upgrade even before it can open a scene.
@@ -93,13 +101,8 @@ fn repair(name: &str, code: &str, path: &str, edit: &Value, cold: bool) -> Value
         return read("project_upgrade", json!({"operation":"dry_run"}));
     }
     if name == "project_upgrade"
-        && matches!(
-            code,
-            "invalid_record"
-                | "upgrade.no_record"
-                | "upgrade.rollback_incomplete"
-                | "upgrade.restore_failed"
-        )
+        && (matches!(code, "invalid_record" | "upgrade.no_record")
+            || crate::upgrade::uncertain_outcome(code))
     {
         return read("project_upgrade", json!({"operation":"history"}));
     }
@@ -231,6 +234,9 @@ pub(crate) fn tool_error(
         if code == "upgrade.stale_plan" {
             return json!("the plan_id of a fresh dry_run on unchanged input files");
         }
+        if code == "upgrade.project_missing" {
+            return json!("the open project folder at its original path");
+        }
         if !shape.is_null() {
             return shape.clone();
         }
@@ -259,6 +265,8 @@ pub(crate) fn tool_error(
             json!({"write":host.writable(),"execute":host.executable()})
         } else if code == "upgrade.stale_plan" {
             short(&args["plan_id"])
+        } else if code == "upgrade.project_missing" {
+            json!("project folder missing")
         } else if code == "invalid_arguments" && field != "arguments" && shape.is_null() {
             json!(field)
         } else if let Some(value) = args.get(field) {
@@ -294,10 +302,7 @@ pub(crate) fn tool_error(
     }
     // Project mutation is independent of audit logging, isolated simulation
     // or diagnostics. A failed reopen can follow a successful publication.
-    if matches!(
-        code.as_str(),
-        "rollback_incomplete" | "upgrade.rollback_incomplete" | "upgrade.restore_failed"
-    ) {
+    if code == "rollback_incomplete" || crate::upgrade::uncertain_outcome(&code) {
         output
             .entry("mutation")
             .or_insert(json!("possibly_partial"));
@@ -308,4 +313,72 @@ pub(crate) fn tool_error(
             .or_insert(json!(code == "reopen_failed"));
     }
     error
+}
+
+#[test]
+fn upgrade_diagnostics_keep_evidence_and_offer_readable_repairs() {
+    use engine_upgrade::{Comparison, fs::UpgradeError};
+
+    // Exercise the smaller set of tools available before a scene can open.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join(engine_scene::project::MANIFEST),
+        br#"{"name":"Mapless"}"#,
+    )
+    .unwrap();
+    let mut host = Host::open(
+        root.path(),
+        None,
+        None,
+        crate::Permissions::default(),
+        engine_scene::ComponentRegistry::new(),
+    )
+    .unwrap();
+    for (code, hint) in [
+        ("upgrade.recovery_required", "Recover the record."),
+        ("upgrade.record_unconfirmed", "Check the record."),
+        ("upgrade.lock_failed", "Use a filesystem with locking."),
+    ] {
+        let path = if code == "upgrade.lock_failed" {
+            "."
+        } else {
+            ".patina-upgrade/1/record.json"
+        };
+        let error = crate::upgrade::upgrade_failure(UpgradeError {
+            code,
+            message: "Project access failed.".into(),
+            path: Some(path.into()),
+            hint: hint.into(),
+            comparison: Some(Box::new(Comparison {
+                expected: "reviewed state".into(),
+                got: "unconfirmed state".into(),
+            })),
+        });
+        let out = tool_error(
+            &host,
+            "project_upgrade",
+            Access::PreviewOrWrite,
+            &json!({"operation":"restore","record":"1"}),
+            error,
+        );
+        assert_eq!(out["code"], code);
+        assert_eq!(out["path"], path);
+        assert_eq!(out["expected"], "reviewed state");
+        assert_eq!(out["got"], "unconfirmed state");
+        assert_eq!(out["hint"], hint);
+        let repair = &out["repair"];
+        let tool = if code == "upgrade.lock_failed" {
+            assert_eq!(out["mutated"], false);
+            assert_eq!(repair["arguments"], json!({"query":"project_upgrade"}));
+            "docs_search"
+        } else {
+            assert_eq!(out["mutation"], "possibly_partial");
+            assert_eq!(out.get("mutated"), Some(&Value::Null));
+            assert_eq!(repair["arguments"], json!({"operation":"history"}));
+            "project_upgrade"
+        };
+        assert_eq!(repair["tool"], tool);
+        host.call(tool, Access::Read, repair["arguments"].clone())
+            .unwrap();
+    }
 }
