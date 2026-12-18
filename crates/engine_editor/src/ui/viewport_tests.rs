@@ -81,7 +81,7 @@ fn map_game_projection_is_one_scene_edit_and_i_only_changes_the_view() {
 fn compact_toolbar_surfaces_refusal_then_applies_explicit_target() {
     let mut studio = StudioState::new_with_sample();
     let mut window = Window::new(
-        |ui, _, studio, state| draw_viewport_toolbar(ui, studio, state, true),
+        |ui, _, studio, state| workspace::view_controls(ui, studio, state, true),
         vec2(1000., 760.),
     );
     window.wait(&mut studio, 2);

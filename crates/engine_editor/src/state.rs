@@ -1294,6 +1294,9 @@ pub struct StudioState {
     /// ([`crate::live_session`]).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) sharing: Option<crate::live_session::Sharing>,
+    /// Only a real present may publish a display to a shared map.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) presented: Option<Box<crate::live_session::interface::Presented>>,
     /// Wakes Studio's window when agent requests arrive; set by the window that runs Studio.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) session_wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -1487,6 +1490,8 @@ impl StudioState {
             known_maps: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             sharing: None,
+            #[cfg(not(target_family = "wasm"))]
+            presented: None,
             #[cfg(not(target_family = "wasm"))]
             session_wake: None,
             #[cfg(not(target_family = "wasm"))]
@@ -3098,7 +3103,7 @@ impl StudioState {
         self.clamp_camera_to_map_bounds(spawn_foot.unwrap_or(fallback_center))
     }
 
-    /// Fits `camera` cleanly to the painted map at a crisp whole-pixel zoom (`>= 100%`),
+    /// Fits the complete map at the largest supported zoom, including 50% for compact windows,
     /// centering on map bounds when the full map fits or on the clamped `PlayerSpawn` game frame when larger.
     pub fn fit_camera_to_map(&mut self, viewport_logical_size: Vec2) {
         let ts = self.doc.tile_size.max(1) as f32;
@@ -3128,10 +3133,7 @@ impl StudioState {
         let usable = viewport_logical_size;
         let mut best_fit_idx: Option<usize> = None;
         for (idx, &scale) in ZOOM_SCALES.iter().enumerate() {
-            if scale >= 1.0
-                && projected_size.x * scale <= usable.x
-                && projected_size.y * scale <= usable.y
-            {
+            if projected_size.x * scale <= usable.x && projected_size.y * scale <= usable.y {
                 best_fit_idx = Some(idx);
             }
         }

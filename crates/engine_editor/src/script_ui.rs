@@ -1,13 +1,9 @@
-//! Native `egui 0.37` + `AccessKit` UI for the **Patina Studio** Script Workspace (`T-21` S1):
-//! - Inspector `+ Add behavior` (`Talking character`, `Toggle a marker`, `Empty script`, existing `.pscript`)
-//! - Dual `Cards | Text` workspace sharing one `.pscript` buffer (`Outline | Problems` + `Help F1`)
-//! - Blocked cold-Play diagnostic banner, inline `QuickFix` card, and `Preview: rev N · edited since` badge
-//! - Offline `F1` manual with search, `do patina.show_dialogue(...)` call mapping, disposable `Run example`, and `Copy to project`.
-
+//! Studio script editing. Cards and Text edit the same held draft. The host
+//! supplies the document tabs, project controls, Play and status bar.
 use egui::accesskit::Role;
 use egui::{
-    Align, Color32, CornerRadius, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Panel, Pos2,
-    Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Panel, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, WidgetInfo, vec2,
 };
 use engine_scene::{ProblemSeverity, SceneEntityId};
 use engine_script::ast::MemberDecl;
@@ -17,12 +13,16 @@ use engine_script::{
 };
 use serde_json::{Value, json};
 
+use crate::project_files::LeftRailMode;
 use crate::script_workspace::{
     BehaviorTemplateKind, ScriptDocument, ScriptLeftTab, ScriptViewMode, WorkspaceSurface,
 };
-use crate::state::{StudioState, UiMode, extract_xy};
+use crate::state::{CommandAction, StudioState, extract_xy};
 use crate::theme::{PatinaPalette, paint_focus_ring, palette_for};
-use crate::ui::StudioUiInteraction;
+use crate::ui::{
+    StudioUiInteraction,
+    icons::{self, Glyph},
+};
 use crate::viewport_gpu::{AtlasUv, atlas_uvs};
 
 pub(crate) fn diagnostic_style(
@@ -36,7 +36,11 @@ pub(crate) fn diagnostic_style(
 }
 
 fn paint_thumb(ui: &Ui, rect: Rect, atlas_tex_id: egui::TextureId, uv: AtlasUv) {
-    let aspect = uv.px_size[0].max(1) as f32 / uv.px_size[1].max(1) as f32;
+    // Every Studio thumbnail comes from the fixed, small pixel atlas.
+    let [Ok(w), Ok(h)] = uv.px_size.map(u16::try_from) else {
+        return;
+    };
+    let aspect = f32::from(w.max(1)) / f32::from(h.max(1));
     let fit_size = if rect.width() / rect.height().max(1.0) > aspect {
         vec2(rect.height() * aspect, rect.height())
     } else {
@@ -52,35 +56,6 @@ fn paint_thumb(ui: &Ui, rect: Rect, atlas_tex_id: egui::TextureId, uv: AtlasUv) 
         ),
         Color32::WHITE,
     );
-}
-
-fn owner_info(studio: &StudioState) -> (String, String, AtlasUv) {
-    if let Some(ent_id) = studio.scripts.owner_entity.or(studio.selected_entity)
-        && let Some(rec) = studio.doc.entity(ent_id)
-        && let Ok(resolved) = rec.resolve_components(&studio.registry, &studio.prefabs)
-    {
-        let name = resolved
-            .get("sample.npc")
-            .and_then(|v| v.get("display_name"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                resolved
-                    .get("engine.name")
-                    .and_then(|v| v.get("value"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("Entity")
-            .to_owned();
-        let prefab = rec.prefab.as_deref().unwrap_or("custom");
-        let uv = match prefab {
-            "npc.ranger" => atlas_uvs::NPC_GUIDE,
-            "npc.villager" | "player.spawn" => atlas_uvs::PLAYER_SOUTH,
-            "prop.cottage" => atlas_uvs::COTTAGE,
-            _ => atlas_uvs::OAK_TREE,
-        };
-        return (name, prefab.to_owned(), uv);
-    }
-    ("Rowan".to_owned(), "Guide".to_owned(), atlas_uvs::NPC_GUIDE)
 }
 
 fn script_val_display(v: &ScriptValue) -> String {
@@ -303,394 +278,6 @@ pub fn draw_inspector_behavior_section(
     ui.add_space(8.0);
 }
 
-/// Renders the Document Header Bar when `studio.scripts.surface == WorkspaceSurface::Script`.
-pub fn draw_script_document_header(
-    root_ui: &mut Ui,
-    ctx: &egui::Context,
-    studio: &mut StudioState,
-    ui_state: &mut StudioUiInteraction,
-    compact_width: bool,
-) {
-    let p = palette_for(studio.theme);
-    let header_frame = Frame::NONE
-        .fill(p.bg_panel)
-        .inner_margin(Margin::symmetric(14, 8))
-        .stroke(Stroke::new(1.0, p.border_subtle));
-
-    let active_path = studio
-        .scripts
-        .active_script
-        .clone()
-        .unwrap_or_else(|| "behaviors/guide.pscript".to_owned());
-    let file_title = active_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&active_path)
-        .to_owned();
-    let is_draft_dirty =
-        studio.scripts.active_doc().is_some_and(|d| d.is_dirty()) || studio.undo.is_dirty();
-    let cur_draft_rev = studio.scripts.active_doc().map_or(1, |d| d.draft_rev);
-    let script_err_count: usize = studio
-        .scripts
-        .drafts
-        .documents
-        .values()
-        .map(|d| d.error_count())
-        .sum();
-    let scene_err_count = studio
-        .problems
-        .iter()
-        .filter(|pr| pr.severity == ProblemSeverity::Error)
-        .count();
-    let script_warnings = studio
-        .scripts
-        .drafts
-        .documents
-        .values()
-        .flat_map(|doc| &doc.compile.diagnostics)
-        .filter(|d| d.severity == DiagnosticSeverity::Warning)
-        .count();
-    let warn_count = script_warnings
-        + studio
-            .problems
-            .iter()
-            .filter(|pr| pr.severity == ProblemSeverity::Warning)
-            .count();
-    let total_err = script_err_count + scene_err_count;
-    let (owner_name, _, _) = owner_info(studio);
-
-    Panel::top("patina_doc_header")
-        .exact_size(if compact_width { 64.0 } else { 56.0 })
-        .frame(header_frame)
-        .show(root_ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                // `<- Map` back button (`docs/studio-design/script-editor-dark.png`)
-                let back_btn = egui::Button::new(
-                    RichText::new("<- Map")
-                        .strong()
-                        .size(13.0)
-                        .color(p.text_primary),
-                )
-                .fill(p.bg_raised)
-                .stroke(Stroke::new(1.0, p.border_default))
-                .min_size(vec2(72.0, 34.0));
-                let back_resp = ui.add(back_btn);
-                back_resp.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Return to Map workspace")
-                });
-                paint_focus_ring(ui, &back_resp, studio.theme);
-                if back_resp
-                    .on_hover_text("Return to the Map viewport (preserves script draft & undo)")
-                    .clicked()
-                {
-                    studio.activate_open_tab(0);
-                    studio.scripts.surface = WorkspaceSurface::Map;
-                }
-
-                ui.add_space(6.0);
-
-                // Rounded copper `.pscript` document icon badge
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                ui.painter().rect_filled(
-                    icon_rect,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(p.copper.r(), p.copper.g(), p.copper.b(), 36),
-                );
-                ui.painter().rect_stroke(
-                    icon_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0, p.copper),
-                    StrokeKind::Inside,
-                );
-                ui.painter().text(
-                    icon_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "{ }",
-                    FontId::monospace(13.5),
-                    p.copper,
-                );
-
-                ui.add_space(4.0);
-
-                // Right-aligned controls first so center/left never clip!
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // Primary Play (F5) / Stop (Esc) button
-                    let is_playing = studio.pie.is_some();
-                    let (btn_fill, btn_stroke, label_txt, a11y_lbl) = if is_playing {
-                        (
-                            p.bg_raised,
-                            Stroke::new(1.5, p.warning),
-                            "Stop  Esc",
-                            "Stop Play Preview (Escape)",
-                        )
-                    } else {
-                        (
-                            p.copper,
-                            Stroke::new(1.0, p.copper),
-                            "Play  F5",
-                            "Play Scene & Script Preview (F5)",
-                        )
-                    };
-                    let play_btn =
-                        egui::Button::new(RichText::new(label_txt).strong().size(14.0).color(
-                            if is_playing {
-                                p.text_primary
-                            } else {
-                                Color32::from_rgb(20, 14, 10)
-                            },
-                        ))
-                        .fill(btn_fill)
-                        .stroke(btn_stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(vec2(if compact_width { 96.0 } else { 108.0 }, 36.0));
-                    let play_resp = ui.add(play_btn);
-                    play_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, a11y_lbl));
-                    paint_focus_ring(ui, &play_resp, studio.theme);
-                    if play_resp.clicked() {
-                        if is_playing {
-                            studio.stop_play();
-                        } else {
-                            ui_state.focused_before_play = ctx.memory(|m| m.focused());
-                            let _ = studio.start_play();
-                        }
-                    }
-
-                    ui.add_space(6.0);
-
-                    // Running revision pill when preview is active (`Preview: rev N · edited since`)
-                    if let Some(ref pie) = studio.pie {
-                        let running_rev = pie
-                            .running_script_revs
-                            .get(&active_path)
-                            .copied()
-                            .unwrap_or(cur_draft_rev);
-                        let rev_text = if running_rev != cur_draft_rev {
-                            format!("Preview: rev {running_rev} · edited since")
-                        } else {
-                            format!("Preview: rev {running_rev}")
-                        };
-                        Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(
-                                p.copper.r(),
-                                p.copper.g(),
-                                p.copper.b(),
-                                32,
-                            ))
-                            .corner_radius(CornerRadius::same(7))
-                            .stroke(Stroke::new(1.0, p.copper))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(rev_text).size(12.5).strong().color(p.copper),
-                                );
-                            });
-                        ui.add_space(6.0);
-                    }
-
-                    // Problems pill (`Problems  1  2` or quiet `Problems  0`)
-                    let (prob_col, prob_label) = if total_err > 0 {
-                        (
-                            p.error,
-                            if warn_count > 0 {
-                                format!("Problems  {total_err} · {warn_count}")
-                            } else {
-                                format!("Problems  {total_err}")
-                            },
-                        )
-                    } else if warn_count > 0 {
-                        (p.warning, format!("Problems  {warn_count}"))
-                    } else {
-                        (p.text_secondary, "Problems  0".to_owned())
-                    };
-                    let prob_btn = egui::Button::new(
-                        RichText::new(&prob_label)
-                            .strong()
-                            .size(13.0)
-                            .color(prob_col),
-                    )
-                    .fill(p.bg_raised)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if total_err + warn_count > 0 {
-                            prob_col
-                        } else {
-                            p.border_default
-                        },
-                    ))
-                    .min_size(vec2(106.0, 34.0));
-                    let prob_resp = ui.add(prob_btn);
-                    prob_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, &prob_label));
-                    paint_focus_ring(ui, &prob_resp, studio.theme);
-                    if prob_resp.clicked() {
-                        studio.scripts.left_tab = ScriptLeftTab::Problems;
-                    }
-
-                    if !compact_width {
-                        ui.add_space(6.0);
-                        Frame::NONE
-                            .fill(p.bg_sunken)
-                            .corner_radius(CornerRadius::same(7))
-                            .stroke(Stroke::new(1.0, p.border_default))
-                            .inner_margin(Margin::same(3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    for (mode, title) in
-                                        [(UiMode::Advanced, "Advanced"), (UiMode::Simple, "Simple")]
-                                    {
-                                        let active = studio.ui_mode == mode;
-                                        let btn = egui::Button::new(
-                                            RichText::new(title).size(12.5).color(if active {
-                                                p.text_primary
-                                            } else {
-                                                p.text_secondary
-                                            }),
-                                        )
-                                        .fill(if active {
-                                            p.bg_raised
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(5));
-                                        if ui.add(btn).clicked() {
-                                            studio.ui_mode = mode;
-                                        }
-                                    }
-                                });
-                            });
-                    }
-
-                    ui.add_space(10.0);
-
-                    // `[ Cards | Text ]` dual-view toggle!
-                    Frame::NONE
-                        .fill(p.bg_sunken)
-                        .corner_radius(CornerRadius::same(7))
-                        .stroke(Stroke::new(1.0, p.border_default))
-                        .inner_margin(Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                // Inside right-to-left container, emit Text then Cards so screen order is [Cards | Text]!
-                                for (vmode, label, a11y) in [
-                                    (
-                                        ScriptViewMode::Text,
-                                        "</> Text",
-                                        "Text code view for .pscript",
-                                    ),
-                                    (
-                                        ScriptViewMode::Cards,
-                                        "Cards",
-                                        "Visual event cards view for .pscript",
-                                    ),
-                                ] {
-                                    let selected = studio.scripts.view_mode == vmode;
-                                    let btn = egui::Button::new(
-                                        RichText::new(label).strong().size(13.0).color(
-                                            if selected {
-                                                p.accent_text
-                                            } else {
-                                                p.text_secondary
-                                            },
-                                        ),
-                                    )
-                                    .fill(if selected {
-                                        p.bg_selected
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(if selected {
-                                        Stroke::new(1.0, p.accent)
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .corner_radius(CornerRadius::same(5))
-                                    .min_size(vec2(72.0, 28.0));
-                                    let r = ui.add(btn);
-                                    r.widget_info(|| {
-                                        WidgetInfo::selected(Role::Tab, true, selected, a11y)
-                                    });
-                                    paint_focus_ring(ui, &r, studio.theme);
-                                    if r.clicked() {
-                                        studio.scripts.view_mode = vmode;
-                                    }
-                                }
-                            });
-                        });
-
-                    // Left-aligned title + `• Draft` chip + attached breadcrumb
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&file_title)
-                                        .strong()
-                                        .size(if compact_width { 15.5 } else { 18.0 })
-                                        .color(p.text_primary),
-                                );
-                                if is_draft_dirty {
-                                    Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(
-                                            p.copper.r(),
-                                            p.copper.g(),
-                                            p.copper.b(),
-                                            38,
-                                        ))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("• Draft")
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(p.copper),
-                                            );
-                                        });
-                                }
-                            });
-                            if !compact_width {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} / attached to {} in {}",
-                                        active_path, owner_name, studio.doc.name
-                                    ))
-                                    .size(11.5)
-                                    .color(p.text_tertiary),
-                                );
-                            }
-                        });
-                    });
-                });
-            });
-        });
-}
-
-/// Draws the secondary toolbar, left `Outline | Problems` (or `Files`) sidebar, right `Help (F1)` manual,
-/// and central `Cards | Text` editor when `studio.scripts.surface == WorkspaceSurface::Script`.
-pub fn draw_script_workspace(
-    root_ui: &mut Ui,
-    ctx: &egui::Context,
-    studio: &mut StudioState,
-    ui_state: &StudioUiInteraction,
-    atlas_tex_id: egui::TextureId,
-    compact_width: bool,
-) {
-    // Handle Script Workspace keyboard shortcuts (`F8` next problem, `Ctrl+F` find, `Enter` on focused quickfix).
-    handle_script_shortcuts(ctx, studio);
-
-    draw_script_secondary_toolbar(root_ui, studio, compact_width);
-
-    let help_visible = studio.scripts.help_visible(compact_width);
-    if !studio.focus_map_view && !(compact_width && help_visible) {
-        draw_script_left_sidebar(root_ui, ctx, studio, ui_state, atlas_tex_id, compact_width);
-    }
-    if help_visible && !studio.focus_map_view {
-        draw_offline_help_panel(root_ui, studio, atlas_tex_id, compact_width);
-    }
-
-    draw_script_central_canvas(root_ui, ctx, studio);
-}
-
 fn help_return_focus_id() -> Id {
     Id::unique("patina_script_help_return_focus")
 }
@@ -837,9 +424,12 @@ fn close_help(ctx: &egui::Context, studio: &mut StudioState) {
 }
 
 pub(crate) fn toggle_help(ctx: &egui::Context, studio: &mut StudioState, compact_width: bool) {
-    if studio.scripts.help_visible(compact_width) {
+    if !studio.focus_map_view && studio.scripts.help_visible(compact_width) {
         close_help(ctx, studio);
     } else {
+        if studio.focus_map_view {
+            studio.execute_command_action(CommandAction::ToggleFocusView);
+        }
         studio.scripts.set_help_open(true);
     }
 }
@@ -856,7 +446,7 @@ fn handle_script_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
         )
     });
     if ctrl_f {
-        studio.scripts.find_open = !studio.scripts.find_open;
+        toggle_find(ctx, studio);
     }
     if f8
         && let Some(doc) = studio.scripts.active_doc()
@@ -865,7 +455,9 @@ fn handle_script_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
         let next = studio
             .scripts
             .selected_diagnostic
-            .map_or(0, |idx| (idx + 1) % doc.compile.diagnostics.len());
+            .and_then(|idx| idx.checked_add(1))
+            .filter(|&i| i < doc.compile.diagnostics.len())
+            .unwrap_or(0);
         let sp = doc.compile.diagnostics[next].span;
         studio.scripts.selected_diagnostic = Some(next);
         studio.scripts.selected_span = Some(sp);
@@ -878,1136 +470,1038 @@ fn handle_script_shortcuts(ctx: &egui::Context, studio: &mut StudioState) {
     }
 }
 
-fn draw_script_secondary_toolbar(root_ui: &mut Ui, studio: &mut StudioState, compact_width: bool) {
+/// One script strip over a resizable outline, the shared editor and the
+/// offline manual. On small screens the manual takes the outline's place.
+pub fn draw_script_workspace(
+    root_ui: &mut Ui,
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    atlas_tex_id: egui::TextureId,
+    compact_width: bool,
+) {
+    handle_script_shortcuts(ctx, studio);
+    let single_rail = compact_width || root_ui.available_width() < 1050.;
+    if single_rail && (studio.files.request_tree_focus || studio.files.request_filter_focus) {
+        studio.scripts.set_help_open(false);
+    }
+    draw_script_strip(root_ui, studio, compact_width, single_rail);
+    let help = studio.scripts.help_visible(compact_width) && !studio.focus_map_view;
+    if !(studio.focus_map_view || single_rail && help) {
+        ui_state
+            .visible_panels
+            .push(if studio.files.rail_mode == LeftRailMode::Files {
+                "files"
+            } else {
+                match studio.scripts.left_tab {
+                    ScriptLeftTab::Outline => "script_outline",
+                    ScriptLeftTab::Problems => "script_problems",
+                }
+            });
+        draw_outline_rail(root_ui, ctx, studio, ui_state, atlas_tex_id, single_rail);
+    }
+    if help {
+        ui_state.visible_panels.push("script_help");
+        draw_offline_help_panel(root_ui, studio, atlas_tex_id, single_rail);
+    }
+    draw_editor(root_ui, studio, ui_state, single_rail);
+}
+
+fn toggle_find(ctx: &egui::Context, studio: &mut StudioState) {
+    studio.scripts.find_open = !studio.scripts.find_open;
+    if studio.scripts.find_open {
+        ctx.memory_mut(|m| m.request_focus(Id::unique("script_find_query")));
+    }
+}
+
+fn show_side(ctx: &egui::Context, studio: &mut StudioState, tab: ScriptLeftTab, compact: bool) {
+    if studio.focus_map_view {
+        studio.execute_command_action(CommandAction::ToggleFocusView);
+    }
+    if compact && studio.scripts.help_open {
+        close_help(ctx, studio);
+    }
+    studio.files.rail_mode = LeftRailMode::MapTools;
+    studio.scripts.left_tab = tab;
+}
+
+fn return_to_map(studio: &mut StudioState) {
+    let current = studio.current_map_path();
+    if let Some(i) = studio
+        .files
+        .open_tabs
+        .iter()
+        .position(|tab| tab.canonical_path() == current)
+    {
+        studio.activate_open_tab(i);
+    } else {
+        studio.scripts.surface = WorkspaceSurface::Map;
+    }
+}
+
+fn symbol(ui: &mut Ui, glyph: Glyph, color: Color32) {
+    let (bounds, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+    icons::draw(ui.painter(), bounds, glyph, color);
+}
+
+/// One focusable target includes both the mark and its optional caption.
+fn control(
+    ui: &mut Ui,
+    studio: &StudioState,
+    glyph: Glyph,
+    label: &str,
+    name: &str,
+    role: Role,
+    active: bool,
+) -> bool {
+    let palette = palette_for(studio.theme);
+    let ink = if active {
+        palette.accent_text
+    } else {
+        palette.text_secondary
+    };
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(13.), ink);
+    let width = if label.is_empty() {
+        28.
+    } else {
+        text.size().x.ceil() + 38.
+    };
+    let (bounds, response) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(role, ui.is_enabled(), active, name));
+    if response.hovered() || active {
+        ui.painter().rect_filled(
+            bounds,
+            5.,
+            if active {
+                palette.bg_selected
+            } else {
+                palette.bg_hover
+            },
+        );
+    }
+    let x = if label.is_empty() {
+        bounds.center().x
+    } else {
+        bounds.left() + 16.
+    };
+    icons::draw(
+        ui.painter(),
+        Rect::from_center_size(Pos2::new(x, bounds.center().y), vec2(16., 16.)),
+        glyph,
+        ink,
+    );
+    if !label.is_empty() {
+        ui.painter().galley(
+            Pos2::new(x + 13., bounds.center().y - text.size().y / 2.),
+            text,
+            ink,
+        );
+    }
+    paint_focus_ring(ui, &response, studio.theme);
+    response.on_hover_text(name).clicked()
+}
+
+fn draw_script_strip(root_ui: &mut Ui, studio: &mut StudioState, compact: bool, single_rail: bool) {
     let p = palette_for(studio.theme);
-    let bar_frame = Frame::NONE
-        .fill(p.bg_panel)
-        .inner_margin(Margin::symmetric(12, 5))
-        .stroke(Stroke::new(1.0, p.border_subtle));
-
-    let (undo_len, redo_len, err_cnt, cur_rev) =
-        studio.scripts.active_doc().map_or((0, 0, 0, 1), |d| {
-            (d.undo_len(), d.redo_len(), d.error_count(), d.draft_rev)
-        });
-    let total_probs = studio
-        .scripts
-        .active_doc()
-        .map_or(0, |d| d.compile.diagnostics.len())
-        + studio.problems.len();
-    let active_path = studio.scripts.active_script.clone().unwrap_or_default();
-
-    Panel::top("patina_script_subtoolbar")
-        .exact_size(38.0)
-        .frame(bar_frame)
+    Panel::top("patina_script_strip")
+        .exact_size(40.)
+        .frame(
+            Frame::NONE
+                .fill(p.bg_panel)
+                .inner_margin(Margin::symmetric(10, 5)),
+        )
         .show(root_ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
             ui.horizontal_centered(|ui| {
-                // Left sidebar tabs (`Outline` | `Problems N`)
-                for (ltab, title) in [
-                    (ScriptLeftTab::Outline, "Outline".to_owned()),
-                    (ScriptLeftTab::Problems, format!("Problems  {total_probs}")),
-                ] {
-                    let active = studio.files.rail_mode
-                        == crate::project_files::LeftRailMode::MapTools
-                        && studio.scripts.left_tab == ltab;
-                    let btn = egui::Button::new(RichText::new(&title).strong().size(12.5).color(
-                        if active {
-                            p.accent_text
-                        } else {
-                            p.text_secondary
-                        },
-                    ))
-                    .fill(if active {
-                        p.bg_selected
-                    } else {
-                        Color32::TRANSPARENT
-                    })
-                    .stroke(if active {
-                        Stroke::new(1.0, p.accent)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(6));
-                    let r = ui.add(btn);
-                    r.widget_info(|| WidgetInfo::selected(Role::Tab, true, active, &title));
-                    paint_focus_ring(ui, &r, studio.theme);
-                    if r.clicked() {
-                        studio.files.rail_mode = crate::project_files::LeftRailMode::MapTools;
-                        studio.scripts.left_tab = ltab;
+                let small = ui.available_width() < 900.;
+                let tiny = ui.available_width() < 660.;
+                let icon_only = ui.available_width() < 500.;
+                let sidebar =
+                    !(studio.focus_map_view || single_rail && studio.scripts.help_visible(compact));
+                if control(
+                    ui,
+                    studio,
+                    Glyph::Scene,
+                    if tiny { "" } else { "Map" },
+                    "Return to Map workspace",
+                    Role::Button,
+                    false,
+                ) {
+                    return_to_map(studio);
+                }
+                if control(
+                    ui,
+                    studio,
+                    Glyph::Files,
+                    if small { "" } else { "Files" },
+                    "Project Files (Ctrl+Shift+E)",
+                    Role::Tab,
+                    sidebar && studio.files.rail_mode == LeftRailMode::Files,
+                ) {
+                    if single_rail {
+                        studio.scripts.set_help_open(false);
                     }
+                    studio.execute_command_action(CommandAction::ToggleProjectFiles);
                 }
-
-                ui.separator();
-
-                // Script buffer Undo / Redo + Find
-                let u_resp = ui.add_enabled(
-                    undo_len > 0,
-                    egui::Button::new(RichText::new("Undo").size(12.5)),
-                );
-                u_resp.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, undo_len > 0, "Undo script edit (Ctrl+Z)")
-                });
-                paint_focus_ring(ui, &u_resp, studio.theme);
-                if u_resp.on_hover_text("Undo script edit (Ctrl+Z)").clicked() {
-                    let _ = studio.undo_script();
-                }
-
-                let r_resp = ui.add_enabled(
-                    redo_len > 0,
-                    egui::Button::new(RichText::new("Redo").size(12.5)),
-                );
-                r_resp.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, redo_len > 0, "Redo script edit (Ctrl+Y)")
-                });
-                paint_focus_ring(ui, &r_resp, studio.theme);
-                if r_resp.on_hover_text("Redo script edit (Ctrl+Y)").clicked() {
-                    let _ = studio.redo_script();
-                }
-
-                let f_resp = ui.selectable_label(studio.scripts.find_open, "Find");
-                paint_focus_ring(ui, &f_resp, studio.theme);
-                if f_resp
-                    .on_hover_text("Find & Replace in script (Ctrl+F)")
-                    .clicked()
-                {
-                    studio.scripts.find_open = !studio.scripts.find_open;
-                }
-
-                ui.add_space(6.0);
-
-                // Status chips (`Draft has 1 error` / `Ready`, `No preview running` / `Preview keeps rev N...`)
-                if err_cnt > 0 {
-                    Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(150, 36, 36, 55))
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0, p.error))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "! Draft has {err_cnt} {}",
-                                    if err_cnt == 1 { "error" } else { "errors" }
-                                ))
-                                .size(12.0)
-                                .strong()
-                                .color(p.error),
-                            );
-                        });
+                let problems = studio
+                    .scripts
+                    .active_doc()
+                    .map_or(0, |doc| doc.compile.diagnostics.len())
+                    + studio.problems.len();
+                let problems = if problems == 0 {
+                    "Problems".to_owned()
                 } else {
-                    Frame::NONE
-                        .fill(p.bg_selected)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("• Ready (rev {cur_rev})"))
-                                    .size(12.0)
-                                    .color(p.accent_text),
-                            );
-                        });
+                    format!("Problems {problems}")
+                };
+                for (tab, glyph, caption) in [
+                    (ScriptLeftTab::Outline, Glyph::Layers, "Outline"),
+                    (ScriptLeftTab::Problems, Glyph::Warning, problems.as_str()),
+                ] {
+                    let active = studio.files.rail_mode == LeftRailMode::MapTools
+                        && studio.scripts.left_tab == tab
+                        && sidebar;
+                    if control(
+                        ui,
+                        studio,
+                        glyph,
+                        if tiny { "" } else { caption },
+                        caption,
+                        Role::Tab,
+                        active,
+                    ) {
+                        show_side(ui.ctx(), studio, tab, single_rail);
+                    }
                 }
-
-                if !compact_width {
-                    let preview_note = if let Some(ref pie) = studio.pie {
-                        let rrev = pie
-                            .running_script_revs
-                            .get(&active_path)
-                            .copied()
-                            .unwrap_or(cur_rev);
-                        if err_cnt > 0 {
-                            format!("Preview keeps rev {rrev} until the draft builds")
-                        } else {
-                            format!("Preview running rev {rrev}")
-                        }
-                    } else {
-                        "No preview running".to_owned()
-                    };
-                    Frame::NONE
-                        .fill(p.bg_raised)
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(preview_note)
-                                    .size(12.0)
-                                    .color(p.text_secondary),
-                            );
-                        });
+                ui.separator();
+                for (mode, glyph, label, accessible) in [
+                    (
+                        ScriptViewMode::Cards,
+                        Glyph::Grid,
+                        "Cards",
+                        "Visual event cards view for .pscript",
+                    ),
+                    (
+                        ScriptViewMode::Text,
+                        Glyph::Console,
+                        "Text",
+                        "Text code view for .pscript",
+                    ),
+                ] {
+                    if control(
+                        ui,
+                        studio,
+                        glyph,
+                        if icon_only { "" } else { label },
+                        accessible,
+                        Role::Tab,
+                        studio.scripts.view_mode == mode,
+                    ) {
+                        studio.scripts.view_mode = mode;
+                    }
                 }
-
-                // Right-aligned Font Size (`- 15 px +`) and `Help F1` button!
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let help_btn =
-                        egui::Button::new(RichText::new("Help  F1").strong().size(12.5).color(
-                            if studio.scripts.help_visible(compact_width) {
-                                p.accent_text
-                            } else {
-                                p.text_primary
-                            },
-                        ))
-                        .fill(if studio.scripts.help_visible(compact_width) {
-                            p.bg_selected
-                        } else {
-                            p.bg_raised
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if studio.scripts.help_visible(compact_width) {
-                                p.accent
-                            } else {
-                                p.border_default
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6));
-                    let h_resp = ui.add(help_btn);
-                    h_resp.widget_info(|| {
-                        WidgetInfo::selected(
-                            Role::Button,
-                            true,
-                            studio.scripts.help_visible(compact_width),
-                            "Toggle offline Patina Script Help manual (F1)",
-                        )
-                    });
-                    paint_focus_ring(ui, &h_resp, studio.theme);
-                    if h_resp.clicked() {
-                        toggle_help(ui.ctx(), studio, compact_width);
+                    if control(
+                        ui,
+                        studio,
+                        Glyph::Help,
+                        if tiny { "" } else { "Help  F1" },
+                        "Toggle offline Patina Script Help manual (F1)",
+                        Role::Button,
+                        studio.scripts.help_visible(compact) && !studio.focus_map_view,
+                    ) {
+                        toggle_help(ui.ctx(), studio, compact);
                     }
-
-                    ui.add_space(6.0);
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Increase script font size")
-                        .clicked()
-                    {
-                        studio.scripts.font_size_px =
-                            (studio.scripts.font_size_px + 1.0).clamp(12.0, 22.0);
+                    ui.separator();
+                    let size = studio.scripts.font_size_px;
+                    if control(
+                        ui,
+                        studio,
+                        Glyph::ZoomIn,
+                        "",
+                        "Increase script font size",
+                        Role::Button,
+                        false,
+                    ) {
+                        studio.scripts.font_size_px = (size + 1.).min(22.);
                     }
-                    ui.label(
-                        RichText::new(format!("{:.0} px", studio.scripts.font_size_px))
-                            .size(12.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    if ui
-                        .small_button("−")
-                        .on_hover_text("Decrease script font size")
-                        .clicked()
-                    {
-                        studio.scripts.font_size_px =
-                            (studio.scripts.font_size_px - 1.0).clamp(12.0, 22.0);
+                    if !tiny {
+                        ui.label(
+                            RichText::new(format!("{size:.0} px"))
+                                .size(12.)
+                                .color(p.text_secondary),
+                        );
+                    }
+                    if control(
+                        ui,
+                        studio,
+                        Glyph::ZoomOut,
+                        "",
+                        "Decrease script font size",
+                        Role::Button,
+                        false,
+                    ) {
+                        studio.scripts.font_size_px = (size - 1.).max(12.);
+                    }
+                    if control(
+                        ui,
+                        studio,
+                        Glyph::Search,
+                        if small { "" } else { "Find" },
+                        "Find and replace in script (Ctrl+F)",
+                        Role::Button,
+                        studio.scripts.find_open,
+                    ) {
+                        toggle_find(ui.ctx(), studio);
+                    }
+                    if ui.available_width() > 78. {
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(8.);
+                            draft_status(ui, studio);
+                        });
                     }
                 });
             });
         });
 }
 
-fn draw_script_left_sidebar(
+fn draft_status(ui: &mut Ui, studio: &StudioState) {
+    let Some(doc) = studio.scripts.active_doc() else {
+        return;
+    };
+    let p = palette_for(studio.theme);
+    let dirty = doc.is_dirty();
+    let mut state = format!(
+        "{} r{}",
+        if dirty { "Draft" } else { "Saved" },
+        doc.draft_rev
+    );
+    if let Some(live) = &studio.pie {
+        match live.running_script_revs.get(&doc.asset_path) {
+            Some(&rev) if rev == doc.draft_rev => state.push_str("  ·  In Play"),
+            Some(rev) => state.push_str(&format!("  ·  Play uses r{rev}")),
+            None => state.push_str("  ·  Outside preview"),
+        }
+    }
+    let name = doc.asset_path.rsplit('/').next().unwrap_or(&doc.asset_path);
+    let caption = if studio.pie.is_some()
+        || studio.focus_map_view
+        || studio.files.open_tabs.len() <= 1
+        || studio
+            .files
+            .open_tabs
+            .get(studio.files.active_tab)
+            .is_none_or(|tab| tab.canonical_path() != doc.asset_path)
+    {
+        format!("{name}  ·  {state}")
+    } else {
+        state.clone()
+    };
+    let ink = if doc.error_count() > 0 {
+        p.error
+    } else if dirty {
+        p.copper_text
+    } else {
+        p.text_tertiary
+    };
+    ui.add(egui::Label::new(RichText::new(caption).size(12.).color(ink)).truncate())
+        .on_hover_text(format!("{}\n{state}", doc.asset_path));
+}
+
+fn draw_outline_rail(
     root_ui: &mut Ui,
     ctx: &egui::Context,
     studio: &mut StudioState,
     ui_state: &StudioUiInteraction,
-    atlas_tex_id: egui::TextureId,
-    compact_width: bool,
+    atlas: egui::TextureId,
+    compact: bool,
 ) {
     let p = palette_for(studio.theme);
-    let side_frame = Frame::NONE
-        .fill(p.bg_panel)
-        .inner_margin(Margin::symmetric(10, 10))
-        .stroke(Stroke::new(1.0, p.border_subtle));
-
-    Panel::left("patina_script_left_sidebar")
-        .default_size(if compact_width { 225.0 } else { 268.0 })
-        .min_size(195.0)
-        .max_size(360.0)
-        .frame(side_frame)
+    let files = studio.files.rail_mode == LeftRailMode::Files;
+    let width: f32 = if files {
+        290.
+    } else if compact {
+        214.
+    } else {
+        248.
+    };
+    let max = (root_ui.available_width() * 0.34).clamp(192., 360.);
+    Panel::left("patina_script_outline")
+        .resizable(true)
+        .default_size(width.min(max))
+        .min_size(192.)
+        .max_size(max)
+        .frame(
+            Frame::NONE
+                .fill(p.bg_panel)
+                .inner_margin(Margin::symmetric(12, 12)),
+        )
         .show(root_ui, |ui| {
-            if studio.files.rail_mode == crate::project_files::LeftRailMode::Files {
+            if files {
                 crate::files_ui::draw_files_panel_contents(ui, ctx, studio, ui_state);
-            } else {
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| match studio.scripts.left_tab {
-                        ScriptLeftTab::Outline => draw_script_outline_tab(ui, studio, atlas_tex_id),
-                        ScriptLeftTab::Problems => draw_script_problems_tab(ui, studio),
-                    });
+                return;
             }
+            ui.spacing_mut().item_spacing.y = 4.;
+            ScrollArea::vertical()
+                .id_salt((
+                    "script_rail",
+                    studio.scripts.left_tab == ScriptLeftTab::Problems,
+                ))
+                .auto_shrink([false, false])
+                .show(ui, |ui| match studio.scripts.left_tab {
+                    ScriptLeftTab::Outline => draw_script_outline_tab(ui, studio, atlas),
+                    ScriptLeftTab::Problems => draw_script_problems_tab(ui, studio),
+                });
         });
 }
 
-fn draw_script_outline_tab(ui: &mut Ui, studio: &mut StudioState, atlas_tex_id: egui::TextureId) {
+fn section(ui: &mut Ui, p: &PatinaPalette, title: &str) {
+    ui.add_space(10.);
+    ui.label(
+        RichText::new(title)
+            .strong()
+            .size(12.)
+            .color(p.text_tertiary),
+    );
+}
+
+fn draw_script_owner(ui: &mut Ui, studio: &mut StudioState, atlas: egui::TextureId) {
     let p = palette_for(studio.theme);
-    let (owner_name, owner_kind, owner_uv) = owner_info(studio);
-
-    // Owner card (`Rowan · Guide · Meadowbrook` + `[Show]`)
-    Frame::NONE
-        .fill(p.bg_raised)
-        .corner_radius(CornerRadius::same(8))
-        .stroke(Stroke::new(1.0, p.border_default))
-        .inner_margin(Margin::symmetric(8, 8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (port_rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-                ui.painter().rect_filled(
-                    port_rect,
-                    CornerRadius::same(6),
-                    Color32::from_rgb(169, 216, 108),
-                );
-                paint_thumb(ui, port_rect.shrink(2.0), atlas_tex_id, owner_uv);
-
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(
-                        RichText::new(&owner_name)
-                            .strong()
-                            .size(14.0)
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(format!("{owner_kind} · {}", studio.doc.name))
-                            .size(11.5)
-                            .color(p.text_secondary),
-                    );
-                    let show_btn =
-                        ui.small_button(RichText::new("Show on Map").color(p.accent_text));
-                    if show_btn
-                        .on_hover_text("Show and frame this character on the Map")
-                        .clicked()
-                    {
-                        if let Some(eid) = studio.scripts.owner_entity.or(studio.selected_entity) {
-                            studio.selected_entity = Some(eid);
-                            if let Some(rec) = studio.doc.entity(eid)
-                                && let Ok(res) =
-                                    rec.resolve_components(&studio.registry, &studio.prefabs)
-                            {
-                                studio.focus_camera(extract_xy(&res));
-                            }
-                        }
-                        studio.scripts.surface = WorkspaceSurface::Map;
-                    }
-                });
-            });
-        });
-
-    ui.add_space(10.0);
-
-    let (params_list, states_list, events_list, procs_list) = if let Some(doc) =
-        studio.scripts.active_doc()
-    {
-        let mut params = Vec::new();
-        let mut states = Vec::new();
-        let mut events = Vec::new();
-        let mut procs = Vec::new();
-        if let Some(ref ast) = doc.compile.ast {
-            for m in &ast.object.members {
-                match m {
-                    MemberDecl::Param(f) => {
-                        params.push((f.name.clone(), f.ty.display_name(), f.span))
-                    }
-                    MemberDecl::State(f) => {
-                        states.push((f.name.clone(), f.ty.display_name(), f.span))
-                    }
-                    MemberDecl::Handler(h) => {
-                        let pnames: Vec<&str> = h.params.iter().map(|(n, _)| n.as_str()).collect();
-                        events.push((format!("on {}({})", h.trigger, pnames.join(", ")), h.span));
-                    }
-                    MemberDecl::Proc(pr) => {
-                        let pnames: Vec<&str> =
-                            pr.params.iter().map(|tp| tp.name.as_str()).collect();
-                        let has_err = doc.compile.diagnostics.iter().any(|d| {
-                            d.severity == DiagnosticSeverity::Error
-                                && d.span.line >= pr.span.line
-                                && d.span.line <= pr.span.end_line
-                        });
-                        procs.push((
-                            format!("{}({})", pr.name, pnames.join(", ")),
-                            pr.span,
-                            has_err,
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        (params, states, events, procs)
-    } else {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    let Some(id) = studio.scripts.owner_entity.or(studio.selected_entity) else {
+        return;
     };
-
-    if !params_list.is_empty() {
-        ui.label(
-            RichText::new("PARAMETERS · set per character")
-                .size(11.0)
-                .strong()
-                .color(p.text_tertiary),
-        );
-        for (name, ty, sp) in params_list {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(studio.scripts.selected_span == Some(sp), &name)
-                    .clicked()
-                {
-                    studio.scripts.selected_span = Some(sp);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(ty).size(11.5).color(p.text_tertiary));
-                });
-            });
+    let Some(rec) = studio.doc.entity(id) else {
+        return;
+    };
+    let Ok(components) = rec.resolve_components(&studio.registry, &studio.prefabs) else {
+        return;
+    };
+    let name = components
+        .get("sample.npc")
+        .and_then(|v| v["display_name"].as_str())
+        .or_else(|| {
+            components
+                .get("engine.name")
+                .and_then(|v| v["value"].as_str())
+        })
+        .unwrap_or("Entity");
+    // Files can open a freestanding script with a selection still on the map.
+    let attached = components
+        .get("patina.behavior")
+        .and_then(|v| v["asset"].as_str())
+        .is_some_and(|path| Some(path) == studio.scripts.active_script.as_deref());
+    let uv = match rec.prefab.as_deref() {
+        Some("npc.ranger") => Some(atlas_uvs::NPC_GUIDE),
+        Some("npc.villager" | "player.spawn") => Some(atlas_uvs::PLAYER_SOUTH),
+        Some("prop.cottage") => Some(atlas_uvs::COTTAGE),
+        Some("prop.oak") => Some(atlas_uvs::OAK_TREE),
+        _ => None,
+    };
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(38., 42.), Sense::hover());
+        ui.painter().rect_filled(rect, 6., p.bg_selected);
+        if let Some(uv) = uv {
+            paint_thumb(ui, rect.shrink(3.), atlas, uv);
+        } else {
+            icons::draw(ui.painter(), rect.shrink(9.), Glyph::Project, p.accent_text);
         }
-        ui.add_space(8.0);
-    }
-
-    ui.label(
-        RichText::new("STATE · remembered")
-            .size(11.0)
-            .strong()
-            .color(p.text_tertiary),
-    );
-    if states_list.is_empty() {
-        ui.label(RichText::new("None yet").size(12.0).color(p.text_disabled));
-    } else {
-        for (name, ty, sp) in states_list {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(studio.scripts.selected_span == Some(sp), &name)
-                    .clicked()
-                {
-                    studio.scripts.selected_span = Some(sp);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(ty).size(11.5).color(p.text_tertiary));
-                });
-            });
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.;
+            ui.label(
+                RichText::new(if attached {
+                    "Attached to"
+                } else {
+                    "Map selection"
+                })
+                .size(12.)
+                .color(p.text_secondary),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(name).size(16.).strong().color(p.text_primary))
+                    .truncate(),
+            )
+            .on_hover_text(format!("{name} · #{} in {}", id.0, studio.doc.name));
+        });
+    });
+    if control(
+        ui,
+        studio,
+        Glyph::Focus,
+        "Show on Map",
+        "Show on Map",
+        Role::Button,
+        false,
+    ) {
+        return_to_map(studio);
+        if studio.scripts.surface == WorkspaceSurface::Map {
+            studio.select_entity(Some(id), false);
+            studio.focus_camera(extract_xy(&components));
         }
     }
-    ui.add_space(8.0);
+    ui.separator();
+}
 
-    ui.label(
-        RichText::new("EVENTS")
-            .size(11.0)
-            .strong()
-            .color(p.text_tertiary),
-    );
-    for (sig, sp) in events_list {
-        let sel = studio.scripts.selected_span == Some(sp);
-        Frame::NONE
-            .fill(if sel {
-                p.bg_selected
-            } else {
-                Color32::TRANSPARENT
-            })
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(6, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
-                            sel,
-                            RichText::new(&sig).strong().size(12.5).color(p.accent_text),
+fn draw_script_outline_tab(ui: &mut Ui, studio: &mut StudioState, atlas: egui::TextureId) {
+    let p = palette_for(studio.theme);
+    draw_script_owner(ui, studio, atlas);
+    let Some(doc) = studio.scripts.active_doc() else {
+        return;
+    };
+    let mut jump = None;
+    if let Some(ast) = &doc.compile.ast {
+        for group in ["Parameters", "State", "Events", "Procedures"] {
+            let mut heading = false;
+            for member in &ast.object.members {
+                let (signature, tag, span) = match member {
+                    MemberDecl::Param(m) if group == "Parameters" => {
+                        (m.name.clone(), m.ty.display_name(), m.span)
+                    }
+                    MemberDecl::State(m) if group == "State" => {
+                        (m.name.clone(), m.ty.display_name(), m.span)
+                    }
+                    MemberDecl::Handler(m) if group == "Events" => {
+                        let args = m
+                            .params
+                            .iter()
+                            .map(|(name, _)| name.as_str())
+                            .collect::<Vec<_>>();
+                        (
+                            format!("on {}({})", m.trigger, args.join(", ")),
+                            format!("L{}", m.span.line),
+                            m.span,
                         )
+                    }
+                    MemberDecl::Proc(m) if group == "Procedures" => {
+                        let args = m
+                            .params
+                            .iter()
+                            .map(|arg| arg.name.as_str())
+                            .collect::<Vec<_>>();
+                        (
+                            format!("{}({})", m.name, args.join(", ")),
+                            format!("L{}", m.span.line),
+                            m.span,
+                        )
+                    }
+                    _ => continue,
+                };
+                if !heading {
+                    section(ui, p, group);
+                    heading = true;
+                }
+                let error = doc.compile.diagnostics.iter().any(|d| {
+                    d.severity == DiagnosticSeverity::Error
+                        && (span.line..=span.end_line).contains(&d.span.line)
+                });
+                let selected = studio.scripts.selected_span == Some(span);
+                let tint = if error {
+                    p.error
+                } else if selected || group == "Events" {
+                    p.accent_text
+                } else {
+                    p.text_primary
+                };
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.;
+                    ui.spacing_mut().button_padding.x = 5.;
+                    ui.spacing_mut().interact_size.y = 25.;
+                    let text = RichText::new(&signature).size(12.5).color(tint);
+                    let item = egui::Button::selectable(selected, text).truncate();
+                    let width = (ui.available_width() - 48.).max(60.);
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            vec2(width, 25.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_min_width(width);
+                                ui.add(item)
+                            },
+                        )
+                        .inner;
+                    paint_focus_ring(ui, &response, studio.theme);
+                    if response
+                        .on_hover_text(format!("{signature} · line {}", span.line))
                         .clicked()
                     {
-                        studio.scripts.selected_span = Some(sp);
+                        jump = Some(span);
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("line {}", sp.line))
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tag)
+                                .monospace()
                                 .size(11.5)
                                 .color(p.text_tertiary),
-                        );
-                    });
-                });
-            });
-    }
-
-    if !procs_list.is_empty() {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("PROCEDURES")
-                .size(11.0)
-                .strong()
-                .color(p.text_tertiary),
-        );
-        for (sig, sp, has_err) in procs_list {
-            ui.horizontal(|ui| {
-                let lbl = if has_err {
-                    format!("{sig}  •")
-                } else {
-                    sig.clone()
-                };
-                if ui
-                    .selectable_label(
-                        studio.scripts.selected_span == Some(sp),
-                        RichText::new(lbl).size(12.5).color(if has_err {
-                            p.error
-                        } else {
-                            p.text_primary
-                        }),
-                    )
-                    .clicked()
-                {
-                    studio.scripts.selected_span = Some(sp);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("line {}", sp.line))
-                            .size(11.5)
-                            .color(p.text_tertiary),
+                        )
+                        .truncate(),
                     );
                 });
-            });
-        }
-    }
-
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(6.0);
-
-    // Starter snippets (`+ say`, `+ if ... else`, `+ after ... ticks`)
-    ui.label(
-        RichText::new("Starter snippets")
-            .strong()
-            .size(12.5)
-            .color(p.text_primary),
-    );
-    ui.add_space(4.0);
-    let mut snippet_to_insert = None;
-    ui.horizontal_wrapped(|ui| {
-        use engine_script::drafts::Snippet;
-        for (label, snippet) in [
-            ("+ say", Snippet::Say),
-            ("+ if ... else", Snippet::IfElse),
-            ("+ after ... ticks", Snippet::AfterTicks),
-        ] {
-            if ui.button(label).clicked() {
-                snippet_to_insert = Some(snippet);
             }
         }
-    });
-    if let Some(snippet) = snippet_to_insert {
-        studio.insert_snippet_into_active_script(snippet);
+    } else {
+        ui.label(RichText::new("Fix the syntax to refresh the outline.").color(p.text_secondary));
     }
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Every snippet is also a card in the Cards view.")
-            .size(11.5)
-            .color(p.text_tertiary),
-    );
+    if let Some(span) = jump {
+        studio.scripts.selected_span = Some(span);
+        if studio.scripts.view_mode == ScriptViewMode::Text {
+            studio.scripts.reveal_span_in_text = Some(span);
+        }
+    }
+    section(ui, p, "Starter snippets");
+    use engine_script::drafts::Snippet;
+    for (label, snippet) in [
+        ("Say a line", Snippet::Say),
+        ("If / else", Snippet::IfElse),
+        ("After ticks", Snippet::AfterTicks),
+    ] {
+        if control(
+            ui,
+            studio,
+            Glyph::Plus,
+            label,
+            &format!("Insert {label} snippet"),
+            Role::Button,
+            false,
+        ) {
+            studio.insert_snippet_into_active_script(snippet);
+        }
+    }
 }
 
 fn draw_script_problems_tab(ui: &mut Ui, studio: &mut StudioState) {
     let p = palette_for(studio.theme);
-    let active_file = studio
-        .scripts
-        .active_script
-        .as_deref()
-        .and_then(|s| s.rsplit('/').next())
-        .unwrap_or("guide.pscript")
-        .to_owned();
-
-    let script_diags: Vec<_> = studio
-        .scripts
-        .active_doc()
-        .map(|d| {
-            d.compile
-                .diagnostics
-                .iter()
-                .enumerate()
-                .map(|(i, diag)| {
-                    (
-                        i,
-                        diag.title.clone(),
-                        diag.code.clone(),
-                        diag.severity,
-                        diag.span,
-                        diag.quick_fix.is_some(),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let errors = studio
-        .scripts
-        .active_doc()
-        .map_or(0, ScriptDocument::error_count);
-    let warnings = script_diags.len() - errors;
-    if errors > 0 {
-        ui.label(
-            RichText::new(format!("ERRORS · {errors} · block Play"))
-                .size(11.0)
-                .strong()
-                .color(p.error),
-        );
-    }
-    if warnings > 0 {
-        ui.label(
-            RichText::new(format!("WARNINGS · {warnings} · nonblocking"))
-                .size(11.0)
-                .strong()
-                .color(p.warning),
-        );
-    }
-    ui.add_space(4.0);
-
-    if script_diags.is_empty() {
-        ui.label(
-            RichText::new("No script errors — ready for Play (F5).")
-                .size(12.5)
-                .color(p.text_secondary),
-        );
-    } else {
-        let mut apply_idx = None;
-        for (idx, title, code, severity, span, has_qf) in script_diags {
-            let (label, color) = diagnostic_style(severity, p);
-            let selected = studio.scripts.selected_diagnostic == Some(idx);
-            Frame::NONE
-                .fill(if selected { p.bg_selected } else { p.bg_raised })
-                .corner_radius(CornerRadius::same(7))
-                .stroke(Stroke::new(1.0, if selected { p.accent } else { color }))
-                .inner_margin(Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    let resp = ui.selectable_label(
-                        selected,
-                        RichText::new(format!("! {title}"))
-                            .strong()
-                            .size(12.5)
-                            .color(p.text_primary),
-                    );
-                    if resp.clicked() {
-                        studio.scripts.selected_diagnostic = Some(idx);
-                        studio.scripts.reveal_span_in_text_editor(span);
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{active_file} · line {} · {code} · {label}",
-                                span.line
-                            ))
-                            .size(11.5)
-                            .color(p.text_secondary),
-                        );
-                        if has_qf && ui.small_button("Quick Fix").clicked() {
-                            apply_idx = Some(idx);
-                        }
-                    });
-                });
-            ui.add_space(4.0);
+    let mut selected = None;
+    if let Some(doc) = studio.scripts.active_doc() {
+        let errors = doc.error_count();
+        let warnings = doc.compile.diagnostics.len() - errors;
+        if errors > 0 {
+            ui.label(
+                RichText::new(format!("ERRORS · {errors} · block Play"))
+                    .strong()
+                    .size(11.5)
+                    .color(p.error),
+            );
         }
-        if let Some(idx) = apply_idx {
-            studio.scripts.selected_diagnostic = Some(idx);
+        if warnings > 0 {
+            ui.label(
+                RichText::new(format!("WARNINGS · {warnings} · nonblocking"))
+                    .strong()
+                    .size(11.5)
+                    .color(p.warning),
+            );
+        }
+        if doc.compile.diagnostics.is_empty() {
+            ui.label(RichText::new("No script problems").color(p.text_secondary));
+        }
+        for (i, diag) in doc.compile.diagnostics.iter().enumerate() {
+            let (severity, color) = diagnostic_style(diag.severity, p);
+            ui.add_space(5.);
+            ui.label(
+                RichText::new(format!("{} · {severity} · L{}", diag.code, diag.span.line))
+                    .size(11.5)
+                    .color(color),
+            );
+            let title = RichText::new(&diag.title).size(13.).color(p.text_primary);
+            let row = ui.add(
+                egui::Button::selectable(studio.scripts.selected_diagnostic == Some(i), title)
+                    .wrap(),
+            );
+            paint_focus_ring(ui, &row, studio.theme);
+            if row.on_hover_text(&diag.message).clicked() {
+                selected = Some((i, diag.span, false));
+            }
+            if diag.quick_fix.is_some() && ui.small_button("Quick Fix").clicked() {
+                selected = Some((i, diag.span, true));
+            }
+            ui.separator();
+        }
+    }
+    if let Some((i, span, fix)) = selected {
+        studio.scripts.selected_diagnostic = Some(i);
+        if fix {
             studio.apply_selected_script_quick_fix();
+        } else {
+            studio.scripts.reveal_span_in_text_editor(span);
         }
     }
-
-    ui.add_space(10.0);
-    ui.label(
-        RichText::new(format!("SCENE WARNINGS · {}", studio.problems.len()))
-            .size(11.0)
-            .strong()
-            .color(p.text_tertiary),
-    );
-    ui.add_space(4.0);
-    for (pidx, prob) in studio.problems.clone().iter().enumerate() {
-        Frame::NONE
-            .fill(p.bg_raised)
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 5))
-            .show(ui, |ui| {
-                if ui
-                    .selectable_label(
-                        false,
-                        RichText::new(format!("• {}", prob.message))
-                            .size(12.0)
-                            .color(p.text_primary),
-                    )
-                    .clicked()
-                {
-                    studio.scripts.surface = WorkspaceSurface::Map;
-                    studio.focus_problem(pidx);
-                }
-                if crate::ui::use_slash_button(ui, prob) {
-                    crate::ui::apply_use_slash(studio);
-                }
-            });
-        ui.add_space(3.0);
+    section(ui, p, "Scene");
+    if studio.problems.is_empty() {
+        ui.label(RichText::new("No scene problems").color(p.text_secondary));
     }
-
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(
-            "Warnings do not stop Play. Errors do, so the problem you need is selected for you.",
-        )
-        .size(11.5)
-        .color(p.text_tertiary),
-    );
+    let mut focus = None;
+    let mut slash = false;
+    for (i, prob) in studio.problems.iter().enumerate() {
+        let color = if prob.severity == ProblemSeverity::Error {
+            p.error
+        } else {
+            p.warning
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(&prob.message).size(12.5).color(color))
+                    .frame(false)
+                    .wrap(),
+            )
+            .clicked()
+        {
+            focus = Some(i);
+        }
+        slash |= crate::ui::use_slash_button(ui, prob);
+    }
+    if let Some(index) = focus {
+        return_to_map(studio);
+        studio.focus_problem(index);
+    }
+    if slash {
+        crate::ui::apply_use_slash(studio);
+    }
 }
 
 fn draw_offline_help_panel(
     root_ui: &mut Ui,
     studio: &mut StudioState,
-    atlas_tex_id: egui::TextureId,
-    compact_width: bool,
+    atlas: egui::TextureId,
+    compact: bool,
 ) {
     let p = palette_for(studio.theme);
-    let help_frame = Frame::NONE
-        .fill(p.bg_panel)
-        .inner_margin(Margin::symmetric(12, 10))
-        .stroke(Stroke::new(1.0, p.border_subtle));
-
-    Panel::right("patina_script_offline_help")
-        .default_size(if compact_width { 288.0 } else { 330.0 })
-        .min_size(if compact_width { 248.0 } else { 275.0 })
-        .max_size(440.0)
-        .frame(help_frame)
-        .show(root_ui, |ui| {
-            // Header (`Help` + `✓ Offline` + `×`)
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Help")
-                        .strong()
-                        .size(14.5)
-                        .color(p.text_primary),
-                );
-                Frame::NONE
-                    .fill(p.bg_selected)
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(6, 2))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("• Offline")
-                                .size(11.5)
-                                .strong()
-                                .color(p.accent_text),
-                        );
-                    });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let close_btn = ui.small_button("×");
-                    close_btn.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "Close offline Help panel")
-                    });
-                    paint_focus_ring(ui, &close_btn, studio.theme);
-                    if close_btn.clicked() {
-                        close_help(ui.ctx(), studio);
+    let max = (root_ui.available_width() * 0.44).clamp(252., 432.);
+    Panel::right("patina_script_manual").resizable(true)
+        .default_size(f32::min(max,if compact {292.} else {334.}))
+        .min_size(252.)
+        .max_size(max)
+        .frame(Frame::NONE.fill(p.bg_panel).inner_margin(Margin::symmetric(16,10)))
+        .show(root_ui, |ui|{
+            ui.spacing_mut().item_spacing.y=6.;
+            ui.horizontal(|ui|{
+                ui.label(RichText::new("Help").strong().size(17.).color(p.text_primary));
+                ui.label(RichText::new("Offline").size(12.).color(p.accent_text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui|{
+                    if control(ui,studio,Glyph::Close,"","Close offline Help panel",Role::Button,false) {
+                        close_help(ui.ctx(),studio);
                     }
                 });
             });
+            let search=ui.add(TextEdit::singleline(&mut studio.scripts.help_query)
+                .id(help_search_input_id())
+                .hint_text("Search the manual")
+                .desired_width(f32::INFINITY));
+            search.widget_info(|| WidgetInfo::labeled(Role::Search,true,"Search the Patina Script manual"));
+            paint_focus_ring(ui,&search,studio.theme);
+            search.on_hover_text("Search by topic, category or description (Ctrl+F1)");
 
-            ui.add_space(6.0);
-
-            // Search input (`Ctrl+F1`)
-            let search_resp = ui.add(
-                TextEdit::singleline(&mut studio.scripts.help_query)
-                    .id(help_search_input_id())
-                    .hint_text("Search the manual (Ctrl+F1 · say, interact, if...)")
-                    .desired_width(f32::INFINITY),
-            );
-            search_resp.widget_info(|| {
-                WidgetInfo::labeled(Role::Search, true, "Search the Patina Script manual")
-            });
-            paint_focus_ring(ui, &search_resp, studio.theme);
-
-            ui.add_space(6.0);
-
-            let q = studio.scripts.help_query.trim().to_ascii_lowercase();
-            let matching_symbols: Vec<(String, String)> = studio
-                .scripts
-                .manual_entries
-                .iter()
-                .filter(|m| {
-                    q.is_empty()
-                        || m.symbol.to_ascii_lowercase().contains(&q)
-                        || m.summary.to_ascii_lowercase().contains(&q)
-                        || m.kind_badge.to_ascii_lowercase().contains(&q)
-                })
-                .map(|m| (m.symbol.clone(), m.kind_badge.clone()))
-                .collect();
-
-            ui.horizontal_wrapped(|ui| {
-                for (sym, _kind) in &matching_symbols {
-                    let sel = studio.scripts.selected_manual_symbol == *sym;
-                    if ui.selectable_label(sel, sym).clicked() {
-                        studio.scripts.selected_manual_symbol = sym.clone();
-                    }
-                }
-            });
-
-            ui.separator();
-
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let entry_opt = studio
-                        .scripts
-                        .manual_entries
-                        .iter()
-                        .find(|m| m.symbol == studio.scripts.selected_manual_symbol)
-                        .or_else(|| studio.scripts.manual_entries.first())
-                        .cloned();
-
-                    let Some(entry) = entry_opt else {
-                        ui.label("No matching manual topics.");
-                        return;
-                    };
-
-                    ui.label(
-                        RichText::new(format!(
-                            "Patina Script > {} > {}",
-                            entry.kind_badge, entry.symbol
-                        ))
-                        .size(11.5)
-                        .color(p.text_tertiary),
-                    );
-                    ui.add_space(4.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&entry.symbol)
-                                .strong()
-                                .size(19.0)
-                                .color(p.text_primary),
-                        );
-                        Frame::NONE
-                            .fill(p.bg_selected)
-                            .corner_radius(CornerRadius::same(5))
-                            .inner_margin(Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&entry.kind_badge)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(p.accent_text),
-                                );
-                            });
-                    });
-                    ui.label(
-                        RichText::new(format!("Provider: {}", entry.provider))
-                            .size(11.0)
-                            .color(p.text_tertiary),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(&entry.summary)
-                            .size(13.0)
-                            .color(p.text_secondary),
-                    );
-                    ui.add_space(8.0);
-
-                    // Syntax card
-                    Frame::NONE
-                        .fill(p.bg_sunken)
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0, p.border_default))
-                        .inner_margin(Margin::symmetric(10, 7))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(&entry.signature)
-                                    .monospace()
-                                    .size(12.5)
-                                    .color(p.text_primary),
-                            );
-                        });
-
-                    if !entry.params.is_empty() {
-                        ui.add_space(8.0);
-                        for (p_name, p_ty, p_help) in &entry.params {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(p_name)
-                                        .monospace()
-                                        .strong()
-                                        .size(12.0)
-                                        .color(p.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new(p_ty)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(p.accent_text),
-                                );
-                                ui.label(
-                                    RichText::new(p_help)
-                                        .size(12.0)
-                                        .color(p.text_secondary),
-                                );
-                            });
-                        }
-                    }
-
-                    if let Some(ref eq_call) = entry.equivalent_call {
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("Equivalent full action call:")
-                                .size(11.5)
-                                .color(p.accent_text),
-                        );
-                        Frame::NONE
-                            .fill(p.bg_sunken)
-                            .corner_radius(CornerRadius::same(6))
-                            .stroke(Stroke::new(1.0, p.border_default))
-                            .inner_margin(Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(eq_call)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(p.copper),
-                                );
-                            });
-                    }
-
-                    ui.add_space(8.0);
-                    Frame::NONE
-                        .fill(p.bg_sunken)
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(1.0, p.border_default))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(entry.example_pscript.trim())
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(p.text_primary),
-                            );
-                        });
-
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let run_btn = egui::Button::new(
-                            RichText::new("Run example")
-                                .strong()
-                                .size(12.5)
-                                .color(Color32::from_rgb(12, 26, 22)),
-                        )
-                        .fill(p.accent);
-                        let run_resp = ui.add(run_btn);
-                        run_resp.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::Button,
-                                true,
-                                "Run manual example in disposable preview",
-                            )
-                        });
-                        if run_resp
-                            .on_hover_text(
-                                "Runs in an isolated throwaway preview without touching project files",
-                            )
-                            .clicked()
-                        {
-                            let _ = studio.scripts.run_selected_manual_example();
-                        }
-
-                        let copy_btn = ui.button(RichText::new("Copy to project").size(12.5));
-                        copy_btn.widget_info(|| {
-                            WidgetInfo::labeled(Role::Button, true, "Copy example to project")
-                        });
-                        if copy_btn
-                            .on_hover_text("Preview destination path before importing into project")
-                            .clicked()
-                        {
-                            studio.scripts.request_copy_manual_example_to_project();
-                        }
-                    });
-                    ui.label(
-                        RichText::new("Runs in a throwaway preview · project files stay untouched")
-                            .size(11.0)
-                            .color(p.text_tertiary),
-                    );
-
-                    // Staged `Copy to project` confirmation card
-                    if let Some((dest, _)) = studio.scripts.pending_copy_snippet.clone() {
-                        ui.add_space(6.0);
-                        Frame::NONE
-                            .fill(p.bg_raised)
-                            .corner_radius(CornerRadius::same(7))
-                            .stroke(Stroke::new(1.0, p.accent))
-                            .inner_margin(Margin::symmetric(8, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("Import example into `{dest}`?"))
-                                        .size(12.0)
-                                        .strong(),
-                                );
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Confirm Import").clicked()
-                                        && let Some(new_path) =
-                                            studio.scripts.confirm_copy_manual_example()
-                                    {
-                                        studio.scripts.active_script = Some(new_path);
-                                    }
-                                    if ui.small_button("Cancel").clicked() {
-                                        studio.scripts.pending_copy_snippet = None;
-                                    }
-                                });
-                            });
-                    }
-
-                    // Live disposable `Example preview` visual card (`docs/studio-design/script-editor-dark.png`)!
-                    if let Some(ref mut ex) = studio.scripts.example_preview {
-                        ui.add_space(8.0);
-                        Frame::NONE
-                            .fill(Color32::from_rgb(154, 210, 96))
-                            .corner_radius(CornerRadius::same(8))
-                            .stroke(Stroke::new(1.5, p.accent))
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    Frame::NONE
-                                        .fill(Color32::from_rgba_unmultiplied(16, 22, 20, 210))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(Margin::symmetric(6, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new("Example preview")
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            );
-                                        });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("Interact again").clicked() {
-                                            ex.interact_again();
-                                        }
-                                    });
-                                });
-
-                                ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    let (spr_rect, _) =
-                                        ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-                                    paint_thumb(ui, spr_rect, atlas_tex_id, atlas_uvs::NPC_GUIDE);
-                                });
-
-                                let shown_line = ex
-                                    .latest_line
-                                    .as_deref()
-                                    .unwrap_or("(Example executed cleanly — click Interact again)");
-                                Frame::NONE
-                                    .fill(Color32::from_rgb(252, 248, 236))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .stroke(Stroke::new(1.5, Color32::from_rgb(76, 54, 38)))
-                                    .inner_margin(Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(&ex.speaker)
-                                                .strong()
-                                                .size(11.5)
-                                                .color(Color32::from_rgb(92, 58, 32)),
-                                        );
-                                        ui.label(
-                                            RichText::new(shown_line)
-                                                .size(13.0)
-                                                .color(Color32::from_rgb(28, 24, 20)),
-                                        );
-                                    });
-                            });
-                    }
-
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Related:")
-                                .size(11.5)
-                                .color(p.text_tertiary),
-                        );
-                        for rel in ["on interact", "if", "state", "patina.show_dialogue"] {
-                            if rel != entry.symbol
-                                && ui
-                                    .small_button(RichText::new(rel).color(p.accent_text))
-                                    .clicked()
-                            {
-                                studio.scripts.open_help_for_symbol(rel);
+            let query=studio.scripts.help_query.trim().to_lowercase();
+            let entries=&studio.scripts.manual_entries;
+            let selected=&mut studio.scripts.selected_manual_symbol;
+            let mut results=|ui:&mut Ui| {
+                let mut any=false;
+                ScrollArea::vertical().id_salt("manual_results").max_height(116.).auto_shrink([false,true]).show(ui, |ui|{
+                    for topic in entries {
+                        if query.is_empty() || [&topic.symbol,&topic.kind_badge,&topic.summary].iter()
+                            .any(|s|s.to_lowercase().contains(&query)) {
+                            any=true;
+                            if ui.selectable_label(*selected==topic.symbol,&topic.symbol).clicked() {
+                                selected.clone_from(&topic.symbol);
                             }
                         }
-                    });
+                    }
+                    if !any {ui.label(RichText::new("No matching topics").color(p.text_secondary));}
                 });
+            };
+            if query.is_empty() { ui.collapsing("Browse topics",results); }
+            else { results(ui); }
+            ui.separator();
+
+            // The selected topic and its commands stay together, even while
+            // search results are filtered or a long example is open.
+            let Some(entry)=studio.scripts.manual_entries.iter()
+                .find(|topic|topic.symbol==studio.scripts.selected_manual_symbol).cloned()
+                else {return};
+            ScrollArea::vertical().id_salt(("manual_article",&entry.symbol)).auto_shrink([false,false]).show(ui, |ui|{
+                ui.spacing_mut().item_spacing.y=6.;
+                ui.label(RichText::new(&entry.symbol).strong().size(17.).color(p.text_primary));
+                ui.label(RichText::new(format!("{}  ·  {}",entry.kind_badge,entry.provider)).size(11.5).color(p.text_tertiary));
+                ui.horizontal_wrapped(|ui|{
+                    ui.spacing_mut().button_padding.x=7.;
+                    let run=ui.add(egui::Button::new(RichText::new("Run example").size(12.5).strong().color(p.text_on_accent)).fill(p.accent));
+                    run.widget_info(|| WidgetInfo::labeled(Role::Button,true,"Run manual example in disposable preview"));
+                    paint_focus_ring(ui,&run,studio.theme);
+                    if run.on_hover_text("Run this example in a disposable preview. Project files stay untouched.").clicked() {
+                        studio.last_error_banner=studio.scripts.run_selected_manual_example().err();
+                    }
+                    let copy=ui.button(RichText::new("Copy to project").size(12.5));
+                    copy.widget_info(|| WidgetInfo::labeled(Role::Button,true,"Copy example to project"));
+                    paint_focus_ring(ui,&copy,studio.theme);
+                    if copy.on_hover_text("Review the destination before importing").clicked() {
+                        studio.scripts.request_copy_manual_example_to_project();
+                    }
+                });
+                if let Some((dest,_))=&studio.scripts.pending_copy_snippet {
+                    ui.label(RichText::new(format!("Import the example into {dest}?")).color(p.text_primary));
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.button("Confirm Import").clicked() && let Some(path)=studio.scripts.confirm_copy_manual_example() {
+                            studio.scripts.active_script=Some(path);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            studio.scripts.pending_copy_snippet=None;
+                        }
+                    });
+                }
+                if let Some(ex)=&mut studio.scripts.example_preview && ex.symbol==entry.symbol {
+                    Frame::NONE.fill(p.bg_selected).inner_margin(10).corner_radius(6.)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui|{
+                                let (rect,_)=ui.allocate_exact_size(vec2(32.,38.),Sense::hover());
+                                paint_thumb(ui,rect,atlas,atlas_uvs::NPC_GUIDE);
+                                ui.vertical(|ui|{
+                                    ui.spacing_mut().item_spacing.y=1.;
+                                    ui.label(RichText::new("Example preview").size(11.5).color(p.accent_text));
+                                    ui.label(RichText::new(&ex.speaker).size(14.).strong().color(p.text_primary));
+                                });
+                            });
+                            ui.label(RichText::new(ex.latest_line.as_deref().unwrap_or("The example ran without dialogue.")).size(13.).color(p.text_primary));
+                            if ui.small_button("Interact again").clicked() {ex.interact_again();}
+                        });
+                }
+                ui.add_space(4.);
+                ui.label(RichText::new(&entry.summary).size(13.).color(p.text_secondary));
+                section(ui,p,"Syntax");
+                manual_code(ui,&entry.signature,p);
+                for (name,ty,description) in &entry.params {
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label(RichText::new(name).monospace().size(12.5).color(p.accent_text));
+                        ui.label(RichText::new(ty).monospace().size(12.).color(p.text_tertiary));
+                    });
+                    ui.label(RichText::new(description).size(12.5).color(p.text_secondary));
+                }
+                if let Some(call)=&entry.equivalent_call {
+                    section(ui,p,"Full action call");
+                    manual_code(ui,call,p);
+                }
+                section(ui,p,"Example source");
+                manual_code(ui,entry.example_pscript.trim(),p);
+                section(ui,p,"Related");
+                ui.horizontal_wrapped(|ui|{
+                    for rel in ["on interact","if","state","patina.show_dialogue"] {
+                        if rel!=entry.symbol && ui.small_button(RichText::new(rel).color(p.accent_text)).clicked() {
+                            studio.scripts.open_help_for_symbol(rel);
+                        }
+                    }
+                });
+            });
         });
 }
 
-fn draw_script_central_canvas(root_ui: &mut Ui, ctx: &egui::Context, studio: &mut StudioState) {
+fn manual_code(ui: &mut Ui, source: &str, p: &PatinaPalette) {
+    Frame::NONE
+        .fill(p.bg_sunken)
+        .inner_margin(9)
+        .corner_radius(5.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(source)
+                        .monospace()
+                        .size(12.)
+                        .color(p.text_primary),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn draw_editor(
+    root_ui: &mut Ui,
+    studio: &mut StudioState,
+    ui_state: &mut StudioUiInteraction,
+    compact: bool,
+) {
     let p = palette_for(studio.theme);
-    let central_frame = Frame::NONE
-        .fill(p.bg_app)
-        .inner_margin(Margin::symmetric(14, 10));
-
+    let fill = if studio.scripts.view_mode == ScriptViewMode::Text {
+        p.bg_sunken
+    } else {
+        p.bg_app
+    };
     egui::CentralPanel::default()
-        .frame(central_frame)
+        .frame(
+            Frame::NONE
+                .fill(fill)
+                .inner_margin(Margin::symmetric(if compact { 12 } else { 18 }, 12)),
+        )
         .show(root_ui, |ui| {
-            // 1. Blocked Cold-Play Banner (`script-editor-broken-play-dark.png`)!
-            if let Some(banner_msg) = studio.scripts.blocked_play_banner.clone() {
-                Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(128, 28, 28, 95))
-                    .corner_radius(CornerRadius::same(7))
-                    .stroke(Stroke::new(1.5, p.error))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("! Fix 1 problem to play.")
-                                    .strong()
-                                    .size(13.5)
-                                    .color(Color32::from_rgb(255, 210, 210)),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("×").clicked() {
-                                    studio.scripts.blocked_play_banner = None;
-                                }
-                                if ui
-                                    .small_button(
-                                        RichText::new("Show all problems").color(p.accent_text),
-                                    )
-                                    .clicked()
-                                {
-                                    studio.scripts.left_tab = ScriptLeftTab::Problems;
-                                }
-                            });
-                        });
-                        ui.label(RichText::new(&banner_msg).size(12.5).color(p.text_primary));
-                    });
-                ui.add_space(8.0);
+            ui.spacing_mut().interact_size.y = 25.;
+            ui.spacing_mut().item_spacing.y = 6.;
+            if let Some(banner) = &studio.scripts.blocked_play_banner {
+                let message = banner.clone();
+                ui.horizontal_wrapped(|ui| {
+                    symbol(ui, Glyph::Warning, p.error);
+                    ui.label(RichText::new("Play blocked").strong().color(p.error));
+                    if ui.small_button("Show all problems").clicked() {
+                        show_side(ui.ctx(), studio, ScriptLeftTab::Problems, compact);
+                    }
+                    if control(
+                        ui,
+                        studio,
+                        Glyph::Close,
+                        "",
+                        "Dismiss Play message",
+                        Role::Button,
+                        false,
+                    ) {
+                        studio.scripts.blocked_play_banner = None;
+                    }
+                });
+                ui.add(
+                    egui::Label::new(RichText::new(&message).size(12.5).color(p.text_secondary))
+                        .truncate(),
+                )
+                .on_hover_text(message);
             }
-
-            // 2. Optional Find & Replace bar (`Ctrl+F`)
             if studio.scripts.find_open {
-                Frame::NONE
-                    .fill(p.bg_panel)
-                    .corner_radius(CornerRadius::same(7))
-                    .stroke(Stroke::new(1.0, p.border_default))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Find:").size(12.5));
-                            ui.add(
-                                TextEdit::singleline(&mut studio.scripts.find_query)
-                                    .desired_width(150.0),
-                            );
-                            ui.label(RichText::new("Replace:").size(12.5));
-                            ui.add(
-                                TextEdit::singleline(&mut studio.scripts.replace_query)
-                                    .desired_width(150.0),
-                            );
-                            if ui.small_button("Replace All").clicked()
-                                && !studio.scripts.find_query.is_empty()
-                            {
-                                let fq = studio.scripts.find_query.clone();
-                                let rq = studio.scripts.replace_query.clone();
-                                if let Some(src) =
-                                    studio.scripts.active_doc().map(|d| d.source.clone())
-                                {
-                                    studio.update_active_script_source(src.replace(&fq, &rq));
-                                }
-                            }
-                            if ui.small_button("Close").clicked() {
-                                studio.scripts.find_open = false;
-                            }
-                        });
-                    });
-                ui.add_space(6.0);
+                ui_state.visible_panels.push("script_find");
+                draw_find(ui, studio);
             }
-
-            // 3. Main `Cards` or `Text` editor surface
+            draw_diagnostic(ui, studio, compact);
             match studio.scripts.view_mode {
-                ScriptViewMode::Cards => draw_cards_editor(ui, studio),
-                ScriptViewMode::Text => draw_text_editor(ui, ctx, studio),
+                ScriptViewMode::Cards => {
+                    ui_state.visible_panels.push("script_cards");
+                    draw_cards_editor(ui, studio);
+                }
+                ScriptViewMode::Text => {
+                    ui_state.visible_panels.push("script_text");
+                    draw_text_editor(ui, studio);
+                }
             }
+        });
+}
+
+fn draw_find(ui: &mut Ui, studio: &mut StudioState) {
+    let width = ((ui.available_width() - 177.) / 2.).clamp(80., 228.);
+    ui.horizontal_wrapped(|ui| {
+        let find = ui.add(
+            TextEdit::singleline(&mut studio.scripts.find_query)
+                .id(Id::unique("script_find_query"))
+                .hint_text("Find")
+                .desired_width(width),
+        );
+        find.widget_info(|| WidgetInfo::labeled(Role::Search, true, "Find in script"));
+        let replace = ui.add(
+            TextEdit::singleline(&mut studio.scripts.replace_query)
+                .hint_text("Replace with")
+                .desired_width(width),
+        );
+        replace.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "Replacement text"));
+        let needle = &studio.scripts.find_query;
+        if ui
+            .add_enabled(!needle.is_empty(), egui::Button::new("Replace All"))
+            .clicked()
+            && let Some(doc) = studio.scripts.active_doc()
+        {
+            studio.update_active_script_source(
+                doc.source.replace(needle, &studio.scripts.replace_query),
+            );
+        }
+        if control(
+            ui,
+            studio,
+            Glyph::Close,
+            "",
+            "Close find and replace",
+            Role::Button,
+            false,
+        ) {
+            studio.scripts.find_open = false;
+        }
+    });
+}
+
+fn draw_diagnostic(ui: &mut Ui, studio: &mut StudioState, compact: bool) {
+    let Some(doc) = studio.scripts.active_doc() else {
+        return;
+    };
+    let diagnostics = &doc.compile.diagnostics;
+    let Some(diag) = studio
+        .scripts
+        .selected_diagnostic
+        .and_then(|i| diagnostics.get(i))
+        .or_else(|| diagnostics.first())
+        .cloned()
+    else {
+        return;
+    };
+    let stale = doc.cards_stale && studio.scripts.view_mode == ScriptViewMode::Cards;
+    let p = palette_for(studio.theme);
+    let (severity, color) = diagnostic_style(diag.severity, p);
+    ScrollArea::vertical()
+        .id_salt("script_diagnostic")
+        .max_height((ui.available_height() * 0.44).clamp(60., 180.))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            Frame::NONE
+                .fill(p.bg_raised)
+                .corner_radius(5.)
+                .inner_margin(9)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        symbol(ui, Glyph::Warning, color);
+                        ui.label(RichText::new(&diag.title).strong().size(13.5).color(color));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · line {} · {severity}",
+                                diag.code, diag.span.line
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(p.text_secondary),
+                        );
+                    });
+                    if stale {
+                        ui.label(
+                            RichText::new("Cards region stale until syntax is fixed")
+                                .size(12.)
+                                .color(p.warning),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&diag.message)
+                            .size(12.5)
+                            .color(p.text_primary),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        if let Some(fix) = &diag.quick_fix {
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(&fix.title).size(12.5).color(p.text_on_accent),
+                                )
+                                .fill(p.accent),
+                            );
+                            response.widget_info(|| {
+                                WidgetInfo::labeled(Role::Button, true, &fix.title)
+                            });
+                            paint_focus_ring(ui, &response, studio.theme);
+                            if response
+                                .on_hover_text(format!("Replace with {} (Ctrl+.)", fix.replacement))
+                                .clicked()
+                            {
+                                studio.apply_selected_script_quick_fix();
+                            }
+                        }
+                        if studio.scripts.view_mode == ScriptViewMode::Cards {
+                            if ui.small_button("Jump to source in Text").clicked() {
+                                studio.scripts.reveal_span_in_text_editor(diag.span);
+                            }
+                        } else {
+                            if ui.small_button("Learn more (F1)").clicked() {
+                                studio.scripts.open_help_for_symbol("say");
+                            }
+                            if ui.small_button("Show in Problems").clicked() {
+                                show_side(ui.ctx(), studio, ScriptLeftTab::Problems, compact);
+                            }
+                        }
+                    });
+                });
         });
 }
 
@@ -2020,102 +1514,53 @@ enum PendingCardMutation {
 
 fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
     let p = palette_for(studio.theme);
-    let font_px = studio.scripts.font_size_px;
-
-    let Some(doc_snap) = studio.scripts.active_doc().cloned() else {
+    let Some(doc) = studio.scripts.active_doc() else {
         ui.label("No active script selected.");
         return;
     };
-
+    // Only the projected cards are needed while collecting the requested edit.
+    // Copying the document here would copy every undo snapshot each frame.
+    let cards = doc.cards.clone();
+    let stale = doc.cards_stale;
+    start_line_boxes_for(ui.ctx(), cards_line_boxes_id(), doc);
     ScrollArea::vertical()
+        .id_salt("script_cards")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // If current `.pscript` has diagnostics, show an actionable card at top with 1-click QuickFix or Jump to Text!
-            if !doc_snap.compile.diagnostics.is_empty() {
-                let d0 = &doc_snap.compile.diagnostics[0];
-                let (_, color) = diagnostic_style(d0.severity, p);
-                Frame::NONE
-                    .fill(p.bg_panel)
-                    .corner_radius(CornerRadius::same(8))
-                    .stroke(Stroke::new(1.5, color))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("! {} ({})", d0.title, d0.code))
-                                    .strong()
-                                    .size(13.5)
-                                    .color(color),
-                            );
-                            if doc_snap.cards_stale {
-                                ui.label(
-                                    RichText::new("· Cards region stale until syntax is fixed")
-                                        .size(12.0)
-                                        .color(p.warning),
-                                );
-                            }
-                        });
-                        ui.label(
-                            RichText::new(&d0.message)
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if let Some(ref qf) = d0.quick_fix
-                                && ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(&qf.title)
-                                                .strong()
-                                                .color(Color32::from_rgb(12, 26, 22)),
-                                        )
-                                        .fill(p.accent),
-                                    )
-                                    .clicked()
-                            {
-                                studio.scripts.selected_diagnostic = Some(0);
-                                studio.apply_selected_script_quick_fix();
-                            }
-                            if ui.button("Jump to source in Text").clicked() {
-                                studio.scripts.reveal_span_in_text_editor(d0.span);
-                            }
-                        });
-                    });
-                ui.add_space(10.0);
-            }
-
-            draw_trigger_controls(ui, studio, &doc_snap.cards, doc_snap.cards_stale);
-            start_line_boxes_for(ui.ctx(), cards_line_boxes_id(), &doc_snap);
             let mut mutation = None;
-            draw_dialogue_panel(ui, &doc_snap.cards, doc_snap.cards_stale, &mut mutation);
-
-            for group in &doc_snap.cards {
-                draw_event_card_group(ui, studio, group, font_px, &mut mutation);
-                ui.add_space(12.0);
+            let mut dialogue = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                ui.make_persistent_id("script_dialogue"),
+                false,
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Events")
+                        .size(18.)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                if ui
+                    .selectable_label(dialogue.is_open(), "Dialogue")
+                    .clicked()
+                {
+                    dialogue.toggle(ui);
+                }
+                draw_trigger_controls(ui, studio, &cards, stale);
+            });
+            dialogue.show_body_unindented(ui, |ui| {
+                draw_dialogue_panel(ui, &cards, stale, &mut mutation)
+            });
+            for group in &cards {
+                draw_event_card_group(ui, studio, group, &mut mutation);
+                ui.add_space(7.);
             }
-
-            if doc_snap.cards.is_empty() {
-                Frame::NONE
-                    .fill(p.bg_panel)
-                    .corner_radius(CornerRadius::same(8))
-                    .stroke(Stroke::new(1.0, p.border_default))
-                    .inner_margin(Margin::symmetric(14, 12))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("No event handlers yet")
-                                .strong()
-                                .size(14.0)
-                                .color(p.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("Choose Add event trigger to create a handler.")
-                                .size(12.5)
-                                .color(p.text_secondary),
-                        );
-                    });
+            if cards.is_empty() && !stale {
+                ui.label(
+                    RichText::new("Choose Add event trigger to create the first handler.")
+                        .color(p.text_secondary),
+                );
             }
-
             if let Some(m) = mutation {
                 match m {
                     PendingCardMutation::EditSay { span, text } => {
@@ -2141,176 +1586,68 @@ fn draw_cards_editor(ui: &mut Ui, studio: &mut StudioState) {
         });
 }
 
-fn draw_trigger_controls(
-    ui: &mut egui::Ui,
-    studio: &mut StudioState,
-    groups: &[engine_script::EventCardGroup],
-    stale: bool,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.menu_button("Add event trigger", |ui| {
-            let registry = &studio.scripts.drafts.behavior_registry;
-            let triggers = registry
-                .triggers()
-                .map(|t| {
-                    let exists = groups.iter().any(|g| {
-                        registry
-                            .resolve_trigger(&g.trigger)
-                            .is_some_and(|r| r.id == t.id)
-                    });
-                    (t.clone(), exists)
-                })
-                .collect::<Vec<_>>();
-            for (trigger, exists) in triggers {
-                if ui
-                    .add_enabled(!stale && !exists, egui::Button::new(trigger.label))
-                    .on_hover_text(trigger.help)
-                    .clicked()
-                {
-                    studio.last_error_banner = studio.add_script_event(&trigger.id).err();
-                    ui.close();
-                }
-            }
-        });
-        if let Some(owner) = studio.scripts.owner_entity
-            && groups
-                .iter()
-                .any(|g| matches!(g.trigger.as_str(), "enter_zone" | "patina.enter_zone"))
-            && ui
-                .button("Set owner as trigger area")
-                .on_hover_text("Edit the sensor size and offset in the map inspector.")
-                .clicked()
-        {
-            studio.last_error_banner = studio
-                .set_entity_property(
-                    owner,
-                    "engine.collider2d",
-                    "sensor",
-                    serde_json::json!(true),
-                    None,
-                )
-                .err()
-                .map(|e| e.to_string());
-        }
-    });
-}
-
-fn draw_dialogue_panel(
-    ui: &mut egui::Ui,
-    groups: &[engine_script::EventCardGroup],
-    stale: bool,
-    mutation: &mut Option<PendingCardMutation>,
-) {
-    ui.collapsing("Dialogue", |ui| {
-        for group in groups {
-            ui.strong(&group.title);
-            let mut lines = Vec::new();
-            crate::triggers::dialogue_lines(&group.cards, &group.trigger, &mut lines);
-            for line in lines {
-                ui.label(format!("{} → {}", line.branch, line.recipient));
-                if let Some(span) = line.literal {
-                    let mut edit = line.text.to_owned();
-                    let resp = ui.add_enabled(
-                        !stale,
-                        egui::TextEdit::singleline(&mut edit)
-                            .id(egui::Id::unique(("dialogue_line", span.start))),
-                    );
-                    note_line_box(ui.ctx(), cards_line_boxes_id(), resp.id);
-                    if resp.changed() {
-                        *mutation = Some(PendingCardMutation::EditSay { span, text: edit });
-                    }
-                } else {
-                    ui.monospace(line.text);
-                }
-            }
-            let has_recipient = matches!(
-                group.trigger.as_str(),
-                "interact" | "patina.interact" | "enter_zone" | "patina.enter_zone"
-            ) || group.params.iter().any(|p| p == "player");
-            if ui
-                .add_enabled(
-                    !stale && has_recipient,
-                    egui::Button::new("Add dialogue line"),
-                )
-                .clicked()
-            {
-                *mutation = Some(PendingCardMutation::AppendSay {
-                    handler_span: group.span,
-                });
-            }
-        }
-    });
-}
-
 fn draw_event_card_group(
     ui: &mut Ui,
     studio: &StudioState,
     group: &EventCardGroup,
-    font_px: f32,
     mutation: &mut Option<PendingCardMutation>,
 ) {
     let p = palette_for(studio.theme);
+    let size = studio.scripts.font_size_px;
+    let selected = studio.scripts.selected_span == Some(group.span);
+    let stroke = if selected { p.accent } else { p.border_subtle };
     Frame::NONE
         .fill(p.bg_panel)
-        .corner_radius(CornerRadius::same(10))
-        .stroke(Stroke::new(1.5, p.accent))
+        .corner_radius(7.)
+        .stroke(Stroke::new(1., stroke))
         .inner_margin(Margin::symmetric(14, 12))
         .show(ui, |ui| {
-            // Event header (`WHEN · When someone interacts (player)`)
-            ui.horizontal(|ui| {
-                Frame::NONE
-                    .fill(p.bg_selected)
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("WHEN")
-                                .size(11.0)
-                                .strong()
-                                .color(p.accent_text),
-                        );
-                    });
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                symbol(ui, Glyph::Play, p.accent_text);
                 ui.label(
                     RichText::new(&group.title)
+                        .size(size + 1.)
                         .strong()
-                        .size(font_px + 1.0)
                         .color(p.text_primary),
                 );
                 if !group.params.is_empty() {
                     ui.label(
                         RichText::new(format!("({})", group.params.join(", ")))
                             .monospace()
-                            .size(font_px - 1.5)
+                            .size(size - 1.)
                             .color(p.accent_text),
                     );
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button("View in Text")
-                        .on_hover_text("Highlight this `on ...` handler in Text view")
-                        .clicked()
-                    {
-                        *mutation = Some(PendingCardMutation::JumpToText { span: group.span });
-                    }
-                });
+                let slack = (ui.available_size_before_wrap().x - 80.).max(0.);
+                if slack > 0. {
+                    ui.add_space(slack);
+                }
+                if control(
+                    ui,
+                    studio,
+                    Glyph::Console,
+                    "Text",
+                    "View in Text",
+                    Role::Button,
+                    false,
+                ) {
+                    *mutation = Some(PendingCardMutation::JumpToText { span: group.span });
+                }
             });
-
-            ui.add_space(8.0);
+            ui.separator();
             for card in &group.cards {
-                draw_single_script_card(ui, studio, card, font_px, mutation);
-                ui.add_space(6.0);
+                draw_card(ui, studio, card, mutation);
             }
-
-            ui.add_space(4.0);
-            let add_btn = ui.button(
-                RichText::new("+ Add \"Say a line\" card")
-                    .size(12.5)
-                    .color(p.accent_text),
-            );
-            add_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Add Say a line card to event")
-            });
-            if add_btn.clicked() {
+            if control(
+                ui,
+                studio,
+                Glyph::Plus,
+                "Add dialogue",
+                "Add Say a line card to event",
+                Role::Button,
+                false,
+            ) {
                 *mutation = Some(PendingCardMutation::AppendSay {
                     handler_span: group.span,
                 });
@@ -2318,81 +1655,137 @@ fn draw_event_card_group(
         });
 }
 
-fn draw_single_script_card(
+fn branch(
     ui: &mut Ui,
     studio: &StudioState,
-    card: &ScriptCard,
-    font_px: f32,
+    cards: &[ScriptCard],
     mutation: &mut Option<PendingCardMutation>,
 ) {
     let p = palette_for(studio.theme);
-    let is_selected = studio.scripts.selected_span == Some(card.span);
-    let card_stroke = if is_selected {
-        Stroke::new(1.5, p.copper)
-    } else {
-        Stroke::new(1.0, p.border_default)
-    };
+    // At deep nesting levels keep the inputs usable instead of squeezing
+    // another pair of card frames into the remaining width.
+    let inset = if ui.available_width() >= 260. { 16 } else { 0 };
+    let content = Frame::NONE
+        .inner_margin(Margin {
+            left: inset,
+            ..Margin::ZERO
+        })
+        .show(ui, |ui| {
+            for card in cards {
+                draw_card(ui, studio, card, mutation);
+            }
+        });
+    if inset > 0 {
+        let rect = content.response.rect;
+        ui.painter().vline(
+            rect.left() + 6.,
+            rect.y_range(),
+            Stroke::new(1.5, p.border_default),
+        );
+    }
+}
 
+fn draw_card(
+    ui: &mut Ui,
+    studio: &StudioState,
+    card: &ScriptCard,
+    mutation: &mut Option<PendingCardMutation>,
+) {
+    let p = palette_for(studio.theme);
+    let size = studio.scripts.font_size_px;
+    let selected = studio.scripts.selected_span == Some(card.span);
+    let fill = if selected { p.bg_selected } else { p.bg_raised };
+    let jump = PendingCardMutation::JumpToText { span: card.span };
     match &card.kind {
+        ScriptCardKind::If {
+            condition,
+            then_cards,
+            else_cards,
+            ..
+        } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("If").size(size).strong().color(p.accent_text));
+                ui.label(
+                    RichText::new(condition)
+                        .monospace()
+                        .size(size - 1.)
+                        .color(p.text_primary),
+                );
+            });
+            branch(ui, studio, then_cards, mutation);
+            if !else_cards.is_empty() {
+                ui.label(
+                    RichText::new("Otherwise")
+                        .size(size - 1.)
+                        .strong()
+                        .color(p.accent_text),
+                );
+                branch(ui, studio, else_cards, mutation);
+            }
+        }
         ScriptCardKind::Say {
             text,
             literal_span,
             recipient,
         } => {
             Frame::NONE
-                .fill(p.bg_raised)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(card_stroke)
-                .inner_margin(Margin::symmetric(12, 8))
+                .fill(fill)
+                .corner_radius(5.)
+                .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new("THEN · Say a line")
+                            RichText::new("Say a line")
+                                .size(13.)
                                 .strong()
-                                .size(12.5)
-                                .color(p.copper),
+                                .color(p.copper_text),
                         );
                         ui.label(
                             RichText::new(format!("to {recipient}"))
+                                .size(12.5)
                                 .monospace()
-                                .size(12.0)
                                 .color(p.text_secondary),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .small_button("</>")
-                                .on_hover_text("Show in Text")
-                                .clicked()
-                            {
-                                *mutation =
-                                    Some(PendingCardMutation::JumpToText { span: card.span });
-                            }
-                        });
+                        let slack = (ui.available_size_before_wrap().x - 36.).max(0.);
+                        if slack > 0. {
+                            ui.add_space(slack);
+                        }
+                        if control(
+                            ui,
+                            studio,
+                            Glyph::Console,
+                            "",
+                            "Show in Text",
+                            Role::Button,
+                            false,
+                        ) {
+                            *mutation = Some(jump);
+                        }
                     });
-                    ui.add_space(4.0);
-                    if let Some(lit_sp) = literal_span {
+                    if let Some(span) = literal_span {
                         let mut buf = text.clone();
-                        let resp = ui.add(
+                        let response = ui.add(
                             TextEdit::singleline(&mut buf)
-                                .font(FontId::new(font_px, FontFamily::Proportional))
+                                .font(FontId::proportional(size))
                                 .desired_width(f32::INFINITY),
                         );
-                        remember_editor_focus(&resp);
-                        note_line_box(ui.ctx(), cards_line_boxes_id(), resp.id);
-                        resp.widget_info(|| {
+                        remember_editor_focus(&response);
+                        note_line_box(ui.ctx(), cards_line_boxes_id(), response.id);
+                        response.widget_info(|| {
                             WidgetInfo::labeled(Role::TextInput, true, "Dialogue line text")
                         });
-                        if resp.changed() {
+                        if response.changed() {
                             *mutation = Some(PendingCardMutation::EditSay {
-                                span: *lit_sp,
+                                span: *span,
                                 text: buf,
                             });
                         }
                     } else {
                         ui.label(
-                            RichText::new(format!("Expression: {text}"))
+                            RichText::new(text)
                                 .monospace()
-                                .size(font_px - 1.0)
+                                .size(size - 1.)
                                 .color(p.text_primary),
                         );
                     }
@@ -2404,429 +1797,360 @@ fn draw_single_script_card(
             value_span,
             bool_literal,
         } => {
-            Frame::NONE
-                .fill(p.bg_raised)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(card_stroke)
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Remember state")
-                                .strong()
-                                .size(12.5)
-                                .color(p.accent_text),
-                        );
-                        ui.label(
-                            RichText::new(name)
-                                .monospace()
-                                .strong()
-                                .size(font_px - 1.0)
-                                .color(p.text_primary),
-                        );
-                        ui.label(RichText::new("=").size(12.5).color(p.text_tertiary));
-                        if let Some(cur_b) = bool_literal {
-                            if ui
-                                .selectable_label(*cur_b, if *cur_b { "true" } else { "false" })
-                                .on_hover_text("Click to toggle boolean literal in `.pscript`")
-                                .clicked()
-                            {
-                                *mutation = Some(PendingCardMutation::ToggleBool {
-                                    span: *value_span,
-                                    val: !*cur_b,
-                                });
-                            }
-                        } else {
-                            ui.label(
-                                RichText::new(value_summary)
-                                    .monospace()
-                                    .size(font_px - 1.5)
-                                    .color(p.copper),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let edit_btn = ui.small_button("Edit in Text");
-                                edit_btn.widget_info(|| {
-                                    WidgetInfo::labeled(Role::Button, true, "Edit in Text")
-                                });
-                                if edit_btn.clicked() {
-                                    *mutation =
-                                        Some(PendingCardMutation::JumpToText { span: card.span });
-                                }
-                            });
-                        }
-                    });
-                });
-        }
-        ScriptCardKind::If {
-            condition,
-            then_cards,
-            else_cards,
-            ..
-        } => {
-            Frame::NONE
-                .fill(p.bg_sunken)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(card_stroke)
-                .inner_margin(Margin::symmetric(12, 9))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("IF").strong().size(12.0).color(p.accent_text));
-                        ui.label(
-                            RichText::new(condition)
-                                .monospace()
-                                .strong()
-                                .size(font_px - 1.0)
-                                .color(p.text_primary),
-                        );
-                    });
-                    ui.add_space(4.0);
-                    for tc in then_cards {
-                        draw_single_script_card(ui, studio, tc, font_px, mutation);
-                        ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Remember")
+                        .size(13.)
+                        .strong()
+                        .color(p.accent_text),
+                );
+                ui.label(
+                    RichText::new(format!("{name} ="))
+                        .size(size - 1.)
+                        .monospace()
+                        .color(p.text_primary),
+                );
+                if let Some(value) = bool_literal {
+                    if ui
+                        .selectable_label(*value, value.to_string())
+                        .on_hover_text("Toggle this value in the script")
+                        .clicked()
+                    {
+                        *mutation = Some(PendingCardMutation::ToggleBool {
+                            span: *value_span,
+                            val: !*value,
+                        });
                     }
-                    if !else_cards.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("OTHERWISE")
-                                .strong()
-                                .size(11.5)
-                                .color(p.text_tertiary),
-                        );
-                        ui.add_space(4.0);
-                        for ec in else_cards {
-                            draw_single_script_card(ui, studio, ec, font_px, mutation);
-                            ui.add_space(4.0);
-                        }
+                } else {
+                    ui.label(
+                        RichText::new(value_summary)
+                            .monospace()
+                            .size(size - 1.)
+                            .color(p.copper_text),
+                    );
+                    if edit_in_text(ui) {
+                        *mutation = Some(jump);
                     }
-                });
+                }
+            });
         }
         ScriptCardKind::ActionCall {
             target,
             args_summary,
             ..
         } => {
-            // A `do` of a registered action shows its Studio label ("Shake the camera · to: ...");
-            // the caption comes from the card alone, so a stale card keeps it. Display-only: the
-            // card still offers just "Edit in Text".
+            // The registered caption belongs to the card even when the draft is stale.
             let caption = action_card_caption(&studio.scripts.drafts.behavior_registry, card)
                 .unwrap_or_else(|| format!("Action · {target}({args_summary})"));
-            Frame::NONE
-                .fill(p.bg_raised)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(card_stroke)
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(caption)
-                                .monospace()
-                                .size(font_px - 1.5)
-                                .color(p.text_primary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let edit_btn = ui.small_button("Edit in Text");
-                            edit_btn.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Edit in Text")
-                            });
-                            if edit_btn.clicked() {
-                                *mutation =
-                                    Some(PendingCardMutation::JumpToText { span: card.span });
-                            }
-                        });
-                    });
-                });
+            if source_card(ui, &caption, size, p.text_primary, fill) {
+                *mutation = Some(jump);
+            }
         }
         ScriptCardKind::AfterTicks {
             delay_summary,
             trigger,
         } => {
-            Frame::NONE
-                .fill(p.bg_raised)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(card_stroke)
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Timer · after {delay_summary} ticks emit {trigger}"
-                            ))
-                            .monospace()
-                            .size(font_px - 1.5)
-                            .color(p.copper),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let edit_btn = ui.small_button("Edit in Text");
-                            edit_btn.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Edit in Text")
-                            });
-                            if edit_btn.clicked() {
-                                *mutation =
-                                    Some(PendingCardMutation::JumpToText { span: card.span });
-                            }
-                        });
-                    });
-                });
+            let timer = format!("After {delay_summary} ticks emit {trigger}");
+            if source_card(ui, &timer, size, p.copper_text, fill) {
+                *mutation = Some(jump);
+            }
         }
         ScriptCardKind::SourceBacked { summary } => {
-            Frame::NONE
-                .fill(p.bg_raised)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(card_stroke)
-                .inner_margin(Margin::symmetric(12, 7))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(summary)
-                                .monospace()
-                                .size(font_px - 1.5)
-                                .color(p.text_secondary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let edit_btn = ui.small_button("Edit in Text");
-                            edit_btn.widget_info(|| {
-                                WidgetInfo::labeled(Role::Button, true, "Edit in Text")
-                            });
-                            if edit_btn.clicked() {
-                                *mutation =
-                                    Some(PendingCardMutation::JumpToText { span: card.span });
-                            }
-                        });
-                    });
-                });
+            if source_card(ui, summary, size, p.text_secondary, fill) {
+                *mutation = Some(jump);
+            }
         }
     }
 }
 
-fn draw_text_editor(ui: &mut Ui, _ctx: &egui::Context, studio: &mut StudioState) {
-    let p = palette_for(studio.theme);
-    let font_px = studio.scripts.font_size_px;
+fn source_card(ui: &mut Ui, caption: &str, size: f32, color: Color32, fill: Color32) -> bool {
+    Frame::NONE
+        .fill(fill)
+        .inner_margin(Margin::symmetric(10, 7))
+        .corner_radius(5.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(caption)
+                        .monospace()
+                        .size(size - 1.)
+                        .color(color),
+                );
+                edit_in_text(ui)
+            })
+            .inner
+        })
+        .inner
+}
 
-    let Some(doc_snap) = studio.scripts.active_doc().cloned() else {
+fn edit_in_text(ui: &mut Ui) -> bool {
+    let edit = ui.small_button("Edit in Text");
+    edit.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Edit in Text"));
+    edit.clicked()
+}
+
+fn draw_trigger_controls(
+    ui: &mut egui::Ui,
+    studio: &mut StudioState,
+    groups: &[engine_script::EventCardGroup],
+    stale: bool,
+) {
+    ui.menu_button("Add event trigger", |ui| {
+        let registry = &studio.scripts.drafts.behavior_registry;
+        let triggers = registry
+            .triggers()
+            .map(|t| {
+                let exists = groups.iter().any(|g| {
+                    registry
+                        .resolve_trigger(&g.trigger)
+                        .is_some_and(|r| r.id == t.id)
+                });
+                (t.clone(), exists)
+            })
+            .collect::<Vec<_>>();
+        for (trigger, exists) in triggers {
+            if ui
+                .add_enabled(!stale && !exists, egui::Button::new(trigger.label))
+                .on_hover_text(trigger.help)
+                .clicked()
+            {
+                studio.last_error_banner = studio.add_script_event(&trigger.id).err();
+                ui.close();
+            }
+        }
+    });
+    if let Some(owner) = studio.scripts.owner_entity
+        && groups
+            .iter()
+            .any(|g| matches!(g.trigger.as_str(), "enter_zone" | "patina.enter_zone"))
+        && ui
+            .button("Set owner as trigger area")
+            .on_hover_text("Edit the sensor size and offset in the map inspector.")
+            .clicked()
+    {
+        studio.last_error_banner = studio
+            .set_entity_property(
+                owner,
+                "engine.collider2d",
+                "sensor",
+                serde_json::json!(true),
+                None,
+            )
+            .err()
+            .map(|e| e.to_string());
+    }
+}
+
+fn draw_dialogue_panel(
+    ui: &mut egui::Ui,
+    groups: &[engine_script::EventCardGroup],
+    stale: bool,
+    mutation: &mut Option<PendingCardMutation>,
+) {
+    for group in groups {
+        ui.strong(&group.title);
+        let mut lines = Vec::new();
+        crate::triggers::dialogue_lines(&group.cards, &group.trigger, &mut lines);
+        for line in lines {
+            ui.label(format!("{} · to {}", line.branch, line.recipient));
+            if let Some(span) = line.literal {
+                let mut edit = line.text.to_owned();
+                let resp = ui.add_enabled(
+                    !stale,
+                    egui::TextEdit::singleline(&mut edit)
+                        .id(egui::Id::unique(("dialogue_line", span.start))),
+                );
+                remember_editor_focus(&resp);
+                note_line_box(ui.ctx(), cards_line_boxes_id(), resp.id);
+                if resp.changed() {
+                    *mutation = Some(PendingCardMutation::EditSay { span, text: edit });
+                }
+            } else {
+                ui.monospace(line.text);
+            }
+        }
+        let has_recipient = matches!(
+            group.trigger.as_str(),
+            "interact" | "patina.interact" | "enter_zone" | "patina.enter_zone"
+        ) || group.params.iter().any(|p| p == "player");
+        if ui
+            .add_enabled(
+                !stale && has_recipient,
+                egui::Button::new("Add dialogue line"),
+            )
+            .clicked()
+        {
+            *mutation = Some(PendingCardMutation::AppendSay {
+                handler_span: group.span,
+            });
+        }
+    }
+}
+
+/// Tint leading keywords and full-line comments without rewriting text.
+/// Byte offsets used by Cards and diagnostics still address the exact source.
+fn source_layout(source: &str, font: &FontId, p: &PatinaPalette) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut append = |text: &str, color| {
+        if !text.is_empty() {
+            job.append(
+                text,
+                0.,
+                egui::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+    };
+    for line in source.split_inclusive('\n') {
+        let rest = line.trim_start();
+        if rest.starts_with('#') {
+            append(line, p.text_tertiary);
+            continue;
+        }
+        let token = rest.split_whitespace().next().unwrap_or("");
+        let color = match token {
+            "object" | "module" | "import" | "on" | "proc" | "verb" | "signal" | "state"
+            | "param" => p.accent_text,
+            "do" | "say" | "call" | "set" | "after" | "emit" => p.copper_text,
+            "if" | "else" | "end" | "return" => p.info,
+            _ => p.text_primary,
+        };
+        let end = line.len() - rest.len() + token.len();
+        append(&line[..end], color);
+        append(&line[end..], p.text_primary);
+    }
+    if source.is_empty() {
+        job.append(
+            "",
+            0.,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: p.text_primary,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+fn draw_text_editor(ui: &mut Ui, studio: &mut StudioState) {
+    let p = palette_for(studio.theme);
+    let font = FontId::monospace(studio.scripts.font_size_px);
+    let pending_reveal = studio.scripts.reveal_span_in_text.take();
+    let Some(doc) = studio.scripts.active_doc() else {
         ui.label("No active script selected.");
         return;
     };
-
-    let err_lines: std::collections::BTreeSet<u32> = doc_snap
+    let highlighted = studio.scripts.selected_span;
+    let err_lines: std::collections::BTreeSet<u32> = doc
         .compile
         .diagnostics
         .iter()
-        .filter(|d| d.severity == DiagnosticSeverity::Error)
-        .map(|d| d.span.line)
+        .filter(|diag| diag.severity == DiagnosticSeverity::Error)
+        .map(|diag| diag.span.line)
         .collect();
-
-    // Reserve space at bottom for the inline QuickFix card if an error is present + hint strip!
-    let diag_to_show = studio
-        .scripts
-        .selected_diagnostic
-        .and_then(|i| doc_snap.compile.diagnostics.get(i).cloned())
-        .or_else(|| doc_snap.compile.diagnostics.first().cloned());
-
-    ScrollArea::vertical()
+    let path = doc.asset_path.clone();
+    let mut edit_buf = doc.source.clone();
+    start_script_box_for(ui.ctx(), script_text_box_id(), doc);
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _width: f32| {
+        ui.fonts_mut(|fonts| fonts.layout_job(source_layout(text.as_str(), &font, p)))
+    };
+    ScrollArea::both()
         .id_salt("patina_pscript_code_scroll")
-        .max_height(if diag_to_show.is_some() {
-            (ui.available_height() - 165.0).max(200.0)
-        } else {
-            (ui.available_height() - 36.0).max(200.0)
-        })
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            Frame::NONE
-                .fill(p.bg_sunken)
-                .corner_radius(CornerRadius::same(8))
-                .stroke(Stroke::new(1.0, p.border_default))
-                .inner_margin(Margin::symmetric(10, 10))
-                .show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        // Line-numbered gutter: neutral grey for normal lines, error red ONLY on diagnostic lines!
-                        let line_count = doc_snap.source.lines().count().max(1);
-                        let mut gutter_job = egui::text::LayoutJob::default();
-                        let mono_font = FontId::new(font_px, FontFamily::Monospace);
-                        for ln in 1..=line_count {
-                            let is_err_line = err_lines.contains(&(ln as u32));
-                            let suffix = if ln < line_count { "\n" } else { "" };
-                            let seg = if is_err_line {
-                                format!("⊗ {ln:>2}{suffix}")
-                            } else {
-                                format!("  {ln:>2}{suffix}")
-                            };
-                            gutter_job.append(
-                                &seg,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: mono_font.clone(),
-                                    color: if is_err_line {
-                                        p.error
-                                    } else {
-                                        p.text_tertiary
-                                    },
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                        ui.add(egui::Label::new(gutter_job).selectable(false));
-
-                        ui.separator();
-
-                        let mut edit_buf = doc_snap.source.clone();
-                        let pending_reveal = studio.scripts.reveal_span_in_text.take();
-                        start_script_box_for(ui.ctx(), script_text_box_id(), &doc_snap);
-                        let mut te_out = TextEdit::multiline(&mut edit_buf)
-                            .id(script_text_box_id())
-                            .font(FontId::new(font_px, FontFamily::Monospace))
-                            .code_editor()
-                            .margin(Margin::ZERO)
-                            .frame(Frame::NONE)
-                            .desired_rows(18)
-                            .desired_width(f32::INFINITY)
-                            .lock_focus(true)
-                            .show(ui);
-
-                        if let Some(span) = pending_reveal {
-                            let lo = byte_to_char_index(&edit_buf, span.range().start);
-                            let hi = byte_to_char_index(
-                                &edit_buf,
-                                span.range().end.max(span.range().start),
-                            );
-                            let range = egui::text::CCursorRange::two(
-                                egui::text::CCursor::new(lo),
-                                egui::text::CCursor::new(hi),
-                            );
-                            te_out.state.cursor.set_char_range(Some(range));
-                            te_out.state.store(ui.ctx(), te_out.response.id);
-                            te_out.response.request_focus();
-                            let start_rect = te_out
-                                .galley
-                                .pos_from_cursor(egui::text::CCursor::new(lo))
-                                .translate(te_out.galley_pos.to_vec2());
-                            let end_rect = te_out
-                                .galley
-                                .pos_from_cursor(egui::text::CCursor::new(hi))
-                                .translate(te_out.galley_pos.to_vec2());
-                            ui.scroll_to_rect(
-                                start_rect.union(end_rect).expand2(vec2(0.0, 28.0)),
-                                Some(Align::Center),
-                            );
-                        }
-
-                        remember_editor_focus(&te_out.response);
-                        te_out.response.widget_info(|| {
-                            WidgetInfo::labeled(
-                                Role::MultilineTextInput,
-                                true,
-                                format!("Patina Script source editor for {}", doc_snap.asset_path),
-                            )
-                        });
-                        if te_out.response.changed() {
-                            studio.update_active_script_source(edit_buf);
-                            script_box_made(
-                                ui.ctx(),
-                                script_text_box_id(),
-                                studio.scripts.active_doc(),
-                            );
-                        }
-                    });
-                });
-        });
-
-    // Inline Diagnostic + 1-key QuickFix Card (`docs/studio-design/script-editor-broken-play-dark.png`)!
-    if let Some(diag) = diag_to_show {
-        let (label, color) = diagnostic_style(diag.severity, p);
-        ui.add_space(8.0);
-        Frame::NONE
-            .fill(p.bg_raised)
-            .corner_radius(CornerRadius::same(9))
-            .stroke(Stroke::new(1.5, color))
-            .inner_margin(Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("! {}", diag.title))
-                            .strong()
-                            .size(14.0)
-                            .color(p.text_primary),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · line {} · {label}",
-                                diag.code, diag.span.line
-                            ))
-                            .monospace()
-                            .size(12.0)
-                            .color(color),
-                        );
-                    });
-                });
-
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new(&diag.message)
-                        .size(13.0)
-                        .color(p.text_secondary),
+            ui.horizontal_top(|ui| {
+                let last = edit_buf.split('\n').count().max(99);
+                let numbers =
+                    ui.painter()
+                        .layout_no_wrap(last.to_string(), font.clone(), p.text_tertiary);
+                ui.add_space(numbers.size().x + 23.);
+                let width = ui.available_width();
+                let mut te_out = TextEdit::multiline(&mut edit_buf)
+                    .id(script_text_box_id())
+                    .code_editor()
+                    .font(font.clone())
+                    .layouter(&mut layouter)
+                    .margin(Margin::ZERO)
+                    .frame(Frame::NONE)
+                    .desired_rows(18)
+                    .desired_width(width)
+                    .lock_focus(true)
+                    .show(ui);
+                // Draw only the visible rows in the gutter. Each number uses
+                // the baseline of its own laid-out row, including empty lines.
+                let x = te_out.galley_pos.x - 12.;
+                ui.painter().vline(
+                    x,
+                    ui.clip_rect().y_range(),
+                    Stroke::new(1., p.border_subtle),
                 );
-
-                if let Some(ref qf) = diag.quick_fix {
-                    ui.add_space(6.0);
-                    Frame::NONE
-                        .fill(p.bg_selected)
-                        .corner_radius(CornerRadius::same(7))
-                        .stroke(Stroke::new(1.0, p.accent))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Did you mean `{}`?", qf.replacement))
-                                        .size(12.5)
-                                        .color(p.text_primary),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let qf_btn = egui::Button::new(
-                                        RichText::new(format!("{}   Ctrl+.", qf.title))
-                                            .strong()
-                                            .size(12.5)
-                                            .color(Color32::from_rgb(12, 26, 22)),
-                                    )
-                                    .fill(p.accent);
-                                    let qf_resp = ui.add(qf_btn);
-                                    qf_resp.widget_info(|| {
-                                        WidgetInfo::labeled(Role::Button, true, &qf.title)
-                                    });
-                                    paint_focus_ring(ui, &qf_resp, studio.theme);
-                                    if qf_resp.clicked() {
-                                        studio.apply_selected_script_quick_fix();
-                                    }
-                                });
-                            });
-                        });
+                for (row, placed) in (1u32..).zip(&te_out.galley.rows) {
+                    let y = te_out.galley_pos.y + placed.pos.y;
+                    if y < ui.clip_rect().top() - font.size * 2. {
+                        continue;
+                    }
+                    if y > ui.clip_rect().bottom() {
+                        break;
+                    }
+                    let ink = if err_lines.contains(&row) {
+                        p.error
+                    } else if highlighted.is_some_and(|s| row >= s.line && row <= s.end_line) {
+                        p.accent_text
+                    } else {
+                        p.text_tertiary
+                    };
+                    ui.painter().text(
+                        Pos2::new(x - 10., y),
+                        egui::Align2::RIGHT_TOP,
+                        row.to_string(),
+                        font.clone(),
+                        ink,
+                    );
+                }
+                if let Some(span) = pending_reveal {
+                    let lo = byte_to_char_index(&edit_buf, span.range().start);
+                    let hi =
+                        byte_to_char_index(&edit_buf, span.range().end.max(span.range().start));
+                    let range = egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(lo),
+                        egui::text::CCursor::new(hi),
+                    );
+                    te_out.state.cursor.set_char_range(Some(range));
+                    te_out.state.store(ui.ctx(), te_out.response.id);
+                    te_out.response.request_focus();
+                    let start_rect = te_out
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(lo))
+                        .translate(te_out.galley_pos.to_vec2());
+                    let end_rect = te_out
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(hi))
+                        .translate(te_out.galley_pos.to_vec2());
+                    ui.scroll_to_rect(
+                        start_rect.union(end_rect).expand2(vec2(0.0, 28.0)),
+                        Some(Align::Center),
+                    );
                 }
 
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .small_button(RichText::new("Learn more (F1)").color(p.accent_text))
-                        .clicked()
-                    {
-                        studio.scripts.open_help_for_symbol("say");
-                    }
-                    if ui.small_button("Show in Problems").clicked() {
-                        studio.scripts.left_tab = ScriptLeftTab::Problems;
-                    }
+                remember_editor_focus(&te_out.response);
+                te_out.response.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::MultilineTextInput,
+                        true,
+                        format!("Patina Script source editor for {}", path),
+                    )
                 });
+                if te_out.response.changed() {
+                    studio.update_active_script_source(edit_buf);
+                    script_box_made(ui.ctx(), script_text_box_id(), studio.scripts.active_doc());
+                }
             });
-    }
-
-    // Bottom discoverable shortcut hint strip
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(
-                "Text view  ·  F1 help manual  ·  F8 next problem  ·  Ctrl+. apply quick fix  ·  Ctrl+S save draft (even with errors)",
-            )
-            .size(11.5)
-            .color(p.text_tertiary),
-        );
-    });
+        });
 }
 
 /// Converts a UTF-8 byte offset inside `s` to a `char` index for `egui::text::CCursor`.
@@ -2867,4 +2191,107 @@ fn script_problems_shows_ignored_ids_as_warnings_that_allow_play() {
             .count(),
         2
     );
+}
+
+#[test]
+fn source_layout_preserves_every_script_byte() {
+    let p = palette_for(crate::state::StudioTheme::PatinaDark);
+    for source in [
+        "",
+        "\n\n",
+        "  # Rowan’s sign\r\nobject 樹\r\n\ton interact(player)\n    say \"🌿\" to player\n  end\nend\n",
+    ] {
+        let job = source_layout(source, &FontId::monospace(15.), p);
+        assert_eq!(job.text, source);
+        let end = job.sections.iter().fold(0, |cursor, section| {
+            let start: usize = section.byte_range.start.into();
+            let end: usize = section.byte_range.end.into();
+            assert_eq!(start, cursor);
+            assert!(source.get(start..end).is_some());
+            end
+        });
+        assert_eq!(end, source.len());
+    }
+}
+
+#[test]
+fn script_strip_navigates_real_panels_without_discarding_the_draft() {
+    use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install_studio_fonts(&ctx);
+    let mut state = StudioUiInteraction::new();
+    let mut studio = StudioState::new_with_sample();
+    studio.apply_script_showcase(ScriptViewMode::Cards);
+    let draft = studio.scripts.active_doc().unwrap().draft_rev;
+    let mut frame = |studio: &mut StudioState, width: f32, click: Option<NodeId>| {
+        state.visible_panels.clear();
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 540.))),
+            ..Default::default()
+        };
+        if let Some(target_node) = click {
+            input
+                .events
+                .push(egui::Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node,
+                    data: None,
+                }));
+        }
+        let mut out = ctx.run_ui(input, |ui| {
+            draw_script_workspace(
+                ui,
+                &ctx,
+                studio,
+                &mut state,
+                egui::TextureId::default(),
+                width < 1180.,
+            );
+        });
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let nodes = tree
+            .nodes
+            .into_iter()
+            .filter_map(|(id, node)| Some((node.label()?.to_owned(), id)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        (state.visible_panels.clone(), nodes)
+    };
+    let (wide, _) = frame(&mut studio, 1440., None);
+    assert!(wide.contains(&"script_outline") && wide.contains(&"script_help"));
+    studio.scripts.set_help_open(false);
+    let (_, controls) = frame(&mut studio, 800., None);
+    frame(&mut studio, 800., Some(controls["Dialogue"]));
+    let (_, expanded) = frame(&mut studio, 800., None);
+    assert!(expanded.contains_key("Add dialogue line"));
+    for (button, shown, hidden) in [
+        ("Text code view for .pscript", "script_text", "script_cards"),
+        (
+            "Toggle offline Patina Script Help manual (F1)",
+            "script_help",
+            "script_outline",
+        ),
+        ("Project Files (Ctrl+Shift+E)", "files", "script_help"),
+        ("Outline", "script_outline", "files"),
+        (
+            "Find and replace in script (Ctrl+F)",
+            "script_find",
+            "files",
+        ),
+        ("Problems", "script_problems", "script_outline"),
+    ] {
+        let (_, controls) = frame(&mut studio, 800., None);
+        frame(&mut studio, 800., Some(controls[button]));
+        let (visible, _) = frame(&mut studio, 800., None);
+        assert!(
+            visible.contains(&shown) && !visible.contains(&hidden),
+            "{button} {visible:?}"
+        );
+    }
+    let (_, controls) = frame(&mut studio, 800., None);
+    frame(&mut studio, 800., Some(controls["Return to Map workspace"]));
+    assert_eq!(studio.scripts.surface, WorkspaceSurface::Map);
+    assert_eq!(studio.scripts.active_doc().unwrap().draft_rev, draft);
 }

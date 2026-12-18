@@ -1,0 +1,584 @@
+//! One action strip. Keep the hit area and accessibility name when text collapses.
+use super::*;
+
+pub(super) fn button(
+    ui: &mut Ui,
+    theme: StudioTheme,
+    icon: Glyph,
+    visible: &str,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let p = palette_for(theme);
+    let play = matches!(icon, Glyph::Play | Glyph::Stop);
+    let font = FontId::proportional(13.5);
+    let text_w = if visible.is_empty() {
+        0.
+    } else {
+        ui.painter()
+            .layout_no_wrap(visible.to_owned(), font.clone(), p.text_primary)
+            .size()
+            .x
+            + 9.
+    };
+    let width = 32. + text_w + if play { 14. } else { 0. };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 31.), Sense::hover());
+    let id = if play {
+        Id::unique("patina_primary_play_stop_btn")
+    } else {
+        ui.scope_id().with(label)
+    };
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, response.enabled(), label));
+    let (ink, bg) = if !response.enabled() {
+        (p.text_disabled, Color32::TRANSPARENT)
+    } else if play {
+        (
+            p.text_on_copper,
+            if response.hovered() {
+                p.copper_text
+            } else {
+                p.copper
+            },
+        )
+    } else if active {
+        (p.accent_text, p.bg_selected)
+    } else if response.hovered() {
+        (p.text_primary, p.bg_hover)
+    } else {
+        (
+            if visible.is_empty() {
+                p.text_secondary
+            } else {
+                p.text_primary
+            },
+            Color32::TRANSPARENT,
+        )
+    };
+    let glyph_x = if visible.is_empty() {
+        rect.center().x
+    } else {
+        rect.left() + 16. + if play { 6. } else { 0. }
+    };
+    let glyph = Pos2::new(glyph_x, rect.center().y);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 5., bg);
+    icons::draw(
+        painter,
+        Rect::from_center_size(glyph, vec2(18., 18.)),
+        icon,
+        ink,
+    );
+    if !visible.is_empty() {
+        painter.text(
+            glyph + vec2(14., 0.),
+            Align2::LEFT_CENTER,
+            visible,
+            font,
+            ink,
+        );
+    }
+    paint_focus_ring(ui, &response, theme);
+    response.on_hover_text(label)
+}
+
+fn divider(ui: &mut Ui, theme: StudioTheme) {
+    let (r, _) = ui.allocate_exact_size(vec2(12., 20.), Sense::hover());
+    ui.painter().line_segment(
+        [r.center_top(), r.center_bottom()],
+        Stroke::new(1., palette_for(theme).border_default),
+    );
+}
+
+pub(super) fn map_tools(
+    ui: &mut Ui,
+    s: &mut StudioState,
+    state: &mut StudioUiInteraction,
+    compact: bool,
+) {
+    for (tool, icon) in [
+        (StudioTool::Select, Glyph::Select),
+        (StudioTool::Move, Glyph::Move),
+        (StudioTool::Brush, Glyph::Brush),
+        (StudioTool::Eraser, Glyph::Eraser),
+        (StudioTool::Fill, Glyph::Fill),
+    ] {
+        let active = s.active_tool == tool;
+        let name = if compact && !active { "" } else { tool.label() };
+        let label = format!("{} tool ({})", tool.label(), tool.shortcut());
+        if button(ui, s.theme, icon, name, &label, active).clicked() {
+            s.execute_command_action(CommandAction::SelectTool(tool));
+            s.simple_tab = match tool {
+                StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill => SimpleTab::Tiles,
+                StudioTool::Move | StudioTool::Select => SimpleTab::Inspector,
+            };
+            state.workspace.hide_inspector = false;
+        }
+    }
+}
+
+pub(super) fn strip(
+    root: &mut Ui,
+    s: &mut StudioState,
+    state: &mut StudioUiInteraction,
+    map: Option<&Surface>,
+    narrow: bool,
+) {
+    let p = palette_for(s.theme);
+    let width = root.available_width();
+    let theme = s.theme;
+    let tiny = width < 810.;
+    Panel::top("workspace_actions")
+        .exact_size(48.)
+        .frame(
+            Frame::NONE
+                .fill(p.bg_panel)
+                .inner_margin(Margin::symmetric(12, 7)),
+        )
+        .show(root, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                if s.pie.is_none() {
+                    let script = s.scripts.surface == WorkspaceSurface::Script;
+                    let project_visible = !script
+                        && !s.focus_map_view
+                        && !state.workspace.hide_navigation
+                        && (!narrow
+                            || (!state.workspace.compact_inspector
+                                && mode(s) != DiagnosticsMode::Panel));
+                    if button(
+                        ui,
+                        theme,
+                        Glyph::PanelLeft,
+                        if width >= 1220. { "Project" } else { "" },
+                        if script {
+                            "Show project files (Ctrl+Shift+E)"
+                        } else {
+                            "Show or hide project and scenes"
+                        },
+                        project_visible,
+                    )
+                    .clicked()
+                    {
+                        if script {
+                            s.execute_command_action(CommandAction::ToggleProjectFiles);
+                        } else if narrow
+                            && (state.workspace.compact_inspector
+                                || mode(s) == DiagnosticsMode::Panel)
+                        {
+                            state.workspace.compact_inspector = false;
+                            state.workspace.hide_navigation = false;
+                            if mode(s) == DiagnosticsMode::Panel {
+                                set_mode(s, DiagnosticsMode::Off);
+                            }
+                        } else {
+                            state.workspace.hide_navigation = project_visible;
+                        }
+                        s.focus_map_view = false;
+                    }
+                    if width >= 800. || map.is_none() {
+                        divider(ui, theme);
+                        if button(ui, theme, Glyph::Save, "", "Save all (Ctrl+Alt+S)", false)
+                            .clicked()
+                        {
+                            s.execute_command_action(CommandAction::SaveAll);
+                        }
+                        let (undos, redos) = s.document_history_counts();
+                        for (icon, label, action, enabled) in [
+                            (Glyph::Undo, "Undo (Ctrl+Z)", CommandAction::Undo, undos > 0),
+                            (
+                                Glyph::Redo,
+                                "Redo (Ctrl+Shift+Z)",
+                                CommandAction::Redo,
+                                redos > 0,
+                            ),
+                        ] {
+                            if ui
+                                .add_enabled_ui(enabled, |ui| {
+                                    button(ui, theme, icon, "", label, false)
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                s.execute_command_action(action);
+                            }
+                        }
+                        divider(ui, theme);
+                    }
+                    if let Some(map) = map {
+                        (map.tools)(ui, s, state, width < 1070.);
+                    }
+                } else {
+                    ui.add_space(6.);
+                    ui.label(semibold("Playing", 14.).color(p.accent_text));
+                    if !narrow {
+                        ui.label(
+                            RichText::new("WASD to walk    E to interact    Esc to stop")
+                                .size(13.)
+                                .color(p.text_secondary),
+                        );
+                    }
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    mcp::draw(ui, s, state);
+                    divider(ui, theme);
+                    let current = mode(s);
+                    if button(
+                        ui,
+                        theme,
+                        Glyph::Stats,
+                        if tiny { "" } else { "Stats" },
+                        "Toggle performance panel",
+                        current == DiagnosticsMode::Panel,
+                    )
+                    .clicked()
+                    {
+                        set_mode(
+                            s,
+                            if current == DiagnosticsMode::Panel {
+                                DiagnosticsMode::Off
+                            } else {
+                                DiagnosticsMode::Panel
+                            },
+                        );
+                    }
+                    let inspector_visible = !s.focus_map_view
+                        && current != DiagnosticsMode::Panel
+                        && !state.workspace.hide_inspector
+                        && (!narrow || state.workspace.compact_inspector);
+                    if s.pie.is_none()
+                        && map.is_some()
+                        && button(
+                            ui,
+                            theme,
+                            Glyph::PanelRight,
+                            "",
+                            "Show or hide inspector",
+                            inspector_visible,
+                        )
+                        .clicked()
+                    {
+                        if current == DiagnosticsMode::Panel {
+                            set_mode(s, DiagnosticsMode::Off);
+                        }
+                        if narrow {
+                            state.workspace.compact_inspector = !inspector_visible;
+                            state.workspace.hide_inspector = false;
+                        } else {
+                            state.workspace.hide_inspector = inspector_visible;
+                        }
+                        s.focus_map_view = false;
+                    }
+                    divider(ui, theme);
+                    let playing = s.pie.is_some();
+                    let (glyph, label, help) = if playing {
+                        (Glyph::Stop, "Stop", "Stop preview (Escape)")
+                    } else {
+                        (Glyph::Play, "Play", "Play scene (F5)")
+                    };
+                    if button(ui, theme, glyph, label, help, playing).clicked() {
+                        if playing {
+                            s.stop_play();
+                        } else {
+                            start_play_saving_focus(ui.ctx(), s, state);
+                        }
+                    }
+                });
+            });
+        });
+}
+
+pub(in crate::ui) fn view_controls(
+    ui: &mut Ui,
+    s: &mut StudioState,
+    state: &mut StudioUiInteraction,
+    compact: bool,
+) {
+    let p = palette_for(s.theme);
+    let width = ui.available_width();
+    let mut inline_summary = false;
+    Panel::top("viewport_tools")
+        .exact_size(39.)
+        .frame(
+            Frame::NONE
+                .fill(p.bg_app)
+                .inner_margin(Margin::symmetric(8, 3)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                if width > 310. && s.pie.is_none() {
+                    if button(
+                        ui,
+                        s.theme,
+                        Glyph::Grid,
+                        if width >= 630. { "Grid" } else { "" },
+                        "Tile grid (H)",
+                        s.camera().show_grid,
+                    )
+                    .clicked()
+                    {
+                        s.execute_command_action(CommandAction::ToggleGrid);
+                    }
+                    if width >= 475. {
+                        let snap = ui.selectable_label(s.snap_to_grid, "Snap");
+                        if snap.on_hover_text("Snap to grid (Alt+S)").clicked() {
+                            s.execute_command_action(CommandAction::ToggleSnapToGrid);
+                        }
+                    }
+                }
+                let projection = match s.camera().projection {
+                    GridProjection::Orthogonal => "Top down",
+                    GridProjection::Isometric2to1 => "Isometric",
+                };
+                if width >= 620. {
+                    let (bounds, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
+                    icons::draw(ui.painter(), bounds, Glyph::Settings, p.text_secondary);
+                }
+                ui.menu_button(
+                    if compact || width < 520. {
+                        "More"
+                    } else {
+                        projection
+                    },
+                    |ui| {
+                        ui.set_min_width(220.);
+                        draw_projection_menu(ui, s);
+                        ui.separator();
+                        for (label, active, action) in [
+                            ("Tile grid", s.camera().show_grid, CommandAction::ToggleGrid),
+                            (
+                                "Snap to grid",
+                                s.snap_to_grid,
+                                CommandAction::ToggleSnapToGrid,
+                            ),
+                            (
+                                "Collision",
+                                s.camera().show_collision,
+                                CommandAction::ToggleCollisionOverlay,
+                            ),
+                            (
+                                "Map bounds",
+                                s.camera().show_bounds,
+                                CommandAction::ToggleBounds,
+                            ),
+                            (
+                                "Camera frame",
+                                s.camera().show_camera_frame,
+                                CommandAction::ToggleCameraFrame,
+                            ),
+                        ] {
+                            if ui.selectable_label(active, label).clicked() {
+                                s.execute_command_action(action);
+                            }
+                        }
+                        ui.separator();
+                        for (label, m) in [
+                            ("Show frame rate", DiagnosticsMode::Summary),
+                            ("Full statistics", DiagnosticsMode::Panel),
+                            ("Hide statistics", DiagnosticsMode::Off),
+                        ] {
+                            if ui.selectable_label(mode(s) == m, label).clicked() {
+                                set_mode(s, m);
+                                ui.close();
+                            }
+                        }
+                    },
+                );
+                // Keep four 32pt controls, a zoom percentage and gaps at the end.
+                // The summary's wrapping layout can use all the remaining space.
+                let spare = ui.available_width() - 202.;
+                if mode(s) == DiagnosticsMode::Summary && spare >= 392. {
+                    state.visible_panels.push("diagnostics");
+                    inline_summary = true;
+                    ui.allocate_ui_with_layout(
+                        vec2(spare, 31.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().interact_size.y = 20.;
+                            diagnostics::summary(ui, s.current_stats());
+                        },
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(
+                        ui,
+                        s.theme,
+                        Glyph::Focus,
+                        "",
+                        "Focus viewport (F11)",
+                        s.focus_map_view,
+                    )
+                    .clicked()
+                    {
+                        s.execute_command_action(CommandAction::ToggleFocusView);
+                    }
+                    if width > 220.
+                        && button(ui, s.theme, Glyph::Fit, "", "Fit map in view (Home)", false)
+                            .clicked()
+                    {
+                        s.execute_command_action(CommandAction::ResetCameraView);
+                    }
+                    if width > 290. {
+                        if button(ui, s.theme, Glyph::ZoomIn, "", "Zoom in", false).clicked() {
+                            s.step_zoom(1);
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.0}%", s.camera().scale() * 100.))
+                                .monospace()
+                                .size(12.5)
+                                .color(p.text_secondary),
+                        );
+                        if button(ui, s.theme, Glyph::ZoomOut, "", "Zoom out", false).clicked() {
+                            s.step_zoom(-1);
+                        }
+                    }
+                });
+            });
+        });
+    if mode(s) == DiagnosticsMode::Summary && !inline_summary {
+        state.visible_panels.push("diagnostics");
+        Panel::top("viewport_cadence")
+            .frame(Frame::NONE.fill(p.bg_app).inner_margin(7))
+            .show(ui, |ui| diagnostics::summary(ui, s.current_stats()));
+    }
+}
+
+#[cfg(test)]
+mod responsive_toolbar {
+    use super::*;
+    use crate::ui::place_browser_tests::Window;
+
+    fn bounds(window: &Window, text: &str) -> Rect {
+        window.rect_where(text, |label, value, _| label == text || value == Some(text))
+    }
+
+    #[test]
+    fn compact_inspector_survives_stats_and_script_files_still_opens() {
+        let mut s = StudioState::new_with_sample();
+        s.files.project_name = "Studio project with a very long title".repeat(6);
+        s.open_project_file("behaviors/guide.pscript");
+        s.activate_open_tab(0);
+        let project = "Show or hide project and scenes";
+        let inspector = "Show or hide inspector";
+        let stats = "Toggle performance panel";
+        for width in [800., 810., 1024., 1070., 1220.] {
+            let mut window = Window::new(
+                |ui, _, s, state| {
+                    crate::ui::draw_studio_ui(
+                        ui,
+                        s,
+                        state,
+                        egui::TextureId::default(),
+                        egui::TextureId::default(),
+                        0.,
+                    );
+                },
+                vec2(width, 540.),
+            );
+            window.wait(&mut s, 2);
+            let mut previous = 0.;
+            for label in [
+                project,
+                "Save all (Ctrl+Alt+S)",
+                "Select tool (V)",
+                "Fill tool (G)",
+                "Play scene (F5)",
+                inspector,
+                stats,
+                "MCP off",
+            ] {
+                let r = bounds(&window, label);
+                assert!(
+                    r.left() >= previous && r.right() <= width,
+                    "{label} at {width}: {r:?} after {previous}"
+                );
+                previous = r.right();
+            }
+            let actions = bounds(&window, project);
+            let minimize = bounds(&window, "Minimize");
+            let title = window.rect_where("project title", |label, value, _| {
+                label.starts_with(&s.files.project_name)
+                    || value.is_some_and(|v| v.starts_with(&s.files.project_name))
+            });
+            assert!(title.right() <= minimize.left() && minimize.bottom() <= actions.top());
+            assert!(actions.bottom() <= bounds(&window, "Close tab guide.pscript").top());
+            if width == 800. {
+                window.click(&mut s, inspector);
+                bounds(&window, "Inspect");
+                window.click(&mut s, stats);
+                bounds(&window, "Close statistics");
+                window.click(&mut s, inspector);
+                bounds(&window, "Inspect");
+                window.click(&mut s, project);
+                bounds(&window, "Open project chooser");
+                s.activate_open_tab(1);
+                window.wait(&mut s, 2);
+                window.click(&mut s, "Show project files (Ctrl+Shift+E)");
+                assert_eq!(s.files.rail_mode, crate::project_files::LeftRailMode::Files);
+                assert_eq!(s.scripts.surface, WorkspaceSurface::Script);
+                s.activate_open_tab(0);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_summary_stays_clear_of_zoom_and_focus() {
+        use engine_debug::studio_stats::{Adapter, Frames, Resolution, Snapshot};
+        let mut s = StudioState::new_with_sample();
+        s.set_diagnostics(DiagnosticsMode::Summary).unwrap();
+        s.publish_display(
+            Snapshot {
+                version: 1,
+                frame_id: 5,
+                captured_unix_ms: 0,
+                scene: s.doc.name.clone(),
+                playing: false,
+                adapter: Adapter {
+                    name: "Fixture".into(),
+                    driver: None,
+                    driver_info: None,
+                    backend: "Fixture".into(),
+                },
+                resolution: Resolution {
+                    window_px: [1280, 720],
+                    viewport_px: None,
+                },
+                frame: Frames {
+                    samples: 4,
+                    fps: Some(120.),
+                    last_ms: Some(1012.5),
+                    p95_ms: Some(1012.5),
+                },
+                cpu: Default::default(),
+                gpu: Default::default(),
+                memory: Default::default(),
+                render: Default::default(),
+                world: Default::default(),
+                network: Default::default(),
+            },
+            &StudioUiInteraction::new(),
+        );
+        for width in [700., 980.] {
+            let mut viewport = Window::new(
+                |ui, ctx, s, state| {
+                    if ctx.cumulative_pass_nr() == 0 {
+                        apply_studio_theme(ctx, s.theme);
+                    }
+                    view_controls(ui, s, state, false);
+                },
+                vec2(width, 240.),
+            );
+            viewport.wait(&mut s, 2);
+            let time = bounds(&viewport, "p95 1012.50 ms");
+            let zoom = bounds(&viewport, "Zoom out");
+            let focus = bounds(&viewport, "Focus viewport (F11)");
+            assert!(
+                time.top() >= zoom.bottom() || time.right() <= zoom.left(),
+                "{width}: {time:?} {zoom:?}"
+            );
+            assert!(zoom.right() <= focus.left() && focus.right() <= width);
+        }
+    }
+}

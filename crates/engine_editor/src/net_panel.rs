@@ -99,6 +99,7 @@ pub(crate) struct Panel {
     running: Option<RunningCheck>,
     profile: Option<NetProfile>,
     last_report: Option<Result<ConformanceReport, String>>,
+    completed_unix_ms: Option<u64>,
     last_replication: Option<Result<ReplicationReport, String>>,
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
@@ -114,6 +115,24 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn measured(&self) -> engine_debug::studio_stats::Network {
+        use engine_debug::studio_stats::{Network, NetworkSource};
+        let (Some(Ok(r)), Some(time)) = (&self.last_report, self.completed_unix_ms) else {
+            return Network::default();
+        };
+        Network {
+            source: NetworkSource::LocalCheck,
+            sample_unix_ms: Some(time),
+            inputs_sent: Some(r.inputs_sent),
+            inputs_received: Some(r.inputs_received),
+            bytes_per_input_packet: Some(r.bytes_per_input_packet),
+            median_rtt_ms: r
+                .median_rtt_ms
+                .and_then(|n| u32::try_from(n).ok())
+                .map(f64::from),
+        }
+    }
+
     /// Run `check` on a background thread. The checks open sockets, handshake and wait, so on
     /// the UI thread they would freeze Studio for up to seconds.
     fn start_check(
@@ -151,7 +170,10 @@ impl Panel {
         };
         self.running = None;
         match outcome {
-            NetCheckOutcome::Conformance(r) => self.last_report = Some(r),
+            NetCheckOutcome::Conformance(r) => {
+                self.completed_unix_ms = engine_debug::studio_stats::unix_ms();
+                self.last_report = Some(r);
+            }
             NetCheckOutcome::Replication(r) => self.last_replication = Some(r),
             NetCheckOutcome::Modes(r) => self.last_modes = Some(r),
             NetCheckOutcome::Quic(r) => self.last_quic = Some(r),

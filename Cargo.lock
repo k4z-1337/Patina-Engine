@@ -1401,6 +1401,7 @@ dependencies = [
  "engine_save",
  "engine_scene",
  "engine_script",
+ "engine_session",
  "engine_sprite",
  "engine_sprite_import",
  "engine_ui",
@@ -1408,6 +1409,7 @@ dependencies = [
  "env_logger",
  "glam 0.34.3",
  "log",
+ "mach2",
  "png",
  "pollster",
  "serde",
@@ -1417,6 +1419,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-time",
  "wgpu",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

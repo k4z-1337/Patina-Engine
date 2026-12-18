@@ -11,7 +11,7 @@
 //! Entity tilemaps shade every tile by default. A tile surface filter can select a subset
 //! or target a painted layer's own tileset instead. Both use the same surface pages as
 //! sprites. Post-stage materials belong to the scene's post chain.
-use super::{AtlasUv, ExternalTextureGpu, WgpuViewportRenderer};
+use super::{AtlasUv, ExternalTextureGpu, Markers, ViewportStats, WgpuViewportRenderer};
 use engine_render::SpriteRect;
 use engine_render::material::{
     MaterialDef, MaterialInstance2d, SURFACE_PAGE_FORMAT, SurfaceParams, SurfaceProgram,
@@ -194,21 +194,50 @@ fn copy(
 }
 
 /// One frame's shading work, submitted before the viewport's own pass.
-pub(super) struct Shading {
+pub(super) struct Shading<'a> {
     encoder: Option<wgpu::CommandEncoder>,
+    markers: Option<&'a Markers>,
+    stats: ViewportStats,
+}
+
+impl Shading<'_> {
+    /// A cached page alone issues no GPU work and needs no timestamps.
+    fn encoder(&mut self, device: &wgpu::Device) -> &mut wgpu::CommandEncoder {
+        self.encoder.get_or_insert_with(|| {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("patina_studio_surface_materials"),
+            });
+            if let Some(markers) = self.markers {
+                markers.begin_surfaces(&mut encoder);
+            }
+            encoder
+        })
+    }
 }
 
 impl WgpuViewportRenderer {
     /// Starts a frame of surface shading.
-    pub(super) fn begin_surfaces(&mut self) -> Shading {
+    pub(super) fn begin_surfaces<'a>(&mut self, markers: Option<&'a Markers>) -> Shading<'a> {
         self.surfaces.frame += 1;
-        Shading { encoder: None }
+        Shading {
+            encoder: None,
+            markers,
+            stats: ViewportStats::new(),
+        }
     }
 
     /// Submits the frame's shading and forgets pages and sources no longer drawn.
-    pub(super) fn finish_surfaces(&mut self, queue: &wgpu::Queue, shading: Shading) {
-        if let Some(encoder) = shading.encoder {
+    pub(super) fn finish_surfaces(
+        &mut self,
+        queue: &wgpu::Queue,
+        mut shading: Shading<'_>,
+    ) -> ViewportStats {
+        if let Some(mut encoder) = shading.encoder {
+            if let Some(markers) = shading.markers {
+                markers.end_surfaces(&mut encoder);
+            }
             queue.submit(Some(encoder.finish()));
+            shading.stats.surface_submission = true;
         }
         let frame = self.surfaces.frame;
         let textures = &mut self.external_textures;
@@ -222,6 +251,7 @@ impl WgpuViewportRenderer {
         self.surfaces
             .sources
             .retain(|_, source| frame - source.used < KEEP_FRAMES);
+        shading.stats
     }
 
     /// The `external_textures` key to draw `uv` of `atlas_key` (`None`: the built-in atlas)
@@ -233,7 +263,7 @@ impl WgpuViewportRenderer {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        shading: &mut Shading,
+        shading: &mut Shading<'_>,
         root: &Path,
         instance: &MaterialInstance2d,
         atlas_key: Option<&str>,
@@ -297,11 +327,6 @@ impl WgpuViewportRenderer {
             }
         };
         let rect = pixel_rect(uv, size)?;
-        let encoder = shading.encoder.get_or_insert_with(|| {
-            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("patina_studio_surface_materials"),
-            })
-        });
         let key = atlas_key.map(str::to_owned);
         let fresh = self
             .surfaces
@@ -323,7 +348,12 @@ impl WgpuViewportRenderer {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
-            copy(encoder, from, &texels, [0, 0, size.0, size.1]);
+            copy(
+                shading.encoder(device),
+                from,
+                &texels,
+                [0, 0, size.0, size.1],
+            );
             let view = texels.create_view(&wgpu::TextureViewDescriptor::default());
             self.surfaces.sources.insert(
                 key.clone(),
@@ -402,7 +432,7 @@ impl WgpuViewportRenderer {
             let source = &self.surfaces.sources[&page_key.source];
             self.surfaces.shader.as_ref()?.paint(
                 device,
-                encoder,
+                shading.encoder(device),
                 &compiled,
                 &params,
                 SpriteRect {
@@ -415,8 +445,9 @@ impl WgpuViewportRenderer {
                 [&source.view, &source.view],
                 &page.view,
             );
+            shading.stats.draw(1);
             let shown = &self.external_textures.get(&page.display)?.as_ref()?.texture;
-            copy(encoder, &page.page, shown, rect);
+            copy(shading.encoder(device), &page.page, shown, rect);
         }
         Some(page.display.clone())
     }

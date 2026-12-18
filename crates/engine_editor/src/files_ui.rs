@@ -215,160 +215,428 @@ fn open_file_dialog(ctx: &egui::Context, studio: &mut StudioState, dialog: Pendi
     studio.files.pending_file_dialog = Some(dialog);
 }
 
-/// Renders the `Files` project tree panel (`Filter`, summary badges, keyboard tree navigation, context menus).
+/// The project file browser. The surrounding workspace owns Scenes and the tab bar.
 pub fn draw_files_panel_contents(
     ui: &mut Ui,
     ctx: &egui::Context,
     studio: &mut StudioState,
-    ui_state: &StudioUiInteraction,
+    _ui_state: &StudioUiInteraction,
 ) {
-    let p = palette_for(studio.theme);
-    let icon_tex = ui_state.icon_tex_id;
+    ui.scope(|ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing = vec2(5., 4.);
+        ui.spacing_mut().interact_size.y = 26.;
+        let mut action = None;
+        file_toolbar(ui, studio, &mut action);
+        let filter = file_filter(ui, studio);
+        let rows = studio.build_project_tree_rows();
+        file_summary(ui, studio, &rows);
+        let host = file_tree_focus(ui, ctx, studio);
+        let typing = filter.has_focus() || ctx.memory(|m| m.focused() == Some(filter.id));
+        let mut reveal = host.gained_focus();
 
-    // 1. Header (`Files <Project>` + `+` new script + `↺` undo file action)
-    ui.horizontal(|ui| {
-        ui.label(semibold("Files", 13.5).color(p.text_primary));
-        ui.label(
-            RichText::new(&studio.files.project_name)
-                .size(12.5)
-                .color(p.text_tertiary),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let new_btn = ui.small_button("+ Script");
-            new_btn.widget_info(|| {
-                WidgetInfo::labeled(Role::Button, true, "Create new Patina Script in project")
-            });
-            paint_focus_ring(ui, &new_btn, studio.theme);
-            if new_btn
-                .on_hover_text("Create a new `.pscript` behavior from template")
-                .clicked()
-            {
-                let mut idx = studio.scripts.drafts.documents.len() + 1;
-                while studio
-                    .files
-                    .entries
-                    .contains_key(&format!("behaviors/behavior_{idx}.pscript"))
-                {
-                    idx += 1;
+        if studio.modal.is_none()
+            && !studio.command_palette_open
+            && studio.files.pending_file_dialog.is_none()
+            && !egui::Popup::is_any_open(ctx)
+        {
+            if filter.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                if let Some(row) = rows.iter().find(|row| row.folder_expanded.is_none()) {
+                    studio.files.selected_row_key = Some(row.key.clone());
+                    host.request_focus();
+                    reveal = true;
                 }
-                let rel = format!("behaviors/behavior_{idx}.pscript");
-                let _ = studio.create_project_script(&rel);
+            } else if (host.has_focus() || ctx.memory(|m| m.focused() == Some(host.id))) && !typing
+            {
+                reveal |= tree_keys(ctx, studio, &rows, &mut action);
             }
-            if !studio.files.file_undo_stack.is_empty() {
-                let undo_f_btn = ui.small_button("↺ Undo");
-                undo_f_btn.widget_info(|| {
-                    WidgetInfo::labeled(Role::Button, true, "Undo last file explorer action")
-                });
-                paint_focus_ring(ui, &undo_f_btn, studio.theme);
-                if undo_f_btn
-                    .on_hover_text("Undo last Create / Rename / Move / Trash action in Files")
-                    .clicked()
-                {
-                    // A refused undo explains itself in the banner and the log.
-                    if let Err(error) = studio.undo_file_operation() {
-                        studio.log(crate::state::LogLevel::Warn, error.to_string());
+        }
+        if let Some(dialog) = studio.files.pending_file_dialog.clone() {
+            draw_file_confirmation(ui, studio, dialog);
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut duplicates = std::collections::BTreeSet::new();
+        for row in rows.iter().filter(|r| r.folder_expanded.is_none()) {
+            if !names.insert(&row.label) {
+                duplicates.insert(&row.label);
+            }
+        }
+        let focus = host.has_focus();
+        ScrollArea::vertical()
+            .id_salt(("patina_project_files_scroll", &studio.files.project_root))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let p = palette_for(studio.theme);
+                ui.spacing_mut().item_spacing.y = 1.;
+                if rows.is_empty() {
+                    ui.add_space(8.);
+                    ui.label(
+                        RichText::new("No matching files")
+                            .size(14.)
+                            .color(p.text_secondary),
+                    );
+                    if ui.button("Clear search").clicked() {
+                        studio.files.set_filter(String::new());
+                        filter.request_focus();
                     }
                 }
+                for row in &rows {
+                    let duplicate =
+                        row.folder_expanded.is_none() && duplicates.contains(&row.label);
+                    let selected = studio.files.selected_row_key.as_ref() == Some(&row.key);
+                    let r = draw_tree_row(ui, studio, row, duplicate, selected, selected && focus);
+                    if (selected && reveal) || r.gained_focus() {
+                        r.scroll_to_me(None);
+                    }
+                    if r.clicked() || r.secondary_clicked() {
+                        studio.files.selected_row_key = Some(row.key.clone());
+                        host.request_focus();
+                    }
+                    if let Some(expanded) = row.folder_expanded {
+                        if r.clicked() {
+                            studio.files.set_selected_expanded(&rows, !expanded);
+                        }
+                    } else {
+                        if r.double_clicked()
+                            || (r.clicked() && !r.clicked_by(egui::PointerButton::Primary))
+                        {
+                            action = Some(FileIntent::Open(row.target_path.clone()));
+                        }
+                        r.context_menu(|ui| file_menu(ui, row, &mut action, p.error));
+                    }
+                }
+            });
+        if let Some(action) = action {
+            action.run(ctx, studio);
+        }
+    });
+}
+
+/// Every project operation still goes through the same Studio commands as
+/// the contextual menu. Selection, expansion and search are view state.
+enum FileIntent {
+    Open(String),
+    Beside(String),
+    Place(String),
+    Dialog(PendingFileDialog),
+    Trash(String),
+    CreateScript,
+    Undo,
+    Command(crate::CommandAction),
+}
+
+impl FileIntent {
+    fn run(self, ctx: &egui::Context, studio: &mut StudioState) {
+        match self {
+            Self::Open(path) => studio.open_project_file(&path),
+            Self::Beside(path) => studio.open_project_file_beside_map(&path),
+            Self::Place(id) => {
+                let _ = studio.place_prefab_at(&id, studio.cursor_cell_center());
+                studio.scripts.surface = WorkspaceSurface::Map;
             }
+            Self::Dialog(dialog) => open_file_dialog(ctx, studio, dialog),
+            Self::Trash(rel_path) => {
+                let dependents = studio.dependents_of_project_file(&rel_path);
+                open_file_dialog(
+                    ctx,
+                    studio,
+                    PendingFileDialog::ConfirmTrash {
+                        rel_path,
+                        dependents,
+                    },
+                );
+            }
+            Self::CreateScript => {
+                let Some(path) = next_script(studio) else {
+                    studio.last_error_banner = Some(
+                        "No free behavior number. Rename an existing script and try again.".into(),
+                    );
+                    return;
+                };
+                if let Err(error) = studio.create_project_script(&path) {
+                    studio.last_error_banner = Some(error.to_string());
+                }
+            }
+            Self::Undo => {
+                if let Err(error) = studio.undo_file_operation() {
+                    studio.log(crate::state::LogLevel::Warn, error.to_string());
+                }
+            }
+            Self::Command(command) => studio.execute_command_action(command),
+        }
+    }
+}
+
+fn next_script(studio: &StudioState) -> Option<String> {
+    // The number becomes part of the project path.
+    let mut index = u64::try_from(studio.scripts.drafts.documents.len()).ok()?;
+    loop {
+        index = index.checked_add(1)?;
+        let path = format!("behaviors/behavior_{index}.pscript");
+        if !studio.files.entries.contains_key(&path) {
+            return Some(path);
+        }
+    }
+}
+
+fn file_toolbar(ui: &mut Ui, studio: &StudioState, action: &mut Option<FileIntent>) {
+    let p = palette_for(studio.theme);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().button_padding = vec2(5., 3.);
+        ui.spacing_mut().item_spacing.x = 3.;
+        let undo = !studio.files.file_undo_stack.is_empty();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let menu = ui
+                .menu_button(
+                    RichText::new("•••").size(12.).color(p.text_secondary),
+                    |ui| {
+                        ui.set_min_width(183.);
+                        if let Some(root) = &studio.files.project_root {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&studio.files.project_name).strong(),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(root.display().to_string());
+                        } else {
+                            ui.label("No project folder open");
+                        }
+                        if studio.place_offers_starter {
+                            ui.label(
+                                RichText::new("Includes starter assets")
+                                    .size(13.)
+                                    .color(p.text_secondary),
+                            );
+                        }
+                        ui.separator();
+                        for (name, command) in [
+                            ("Open scene…", crate::CommandAction::OpenSceneModal),
+                            ("Import LDtk level…", crate::CommandAction::ImportLdtkModal),
+                            ("Save all", crate::CommandAction::SaveAll),
+                        ] {
+                            if ui.button(name).clicked() {
+                                *action = Some(FileIntent::Command(command));
+                                ui.close();
+                            }
+                        }
+                        if let Some(key) = &studio.files.selected_row_key
+                            && key.starts_with("file:")
+                        {
+                            let rows = studio.build_project_tree_rows();
+                            if let Some(row) = rows.iter().find(|r| &r.key == key) {
+                                ui.separator();
+                                ui.push_id(&row.key, |ui| file_menu(ui, row, action, p.error));
+                            }
+                        }
+                    },
+                )
+                .response;
+            menu.widget_info(|| WidgetInfo::labeled(Role::Button, true, "File actions"));
+            paint_focus_ring(ui, &menu, studio.theme);
+            menu.on_hover_text("Project and selected file actions");
+            if undo {
+                let (rect, reset) = ui.allocate_exact_size(vec2(25., 25.), Sense::click());
+                if reset.hovered() {
+                    ui.painter().rect_filled(rect, 4., p.bg_hover);
+                }
+                let c = rect.center();
+                let stroke = Stroke::new(1.5, p.text_secondary);
+                ui.painter().add(egui::Shape::line(
+                    vec![c + vec2(-3., -7.), c + vec2(-7., -3.), c + vec2(-3., 1.)],
+                    stroke,
+                ));
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        c + vec2(-7., -3.),
+                        c + vec2(3., -3.),
+                        c + vec2(6., 0.),
+                        c + vec2(6., 3.),
+                        c + vec2(3., 6.),
+                        c + vec2(-2., 6.),
+                    ],
+                    stroke,
+                ));
+                reset.widget_info(|| {
+                    WidgetInfo::labeled(Role::Button, true, "Undo last file explorer action")
+                });
+                paint_focus_ring(ui, &reset, studio.theme);
+                if reset
+                    .on_hover_text("Undo last Create, Rename, Move or Trash")
+                    .clicked()
+                {
+                    *action = Some(FileIntent::Undo);
+                }
+            }
+            let create = ui.button(RichText::new("+ Script").size(13.).color(p.accent_text));
+            create.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, "Create new Patina Script in project")
+            });
+            paint_focus_ring(ui, &create, studio.theme);
+            if create
+                .on_hover_text("Create a Patina Script from a template")
+                .clicked()
+            {
+                *action = Some(FileIntent::CreateScript);
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let title = if studio.files.project_root.is_some() {
+                    format!("Files   {}", studio.files.entries.len())
+                } else {
+                    "Sample files".to_owned()
+                };
+                let label = ui.add_sized(
+                    vec2(ui.available_width(), 27.),
+                    egui::Label::new(
+                        RichText::new(title)
+                            .size(15.)
+                            .strong()
+                            .color(p.text_primary),
+                    )
+                    .halign(Align::Min)
+                    .truncate(),
+                );
+                if let Some(root) = &studio.files.project_root {
+                    label.on_hover_text(format!(
+                        "{}\n{}",
+                        studio.files.project_name,
+                        root.display()
+                    ));
+                } else {
+                    label.on_hover_text("No project folder open");
+                }
+            });
         });
     });
+}
 
-    ui.add_space(4.0);
-
-    // 2. Search / Filter box (`Ctrl+Shift+F`; clearing restores pre-filter expansion & selection!)
-    let mut filter_buf = studio.files.filter_query.clone();
-    let filter_was_empty = filter_buf.is_empty();
-    ui.horizontal(|ui| {
-        let f_id = Id::unique("patina_files_filter_input");
-        let resp = ui.add(
-            TextEdit::singleline(&mut filter_buf)
-                .id(f_id)
-                .hint_text("Filter files  (Ctrl+Shift+F)")
-                .desired_width(if filter_was_empty {
-                    ui.available_width()
-                } else {
-                    (ui.available_width() - 28.0).max(80.0)
-                }),
-        );
-        resp.widget_info(|| WidgetInfo::labeled(Role::Search, true, "Filter project files"));
-        if studio.files.request_filter_focus {
-            studio.files.request_filter_focus = false;
-            resp.request_focus();
+fn file_summary(ui: &mut Ui, studio: &StudioState, rows: &[VisibleTreeRow]) {
+    let p = palette_for(studio.theme);
+    if !studio.files.filter_query.trim().is_empty() {
+        let count = rows.iter().filter(|r| r.folder_expanded.is_none()).count();
+        if count != 0 {
+            let noun = if count == 1 { "match" } else { "matches" };
+            ui.label(
+                RichText::new(format!("{count} {noun}"))
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
         }
-        if resp.changed() {
-            studio.files.set_filter(filter_buf.clone());
-        }
-        if !filter_buf.is_empty() && ui.small_button("×").on_hover_text("Clear filter").clicked() {
-            studio.files.set_filter(String::new());
-        }
-    });
-
-    // 3. Build visible rows with live dirty & problem counts!
-    let visible_rows = studio.build_project_tree_rows();
-    let unsaved_total = visible_rows
-        .iter()
-        .filter(|r| r.folder_expanded.is_none() && r.is_unsaved)
+        return;
+    }
+    // Project totals must stay true with folders folded. Only the folder
+    // rows include their children's diagnostic counts in both states.
+    let unsaved = studio
+        .files
+        .entries
+        .keys()
+        .filter(|path| studio.is_project_path_dirty(path))
         .count();
-    let problem_total: usize = visible_rows
+    let problems: usize = rows
         .iter()
-        .filter(|r| r.folder_expanded.is_none())
+        .filter(|r| r.folder_expanded.is_some())
         .map(|r| r.error_count + r.warning_count)
         .sum();
-    let missing_total = studio
+    let missing = studio
         .files
         .entries
         .values()
         .filter(|e| e.is_missing)
         .count();
+    if unsaved != 0 || problems != 0 || missing != 0 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 16.;
+            for (name, count, color) in [
+                ("Unsaved", unsaved, p.copper_text),
+                ("Problems", problems, p.warning),
+                ("Missing", missing, p.error),
+            ] {
+                if count > 0 {
+                    ui.label(
+                        RichText::new(format!("{name} {count}"))
+                            .size(12.)
+                            .color(color),
+                    );
+                }
+            }
+        });
+    }
+}
 
-    ui.add_space(3.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new(format!("Unsaved {unsaved_total}"))
-                .size(11.5)
-                .color(if unsaved_total > 0 {
-                    p.copper_text
-                } else {
-                    p.text_tertiary
-                }),
-        );
-        ui.label(RichText::new("·").size(11.5).color(p.text_disabled));
-        ui.label(
-            RichText::new(format!("Problems {problem_total}"))
-                .size(11.5)
-                .color(if problem_total > 0 {
-                    p.error
-                } else {
-                    p.text_tertiary
-                }),
-        );
-        if missing_total > 0 {
-            ui.label(RichText::new("·").size(11.5).color(p.text_disabled));
-            ui.label(
-                RichText::new(format!("Missing {missing_total}"))
-                    .size(11.5)
-                    .color(p.error),
-            );
-        }
-    });
+fn file_filter(ui: &mut Ui, studio: &mut StudioState) -> egui::Response {
+    let p = palette_for(studio.theme);
+    let id = Id::unique("patina_files_filter_input");
+    let focused = ui.ctx().memory(|m| m.focused() == Some(id));
+    let mut query = studio.files.filter_query.clone();
+    Frame::NONE
+        .fill(p.bg_sunken)
+        .corner_radius(5.)
+        .stroke(Stroke::new(
+            1.,
+            if focused { p.focus } else { p.border_control },
+        ))
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size = vec2(22., 22.);
+            ui.spacing_mut().button_padding = vec2(2., 1.);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(16., 22.), Sense::hover());
+                let center = r.center() - vec2(1.5, 1.5);
+                let ink = Stroke::new(1.4, p.text_secondary);
+                ui.painter().circle_stroke(center, 4.6, ink);
+                ui.painter()
+                    .line_segment([center + vec2(3.5, 3.5), center + vec2(7., 7.)], ink);
+                let response = ui.add(
+                    TextEdit::singleline(&mut query)
+                        .frame(Frame::NONE)
+                        .margin(Margin::ZERO)
+                        .id(id)
+                        .hint_text("Search files")
+                        .desired_width((ui.available_width() - 28.).max(32.)),
+                );
+                response.widget_info(|| {
+                    WidgetInfo::labeled(Role::Search, true, "Filter project files")
+                });
+                if studio.files.request_filter_focus {
+                    studio.files.request_filter_focus = false;
+                    response.request_focus();
+                }
+                if response.changed() {
+                    studio.files.set_filter(query.clone());
+                }
+                if !query.is_empty() {
+                    let clear =
+                        ui.add(egui::Button::new("×").frame(false).min_size(vec2(22., 22.)));
+                    clear.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Clear file search")
+                    });
+                    if clear.on_hover_text("Clear search").clicked() {
+                        studio.files.set_filter(String::new());
+                        response.request_focus();
+                    }
+                }
+                response.on_hover_text("Find a file by name or path (Ctrl+Shift+F)")
+            })
+            .inner
+        })
+        .inner
+}
 
-    ui.separator();
-
-    // 4. Keyboard-navigable Tree container (`ArrowUp/Down`, `ArrowLeft/Right`, `Home/End`, `Enter`, `Ctrl+Enter`)
-    let tree_focus_id = Id::unique("patina_files_tree_keyboard_host");
-    // Reserve a focusable interaction stop FIRST and lock arrow keys to tree navigation (`Tab` stays unlocked!).
-    let (host_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-    let host_resp = ui.interact(host_rect, tree_focus_id, Sense::focusable_noninteractive());
-    let tree_layer_id = ui.layer_id();
+fn file_tree_focus(ui: &mut Ui, ctx: &egui::Context, studio: &mut StudioState) -> egui::Response {
+    let id = Id::unique("patina_files_tree_keyboard_host");
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 1.));
+    let response = ui.interact(rect, id, Sense::focusable_noninteractive());
+    let layer = ui.layer_id();
     if studio.files.request_tree_focus {
         studio.files.request_tree_focus = false;
-        host_resp.request_focus();
+        response.request_focus();
         ctx.request_repaint();
     }
     ctx.memory_mut(|m| {
-        m.interested_in_focus(tree_focus_id, tree_layer_id);
+        m.interested_in_focus(id, layer);
         m.set_focus_lock_filter(
-            tree_focus_id,
+            id,
             egui::EventFilter {
                 tab: false,
                 horizontal_arrows: true,
@@ -377,734 +645,1413 @@ pub fn draw_files_panel_contents(
             },
         );
     });
-    host_resp.widget_info(|| {
+    response.widget_info(|| {
         WidgetInfo::labeled(
             Role::Tree,
             true,
             "Project Files tree (Arrow keys to navigate, Enter to open)",
         )
     });
+    response
+}
 
-    let filter_has_focus =
-        ctx.memory(|m| m.focused() == Some(Id::unique("patina_files_filter_input")));
-    let tree_has_focus =
-        host_resp.has_focus() || ctx.memory(|m| m.focused() == Some(tree_focus_id));
-
-    let mut pending_open_path: Option<String> = None;
-    let mut pending_open_beside: Option<String> = None;
-    let mut pending_place_prefab: Option<String> = None;
-
-    if tree_has_focus && !filter_has_focus && studio.modal.is_none() && !studio.command_palette_open
+fn tree_keys(
+    ctx: &egui::Context,
+    studio: &mut StudioState,
+    rows: &[VisibleTreeRow],
+    action: &mut Option<FileIntent>,
+) -> bool {
+    let files = &mut studio.files;
+    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+        files.move_selection(rows, 1);
+    } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+        files.move_selection(rows, -1);
+    } else if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+        files.set_selected_expanded(rows, false);
+    } else if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+        files.set_selected_expanded(rows, true);
+    } else if ctx.input(|i| i.key_pressed(Key::Home)) {
+        files.jump_selection_endpoint(rows, false);
+    } else if ctx.input(|i| i.key_pressed(Key::End)) {
+        files.jump_selection_endpoint(rows, true);
+    } else if let Some(row) = rows
+        .iter()
+        .find(|r| Some(&r.key) == files.selected_row_key.as_ref())
     {
-        let (down, up, left, right, home, end_k, enter, ctrl_enter) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::ArrowDown),
-                i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::Home),
-                i.key_pressed(Key::End),
-                !i.modifiers.command && i.key_pressed(Key::Enter),
-                i.modifiers.command && i.key_pressed(Key::Enter),
-            )
-        });
-        if down {
-            studio.files.move_selection(&visible_rows, 1);
-        } else if up {
-            studio.files.move_selection(&visible_rows, -1);
-        } else if left {
-            studio.files.set_selected_expanded(&visible_rows, false);
-        } else if right {
-            studio.files.set_selected_expanded(&visible_rows, true);
-        } else if home {
-            studio.files.jump_selection_endpoint(&visible_rows, false);
-        } else if end_k {
-            studio.files.jump_selection_endpoint(&visible_rows, true);
-        } else if ctrl_enter {
-            if let Some(sel_k) = &studio.files.selected_row_key
-                && let Some(r) = visible_rows.iter().find(|r| &r.key == sel_k)
-                && let Some(ref pref) = r.placeable_prefab
-            {
-                pending_place_prefab = Some(pref.clone());
-            }
-        } else if enter
-            && let Some(sel_k) = studio.files.selected_row_key.clone()
-            && let Some(r) = visible_rows.iter().find(|r| r.key == sel_k)
-        {
-            if let Some(exp) = r.folder_expanded {
-                studio.files.set_selected_expanded(&visible_rows, !exp);
+        if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            if ctx.input(|i| i.modifiers.command) {
+                *action = row.placeable_prefab.clone().map(FileIntent::Place);
+            } else if let Some(expanded) = row.folder_expanded {
+                files.set_selected_expanded(rows, !expanded);
             } else {
-                pending_open_path = Some(r.target_path.clone());
+                *action = Some(FileIntent::Open(row.target_path.clone()));
             }
-        } else if ctx.input(|i| i.key_pressed(Key::F2))
-            && let Some(sel_k) = studio.files.selected_row_key.clone()
-            && let Some(r) = visible_rows.iter().find(|r| r.key == sel_k)
-            && r.folder_expanded.is_none()
-            && r.kind != ProjectItemKind::InstalledLibrary
+        } else if row.folder_expanded.is_none() && row.kind != ProjectItemKind::InstalledLibrary {
+            if ctx.input(|i| i.key_pressed(Key::F2)) {
+                *action = Some(rename_intent(row));
+            } else if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                *action = Some(FileIntent::Trash(row.target_path.clone()));
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    true
+}
+
+fn rename_intent(row: &VisibleTreeRow) -> FileIntent {
+    FileIntent::Dialog(PendingFileDialog::Rename {
+        old_rel: row.target_path.clone(),
+        new_name: row.label.clone(),
+    })
+}
+
+fn file_menu(ui: &mut Ui, row: &VisibleTreeRow, action: &mut Option<FileIntent>, error: Color32) {
+    let path = &row.target_path;
+    ui.set_min_width(178.);
+    ui.set_max_width(320.);
+    ui.add(egui::Label::new(RichText::new(path).size(13.).weak()).truncate())
+        .on_hover_text(path);
+    if ui.button("Open  (Enter)").clicked() {
+        *action = Some(FileIntent::Open(path.clone()));
+        ui.close();
+    }
+    if row.kind == ProjectItemKind::Script && ui.button("Open beside Map").clicked() {
+        *action = Some(FileIntent::Beside(path.clone()));
+        ui.close();
+    }
+    if let Some(id) = &row.placeable_prefab
+        && ui.button("Place on map...  (Ctrl+Enter)").clicked()
+    {
+        *action = Some(FileIntent::Place(id.clone()));
+        ui.close();
+    }
+    if row.kind != ProjectItemKind::InstalledLibrary {
+        ui.separator();
+        if ui.button("Rename…  (F2)").clicked() {
+            *action = Some(rename_intent(row));
+            ui.close();
+        }
+        if ui.button("Move to folder…").clicked() {
+            let folder = path.rsplit_once('/').map_or("behaviors", |(dir, _)| dir);
+            *action = Some(FileIntent::Dialog(PendingFileDialog::Move {
+                old_rel: path.clone(),
+                target_dir: folder.to_owned(),
+            }));
+            ui.close();
+        }
+        if ui
+            .button(RichText::new("Move to Trash…  (Delete)").color(error))
+            .clicked()
         {
-            open_file_dialog(
-                ctx,
-                studio,
-                PendingFileDialog::Rename {
-                    old_rel: r.target_path.clone(),
-                    new_name: r.label.clone(),
-                },
-            );
-        } else if ctx.input(|i| i.key_pressed(Key::Delete))
-            && let Some(sel_k) = studio.files.selected_row_key.clone()
-            && let Some(r) = visible_rows.iter().find(|r| r.key == sel_k)
-            && r.folder_expanded.is_none()
-            && r.kind != ProjectItemKind::InstalledLibrary
-        {
-            let deps = studio.dependents_of_project_file(&r.target_path);
-            studio.files.pending_file_dialog = Some(PendingFileDialog::ConfirmTrash {
-                rel_path: r.target_path.clone(),
-                dependents: deps,
-            });
+            *action = Some(FileIntent::Trash(path.clone()));
+            ui.close();
         }
     }
+    ui.separator();
+    if ui.button("Copy relative path").clicked() {
+        ui.ctx().copy_text(path.clone());
+        ui.close();
+    }
+}
 
-    // Inline Rename / Move / Trash preflight card when active
-    if let Some(dlg) = studio.files.pending_file_dialog.clone() {
-        Frame::NONE
-            .fill(p.bg_raised)
-            .corner_radius(CornerRadius::same(7))
-            .stroke(Stroke::new(1.0, p.accent))
-            .inner_margin(Margin::symmetric(8, 6))
-            .show(ui, |ui| match dlg {
-                PendingFileDialog::Rename {
-                    old_rel,
-                    mut new_name,
-                } => {
-                    ui.label(semibold("Rename project file", 12.0).color(p.text_primary));
-                    let deps = studio.dependents_of_project_file(&old_rel);
+fn draw_file_confirmation(ui: &mut Ui, studio: &mut StudioState, mut dialog: PendingFileDialog) {
+    let p = palette_for(studio.theme);
+    let mut confirm = false;
+    let mut cancel = false;
+    Frame::NONE
+        .fill(p.bg_raised)
+        .corner_radius(5.)
+        .inner_margin(Margin::symmetric(7, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (path, verb) = match &dialog {
+                PendingFileDialog::Rename { old_rel, .. } => (old_rel, "Rename"),
+                PendingFileDialog::Move { old_rel, .. } => (old_rel, "Move"),
+                PendingFileDialog::ConfirmTrash { rel_path, .. } => (rel_path, "Move to Trash"),
+            };
+            let destructive = matches!(dialog, PendingFileDialog::ConfirmTrash { .. });
+            let title = if destructive {
+                format!("Move {path} to Trash?")
+            } else {
+                format!("{verb} {path}")
+            };
+            ui.add(
+                egui::Label::new(RichText::new(title).size(13.5).color(if destructive {
+                    p.warning
+                } else {
+                    p.text_primary
+                }))
+                .truncate(),
+            )
+            .on_hover_text(path);
+            match &mut dialog {
+                PendingFileDialog::Rename { old_rel, new_name } => {
+                    let deps = studio.dependents_of_project_file(old_rel);
                     if !deps.is_empty() {
                         ui.label(
                             RichText::new(format!("Updates {} reference(s)", deps.len()))
-                                .size(11.0)
+                                .size(12.5)
                                 .color(p.accent_text),
                         );
                     }
-                    let te = ui.add(
-                        TextEdit::singleline(&mut new_name)
-                            .id(rename_input_id())
-                            .desired_width(f32::INFINITY),
-                    );
-                    if te.changed() {
-                        studio.files.pending_file_dialog = Some(PendingFileDialog::Rename {
-                            old_rel: old_rel.clone(),
-                            new_name: new_name.clone(),
+                    confirm = edit_file_target(ui, rename_input_id(), new_name, "File name");
+                }
+                PendingFileDialog::Move { target_dir, .. } => {
+                    confirm =
+                        edit_file_target(ui, move_input_id(), target_dir, "Folder in this project");
+                }
+                PendingFileDialog::ConfirmTrash { dependents, .. } if !dependents.is_empty() => {
+                    ScrollArea::vertical()
+                        .id_salt("trash-references")
+                        .max_height(54.)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Referenced by {}", dependents.join(", ")))
+                                    .size(12.5)
+                                    .color(p.error),
+                            );
                         });
-                    }
-                    ui.horizontal(|ui| {
-                        let confirm = ui.small_button("Rename").clicked()
-                            || (te.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter)));
-                        if confirm && studio.rename_project_file(&old_rel, &new_name).is_ok() {
-                            studio.files.pending_file_dialog = None;
-                        }
-                        if ui.small_button("Cancel").clicked() {
-                            studio.files.pending_file_dialog = None;
-                        }
-                    });
+                }
+                PendingFileDialog::ConfirmTrash { .. } => {}
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().button_padding.x = 6.;
+                let ink = if destructive { p.error } else { p.accent_text };
+                confirm |= ui
+                    .button(RichText::new(verb).size(13.).color(ink))
+                    .clicked();
+                cancel = ui.button(RichText::new("Cancel").size(13.)).clicked();
+            });
+        });
+    let completed = cancel
+        || confirm
+            && match &dialog {
+                PendingFileDialog::Rename { old_rel, new_name } => {
+                    studio.rename_project_file(old_rel, new_name).is_ok()
                 }
                 PendingFileDialog::Move {
                     old_rel,
-                    mut target_dir,
-                } => {
-                    ui.label(semibold("Move to folder", 12.0).color(p.text_primary));
-                    let te = ui.add(
-                        TextEdit::singleline(&mut target_dir)
-                            .id(move_input_id())
-                            .hint_text("e.g. behaviors/north")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if te.changed() {
-                        studio.files.pending_file_dialog = Some(PendingFileDialog::Move {
-                            old_rel: old_rel.clone(),
-                            target_dir: target_dir.clone(),
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        let confirm = ui.small_button("Move").clicked()
-                            || (te.has_focus() && ctx.input(|i| i.key_pressed(Key::Enter)));
-                        if confirm && studio.move_project_file(&old_rel, &target_dir).is_ok() {
-                            studio.files.pending_file_dialog = None;
-                        }
-                        if ui.small_button("Cancel").clicked() {
-                            studio.files.pending_file_dialog = None;
-                        }
-                    });
+                    target_dir,
+                } => studio.move_project_file(old_rel, target_dir).is_ok(),
+                PendingFileDialog::ConfirmTrash { rel_path, .. } => {
+                    studio.trash_project_file(rel_path).is_ok()
                 }
-                PendingFileDialog::ConfirmTrash {
-                    rel_path,
-                    dependents,
-                } => {
-                    ui.label(
-                        semibold(format!("Move `{rel_path}` to Trash?"), 12.0).color(p.warning),
-                    );
-                    if !dependents.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Referenced by: {}", dependents.join(", ")))
-                                .size(11.0)
-                                .color(p.error),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        if ui
-                            .small_button(RichText::new("Move to Trash").color(p.error))
-                            .clicked()
-                            && studio.trash_project_file(&rel_path).is_ok()
-                        {
-                            studio.files.pending_file_dialog = None;
-                        }
-                        if ui.small_button("Cancel").clicked() {
-                            studio.files.pending_file_dialog = None;
-                        }
-                    });
-                }
-            });
-        ui.add_space(4.0);
-    }
-
-    ScrollArea::vertical()
-        .id_salt("patina_project_files_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for row in &visible_rows {
-                draw_tree_row(
-                    ui,
-                    ctx,
-                    studio,
-                    icon_tex,
-                    row,
-                    tree_focus_id,
-                    &mut pending_open_path,
-                    &mut pending_open_beside,
-                    &mut pending_place_prefab,
-                );
-            }
-
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "Installed libraries are pinned and read-only. Select a prefab + Ctrl+Enter to place on map.",
-                )
-                .size(11.0)
-                .color(p.text_tertiary),
-            );
-        });
-
-    if let Some(prefab_id) = pending_place_prefab {
-        let pos = studio.cursor_cell_center();
-        let _ = studio.place_prefab_at(&prefab_id, pos);
-        studio.scripts.surface = WorkspaceSurface::Map;
-    }
-    if let Some(beside_path) = pending_open_beside {
-        studio.open_project_file_beside_map(&beside_path);
-    } else if let Some(path) = pending_open_path {
-        studio.open_project_file(&path);
+            };
+    if completed {
+        studio.files.pending_file_dialog = None;
+        studio.files.request_tree_focus = true;
+    } else {
+        studio.files.pending_file_dialog = Some(dialog);
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn draw_tree_row(
-    ui: &mut Ui,
-    ctx: &egui::Context,
-    studio: &mut StudioState,
-    icon_tex: Option<egui::TextureId>,
-    row: &VisibleTreeRow,
-    tree_focus_id: Id,
-    pending_open: &mut Option<String>,
-    pending_open_beside: &mut Option<String>,
-    pending_place: &mut Option<String>,
-) {
-    let p = palette_for(studio.theme);
-    let selected = studio.files.selected_row_key.as_deref() == Some(&row.key);
+fn edit_file_target(ui: &mut Ui, id: Id, value: &mut String, hint: &str) -> bool {
+    let response = ui.add(
+        TextEdit::singleline(value)
+            .id(id)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY),
+    );
+    (response.lost_focus() || response.has_focus()) && ui.input(|i| i.key_pressed(Key::Enter))
+}
 
-    // Build rich accessible screen-reader description including type, Unsaved, Problems, and Missing!
-    let mut a11y_parts = vec![format!("{} ({})", row.label, row.kind.type_label())];
-    if row.is_unsaved {
-        a11y_parts.push("Unsaved".to_owned());
+fn row_description(row: &VisibleTreeRow, duplicate: bool) -> String {
+    let mut parts = vec![format!("{} ({})", row.label, row.kind.type_label())];
+    if duplicate {
+        parts.push(row.target_path.clone());
     }
-    if row.error_count + row.warning_count > 0 {
-        a11y_parts.push(format!("{} problems", row.error_count + row.warning_count));
+    if row.is_unsaved {
+        parts.push("Unsaved".into());
+    }
+    let problems = row.error_count + row.warning_count;
+    if problems > 0 {
+        parts.push(format!("{problems} problems"));
     }
     if row.is_missing {
-        a11y_parts.push("Missing".to_owned());
+        parts.push("Missing".into());
     }
-    if let Some(ref ver) = row.library_version {
-        a11y_parts.push(format!("Pinned v{ver} read-only"));
+    if let Some(version) = &row.library_version {
+        parts.push(format!("Pinned v{version} read-only"));
     }
-    let a11y_desc = a11y_parts.join(", ");
-
-    let row_h = 26.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(Role::TreeItem, true, selected, &a11y_desc));
-
-    if selected || resp.hovered() {
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(5),
-            if selected { p.bg_selected } else { p.bg_hover },
-        );
+    if let Some(open) = row.folder_expanded {
+        parts.push(if open { "Expanded" } else { "Collapsed" }.into());
+        parts.push(format!("{} files", row.child_count));
     }
-    if selected {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(5),
-            Stroke::new(1.0, p.accent),
-            StrokeKind::Inside,
-        );
-    }
+    parts.join(", ")
+}
 
-    let indent = (row.depth as f32) * 14.0 + 6.0;
-    let mut x = rect.min.x + indent;
-    let cy = rect.center().y;
-
-    if let Some(expanded) = row.folder_expanded {
-        let chev = if expanded {
-            StudioIcon::Chevron
-        } else {
-            StudioIcon::ChevronRight
-        };
-        let c_rect = Rect::from_center_size(Pos2::new(x + 7.0, cy), vec2(13.0, 13.0));
-        paint_studio_icon_in(ui, icon_tex, c_rect, chev, 13.0, p.text_tertiary);
-        x += 16.0;
+fn draw_tree_row(
+    ui: &mut Ui,
+    studio: &StudioState,
+    row: &VisibleTreeRow,
+    duplicate: bool,
+    selected: bool,
+    focused: bool,
+) -> egui::Response {
+    let p = palette_for(studio.theme);
+    let folder = row.folder_expanded.is_some();
+    let extra = !folder && duplicate;
+    let height = if extra {
+        43.
+    } else if folder {
+        30.
     } else {
-        x += 6.0;
+        27.
+    };
+    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+    let id = ui
+        .scope_id()
+        .with(("file", &studio.files.project_root, &row.key));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            Role::TreeItem,
+            true,
+            selected,
+            row_description(row, duplicate),
+        )
+    });
+    if !ui.is_rect_visible(rect) {
+        return response;
     }
-
-    let icon_col = if row.is_missing {
+    let active = !folder
+        && studio
+            .files
+            .open_tabs
+            .get(studio.files.active_tab)
+            .is_some_and(|tab| tab.canonical_path() == row.target_path);
+    let painter = ui.painter();
+    if selected || response.hovered() {
+        painter.rect_filled(rect, 4., if selected { p.bg_selected } else { p.bg_hover });
+    }
+    if active {
+        painter.rect_filled(
+            Rect::from_center_size(rect.left_center() + vec2(2., 0.), vec2(3., height - 10.)),
+            2.,
+            p.accent,
+        );
+    }
+    let ink = if row.is_missing {
         p.error
+    } else if active || selected {
+        p.accent_text
+    } else {
+        p.text_primary
+    };
+    let tint = if row.is_missing || selected {
+        ink
     } else {
         match row.kind {
             ProjectItemKind::Folder => p.text_secondary,
-            ProjectItemKind::MapScene => p.accent_text,
-            ProjectItemKind::Script => p.copper_text,
-            ProjectItemKind::Sprite => p.info,
-            ProjectItemKind::Sound => p.accent_text,
+            ProjectItemKind::Script | ProjectItemKind::Sprite => p.info,
+            ProjectItemKind::MapScene | ProjectItemKind::Sound => p.accent_text,
             ProjectItemKind::Prefab => p.success,
-            ProjectItemKind::EditableLibrary => p.accent_text,
-            ProjectItemKind::InstalledLibrary => p.text_tertiary,
+            ProjectItemKind::EditableLibrary | ProjectItemKind::InstalledLibrary => p.text_tertiary,
         }
     };
-    let ic_rect = Rect::from_center_size(Pos2::new(x + 8.0, cy), vec2(16.0, 16.0));
-    paint_studio_icon_in(
-        ui,
-        icon_tex,
-        ic_rect,
-        icon_for_item(row.kind),
-        16.0,
-        icon_col,
-    );
-    x += 22.0;
-
-    // Right-side textual & visual markers (`Missing`, `N err`, `•` unsaved, version badge, or child count)
-    // Drawn BEFORE the row label so `rx` clips long filenames cleanly!
-    let mut rx = rect.max.x - 6.0;
-    if row.is_missing {
-        let tag = "Missing";
-        let galley =
-            ui.painter()
-                .layout_no_wrap(tag.to_owned(), egui::FontId::proportional(10.5), p.error);
-        let bw = galley.size().x + 8.0;
-        let brect = Rect::from_min_max(Pos2::new(rx - bw, cy - 8.0), Pos2::new(rx, cy + 8.0));
-        ui.painter().rect_filled(
-            brect,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(p.error.r(), p.error.g(), p.error.b(), 36),
-        );
-        ui.painter().galley(
-            Pos2::new(brect.min.x + 4.0, cy - galley.size().y * 0.5),
-            galley,
-            p.error,
-        );
-        rx -= bw + 5.0;
-    } else if let Some(ref ver) = row.library_version {
-        let tag = format!("v{ver}");
-        let galley =
-            ui.painter()
-                .layout_no_wrap(tag, egui::FontId::monospace(10.5), p.text_tertiary);
-        let bw = galley.size().x + 8.0;
-        let brect = Rect::from_min_max(Pos2::new(rx - bw, cy - 8.0), Pos2::new(rx, cy + 8.0));
-        ui.painter()
-            .rect_filled(brect, CornerRadius::same(4), p.bg_raised);
-        ui.painter().galley(
-            Pos2::new(brect.min.x + 4.0, cy - galley.size().y * 0.5),
-            galley,
-            p.text_tertiary,
-        );
-        rx -= bw + 5.0;
-    } else if row.kind == ProjectItemKind::EditableLibrary {
-        let galley = ui.painter().layout_no_wrap(
-            "Project".to_owned(),
-            egui::FontId::proportional(10.5),
-            p.accent_text,
-        );
-        let bw = galley.size().x + 8.0;
-        let brect = Rect::from_min_max(Pos2::new(rx - bw, cy - 8.0), Pos2::new(rx, cy + 8.0));
-        ui.painter()
-            .rect_filled(brect, CornerRadius::same(4), p.bg_selected);
-        ui.painter().galley(
-            Pos2::new(brect.min.x + 4.0, cy - galley.size().y * 0.5),
-            galley,
-            p.accent_text,
-        );
-        rx -= bw + 5.0;
-    }
-
-    if row.error_count > 0 {
-        let tag = format!("! {}", row.error_count);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(tag, egui::FontId::proportional(11.0), p.error);
-        let bw = galley.size().x + 6.0;
-        ui.painter().galley(
-            Pos2::new(rx - bw, cy - galley.size().y * 0.5),
-            galley,
-            p.error,
-        );
-        rx -= bw + 4.0;
-    } else if row.warning_count > 0 {
-        let tag = format!("• {}", row.warning_count);
-        let galley = ui
-            .painter()
-            .layout_no_wrap(tag, egui::FontId::proportional(11.0), p.warning);
-        let bw = galley.size().x + 6.0;
-        ui.painter().galley(
-            Pos2::new(rx - bw, cy - galley.size().y * 0.5),
-            galley,
-            p.warning,
-        );
-        rx -= bw + 4.0;
-    }
-
-    if row.is_unsaved {
-        ui.painter()
-            .circle_filled(Pos2::new(rx - 4.0, cy), 3.4, p.copper);
-        rx -= 12.0;
-    }
-
-    if row.folder_expanded.is_some() {
-        ui.painter().text(
-            Pos2::new(rx, cy),
-            egui::Align2::RIGHT_CENTER,
-            row.child_count.to_string(),
-            egui::FontId::proportional(11.0),
-            p.text_tertiary,
-        );
-        rx -= 16.0;
-    }
-
-    let lbl_col = if row.is_missing {
-        p.error
-    } else if selected {
-        p.text_primary
-    } else if row.folder_expanded.is_some() {
-        p.text_secondary
-    } else {
-        p.text_primary
-    };
-    let label_clip = Rect::from_min_max(
-        Pos2::new(x, rect.min.y),
-        Pos2::new((rx - 6.0).max(x + 24.0), rect.max.y),
-    );
-    ui.painter().with_clip_rect(label_clip).text(
-        Pos2::new(x, cy),
-        egui::Align2::LEFT_CENTER,
-        &row.label,
-        egui::FontId::proportional(13.0),
-        lbl_col,
-    );
-
-    if resp.clicked() {
-        studio.files.selected_row_key = Some(row.key.clone());
-        ctx.memory_mut(|m| m.request_focus(tree_focus_id));
-        if let Some(exp) = row.folder_expanded {
-            if exp {
-                studio.files.expanded_folders.remove(&row.target_path);
+    let center = rect.center().y;
+    let mut left = rect.left() + 7.;
+    if let Some(open) = row.folder_expanded {
+        let point = Pos2::new(left + 4., center);
+        for shift in [-3.5, 3.5] {
+            let (start, end) = if open {
+                (vec2(shift, -1.8), vec2(0., 1.8))
             } else {
-                studio
-                    .files
-                    .expanded_folders
-                    .insert(row.target_path.clone());
-            }
+                (vec2(-1.8, shift), vec2(1.8, 0.))
+            };
+            painter.line_segment(
+                [point + start, point + end],
+                Stroke::new(1.4, p.text_secondary),
+            );
         }
+        left += 14.;
+    } else {
+        let spine = left + 4.;
+        painter.vline(
+            spine,
+            rect.top()..=rect.bottom(),
+            Stroke::new(1., p.border_default),
+        );
+        left += 19.;
     }
-    if resp.double_clicked() && row.folder_expanded.is_none() {
-        studio.files.selected_row_key = Some(row.key.clone());
-        *pending_open = Some(row.target_path.clone());
+    file_symbol(painter, Pos2::new(left + 8., center), row.kind, tint);
+    left += 22.;
+
+    let mut right = rect.right() - 7.;
+    if row.is_unsaved {
+        painter.circle_filled(Pos2::new(right - 3.5, center), 3.2, p.copper);
+        right -= 13.;
+    }
+    let mut marker = |text: String, color| {
+        let max = (right - left - 58.).clamp(0., 68.);
+        if max > 10. {
+            let galley = tree_text(painter, text, 12., color, max);
+            right -= galley.size().x;
+            painter.galley(
+                Pos2::new(right, center - galley.size().y * 0.5),
+                galley,
+                color,
+            );
+            right -= 7.;
+        }
+    };
+    if row.is_missing {
+        marker("Missing".to_owned(), p.error);
+    } else if row.error_count != 0 {
+        marker(format!("! {}", row.error_count), p.error);
+    } else if row.warning_count != 0 {
+        marker(format!("! {}", row.warning_count), p.warning);
+    }
+    if folder {
+        marker(row.child_count.to_string(), p.text_tertiary);
+    } else if let Some(version) = &row.library_version {
+        marker(format!("v{version}"), p.text_secondary);
+    } else if row.kind == ProjectItemKind::EditableLibrary {
+        marker("Project".to_owned(), p.text_secondary);
     }
 
-    // Context menu exposing keyboard & drag equivalents (`Open`, `Open beside Map`, `Place on map...`)
-    resp.context_menu(|ui| {
-        if row.folder_expanded.is_none() {
-            if ui.button("Open  (Enter)").clicked() {
-                *pending_open = Some(row.target_path.clone());
-                ui.close();
-            }
-            if row.kind == ProjectItemKind::Script && ui.button("Open beside Map").clicked() {
-                *pending_open_beside = Some(row.target_path.clone());
-                ui.close();
-            }
-            if let Some(ref pref) = row.placeable_prefab
-                && ui.button("Place on map...  (Ctrl+Enter)").clicked()
-            {
-                *pending_place = Some(pref.clone());
-                ui.close();
-            }
-            ui.separator();
-            if row.kind != ProjectItemKind::InstalledLibrary {
-                if ui.button("Rename…  (F2)").clicked() {
-                    open_file_dialog(
-                        ctx,
-                        studio,
-                        PendingFileDialog::Rename {
-                            old_rel: row.target_path.clone(),
-                            new_name: row.label.clone(),
-                        },
-                    );
-                    ui.close();
-                }
-                if ui.button("Move to folder…").clicked() {
-                    let cur_dir = row
-                        .target_path
-                        .rsplit_once('/')
-                        .map_or("behaviors", |(d, _)| d)
-                        .to_owned();
-                    open_file_dialog(
-                        ctx,
-                        studio,
-                        PendingFileDialog::Move {
-                            old_rel: row.target_path.clone(),
-                            target_dir: cur_dir,
-                        },
-                    );
-                    ui.close();
-                }
-                if ui
-                    .button(RichText::new("Move to Trash…  (Delete)").color(p.error))
-                    .clicked()
-                {
-                    let deps = studio.dependents_of_project_file(&row.target_path);
-                    studio.files.pending_file_dialog = Some(PendingFileDialog::ConfirmTrash {
-                        rel_path: row.target_path.clone(),
-                        dependents: deps,
-                    });
-                    ui.close();
-                }
-                ui.separator();
-            }
-            if ui.button("Copy relative path").clicked() {
-                ui.ctx().copy_text(row.target_path.clone());
-                ui.close();
-            }
-        }
-    });
+    // The explorer publishes custom script folders as independent groups.
+    // Include the parent in their title even when its own group is collapsed.
+    let title = if folder && row.depth > 0 {
+        row.target_path.replace('/', " / ")
+    } else {
+        row.label.clone()
+    };
+    let text = tree_text(
+        painter,
+        title,
+        if folder { 14.5 } else { 14. },
+        ink,
+        right - left,
+    );
+    let top = if extra { center - 8. } else { center };
+    painter.galley(Pos2::new(left, top - text.size().y * 0.5), text, ink);
+    if extra {
+        let path = row.target_path.rsplit_once('/').map_or(".", |(dir, _)| dir);
+        let folder = painter.layout_no_wrap(
+            path.to_owned(),
+            egui::FontId::proportional(12.),
+            p.text_secondary,
+        );
+        let clip = Rect::from_min_max(Pos2::new(left, center), rect.right_bottom() - vec2(8., 0.));
+        let x = left.min(clip.right() - folder.size().x);
+        painter.with_clip_rect(clip).galley(
+            Pos2::new(x, center + 9. - folder.size().y * 0.5),
+            folder,
+            p.text_secondary,
+        );
+    }
+    if focused {
+        painter.rect_stroke(
+            rect.shrink(0.8),
+            4.,
+            Stroke::new(1.5, p.focus),
+            StrokeKind::Inside,
+        );
+    }
+    paint_focus_ring(ui, &response, studio.theme);
+    response.on_hover_text(format!(
+        "{}\n{}",
+        row.target_path,
+        row_description(row, false)
+    ))
 }
 
-/// Draws the persistent Document Tab Bar (`[ map.scene • × ] [ guide.pscript • × ] ... [ Open files N ]`)
-/// right above the central editing canvas!
+fn tree_text(
+    painter: &egui::Painter,
+    text: String,
+    size: f32,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(size), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    painter.layout_job(job)
+}
+
+/// Sixteen-point line icons keep folders, editable assets and pinned
+/// libraries legible without an image atlas or a symbol font.
+fn file_symbol(p: &egui::Painter, center: Pos2, kind: ProjectItemKind, color: Color32) {
+    let stroke = Stroke::new(1.35, color);
+    let at = |x, y| center + vec2(x, y);
+    let line = |points: &[(f32, f32)]| {
+        for pair in points.array_windows::<2>() {
+            let [(ax, ay), (bx, by)] = *pair;
+            p.line_segment([at(ax, ay), at(bx, by)], stroke);
+        }
+    };
+    let outline = |x, y, w, h| {
+        p.rect_stroke(
+            Rect::from_min_size(at(x, y), vec2(w, h)),
+            1.5,
+            stroke,
+            StrokeKind::Middle,
+        );
+    };
+    match kind {
+        ProjectItemKind::Folder => {
+            line(&[
+                (-7., 5.),
+                (-7., -5.),
+                (-2., -5.),
+                (0., -3.),
+                (7., -3.),
+                (7., 5.),
+                (-7., 5.),
+            ]);
+            line(&[(-7., -1.), (7., -1.)]);
+        }
+        ProjectItemKind::MapScene => {
+            line(&[
+                (-7., 6.),
+                (-7., -4.),
+                (-2., -6.),
+                (2., -4.),
+                (7., -6.),
+                (7., 4.),
+                (2., 6.),
+                (-2., 4.),
+                (-7., 6.),
+            ]);
+            line(&[(-2., -6.), (-2., 4.)]);
+            line(&[(2., -4.), (2., 6.)]);
+        }
+        ProjectItemKind::Script => {
+            line(&[
+                (-5., 7.),
+                (-5., -7.),
+                (1., -7.),
+                (5., -3.),
+                (5., 7.),
+                (-5., 7.),
+            ]);
+            line(&[(1., -7.), (1., -3.), (5., -3.)]);
+            line(&[(-2.5, 0.), (2.5, 0.)]);
+            line(&[(-2.5, 3.), (1., 3.)]);
+        }
+        ProjectItemKind::Sprite => {
+            outline(-7., -6., 14., 12.);
+            line(&[(-7., 4.), (-2., -1.), (1., 2.), (3., 0.), (7., 4.)]);
+            p.circle_filled(at(3., -3.), 1.35, color);
+        }
+        ProjectItemKind::Sound => {
+            for (x, half) in [(-6., 2.), (-3., 4.), (0., 7.), (3., 3.), (6., 1.)] {
+                line(&[(x, -half), (x, half)]);
+            }
+        }
+        ProjectItemKind::Prefab => {
+            line(&[
+                (0., -7.),
+                (6., -3.5),
+                (6., 3.5),
+                (0., 7.),
+                (-6., 3.5),
+                (-6., -3.5),
+                (0., -7.),
+            ]);
+            line(&[(-6., -3.5), (0., 0.), (6., -3.5)]);
+            line(&[(0., 0.), (0., 7.)]);
+        }
+        ProjectItemKind::EditableLibrary => {
+            outline(-6., -6., 12., 12.);
+            line(&[(-3., -6.), (-3., 6.)]);
+            line(&[(-1., -2.), (4., -2.)]);
+        }
+        ProjectItemKind::InstalledLibrary => {
+            outline(-5., -1., 10., 8.);
+            line(&[
+                (-3., -1.),
+                (-3., -5.),
+                (-1., -7.),
+                (1., -7.),
+                (3., -5.),
+                (3., -1.),
+            ]);
+            p.circle_filled(at(0., 3.), 1.2, color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_search_distinguishes_duplicates_and_opens_the_selected_missing_preview() {
+        let mut studio = StudioState::new_with_sample();
+        let first = "behaviors/north/warden.pscript";
+        let last = "behaviors/south/warden.pscript";
+        for path in [first, last] {
+            studio.files.register_script_entry(path, true);
+        }
+        let before = studio.files.selected_row_key.clone();
+        studio.files.set_filter("warden".into());
+        studio.files.request_tree_focus = true;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_studio_fonts(&ctx);
+        crate::theme::apply_studio_theme(&ctx, studio.theme);
+        let state = StudioUiInteraction::default();
+        let frame = |studio: &mut StudioState, key: Option<Key>| {
+            let events = key
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                })
+                .into_iter()
+                .collect();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(206., 280.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_files_panel_contents(ui, &ctx, studio, &state);
+                    assert!(
+                        ui.min_rect().width() <= 207.,
+                        "narrow panel expanded to {:?}",
+                        ui.min_rect()
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            out.platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::TreeItem)
+                .filter_map(|(_, node)| node.label().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let labels = frame(&mut studio, None);
+        for path in [first, last] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|label| label.contains(path) && label.contains("Missing")),
+                "{labels:?}"
+            );
+        }
+        frame(&mut studio, Some(Key::End));
+        assert_eq!(studio.files.selected_row_key, Some(format!("file:{last}")));
+        frame(&mut studio, Some(Key::Enter));
+        assert!(matches!(
+            &studio.files.open_tabs[studio.files.active_tab],
+            OpenTabKind::AssetPreview { rel_path, is_missing:true, .. } if rel_path == last
+        ));
+        studio.files.set_filter(String::new());
+        assert_eq!(studio.files.selected_row_key, before);
+    }
+
+    #[test]
+    fn script_action_reserves_the_next_free_name_and_keeps_the_old_entry() {
+        let mut studio = StudioState::new_with_sample();
+        let existing = next_script(&studio).unwrap();
+        studio.files.register_script_entry(&existing, true);
+        let created = next_script(&studio).unwrap();
+        assert_ne!(created, existing);
+        let ctx = egui::Context::default();
+        FileIntent::CreateScript.run(&ctx, &mut studio);
+        assert!(studio.files.entries.contains_key(&created));
+        assert!(studio.files.entries[&existing].is_missing);
+        FileIntent::Undo.run(&ctx, &mut studio);
+        assert!(!studio.files.entries.contains_key(&created));
+        assert!(studio.files.entries[&existing].is_missing);
+    }
+}
+
+/// Open documents in project order. The strip only scrolls when the active
+/// document leaves the visible range. Switching nearby tabs keeps their targets still.
 pub fn draw_document_tab_bar(
     root_ui: &mut Ui,
     studio: &mut StudioState,
     ui_state: &StudioUiInteraction,
     compact_width: bool,
 ) {
-    if studio.pie.is_some() {
+    if studio.pie.is_some() || studio.files.open_tabs.is_empty() {
         return;
     }
     let p = palette_for(studio.theme);
-    let icon_tex = ui_state.icon_tex_id;
-    let titles = studio.files.disambiguated_tab_titles();
-    let tab_frame = Frame::NONE
-        .fill(p.bg_app)
-        .inner_margin(Margin::symmetric(8, 3))
-        .stroke(Stroke::new(1.0, p.border_subtle));
-
-    let mut activate_idx: Option<usize> = None;
-    let mut close_idx: Option<usize> = None;
-
-    Panel::top("patina_document_tabs_bar")
-        .exact_size(34.0)
-        .frame(tab_frame)
+    let root = Id::unique("document-strip").with(&studio.files.project_root);
+    let intent = Panel::top("patina_document_tabs_bar")
+        .exact_size(34.)
+        .frame(
+            Frame::NONE
+                .fill(p.bg_app)
+                .inner_margin(Margin::symmetric(6, 0)),
+        )
         .show(root_ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                let max_visible_tabs = if compact_width { 2 } else { 5 };
-                for (idx, (tab, title)) in studio
-                    .files
-                    .open_tabs
-                    .iter()
-                    .zip(titles.iter())
-                    .enumerate()
-                    .take(max_visible_tabs)
+            let tabs = &studio.files.open_tabs;
+            let titles = document_titles(studio);
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 34.));
+            let compact = compact_width || rect.width() < 560.;
+            let split = !compact && tabs.iter().any(|t| matches!(t, OpenTabKind::Script { .. }));
+            let menu_width = if rect.width() < 360. {
+                59.
+            } else if compact {
+                100.
+            } else {
+                130.
+            };
+            let menu =
+                Rect::from_min_max(rect.right_top() - vec2(menu_width, 0.), rect.right_bottom());
+            let end = menu.left() - if split { 87. } else { 4. };
+            let left = ui.data(|data| data.get_temp::<String>(root));
+            let first = left
+                .and_then(|path| tabs.iter().position(|t| t.canonical_path() == path))
+                .unwrap_or_default();
+            let (visible, width) = document_window(
+                tabs.len(),
+                studio.files.active_tab,
+                first,
+                end - rect.left(),
+                compact,
+            );
+            let start = tabs[visible.start].canonical_path();
+            ui.data_mut(|data| data.insert_temp(root, start.to_owned()));
+            let mut intent = None;
+            let mut x = rect.left();
+            for idx in visible {
+                let slot = Rect::from_min_max(
+                    Pos2::new(x, rect.top()),
+                    Pos2::new((x + width).min(end), rect.bottom()),
+                );
+                let item = DocumentTab::new(studio, idx, &titles[idx]);
+                let id = root.with(("tab", item.path()));
+                let action = item.draw(
+                    ui,
+                    studio,
+                    DocumentSurface::Strip(ui_state.icon_tex_id),
+                    id,
+                    slot,
+                );
+                intent = intent.or(action);
+                x = slot.right();
+            }
+            if split {
+                let toggle = Rect::from_min_max(
+                    Pos2::new(end + 4., rect.top()),
+                    menu.left_bottom() - vec2(3., 0.),
+                );
+                let active = studio.files.split_script_beside_map;
+                let response = document_control(
+                    ui,
+                    studio,
+                    root.with("split"),
+                    toggle,
+                    active,
+                    "Split",
+                    true,
+                );
+                response.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::CheckBox,
+                        true,
+                        active,
+                        "Show Map and Patina Script side by side",
+                    )
+                });
+                if response
+                    .on_hover_text("Edit the map and script side by side")
+                    .clicked()
                 {
-                    let is_active = studio.files.active_tab == idx;
-                    let rel = tab.canonical_path();
-                    let dirty = studio.is_project_path_dirty(rel);
-                    let (errs, _) = studio.diagnostics_for_project_path(rel);
-                    let icon = match tab {
-                        OpenTabKind::MapScene { .. } => StudioIcon::Map,
-                        OpenTabKind::Script { .. } => StudioIcon::Script,
-                        OpenTabKind::AssetPreview { kind, .. } => icon_for_item(*kind),
-                    };
-
-                    Frame::NONE
-                        .fill(if is_active { p.bg_panel } else { p.bg_raised })
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(
-                            1.0,
-                            if is_active { p.accent } else { p.border_subtle },
-                        ))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.0;
-                                draw_studio_icon(
-                                    ui,
-                                    icon_tex,
-                                    icon,
-                                    14.0,
-                                    if is_active {
-                                        p.accent_text
-                                    } else {
-                                        p.text_secondary
-                                    },
-                                );
-                                let a11y_tab = format!(
-                                    "{title} ({rel}){}{}",
-                                    if dirty { ", Unsaved" } else { "" },
-                                    if errs > 0 {
-                                        format!(", {errs} errors")
-                                    } else {
-                                        String::new()
-                                    }
-                                );
-                                let lbl_resp = ui.add(
-                                    egui::Label::new(RichText::new(title).size(12.5).color(
-                                        if is_active {
-                                            p.text_primary
-                                        } else {
-                                            p.text_secondary
-                                        },
-                                    ))
-                                    .sense(Sense::click()),
-                                );
-                                lbl_resp.widget_info(|| {
-                                    WidgetInfo::selected(Role::Tab, true, is_active, &a11y_tab)
-                                });
-                                if lbl_resp.on_hover_text(&a11y_tab).clicked() {
-                                    activate_idx = Some(idx);
-                                }
-
-                                if dirty {
-                                    let (dr, _) =
-                                        ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
-                                    ui.painter().circle_filled(dr.center(), 3.2, p.copper);
-                                }
-                                if errs > 0 {
-                                    ui.label(
-                                        RichText::new(format!("!{errs}"))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(p.error),
-                                    );
-                                }
-
-                                // Allow closing non-primary tabs (always keep at least 1 map tab open)
-                                if studio.files.open_tabs.len() > 1 {
-                                    let x_btn = ui.add(
-                                        egui::Button::new(
-                                            RichText::new("×").size(12.0).color(p.text_tertiary),
-                                        )
-                                        .frame(false),
-                                    );
-                                    x_btn.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            Role::Button,
-                                            true,
-                                            format!("Close tab {title}"),
-                                        )
-                                    });
-                                    if x_btn.clicked() {
-                                        close_idx = Some(idx);
-                                    }
-                                }
-                            });
-                        });
+                    intent = Some(DocumentIntent::Split);
                 }
+            }
+            let choice = open_documents(ui, studio, root, menu, &titles);
+            choice.or(intent)
+        })
+        .inner;
+    match intent {
+        Some(DocumentIntent::Activate(index)) => {
+            studio.activate_open_tab(index);
+            // A refused script or scene switch can leave another tab active.
+            if !root_ui.input(|i| i.pointer.any_click())
+                && let Some(active) = studio.files.open_tabs.get(studio.files.active_tab)
+            {
+                let target = root.with(("tab", active.canonical_path()));
+                root_ui.memory_mut(|m| m.request_focus(target));
+            }
+        }
+        Some(DocumentIntent::Close(index)) => studio.request_close_tab(index),
+        Some(DocumentIntent::Split) => {
+            studio.files.split_script_beside_map = !studio.files.split_script_beside_map;
+            if studio.files.split_script_beside_map {
+                studio.scripts.surface = WorkspaceSurface::Map;
+            }
+        }
+        None => {}
+    }
+    if intent.is_some() {
+        root_ui.ctx().request_repaint();
+    }
+}
 
-                // Right-aligned Split (`Map + Script`) toggle + Overflow `Open files N` menu!
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let open_cnt = studio.files.open_tabs.len();
-                    let menu_title = if compact_width {
-                        format!("More ({open_cnt})")
+#[derive(Clone, Copy)]
+enum DocumentIntent {
+    Activate(usize),
+    Close(usize),
+    Split,
+}
+
+/// All indices are local to the current open-tab slice. Only a path is remembered.
+fn document_window(
+    total: usize,
+    active: usize,
+    first: usize,
+    available: f32,
+    compact: bool,
+) -> (std::ops::Range<usize>, f32) {
+    let (min, max) = if compact { (131., 193.) } else { (154., 230.) };
+    let mut count = 0;
+    let mut columns = 0.;
+    while count < total && (count == 0 || (columns + 1.) * min <= available) {
+        count += 1;
+        columns += 1.;
+    }
+    if count == 0 {
+        return (0..0, 0.);
+    }
+    let active = active.min(total - 1);
+    let start = first
+        .min(active)
+        .min(total - count)
+        .max(active.saturating_sub(count - 1));
+    (start..start + count, (available / columns).clamp(0., max))
+}
+
+fn document_titles(studio: &StudioState) -> Vec<String> {
+    // Two branches of the tree can have identical parent and base names.
+    // Keep the usual short title unless even the parent failed to distinguish it.
+    let mut titles = studio.files.disambiguated_tab_titles();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut collisions = std::collections::BTreeSet::new();
+    for title in &titles {
+        if !seen.insert(title) {
+            collisions.insert(title.clone());
+        }
+    }
+    for (title, tab) in titles.iter_mut().zip(&studio.files.open_tabs) {
+        if collisions.contains(title) {
+            tab.canonical_path().clone_into(title);
+        }
+    }
+    titles
+}
+
+#[derive(Clone, Copy)]
+enum DocumentSurface {
+    Strip(Option<egui::TextureId>),
+    List,
+}
+
+struct DocumentTab<'a> {
+    index: usize,
+    tab: &'a OpenTabKind,
+    title: &'a str,
+    active: bool,
+    missing: bool,
+    dirty: bool,
+    errors: usize,
+}
+
+impl<'a> DocumentTab<'a> {
+    fn new(studio: &'a StudioState, index: usize, title: &'a str) -> Self {
+        let tab = &studio.files.open_tabs[index];
+        let path = tab.canonical_path();
+        let missing = matches!(
+            tab,
+            OpenTabKind::AssetPreview {
+                is_missing: true,
+                ..
+            }
+        ) || studio
+            .files
+            .entries
+            .get(path)
+            .is_some_and(|entry| entry.is_missing);
+        Self {
+            index,
+            tab,
+            title,
+            active: studio.files.active_tab == index,
+            missing,
+            dirty: studio.is_project_path_dirty(path),
+            errors: studio.diagnostics_for_project_path(path).0,
+        }
+    }
+
+    fn path(&self) -> &str {
+        self.tab.canonical_path()
+    }
+
+    fn description(&self) -> String {
+        let mut label = format!("{} ({})", self.title, self.path());
+        if self.dirty {
+            label.push_str(", Unsaved");
+        }
+        if self.missing {
+            label.push_str(", Missing");
+        }
+        if self.errors > 0 {
+            label.push_str(&format!(", {} errors", self.errors));
+        }
+        label
+    }
+
+    fn draw(
+        &self,
+        ui: &mut Ui,
+        studio: &StudioState,
+        surface: DocumentSurface,
+        id: Id,
+        rect: Rect,
+    ) -> Option<DocumentIntent> {
+        use crate::ui::icons::{Glyph, draw};
+        let p = palette_for(studio.theme);
+        let list = matches!(surface, DocumentSurface::List);
+        let can_close = !list && studio.files.open_tabs.len() > 1;
+        let mut face = rect;
+        if can_close {
+            face.max.x -= 29.;
+        }
+        let tab = ui.interact(face, id, Sense::click());
+        let role = if list { Role::MenuItem } else { Role::Tab };
+        tab.widget_info(|| WidgetInfo::selected(role, true, self.active, self.description()));
+        if list && tab.gained_focus() {
+            tab.scroll_to_me(None);
+        }
+        let close = can_close.then(|| {
+            let close = ui.interact(
+                Rect::from_min_max(face.right_top(), rect.right_bottom()),
+                id.with("close"),
+                Sense::click(),
+            );
+            close.widget_info(|| {
+                WidgetInfo::labeled(Role::Button, true, format!("Close tab {}", self.title))
+            });
+            close
+        });
+        let hovered = tab.hovered() || close.as_ref().is_some_and(egui::Response::hovered);
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter().with_clip_rect(rect);
+            if self.active || hovered {
+                painter.rect_filled(
+                    rect,
+                    0.,
+                    if self.active {
+                        p.bg_selected
                     } else {
-                        format!("Open files {open_cnt}")
-                    };
-                    ui.menu_button(RichText::new(menu_title).size(12.0), |ui| {
-                        ui.set_min_width(260.0);
-                        for (idx, (tab, title)) in
-                            studio.files.open_tabs.iter().zip(titles.iter()).enumerate()
-                        {
-                            let rel = tab.canonical_path();
-                            let dirty = studio.is_project_path_dirty(rel);
-                            let entry_txt = if dirty {
-                                format!("{title}  —  {rel}  (Unsaved)")
-                            } else {
-                                format!("{title}  —  {rel}")
-                            };
-                            if ui
-                                .selectable_label(studio.files.active_tab == idx, entry_txt)
-                                .clicked()
-                            {
-                                activate_idx = Some(idx);
-                                ui.close();
-                            }
-                        }
-                    });
+                        p.bg_hover
+                    },
+                );
+            }
+            if !list && self.active {
+                painter.hline(
+                    rect.x_range(),
+                    rect.bottom() - 1.,
+                    Stroke::new(2., p.accent),
+                );
+            } else if !list && !hovered {
+                painter.vline(
+                    rect.right() - 0.5,
+                    rect.shrink(7.).y_range(),
+                    Stroke::new(1., p.border_subtle),
+                );
+            }
+            self.paint(ui, studio, surface, face, hovered);
+        }
+        paint_focus_ring(ui, &tab, studio.theme);
+        if let Some(close) = close {
+            let painter = ui.painter().with_clip_rect(close.rect);
+            let hot = close.hovered() || close.has_focus();
+            if hot {
+                painter.rect_filled(close.rect.shrink2(vec2(3., 6.)), 4., p.bg_raised);
+            }
+            draw(
+                &painter,
+                Rect::from_center_size(close.rect.center(), vec2(14., 14.)),
+                Glyph::Close,
+                if hot {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                },
+            );
+            paint_focus_ring(ui, &close, studio.theme);
+            if close
+                .on_hover_text(format!("Close {}", self.path()))
+                .clicked()
+            {
+                return Some(DocumentIntent::Close(self.index));
+            }
+        }
+        if !list
+            && tab.has_focus()
+            && studio.files.pending_close_dirty_tab.is_none()
+            && studio.modal.is_none()
+            && !studio.command_palette_open
+        {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    egui::EventFilter {
+                        horizontal_arrows: true,
+                        vertical_arrows: false,
+                        tab: false,
+                        escape: false,
+                    },
+                )
+            });
+            let target = ui.input_mut(|i| {
+                let last = studio.files.open_tabs.len() - 1;
+                let mut pressed = |key| i.consume_key(egui::Modifiers::NONE, key);
+                if pressed(Key::Home) {
+                    Some(0)
+                } else if pressed(Key::End) {
+                    Some(last)
+                } else if pressed(Key::ArrowLeft) {
+                    Some(self.index.saturating_sub(1))
+                } else if pressed(Key::ArrowRight) {
+                    Some((self.index + 1).min(last))
+                } else {
+                    None
+                }
+            });
+            if let Some(idx) = target {
+                return Some(DocumentIntent::Activate(idx));
+            }
+        }
+        tab.on_hover_text(self.description())
+            .clicked()
+            .then_some(DocumentIntent::Activate(self.index))
+    }
+    fn paint(
+        &self,
+        ui: &Ui,
+        studio: &StudioState,
+        surface: DocumentSurface,
+        face: Rect,
+        hovered: bool,
+    ) {
+        use crate::ui::icons::{Glyph, draw};
+        let p = palette_for(studio.theme);
+        let painter = ui.painter().with_clip_rect(face);
+        let list = matches!(surface, DocumentSurface::List);
+        let ink = if self.missing {
+            p.error
+        } else if self.active || hovered || list {
+            p.text_primary
+        } else {
+            p.text_secondary
+        };
+        let tint = if self.active {
+            p.accent_text
+        } else {
+            p.text_secondary
+        };
+        let symbol = Rect::from_center_size(face.left_center() + vec2(17., 0.), vec2(16., 16.));
+        if self.missing || self.errors != 0 {
+            draw(&painter, symbol, Glyph::Warning, p.error);
+        } else {
+            match (self.tab, surface) {
+                (OpenTabKind::MapScene { .. }, _) => draw(&painter, symbol, Glyph::Scene, tint),
+                (OpenTabKind::Script { .. }, _) => {
+                    file_symbol(&painter, symbol.center(), ProjectItemKind::Script, tint)
+                }
+                (OpenTabKind::AssetPreview { kind, .. }, DocumentSurface::Strip(Some(texture))) => {
+                    paint_studio_icon_in(ui, Some(texture), symbol, icon_for_item(*kind), 16., tint)
+                }
+                (OpenTabKind::AssetPreview { kind, .. }, _) => {
+                    file_symbol(&painter, symbol.center(), *kind, tint)
+                }
+            }
+        }
+        let y = face.center().y - if list { 8. } else { 0. };
+        let mut right = face.right() - if list { 10. } else { 4. };
+        if self.dirty {
+            painter.circle_filled(Pos2::new(right - 4., y), 3.3, p.copper);
+            right -= 13.;
+        }
+        let left = symbol.right() + 6.;
+        if list && self.missing {
+            right = painter
+                .text(
+                    Pos2::new(right, y),
+                    egui::Align2::RIGHT_CENTER,
+                    "Missing",
+                    egui::FontId::proportional(12.),
+                    p.error,
+                )
+                .left()
+                - 8.;
+        } else if self.errors > 0 && right - left >= 60. {
+            let number = tree_text(&painter, format!("!{}", self.errors), 12., p.error, 32.);
+            right -= number.size().x;
+            painter.galley(Pos2::new(right, y - number.size().y * 0.5), number, p.error);
+            right -= 5.;
+        }
+        let name = tree_text(&painter, self.title.to_owned(), 13.5, ink, right - left);
+        painter.galley(Pos2::new(left, y - name.size().y * 0.5), name, ink);
+        if list {
+            let path = tree_text(
+                &painter,
+                self.path().to_owned(),
+                12.,
+                p.text_secondary,
+                face.right() - left - 8.,
+            );
+            painter.galley(
+                Pos2::new(left, y + 17. - path.size().y * 0.5),
+                path,
+                p.text_secondary,
+            );
+        }
+    }
+}
 
-                    let has_script_open = studio
-                        .files
-                        .open_tabs
-                        .iter()
-                        .any(|t| matches!(t, OpenTabKind::Script { .. }));
-                    if has_script_open && !compact_width {
-                        let split_lbl = if studio.files.split_script_beside_map {
-                            "Split: Map + Script (On)"
-                        } else {
-                            "Split: Map + Script"
-                        };
-                        let split_btn =
-                            ui.selectable_label(studio.files.split_script_beside_map, split_lbl);
-                        split_btn.widget_info(|| {
-                            WidgetInfo::selected(
-                                Role::CheckBox,
-                                true,
-                                studio.files.split_script_beside_map,
-                                "Show Map and Patina Script side by side",
-                            )
-                        });
-                        if split_btn
-                            .on_hover_text("Edit Map and `.pscript` side by side")
-                            .clicked()
-                        {
-                            studio.files.split_script_beside_map =
-                                !studio.files.split_script_beside_map;
-                            if studio.files.split_script_beside_map {
-                                studio.scripts.surface = WorkspaceSurface::Map;
-                            }
+fn document_control(
+    ui: &mut Ui,
+    studio: &StudioState,
+    id: Id,
+    rect: Rect,
+    active: bool,
+    label: &str,
+    split: bool,
+) -> egui::Response {
+    use crate::ui::icons::{Glyph, draw};
+    let p = palette_for(studio.theme);
+    let button = ui.interact(rect.shrink2(vec2(0., 3.)), id, Sense::click());
+    let painter = ui.painter().with_clip_rect(rect);
+    let ink = if active {
+        p.accent_text
+    } else if button.hovered() {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    if active || button.hovered() {
+        painter.rect_filled(
+            button.rect,
+            4.,
+            if active { p.bg_selected } else { p.bg_hover },
+        );
+    }
+    let (glyph, center, text) = if split {
+        (
+            Glyph::PanelRight,
+            rect.left_center() + vec2(15., 0.),
+            rect.left_center() + vec2(29., 0.),
+        )
+    } else {
+        (
+            Glyph::Chevron,
+            rect.right_center() - vec2(14., 0.),
+            rect.left_center() + vec2(9., 0.),
+        )
+    };
+    draw(
+        &painter,
+        Rect::from_center_size(center, vec2(15., 15.)),
+        glyph,
+        ink,
+    );
+    let label = tree_text(&painter, label.to_owned(), 13., ink, rect.width() - 34.);
+    painter.galley(text - vec2(0., label.size().y * 0.5), label, ink);
+    paint_focus_ring(ui, &button, studio.theme);
+    button
+}
+
+/// Every open path is reachable even when the strip can fit just one tab.
+fn open_documents(
+    ui: &mut Ui,
+    studio: &StudioState,
+    root: Id,
+    rect: Rect,
+    titles: &[String],
+) -> Option<DocumentIntent> {
+    let count = titles.len();
+    let id = root.with("open-files-menu");
+    let open = egui::Popup::is_id_open(ui.ctx(), id);
+    let label = if rect.width() < 70. {
+        count.to_string()
+    } else if rect.width() < 120. {
+        format!("More ({count})")
+    } else {
+        format!("Open files {count}")
+    };
+    let button = document_control(
+        ui,
+        studio,
+        root.with("open-files"),
+        rect,
+        open,
+        &label,
+        false,
+    );
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+    let area = ui.input(|i| i.content_rect());
+    let width = (area.width() - 36.).clamp(162., 392.);
+    let height = (area.bottom() - rect.bottom() - 26.).clamp(88., 408.);
+    let mut choice = None;
+    egui::Popup::from_toggle_button_response(&button)
+        .id(id)
+        .kind(egui::PopupKind::Menu)
+        .align(egui::RectAlign::BOTTOM_END)
+        .accessible_name("Open documents")
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .layout(Layout::top_down(Align::Min))
+        .width(width + 14.)
+        .show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 2.;
+            ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (idx, title) in titles.iter().enumerate() {
+                        let doc = DocumentTab::new(studio, idx, title);
+                        let (_, bounds) = ui.allocate_space(vec2(ui.available_width(), 43.));
+                        if let Some(action) = doc.draw(
+                            ui,
+                            studio,
+                            DocumentSurface::List,
+                            id.with(doc.path()),
+                            bounds,
+                        ) {
+                            choice = Some(action);
+                            ui.close();
                         }
                     }
                 });
-            });
         });
-
-    if let Some(idx) = activate_idx {
-        studio.activate_open_tab(idx);
+    if open && ui.input(|i| i.key_pressed(Key::Escape)) {
+        button.request_focus();
     }
-    if let Some(idx) = close_idx {
-        studio.request_close_tab(idx);
+    button.on_hover_text(format!("Show all {count} open documents"));
+    choice
+}
+
+#[cfg(test)]
+mod document_tabs {
+    use super::*;
+    use egui::accesskit::{Action, ActionRequest, TreeId, TreeUpdate};
+    use egui::{Context, Event, Modifiers};
+
+    #[test]
+    fn width_and_active_path_bound_a_stable_slice_of_the_existing_order() {
+        for (width, compact) in [(143., true), (914., true), (1250., false)] {
+            for active in 0..50 {
+                let (visible, size) = document_window(50, active, 48, width, compact);
+                assert!(visible.contains(&active) && visible.end <= 50);
+                assert!(size > 0. && visible.clone().map(|_| size).sum::<f32>() <= width + 0.01);
+                for next in visible.clone() {
+                    let (after, _) = document_window(50, next, visible.start, width, compact);
+                    assert_eq!(after, visible);
+                }
+            }
+        }
+        assert!(document_window(50, 49, 0, 914., true).0.len() > 2);
+        assert!(document_window(50, 49, 0, 1250., false).0.len() > 5);
+    }
+
+    fn frame(
+        ctx: &Context,
+        studio: &mut StudioState,
+        width: f32,
+        events: Vec<Event>,
+    ) -> TreeUpdate {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.))),
+            events,
+            ..Default::default()
+        };
+        let state = StudioUiInteraction::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            draw_document_tab_bar(ui, studio, &state, width < 1180.)
+        });
+        out.textures_delta.clear();
+        out.platform_output.accesskit_update.unwrap()
+    }
+
+    fn click(tree: &TreeUpdate, role: Role, prefix: &str) -> Event {
+        let (id, _) = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == role && node.label().is_some_and(|t| t.starts_with(prefix))
+            })
+            .unwrap_or_else(|| panic!("Missing {role:?} {prefix}"));
+        Event::AccessKitActionRequest(ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: *id,
+            data: None,
+        })
+    }
+
+    #[test]
+    fn active_long_missing_tab_is_revealed_on_resize_and_keyboard_and_menu_switches() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut studio = StudioState::new_with_sample();
+        let last = format!("sprites/{}.png", "glow_".repeat(36));
+        let mut paths = vec![
+            "north/tiles/tree.png".to_owned(),
+            "south/tiles/tree.png".to_owned(),
+        ];
+        paths.extend((0..35).map(|n| format!("sprites/spark_{n}.png")));
+        paths.push(last.clone());
+        for path in &paths {
+            studio.files.open_or_focus_tab(OpenTabKind::AssetPreview {
+                rel_path: path.clone(),
+                kind: ProjectItemKind::Sprite,
+                is_missing: *path == last,
+            });
+        }
+        let order = studio.files.open_tabs.clone();
+        assert_eq!(&document_titles(&studio)[1..=2], &paths[..2]);
+        let width = 1024.;
+        for width in [1440., width, 320., width] {
+            let tree = frame(&ctx, &mut studio, width, vec![]);
+            let tab = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::Tab
+                        && n.label()
+                            .is_some_and(|s| s.contains(&last) && s.contains("Missing"))
+                })
+                .unwrap();
+            let bounds = tab.1.bounds().unwrap();
+            assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(width) && bounds.x1 > bounds.x0);
+            assert!(tree.nodes.iter().any(|(_, n)| n.role() == Role::Button
+                && n.label().is_some_and(|s| s.starts_with("Close tab glow_"))));
+        }
+        let tree = frame(&ctx, &mut studio, width, vec![]);
+        frame(
+            &ctx,
+            &mut studio,
+            width,
+            vec![click(&tree, Role::Tab, "glow_")],
+        );
+        for (key, index) in [
+            (Key::Home, 0),
+            (Key::ArrowRight, 1),
+            (Key::End, order.len() - 1),
+        ] {
+            frame(&ctx, &mut studio, width, vec![]);
+            let events = [true, false].map(|pressed| Event::Key {
+                key,
+                pressed,
+                repeat: false,
+                physical_key: None,
+                modifiers: Modifiers::NONE,
+            });
+            frame(&ctx, &mut studio, width, events.into());
+            assert_eq!(studio.files.active_tab, index);
+            let tree = frame(&ctx, &mut studio, width, vec![]);
+            let path = order[index].canonical_path();
+            assert!(
+                tree.nodes
+                    .iter()
+                    .any(|(_, n)| n.role() == Role::Tab
+                        && n.label().is_some_and(|s| s.contains(path)))
+            );
+        }
+        let tree = frame(&ctx, &mut studio, width, vec![]);
+        frame(
+            &ctx,
+            &mut studio,
+            width,
+            vec![click(&tree, Role::Button, "More (")],
+        );
+        let tree = frame(&ctx, &mut studio, width, vec![]);
+        frame(
+            &ctx,
+            &mut studio,
+            width,
+            vec![click(&tree, Role::MenuItem, &paths[1])],
+        );
+        assert_eq!(studio.files.active_tab, 2);
+        // Switching back moved the window to the chosen document. The next
+        // visible tab also works by mouse after the popup has closed.
+        frame(&ctx, &mut studio, width, vec![]);
+        let pos = Pos2::new(194., 17.);
+        for pressed in [true, false] {
+            let pointer = Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(
+                &ctx,
+                &mut studio,
+                width,
+                vec![Event::PointerMoved(pos), pointer],
+            );
+        }
+        assert_eq!(studio.files.active_tab, 3);
+        assert_eq!(studio.files.open_tabs, order);
+    }
+
+    #[test]
+    fn split_and_close_keep_the_named_draft_behind_the_existing_guard() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let mut studio = StudioState::new_with_sample();
+        let script = studio
+            .attach_behavior_template(
+                studio.selected_entity.unwrap(),
+                crate::script_workspace::BehaviorTemplateKind::TalkingCharacter,
+                true,
+            )
+            .unwrap();
+        studio.open_project_file(&script);
+        let text = format!("{}\n# draft\n", studio.scripts.active_doc().unwrap().source);
+        studio.update_active_script_source(text.clone());
+        let active = studio.files.active_tab;
+        let tree = frame(&ctx, &mut studio, 1440., vec![]);
+        assert!(tree.nodes.iter().any(|(_, n)| {
+            n.role() == Role::Tab
+                && n.label()
+                    .is_some_and(|s| s.contains(&script) && s.contains("Unsaved"))
+        }));
+        frame(
+            &ctx,
+            &mut studio,
+            1440.,
+            vec![click(
+                &tree,
+                Role::CheckBox,
+                "Show Map and Patina Script side by side",
+            )],
+        );
+        assert!(studio.files.split_script_beside_map);
+        assert_eq!(studio.scripts.surface, WorkspaceSurface::Map);
+        let tree = frame(&ctx, &mut studio, 1024., vec![]);
+        frame(
+            &ctx,
+            &mut studio,
+            1024.,
+            vec![click(&tree, Role::Button, "Close tab guide.pscript")],
+        );
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(active));
+        assert_eq!(studio.scripts.drafts.documents[&script].source, text);
+        assert!(studio.is_project_path_dirty(&script));
     }
 }
 

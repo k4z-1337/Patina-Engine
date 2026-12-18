@@ -404,13 +404,15 @@ fn t115_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligat
     use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
     use engine_editor::viewport_gpu::StudioAtlasData;
 
-    fn flatten_texts(shapes: &[Shape], out: &mut Vec<TextShape>) {
-        for s in shapes {
-            match s {
-                Shape::Vec(inner) => flatten_texts(inner, out),
-                Shape::Text(t) => out.push(t.clone()),
-                _ => {}
+    fn collect(shape: Shape, clip: Rect, out: &mut Vec<(TextShape, Rect)>) {
+        match shape {
+            Shape::Vec(inner) => {
+                for child in inner {
+                    collect(child, clip, out);
+                }
             }
+            Shape::Text(text) => out.push((text, clip)),
+            _ => {}
         }
     }
 
@@ -445,15 +447,23 @@ fn t115_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligat
         let vp_tex = ctx.load_texture("t115_vp", vp_img, TextureOptions::NEAREST);
 
         let mut ui_state = StudioUiInteraction::new();
-        let mut texts = Vec::new();
-        for frame in 0..2 {
-            texts.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+        let mut draw = |studio: &mut StudioState, click: Option<Pos2>| {
             let mut raw = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
-                time: Some(f64::from(frame) / 60.0),
+                screen_rect: Some(screen),
                 predicted_dt: 1.0 / 60.0,
                 ..Default::default()
             };
+            if let Some(pos) = click {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events
+                    .extend([true, false].map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }));
+            }
             raw.viewports
                 .entry(egui::ViewportId::ROOT)
                 .or_default()
@@ -461,7 +471,7 @@ fn t115_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligat
             let mut out = ctx.run_ui(raw, |root_ui| {
                 draw_studio_ui(
                     root_ui,
-                    &mut studio,
+                    studio,
                     &mut ui_state,
                     vp_tex.id(),
                     atlas_tex.id(),
@@ -469,29 +479,108 @@ fn t115_in_builder_f1_recipe_preview_and_egui_cards_display_list_have_zero_ligat
                 );
             });
             out.textures_delta.clear();
-            let shapes: Vec<Shape> = out.shapes.into_iter().map(|cs| cs.shape).collect();
-            flatten_texts(&shapes, &mut texts);
-        }
+            let mut texts = Vec::new();
+            for cs in out.shapes {
+                collect(cs.shape, cs.clip_rect.intersect(screen), &mut texts);
+            }
+            texts
+        };
 
-        let rendered: Vec<String> = texts.iter().map(|t| t.galley.text().to_owned()).collect();
-        if (w - 1440.0).abs() < 1.0 {
-            let help_hdr = texts
+        draw(&mut studio, None);
+        let texts = draw(&mut studio, None);
+        let rendered: Vec<_> = texts.iter().map(|(t, _)| t.galley.text()).collect();
+        let labels = |name: &str| {
+            texts
                 .iter()
-                .find(|t| t.galley.text() == "Help" && t.pos.x > 1000.0)
-                .expect("1440x900 Help header text present");
-            let recipe_hdr = texts
-                .iter()
-                .find(|t| t.galley.text() == "Recipe: Practice Trial" && t.pos.y > 400.0)
-                .expect("1440x900 Recipe heading present");
-            assert!(
-                (recipe_hdr.pos.x - help_hdr.pos.x).abs() <= 14.0
-                    && recipe_hdr.pos.x + recipe_hdr.galley.rect.width() <= w - 40.0,
-                "1440x900 Help panel must not horizontally overflow or clip left edge: help_x={}, recipe_x={}, recipe_w={}",
-                help_hdr.pos.x,
-                recipe_hdr.pos.x,
-                recipe_hdr.galley.rect.width()
-            );
+                .filter(|(t, _)| t.galley.text() == name)
+                .map(|(t, clip)| {
+                    let bounds = t.galley.rect.translate(t.pos.to_vec2());
+                    assert!(
+                        bounds.width() > 0.
+                            && bounds.height() > 0.
+                            && clip.expand(1.).contains_rect(bounds),
+                        "{w}x{h} clipped {name:?} at {bounds:?} within {clip:?}"
+                    );
+                    bounds
+                })
+                .collect::<Vec<_>>()
+        };
+        let one = |name: &str| {
+            let matches = labels(name);
+            assert_eq!(matches.len(), 1, "{w}x{h} expected one {name:?}");
+            matches[0]
+        };
+
+        // The compact rail replaces the outline. Its filtered result and article
+        // both name the recipe, so the result alone cannot satisfy this check.
+        let compact = w < 1180.;
+        let toggle = one("Help  F1");
+        let row = [one("Outline"), one("Cards"), one("Find"), toggle];
+        assert!(
+            row.windows(2).all(|pair| pair[0].right() <= pair[1].left()
+                && pair[0].top() <= pair[1].center().y
+                && pair[0].bottom() >= pair[1].center().y),
+            "{w}x{h} script strip {row:?}"
+        );
+        // The title menu also has a Help label.
+        let header = labels("Help")
+            .into_iter()
+            .find(|r| r.top() > toggle.bottom() && r.left() > w / 2.)
+            .expect("right-hand Help header below script controls");
+        let search = one(if compact {
+            "Tactical Challenge"
+        } else {
+            "Search the manual"
+        });
+        let topics = labels("Recipe: Practice Trial");
+        let (list, article) = match (compact, topics.as_slice()) {
+            (true, [result, title]) => (*result, *title),
+            (false, [title]) => (one("Browse topics"), *title),
+            _ => panic!("{w}x{h} unexpected recipe headings {topics:?}"),
+        };
+        let run = one("Run example");
+        let preview = one("No trial logged yet. Practice anytime.");
+        let cards = one("When someone interacts");
+        if compact {
+            assert!(labels("Show on Map").is_empty());
+        } else {
+            assert!(one("Show on Map").right() < cards.left());
         }
+        assert!(cards.right() < header.left());
+        assert!((article.left() - header.left()).abs() <= 14. && article.right() <= w - 40.);
+        let ordered = [toggle, header, search, list, article, run, preview];
+        assert!(
+            ordered
+                .windows(2)
+                .all(|pair| pair[0].bottom() <= pair[1].top()),
+            "{w}x{h} overlapping or misplaced Help controls {ordered:?}"
+        );
+
+        // Click the actual displayed positions of the manual and toolbar controls.
+        let source = studio.scripts.active_doc().unwrap().source.clone();
+        studio.scripts.example_preview = None;
+        draw(&mut studio, Some(run.center()));
+        assert_eq!(
+            studio
+                .scripts
+                .example_preview
+                .as_ref()
+                .and_then(|p| p.latest_line.as_deref()),
+            Some("No trial logged yet. Practice anytime.")
+        );
+        assert_eq!(studio.scripts.active_doc().unwrap().source, source);
+        draw(&mut studio, Some(toggle.center()));
+        let closed = draw(&mut studio, None);
+        assert!(!closed.iter().any(|(t, _)| t.galley.text() == "Run example"));
+        assert!(closed.iter().any(|(t, _)| t.galley.text() == "Show on Map"));
+        draw(&mut studio, Some(toggle.center()));
+        let reopened = draw(&mut studio, None);
+        assert!(studio.scripts.help_visible(compact));
+        assert!(
+            reopened
+                .iter()
+                .any(|(t, _)| t.galley.text() == "Run example")
+        );
         for expected in [
             "practice_trial.pscript",
             "Recipe: Practice Trial",

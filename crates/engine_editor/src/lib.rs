@@ -55,6 +55,8 @@ mod sprite_author;
 #[cfg(not(target_family = "wasm"))]
 mod sprite_import;
 #[cfg(not(target_family = "wasm"))]
+mod studio_icon;
+#[cfg(not(target_family = "wasm"))]
 pub mod theme;
 #[cfg(not(target_family = "wasm"))]
 pub mod ui;
@@ -895,6 +897,8 @@ mod tests {
         // Fit-to-map chooses 200% on desktop (1560x860) and 100% on compact (720x460).
         studio.fit_camera_to_map(Vec2::new(1560.0, 860.0));
         assert_eq!(studio.camera().scale(), 2.0);
+        studio.fit_camera_to_map(Vec2::new(480.0, 350.0));
+        assert_eq!(studio.camera().scale(), 0.5);
         studio.fit_camera_to_map(Vec2::new(720.0, 460.0));
         assert_eq!(studio.camera().scale(), 1.0);
 

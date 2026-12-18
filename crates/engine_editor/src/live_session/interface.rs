@@ -1,0 +1,156 @@
+//! The display comes from a completed present on the exact map being lent.
+//! No file names typed in dialogs, draft contents, agent endpoints or workspace roots.
+use super::SharedMap;
+use crate::ui::{StudioUiInteraction, WindowStatus};
+use crate::{OpenTabKind, StudioModal, StudioState, StudioTheme, UiMode};
+use engine_debug::studio_stats::Snapshot;
+use engine_mcp::embed::HostActivity;
+use serde_json::{Value, json};
+
+pub(crate) struct Presented {
+    pub(super) stats: Snapshot,
+    origin: u64,
+    window: WindowStatus,
+    panels: Vec<&'static str>,
+    compact: bool,
+    bounds: Option<(i32, i32, u32, u32)>,
+    modal: Option<&'static str>,
+}
+
+/// Only canonical project keys may enter the workspace wire format. Also reject
+/// Windows roots when reading a project moved from a different OS.
+fn key(path: &str) -> Option<&str> {
+    (!path.is_empty()
+        && !path.contains([':', '\\'])
+        && path.split('/').all(|s| !matches!(s, "" | "." | "..")))
+    .then_some(path)
+}
+
+fn modal(value: &StudioModal) -> &'static str {
+    match value {
+        StudioModal::StartScreen => "start",
+        StudioModal::OpenScene { .. } => "open_scene",
+        StudioModal::ImportLdtk { .. } => "import_ldtk",
+        StudioModal::SaveSceneAs { .. } => "save_scene_as",
+        StudioModal::NewScene { .. } => "new_scene",
+        StudioModal::UnsavedChangesPrompt { .. } => "unsaved_changes",
+        StudioModal::ControlsHelp => "controls_help",
+    }
+}
+
+impl StudioState {
+    pub(crate) fn publish_display(&mut self, snapshot: Snapshot, ui: &StudioUiInteraction) {
+        self.presented = Some(Box::new(Presented {
+            stats: snapshot,
+            origin: self.undo.origin(),
+            window: ui.window,
+            panels: ui.visible_panels.clone(),
+            compact: ui.compact,
+            bounds: ui.viewport_bounds(self),
+            modal: ui
+                .project_modal()
+                .or_else(|| self.modal.as_ref().map(modal)),
+        }));
+    }
+
+    pub(crate) fn current_stats(&self) -> Option<&Snapshot> {
+        let display = self.presented.as_deref()?;
+        (display.origin == self.undo.origin() && display.stats.playing == self.pie.is_some())
+            .then_some(&display.stats)
+    }
+}
+
+impl SharedMap<'_, '_> {
+    pub(super) fn display(&self) -> Option<&Presented> {
+        let display = self.studio.presented.as_deref()?;
+        (display.origin == self.origin && self.studio.undo.origin() == self.origin)
+            .then_some(display)
+    }
+}
+
+impl Presented {
+    pub(super) fn interface(&self, s: &StudioState, activity: &HostActivity) -> Value {
+        let files = &s.files;
+        let title = s.window_title();
+        let camera = s.camera();
+        let tab = files.open_tabs.get(files.active_tab);
+        let surface = if self.modal == Some("start") {
+            "start"
+        } else if s.pie.is_some() {
+            "map"
+        } else if s.scripts.surface == crate::script_workspace::WorkspaceSurface::Script {
+            "script"
+        } else if matches!(tab, Some(OpenTabKind::AssetPreview { .. })) {
+            "asset"
+        } else {
+            "map"
+        };
+        let tabs: Vec<_> = files
+            .open_tabs
+            .iter()
+            .filter_map(|t| key(t.canonical_path()))
+            .collect();
+        let selected: Vec<_> = s
+            .secondary_selection
+            .iter()
+            .map(|id| id.0.to_string())
+            .collect();
+        let project_path = s.project_relative(&s.scene_path);
+        let diagnostics = s.view_status().ok().map(|v| v.diagnostics_mode);
+        let selection = json!({
+            "primary":s.selected_entity.map(|id| id.0.to_string()), "secondary":selected,
+            "tool":s.active_tool.label().to_ascii_lowercase(), "layer":s.active_layer,
+            "tile_id":s.selected_tile_id,
+            "prefab":(!s.selected_prefab_id.is_empty()).then_some(&s.selected_prefab_id),
+            "cursor_tile":s.cursor_tile.to_array(),
+        });
+        let workspace = json!({
+            "layout":if s.ui_mode == UiMode::Simple {"simple"} else {"advanced"},
+            "theme":if s.theme == StudioTheme::PatinaDark {"dark"} else {"light"},
+            "compact":self.compact, "focus":s.focus_map_view, "surface":surface,
+            "split":self.panels.contains(&"split_script"), "tabs":tabs,
+            "active_tab":tab.and_then(|t|key(t.canonical_path())),
+            "panels":self.panels, "modal":self.modal,
+        });
+        let viewport = json!({
+            "bounds_px": self.bounds, "projection":camera.projection,
+            "center_world":camera.center_world.to_array(),
+            "scale":camera.effective_px_scale(), "zoom":camera.scale(), "diagnostics_mode":diagnostics,
+        });
+        let mcp = json!({
+            "running":true, "transport":"stdio",
+            "shared_map":project_path.as_deref().and_then(key),
+            "agents":activity.agents, "calls_served":activity.calls_served.to_string(),
+            "uptime_ms":activity.uptime_ms.to_string(),
+        });
+        json!({
+            "version":1,"frame_id":self.stats.frame_id.to_string(),
+            "project":{"name":files.project_name,"scene":s.doc.name,
+                "path":project_path.as_deref().and_then(key),"dirty":s.has_any_unsaved_changes()},
+            "selection":selection, "workspace":workspace, "viewport":viewport,
+            "play":{"playing":s.pie.is_some(), "tick":s.pie.as_ref().map(|pie|pie.world_tick.to_string())},
+            "window":{"title":title, "size_px":self.stats.resolution.window_px,
+                "maximized":self.window.maximized, "minimized":self.window.minimized, "focused":self.window.focused},
+            "mcp":mcp,
+        })
+    }
+}
+
+#[test]
+fn private_paths_never_become_project_keys() {
+    assert_eq!(key("maps/a.json"), Some("maps/a.json"));
+    for path in [
+        "/root/map.json",
+        "../other",
+        "a/../b",
+        "C:/game",
+        r"\\server\local",
+        "./draft",
+        "",
+    ] {
+        assert_eq!(key(path), None);
+    }
+}
+
+#[cfg(test)]
+mod tests;

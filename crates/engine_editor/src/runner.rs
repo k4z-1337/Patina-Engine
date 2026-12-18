@@ -20,7 +20,9 @@ use crate::state::{
 use crate::ui::{StudioUiInteraction, draw_studio_ui};
 use crate::viewport_gpu::{StudioAtlasData, ViewportRenderTarget, WgpuViewportRenderer};
 
+pub(crate) mod gpu_timing;
 mod play_pair;
+mod stats;
 
 /// Launch configuration for the `patina-studio` desktop application.
 #[derive(Debug, Clone, Default)]
@@ -141,6 +143,8 @@ fn initial_studio(
     reduced_motion: Option<bool>,
 ) -> Result<StudioState, String> {
     let mut studio = StudioState::new_with_sample();
+    // Demo paths belong in the examples list. Only real opens enter Recent.
+    studio.recent_projects.clear();
     studio.play_reduced_motion = reduced_motion;
     if let Some(ref proj_dir) = options.initial_project {
         let has_existing_project = proj_dir.join("patina.project.json").exists()
@@ -387,6 +391,9 @@ struct FilesKeyboardCase {
 }
 
 struct DesktopGpuState {
+    last_title: String,
+    timing: gpu_timing::GpuTiming,
+    measurements: stats::Recorder,
     /// Kept to recreate the surface when the platform reports it lost.
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -447,11 +454,13 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
         // `accesskit_winit::Adapter` requires creating the window invisible first, attaching AccessKit, then showing it!
         let attrs = WindowAttributes::default()
             .with_title(self.studio.window_title())
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(win_w, win_h))
             .with_min_inner_size(LogicalSize::new(800.0, 540.0))
             .with_visible(false);
 
         // A missing window or GPU ends Studio with an error message, never a panic.
+        let attrs = crate::studio_icon::apply(attrs);
         let window = match event_loop.create_window(attrs) {
             Ok(window) => Arc::new(window),
             Err(e) => {
@@ -547,6 +556,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     gpu.window.request_redraw();
                 }
             }
+            WindowEvent::Occluded(true) => gpu.measurements.suspend(),
             WindowEvent::Resized(new_size) => {
                 let max = gpu.device.limits().max_texture_dimension_2d;
                 if let Some((width, height)) = surface_extent(new_size, max) {
@@ -554,6 +564,8 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     gpu.surface_config.height = height;
                     gpu.surface.configure(&gpu.device, &gpu.surface_config);
                     gpu.window.request_redraw();
+                } else {
+                    gpu.measurements.suspend();
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -563,15 +575,37 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     .clamp(0.0005, 0.1);
                 self.last_frame_instant = now;
 
-                gpu.window.set_title(&self.studio.window_title());
+                let title = self.studio.window_title();
+                if title != gpu.last_title {
+                    gpu.window.set_title(&title);
+                    gpu.last_title = title;
+                }
 
                 let phys_size = gpu.window.inner_size();
                 if phys_size.width == 0 || phys_size.height == 0 {
+                    gpu.measurements.suspend();
                     return;
                 }
 
                 // 1. Run egui UI pass to update layout, input, AccessKit tree, and viewport rect!
                 let mut raw_input = gpu.egui_state.take_egui_input(&gpu.window);
+                let info = raw_input
+                    .viewports
+                    .entry(egui::ViewportId::ROOT)
+                    .or_default();
+                // winit can deadlock querying zoom state on a running macOS window.
+                if !cfg!(target_os = "macos") || self.rendered_frames == 0 {
+                    info.maximized = Some(gpu.window.is_maximized());
+                    info.minimized = gpu.window.is_minimized();
+                } else {
+                    info.maximized.get_or_insert(self.ui_state.window.maximized);
+                    info.minimized = info.minimized.or(self.ui_state.window.minimized);
+                }
+                self.ui_state.window = crate::ui::WindowStatus {
+                    maximized: info.maximized.unwrap_or_default(),
+                    minimized: info.minimized,
+                    focused: raw_input.focused,
+                };
                 if self.keyboard_baseline.is_some() {
                     inject_keyboard_acceptance_frame(
                         self.keyboard_input_step,
@@ -597,6 +631,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 self.ui_state.icon_tex_id = Some(gpu.icon_egui_tex.id());
                 let vp_tex_id = gpu.viewport_target.egui_texture_id;
                 let atlas_tex_id = gpu.atlas_egui_tex.id();
+                let start_ui = Instant::now();
                 let mut full_output = gpu.egui_ctx.run_ui(raw_input, |root_ui| {
                     draw_studio_ui(
                         root_ui,
@@ -609,6 +644,23 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 });
                 if let Some(ref tree) = full_output.platform_output.accesskit_update {
                     self.last_accesskit_tree = Some(tree.clone());
+                }
+                // Let the OS own moving, resizing and restoring. All exits, including the
+                // custom title button, use request_close_window and its draft checks.
+                if let Some(output) = full_output.viewport_output.get_mut(&egui::ViewportId::ROOT) {
+                    let info = gpu
+                        .egui_state
+                        .egui_input_mut()
+                        .viewports
+                        .entry(egui::ViewportId::ROOT)
+                        .or_default();
+                    egui_winit::process_viewport_commands(
+                        &gpu.egui_ctx,
+                        info,
+                        output.commands.drain(..),
+                        &gpu.window,
+                        &mut Vec::new(),
+                    );
                 }
                 // A delayed repaint egui asked for; `about_to_wait` sleeps until then.
                 self.repaint_at = full_output
@@ -635,13 +687,26 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
 
                 let ppp = full_output.pixels_per_point.max(0.5);
                 let paint_jobs = gpu.egui_ctx.tessellate(full_output.shapes, ppp);
+                let ui_ms = start_ui.elapsed().as_secs_f64() * 1000.0;
 
                 // 2. Ensure offscreen viewport texture matches the central panel's exact pixel size!
                 let [vp_w, vp_h] = self.ui_state.viewport_pixel_size;
-                gpu.viewport_target
-                    .ensure_size(&gpu.device, &mut gpu.egui_renderer, vp_w, vp_h);
+                // The digest can also display the texture without a map canvas.
+                // Use the actual draw list to avoid rendering a hidden scene.
+                let show_scene = paint_jobs.iter().any(|job| {
+                    matches!(&job.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == vp_tex_id)
+                });
+                if show_scene {
+                    gpu.viewport_target.ensure_size(
+                        &gpu.device,
+                        &mut gpu.egui_renderer,
+                        vp_w,
+                        vp_h,
+                    );
+                }
 
                 // 3. Acquire swapchain frame!
+                let acquire = Instant::now();
                 let surface_frame = match gpu.surface.get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f) => f,
                     wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
@@ -674,14 +739,16 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                                 }
                             }
                             wgpu::CurrentSurfaceTexture::Timeout => gpu.window.request_redraw(),
-                            // Occluded: wait for the window to be shown again. Validation:
-                            // already reported through the device's error handler.
+                            wgpu::CurrentSurfaceTexture::Occluded => gpu.measurements.suspend(),
+                            // Validation is already reported through the device error handler.
                             _ => {}
                         }
                         return;
                     }
                 };
 
+                let encode = Instant::now();
+                let acquire_ms = (encode - acquire).as_secs_f64() * 1000.0;
                 let surface_view = surface_frame
                     .texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
@@ -693,14 +760,18 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         });
 
                 // 4. Render scene into offscreen ViewportRenderTarget BEFORE egui composites it!
-                gpu.viewport_renderer.render(
-                    &gpu.device,
-                    &gpu.queue,
-                    &mut encoder,
-                    &gpu.viewport_target,
-                    &self.studio,
-                    self.ui_state.hovered_world_pos,
-                );
+                let completed_gpu = gpu.timing.poll(&gpu.device, &gpu.queue);
+                let viewport = show_scene.then(|| {
+                    gpu.viewport_renderer.render_profiled(
+                        &gpu.device,
+                        &gpu.queue,
+                        &mut encoder,
+                        &gpu.viewport_target,
+                        &self.studio,
+                        self.ui_state.hovered_world_pos,
+                        gpu.timing.markers(),
+                    )
+                });
 
                 // 5. Upload egui mesh buffers!
                 let screen_desc = egui_wgpu::ScreenDescriptor {
@@ -716,6 +787,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 );
 
                 // 6. Render egui desktop UI onto the window surface!
+                gpu.timing.begin_ui(&mut encoder);
                 paint_window(
                     &mut encoder,
                     &surface_view,
@@ -723,6 +795,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     &paint_jobs,
                     &screen_desc,
                 );
+                gpu.timing.resolve(&mut encoder, viewport.as_ref());
 
                 if self.rendered_frames >= KEYBOARD_CHECK_FRAME
                     && let Some(before) = self.keyboard_baseline.take()
@@ -827,7 +900,28 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 let mut cmd_bufs = user_cmd_bufs;
                 cmd_bufs.push(encoder.finish());
                 gpu.queue.submit(cmd_bufs);
+                let encode_submit_ms = encode.elapsed().as_secs_f64() * 1000.0;
+                let frame_id = gpu.measurements.next_frame();
+                gpu.timing.submitted(frame_id, viewport.as_ref());
                 gpu.queue.present(surface_frame);
+                let presented = Instant::now();
+                gpu.measurements.record(
+                    &mut self.studio,
+                    &self.ui_state,
+                    stats::Present {
+                        time: presented,
+                        frame_id,
+                        window_px: screen_desc.size_in_pixels,
+                        cpu: engine_debug::studio_stats::Cpu {
+                            frame_ms: Some((presented - now).as_secs_f64() * 1000.0),
+                            ui_ms: Some(ui_ms),
+                            acquire_ms: Some(acquire_ms),
+                            encode_submit_ms: Some(encode_submit_ms),
+                        },
+                        gpu: completed_gpu,
+                        counts: viewport.and_then(|v| v.counts),
+                    },
+                );
                 finish_comment_capture(
                     &mut self.ui_state,
                     &mut self.studio,
@@ -1267,7 +1361,11 @@ async fn studio_device(
             } else {
                 "patina_studio_headless_device"
             }),
-            required_features: wgpu::Features::empty(),
+            required_features: if surface.is_some() && info.backend != wgpu::Backend::Gl {
+                adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+            } else {
+                wgpu::Features::empty()
+            },
             required_limits: studio_limits(info.backend, &adapter.limits())?,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -1330,7 +1428,11 @@ async fn init_desktop_gpu(
     let viewport_target = ViewportRenderTarget::new(&device, &mut egui_renderer, 960, 560);
     let viewport_renderer = WgpuViewportRenderer::new(&device, &queue, &atlas);
 
+    let timing = gpu_timing::GpuTiming::new(&device);
     Ok(DesktopGpuState {
+        last_title: String::new(),
+        timing,
+        measurements: stats::Recorder::new(&adapter),
         instance,
         adapter,
         window,

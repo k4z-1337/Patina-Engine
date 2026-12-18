@@ -30,6 +30,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use wgpu::util::DeviceExt;
 
+use crate::runner::gpu_timing::Markers;
 use crate::sample::PlayerSpawn;
 use crate::state::game_projection::LayerGrid;
 use crate::state::{
@@ -1231,6 +1232,32 @@ fn rgba_len(width: u32, height: u32) -> Option<usize> {
     usize::try_from(bytes).ok()
 }
 
+/// Actual viewport draws in one invocation. No state survives into a
+/// later frame or an offscreen game capture. Each material-page draw
+/// contributes one instance and a glow draw contributes one per light.
+pub(crate) struct ViewportStats {
+    pub(crate) counts: Option<(u32, u32)>,
+    pub(crate) surface_submission: bool,
+}
+
+impl ViewportStats {
+    fn new() -> Self {
+        Self {
+            counts: Some((0, 0)),
+            surface_submission: false,
+        }
+    }
+
+    fn draw(&mut self, instances: u32) {
+        if let Some((calls, total)) = self.counts {
+            self.counts = calls.checked_add(1).zip(total.checked_add(instances));
+            if self.counts.is_none() {
+                log::error!("Studio viewport draw totals exceed the u32 reporting range");
+            }
+        }
+    }
+}
+
 /// Built-in pixel-crisp `wgpu` scene & gizmo renderer targeting `ViewportRenderTarget`.
 pub struct WgpuViewportRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -1391,6 +1418,7 @@ impl GlowPass {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
+        stats: &mut ViewportStats,
     ) {
         if self.lights.is_empty() {
             return;
@@ -1430,6 +1458,7 @@ impl GlowPass {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..wanted * GLOW_INSTANCE_BYTES));
         pass.draw(0..4, 0..count);
+        stats.draw(count);
     }
 }
 
@@ -1891,7 +1920,31 @@ impl WgpuViewportRenderer {
         studio: &StudioState,
         hovered_world: Option<Vec2>,
     ) {
-        self.render_internal(device, queue, encoder, target, studio, hovered_world, false);
+        self.render_profiled(device, queue, encoder, target, studio, hovered_world, None);
+    }
+
+    /// Only the primary window passes markers and consumes these counters.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn render_profiled(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &ViewportRenderTarget,
+        studio: &StudioState,
+        hovered_world: Option<Vec2>,
+        markers: Option<&Markers>,
+    ) -> ViewportStats {
+        self.render_internal(
+            device,
+            queue,
+            encoder,
+            target,
+            studio,
+            hovered_world,
+            false,
+            markers,
+        )
     }
 
     /// Renders a pure game-camera frame (`hide_editor_chrome = true`) into a standalone `width × height`
@@ -1932,6 +1985,7 @@ impl WgpuViewportRenderer {
             studio,
             None,
             true,
+            None,
         );
         if zoom == 1 {
             queue.submit(std::iter::once(encoder.finish()));
@@ -1979,7 +2033,8 @@ impl WgpuViewportRenderer {
         studio: &StudioState,
         hovered_world: Option<Vec2>,
         hide_editor_chrome: bool,
-    ) {
+        markers: Option<&Markers>,
+    ) -> ViewportStats {
         self.imports.begin(&mut self.external_textures);
         self.instances.clear();
         self.draw_runs.clear();
@@ -2212,7 +2267,7 @@ impl WgpuViewportRenderer {
         }
 
         let project_root = std::cell::LazyCell::new(|| Self::infer_project_root(studio));
-        let mut shading = self.begin_surfaces();
+        let mut shading = self.begin_surfaces(markers);
         let surface_root = if surface_materials.is_empty() {
             None
         } else {
@@ -3297,7 +3352,7 @@ impl WgpuViewportRenderer {
                 }
             }
         }
-        self.finish_surfaces(queue, shading);
+        let mut stats = self.finish_surfaces(queue, shading);
 
         let key_of = |d: &DrawableEntity| {
             if let Some(k) = d.sort_override {
@@ -3756,6 +3811,9 @@ impl WgpuViewportRenderer {
         } else {
             (&target.render_view, &self.pipeline, clear_color)
         };
+        if let Some(markers) = markers {
+            markers.begin_viewport(encoder);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("patina_studio_viewport_scene_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3784,6 +3842,8 @@ impl WgpuViewportRenderer {
                     .map_or(&self.bind_group, |ext| &ext.bind_group);
                 pass.set_bind_group(0, bg, &[]);
                 pass.draw(0..6, range.clone());
+                // Each run starts at end - 1 and can only grow at its end.
+                stats.draw(range.end - range.start);
             }
         }
         drop(pass);
@@ -3796,7 +3856,12 @@ impl WgpuViewportRenderer {
                 scene.size(),
             );
         }
-        self.glow.encode(device, queue, encoder, &target.egui_view);
+        self.glow
+            .encode(device, queue, encoder, &target.egui_view, &mut stats);
+        if let Some(markers) = markers {
+            markers.end_viewport(encoder);
+        }
+        stats
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -4038,7 +4103,7 @@ fn starter_origin(projection: GridProjection, pos: Vec2, size: Vec2, tile_size: 
 }
 
 #[cfg(test)]
-fn test_gpu() -> Option<(
+pub(crate) fn test_gpu() -> Option<(
     std::sync::MutexGuard<'static, ()>,
     engine_render::GpuContext,
 )> {
@@ -4353,6 +4418,23 @@ mod external_png_tests {
     }
 
     #[test]
+    fn viewport_totals_refuse_overflow_in_either_counter() {
+        let mut stats = ViewportStats::new();
+        assert_eq!(stats.counts, Some((0, 0)));
+        stats.draw(3);
+        stats.draw(1);
+        assert_eq!(stats.counts, Some((2, 4)));
+        stats.draw(u32::MAX - 4);
+        assert_eq!(stats.counts, Some((3, u32::MAX)));
+        stats.draw(1);
+        stats.draw(1);
+        assert_eq!(stats.counts, None);
+        stats.counts = Some((u32::MAX, 0));
+        stats.draw(1);
+        assert_eq!(stats.counts, None);
+    }
+
+    #[test]
     fn viewport_quad_upload_respects_draw_count_and_device_bytes() {
         let bytes = 1_u64 << 32;
         let count = bytes / QUAD_INSTANCE_BYTES;
@@ -4624,7 +4706,13 @@ mod glow_tests {
                 scene,
             };
             let mut encoder = device.create_command_encoder(&Default::default());
-            renderer.render(device, queue, &mut encoder, &target, studio, None);
+            let stats =
+                renderer.render_profiled(device, queue, &mut encoder, &target, studio, None, None);
+            let glows = u32::try_from(renderer.glow.lights.len()).unwrap();
+            let calls = u32::try_from(renderer.draw_runs.len()).unwrap() + u32::from(glows > 0);
+            let instances = u32::try_from(renderer.instances.len()).unwrap() + glows;
+            assert_eq!(stats.counts, Some((calls, instances)));
+            assert!(!stats.surface_submission);
             queue.submit(std::iter::once(encoder.finish()));
             engine_render::read_texture_rgba8(&gpu, &target.texture).unwrap()
         };

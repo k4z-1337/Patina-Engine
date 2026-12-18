@@ -1,0 +1,597 @@
+//! Studio's local MCP host. Sharing stays an explicit human choice (ADR-0014).
+//! The client discovers the host by project. Never copy its record, socket or token.
+use super::{StudioState, StudioUiInteraction};
+use crate::{
+    state::CommandAction,
+    theme::{PatinaPalette, paint_focus_ring, palette_for, semibold},
+};
+use egui::{
+    Align, Align2, Button, FontId, Frame, Id, Label, Layout, Margin, Popup, PopupCloseBehavior,
+    PopupKind, RectAlign, RichText, ScrollArea, Sense, Stroke, Ui, WidgetInfo, accesskit::Role,
+    vec2,
+};
+use engine_mcp::embed::HostActivity;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+fn menu_id() -> Id {
+    Id::unique("patina-mcp-menu")
+}
+
+pub(super) fn is_open(ctx: &egui::Context) -> bool {
+    Popup::is_id_open(ctx, menu_id())
+}
+
+pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) {
+    let running = studio.sharing.is_some();
+    let p = palette_for(studio.theme);
+    let open = is_open(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(124., 28.), Sense::hover());
+    let button = ui.interact(rect, menu_id().with("toggle"), Sense::click());
+    let text = if running { "MCP running" } else { "MCP off" };
+    button.widget_info(|| WidgetInfo::labeled(Role::Button, button.enabled(), text));
+    let ink = if running {
+        p.accent_text
+    } else {
+        p.text_secondary
+    };
+    let bg = if open || button.hovered() {
+        p.bg_hover
+    } else if running {
+        p.bg_selected
+    } else {
+        p.bg_raised
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6., bg);
+    let dot = rect.left_center() + vec2(13., 0.);
+    if running {
+        painter.circle_filled(dot, 3.5, p.accent);
+    } else {
+        super::icons::draw(
+            painter,
+            egui::Rect::from_center_size(dot, vec2(15., 15.)),
+            super::icons::Glyph::Plug,
+            p.text_secondary,
+        );
+    }
+    painter.text(
+        dot + vec2(10., 0.),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(13.5),
+        ink,
+    );
+    let corner = rect.right_center() - vec2(13., 0.);
+    let dy = if open { -1.8 } else { 1.8 };
+    for dx in [-3.8, 3.8] {
+        painter.line_segment(
+            [corner + vec2(dx, -dy), corner + vec2(0., dy)],
+            Stroke::new(1.4, ink),
+        );
+    }
+    paint_focus_ring(ui, &button, studio.theme);
+
+    let frame = Frame::popup(ui.style())
+        .fill(p.bg_overlay)
+        .stroke(Stroke::new(1., p.border_default))
+        .corner_radius(9.)
+        .inner_margin(Margin::same(15));
+    let (width, height) = ui.input(|i| {
+        let area = i.content_rect();
+        (
+            (area.width() - 48.).clamp(180., 346.),
+            (area.height() - 126.).clamp(120., 610.),
+        )
+    });
+    Popup::from_toggle_button_response(&button)
+        .id(menu_id())
+        .kind(PopupKind::Menu)
+        .accessible_name("MCP sharing")
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .align(RectAlign::BOTTOM_END)
+        .gap(6.)
+        .frame(frame)
+        .layout(Layout::top_down(Align::Min))
+        .width(width + 32.)
+        .show(|ui| {
+            ui.set_width(width);
+            ui.set_height(height.min(if running { 572. } else { 424. }));
+            ui.spacing_mut().item_spacing = vec2(8., 7.);
+            ui.spacing_mut().interact_size.y = 28.;
+            ScrollArea::vertical()
+                .id_salt(("session", &studio.files.project_root))
+                .auto_shrink([false, true])
+                .max_height(height)
+                .show(ui, |ui| menu(ui, studio, state));
+        });
+    if open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        button.request_focus();
+    }
+    button.on_hover_text("Share a saved scene and connect a local MCP client");
+}
+
+fn menu(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) {
+    let theme = studio.theme;
+    let p = palette_for(theme);
+    let status = studio.sharing_status();
+    let shared = status.is_some();
+    let current = studio.current_map_path();
+    let map = status.as_ref().map_or(current.as_str(), |s| &s.map);
+    let origin = studio.shared_history().origin();
+    let parked = shared && origin != studio.undo.origin();
+    let has_project = studio.files.project_root.is_some();
+    let action = if shared {
+        "Stop sharing"
+    } else if has_project {
+        "Share scene"
+    } else {
+        "Open project…"
+    };
+
+    // Do not let a press for a given tab turn into consent to share a
+    // different map, or let a press to stop turn into a new share.
+    let clicked = ui
+        .push_id((shared, origin, &studio.files.project_root, map), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(semibold("Local MCP", 17.).color(p.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut control = Button::new(semibold(action, 14.));
+                    if !shared {
+                        control = Button::new(semibold(action, 14.).color(p.text_on_accent))
+                            .fill(p.accent);
+                    }
+                    let response = ui.add(control);
+                    paint_focus_ring(ui, &response, theme);
+                    response.clicked()
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner;
+    if clicked {
+        if has_project || shared {
+            studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
+        } else {
+            state.new_project.begin(false);
+        }
+        ui.close();
+        return;
+    }
+    if !has_project && !shared {
+        note(
+            ui,
+            "Open a project and save a scene in it to share with agents on this computer.",
+            p,
+        );
+        return;
+    }
+    let label = if parked {
+        "Shared in another tab"
+    } else if shared {
+        "Shared scene"
+    } else {
+        "Active scene"
+    };
+    ui.add(
+        Label::new(
+            RichText::new(format!("{label}  ·  {map}"))
+                .size(13.)
+                .color(p.text_secondary),
+        )
+        .truncate(),
+    )
+    .on_hover_text(map);
+
+    if parked {
+        let revision = studio.shared_history().revision();
+        let switch = ui
+            .push_id((origin, revision, studio.undo.origin(), &current), |ui| {
+                let b = ui.button("Share this map instead");
+                paint_focus_ring(ui, &b, theme);
+                b.on_hover_text(format!("Switch sharing to {current}"))
+                    .clicked()
+            })
+            .inner;
+        if switch {
+            let _ = studio.share_map_instead(&current, &revision.to_string(), false);
+            ui.close();
+            return;
+        }
+    }
+
+    if let Some(activity) = studio.sharing_activity() {
+        activity_row(ui, &activity, p);
+    } else {
+        note(
+            ui,
+            "Share a saved scene to let agents under your account join its live edits and undo history.",
+            p,
+        );
+    }
+
+    ui.separator();
+    ui.label(semibold("Connect an agent", 15.));
+    if shared {
+        note(
+            ui,
+            "Launch the stdio server in your MCP client. Check session_info for a Studio host.",
+            p,
+        );
+    } else {
+        note(
+            ui,
+            "Start sharing first. Launching the stdio server now opens a separate session.",
+            p,
+        );
+    }
+    connection(ui, studio);
+    note(
+        ui,
+        "The copied setup is read-only. Clients can add --write for edits or --execute for playtests.",
+        p,
+    );
+    ui.separator();
+    ui.label(semibold("Inspect with viewport {}", 14.).color(p.accent_text));
+    note(
+        ui,
+        "display.studio shows the workspace, selection, Play and MCP. display.stats includes frame, CPU, GPU and memory data when available.",
+        p,
+    );
+}
+
+fn note(ui: &mut Ui, text: &str, p: &PatinaPalette) {
+    ui.add(Label::new(RichText::new(text).size(13.5).color(p.text_secondary)).wrap());
+}
+
+fn uptime(ms: u64) -> String {
+    let seconds = ms / 1000;
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    if hours >= 24 {
+        format!("{}d {}h", hours / 24, hours % 24)
+    } else if hours != 0 {
+        format!("{hours}h {:02}m", minutes % 60)
+    } else {
+        format!("{minutes}m {:02}s", seconds % 60)
+    }
+}
+
+fn activity_row(ui: &mut Ui, activity: &HostActivity, p: &PatinaPalette) {
+    ui.ctx().request_repaint_after(Duration::from_secs(1));
+    ui.columns(3, |columns| {
+        for (ui, (name, value)) in columns.iter_mut().zip([
+            ("Connected", activity.agents.len().to_string()),
+            ("Tool calls", activity.calls_served.to_string()),
+            ("Uptime", uptime(activity.uptime_ms)),
+        ]) {
+            ui.spacing_mut().item_spacing.y = 1.;
+            ui.add(Label::new(semibold(&value, 17.).color(p.text_primary)).truncate())
+                .on_hover_text(value);
+            let caption = ui.label(RichText::new(name).size(13.).color(p.text_secondary));
+            if name == "Tool calls" {
+                caption.on_hover_text(
+                    "Calls answered this session, including refusals. Notifications are excluded.",
+                );
+            }
+        }
+    });
+    if activity.agents.is_empty() {
+        note(ui, "Waiting for an agent to connect.", p);
+    } else {
+        ScrollArea::vertical()
+            .id_salt("mcp-agents")
+            .max_height(70.)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                for agent in &activity.agents {
+                    ui.add(
+                        Label::new(RichText::new(agent).size(14.).color(p.accent_text)).truncate(),
+                    )
+                    .on_hover_text(agent);
+                }
+            });
+    }
+}
+
+const SESSION_DIR: &str = "PATINA_SESSION_DIR";
+
+/// Search only beside Studio, including tools/ beside the macOS app bundle.
+/// Use the client's PATH for a separately installed bridge.
+fn bridge_path(studio: &Path) -> Option<PathBuf> {
+    let bin = studio.parent()?;
+    let base = if bin.ends_with("Contents/MacOS") {
+        bin.ancestors().nth(3)?
+    } else {
+        bin
+    };
+    let name = format!("patina-mcp{}", std::env::consts::EXE_SUFFIX);
+    [base.join("tools").join(&name), bin.join(name)]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+fn absolute(path: &Path) -> Option<String> {
+    std::path::absolute(path)
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
+struct Bridge {
+    program: String,
+    root: String,
+    sessions: Option<String>,
+}
+
+impl Bridge {
+    fn for_project(ui: &Ui, studio: &StudioState) -> Option<Self> {
+        let root = absolute(studio.files.project_root.as_deref()?)?;
+        let sessions = studio.session_dir.clone().or_else(|| {
+            std::env::var_os(SESSION_DIR)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+        let sessions = match sessions {
+            Some(path) => Some(absolute(&path)?),
+            None => None,
+        };
+        // Refresh on opening, without probing the install folder every frame.
+        let id = menu_id().with("bridge");
+        let program = if !ui.is_sizing_pass()
+            && let Some(path) = ui.ctx().data(|d| d.get_temp::<String>(id))
+        {
+            path
+        } else {
+            let path = match std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(bridge_path)
+            {
+                Some(path) => path.into_os_string().into_string().ok()?,
+                None => "patina-mcp".to_owned(),
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(id, path.clone()));
+            path
+        };
+        Some(Self {
+            program,
+            root,
+            sessions,
+        })
+    }
+
+    // Omit --scene so a parked or renamed shared map keeps working. Each
+    // reader joins with its own grants, even though Studio can host writers.
+    fn config(&self) -> String {
+        let mut entry = serde_json::json!({
+            "command":self.program,
+            "args":["--stdio", "--project", self.root]
+        });
+        if let Some(dir) = &self.sessions {
+            entry["env"] = serde_json::json!({ "PATINA_SESSION_DIR":dir });
+        }
+        entry.to_string()
+    }
+
+    fn command(&self, powershell: bool) -> Option<String> {
+        // Keep custom environment changes and unusual paths in JSON only.
+        // PowerShell treats typographic single quotes as string delimiters.
+        if self.sessions.is_some()
+            || [&self.program, &self.root].iter().any(|s| {
+                s.chars().any(char::is_control) || (powershell && s.contains(['‘', '’', '‚', '‛']))
+            })
+        {
+            return None;
+        }
+        let quote = |s: &str| {
+            let escape = if powershell { "''" } else { "'\"'\"'" };
+            format!("'{}'", s.replace('\'', escape))
+        };
+        let call = if powershell { "& " } else { "" };
+        Some(format!(
+            "{call}{} --stdio --project {}",
+            quote(&self.program),
+            quote(&self.root)
+        ))
+    }
+}
+
+fn connection(ui: &mut Ui, studio: &StudioState) {
+    let p = palette_for(studio.theme);
+    let Some(bridge) = Bridge::for_project(ui, studio) else {
+        note(
+            ui,
+            "Enter the project path manually in your MCP client. Studio cannot copy it exactly.",
+            p,
+        );
+        return;
+    };
+    let command = bridge.command(cfg!(windows));
+    let config = bridge.config();
+    let preview = command.as_deref().unwrap_or(&config);
+    Frame::NONE
+        .fill(p.bg_sunken)
+        .corner_radius(5.)
+        .inner_margin(8.)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                Label::new(
+                    RichText::new("patina-mcp --stdio --project")
+                        .monospace()
+                        .size(13.),
+                )
+                .truncate(),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(&bridge.root)
+                        .monospace()
+                        .size(12.5)
+                        .color(p.text_secondary),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&bridge.root);
+        })
+        .response
+        .on_hover_text(preview);
+    let feedback = menu_id().with((&bridge.root, &bridge.program, &bridge.sessions, "copied"));
+    ui.horizontal_wrapped(|ui| {
+        let now = ui.input(|i| i.time);
+        let copied = ui.ctx().data(|d| d.get_temp::<(bool, f64)>(feedback));
+        for (json, name, value) in [
+            (false, "Copy command", command.as_deref()),
+            (true, "Copy server JSON", Some(config.as_str())),
+        ] {
+            let Some(value) = value else { continue };
+            let recent = copied.is_some_and(|(which, until)| which == json && now < until);
+            let response = ui
+                .push_id((feedback, json), |ui| {
+                    ui.add(
+                        Button::new(if recent { "Copied" } else { name }).min_size(vec2(146., 28.)),
+                    )
+                })
+                .inner;
+            paint_focus_ring(ui, &response, studio.theme);
+            let hint = if json {
+                "One MCP server entry with command and arguments"
+            } else if cfg!(windows) {
+                "Copy the PowerShell command"
+            } else {
+                "Copy the shell command"
+            };
+            if response.on_hover_text(hint).clicked() {
+                ui.ctx().copy_text(value.to_owned());
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(feedback, (json, now + 1.6)));
+                ui.ctx().request_repaint_after(Duration::from_millis(1650));
+            }
+        }
+    });
+    if bridge.sessions.is_some() {
+        note(
+            ui,
+            "The JSON includes this host’s custom session folder.",
+            p,
+        );
+    }
+    if bridge.program == "patina-mcp" {
+        note(ui, "Install patina-mcp on your client’s PATH.", p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::place_browser_tests::Window;
+    use super::*;
+
+    #[test]
+    fn command_quotes_the_project_and_default_config_follows_the_shared_map_read_only() {
+        let mut bridge = Bridge {
+            program: "/Patina Kit/tools/patina-mcp".into(),
+            root: "/games/Rowan's $pond".into(),
+            sessions: None,
+        };
+        assert_eq!(
+            bridge.command(false).unwrap(),
+            r#"'/Patina Kit/tools/patina-mcp' --stdio --project '/games/Rowan'"'"'s $pond'"#
+        );
+        assert_eq!(
+            bridge.command(true).unwrap(),
+            "& '/Patina Kit/tools/patina-mcp' --stdio --project '/games/Rowan''s $pond'"
+        );
+        let config = || serde_json::from_str::<serde_json::Value>(&bridge.config()).unwrap();
+        assert_eq!(
+            config(),
+            serde_json::json!({
+                "command":"/Patina Kit/tools/patina-mcp",
+                "args":["--stdio","--project","/games/Rowan's $pond"]
+            })
+        );
+        bridge.root.push('\n');
+        assert!(bridge.command(false).is_none());
+        bridge.root.pop();
+        bridge.sessions = Some("/private sessions".into());
+        assert!(bridge.command(true).is_none());
+        let entry: serde_json::Value = serde_json::from_str(&bridge.config()).unwrap();
+        assert_eq!(
+            entry["env"],
+            serde_json::json!({"PATINA_SESSION_DIR":"/private sessions"})
+        );
+    }
+
+    #[test]
+    fn uptime_keeps_whole_units() {
+        assert_eq!(uptime(0), "0m 00s");
+        assert_eq!(uptime(60_999), "1m 00s");
+        assert_eq!(uptime(3_660_000), "1h 01m");
+        assert_eq!(uptime(90_000_000), "1d 1h");
+    }
+
+    fn menu_window() -> Window {
+        Window::new(
+            |ui, ctx, studio, state| {
+                if ctx.cumulative_pass_nr() == 0 {
+                    crate::theme::install_studio_fonts(ctx);
+                    crate::theme::apply_studio_theme(ctx, studio.theme);
+                }
+                ui.horizontal(|ui| draw(ui, studio, state));
+            },
+            vec2(1024., 640.),
+        )
+    }
+
+    #[test]
+    fn opening_the_menu_never_starts_a_session() {
+        let mut studio = StudioState::new_with_sample();
+        let mut window = menu_window();
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "MCP off");
+        window.wait(&mut studio, 2);
+        window.rect_where("Open project", |label, _, _| label == "Open project…");
+        assert!(studio.sharing_activity().is_none());
+    }
+
+    #[test]
+    fn explicit_share_tracks_the_parked_history_until_the_person_switches_or_stops() {
+        let project = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let original = studio.current_map_path();
+        let other = "scenes/second.scene.json";
+        std::fs::copy(&studio.scene_path, project.path().join(other)).unwrap();
+        studio.files.register_map_entry(other);
+        studio.session_dir = Some(sessions.path().join("s"));
+        let mut window = menu_window();
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "MCP off");
+        window.wait(&mut studio, 2);
+        assert!(studio.sharing_activity().is_none());
+        window.click(&mut studio, "Share scene");
+        assert_eq!(studio.sharing_status().unwrap().map, original);
+        studio.open_project_file(other);
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "MCP running");
+        window.wait(&mut studio, 2);
+        window.rect_where("parked scene", |label, value, _| {
+            label.contains(&original) || value.is_some_and(|v| v.contains(&original))
+        });
+        assert_eq!(studio.sharing_status().unwrap().map, original);
+        window.click(&mut studio, "Share this map instead");
+        assert_eq!(studio.sharing_status().unwrap().map, other);
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "MCP running");
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "Stop sharing");
+        assert!(studio.sharing_activity().is_none());
+    }
+}

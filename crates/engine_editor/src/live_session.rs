@@ -23,6 +23,8 @@ use engine_mcp::{
 };
 use engine_scene::{ChangeKind, SceneSdkError, UndoStack, file_ops::ProjectFileHost};
 use serde_json::{Value, json};
+
+pub(crate) mod interface;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -267,6 +269,10 @@ impl StudioState {
         })
     }
 
+    pub(crate) fn sharing_activity(&self) -> Option<engine_mcp::embed::HostActivity> {
+        self.sharing.as_ref().map(|s| s.host.activity())
+    }
+
     pub(crate) fn shared_history(&self) -> &UndoStack {
         self.history_of(
             self.sharing
@@ -288,10 +294,12 @@ impl StudioState {
             return Err(json!({"code":"session_unavailable","path":"session",
                 "message":"Studio is not sharing a map","hint":"Share a saved map first."}));
         };
+        let activity = sharing.host.activity();
         let result = sharing.host.open_map(
             &mut SharedMap {
                 studio: self,
                 origin: sharing.origin,
+                activity,
                 render: None,
             },
             path,
@@ -488,10 +496,12 @@ impl StudioState {
         let loops = self.loop_revisions();
         let origin = sharing.origin;
         let active = self.undo.origin() == origin;
+        let activity = sharing.host.activity();
         let report = sharing.host.pump_with(
             &mut SharedMap {
                 studio: self,
                 origin,
+                activity,
                 render,
             },
             PUMP_BUDGET,
@@ -822,12 +832,26 @@ fn lease_message(error: &Value) -> String {
 /// Studio, lent for one pump: the shared map wherever Studio holds it (found by its history's
 /// origin, which a rename does not change), and Studio's project for an agent's file action.
 struct SharedMap<'a, 'gpu> {
+    activity: engine_mcp::embed::HostActivity,
     studio: &'a mut StudioState,
     origin: u64,
     render: Option<&'a mut FrameRenderer<'gpu>>,
 }
 
 impl LentFiles for SharedMap<'_, '_> {
+    fn studio_stats(&self) -> Option<Value> {
+        self.display()?
+            .stats
+            .wire()
+            .map_err(|e| log::error!("Studio measurement encoding failed: {e}"))
+            .ok()
+    }
+
+    fn studio_interface(&self) -> Option<Value> {
+        let display = self.display()?;
+        Some(display.interface(self.studio, &self.activity))
+    }
+
     fn held_map(&self, path: &Path) -> Option<PathBuf> {
         let held = std::iter::once(&self.studio.scene_path)
             .chain(self.studio.parked_maps.values().map(|tab| &tab.scene_path))
@@ -1141,6 +1165,7 @@ fn game_frame_failure_returns_the_parked_tab_and_keeps_the_current_play_session(
     let mut lender = SharedMap {
         studio: &mut studio,
         origin,
+        activity: Default::default(),
         render: Some(&mut fail_capture),
     };
     let error = lender.game_frame().unwrap_err();

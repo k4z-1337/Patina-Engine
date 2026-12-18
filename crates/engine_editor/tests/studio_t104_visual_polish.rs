@@ -3,8 +3,8 @@
 //! (b) `"640x360 1x fit"` debug label absent from rendered UI and source,
 //! (c) Section 5 (`"5. Resume"`) rendered as a unified card matching Sections 1-4 containing
 //!     `"Back to where I left off"` inside `640x360` `1x` (`14 px` symmetric outer margins, `0` clipping),
-//! (d) Start Screen template icon rects are exact `32.0 x 32.0` (`2x` whole-number integer scale)
-//!     with all 8 `4x2` template cards completely above the status bar at `1440x900` and `1024x640`.
+//! (d) All examples and tutorials scroll fully into view at both desktop sizes.
+//! The launcher snaps its thumbnails to whole pixels in both themes.
 
 #![cfg(not(target_family = "wasm"))]
 
@@ -13,7 +13,7 @@ use egui::{Pos2, RawInput, Rect, TextureOptions, vec2};
 use engine_editor::theme::install_studio_fonts;
 use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
 use engine_editor::viewport_gpu::StudioAtlasData;
-use engine_editor::{StudioModal, StudioState};
+use engine_editor::{StudioModal, StudioState, StudioTheme};
 
 type FrameShapes = (
     egui::TextureId,
@@ -204,247 +204,252 @@ fn t104_digest_banner_640x360_unified_section_5_card_high_opacity_and_no_debug_l
     );
 }
 
-#[test]
-fn t104_start_screen_template_icons_are_exact_32x32_2x_integer_and_zero_clipped_at_1440x900_and_1024x640()
- {
-    for (w, h, expected_card_h) in [
-        (1440.0_f32, 900.0_f32, 122.0_f32),
-        (1024.0_f32, 640.0_f32, 88.0_f32),
-    ] {
-        let mut studio = StudioState::new_with_sample();
-        studio.open_modal(StudioModal::StartScreen);
+// An example can be below the fold. Count it only after the user has actually
+// scrolled its icon, title and description fully inside the same display list.
+struct Launcher {
+    ctx: egui::Context,
+    studio: StudioState,
+    state: StudioUiInteraction,
+    atlas: egui::TextureHandle,
+    screen: Rect,
+    time: f64,
+}
 
-        let (atlas_id, rects, texts, meshes) = run_studio_frame(&mut studio, w, h);
-
-        // Verify all 8 template titles including Slot 8 `"Import LDtk level"` render
-        let rendered_strings: Vec<String> =
-            texts.iter().map(|t| t.galley.text().to_owned()).collect();
-        for title in [
-            "Top-down adventure",
-            "Gated 3v3 trial",
-            "Approach road",
-            "Supply counter",
-            "Party / Roster gate",
-            "Reconnect digest",
-            "Empty map",
-            "Import LDtk level",
-        ] {
-            assert!(
-                rendered_strings.iter().any(|s| s == title),
-                "({w}x{h}) missing Start Screen template card `{title}`"
-            );
-        }
-
-        // Locate status bar top (`Ready` text sits inside the bottom status bar)
-        let ready_text = texts
-            .iter()
-            .find(|t| t.galley.text().contains("Patina Studio 0.1.0"))
-            .expect("bottom status bar present");
-        let status_bar_top_y = ready_text.pos.y - 6.0;
-
-        // Collect the 8 `New from template` card background rects (`height == expected_card_h`, `x > 210.0`)
-        let mut tpl_card_rects: Vec<Rect> = rects
-            .iter()
-            .filter(|r| {
-                r.rect.min.x > 210.0
-                    && r.rect.min.y > 250.0
-                    && (r.rect.height() - expected_card_h).abs() < 0.5
-                    && r.rect.width() >= 155.0
-                    && r.rect.width() <= 220.0
-                    && r.fill.a() > 0
-            })
-            .map(|r| r.rect)
-            .collect();
-        tpl_card_rects
-            .dedup_by(|a, b| (a.min.x - b.min.x).abs() < 0.5 && (a.min.y - b.min.y).abs() < 0.5);
-        assert_eq!(
-            tpl_card_rects.len(),
-            8,
-            "({w}x{h}) expected 8 `New from template` cards in 4x2 grid, found {}: {tpl_card_rects:?}",
-            tpl_card_rects.len()
+impl Launcher {
+    fn new(width: f32, height: f32, theme: StudioTheme) -> Self {
+        let ctx = egui::Context::default();
+        install_studio_fonts(&ctx);
+        let atlas = ctx.load_texture(
+            "examples",
+            StudioAtlasData::build().to_egui_color_image(),
+            TextureOptions::NEAREST,
         );
+        let mut studio = StudioState::new_with_sample();
+        studio.theme = theme;
+        studio.open_modal(StudioModal::StartScreen);
+        let mut this = Self {
+            ctx,
+            studio,
+            atlas,
+            state: StudioUiInteraction::new(),
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(width, height)),
+            time: 0.,
+        };
+        this.frame(vec![]);
+        this
+    }
 
-        for (idx, crect) in tpl_card_rects.iter().enumerate() {
-            assert!(
-                crect.max.y <= status_bar_top_y,
-                "({w}x{h}) template card #{idx} ({crect:?}) clips into bottom status bar (top={status_bar_top_y})"
+    fn frame(&mut self, events: Vec<egui::Event>) -> DisplayList {
+        self.time += 1.0 / 60.;
+        let raw = RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_ui(raw, |ui| {
+            draw_studio_ui(
+                ui,
+                &mut self.studio,
+                &mut self.state,
+                egui::TextureId::default(),
+                self.atlas.id(),
+                1. / 60.,
             );
-
-            // Find the atlas icon mesh painted inside this template card's green header
-            let icon_bounds = meshes
-                .iter()
-                .filter(|(tid, b)| *tid == atlas_id && crect.contains(b.center()))
-                .map(|(_, b)| *b)
-                .next()
-                .unwrap_or_else(|| {
-                    panic!(
-                        "({w}x{h}) missing atlas icon mesh inside template card #{idx} ({crect:?})"
-                    )
-                });
-
-            if matches!(idx, 1 | 2 | 4 | 5 | 6 | 7) {
-                assert!(
-                    (icon_bounds.width() - 32.0).abs() < 1e-3
-                        && (icon_bounds.height() - 32.0).abs() < 1e-3,
-                    "(d) ({w}x{h}) 16px-base template card #{idx} icon must be exact 32.0x32.0 (2x integer scale), got {}x{}",
-                    icon_bounds.width(),
-                    icon_bounds.height()
-                );
-            } else {
-                assert!(
-                    icon_bounds.height() >= 34.0,
-                    "(d) ({w}x{h}) character/cottage template card #{idx} must fit crisply (>= 34px tall), got {}x{}",
-                    icon_bounds.width(),
-                    icon_bounds.height()
-                );
+        });
+        output.textures_delta.clear();
+        let mut list = DisplayList::default();
+        for clipped in output.shapes {
+            let clip = self.screen.intersect(clipped.clip_rect);
+            match clipped.shape {
+                Shape::Text(text) => {
+                    let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                    if !text.galley.elided && clip.expand(0.5).contains_rect(bounds) {
+                        list.labels
+                            .push((text.galley.text().to_owned(), bounds, clip));
+                    }
+                }
+                Shape::Mesh(mesh) if mesh.texture_id == self.atlas.id() => {
+                    let bounds = mesh.calc_bounds();
+                    if clip.contains_rect(bounds) {
+                        list.icons.push(bounds);
+                    }
+                }
+                _ => {}
             }
+        }
+        list
+    }
+
+    fn click(&mut self, pos: Pos2) -> DisplayList {
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        self.frame(vec![])
+    }
+}
+
+#[derive(Default)]
+struct DisplayList {
+    labels: Vec<(String, Rect, Rect)>,
+    icons: Vec<Rect>,
+}
+
+impl DisplayList {
+    fn visible(&self, label: &str) -> Rect {
+        self.labels
+            .iter()
+            .find(|(name, _, _)| name == label)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing or clipped {label:?} in {:?}",
+                    self.labels.iter().map(|(s, _, _)| s).collect::<Vec<_>>()
+                )
+            })
+            .1
+    }
+}
+
+const EXAMPLES: [&str; 18] = [
+    "Meadowbrook",
+    "Firefly Crossing",
+    "Top-down adventure",
+    "Gated 3v3 trial",
+    "Approach road",
+    "Supply counter",
+    "Party / Roster gate",
+    "Reconnect digest",
+    "Empty map",
+    "Import LDtk level",
+    "Paint your first path",
+    "Make a character talk",
+    "Build a gated 3v3 trial",
+    "Tease a future road",
+    "Price a supply counter",
+    "Swap a party roster",
+    "Build a reconnect digest",
+    "Play, test and fix a problem",
+];
+
+#[test]
+fn t104_every_example_scrolls_into_view_with_a_crisp_icon_and_aligned_text() {
+    for (w, h) in [(1440., 900.), (1024., 640.)] {
+        for theme in [StudioTheme::PatinaDark, StudioTheme::PatinaLight] {
+            let mut launcher = Launcher::new(w, h, theme);
+            let first = launcher.frame(vec![]);
+            let open = first.visible("Open project");
+            assert!(first.visible("Patina Studio").right() < open.left());
+            assert!(open.right() < first.visible("+  New project").left());
+            let recents = first.visible("Recent projects");
+            let examples = first.visible("Examples");
+            assert!(open.bottom() < examples.top() && recents.right() < examples.left());
             assert!(
-                icon_bounds.min.x.fract().abs() < 1e-3 && icon_bounds.min.y.fract().abs() < 1e-3,
-                "(d) ({w}x{h}) template card #{idx} icon min ({:?}) must snap to whole-pixel coordinates",
-                icon_bounds.min
+                (recents.top() - examples.top()).abs() < 3.,
+                "{recents:?} vs {examples:?}"
             );
+            let search = first.visible("Search examples");
+            let footer = first.visible("Keep current map  ·  Esc");
+            let meadow = first
+                .labels
+                .iter()
+                .find(|(name, r, _)| {
+                    name == EXAMPLES[0] && r.left() > examples.left() && r.top() > search.bottom()
+                })
+                .expect("first example below search")
+                .1;
+            assert!(examples.bottom() < search.top() && search.bottom() < meadow.top());
+            let mut seen = [false; EXAMPLES.len()];
+            let mut left_edge = None;
+            for step in 0..75 {
+                let mut events = vec![egui::Event::PointerMoved(meadow.center())];
+                if step % 4 == 1 {
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        delta: vec2(0., -90.),
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let list = launcher.frame(events);
+                let mut last_y = search.bottom();
+                for (index, title) in EXAMPLES.iter().enumerate() {
+                    let Some((_, label, clip)) = list.labels.iter().find(|(name, r, _)| {
+                        name == title && r.left() > examples.left() && r.top() > search.bottom()
+                    }) else {
+                        continue;
+                    };
+                    let Some((_, detail, _)) = list
+                        .labels
+                        .iter()
+                        .find(|(_, r, c)| c == clip && r.top() > label.bottom())
+                    else {
+                        continue;
+                    };
+                    let Some(icon) = list
+                        .icons
+                        .iter()
+                        .find(|r| (r.center().y - label.center().y - 10.).abs() < 1.5)
+                    else {
+                        continue;
+                    };
+                    assert!(
+                        label.top() > last_y && detail.bottom() < footer.top(),
+                        "{title} overlaps another row or footer"
+                    );
+                    assert!(
+                        icon.right() < label.left()
+                            && icon.top() > search.bottom()
+                            && icon.bottom() < footer.top()
+                    );
+                    assert!((label.left() - detail.left()).abs() < 1.);
+                    assert!((label.left() - *left_edge.get_or_insert(label.left())).abs() < 1.);
+                    assert!(icon.min.x.fract() == 0. && icon.min.y.fract() == 0.);
+                    if matches!(index, 3 | 4 | 6 | 7 | 8 | 9) {
+                        assert_eq!(icon.size(), vec2(32., 32.), "{title}");
+                    } else if matches!(index, 2 | 5) {
+                        assert!(icon.height() >= 34., "{title}");
+                    }
+                    last_y = detail.bottom();
+                    seen[index] = true;
+                }
+                if seen.iter().all(|v| *v) {
+                    break;
+                }
+            }
+            for (name, visible) in EXAMPLES.into_iter().zip(seen) {
+                assert!(visible, "{w}x{h} {theme:?} could not display all of {name}");
+            }
         }
     }
 }
 
 #[test]
-fn t105_start_screen_1440x900_learn_cards_share_uniform_column_width_matching_whats_new() {
-    let mut studio = StudioState::new_with_sample();
-    studio.open_modal(StudioModal::StartScreen);
-
-    let (_atlas_id, rects, texts, _meshes) = run_studio_frame(&mut studio, 1440.0, 900.0);
-
-    let ready_text = texts
-        .iter()
-        .find(|t| t.galley.text().contains("Patina Studio 0.1.0"))
-        .expect("bottom status bar present");
-    let status_bar_top_y = ready_text.pos.y - 6.0;
-
-    let learn_titles = [
-        "Paint your first path",
-        "Make a character talk",
-        "Build a gated 3v3 trial",
-        "Tease a future road",
-        "Price a supply counter",
-        "Swap a party roster",
-        "Build a reconnect digest",
-        "Play, test and fix a problem",
-    ];
-
-    let mut learn_card_rects: Vec<Rect> = Vec::with_capacity(learn_titles.len());
-    for title in learn_titles {
-        let title_shape = texts
-            .iter()
-            .find(|t| t.galley.text() == title && t.pos.x > 1100.0)
-            .unwrap_or_else(|| {
-                panic!("missing right-column learn card title `{title}` at 1440x900")
-            });
-        let probe = title_shape.pos + vec2(4.0, 4.0);
-        let card_rect = rects
-            .iter()
-            .filter(|r| {
-                r.fill.a() > 0
-                    && r.rect.min.x > 1100.0
-                    && r.rect.height() >= 28.0
-                    && r.rect.height() <= 64.0
-                    && r.rect.contains(probe)
-            })
-            .map(|r| r.rect)
-            .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
-            .unwrap_or_else(|| panic!("missing card frame rect enclosing `{title}` at 1440x900"));
-        learn_card_rects.push(card_rect);
+fn t105_launch_filters_reset_scroll_and_open_the_requested_action() {
+    for (w, h) in [(1440., 900.), (1024., 640.)] {
+        let mut launcher = Launcher::new(w, h, StudioTheme::PatinaDark);
+        let screen = launcher.frame(vec![]);
+        let tutorials = launcher.click(screen.visible("Tutorials").center());
+        tutorials.visible("Paint your first path");
+        assert_eq!(launcher.studio.start_category_filter, "Tutorials");
+        assert!(!tutorials.labels.iter().any(|(s, r, _)| s == "Meadowbrook" && r.left()>screen.visible("Examples").left()), "{:?}", tutorials.labels);
+        let maps = launcher.click(tutorials.visible("Maps").center());
+        maps.visible("Meadowbrook");
+        launcher.click(maps.visible("Search examples").center());
+        launcher.frame(vec![egui::Event::Text("LDtk".into())]);
+        let filtered = launcher.frame(vec![]);
+        assert_eq!(launcher.studio.start_search_query, "LDtk");
+        assert!(!filtered.labels.iter().any(|(s, r, _)| s == "Meadowbrook" && r.left()>screen.visible("Examples").left()));
+        launcher.click(filtered.visible("Import LDtk level").center());
+        assert!(matches!(
+            launcher.studio.modal,
+            Some(StudioModal::ImportLdtk { .. })
+        ));
     }
-
-    let whats_new_title = texts
-        .iter()
-        .find(|t| t.galley.text() == "What's new in 0.1" && t.pos.x > 1100.0)
-        .expect("missing `What's new in 0.1` card title at 1440x900");
-    let whats_new_probe = whats_new_title.pos + vec2(4.0, 4.0);
-    let whats_new_rect = rects
-        .iter()
-        .filter(|r| {
-            r.fill.a() > 0
-                && r.rect.min.x > 1100.0
-                && r.rect.height() >= 70.0
-                && r.rect.height() <= 220.0
-                && r.rect.contains(whats_new_probe)
-        })
-        .map(|r| r.rect)
-        .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
-        .expect("missing `What's new in 0.1` frame rect at 1440x900");
-
-    assert!(
-        whats_new_rect.width() >= 240.0,
-        "expected `What's new in 0.1` card to fill 1440x900 right column (>= 240px), got {} ({whats_new_rect:?})",
-        whats_new_rect.width()
-    );
-    assert!(
-        whats_new_rect.max.x <= 1440.0 - 10.0,
-        "`What's new in 0.1` card overflows 1440px right margin: {whats_new_rect:?}"
-    );
-    assert!(
-        whats_new_rect.max.y <= status_bar_top_y,
-        "`What's new in 0.1` card ({whats_new_rect:?}) clips into bottom status bar (top={status_bar_top_y})"
-    );
-
-    let ref_w = learn_card_rects[0].width();
-    for (idx, crect) in learn_card_rects.iter().enumerate() {
-        assert!(
-            (crect.width() - ref_w).abs() <= 0.5,
-            "learn card #{idx} width {} differs from card #0 width {ref_w} ({crect:?})",
-            crect.width()
-        );
-        assert!(
-            (crect.width() - whats_new_rect.width()).abs() <= 0.5
-                && (crect.min.x - whats_new_rect.min.x).abs() <= 0.5
-                && (crect.max.x - whats_new_rect.max.x).abs() <= 0.5,
-            "learn card #{idx} ({crect:?}) must match `What's new in 0.1` x-span ({whats_new_rect:?})"
-        );
-        assert!(
-            crect.max.y <= whats_new_rect.min.y + 0.5 && crect.max.y <= status_bar_top_y,
-            "learn card #{idx} ({crect:?}) overlaps `What's new` or status bar"
-        );
-        if idx > 0 {
-            assert!(
-                crect.min.y >= learn_card_rects[idx - 1].max.y - 0.5,
-                "learn card #{idx} overlaps previous card"
-            );
-        }
-    }
-
-    // Verify 1024x640 compact `Tutorials` filter also renders uniform-width cards with 0 overflow.
-    let mut studio_compact = StudioState::new_with_sample();
-    studio_compact.open_modal(StudioModal::StartScreen);
-    studio_compact.start_category_filter = "Tutorials".to_owned();
-    let (_aid2, rects_compact, texts_compact, _m2) =
-        run_studio_frame(&mut studio_compact, 1024.0, 640.0);
-    let mut compact_widths = Vec::new();
-    for title in ["Paint your first path", "Build a reconnect digest"] {
-        let tshape = texts_compact
-            .iter()
-            .find(|t| t.galley.text() == title)
-            .unwrap_or_else(|| panic!("missing `{title}` in 1024x640 Tutorials view"));
-        let probe = tshape.pos + vec2(4.0, 4.0);
-        let crect = rects_compact
-            .iter()
-            .filter(|r| {
-                r.fill.a() > 0
-                    && r.rect.min.x > 210.0
-                    && r.rect.height() >= 28.0
-                    && r.rect.height() <= 64.0
-                    && r.rect.contains(probe)
-            })
-            .map(|r| r.rect)
-            .min_by(|a, b| a.height().partial_cmp(&b.height()).unwrap())
-            .unwrap_or_else(|| panic!("missing compact learn card frame for `{title}`"));
-        assert!(
-            crect.max.x <= 1024.0 - 10.0,
-            "compact 1024x640 learn card overflows right margin: {crect:?}"
-        );
-        compact_widths.push(crect.width());
-    }
-    assert!(
-        (compact_widths[0] - compact_widths[1]).abs() <= 0.5,
-        "compact 1024x640 learn cards must also share uniform width, got {compact_widths:?}"
-    );
 }

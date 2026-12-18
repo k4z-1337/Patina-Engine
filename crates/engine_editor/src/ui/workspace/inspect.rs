@@ -1,0 +1,120 @@
+use super::tools::button;
+use super::*;
+
+pub(super) fn metrics(
+    ui: &mut Ui,
+    s: &mut StudioState,
+    _state: &mut StudioUiInteraction,
+    _atlas: egui::TextureId,
+) {
+    let p = palette_for(s.theme);
+    ui.horizontal(|ui| {
+        ui.label(semibold("Performance", 16.).color(p.text_primary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(ui, s.theme, Glyph::Close, "", "Close statistics", false).clicked() {
+                set_mode(s, DiagnosticsMode::Off);
+            }
+            if ui.small_button("Show FPS only").clicked() {
+                set_mode(s, DiagnosticsMode::Summary);
+            }
+        });
+    });
+    ui.separator();
+    diagnostics::panel(ui, s.current_stats(), s.files.project_root.as_deref());
+}
+
+pub(super) fn context(
+    ui: &mut Ui,
+    s: &mut StudioState,
+    state: &mut StudioUiInteraction,
+    atlas: egui::TextureId,
+) {
+    let compact = ui.available_width() < 292.;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.;
+        for (tab, icon, label) in [
+            (SimpleTab::Tiles, Glyph::Grid, "Tiles"),
+            (SimpleTab::Place, Glyph::Plus, "Place"),
+            (SimpleTab::Inspector, Glyph::Inspect, "Inspect"),
+        ] {
+            if button(ui, s.theme, icon, label, label, s.simple_tab == tab).clicked() {
+                s.simple_tab = tab;
+            }
+        }
+    });
+    ui.separator();
+    let (id, show_layers) = match s.simple_tab {
+        SimpleTab::Tiles => ("tiles", true),
+        SimpleTab::Place => ("place", true),
+        SimpleTab::Inspector => ("inspector", false),
+    };
+    state.visible_panels.push(id);
+    ScrollArea::vertical()
+        .id_salt((id, s.undo.origin()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            match s.simple_tab {
+                SimpleTab::Tiles => draw_tiles_tab_content(ui, s, state, atlas, compact),
+                SimpleTab::Place => draw_prefab_browser(ui, s, state, atlas),
+                SimpleTab::Inspector => draw_inspector_panel(ui, s, state, atlas),
+            }
+            if show_layers {
+                state.visible_panels.push("layers");
+                ui.add_space(6.);
+                ui.separator();
+                draw_contextual_layers_panel(ui, s);
+            }
+        });
+}
+
+pub(super) fn drawer(
+    ui: &mut Ui,
+    s: &mut StudioState,
+    state: &mut StudioUiInteraction,
+    atlas: egui::TextureId,
+) {
+    ui.horizontal(|ui| {
+        for (tab, label) in [
+            (BottomTab::Problems, "Problems"),
+            (BottomTab::Console, "Console"),
+            (BottomTab::UndoHistory, "Undo history"),
+            (BottomTab::Comments, "Comments"),
+            (BottomTab::TilePalette, "Tile palette"),
+        ] {
+            ui.selectable_value(&mut s.bottom_tab, tab, label);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if button(
+                ui,
+                s.theme,
+                Glyph::Close,
+                "",
+                "Close bottom panel (F4)",
+                false,
+            )
+            .clicked()
+            {
+                s.execute_command_action(CommandAction::ToggleUiMode);
+            }
+        });
+    });
+    ui.separator();
+    state.visible_panels.push(match s.bottom_tab {
+        BottomTab::TilePalette => "tile_palette",
+        BottomTab::Problems => "problems",
+        BottomTab::UndoHistory => "undo_history",
+        BottomTab::Console => "console",
+        BottomTab::Comments => "comments",
+    });
+    ScrollArea::vertical()
+        .id_salt("workspace_output")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match s.bottom_tab {
+            BottomTab::TilePalette => draw_tile_palette_horizontal(ui, s, atlas),
+            BottomTab::Problems => draw_problems_panel(ui, s),
+            BottomTab::UndoHistory => draw_undo_history_panel(ui, s),
+            BottomTab::Console => draw_console_panel(ui, s),
+            BottomTab::Comments => state.comments.draw(ui, s),
+        });
+}
