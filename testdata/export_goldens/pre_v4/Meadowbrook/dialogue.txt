@@ -1,0 +1,2 @@
+PATINA_DIALOGUE Rowan: Welcome to Meadowbrook! The old bridge is east of here.
+PATINA_DIALOGUE Rowan: Take care near the tall grass north of the path!

@@ -1,0 +1,1 @@
+PATINA_AUTHORED_SCENE_READY actors=1 hitboxes=0 tilemaps=1 tile_colliders=1 particles=6 sprites=23 player=104,-104 point_lights=1 spot_lights=0

@@ -50,6 +50,18 @@ node tools/export_verify/review.mjs docs/visual-review/reference "$work/proof" "
 
 Open `contacts.png` for the seven pairs, `depth.png` for enlarged current frames and `comparison.json` for the original file hashes and counts. The [review guide](../../docs/firefly-review.md) explains the alignment. The script leaves the input directories unchanged.
 
+## Pre-v4 export goldens
+
+The Preview 2 maps are pinned as they export and play before the scene format bump. After the bump, the same version-3 fixtures must export and play identically, except for `scene.schema_version`. Run this on Linux x86_64 with the player built as in [Walk a diamond map](#walk-a-diamond-map). The work directory must be new or empty.
+
+```sh
+PATINA_NATIVE_PLAYER=$PWD/target/debug/examples/authored_scene \
+  python3 -B tools/export_verify/pre_v4_goldens.py target/debug/patina-mcp target/pre-v4-goldens
+python3 -B -m unittest tools/export_verify/test_pre_v4_goldens.py
+```
+
+[SOURCE.md](../../testdata/export_goldens/pre_v4/SOURCE.md) records how the goldens were made. It also records their scope and when they may be re-pinned.
+
 ## More scenes
 
 - `painted` / `painted.mjs`: the painted meadow tile matches the starter atlas pixel for pixel,

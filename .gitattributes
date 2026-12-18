@@ -19,3 +19,5 @@ testdata/upgrade/constructed/tile-filter-v1/prefabs/loom.prefab.json -text
 testdata/upgrade/constructed/upgrade-record-v1/record.json -text
 # The f32-overflow v3 map and prefab must reopen byte for byte, unrewritten, on every OS.
 testdata/upgrade/constructed/f32-overflow-v3/** -text
+# The pre-v4 export goldens are checked by SHA-256 and byte for byte on every OS.
+testdata/export_goldens/** -text
