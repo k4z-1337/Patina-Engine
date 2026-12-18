@@ -10873,7 +10873,7 @@ Still open:
 
 430. **3D-1 C1 slices land one at a time.** Each slice was reviewed on its own branch under Peter's #4626, #4637 and #4665 rulings. They are landing in order under #4719:
 - `claude-c1-rotation`: C1.1, `engine_scene::rotation`, the YXZ Euler conversions (contract #7, 3-16.5). **Landed in main at `8a52a2ae`.**
-- `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary. Still on its review branch.
+- `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary. **Landed in main at `81b07da7`.**
 - `claude-c1-fieldkinds`, stacked on rotation: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception. Still on its review branch.
 
 S2, C2.2–C2.7, C3.2, C4.1 and C4.2 stay parked until Peter signals.
