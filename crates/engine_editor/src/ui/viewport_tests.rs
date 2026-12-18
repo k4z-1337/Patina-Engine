@@ -21,15 +21,31 @@ fn shortcut_and_map_menu_share_view_history_and_preserve_scene_undo() {
     assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
     assert_eq!(studio.view_revision(), 1);
     studio.pan_camera(Vec2::new(24., 4.));
+    let old_zoom = studio.camera().zoom_index;
     studio.step_zoom(-1);
     let center = studio.camera_center();
     let zoom = studio.camera().zoom_index;
 
-    for (label, expected, revision) in [
-        ("Diamond isometric", GridProjection::Isometric2to1, 1),
-        ("Undo view change", GridProjection::Orthogonal, 2),
-        ("Redo view change", GridProjection::Isometric2to1, 3),
-        ("Top down", GridProjection::Orthogonal, 4),
+    assert_ne!(zoom, old_zoom);
+    // Zoom is an explicit workspace command. Undo it separately from
+    // projection and preserve the panned center through both inverses.
+    for (label, expected, revision, index) in [
+        ("Diamond isometric", GridProjection::Isometric2to1, 2, zoom),
+        (
+            "Undo view change",
+            GridProjection::Isometric2to1,
+            3,
+            old_zoom,
+        ),
+        ("Undo view change", GridProjection::Orthogonal, 4, old_zoom),
+        (
+            "Redo view change",
+            GridProjection::Isometric2to1,
+            5,
+            old_zoom,
+        ),
+        ("Redo view change", GridProjection::Isometric2to1, 6, zoom),
+        ("Top down", GridProjection::Orthogonal, 7, zoom),
     ] {
         window.click(&mut studio, "Map");
         window.click(&mut studio, label);
@@ -37,14 +53,14 @@ fn shortcut_and_map_menu_share_view_history_and_preserve_scene_undo() {
         assert_eq!(studio.view_revision(), revision, "{label}");
         assert_eq!(studio.undo.revision(), scene_revision);
         assert_eq!(studio.camera_center(), center);
-        assert_eq!(studio.camera().zoom_index, zoom);
+        assert_eq!(studio.camera().zoom_index, index);
     }
     // A disabled Redo must not issue a command against empty view history.
     window.click(&mut studio, "Map");
     window.click(&mut studio, "Redo view change");
     assert!(studio.last_error_banner.is_none());
     assert!(studio.undo().unwrap().is_some());
-    assert_eq!(studio.view_revision(), 4);
+    assert_eq!(studio.view_revision(), 7);
     assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
 }
 
@@ -143,7 +159,13 @@ fn isometric_drag_and_zoom_keep_picking_in_logical_pixels() {
         studio.camera().screen_to_world(pick, size, 32.),
         Vec2::new(128., 0.)
     );
-    assert_eq!(studio.view_revision(), 1);
+    assert_eq!(studio.view_revision(), 2);
+    studio
+        .apply_viewport(&[engine_scene::viewport::ViewportOp::Undo {}], 2, false)
+        .unwrap();
+    assert_eq!(studio.camera().effective_px_scale(), scale);
+    assert_eq!(studio.camera_center(), Vec2::new(96., 0.));
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
 }
 
 #[test]

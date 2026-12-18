@@ -2,7 +2,7 @@
 //! No file names typed in dialogs, draft contents, agent endpoints or workspace roots.
 use super::SharedMap;
 use crate::ui::{StudioUiInteraction, WindowStatus};
-use crate::{OpenTabKind, StudioModal, StudioState, StudioTheme, UiMode};
+use crate::{StudioModal, StudioState, StudioTheme, UiMode};
 use engine_debug::studio_stats::Snapshot;
 use engine_mcp::embed::HostActivity;
 use serde_json::{Value, json};
@@ -11,6 +11,7 @@ pub(crate) struct Presented {
     pub(super) stats: Snapshot,
     origin: u64,
     window: WindowStatus,
+    surface: Option<&'static str>,
     panels: Vec<&'static str>,
     compact: bool,
     bounds: Option<(i32, i32, u32, u32)>,
@@ -44,6 +45,7 @@ impl StudioState {
             stats: snapshot,
             origin: self.undo.origin(),
             window: ui.window,
+            surface: ui.drawn_surface,
             panels: ui.visible_panels.clone(),
             compact: ui.compact,
             bounds: ui.viewport_bounds(self),
@@ -74,17 +76,6 @@ impl Presented {
         let title = s.window_title();
         let camera = s.camera();
         let tab = files.open_tabs.get(files.active_tab);
-        let surface = if self.modal == Some("start") {
-            "start"
-        } else if s.pie.is_some() {
-            "map"
-        } else if s.scripts.surface == crate::script_workspace::WorkspaceSurface::Script {
-            "script"
-        } else if matches!(tab, Some(OpenTabKind::AssetPreview { .. })) {
-            "asset"
-        } else {
-            "map"
-        };
         let tabs: Vec<_> = files
             .open_tabs
             .iter()
@@ -104,10 +95,12 @@ impl Presented {
             "prefab":(!s.selected_prefab_id.is_empty()).then_some(&s.selected_prefab_id),
             "cursor_tile":s.cursor_tile.to_array(),
         });
+        // A tab switch or Play command can precede the next present. Tab keys and
+        // command state are live. Keep the drawn surface with its panels and bounds.
         let workspace = json!({
             "layout":if s.ui_mode == UiMode::Simple {"simple"} else {"advanced"},
             "theme":if s.theme == StudioTheme::PatinaDark {"dark"} else {"light"},
-            "compact":self.compact, "focus":s.focus_map_view, "surface":surface,
+            "compact":self.compact, "focus":s.focus_map_view, "surface":self.surface,
             "split":self.panels.contains(&"split_script"), "tabs":tabs,
             "active_tab":tab.and_then(|t|key(t.canonical_path())),
             "panels":self.panels, "modal":self.modal,

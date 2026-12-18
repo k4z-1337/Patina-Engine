@@ -118,7 +118,9 @@ impl StudioState {
 
     /// Current projection, diagnostics and independent view undo/redo availability.
     pub fn view_status(&self) -> Result<ViewStatus, ViewError> {
-        self.view.history.status(self.view.logical)
+        let mut status = self.view.history.status(self.view.logical)?;
+        status.studio_controls = Some(self.controls());
+        Ok(status)
     }
 
     /// Preview or commit an explicit batch against the active view revision.
@@ -148,7 +150,7 @@ impl StudioState {
                 });
             }
         }
-        self.view.apply(
+        self.apply_desktop(
             ViewRequest {
                 ops,
                 expected_revision,
@@ -156,10 +158,58 @@ impl StudioState {
                 actor: engine_scene::actor::STUDIO,
                 dry_run,
             },
+            true,
+        )
+    }
+
+    fn apply_desktop(
+        &mut self,
+        request: ViewRequest<'_>,
+        allow_execution: bool,
+    ) -> Result<ViewStatus, ViewError> {
+        let current = self.controls();
+        // Preflight the complete batch, including the next inverse. A rejected
+        // Play request must not consume a revision or change the live session.
+        let proposed = self.view.history.execute_hosted(
+            ViewRequest {
+                dry_run: true,
+                ..request
+            },
             &self.registry,
             &self.prefabs,
-            self.camera_shake(),
-        )
+            current,
+            allow_execution,
+        )?;
+        let next = proposed.studio_controls.unwrap_or(current);
+        if request.dry_run {
+            return Ok(proposed);
+        }
+        if current.playing != next.playing {
+            if !allow_execution {
+                return Err(ViewError {
+                    code: "permission_denied",
+                    path: "ops",
+                    expected: "writer with execute permission".into(),
+                    got: "no execute grant".into(),
+                    hint: "Preview the change or connect with --write --execute.",
+                });
+            }
+            self.apply_play_target(next.playing)?;
+        }
+        let mut status = self.view.history.execute_hosted(
+            ViewRequest {
+                logical_center: self.view.logical,
+                ..request
+            },
+            &self.registry,
+            &self.prefabs,
+            current,
+            allow_execution,
+        )?;
+        self.apply_controls(current, next);
+        status.studio_controls = Some(self.controls());
+        self.view.display(status, self.camera_shake());
+        Ok(status)
     }
 
     /// Select diagnostics through the active map's guarded view history.
@@ -190,18 +240,28 @@ impl StudioState {
         origin: u64,
         edit: Option<engine_mcp::embed::ViewEdit<'_>>,
     ) -> Result<engine_mcp::embed::LentView<'_>, ViewError> {
-        let (view, document, game_projection, playing, shake) = if self.undo.origin() == origin {
-            let shake = self.camera_shake();
-            let projection = self.game_projection();
-            self.view.follow(projection, shake)?;
-            (
-                &mut self.view,
-                &self.doc,
-                projection,
-                self.pie.is_some(),
-                shake,
-            )
-        } else {
+        if self.undo.origin() == origin {
+            self.follow_game_projection();
+            let status = if let Some(edit) = edit {
+                let allow_execution = edit.allow_execution;
+                self.apply_desktop(edit.request(self.view.logical), allow_execution)?
+            } else {
+                self.view_status()?
+            };
+            return Ok(engine_mcp::embed::LentView {
+                document: &self.doc,
+                game_projection: self.game_projection(),
+                history: &self.view.history,
+                status,
+                logical_center: self.view.logical,
+                display_center: self.view.camera.center_world,
+                shake: self.camera_shake(),
+                zoom: self.view.camera.scale(),
+                scale: self.view.camera.effective_px_scale(),
+                playing: self.pie.is_some(),
+            });
+        }
+        let (view, document, game_projection, playing, shake) = {
             let tab = self
                 .parked_maps
                 .values_mut()
@@ -248,7 +308,12 @@ impl StudioState {
     }
 
     pub(crate) fn step_zoom(&mut self, delta: i32) {
-        self.view.camera.step_zoom(delta);
+        let mut camera = self.view.camera.clone();
+        camera.step_zoom(delta);
+        self.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            zoom: Some(super::workspace::zoom_at(camera.zoom_index)),
+            ..Default::default()
+        });
     }
     pub(crate) fn set_pixels_per_point(&mut self, scale: f32) {
         self.view.camera.pixels_per_point = scale;

@@ -228,6 +228,7 @@ mod diamond_sprites;
 pub(crate) mod game_projection;
 #[cfg(not(target_family = "wasm"))]
 mod particles;
+mod workspace;
 use camera::MapView;
 pub use engine_scene::viewport::GridProjection;
 
@@ -1274,6 +1275,7 @@ pub struct StudioState {
     pub cursor_tile: IVec2,
     /// Full-viewport Focus View toggle (`F11`) hiding side/bottom docks temporarily.
     pub focus_map_view: bool,
+    pub(crate) workspace: workspace::Workspace,
     /// Standalone `640x360` `1x` Reconnect Digest banner preview (`--digest-banner`).
     pub digest_banner_preview: bool,
     /// Patina Script (`.pscript`) dual-view workspace, compiler, and offline `F1` manual (`T-21`).
@@ -1480,6 +1482,7 @@ impl StudioState {
             },
             cursor_tile: IVec2::ZERO,
             focus_map_view: false,
+            workspace: Default::default(),
             digest_banner_preview: false,
             scripts,
             files: ProjectExplorerState::new_with_sample(),
@@ -6393,6 +6396,7 @@ end
 
     /// Executes a `CommandAction` selected from the `Ctrl+P` Command Palette or menu bar.
     pub fn execute_command_action(&mut self, action: CommandAction) {
+        use engine_scene::viewport::studio::{Drawer, StudioPatch, Theme};
         match action {
             CommandAction::OpenStartScreen => self.open_modal(StudioModal::StartScreen),
             CommandAction::LoadSampleScene => self.request_open_sample(),
@@ -6450,28 +6454,29 @@ end
             CommandAction::Redo => {
                 let _ = self.redo();
             }
-            CommandAction::SelectTool(t) => {
-                self.active_tool = t;
-            }
+            CommandAction::SelectTool(t) => self.set_workspace(StudioPatch {
+                tool: Some(t.into()),
+                ..Default::default()
+            }),
             CommandAction::SelectLayerGround => self.active_layer = "Ground".to_owned(),
             CommandAction::SelectLayerDecor => self.active_layer = "Decor".to_owned(),
             CommandAction::SelectLayerCollision => self.active_layer = "Collision".to_owned(),
-            CommandAction::TogglePlayStop => {
-                if self.pie.is_some() {
-                    self.stop_play();
-                } else if let Err(e) = self.start_play() {
-                    self.last_error_banner = Some(e.to_string());
-                }
-            }
-            CommandAction::ToggleUiMode => {
-                self.ui_mode = match self.ui_mode {
-                    UiMode::Simple => UiMode::Advanced,
-                    UiMode::Advanced => UiMode::Simple,
-                };
-            }
-            CommandAction::ToggleFocusView => {
-                self.focus_map_view = !self.focus_map_view;
-            }
+            CommandAction::TogglePlayStop => self.set_workspace(StudioPatch {
+                playing: Some(self.pie.is_none()),
+                ..Default::default()
+            }),
+            CommandAction::ToggleUiMode => self.set_workspace(StudioPatch {
+                drawer: Some(if self.ui_mode == UiMode::Simple {
+                    self.bottom_tab.into()
+                } else {
+                    Drawer::Closed
+                }),
+                ..Default::default()
+            }),
+            CommandAction::ToggleFocusView => self.set_workspace(StudioPatch {
+                focus: Some(!self.focus_map_view),
+                ..Default::default()
+            }),
             CommandAction::ToggleProjection => {
                 let target = match self.camera().projection {
                     GridProjection::Orthogonal => GridProjection::Isometric2to1,
@@ -6481,23 +6486,34 @@ end
                     self.last_error_banner = Some(error.to_string());
                 }
             }
-            CommandAction::ToggleTheme => {
-                self.theme = match self.theme {
-                    StudioTheme::PatinaDark => StudioTheme::PatinaLight,
-                    StudioTheme::PatinaLight => StudioTheme::PatinaDark,
-                };
-            }
-            CommandAction::ToggleGrid => self.view.camera.show_grid = !self.view.camera.show_grid,
-            CommandAction::ToggleCollisionOverlay => {
-                self.view.camera.show_collision = !self.view.camera.show_collision;
-            }
-            CommandAction::ToggleBounds => {
-                self.view.camera.show_bounds = !self.view.camera.show_bounds
-            }
-            CommandAction::ToggleCameraFrame => {
-                self.view.camera.show_camera_frame = !self.view.camera.show_camera_frame;
-            }
-            CommandAction::ToggleSnapToGrid => self.snap_to_grid = !self.snap_to_grid,
+            CommandAction::ToggleTheme => self.set_workspace(StudioPatch {
+                theme: Some(if self.theme == StudioTheme::PatinaDark {
+                    Theme::Light
+                } else {
+                    Theme::Dark
+                }),
+                ..Default::default()
+            }),
+            CommandAction::ToggleGrid => self.set_workspace(StudioPatch {
+                grid: Some(!self.view.camera.show_grid),
+                ..Default::default()
+            }),
+            CommandAction::ToggleCollisionOverlay => self.set_workspace(StudioPatch {
+                collision: Some(!self.view.camera.show_collision),
+                ..Default::default()
+            }),
+            CommandAction::ToggleBounds => self.set_workspace(StudioPatch {
+                bounds: Some(!self.view.camera.show_bounds),
+                ..Default::default()
+            }),
+            CommandAction::ToggleCameraFrame => self.set_workspace(StudioPatch {
+                camera_frame: Some(!self.view.camera.show_camera_frame),
+                ..Default::default()
+            }),
+            CommandAction::ToggleSnapToGrid => self.set_workspace(StudioPatch {
+                snap: Some(!self.snap_to_grid),
+                ..Default::default()
+            }),
             CommandAction::ResetCameraView => {
                 self.focus_camera(Vec2::ZERO);
                 self.pending_fit_to_map = true;

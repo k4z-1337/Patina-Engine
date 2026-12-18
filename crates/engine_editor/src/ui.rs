@@ -61,9 +61,9 @@ pub(crate) struct WindowStatus {
 /// Transient per-gesture interaction tracking for `egui` pointer drags, focus restoration, and viewport layout.
 #[derive(Default)]
 pub struct StudioUiInteraction {
-    workspace: workspace::Workspace,
     pub(crate) window: WindowStatus,
     pub(crate) visible_panels: Vec<&'static str>,
+    pub(crate) drawn_surface: Option<&'static str>,
     pub(crate) compact: bool,
     brand: Option<Result<egui::TextureHandle, ()>>,
     /// Active stroke/drag group ID while primary mouse button is held in Viewport or Inspector sliders.
@@ -275,7 +275,15 @@ fn draw_studio_ui_frame(
     }
 
     studio.set_pixels_per_point(ctx.pixels_per_point());
+    let window_logical_width = root_ui.available_width();
+    let compact_width = window_logical_width < 1180.0;
+    ui_state.compact = compact_width;
+    ui_state.visible_panels.clear();
+    ui_state.drawn_surface = None;
     if studio.digest_banner_preview {
+        ui_state.viewport_rect = None;
+        ui_state.drawn_surface = Some("digest");
+        ui_state.visible_panels.push("digest");
         draw_reconnect_digest_game_frame_preview(root_ui, studio, ui_state, viewport_tex_id);
         return;
     }
@@ -293,10 +301,6 @@ fn draw_studio_ui_frame(
     if !media_active {
         ui_state.media_preview.leave();
     }
-    let window_logical_width = root_ui.available_width();
-    let compact_width = window_logical_width < 1180.0;
-    ui_state.compact = compact_width;
-    ui_state.visible_panels.clear();
 
     handle_global_shortcuts(&ctx, studio, ui_state, compact_width);
 
@@ -318,7 +322,7 @@ fn draw_studio_ui_frame(
         if ctx.input(|i| i.key_pressed(Key::F9)) && studio.modal.is_none() {
             ui_state.comments.toggle(studio);
         }
-        let editing = ctx.egui_wants_keyboard_input() || mcp::is_open(&ctx);
+        let editing = ctx.egui_wants_keyboard_input() || studio.workspace.mcp;
         let movement = if editing {
             Vec2::ZERO
         } else {
@@ -385,7 +389,7 @@ fn draw_studio_ui_frame(
         return;
     }
 
-    workspace::draw(
+    let status = workspace::draw(
         root_ui,
         studio,
         ui_state,
@@ -411,6 +415,7 @@ fn draw_studio_ui_frame(
             let _ = studio.place_prefab_at(&pid, world_pos);
         }
     }
+    status.finish(studio, ui_state);
 }
 
 fn gather_play_movement_input(ctx: &egui::Context) -> Vec2 {
@@ -441,7 +446,7 @@ fn start_play_saving_focus(
     ui_state: &mut StudioUiInteraction,
 ) {
     ui_state.focused_before_play = ctx.memory(|m| m.focused());
-    let _ = studio.start_play();
+    studio.execute_command_action(CommandAction::TogglePlayStop);
 }
 
 fn handle_global_shortcuts(
@@ -450,7 +455,7 @@ fn handle_global_shortcuts(
     ui_state: &mut StudioUiInteraction,
     compact_width: bool,
 ) {
-    if ui_state.new_project.is_open() || mcp::is_open(ctx) {
+    if ui_state.new_project.is_open() || studio.workspace.mcp {
         return;
     }
     // Note: Tab and Shift+Tab are NEVER intercepted here so egui/AccessKit focus navigation works everywhere!
@@ -472,13 +477,13 @@ fn handle_global_shortcuts(
 
     if esc {
         if studio.command_palette_open {
-            studio.command_palette_open = false;
+            set_command_palette(studio, false);
         } else if studio.modal.is_some() {
             studio.cancel_modal();
         } else if studio.pie.is_some() {
-            studio.stop_play();
+            studio.execute_command_action(CommandAction::TogglePlayStop);
         } else if studio.focus_map_view {
-            studio.focus_map_view = false;
+            studio.execute_command_action(CommandAction::ToggleFocusView);
         }
         return;
     }
@@ -492,12 +497,8 @@ fn handle_global_shortcuts(
     }
 
     if ctrl_p {
-        studio.command_palette_open = !studio.command_palette_open;
-        if studio.command_palette_open {
-            studio.command_palette_query.clear();
-            studio.command_palette_selected = 0;
-            studio.command_palette_just_opened = true;
-        }
+        let open = !studio.command_palette_open;
+        set_command_palette(studio, open);
         return;
     }
 
@@ -520,7 +521,7 @@ fn handle_global_shortcuts(
 
     if f5 {
         if studio.pie.is_some() {
-            studio.stop_play();
+            studio.execute_command_action(CommandAction::TogglePlayStop);
         } else {
             start_play_saving_focus(ctx, studio, ui_state);
         }
@@ -617,15 +618,15 @@ fn handle_global_shortcuts(
                 }
             } else if studio.pie.is_none() && !i.modifiers.command && !i.modifiers.alt {
                 if i.key_pressed(Key::V) {
-                    studio.active_tool = StudioTool::Select;
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Select));
                 } else if i.key_pressed(Key::W) {
-                    studio.active_tool = StudioTool::Move;
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Move));
                 } else if i.key_pressed(Key::B) {
-                    studio.active_tool = StudioTool::Brush;
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Brush));
                 } else if i.key_pressed(Key::E) {
-                    studio.active_tool = StudioTool::Eraser;
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Eraser));
                 } else if i.key_pressed(Key::G) {
-                    studio.active_tool = StudioTool::Fill;
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Fill));
                 } else if i.key_pressed(Key::I) {
                     studio.execute_command_action(CommandAction::ToggleProjection);
                 } else if i.key_pressed(Key::H) {
@@ -662,7 +663,9 @@ fn handle_global_shortcuts(
                         if i.key_pressed(k) {
                             studio.stamp_enabled = false;
                             studio.selected_tile_id = tid;
-                            studio.active_tool = StudioTool::Brush;
+                            studio.execute_command_action(CommandAction::SelectTool(
+                                StudioTool::Brush,
+                            ));
                         }
                     }
                 }
@@ -804,10 +807,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Command Palette...  (Ctrl+P)").clicked() {
-                studio.command_palette_open = true;
-                studio.command_palette_query.clear();
-                studio.command_palette_selected = 0;
-                studio.command_palette_just_opened = true;
+                set_command_palette(studio, true);
                 ui.close();
             }
         });
@@ -1104,7 +1104,7 @@ fn draw_variant_and_extra_swatches(
                         studio.stamp_enabled = false;
                         studio.selected_tile_id = 3;
                     }
-                    studio.active_tool = StudioTool::Brush;
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Brush));
                 }
                 if pos % 8 == 7 {
                     ui.end_row();
@@ -1116,7 +1116,7 @@ fn draw_variant_and_extra_swatches(
 fn select_palette_tile(studio: &mut StudioState, tile_id: i32) {
     studio.stamp_enabled = false;
     studio.selected_tile_id = tile_id;
-    studio.active_tool = StudioTool::Brush;
+    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Brush));
     if let Some(entry) = STUDIO_TILE_PALETTE.iter().find(|e| e.id == tile_id) {
         if tile_id == 8 {
             studio.active_layer = "Collision".to_owned();
@@ -1169,7 +1169,7 @@ fn draw_footprint_selector(ui: &mut Ui, studio: &mut StudioState) {
                     if r.clicked() {
                         studio.stamp_enabled = false;
                         studio.brush_footprint = fp;
-                        studio.active_tool = StudioTool::Brush;
+                        studio.execute_command_action(CommandAction::SelectTool(StudioTool::Brush));
                     }
                 }
             });
@@ -1422,7 +1422,7 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                 .clicked()
             {
                 studio.selected_tile_id = i32::from(id);
-                studio.active_tool = StudioTool::Brush;
+                studio.execute_command_action(CommandAction::SelectTool(StudioTool::Brush));
             }
         }
     } else if let Some(layer) = studio.doc.layer(&studio.active_layer)
@@ -1616,7 +1616,9 @@ fn draw_prefab_browser(
                             let target = studio.camera_center();
                             if let Ok(new_id) = studio.place_prefab_at(&pid, target) {
                                 studio.selected_entity = Some(new_id);
-                                studio.active_tool = StudioTool::Move;
+                                studio.execute_command_action(CommandAction::SelectTool(
+                                    StudioTool::Move,
+                                ));
                             }
                         }
                     });
@@ -2912,19 +2914,6 @@ fn draw_central_workspace(
                     }
                 });
             }
-            response.widget_info(|| {
-                WidgetInfo::labeled(
-                    Role::Canvas,
-                    true,
-                    format!(
-                        "Map viewport ({}) — cell {}, {} on {}",
-                        studio.doc.name,
-                        studio.cursor_tile.x,
-                        studio.cursor_tile.y,
-                        studio.active_layer
-                    ),
-                )
-            });
             if ui_state.request_map_keyboard_focus {
                 ui_state.request_map_keyboard_focus = false;
                 response.request_focus();
@@ -2984,6 +2973,19 @@ fn draw_central_workspace(
                 hovered
             };
 
+            response.widget_info(|| {
+                WidgetInfo::labeled(
+                    Role::Canvas,
+                    true,
+                    format!(
+                        "Map viewport ({}) — cell {}, {} on {}",
+                        studio.doc.name,
+                        studio.cursor_tile.x,
+                        studio.cursor_tile.y,
+                        studio.active_layer
+                    ),
+                )
+            });
             // Viewport Pan (Middle-drag or Space + Left-drag) & Integer Wheel Zoom
             let space_held = ctx.input(|i| i.key_down(Key::Space));
             if response.hovered() {
@@ -3621,6 +3623,13 @@ fn paint_lock_icon(painter: &egui::Painter, center: Pos2, locked: bool, col: Col
 
 // ---------------- Searchable Command Palette (Ctrl+P) ----------------
 
+fn set_command_palette(studio: &mut StudioState, open: bool) {
+    studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+        command_palette: Some(open),
+        ..Default::default()
+    });
+}
+
 fn draw_command_palette(
     ctx: &egui::Context,
     studio: &mut StudioState,
@@ -3717,8 +3726,14 @@ fn draw_command_palette(
             }
         });
 
+    if close_palette || chosen_action.is_some() {
+        set_command_palette(studio, false);
+        if studio.command_palette_open {
+            // A lease or gesture refused the close. Keep the query and selection intact.
+            return;
+        }
+    }
     if let Some(act) = chosen_action {
-        studio.command_palette_open = false;
         if act == CommandAction::TogglePlayStop && studio.pie.is_none() {
             ui_state.focused_before_play = ctx.memory(|m| m.focused());
         } else if matches!(
@@ -3728,8 +3743,6 @@ fn draw_command_palette(
             ui_state.focused_before_modal = ctx.memory(|m| m.focused());
         }
         studio.execute_command_action(act);
-    } else if close_palette {
-        studio.command_palette_open = false;
     }
 }
 
@@ -4651,6 +4664,10 @@ mod place_browser_tests {
     }
 
     impl Window {
+        pub(super) fn shows(&self, panel: &str) -> bool {
+            self.ui_state.visible_panels.contains(&panel)
+        }
+
         /// A fresh window (no egui memory, as a fresh session's) drawing `draw`.
         pub(super) fn new(draw: DrawPanel, size: egui::Vec2) -> Self {
             let ctx = egui::Context::default();

@@ -38,7 +38,10 @@ pub(super) fn context(
             (SimpleTab::Inspector, Glyph::Inspect, "Inspect"),
         ] {
             if button(ui, s.theme, icon, label, label, s.simple_tab == tab).clicked() {
-                s.simple_tab = tab;
+                s.set_workspace(StudioPatch {
+                    context: Some(tab.into()),
+                    ..Default::default()
+                });
             }
         }
     });
@@ -82,7 +85,12 @@ pub(super) fn drawer(
             (BottomTab::Comments, "Comments"),
             (BottomTab::TilePalette, "Tile palette"),
         ] {
-            ui.selectable_value(&mut s.bottom_tab, tab, label);
+            if ui.selectable_label(s.bottom_tab == tab, label).clicked() {
+                s.set_workspace(StudioPatch {
+                    drawer: Some(tab.into()),
+                    ..Default::default()
+                });
+            }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if button(

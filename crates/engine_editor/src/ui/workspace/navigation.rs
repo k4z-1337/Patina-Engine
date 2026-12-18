@@ -36,7 +36,7 @@ pub(super) fn project(
     ui.separator();
     let ctx = ui.ctx().clone();
     if s.files.request_filter_focus || s.files.request_tree_focus {
-        state.workspace.hierarchy = false;
+        s.workspace.hierarchy = false;
     }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.;
@@ -46,11 +46,14 @@ pub(super) fn project(
             Glyph::Files,
             "Files",
             "Project files",
-            !state.workspace.hierarchy,
+            !s.workspace.hierarchy,
         )
         .clicked()
         {
-            state.workspace.hierarchy = false;
+            s.set_workspace(StudioPatch {
+                hierarchy: Some(false),
+                ..Default::default()
+            });
         }
         if button(
             ui,
@@ -58,21 +61,27 @@ pub(super) fn project(
             Glyph::Layers,
             "Objects",
             "Scene hierarchy",
-            state.workspace.hierarchy,
+            s.workspace.hierarchy,
         )
         .clicked()
         {
-            state.workspace.hierarchy = true;
+            s.set_workspace(StudioPatch {
+                hierarchy: Some(true),
+                ..Default::default()
+            });
         }
         if ui.available_width() > 35.
             && button(ui, s.theme, Glyph::Search, "", "Search files", false).clicked()
         {
             s.execute_command_action(CommandAction::FindProjectFile);
-            state.workspace.hierarchy = false;
+            s.set_workspace(StudioPatch {
+                hierarchy: Some(false),
+                ..Default::default()
+            });
         }
     });
     ui.add_space(3.);
-    if state.workspace.hierarchy {
+    if s.workspace.hierarchy {
         state.visible_panels.push("hierarchy");
         ScrollArea::vertical()
             .id_salt("scene_objects")
@@ -110,7 +119,7 @@ pub(in crate::ui) fn identity(ui: &mut Ui, s: &StudioState) {
     }
 }
 
-pub(super) fn status(root: &mut Ui, s: &mut StudioState, state: &mut StudioUiInteraction) {
+pub(super) fn status(root: &mut Ui, s: &mut StudioState, drawer: bool) -> StatusBar {
     let p = palette_for(s.theme);
     let wide = root.available_width() >= 1100.;
     Panel::bottom("workspace_status")
@@ -123,7 +132,16 @@ pub(super) fn status(root: &mut Ui, s: &mut StudioState, state: &mut StudioUiInt
         .show(root, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.;
-                identity(ui, s);
+                // A stable width keeps the drawer buttons fixed when the scene changes.
+                let width = if s.sharing_status().is_some() {
+                    132.
+                } else {
+                    74.
+                };
+                let (slot, _) =
+                    ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::hover());
+                let identity =
+                    ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(*ui.layout()));
                 if s.has_autosave_recovery() {
                     ui.label(
                         RichText::new("Recovery copy available")
@@ -132,7 +150,7 @@ pub(super) fn status(root: &mut Ui, s: &mut StudioState, state: &mut StudioUiInt
                     );
                 }
                 ui.add_space(12.);
-                if !s.focus_map_view && s.pie.is_none() {
+                if drawer && !s.focus_map_view && s.pie.is_none() {
                     for (icon, title, tab) in [
                         (Glyph::Warning, "Problems", BottomTab::Problems),
                         (Glyph::Console, "Console", BottomTab::Console),
@@ -147,59 +165,77 @@ pub(super) fn status(root: &mut Ui, s: &mut StudioState, state: &mut StudioUiInt
                             String::new()
                         };
                         if button(ui, s.theme, icon, &caption, title, show).clicked() {
-                            s.ui_mode = if show {
-                                UiMode::Simple
-                            } else {
-                                UiMode::Advanced
-                            };
-                            s.bottom_tab = tab;
+                            s.set_workspace(StudioPatch {
+                                drawer: Some(if show { Drawer::Closed } else { tab.into() }),
+                                ..Default::default()
+                            });
                         }
                     }
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(
-                        ui,
-                        s.theme,
-                        Glyph::Help,
-                        "",
-                        "Keyboard and controls (F1)",
-                        false,
-                    )
-                    .clicked()
-                    {
-                        s.execute_command_action(CommandAction::ShowControlsHelp);
-                    }
-                    if let Some(error) = &s.last_error_banner {
-                        ui.add(
-                            egui::Label::new(RichText::new(error).color(p.error).size(12.5))
-                                .truncate(),
+                let details = ui
+                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(
+                            ui,
+                            s.theme,
+                            Glyph::Help,
+                            "",
+                            "Keyboard and controls (F1)",
+                            false,
                         )
-                        .on_hover_text(error);
-                    } else if !s.focus_map_view
-                        && s.pie.is_none()
-                        && s.scripts.surface == WorkspaceSurface::Map
-                    {
-                        let cell = state
-                            .hovered_world_pos
-                            .map(|pos| s.world_to_tile(pos))
-                            .unwrap_or(s.cursor_tile);
-                        ui.label(
-                            RichText::new(format!("x {}   y {}", cell.x, cell.y))
-                                .monospace()
-                                .size(12.)
-                                .color(p.text_secondary),
-                        );
-                        ui.separator();
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&s.active_layer)
-                                    .size(12.5)
-                                    .color(p.text_secondary),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
-            });
-        });
+                        .clicked()
+                        {
+                            s.execute_command_action(CommandAction::ShowControlsHelp);
+                        }
+                        ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(ui.available_rect_before_wrap())
+                                .layout(*ui.layout()),
+                        )
+                    })
+                    .inner;
+                StatusBar { identity, details }
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Reserve layout before the canvas, then read the committed document and cursor
+/// after all gestures. A click can paint and finish its stroke in a single frame.
+pub(in crate::ui) struct StatusBar {
+    identity: Ui,
+    details: Ui,
+}
+
+impl StatusBar {
+    pub(in crate::ui) fn finish(mut self, s: &StudioState, state: &StudioUiInteraction) {
+        identity(&mut self.identity, s);
+        let ui = &mut self.details;
+        let p = palette_for(s.theme);
+        if let Some(error) = &s.last_error_banner {
+            ui.add(egui::Label::new(RichText::new(error).color(p.error).size(12.5)).truncate())
+                .on_hover_text(error);
+        } else if !s.focus_map_view && s.pie.is_none() && s.scripts.surface == WorkspaceSurface::Map
+        {
+            let cell = state
+                .hovered_world_pos
+                .map(|pos| s.world_to_tile(pos))
+                .unwrap_or(s.cursor_tile);
+            ui.label(
+                RichText::new(format!("x {}   y {}", cell.x, cell.y))
+                    .monospace()
+                    .size(12.)
+                    .color(p.text_secondary),
+            );
+            ui.separator();
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&s.active_layer)
+                        .size(12.5)
+                        .color(p.text_secondary),
+                )
+                .truncate(),
+            );
+        }
+    }
 }

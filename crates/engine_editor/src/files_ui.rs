@@ -2055,7 +2055,11 @@ mod document_tabs {
     }
 }
 
-/// Renders the side-by-side `.pscript` editor pane on the right half when `split_script_beside_map` is enabled!
+/// Minimum outer widths shared with the workspace dock limits, in points.
+pub(crate) const SPLIT_MAP_MIN: f32 = 344.;
+pub(crate) const SPLIT_SCRIPT_MIN: f32 = 404.;
+
+/// Draw the existing script editor while leaving a usable viewport beside it.
 pub fn draw_side_by_side_script_pane(
     root_ui: &mut Ui,
     studio: &mut StudioState,
@@ -2079,17 +2083,33 @@ pub fn draw_side_by_side_script_pane(
         .inner_margin(Margin::symmetric(12, 8))
         .stroke(Stroke::new(1.0, p.border_subtle));
 
+    let limit = (root_ui.available_width() - SPLIT_MAP_MIN).clamp(SPLIT_SCRIPT_MIN, 760.);
     Panel::right("patina_side_by_side_script_pane")
         .default_size(520.0)
-        .min_size(360.0)
-        .max_size(760.0)
+        .min_size(SPLIT_SCRIPT_MIN)
+        .max_size(limit)
         .resizable(true)
         .frame(pane_frame)
         .show(root_ui, |ui| {
             // Compact script header (`guide.pscript` + `[Cards | Text]` + `Open Full` + `Close split`)
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                ui.spacing_mut().button_padding.x = 6.;
                 draw_studio_icon(ui, ui_state.icon_tex_id, StudioIcon::Script, 16.0, p.copper);
-                ui.label(semibold(&short_name, 14.0).color(p.text_primary));
+                // Keep both editor modes, Full view and Close reachable with long names.
+                let actions = if err_cnt > 0 { 316. } else { 244. };
+                let title = (ui.available_width() - actions).max(44.);
+                ui.allocate_ui_with_layout(
+                    vec2(title, 28.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(semibold(&short_name, 14.).color(p.text_primary))
+                                .truncate(),
+                        )
+                        .on_hover_text(&active_script);
+                    },
+                );
                 if err_cnt > 0 {
                     ui.label(
                         RichText::new(format!("! {err_cnt} error"))

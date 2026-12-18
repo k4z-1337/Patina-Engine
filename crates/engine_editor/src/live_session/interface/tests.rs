@@ -40,8 +40,20 @@ struct Client {
     id: u32,
 }
 
+#[path = "controls_tests.rs"]
+mod controls_tests;
 impl Client {
     fn connect(studio: &mut StudioState, sessions: &Path, name: &str, write: bool) -> Self {
+        Self::with_grants(studio, sessions, name, write, false)
+    }
+
+    fn with_grants(
+        studio: &mut StudioState,
+        sessions: &Path,
+        name: &str,
+        write: bool,
+        execute: bool,
+    ) -> Self {
         let root = studio
             .files
             .project_root
@@ -55,7 +67,7 @@ impl Client {
         let bridge = thread::spawn(move || {
             let grant = engine_session::Request {
                 write,
-                execute: false,
+                execute,
                 scene: None,
             };
             let (stream, _) = engine_session::attach_in(&sessions, &root, &grant)
@@ -196,6 +208,11 @@ fn publish(studio: &mut StudioState, frame_id: u64) -> StudioUiInteraction {
         );
     });
     output.textures_delta.clear();
+    publish_layout(studio, frame_id, &ui);
+    ui
+}
+
+fn publish_layout(studio: &mut StudioState, frame_id: u64, ui: &StudioUiInteraction) {
     let sample = Snapshot {
         version: 1,
         frame_id,
@@ -210,7 +227,7 @@ fn publish(studio: &mut StudioState, frame_id: u64) -> StudioUiInteraction {
         },
         resolution: Resolution {
             window_px: [1280, 800],
-            viewport_px: Some(ui.viewport_pixel_size),
+            viewport_px: ui.viewport_bounds(studio).map(|(_, _, w, h)| [w, h]),
         },
         frame: Frames {
             samples: 20,
@@ -231,8 +248,7 @@ fn publish(studio: &mut StudioState, frame_id: u64) -> StudioUiInteraction {
         world: Default::default(),
         network: Default::default(),
     };
-    studio.publish_display(sample, &ui);
-    ui
+    studio.publish_display(sample, ui);
 }
 
 fn absent(view: &Value, scene: &str) {
@@ -389,7 +405,30 @@ fn hosted_diagnostics_share_snapshot_permissions_lease_and_undo() {
             "panel"
         );
         assert_eq!(active["display"]["stats"], now["display"]["stats"]);
+
+        // A read does not present a frame. Export precisely the observation
+        // that the active panel and the attached reader can both see.
+        let logs = tempfile::tempdir().unwrap();
+        let source = studio.current_stats().unwrap();
+        let observed = &active["display"]["stats"];
+        assert_eq!(observed["frame_id"], source.frame_id.to_string());
+        assert_eq!(
+            observed["captured_unix_ms"],
+            source.captured_unix_ms.to_string()
+        );
+        let expected = observed["log_text"].as_str().unwrap().as_bytes();
+        let receipt = crate::ui::diagnostics::export_test_log(
+            source,
+            studio.files.project_root.as_deref().unwrap(),
+            &logs,
+        );
+        assert_eq!(receipt.bytes, u64::try_from(expected.len()).unwrap());
+        let file = logs.path().join(receipt.file_name);
+        assert_eq!(fs::read(&file).unwrap(), expected);
+
         let next = published(studio, reader, FIRST + 1, MAIN);
+        assert_ne!(next["display"]["stats"]["log_text"], observed["log_text"]);
+        assert_eq!(fs::read(file).unwrap(), expected);
         let undo = request(&next, json!({"op":"viewport.undo"}), false);
         let undone = writer.viewport(studio, undo, true);
         assert_eq!(undone["diagnostics_mode"], "off");
@@ -414,6 +453,12 @@ fn only_the_active_shared_origin_lends_completed_layout_and_statistics() {
         routed_or_absent(&reader.read(studio), MAIN, FIRST - 1);
         let edit = published(studio, reader, FIRST, MAIN);
         studio.start_play().unwrap();
+        // Commands are live, but the previous Edit frame is still the last
+        // completed observation. It must not be exported as a Play frame.
+        assert!(studio.current_stats().is_none());
+        let between = reader.read(studio);
+        assert_eq!(between["display"]["studio"]["play"]["playing"], true);
+        assert_eq!(between["display"]["stats"], edit["display"]["stats"]);
         studio.step_play(0.05, glam::Vec2::X);
         let play = published(studio, reader, FIRST + 1, MAIN);
         assert_eq!(play["display"]["stats"]["playing"], true);
@@ -461,5 +506,57 @@ fn only_the_active_shared_origin_lends_completed_layout_and_statistics() {
         assert_eq!(back["origin"], edit["origin"]);
         viewer.close(studio);
         writer.close(studio);
+    });
+}
+
+#[test]
+fn tab_and_play_changes_keep_the_last_drawn_surface_on_the_shared_map() {
+    const GUIDE: &str = "behaviors/guide.pscript";
+    hosted(false, |studio, sessions| {
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+
+        // A measurement without a canvas has no surface to report.
+        publish_layout(studio, FIRST - 1, &StudioUiInteraction::new());
+        let bare = viewer.read(studio);
+        assert_eq!(
+            bare["display"]["studio"]["workspace"].get("surface"),
+            Some(&Value::Null)
+        );
+
+        let map = publish(studio, FIRST);
+        studio.open_project_file(GUIDE);
+        let switched = viewer.read(studio);
+        let live = &switched["display"]["studio"];
+        assert_eq!(live["frame_id"], FIRST.to_string());
+        assert_eq!(live["workspace"]["tabs"], json!([MAIN, GUIDE]));
+        assert_eq!(live["workspace"]["active_tab"], GUIDE);
+        assert_eq!(live["workspace"]["surface"], "map");
+        assert_eq!(live["workspace"]["panels"], json!(map.visible_panels));
+        assert!(live["viewport"]["bounds_px"].is_array());
+
+        let script = publish(studio, FIRST + 1);
+        assert!(script.visible_panels.contains(&"script"));
+        studio.start_play().unwrap();
+        let starting = viewer.read(studio);
+        let live = &starting["display"]["studio"];
+        assert_eq!(starting["origin"], switched["origin"]);
+        assert_eq!(live["play"]["playing"], true);
+        assert_eq!(starting["display"]["stats"]["playing"], false);
+        assert_eq!(live["frame_id"], (FIRST + 1).to_string());
+        assert_eq!(live["workspace"]["surface"], "script");
+        assert_eq!(live["workspace"]["panels"], json!(script.visible_panels));
+        assert_eq!(live["viewport"]["bounds_px"], Value::Null);
+
+        publish(studio, FIRST + 2);
+        let play = viewer.read(studio);
+        assert_eq!(play["display"]["stats"]["playing"], true);
+        assert_eq!(play["display"]["studio"]["workspace"]["surface"], "map");
+        studio.stop_play();
+
+        studio.open_project_file(OTHER);
+        absent(&viewer.read(studio), MAIN);
+        publish(studio, FIRST + 3);
+        absent(&viewer.read(studio), MAIN);
+        viewer.close(studio);
     });
 }

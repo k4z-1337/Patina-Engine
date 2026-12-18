@@ -2,19 +2,24 @@
 //! surface, tools and contextual panels. A panel never needs to lay out a sibling.
 use super::icons::Glyph;
 use super::*;
+use crate::files_ui::{SPLIT_MAP_MIN, SPLIT_SCRIPT_MIN};
 use egui::{Align2, FontId, ScrollArea};
-use engine_scene::viewport::DiagnosticsMode;
+use engine_scene::viewport::{
+    DiagnosticsMode, ViewportOp,
+    studio::{Drawer, StudioPatch},
+};
 mod inspect;
 mod navigation;
+mod surfaces;
+#[cfg(test)]
+mod tests;
+use surfaces::Surface;
 mod tools;
 
-#[derive(Default)]
-pub(super) struct Workspace {
-    hide_navigation: bool,
-    hide_inspector: bool,
-    compact_inspector: bool,
-    hierarchy: bool,
-}
+const PROJECT_MIN: f32 = 222.;
+const INSPECTOR_MIN: f32 = 258.;
+const STATS_MIN: f32 = 326.;
+const SPLIT_MIN: f32 = SPLIT_MAP_MIN + SPLIT_SCRIPT_MIN + 2.;
 
 #[derive(Clone, Copy)]
 enum Dock {
@@ -51,35 +56,15 @@ const OUTPUT: PanelSpec = PanelSpec {
     render: inspect::drawer,
 };
 
-/// Surfaces choose their commands and tools without branching in the frame renderer.
-struct Surface {
-    id: &'static str,
-    context: Option<&'static PanelSpec>,
-    tools: fn(&mut Ui, &mut StudioState, &mut StudioUiInteraction, bool),
-    canvas: fn(
-        &mut Ui,
-        &egui::Context,
-        &mut StudioState,
-        &mut StudioUiInteraction,
-        egui::TextureId,
-        bool,
-    ),
-}
-
-const MAP: Surface = Surface {
-    id: "map",
-    context: Some(&CONTEXT),
-    tools: tools::map_tools,
-    canvas: draw_central_workspace,
-};
-
 fn panel(
     root: &mut Ui,
     spec: &PanelSpec,
     s: &mut StudioState,
     state: &mut StudioUiInteraction,
     atlas: egui::TextureId,
+    reserve: f32,
 ) {
+    let limit = root.available_width() - reserve;
     let p = palette_for(s.theme);
     let frame = Frame::NONE
         .fill(p.bg_panel)
@@ -88,10 +73,11 @@ fn panel(
         Dock::Project => Panel::left(spec.id)
             .resizable(true)
             .default_size(if state.compact { 233. } else { 268. })
-            .min_size(222.)
-            .max_size(360.),
+            .min_size(PROJECT_MIN)
+            .max_size(limit.clamp(PROJECT_MIN, 360.)),
         Dock::Properties => {
             let stats = spec.id == "diagnostics";
+            let min = if stats { STATS_MIN } else { INSPECTOR_MIN };
             Panel::right(spec.id)
                 .resizable(true)
                 .default_size(if stats {
@@ -101,8 +87,8 @@ fn panel(
                 } else {
                     318.
                 })
-                .min_size(if stats { 326. } else { 258. })
-                .max_size(490.)
+                .min_size(min)
+                .max_size(limit.clamp(min, 490.))
         }
         Dock::Drawer => {
             let limit = (root.available_height() * 0.47).max(114.);
@@ -133,6 +119,47 @@ fn set_mode(s: &mut StudioState, value: DiagnosticsMode) {
     }
 }
 
+struct Placement {
+    surface: &'static Surface,
+    split: bool,
+    narrow: bool,
+}
+
+/// Compact views keep the split request and show the active tab. Restore the
+/// second pane on widening only while its script is still open and held.
+fn placement(s: &mut StudioState, compact: bool, width: f32) -> Placement {
+    let active = s.files.open_tabs.get(s.files.active_tab);
+    let asset = s.pie.is_none() && matches!(active, Some(OpenTabKind::AssetPreview { .. }));
+    let requested = s.files.split_script_beside_map
+        && !asset
+        && s.pie.is_none()
+        && !s.focus_map_view
+        && s.scripts.active_doc().is_some_and(|doc| {
+            s.files.open_tabs.iter().any(
+                |t| matches!(t, OpenTabKind::Script { rel_path } if rel_path == &doc.asset_path),
+            )
+        });
+    if requested
+        && matches!(active, Some(OpenTabKind::Script { rel_path }) if s.scripts.active_script.as_ref() == Some(rel_path))
+    {
+        s.scripts.surface = if compact {
+            WorkspaceSurface::Script
+        } else {
+            WorkspaceSurface::Map
+        };
+    }
+    let surface = surfaces::active(s);
+    let split = requested && !compact && surface.supports_split;
+    // Keep the same Inspector / Project switch as the small desktop layout
+    // until the two editors and both side docks fit, including Statistics.
+    let narrow = width < 992. || (split && width < SPLIT_MIN + PROJECT_MIN + STATS_MIN);
+    Placement {
+        surface,
+        split,
+        narrow,
+    }
+}
+
 pub(super) fn draw(
     root: &mut Ui,
     s: &mut StudioState,
@@ -140,93 +167,100 @@ pub(super) fn draw(
     viewport: egui::TextureId,
     atlas: egui::TextureId,
     dt: f32,
-) {
-    let ctx = root.ctx().clone();
+) -> navigation::StatusBar {
     let compact = state.compact;
-    let narrow = root.available_width() < 992.;
-    let script = s.scripts.surface == WorkspaceSurface::Script && s.pie.is_none();
-    let asset = (s.pie.is_none() && !script)
-        .then(|| s.files.open_tabs.get(s.files.active_tab))
-        .flatten()
-        .and_then(|t| match t {
-            OpenTabKind::AssetPreview {
-                rel_path,
-                kind,
-                is_missing,
-            } => Some((rel_path.clone(), *kind, *is_missing)),
-            _ => None,
-        });
-    let map = (!script && asset.is_none()).then_some(&MAP);
+    let width = root.available_width();
+    let before = placement(s, compact, width);
     if s.files.request_tree_focus
         || s.files.request_filter_focus
         || s.files.pending_file_dialog.is_some()
     {
-        state.workspace.hide_navigation = false;
-        state.workspace.compact_inspector = false;
+        s.workspace.hide_navigation = false;
+        s.workspace.compact_inspector = false;
     }
 
-    tools::strip(root, s, state, map, narrow);
+    tools::strip(root, s, state, before.surface, before.narrow);
     if !s.focus_map_view && s.pie.is_none() && s.files.open_tabs.len() > 1 {
         state.visible_panels.push("tabs");
         crate::files_ui::draw_document_tab_bar(root, s, state, compact);
     }
-    navigation::status(root, s, state);
-    if s.ui_mode == UiMode::Advanced && !s.focus_map_view && !script && s.pie.is_none() {
-        panel(root, &OUTPUT, s, state, atlas);
+    // A tab, split toggle or Play action above can change this frame's surface.
+    let Placement {
+        surface,
+        split,
+        narrow,
+    } = placement(s, compact, width);
+    let status = navigation::status(root, s, surface.supports_drawer);
+    if !surface.summary_in_canvas && mode(s) == DiagnosticsMode::Summary {
+        state.visible_panels.push("frame_summary");
+        Panel::top("surface_diagnostics")
+            .exact_size(30.)
+            .show(root, |ui| diagnostics::summary(ui, s.current_stats()));
+    }
+    if s.ui_mode == UiMode::Advanced
+        && !s.focus_map_view
+        && surface.supports_drawer
+        && s.pie.is_none()
+    {
+        panel(root, &OUTPUT, s, state, atlas, 0.);
     }
 
-    let show_metrics = mode(s) == DiagnosticsMode::Panel;
     let edit = !s.focus_map_view && s.pie.is_none();
+    let show_metrics = mode(s) == DiagnosticsMode::Panel;
+    let inspector = surface.context.filter(|_| {
+        edit && !s.workspace.hide_inspector && (!narrow || s.workspace.compact_inspector)
+    });
     let show_navigation = edit
-        && !script
-        && !state.workspace.hide_navigation
-        && (!narrow || (!state.workspace.compact_inspector && !show_metrics));
+        && surface.project_panel
+        && !s.workspace.hide_navigation
+        && (!narrow || (!s.workspace.compact_inspector && !show_metrics));
+    let reserve = if split { SPLIT_MIN } else { 0. };
     if show_navigation {
-        panel(root, &PROJECT, s, state, atlas);
+        let right_min = if show_metrics {
+            STATS_MIN
+        } else if inspector.is_some() {
+            INSPECTOR_MIN
+        } else {
+            0.
+        };
+        panel(root, &PROJECT, s, state, atlas, reserve + right_min);
     }
     if show_metrics {
-        panel(root, &METRICS, s, state, atlas);
-    } else if edit
-        && !state.workspace.hide_inspector
-        && (!narrow || state.workspace.compact_inspector)
-        && let Some(spec) = map.and_then(|m| m.context)
-    {
-        panel(root, spec, s, state, atlas);
+        panel(root, &METRICS, s, state, atlas, reserve);
+    } else if let Some(spec) = inspector {
+        panel(root, spec, s, state, atlas, reserve);
     }
-    if edit && !compact && s.files.split_script_beside_map && map.is_some() {
+    if split {
         state.visible_panels.push("split_script");
         crate::files_ui::draw_side_by_side_script_pane(root, s, state);
     }
 
-    if script {
-        state.visible_panels.push("script");
-        crate::script_ui::draw_script_workspace(root, &ctx, s, state, atlas, compact);
-    } else if let Some((path, kind, missing)) = asset {
-        state.visible_panels.push("asset");
-        match (kind, missing) {
-            (crate::ProjectItemKind::Sprite | crate::ProjectItemKind::Sound, false) => {
-                state.media_preview.show(root, s, &path, kind, dt)
-            }
-            (crate::ProjectItemKind::Prefab, false) => {
-                crate::prefab_editor::draw_tab(root, s, state, &path)
-            }
-            _ => {
-                crate::files_ui::draw_asset_preview_tab_canvas(root, s, atlas, &path, kind, missing)
-            }
+    surface.draw(root, s, state, viewport, atlas, dt);
+    if !surface.project_panel {
+        // Return to Map can target a held scene whose last tab was closed.
+        // Restore its tab on that explicit action so the script remains reachable.
+        if compact
+            && s.files.split_script_beside_map
+            && s.scripts.surface == WorkspaceSurface::Map
+            && matches!(
+                s.files.open_tabs.get(s.files.active_tab),
+                Some(OpenTabKind::Script { .. })
+            )
+        {
+            s.open_project_file(&s.current_map_path());
         }
-    } else if let Some(surface) = map {
-        state.visible_panels.push(surface.id);
-        (surface.canvas)(root, &ctx, s, state, viewport, compact);
     }
     if s.command_palette_open {
         state.visible_panels.push("command_palette");
     }
-    if mcp::is_open(&ctx) {
+    if s.workspace.mcp {
         state.visible_panels.push("mcp");
     }
+    status
 }
 
 pub(super) fn start_bar(root: &mut Ui, s: &mut StudioState, state: &mut StudioUiInteraction) {
+    state.drawn_surface = Some("start");
     state.visible_panels.push("start");
     let p = palette_for(s.theme);
     Panel::bottom("start_status")
@@ -258,3 +292,148 @@ pub(super) fn start_bar(root: &mut Ui, s: &mut StudioState, state: &mut StudioUi
 #[cfg(test)]
 pub(super) use navigation::identity;
 pub(super) use tools::view_controls;
+
+#[cfg(test)]
+mod split_layout {
+    use super::*;
+    use crate::ui::place_browser_tests::Window;
+    use egui::{Event, Modifiers, PointerButton};
+
+    const GUIDE: &str = "behaviors/guide.pscript";
+
+    pub(super) fn window(width: f32) -> Window {
+        Window::new(
+            |ui, _, s, state| {
+                draw_studio_ui(
+                    ui,
+                    s,
+                    state,
+                    egui::TextureId::default(),
+                    egui::TextureId::default(),
+                    0.,
+                );
+            },
+            vec2(width, 720.),
+        )
+    }
+
+    fn button(w: &Window, name: &str) -> Rect {
+        w.rect_where(name, |label, _, _| label == name)
+    }
+
+    fn geometry(w: &Window, width: f32) -> Rect {
+        let map = w.rect_where("map", |label, _, _| label.starts_with("Map viewport ("));
+        let full = button(w, "Full view");
+        assert!(map.width() >= SPLIT_MAP_MIN - 1., "{width}: {map:?}");
+        assert!(
+            map.right() <= full.left() && full.right() <= width,
+            "{width}: {map:?} {full:?}"
+        );
+        map
+    }
+
+    fn drag(w: &mut Window, s: &mut StudioState, from: Pos2, by: f32) {
+        let to = from + vec2(by, 0.);
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        w.frame(s, vec![Event::PointerMoved(from)]);
+        w.frame(s, vec![button(from, true)]);
+        w.frame(s, vec![Event::PointerMoved(to)]);
+        w.frame(s, vec![button(to, false)]);
+        w.wait(s, 2);
+    }
+
+    #[test]
+    fn split_reserves_the_map_after_dragging_both_edges_and_switching_docks() {
+        let mut s = StudioState::new_with_sample();
+        s.open_project_file_beside_map(GUIDE);
+        for width in [1180., 1300., 1600.] {
+            let mut w = window(width);
+            w.wait(&mut s, 3);
+            button(&w, "Open project chooser");
+            let start = geometry(&w, width);
+            // Begin on the dock side of each 3pt resize handle, outside the canvas.
+            drag(&mut w, &mut s, start.left_center() - vec2(1.5, 0.), 250.);
+            let enlarged = geometry(&w, width);
+            if width == 1180. {
+                assert!(
+                    enlarged.left() > start.left() + 25.,
+                    "the Project dock actually grew"
+                );
+            } else {
+                button(&w, "Inspect");
+            }
+            drag(
+                &mut w,
+                &mut s,
+                enlarged.right_center() + vec2(1.5, 0.),
+                160.,
+            );
+            let reduced = geometry(&w, width);
+            drag(
+                &mut w,
+                &mut s,
+                reduced.right_center() + vec2(1.5, 0.),
+                -260.,
+            );
+            let expanded = geometry(&w, width);
+            if width == 1180. {
+                assert!(
+                    reduced.width() > expanded.width() + 25.,
+                    "the script pane actually resized"
+                );
+                w.click(&mut s, "Show or hide inspector");
+                button(&w, "Inspect");
+                geometry(&w, width);
+            }
+            w.click(&mut s, "Toggle performance panel");
+            button(&w, "Close statistics");
+            geometry(&w, width);
+            w.click(&mut s, "Toggle performance panel");
+        }
+    }
+
+    #[test]
+    fn compact_tabs_switch_documents_then_restore_the_requested_split_and_draft() {
+        let mut s = StudioState::new_with_sample();
+        s.open_project_file_beside_map(GUIDE);
+        let mut narrow = window(800.);
+        narrow.wait(&mut s, 3);
+        assert_eq!(s.scripts.surface, WorkspaceSurface::Script);
+        narrow.click(&mut s, "Return to Map workspace");
+        assert_eq!(s.scripts.surface, WorkspaceSurface::Map);
+        narrow.click(&mut s, "guide.pscript (behaviors/guide.pscript)");
+        assert_eq!(s.scripts.surface, WorkspaceSurface::Script);
+        assert!(s.files.split_script_beside_map);
+        let text = format!("{}\n# draft\n", s.scripts.active_doc().unwrap().source);
+        s.update_active_script_source(text.clone());
+        let mut wide = window(1180.);
+        wide.wait(&mut s, 3);
+        geometry(&wide, 1180.);
+        assert_eq!(s.scripts.surface, WorkspaceSurface::Map);
+        assert_eq!(s.scripts.active_doc().unwrap().source, text);
+        wide.click(&mut s, "Full view");
+        assert_eq!(s.scripts.surface, WorkspaceSurface::Script);
+        assert!(!s.files.split_script_beside_map);
+        assert!(s.is_project_path_dirty(GUIDE));
+    }
+
+    #[test]
+    fn closed_tabs_do_not_strand_the_one_remaining_editor() {
+        let mut s = StudioState::new_with_sample();
+        s.open_project_file_beside_map(GUIDE);
+        s.request_close_tab(0);
+        assert_eq!(s.files.open_tabs.len(), 1);
+        let mut narrow = window(1024.);
+        narrow.wait(&mut s, 3);
+        narrow.click(&mut s, "Return to Map workspace");
+        assert_eq!(s.scripts.surface, WorkspaceSurface::Map);
+        button(&narrow, "Close tab guide.pscript");
+        s.request_close_tab(0);
+        assert!(!placement(&mut s, false, 1600.).split);
+    }
+}

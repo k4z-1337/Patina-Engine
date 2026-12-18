@@ -93,7 +93,7 @@ fn divider(ui: &mut Ui, theme: StudioTheme) {
 pub(super) fn map_tools(
     ui: &mut Ui,
     s: &mut StudioState,
-    state: &mut StudioUiInteraction,
+    _state: &mut StudioUiInteraction,
     compact: bool,
 ) {
     for (tool, icon) in [
@@ -107,13 +107,30 @@ pub(super) fn map_tools(
         let name = if compact && !active { "" } else { tool.label() };
         let label = format!("{} tool ({})", tool.label(), tool.shortcut());
         if button(ui, s.theme, icon, name, &label, active).clicked() {
-            s.execute_command_action(CommandAction::SelectTool(tool));
-            s.simple_tab = match tool {
+            let tab = match tool {
                 StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill => SimpleTab::Tiles,
                 StudioTool::Move | StudioTool::Select => SimpleTab::Inspector,
             };
-            state.workspace.hide_inspector = false;
+            s.set_workspace(StudioPatch {
+                tool: Some(tool.into()),
+                context: Some(tab.into()),
+                properties: Some(true),
+                ..Default::default()
+            });
         }
+    }
+}
+
+fn reveal(s: &mut StudioState, controls: StudioPatch, dismiss_stats: bool) {
+    if dismiss_stats {
+        s.apply_workspace(&[
+            ViewportOp::Studio { controls },
+            ViewportOp::SetDiagnostics {
+                mode: DiagnosticsMode::Off,
+            },
+        ]);
+    } else {
+        s.set_workspace(controls);
     }
 }
 
@@ -121,7 +138,7 @@ pub(super) fn strip(
     root: &mut Ui,
     s: &mut StudioState,
     state: &mut StudioUiInteraction,
-    map: Option<&Surface>,
+    surface: &Surface,
     narrow: bool,
 ) {
     let p = palette_for(s.theme);
@@ -139,12 +156,12 @@ pub(super) fn strip(
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
                 if s.pie.is_none() {
-                    let script = s.scripts.surface == WorkspaceSurface::Script;
+                    let script = !surface.project_panel;
                     let project_visible = !script
                         && !s.focus_map_view
-                        && !state.workspace.hide_navigation
+                        && !s.workspace.hide_navigation
                         && (!narrow
-                            || (!state.workspace.compact_inspector
+                            || (!s.workspace.compact_inspector
                                 && mode(s) != DiagnosticsMode::Panel));
                     if button(
                         ui,
@@ -162,21 +179,17 @@ pub(super) fn strip(
                     {
                         if script {
                             s.execute_command_action(CommandAction::ToggleProjectFiles);
-                        } else if narrow
-                            && (state.workspace.compact_inspector
-                                || mode(s) == DiagnosticsMode::Panel)
-                        {
-                            state.workspace.compact_inspector = false;
-                            state.workspace.hide_navigation = false;
-                            if mode(s) == DiagnosticsMode::Panel {
-                                set_mode(s, DiagnosticsMode::Off);
-                            }
                         } else {
-                            state.workspace.hide_navigation = project_visible;
+                            let controls = StudioPatch {
+                                focus: Some(false),
+                                project: Some(!project_visible),
+                                compact_properties: narrow.then_some(false),
+                                ..Default::default()
+                            };
+                            reveal(s, controls, narrow && mode(s) == DiagnosticsMode::Panel);
                         }
-                        s.focus_map_view = false;
                     }
-                    if width >= 800. || map.is_none() {
+                    if width >= 800. || surface.tools.is_none() {
                         divider(ui, theme);
                         if button(ui, theme, Glyph::Save, "", "Save all (Ctrl+Alt+S)", false)
                             .clicked()
@@ -205,8 +218,8 @@ pub(super) fn strip(
                         }
                         divider(ui, theme);
                     }
-                    if let Some(map) = map {
-                        (map.tools)(ui, s, state, width < 1070.);
+                    if let Some(tools) = surface.tools {
+                        tools(ui, s, state, width < 1070.);
                     }
                 } else {
                     ui.add_space(6.);
@@ -245,10 +258,10 @@ pub(super) fn strip(
                     }
                     let inspector_visible = !s.focus_map_view
                         && current != DiagnosticsMode::Panel
-                        && !state.workspace.hide_inspector
-                        && (!narrow || state.workspace.compact_inspector);
+                        && !s.workspace.hide_inspector
+                        && (!narrow || s.workspace.compact_inspector);
                     if s.pie.is_none()
-                        && map.is_some()
+                        && surface.context.is_some()
                         && button(
                             ui,
                             theme,
@@ -259,16 +272,13 @@ pub(super) fn strip(
                         )
                         .clicked()
                     {
-                        if current == DiagnosticsMode::Panel {
-                            set_mode(s, DiagnosticsMode::Off);
-                        }
-                        if narrow {
-                            state.workspace.compact_inspector = !inspector_visible;
-                            state.workspace.hide_inspector = false;
-                        } else {
-                            state.workspace.hide_inspector = inspector_visible;
-                        }
-                        s.focus_map_view = false;
+                        let controls = StudioPatch {
+                            focus: Some(false),
+                            properties: Some(narrow || !inspector_visible),
+                            compact_properties: narrow.then_some(!inspector_visible),
+                            ..Default::default()
+                        };
+                        reveal(s, controls, current == DiagnosticsMode::Panel);
                     }
                     divider(ui, theme);
                     let playing = s.pie.is_some();
@@ -279,7 +289,7 @@ pub(super) fn strip(
                     };
                     if button(ui, theme, glyph, label, help, playing).clicked() {
                         if playing {
-                            s.stop_play();
+                            s.execute_command_action(CommandAction::TogglePlayStop);
                         } else {
                             start_play_saving_focus(ui.ctx(), s, state);
                         }

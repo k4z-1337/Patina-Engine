@@ -1,0 +1,171 @@
+//! The same transient desktop settings are applied by a local gesture and a
+//! shared viewport command. A popup can show connection instructions. Nothing
+//! here grants access to a project or adds an agent to a session.
+use super::{BottomTab, SimpleTab, StudioState, StudioTheme, StudioTool, UiMode};
+use engine_scene::viewport::{ViewError, ViewportOp, studio::*};
+
+#[derive(Default)]
+pub(crate) struct Workspace {
+    pub hide_navigation: bool,
+    pub hide_inspector: bool,
+    pub compact_inspector: bool,
+    pub hierarchy: bool,
+    pub mcp: bool,
+    pub window: Window,
+    pub pending_window: Option<Window>,
+}
+
+macro_rules! mapping {
+    ($ui:ident, $wire:ident, $($a:ident => $b:ident),+ $(,)?) => {
+        impl From<$ui> for $wire {
+            fn from(value: $ui) -> Self {
+                match value { $($ui::$a => Self::$b,)+ }
+            }
+        }
+        impl From<$wire> for $ui {
+            fn from(value: $wire) -> Self {
+                match value { $($wire::$b => Self::$a,)+ }
+            }
+        }
+    }
+}
+
+mapping!(StudioTheme,Theme,PatinaDark=>Dark,PatinaLight=>Light);
+mapping!(StudioTool,Tool,Select=>Select,Move=>Move,Brush=>Brush,Eraser=>Eraser,Fill=>Fill);
+mapping!(SimpleTab,Context,Tiles=>Tiles,Place=>Place,Inspector=>Inspector);
+
+impl From<BottomTab> for Drawer {
+    fn from(value: BottomTab) -> Self {
+        match value {
+            BottomTab::TilePalette => Self::TilePalette,
+            BottomTab::Comments => Self::Comments,
+            BottomTab::Console => Self::Console,
+            BottomTab::UndoHistory => Self::History,
+            BottomTab::Problems => Self::Problems,
+        }
+    }
+}
+
+const ZOOM: [Zoom; super::ZOOM_SCALES.len()] = [
+    Zoom::Overview,
+    Zoom::Full,
+    Zoom::Double,
+    Zoom::Triple,
+    Zoom::Quad,
+];
+
+pub(super) fn zoom_at(index: usize) -> Zoom {
+    ZOOM[index.min(ZOOM.len() - 1)]
+}
+
+impl StudioState {
+    pub(crate) fn controls(&self) -> StudioControls {
+        let w = &self.workspace;
+        let camera = self.camera();
+        StudioControls {
+            theme: self.theme.into(),
+            tool: self.active_tool.into(),
+            context: self.simple_tab.into(),
+            drawer: if self.ui_mode == UiMode::Advanced {
+                self.bottom_tab.into()
+            } else {
+                Drawer::Closed
+            },
+            project: !w.hide_navigation,
+            properties: !w.hide_inspector,
+            compact_properties: w.compact_inspector,
+            hierarchy: w.hierarchy,
+            focus: self.focus_map_view,
+            mcp: w.mcp,
+            command_palette: self.command_palette_open,
+            window: w.pending_window.unwrap_or(w.window),
+            grid: camera.show_grid,
+            snap: self.snap_to_grid,
+            collision: camera.show_collision,
+            bounds: camera.show_bounds,
+            camera_frame: camera.show_camera_frame,
+            zoom: zoom_at(camera.zoom_index),
+            playing: self.pie.is_some(),
+        }
+    }
+
+    pub(crate) fn set_workspace(&mut self, controls: StudioPatch) {
+        self.apply_workspace(&[ViewportOp::Studio { controls }]);
+    }
+
+    pub(crate) fn apply_workspace(&mut self, ops: &[ViewportOp]) {
+        if let Err(e) = self.apply_viewport(ops, self.view_revision(), false) {
+            self.last_error_banner = Some(e.to_string());
+        }
+    }
+
+    pub(super) fn apply_play_target(&mut self, playing: bool) -> Result<(), ViewError> {
+        if playing {
+            self.start_play().map_err(|error| ViewError {
+                code: "studio_play_failed",
+                path: "ops[0].controls.playing",
+                expected: "a playable current scene".into(),
+                got: error.to_string(),
+                hint: "Resolve the scene or script diagnostics and preview again.",
+            })?;
+        } else {
+            self.stop_play();
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_controls(&mut self, old: StudioControls, next: StudioControls) {
+        if old == next || old.playing != next.playing {
+            return;
+        }
+        self.theme = next.theme.into();
+        self.active_tool = next.tool.into();
+        self.simple_tab = next.context.into();
+        if old.drawer != next.drawer {
+            self.ui_mode = if next.drawer == Drawer::Closed {
+                UiMode::Simple
+            } else {
+                UiMode::Advanced
+            };
+            self.bottom_tab = match next.drawer {
+                Drawer::Closed => self.bottom_tab,
+                Drawer::TilePalette => BottomTab::TilePalette,
+                Drawer::Comments => BottomTab::Comments,
+                Drawer::Console => BottomTab::Console,
+                Drawer::History => BottomTab::UndoHistory,
+                Drawer::Problems => BottomTab::Problems,
+            };
+        }
+        self.workspace.hide_navigation = !next.project;
+        self.workspace.hide_inspector = !next.properties;
+        self.workspace.compact_inspector = next.compact_properties;
+        self.workspace.hierarchy = next.hierarchy;
+        self.workspace.mcp = next.mcp;
+        if old.window != next.window {
+            self.workspace.pending_window = Some(next.window);
+        }
+        if old.command_palette != next.command_palette {
+            self.command_palette_open = next.command_palette;
+            self.command_palette_just_opened = next.command_palette;
+            self.command_palette_query.clear();
+            self.command_palette_selected = 0;
+        }
+        self.focus_map_view = next.focus;
+        self.snap_to_grid = next.snap;
+        let camera = &mut self.view.camera;
+        camera.show_grid = next.grid;
+        camera.show_bounds = next.bounds;
+        camera.show_camera_frame = next.camera_frame;
+        camera.show_collision = next.collision;
+        if old.zoom != next.zoom {
+            camera.zoom_index = match next.zoom {
+                Zoom::Overview => 0,
+                Zoom::Full => 1,
+                Zoom::Double => 2,
+                Zoom::Triple => 3,
+                Zoom::Quad => 4,
+            };
+            self.pending_fit_to_map = false;
+        }
+    }
+}

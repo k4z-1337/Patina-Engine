@@ -606,6 +606,16 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     minimized: info.minimized,
                     focused: raw_input.focused,
                 };
+                if self.studio.workspace.pending_window.is_none() {
+                    use engine_scene::viewport::studio::Window as WindowMode;
+                    self.studio.workspace.window = if info.minimized == Some(true) {
+                        WindowMode::Minimized
+                    } else if info.maximized == Some(true) {
+                        WindowMode::Maximized
+                    } else {
+                        WindowMode::Normal
+                    };
+                }
                 if self.keyboard_baseline.is_some() {
                     inject_keyboard_acceptance_frame(
                         self.keyboard_input_step,
@@ -1017,9 +1027,37 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
         if self.studio.shared_session_has_more() {
             let _ = self.proxy.send_event(StudioEvent::SharedSession);
         }
-        let Some(gpu) = &self.gpu else {
+        let Some(gpu) = &mut self.gpu else {
             return;
         };
+        // A minimized window may receive no redraws. Consume the same pending
+        // request from either a title button or a hosted command before sleep.
+        if let Some(mode) = self.studio.workspace.pending_window.take() {
+            use engine_scene::viewport::studio::Window as WindowMode;
+            let minimized = mode == WindowMode::Minimized;
+            let maximized = mode == WindowMode::Maximized;
+            let window = &gpu.window;
+            window.set_minimized(minimized);
+            if !minimized {
+                window.set_maximized(maximized);
+            }
+            let info = gpu
+                .egui_state
+                .egui_input_mut()
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default();
+            info.minimized = Some(minimized);
+            if !minimized {
+                info.maximized = Some(maximized);
+            }
+            self.studio.workspace.window = mode;
+            if minimized {
+                gpu.measurements.suspend();
+            } else {
+                window.request_redraw();
+            }
+        }
         // Warm-up frames and Play mode draw continuously. Otherwise Studio sleeps until an
         // input event or the repaint egui asked for, instead of spinning a CPU core.
         let continuous = self.rendered_frames < 22 || self.studio.pie.is_some();

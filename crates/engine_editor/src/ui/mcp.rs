@@ -11,6 +11,7 @@ use egui::{
     vec2,
 };
 use engine_mcp::embed::HostActivity;
+use engine_scene::viewport::studio::StudioPatch;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -20,14 +21,10 @@ fn menu_id() -> Id {
     Id::unique("patina-mcp-menu")
 }
 
-pub(super) fn is_open(ctx: &egui::Context) -> bool {
-    Popup::is_id_open(ctx, menu_id())
-}
-
 pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) {
     let running = studio.sharing.is_some();
     let p = palette_for(studio.theme);
-    let open = is_open(ui.ctx());
+    let open = studio.workspace.mcp;
     let (rect, _) = ui.allocate_exact_size(vec2(124., 28.), Sense::hover());
     let button = ui.interact(rect, menu_id().with("toggle"), Sense::click());
     let text = if running { "MCP running" } else { "MCP off" };
@@ -86,7 +83,15 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
             (area.height() - 126.).clamp(120., 610.),
         )
     });
-    Popup::from_toggle_button_response(&button)
+    if button.clicked() {
+        studio.set_workspace(StudioPatch {
+            mcp: Some(!open),
+            ..Default::default()
+        });
+    }
+    let mut visible = studio.workspace.mcp;
+    Popup::from_response(&button)
+        .open_bool(&mut visible)
         .id(menu_id())
         .kind(PopupKind::Menu)
         .accessible_name("MCP sharing")
@@ -107,6 +112,12 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
                 .max_height(height)
                 .show(ui, |ui| menu(ui, studio, state));
         });
+    if visible != studio.workspace.mcp {
+        studio.set_workspace(StudioPatch {
+            mcp: Some(visible),
+            ..Default::default()
+        });
+    }
     if open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         button.request_focus();
     }

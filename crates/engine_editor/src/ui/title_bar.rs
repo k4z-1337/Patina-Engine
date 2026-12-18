@@ -2,6 +2,7 @@
 //! The three window buttons stay outside the draggable region, even at high display scale.
 use super::*;
 use egui::{Align2, CursorIcon, FontId, UiBuilder, ViewportCommand, viewport::ResizeDirection};
+use engine_scene::viewport::studio::{StudioPatch, Window};
 
 const HEIGHT: f32 = 40.0;
 const BUTTON: f32 = 44.0;
@@ -94,18 +95,28 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
                     .galley(pos, galley, p.text_secondary);
             }
             if drag.double_clicked() {
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                studio.set_workspace(StudioPatch {
+                    window: Some(if maximized {
+                        Window::Normal
+                    } else {
+                        Window::Maximized
+                    }),
+                    ..Default::default()
+                });
             } else if drag.drag_started_by(egui::PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
             drag.on_hover_text(title);
+            let theme = studio.theme;
             let control = |x: f32, kind| {
                 let rect = Rect::from_min_size(Pos2::new(x, bounds.top()), vec2(BUTTON, HEIGHT));
-                window_button(ui, rect, kind, studio.theme)
+                window_button(ui, rect, kind, theme)
             };
             if control(controls_x, Action::Minimize) {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+                studio.set_workspace(StudioPatch {
+                    window: Some(Window::Minimized),
+                    ..Default::default()
+                });
             }
             if control(
                 controls_x + BUTTON,
@@ -115,8 +126,14 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
                     Action::Maximize
                 },
             ) {
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                studio.set_workspace(StudioPatch {
+                    window: Some(if maximized {
+                        Window::Normal
+                    } else {
+                        Window::Maximized
+                    }),
+                    ..Default::default()
+                });
             }
             if control(controls_x + 2.0 * BUTTON, Action::Close) {
                 studio.request_close_window();

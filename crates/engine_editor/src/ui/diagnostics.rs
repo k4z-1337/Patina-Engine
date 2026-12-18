@@ -181,6 +181,16 @@ pub(crate) fn export_log(
     write_log(snapshot, project_root, &log_directory())
 }
 
+/// Exercise the same log writer without changing global user-directory settings.
+#[cfg(test)]
+pub(crate) fn export_test_log(
+    snapshot: &Snapshot,
+    project_root: &Path,
+    directory: &tempfile::TempDir,
+) -> LogReceipt {
+    write_log(snapshot, Some(project_root), directory.path()).unwrap()
+}
+
 fn write_log(
     snapshot: &Snapshot,
     project_root: Option<&Path>,
