@@ -348,6 +348,8 @@ pub(crate) type Wake = Arc<dyn Fn() + Send + Sync>;
 /// their events in arrival order ([`Self::recv`], [`Self::try_recv`]) and answers each
 /// ([`Self::handle`]) against the session it owns, then [`Self::close`]s.
 pub(crate) struct Hub {
+    started: Instant,
+    calls_served: u64,
     endpoint: Arc<Endpoint>,
     events: mpsc::Receiver<Event>,
     to_host: ToHost,
@@ -436,6 +438,21 @@ impl Stopper {
 }
 
 impl Hub {
+    pub(crate) fn activity(&self) -> crate::embed::HostActivity {
+        // Connection IDs are assigned in accept order. Walk the same clients
+        // as session_info, including the host's renames for duplicate actors.
+        let agents = self
+            .clients
+            .iter()
+            .filter_map(|(&id, client)| Some(display_actor(id, client.server.client()?)))
+            .collect();
+        crate::embed::HostActivity {
+            agents,
+            calls_served: self.calls_served,
+            uptime_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
     /// The actor must still own this connection. A client can reuse a name
     /// after a disconnect, even during the pump that produced the change.
     pub(crate) fn gesture_recipient(
@@ -457,6 +474,7 @@ impl Hub {
     /// Serves `endpoint`: each client is checked against `admission`, and `wake` is called
     /// when events arrive for the owner.
     pub(crate) fn start(endpoint: Endpoint, admission: Admission, wake: Wake) -> Self {
+        let started = Instant::now();
         let endpoint = Arc::new(endpoint);
         let (tx, events) = mpsc::sync_channel(EVENT_QUEUE);
         let to_host = ToHost {
@@ -494,6 +512,8 @@ impl Hub {
             })
         };
         Self {
+            started,
+            calls_served: 0,
             endpoint,
             events,
             to_host,
@@ -677,6 +697,9 @@ impl Hub {
                     unique_name(clients, id);
                 }
                 if let Some(response) = response {
+                    if answered_call(&frame, &response) {
+                        self.calls_served = self.calls_served.saturating_add(1);
+                    }
                     answer(clients, host, id, response);
                 } else if let Some(client) = clients.get(&id) {
                     // A notification: nothing will be written for it.
@@ -722,6 +745,42 @@ impl Hub {
         Connections::close(&self.connections);
         self.clients.clear();
     }
+}
+
+/// Use the bounded session actor, never the initialization payload. Paths,
+/// control characters and key/value strings have no place in the status bar.
+fn display_actor(id: u64, name: &str) -> String {
+    // Reserve brackets for aliases, so a name can never mimic one.
+    const MAX_LABEL_BYTES: u64 = 48;
+    if u64::try_from(name.len()).is_ok_and(|n| n <= MAX_LABEL_BYTES)
+        && !name.is_empty()
+        && name.trim() == name
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._#-()".contains(c))
+    {
+        let lower = name.to_ascii_lowercase();
+        if !["bearer ", "sk-", "ghp_", "github_pat_"]
+            .into_iter()
+            .any(|s| lower.starts_with(s))
+        {
+            return engine_scene::actor::stdio(name);
+        }
+    }
+    format!("stdio:[agent {id}]")
+}
+
+fn answered_call(frame: &[u8], response: &Value) -> bool {
+    // protocol::tool_result always includes isError for both outcomes. Only
+    // protocol-level refusals (e.g. an unknown tool) need a second parse.
+    response["result"]["isError"].is_boolean()
+        || (response.get("error").is_some()
+            && serde_json::from_slice::<Value>(frame).is_ok_and(|request| {
+                let id = &request["id"];
+                request["jsonrpc"] == "2.0"
+                    && request["method"] == "tools/call"
+                    && (id.is_string() || id.is_i64() || id.is_u64())
+            }))
 }
 
 impl Drop for Hub {
@@ -1277,6 +1336,108 @@ mod tests {
         )
         .unwrap();
         stream
+    }
+
+    #[test]
+    fn activity_uses_live_actors_and_counts_only_answered_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, root) = (dir.path().join("s"), dir.path().canonicalize().unwrap());
+        let mut host = lease_host(&root);
+        let (mut hub, _) = hub(&sessions, &root);
+        let mut first = initialize_on_stream(&sessions, &root);
+        hub.handle(next_event(&hub), &mut host);
+        assert!(hub.activity().agents.is_empty(), "unnamed connection");
+        for _ in 0..2 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let _second = initialize_on_stream(&sessions, &root);
+        for _ in 0..3 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let (mut private, _) = engine_session::attach_in(&sessions, &root, &Request::default())
+            .unwrap()
+            .unwrap();
+        write_line(
+            &mut private,
+            &json!({
+                "jsonrpc":"2.0","id":0,"method":"initialize","params":{
+                    "protocolVersion":"2025-11-25","capabilities":{},
+                    "clientInfo":{"name":"/private/agent","version":"private metadata"}
+                }
+            }),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            hub.handle(next_event(&hub), &mut host);
+        }
+        let initial = hub.activity();
+        assert_eq!(
+            initial.agents,
+            ["stdio:alice", "stdio:alice#2", "stdio:[agent 3]"]
+        );
+        assert_eq!(initial.calls_served, 0);
+
+        for (request, expected) in [
+            (json!({"jsonrpc":"2.0","id":1,"method":"ping"}), 0),
+            (
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"cursor":false}}),
+                0,
+            ),
+            (
+                json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"session_info"}}),
+                0,
+            ),
+            (json!({"jsonrpc":"2.0","id":null,"method":"tools/call"}), 0),
+            (
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_info"}}),
+                1,
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"game_frame"}}),
+                2,
+            ),
+            (
+                json!({"jsonrpc":"2.0","id":"a","method":"tools/call","params":{"name":"unknown"}}),
+                3,
+            ),
+        ] {
+            write_line(&mut first, &request).unwrap();
+            hub.handle(next_event(&hub), &mut host);
+            assert_eq!(hub.activity().calls_served, expected, "{request}");
+        }
+        first.write_all(END_OF_INPUT).unwrap();
+        hub.handle(next_event(&hub), &mut host);
+        let after = hub.activity();
+        assert_eq!(after.agents, ["stdio:alice#2", "stdio:[agent 3]"]);
+        assert_eq!(after.calls_served, 3);
+        assert!(after.uptime_ms >= initial.uptime_ms);
+        let replies: Vec<Value> = BufReader::new(first)
+            .lines()
+            .take(7)
+            .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+            .collect();
+        assert_eq!(replies[4]["result"]["isError"], false);
+        assert_eq!(replies[5]["result"]["isError"], true);
+        assert_eq!(replies[6]["error"]["code"], -32602);
+        hub.close();
+    }
+
+    #[test]
+    fn activity_labels_are_bounded_and_aliases_are_reserved() {
+        assert_eq!(display_actor(9, "Agent A #2"), "stdio:Agent A #2");
+        for name in [
+            "",
+            "bad\nname",
+            "/home/path",
+            r"C:\path",
+            "token=private",
+            "Bearer private",
+            "sk-example",
+            "[agent 1]",
+            &"é".repeat(25),
+        ] {
+            assert_eq!(display_actor(9, name), "stdio:[agent 9]");
+        }
     }
 
     fn acquire_on_stream(sessions: &Path, root: &Path) -> Stream {

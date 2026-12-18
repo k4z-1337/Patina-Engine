@@ -131,9 +131,17 @@ fn pick_is_a_bounded_read_and_never_hides_an_edit() {
     assert_eq!(c.call("viewport", json!({}), true), view);
 }
 
+fn diagnostics(mode: &str) -> Value {
+    json!({"op":"viewport.set_diagnostics","mode":mode})
+}
+
 fn request(status: &Value, op: Value, dry_run: bool) -> Value {
+    view_batch(status, json!([op]), dry_run)
+}
+
+fn view_batch(status: &Value, ops: Value, dry_run: bool) -> Value {
     json!({"expected_revision":status["revision"],"expected_view_revision":status["view_revision"],
-        "ops":[op],"dry_run":dry_run})
+        "ops":ops,"dry_run":dry_run})
 }
 
 #[test]
@@ -153,6 +161,8 @@ fn viewport_discovery_and_reader_preview() {
         assert_eq!(schema["maxItems"], 16);
         for query in [
             "viewport.set_projection",
+            "viewport.set_diagnostics",
+            "diagnostics_mode",
             "isometric_2_to_1",
             "viewport.undo",
             "viewport.redo",
@@ -170,6 +180,7 @@ fn viewport_discovery_and_reader_preview() {
         }
         let view = c.call("viewport", json!({}), true);
         assert_eq!(view["ops_schema"], *schema);
+        assert_eq!(view["diagnostics_mode"], "off");
         assert_eq!(view["projection"], "orthogonal");
         assert_eq!(view["view_revision"], "0");
         assert_eq!(view["scene"], "map.scene.json");
@@ -178,10 +189,22 @@ fn viewport_discovery_and_reader_preview() {
         let preview = c.call("viewport", request(&view, set(), true), true);
         assert_eq!(preview["projection"], "isometric_2_to_1");
         assert_eq!(preview["view_revision"], "0");
+        let mut proposed = view.clone();
+        proposed["diagnostics_mode"] = json!("summary");
+        proposed["can_undo"] = json!(true);
+        assert_eq!(
+            c.call(
+                "viewport",
+                request(&view, diagnostics("summary"), true),
+                true
+            ),
+            proposed
+        );
         assert_eq!(c.call("viewport", json!({}), true), view);
         if !write {
             for op in [
                 set(),
+                diagnostics("panel"),
                 json!({"op":"viewport.undo"}),
                 json!({"op":"viewport.redo"}),
             ] {
@@ -193,6 +216,231 @@ fn viewport_discovery_and_reader_preview() {
             assert_eq!(c.call("viewport", json!({}), true), view);
         }
     }
+}
+
+#[test]
+fn diagnostics_and_projection_share_atomic_preview_history_and_audit() {
+    let root = project();
+    let file = root.path().join("map.scene.json");
+    let bytes = fs::read(&file).unwrap();
+    let mut c = Client::with_capabilities(
+        command(root.path(), "map.scene.json", true),
+        "artist",
+        json!({}),
+    );
+    let hit = c.call(
+        "tool_search",
+        json!({"query":"viewport.set_diagnostics"}),
+        true,
+    );
+    let tool = hit["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|hit| hit["name"] == "viewport")
+        .unwrap();
+    let schema = &tool["inputSchema"]["properties"]["ops"];
+    let spec = schema["items"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|spec| spec["properties"]["op"]["const"] == "viewport.set_diagnostics")
+        .unwrap();
+    assert_eq!(spec["additionalProperties"], false);
+    assert_eq!(spec["required"], json!(["op", "mode"]));
+    assert_eq!(
+        spec["properties"]["mode"]["enum"],
+        json!(["off", "summary", "panel"])
+    );
+
+    let mut view = c.call("viewport", json!({}), true);
+    assert_eq!(view["ops_schema"], *schema);
+    let iso = "isometric_2_to_1";
+    let flat = json!({"op":"viewport.set_projection","projection":"orthogonal"});
+    let mixed = json!([
+        set(),
+        diagnostics("panel"),
+        flat,
+        set(),
+        diagnostics("summary")
+    ]);
+    let panel = json!([diagnostics("panel")]);
+    let undo = || json!([{"op":"viewport.undo"}]);
+    let redo = || json!([{"op":"viewport.redo"}]);
+    // The last set of each property wins. A second, diagnostics-only edit
+    // must undo without moving the camera or losing the mixed entry.
+    for (ops, projection, mode, revision, entry, change) in [
+        (mixed, iso, "summary", "1", "1", "edit"),
+        (panel, iso, "panel", "2", "2", "edit"),
+        (undo(), iso, "summary", "3", "2", "undo"),
+        (undo(), "orthogonal", "off", "4", "1", "undo"),
+        (redo(), iso, "summary", "5", "1", "redo"),
+        (redo(), iso, "panel", "6", "2", "redo"),
+    ] {
+        let preview = c.call("viewport", view_batch(&view, ops.clone(), true), true);
+        assert_eq!(preview["projection"], projection);
+        assert_eq!(preview["diagnostics_mode"], mode);
+        assert_eq!(preview["view_revision"], view["view_revision"]);
+        assert_eq!(preview["audit"], view["audit"]);
+        assert_eq!(c.call("viewport", json!({}), true), view);
+        view = c.call("viewport", view_batch(&view, ops, false), true);
+        for key in [
+            "projection",
+            "diagnostics_mode",
+            "can_undo",
+            "can_redo",
+            "center_world",
+        ] {
+            assert_eq!(view[key], preview[key], "{key}");
+        }
+        assert_eq!(view["view_revision"], revision);
+        assert_eq!(view["revision"], "0");
+        let audit = view["audit"].as_array().unwrap().last().unwrap();
+        assert_eq!(audit["actor"], "stdio:artist");
+        assert_eq!(audit["entry"], entry);
+        assert_eq!(audit["view_revision"], revision);
+        assert_eq!(audit["change"], change);
+        // Even on the redo branch a no-op must not consume history.
+        let same = json!([diagnostics("off"), diagnostics("panel"), diagnostics(mode)]);
+        assert_eq!(
+            c.call("viewport", view_batch(&view, same, false), true),
+            view
+        );
+    }
+    let history = c.call("history_list", json!({}), true);
+    assert_eq!(history["undo_count"], 0);
+    let actions = history["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 6);
+    assert!(
+        actions
+            .iter()
+            .all(|a| a["tool"] == "viewport" && a["tier"] == "write")
+    );
+    assert_eq!(c.call("session_info", json!({}), true)["dirty"], false);
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    drop(c);
+    let mut reopened = Client::new(root.path(), false);
+    let reset = reopened.call("viewport", json!({}), true);
+    assert_eq!(reset["diagnostics_mode"], "off");
+    assert_eq!(reset["projection"], "orthogonal");
+    assert_eq!(reset["view_revision"], "0");
+}
+
+#[test]
+fn malformed_and_stale_diagnostics_batches_preserve_the_redo_branch() {
+    let root = project();
+    let mut c = Client::new(root.path(), true);
+    let initial = c.call("viewport", json!({}), true);
+    let panel = c.call(
+        "viewport",
+        request(&initial, diagnostics("panel"), false),
+        true,
+    );
+    let view = c.call(
+        "viewport",
+        request(&panel, json!({"op":"viewport.undo"}), false),
+        true,
+    );
+    let history = c.call("history_list", json!({}), true);
+    for dry_run in [true, false] {
+        let stale = c.call(
+            "viewport",
+            request(&initial, diagnostics("summary"), dry_run),
+            false,
+        );
+        assert_eq!(stale["code"], "view_revision_conflict");
+        assert_eq!(stale["path"], "expected_view_revision");
+        assert_eq!(stale["expected"], "2");
+        assert_eq!(stale["got"], "0");
+        assert_eq!(stale["mutated"], false);
+        for bad in [
+            diagnostics("expanded"),
+            json!({"op":"viewport.set_diagnostics"}),
+            json!({"op":"viewport.set_diagnostics","mode":null}),
+            json!({"op":"viewport.set_diagnostics","mode":{"panel":null}}),
+            json!({"op":"viewport.set_diagnostics","mode":"panel","extra":true}),
+        ] {
+            let ops = json!([set(), diagnostics("summary"), bad]);
+            let error = c.call("viewport", view_batch(&view, ops, dry_run), false);
+            assert_eq!(error["code"], "invalid_arguments");
+            assert_eq!(error["mutated"], false);
+            for key in ["path", "expected", "got", "hint"] {
+                assert!(error[key].is_string(), "{error}");
+            }
+            if bad["mode"] == "expanded" {
+                for choice in ["off", "summary", "panel"] {
+                    assert!(error["got"].as_str().unwrap().contains(choice), "{error}");
+                }
+            }
+        }
+        let mixed = json!([diagnostics("summary"),set(),{"op":"viewport.redo"}]);
+        let error = c.call("viewport", view_batch(&view, mixed, dry_run), false);
+        assert_eq!(error["code"], "invalid_view_batch");
+        assert_eq!(error["path"], "ops");
+        assert_eq!(c.call("viewport", json!({}), true), view);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    }
+    let redo = c.call(
+        "viewport",
+        request(&view, json!({"op":"viewport.redo"}), false),
+        true,
+    );
+    assert_eq!(redo["diagnostics_mode"], "panel");
+    assert_eq!(redo["projection"], "orthogonal");
+}
+
+#[test]
+fn diagnostics_alone_follow_authored_projection_across_both_histories() {
+    let root = project();
+    let mut c = Client::new(root.path(), true);
+    let start = c.call("viewport", json!({}), true);
+    let view = c.call(
+        "viewport",
+        request(&start, diagnostics("summary"), false),
+        true,
+    );
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":"0","dry_run":false,
+        "label":"Project the map","edits":[{"op":"scene.property.set","field":"game_projection",
+        "value":"isometric_2_to_1"}]}),
+        true,
+    );
+    let pick = c.call("viewport", json!({"pick":[-16,0]}), true);
+    assert_eq!(pick["diagnostics_mode"], "summary");
+    assert_eq!(pick["pick"]["logical"], json!([-16., 16.]));
+    assert_eq!(pick["view_revision"], view["view_revision"]);
+    for dry_run in [true, false] {
+        let error = c.call(
+            "viewport",
+            request(&view, diagnostics("panel"), dry_run),
+            false,
+        );
+        assert_eq!(error["code"], "revision_conflict");
+        assert_eq!(error["path"], "expected_revision");
+        assert_eq!(error["mutated"], false);
+        assert_eq!(c.call("viewport", json!({"pick":[-16,0]}), true), pick);
+        let result = c.call(
+            "viewport",
+            request(&pick, json!({"op":"viewport.undo"}), dry_run),
+            true,
+        );
+        assert_eq!(result["diagnostics_mode"], "off");
+        assert_eq!(result["projection"], "isometric_2_to_1");
+        assert_eq!(result["revision"], "1");
+    }
+    c.call("undo", revision(1), true);
+    let flat = c.call("viewport", json!({}), true);
+    assert_eq!(flat["projection"], "orthogonal");
+    assert_eq!(flat["view_revision"], "2");
+    let redo = c.call(
+        "viewport",
+        request(&flat, json!({"op":"viewport.redo"}), false),
+        true,
+    );
+    assert_eq!(redo["diagnostics_mode"], "summary");
+    assert_eq!(redo["projection"], "orthogonal");
+    assert_eq!(redo["revision"], "2");
 }
 
 #[test]

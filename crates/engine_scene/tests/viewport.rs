@@ -1,15 +1,19 @@
-//! A map has one transient projection history. The host supplies its current
+//! A map has one transient viewport history. The host supplies its current
 //! logical center on every call, including when a pan intervenes.
 use engine_scene::{
     ComponentRegistry, PaintTileCommand, PrefabRegistry, SceneDocument, UndoStack,
     viewport::{
+        DiagnosticsMode::{Off, Panel, Summary},
         GridProjection::{Isometric2to1, Orthogonal},
         ViewError, ViewRequest, ViewStatus, Viewport,
-        ViewportOp::{self, Redo, SetProjection, Undo},
+        ViewportOp::{self, Redo, SetDiagnostics, SetProjection, Undo},
     },
 };
 use glam::{IVec2, Vec2};
 
+const OFF: ViewportOp = SetDiagnostics { mode: Off };
+const SUMMARY: ViewportOp = SetDiagnostics { mode: Summary };
+const PANEL: ViewportOp = SetDiagnostics { mode: Panel };
 const ISO: ViewportOp = SetProjection {
     projection: Isometric2to1,
 };
@@ -54,6 +58,118 @@ fn a_pristine_view_follows_the_map_but_explicit_projection_has_its_own_undo() {
     let restored = run(&mut view, &[Undo {}], c, 1, "studio", false).unwrap();
     assert_eq!(restored.projection, Isometric2to1);
     assert_eq!(restored.revision, 2);
+}
+
+#[test]
+fn diagnostics_undo_and_redo_follow_later_authored_projection_changes() {
+    let mut view = Viewport::default();
+    let c = Vec2::new(96., -32.);
+    assert_eq!(view.status(c).unwrap().diagnostics_mode, Off);
+    // A projection that returns to its starting value also leaves following intact.
+    let batch = [SUMMARY, ISO, PANEL, FLAT];
+    let changed = run(&mut view, &batch, c, 0, "agent", false).unwrap();
+    assert_eq!(changed.diagnostics_mode, Panel);
+    assert_eq!(changed.projection, Orthogonal);
+    assert!(view.follows_game_projection());
+    view.follow_game_projection(Isometric2to1);
+    let preview = run(&mut view, &[Undo {}], c, 1, "studio", true).unwrap();
+    assert_eq!(preview.diagnostics_mode, Off);
+    assert_eq!(preview.projection, Isometric2to1);
+    assert_eq!(preview.center_world, Vec2::new(64., 16.));
+    assert_eq!(view.status(c).unwrap().diagnostics_mode, Panel);
+    let undone = run(&mut view, &[Undo {}], c, 1, "studio", false).unwrap();
+    assert_eq!(
+        undone,
+        ViewStatus {
+            revision: 2,
+            ..preview
+        }
+    );
+    assert_eq!(
+        run(&mut view, &[PANEL, OFF], c, 2, "agent", false).unwrap(),
+        undone
+    );
+    view.follow_game_projection(Orthogonal);
+    let redone = run(&mut view, &[Redo {}], c, 2, "agent", false).unwrap();
+    assert_eq!(
+        redone,
+        ViewStatus {
+            revision: 3,
+            ..changed
+        }
+    );
+    assert!(view.follows_game_projection());
+    assert_eq!(
+        view.audit().map(|change| change.entry).collect::<Vec<_>>(),
+        [1, 1, 1]
+    );
+}
+
+#[test]
+fn mixed_sets_preview_commit_and_reverse_each_field_as_one_edit() {
+    let mut view = Viewport::default();
+    let c = Vec2::new(23., -7.);
+    let original = view.status(c).unwrap();
+    let batch = [PANEL, ISO, SUMMARY, FLAT, ISO];
+    let preview = run(&mut view, &batch, c, 0, "studio", true).unwrap();
+    assert_eq!(preview.diagnostics_mode, Summary);
+    assert_eq!(preview.projection, Isometric2to1);
+    assert!(preview.can_undo && !preview.can_redo);
+    assert_eq!(view.status(c).unwrap(), original);
+    assert!(view.follows_game_projection());
+    let changed = run(&mut view, &batch, c, 0, "studio", false).unwrap();
+    assert_eq!(
+        changed,
+        ViewStatus {
+            revision: 1,
+            ..preview
+        }
+    );
+    assert!(!view.follows_game_projection());
+    assert_eq!(
+        run(&mut view, &batch, c, 1, "agent", false).unwrap(),
+        changed
+    );
+    assert_eq!(view.audit().len(), 1);
+    // A second actor changes only diagnostics. Both actors can preview and
+    // undo the next real entry after a pan, with no shadow history.
+    let panned = Vec2::new(112., -16.);
+    for (revision, actor, op, projection, mode, can_undo, can_redo) in [
+        (1, "agent", PANEL, Isometric2to1, Panel, true, false),
+        (2, "studio", Undo {}, Isometric2to1, Summary, true, true),
+        (3, "agent", Undo {}, Orthogonal, Off, false, true),
+        (4, "studio", Redo {}, Isometric2to1, Summary, true, true),
+        (5, "agent", Redo {}, Isometric2to1, Panel, true, false),
+    ] {
+        let before = view.status(panned).unwrap();
+        let preview = run(&mut view, &[op], panned, revision, actor, true).unwrap();
+        assert_eq!(
+            preview,
+            ViewStatus {
+                projection,
+                diagnostics_mode: mode,
+                center_world: projection.project(panned).unwrap(),
+                revision,
+                can_undo,
+                can_redo,
+            }
+        );
+        assert_eq!(view.status(panned).unwrap(), before);
+        let after = run(&mut view, &[op], panned, revision, actor, false).unwrap();
+        assert_eq!(
+            after,
+            ViewStatus {
+                revision: revision + 1,
+                ..preview
+            }
+        );
+        assert!(!view.follows_game_projection());
+    }
+    assert_eq!(
+        view.audit().map(|change| change.entry).collect::<Vec<_>>(),
+        [1, 2, 2, 1, 1, 2]
+    );
+    assert_eq!(view.audit().last().unwrap().actor.as_deref(), Some("agent"));
 }
 
 #[test]
@@ -166,6 +282,8 @@ fn rejection_leaves_view_and_redo_intact() {
                 "invalid_view_center",
             ),
             (&[ISO, Undo {}], c, 2, "agent", "invalid_view_batch"),
+            (&[PANEL, ISO, Redo {}], c, 2, "agent", "invalid_view_batch"),
+            (&[SUMMARY, FLAT], c, 1, "agent", "view_revision_conflict"),
             (&[], c, 2, "agent", "invalid_view_batch"),
             (&[Undo {}], c, 2, "agent", "view_history_empty"),
         ] {
@@ -201,6 +319,12 @@ fn commands_have_a_closed_explicit_spelling() {
             FLAT,
             r#"{"op":"viewport.set_projection","projection":"orthogonal"}"#,
         ),
+        (OFF, r#"{"op":"viewport.set_diagnostics","mode":"off"}"#),
+        (
+            SUMMARY,
+            r#"{"op":"viewport.set_diagnostics","mode":"summary"}"#,
+        ),
+        (PANEL, r#"{"op":"viewport.set_diagnostics","mode":"panel"}"#),
         (Undo {}, r#"{"op":"viewport.undo"}"#),
         (Redo {}, r#"{"op":"viewport.redo"}"#),
     ] {
@@ -215,6 +339,11 @@ fn commands_have_a_closed_explicit_spelling() {
         r#"{"op":"viewport.set_projection"}"#,
         r#"{"op":"viewport.set_projection","projection":{"orthogonal":null}}"#,
         r#"{"op":"viewport.set_projection","projection":"anything"}"#,
+        r#"{"op":"viewport.set_diagnostics"}"#,
+        r#"{"op":"viewport.set_diagnostics","mode":"full"}"#,
+        r#"{"op":"viewport.set_diagnostics","mode":{"off":null}}"#,
+        r#"{"op":"viewport.set_diagnostics","mode":null}"#,
+        r#"{"op":"viewport.set_diagnostics","mode":"panel","extra":true}"#,
         r#"{"op":"viewport.undo","extra":true}"#,
         r#"{"op":"viewport.set_projection","projection":"orthogonal","extra":true}"#,
     ] {
@@ -229,9 +358,13 @@ fn viewport_ops_schema_matches_the_typed_commands() {
     assert_eq!(schema["minItems"], 1);
     assert_eq!(schema["maxItems"], 16);
     let variants = schema["items"]["oneOf"].as_array().unwrap();
-    assert_eq!(variants.len(), 2);
-    let (set, history) = (&variants[0], &variants[1]);
-    for (variant, fields) in [(set, &["op", "projection"][..]), (history, &["op"])] {
+    assert_eq!(variants.len(), 3);
+    let (set, history, diagnostics) = (&variants[0], &variants[1], &variants[2]);
+    for (variant, fields) in [
+        (set, &["op", "projection"][..]),
+        (history, &["op"]),
+        (diagnostics, &["op", "mode"]),
+    ] {
         assert_eq!(variant["type"], "object");
         assert_eq!(variant["additionalProperties"], false);
         assert_eq!(
@@ -242,9 +375,13 @@ fn viewport_ops_schema_matches_the_typed_commands() {
     }
     let projections = set["properties"]["projection"]["enum"].as_array().unwrap();
     let history_ids = history["properties"]["op"]["enum"].as_array().unwrap();
+    let modes = diagnostics["properties"]["mode"]["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(modes.len(), 3);
     assert_eq!(projections.len(), 2);
     assert_eq!(history_ids.len(), 2);
-    for command in [FLAT, ISO, Undo {}, Redo {}] {
+    for command in [FLAT, ISO, OFF, SUMMARY, PANEL, Undo {}, Redo {}] {
         let wire = serde_json::to_value(command).unwrap();
         assert_eq!(command.tier(), engine_scene::tier::Tier::Write);
         assert_eq!(
@@ -255,6 +392,10 @@ fn viewport_ops_schema_matches_the_typed_commands() {
             SetProjection { .. } => {
                 assert_eq!(wire["op"], set["properties"]["op"]["const"]);
                 assert!(projections.contains(&wire["projection"]));
+            }
+            SetDiagnostics { .. } => {
+                assert_eq!(wire["op"], diagnostics["properties"]["op"]["const"]);
+                assert!(modes.contains(&wire["mode"]));
             }
             Undo {} | Redo {} => assert!(history_ids.contains(&wire["op"])),
         }
@@ -280,7 +421,11 @@ fn view_edits_never_dirty_the_map_or_consume_scene_history_numbers() {
     for i in 0..8 {
         run(
             &mut view,
-            if i % 2 == 0 { &[ISO] } else { &[FLAT] },
+            if i % 2 == 0 {
+                &[ISO, PANEL]
+            } else {
+                &[FLAT, OFF]
+            },
             Vec2::ZERO,
             i,
             "agent",

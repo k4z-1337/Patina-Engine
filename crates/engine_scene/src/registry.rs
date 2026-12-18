@@ -740,7 +740,7 @@ impl ComponentRegistry {
     /// Keep it separate from components that can be attached and saved.
     #[must_use]
     pub fn viewport_ops_schema() -> Value {
-        use crate::viewport::{GridProjection, MAX_OPS, ViewportOp};
+        use crate::viewport::{DiagnosticsMode, GridProjection, MAX_OPS, ViewportOp};
         let id = |op: ViewportOp| json!(op)["op"].take();
         json!({"type":"array", "minItems":1, "maxItems":MAX_OPS, "items":{"oneOf":[
             {"type":"object","additionalProperties":false,
@@ -750,7 +750,12 @@ impl ComponentRegistry {
              }, "required":["op","projection"]},
             {"type":"object","additionalProperties":false,
              "properties":{"op":{"enum":[id(ViewportOp::Undo {}), id(ViewportOp::Redo {})]}},
-             "required":["op"]}
+             "required":["op"]},
+            {"type":"object","additionalProperties":false,
+             "properties":{
+                "op":{"const":id(ViewportOp::SetDiagnostics { mode: DiagnosticsMode::Off })},
+                "mode":{"enum":[DiagnosticsMode::Off,DiagnosticsMode::Summary,DiagnosticsMode::Panel]}
+             }, "required":["op","mode"]}
         ]}})
     }
 

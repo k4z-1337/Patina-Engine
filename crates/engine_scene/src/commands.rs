@@ -1816,6 +1816,26 @@ impl<D> UndoStack<D> {
         self.redone.last().map(|e| e.id)
     }
 
+    /// Preview an undo or redo on a copy of the next command. The downcast
+    /// hook requires a mutable borrow, but the stored command never leaves
+    /// the history and neither the document nor its revision changes.
+    pub(crate) fn next_command_copy<C: EditorCommand<D> + Copy + 'static>(
+        &mut self,
+        undo: bool,
+    ) -> Option<C> {
+        let entries = if undo {
+            &mut self.done
+        } else {
+            &mut self.redone
+        };
+        entries
+            .last_mut()?
+            .command
+            .as_any_mut()
+            .downcast_ref::<C>()
+            .copied()
+    }
+
     /// The newest live entry `actor` made: what that actor's plain Undo means.
     pub fn newest_undo_by(&self, actor: &str) -> Option<u64> {
         self.done

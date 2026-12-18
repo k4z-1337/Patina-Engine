@@ -1,7 +1,9 @@
-//! One projection history and one unshaken logical center travel with each map.
+//! One viewport history and one unshaken logical center travel with each map.
 //! A snapshot is refreshed on a successful change. It never feeds the next projection.
 use super::{GridProjection, StudioState, ViewportCamera};
-use engine_scene::viewport::{ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp};
+use engine_scene::viewport::{
+    DiagnosticsMode, ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp,
+};
 use glam::Vec2;
 
 #[derive(Default)]
@@ -19,14 +21,14 @@ impl MapView {
         self.camera.center_world = Vec2::ZERO;
     }
 
-    /// A committed viewport change pins this tab's view. Until then it tracks
+    /// An explicit projection change pins this tab's view. Until then it tracks
     /// scene edits, including undo and edits from another writer.
     pub(super) fn follow(
         &mut self,
         projection: GridProjection,
         shake: Vec2,
     ) -> Result<(), ViewError> {
-        if self.history.revision() == 0 && self.camera.projection != projection {
+        if self.history.follows_game_projection() && self.camera.projection != projection {
             self.history.follow_game_projection(projection);
             self.focus(self.logical, shake)?;
         }
@@ -109,12 +111,12 @@ impl StudioState {
         }
     }
 
-    /// Revision of this map's transient projection history.
+    /// Revision of this map's transient viewport history.
     pub fn view_revision(&self) -> u64 {
         self.view.history.revision()
     }
 
-    /// Current projection and independent view undo/redo availability.
+    /// Current projection, diagnostics and independent view undo/redo availability.
     pub fn view_status(&self) -> Result<ViewStatus, ViewError> {
         self.view.history.status(self.view.logical)
     }
@@ -142,7 +144,7 @@ impl StudioState {
                     path: "gesture",
                     expected: "no live map gesture".into(),
                     got: "active gesture".into(),
-                    hint: "Finish or cancel the gesture before changing projection.",
+                    hint: "Finish or cancel the gesture before changing the view.",
                 });
             }
         }
@@ -157,6 +159,15 @@ impl StudioState {
             &self.registry,
             &self.prefabs,
             self.camera_shake(),
+        )
+    }
+
+    /// Select diagnostics through the active map's guarded view history.
+    pub fn set_diagnostics(&mut self, mode: DiagnosticsMode) -> Result<ViewStatus, ViewError> {
+        self.apply_viewport(
+            &[ViewportOp::SetDiagnostics { mode }],
+            self.view_revision(),
+            false,
         )
     }
 
@@ -242,6 +253,7 @@ impl StudioState {
     pub(crate) fn set_pixels_per_point(&mut self, scale: f32) {
         self.view.camera.pixels_per_point = scale;
     }
+    #[cfg(test)]
     pub(crate) fn camera_zoom_index_mut(&mut self) -> &mut usize {
         &mut self.view.camera.zoom_index
     }
@@ -254,4 +266,40 @@ impl StudioState {
     pub(crate) fn camera_show_collision_mut(&mut self) -> &mut bool {
         &mut self.view.camera.show_collision
     }
+}
+
+#[test]
+fn diagnostics_follow_scene_edits_and_undo_without_moving_the_camera() {
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Diagnostics", 32);
+    let center = Vec2::new(96., -32.);
+    studio.set_camera_center(center).unwrap();
+    let scene_revision = studio.undo.revision();
+    studio.set_diagnostics(DiagnosticsMode::Panel).unwrap();
+    assert_eq!(studio.undo.revision(), scene_revision);
+    assert_eq!(studio.camera().center_world, center);
+    studio
+        .set_scene_property(
+            "game_projection",
+            Some(serde_json::json!("isometric_2_to_1")),
+        )
+        .unwrap();
+    let diamond = GridProjection::Isometric2to1;
+    assert_eq!(studio.camera().center_world, diamond.to_view(center));
+    let authored = studio.undo.revision();
+    studio.set_projection(GridProjection::Orthogonal).unwrap();
+    for (revision, mode) in [(2, DiagnosticsMode::Panel), (3, DiagnosticsMode::Off)] {
+        let status = studio
+            .apply_viewport(&[ViewportOp::Undo {}], revision, false)
+            .unwrap();
+        assert_eq!(status.diagnostics_mode, mode);
+        assert_eq!(status.projection, diamond);
+        assert_eq!(studio.camera().center_world, diamond.to_view(center));
+        assert_eq!(studio.camera_center(), center);
+        assert_eq!(studio.undo.revision(), authored);
+    }
+    // The explicit projection change still pins the view across a scene undo.
+    studio.undo().unwrap();
+    assert_eq!(studio.game_projection(), GridProjection::Orthogonal);
+    assert_eq!(studio.camera().projection, diamond);
 }

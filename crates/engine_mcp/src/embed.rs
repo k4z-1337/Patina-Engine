@@ -75,6 +75,20 @@ pub struct HostGpu {
     pub adapter: String,
 }
 
+/// An owner-thread snapshot of a single sharing session, independent of map changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostActivity {
+    /// Currently connected, named actors in connection order, as of the last pump.
+    /// Labels are for display only. They do not authenticate the client.
+    pub agents: Vec<String>,
+    /// Completed JSON-RPC tools/call requests, including refusals. Completion
+    /// means the host produced an answer, even if transport delivery fails.
+    /// Excludes notifications, invalid envelopes and all other methods.
+    pub calls_served: u64,
+    /// Monotonic milliseconds since hosting started. Both counters saturate at u64::MAX.
+    pub uptime_ms: u64,
+}
+
 /// The game's 320 × 180 view, nearest-neighbour upscaled by Studio to 2×.
 pub const GAME_FRAME_SIZE: [u32; 2] = [640, 360];
 
@@ -350,6 +364,11 @@ pub struct EmbeddedHost {
 }
 
 impl EmbeddedHost {
+    /// Snapshot this host's activity without pumping requests or consulting the project.
+    pub fn activity(&self) -> HostActivity {
+        self.hub.activity()
+    }
+
     /// Share a different saved map through the same command as a bridge.
     pub fn open_map(
         &mut self,

@@ -1,30 +1,57 @@
-//! Transient projection of one map. Hosts keep one [`Viewport`] with the held
+//! Transient projection and diagnostics of one map. Hosts keep one [`Viewport`] with the held
 //! map (including while parked) and lend it to every client. The caller owns
-//! the logical camera center. History contains only projection changes, so a
-//! pan survives undo and a rounded screen coordinate never feeds back on a switch.
+//! the logical camera center. A pan survives undo and a rounded screen
+//! coordinate never feeds back on a projection switch.
 //! Neither the viewport nor its history is part of a saved scene.
 
 use crate::{
-    Change, ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack, tier::Tier,
+    Change, ChangeKind, ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack,
+    tier::Tier,
 };
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
 const HISTORY_LIMIT: usize = 4096;
-/// Maximum operations in a projection edit, also published by the registry.
+/// Maximum operations in a viewport edit, also published by the registry.
 pub const MAX_OPS: u32 = 16;
 const MAX_ACTOR_BYTES: usize = 256;
 
 pub use engine_core::{GridProjection, projection::ViewError};
 
-/// Explicit projection targets make retries unambiguous. Empty struct variants
+/// How much diagnostic information is visible for the active map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "String")]
+pub enum DiagnosticsMode {
+    #[default]
+    Off,
+    Summary,
+    Panel,
+}
+
+// Accept only the published strings. Derived unit variants also admit {"off":null}.
+impl TryFrom<String> for DiagnosticsMode {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "off" => Ok(Self::Off),
+            "summary" => Ok(Self::Summary),
+            "panel" => Ok(Self::Panel),
+            _ => Err("expected off, summary or panel"),
+        }
+    }
+}
+
+/// Explicit targets make retries unambiguous. Empty struct variants
 /// reject stray fields on history commands too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum ViewportOp {
     #[serde(rename = "viewport.set_projection")]
     SetProjection { projection: GridProjection },
+    #[serde(rename = "viewport.set_diagnostics")]
+    SetDiagnostics { mode: DiagnosticsMode },
     #[serde(rename = "viewport.undo")]
     Undo {},
     #[serde(rename = "viewport.redo")]
@@ -52,6 +79,7 @@ pub struct ViewRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewStatus {
     pub projection: GridProjection,
+    pub diagnostics_mode: DiagnosticsMode,
     /// Projected view-world pixels.
     pub center_world: Vec2,
     pub revision: u64,
@@ -69,33 +97,60 @@ fn history_error(error: SceneSdkError) -> ViewError {
     }
 }
 
-struct ProjectionEdit {
-    before: GridProjection,
-    after: GridProjection,
+#[derive(Clone, Copy, Default)]
+struct Settings {
+    projection: GridProjection,
+    diagnostics_mode: DiagnosticsMode,
+    projection_pinned: bool,
 }
 
-impl EditorCommand<GridProjection> for ProjectionEdit {
+/// Only swap fields changed by this batch. An authored projection can change
+/// while a diagnostics edit is on either side of the undo stack.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ViewEdit {
+    projection: Option<GridProjection>,
+    diagnostics_mode: Option<DiagnosticsMode>,
+}
+
+impl ViewEdit {
+    fn swap(&mut self, view: &mut Settings) {
+        if let Some(projection) = &mut self.projection {
+            std::mem::swap(&mut view.projection, projection);
+            // Once a projection was chosen, undo and redo keep their own view.
+            view.projection_pinned = true;
+        }
+        if let Some(mode) = &mut self.diagnostics_mode {
+            std::mem::swap(&mut view.diagnostics_mode, mode);
+        }
+    }
+}
+
+impl EditorCommand<Settings> for ViewEdit {
     fn label(&self) -> &str {
-        "Set viewport projection"
+        match (self.projection, self.diagnostics_mode) {
+            (Some(_), None) => "Set viewport projection",
+            (None, Some(_)) => "Set viewport diagnostics",
+            _ => "Set viewport projection and diagnostics",
+        }
     }
 
     fn apply(
         &mut self,
-        view: &mut GridProjection,
+        view: &mut Settings,
         _: &ComponentRegistry,
         _: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
-        *view = self.after;
+        self.swap(view);
         Ok(())
     }
 
     fn undo(
         &mut self,
-        view: &mut GridProjection,
+        view: &mut Settings,
         _: &ComponentRegistry,
         _: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
-        *view = self.before;
+        self.swap(view);
         Ok(())
     }
 
@@ -104,10 +159,10 @@ impl EditorCommand<GridProjection> for ProjectionEdit {
     }
 }
 
-/// One map's transient projection history. A new view starts on its authored projection.
+/// One map's transient history. A new view starts on its authored projection.
 pub struct Viewport {
-    projection: GridProjection,
-    history: UndoStack<GridProjection>,
+    settings: Settings,
+    history: UndoStack<Settings>,
 }
 
 impl Default for Viewport {
@@ -120,16 +175,24 @@ impl Viewport {
     #[must_use]
     pub fn new(projection: GridProjection) -> Self {
         Self {
-            projection,
+            settings: Settings {
+                projection,
+                ..Settings::default()
+            },
             history: UndoStack::local(),
         }
     }
 
-    /// Follow scene changes including undo until a user takes control of this view.
-    /// A transient change keeps its own revision and undo history across map edits.
+    /// Only a committed change of projection breaks the link with the map.
+    #[must_use]
+    pub fn follows_game_projection(&self) -> bool {
+        !self.settings.projection_pinned
+    }
+
+    /// Follow authored scene changes, including undo, independently of diagnostics.
     pub fn follow_game_projection(&mut self, projection: GridProjection) {
-        if self.revision() == 0 {
-            self.projection = projection;
+        if self.follows_game_projection() {
+            self.settings.projection = projection;
         }
     }
 
@@ -146,8 +209,9 @@ impl Viewport {
 
     pub fn status(&self, logical_center: Vec2) -> Result<ViewStatus, ViewError> {
         Ok(ViewStatus {
-            projection: self.projection,
-            center_world: self.projection.project(logical_center)?,
+            projection: self.settings.projection,
+            diagnostics_mode: self.settings.diagnostics_mode,
+            center_world: self.settings.projection.project(logical_center)?,
             revision: self.revision(),
             can_undo: self.history.undo_len() > 0,
             can_redo: self.history.redo_len() > 0,
@@ -197,55 +261,22 @@ impl Viewport {
         }
         let mut result = self.status(logical_center)?;
         let within_limit = u32::try_from(ops.len()).is_ok_and(|n| n <= MAX_OPS);
-        let action = match ops {
-            [op @ (ViewportOp::Undo {} | ViewportOp::Redo {})] => *op,
-            [.., last]
-                if within_limit
-                    && ops
-                        .iter()
-                        .all(|op| matches!(op, ViewportOp::SetProjection { .. })) =>
-            {
-                *last
-            }
-            _ => {
-                return Err(ViewError {
-                    code: "invalid_view_batch",
-                    path: "ops",
-                    expected: "1 to 16 sets or one undo or redo".into(),
-                    got: if ops.is_empty() {
-                        "empty batch"
-                    } else if !within_limit {
-                        "too many operations"
-                    } else {
-                        "mixed history operations"
-                    }
-                    .into(),
-                    hint: "Send a history operation by itself.",
-                });
-            }
+        let invalid_batch = |reason: &str| ViewError {
+            code: "invalid_view_batch",
+            path: "ops",
+            expected: format!("1 to {MAX_OPS} sets or one undo or redo"),
+            got: reason.into(),
+            hint: "Send a history operation by itself.",
         };
-        let target = match action {
-            ViewportOp::SetProjection { projection } => {
-                if projection == self.projection {
-                    return Ok(result);
-                }
-                if self.history.undo_len() >= HISTORY_LIMIT {
-                    return Err(ViewError {
-                        code: "view_history_full",
-                        path: "ops",
-                        expected: "room for a projection change".into(),
-                        got: "4096 live edits".into(),
-                        hint: "Undo a projection change first.",
-                    });
-                }
-                result.can_undo = true;
-                result.can_redo = false;
-                projection
-            }
-            ViewportOp::Undo {} | ViewportOp::Redo {} => {
-                let undo = matches!(action, ViewportOp::Undo {});
-                if (undo && !result.can_undo) || (!undo && !result.can_redo) {
-                    return Err(ViewError {
+        let (kind, edit) = match ops {
+            [] => return Err(invalid_batch("empty batch")),
+            _ if !within_limit => return Err(invalid_batch("too many operations")),
+            [op @ (ViewportOp::Undo {} | ViewportOp::Redo {})] => {
+                let undo = matches!(op, ViewportOp::Undo {});
+                let edit = self
+                    .history
+                    .next_command_copy::<ViewEdit>(undo)
+                    .ok_or_else(|| ViewError {
                         code: "view_history_empty",
                         path: "ops[0].op",
                         expected: if undo {
@@ -256,41 +287,74 @@ impl Viewport {
                         .into(),
                         got: "empty history".into(),
                         hint: "Read can_undo and can_redo first.",
-                    });
-                }
+                    })?;
                 result.can_undo = !undo || self.history.undo_len() > 1;
                 result.can_redo = undo || self.history.redo_len() > 1;
-                // There are exactly two projections and no same-value entries.
-                // The preview therefore needs no parallel history of snapshots.
-                match self.projection {
-                    GridProjection::Orthogonal => GridProjection::Isometric2to1,
-                    GridProjection::Isometric2to1 => GridProjection::Orthogonal,
+                (
+                    if undo {
+                        ChangeKind::Undo
+                    } else {
+                        ChangeKind::Redo
+                    },
+                    edit,
+                )
+            }
+            _ => {
+                let mut edit = ViewEdit::default();
+                for &op in ops {
+                    match op {
+                        ViewportOp::SetProjection { projection } => {
+                            edit.projection =
+                                (projection != self.settings.projection).then_some(projection);
+                        }
+                        ViewportOp::SetDiagnostics { mode } => {
+                            edit.diagnostics_mode =
+                                (mode != self.settings.diagnostics_mode).then_some(mode);
+                        }
+                        ViewportOp::Undo {} | ViewportOp::Redo {} => {
+                            return Err(invalid_batch("mixed history operations"));
+                        }
+                    }
                 }
+                if edit == ViewEdit::default() {
+                    return Ok(result);
+                }
+                if self.history.undo_len() >= HISTORY_LIMIT {
+                    return Err(ViewError {
+                        code: "view_history_full",
+                        path: "ops",
+                        expected: "room for a viewport change".into(),
+                        got: "4096 live edits".into(),
+                        hint: "Undo a viewport change first.",
+                    });
+                }
+                result.can_undo = true;
+                result.can_redo = false;
+                (ChangeKind::Edit, edit)
             }
         };
         self.history.next_revision().map_err(history_error)?;
-        result.projection = target;
-        result.center_world = target.project(logical_center)?;
+        let mut target = self.settings;
+        let mut preview = edit;
+        preview.swap(&mut target);
+        result.projection = target.projection;
+        result.diagnostics_mode = target.diagnostics_mode;
+        result.center_world = target.projection.project(logical_center)?;
         if dry_run {
             return Ok(result);
         }
         self.history.set_actor(actor);
-        match action {
-            ViewportOp::SetProjection { .. } => {
-                let edit = ProjectionEdit {
-                    before: self.projection,
-                    after: target,
-                };
-                self.history
-                    .execute(&mut self.projection, registry, prefabs, edit)
-            }
-            ViewportOp::Undo {} => self
+        match kind {
+            ChangeKind::Edit => self
                 .history
-                .undo(&mut self.projection, registry, prefabs)
+                .execute(&mut self.settings, registry, prefabs, edit),
+            ChangeKind::Undo => self
+                .history
+                .undo(&mut self.settings, registry, prefabs)
                 .map(|_| ()),
-            ViewportOp::Redo {} => self
+            ChangeKind::Redo => self
                 .history
-                .redo(&mut self.projection, registry, prefabs)
+                .redo(&mut self.settings, registry, prefabs)
                 .map(|_| ()),
         }
         .map_err(history_error)?;

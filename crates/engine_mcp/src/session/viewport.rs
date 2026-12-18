@@ -253,7 +253,26 @@ impl Session {
         let scene = self.scene_path();
         let view_revision = status.revision.to_string();
         if before.is_some_and(|r| r != status.revision) {
-            self.record_at(revision, "viewport", "Viewport projection", Tier::Write);
+            let label = match parsed.as_ref().map(|edit| edit.ops.as_slice()) {
+                Some([ViewportOp::Undo {}]) => "Undo viewport change",
+                Some([ViewportOp::Redo {}]) => "Redo viewport change",
+                Some(ops)
+                    if ops
+                        .iter()
+                        .all(|op| matches!(op, ViewportOp::SetDiagnostics { .. })) =>
+                {
+                    "Viewport diagnostics"
+                }
+                Some(ops)
+                    if ops
+                        .iter()
+                        .all(|op| matches!(op, ViewportOp::SetProjection { .. })) =>
+                {
+                    "Viewport projection"
+                }
+                _ => "Viewport settings",
+            };
+            self.record_at(revision, "viewport", label, Tier::Write);
             if let Some(action) = self.audit.back_mut() {
                 action["scene"] = json!(scene);
                 action["view_revision"] = json!(view_revision);
@@ -264,6 +283,7 @@ impl Session {
             "game_projection":game_projection, "tile_size":tile_size,
             "logical_axes_in_view":status.projection.matrix().to_cols_array_2d(),
             "projection":status.projection, "logical_center":center.to_array(),
+            "diagnostics_mode":status.diagnostics_mode,
             "center_world":status.center_world.to_array(),"display":display,
             "can_undo":status.can_undo, "can_redo":status.can_redo, "audit":audit,
             "ops_schema":ComponentRegistry::viewport_ops_schema()});
