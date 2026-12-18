@@ -45,7 +45,11 @@ fn digest(file: &Value, key: &str) -> Result<Option<String>, String> {
     }
 }
 
-fn files(doc: &Value, legacy: bool) -> Result<Vec<Entry>, String> {
+fn files(
+    doc: &Value,
+    legacy: bool,
+    mut accept_path: impl FnMut(&str, bool) -> bool,
+) -> Result<Vec<Entry>, String> {
     let rows = doc["files"]
         .as_array()
         .filter(|r| !r.is_empty())
@@ -58,7 +62,7 @@ fn files(doc: &Value, legacy: bool) -> Result<Vec<Entry>, String> {
         let after = digest(file, "after_sha256")?;
         // A v2 journal may be a converted v1 journal. Its name inventory must
         // survive a move to another host, including while restore is interrupted.
-        if !valid_recorded_path(path, before.is_some() && after.is_some()) || !paths.insert(path) {
+        if !accept_path(path, before.is_some() && after.is_some()) || !paths.insert(path) {
             return Err(format!("Unsafe or duplicate upgrade path {path}."));
         }
         if file["existed"].as_bool() != Some(before.is_some())
@@ -73,6 +77,28 @@ fn files(doc: &Value, legacy: bool) -> Result<Vec<Entry>, String> {
         });
     }
     Ok(entries)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn backslash_path(doc: &Value) -> Option<&str> {
+    doc["files"]
+        .as_array()?
+        .iter()
+        .filter_map(|row| row["path"].as_str())
+        .find(|path| path.contains('\\'))
+}
+
+/// Keep Preview 2's restore restriction on every host, before conversion.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn check_original_restore_paths(doc: &Value) -> Result<(), UpgradeError> {
+    if let Some(path) = backslash_path(doc) {
+        return Err(UpgradeError::new(
+            "upgrade.unsafe_path",
+            format!("The recorded name {path} contains a literal backslash and is only readable as history."),
+            "Keep the journal and recover the original file manually from the backup on the original Unix filesystem.",
+        ).at(path));
+    }
+    Ok(())
 }
 
 fn windows_conflict(entries: &[Entry]) -> Option<&str> {
@@ -121,7 +147,7 @@ fn checksum(doc: &Value, entries: &[Entry]) -> Result<String, String> {
 }
 
 fn validate(doc: &Value, legacy: bool) -> Result<Vec<Entry>, String> {
-    let entries = files(doc, legacy)?;
+    let entries = files(doc, legacy, valid_recorded_path)?;
     if !legacy {
         let dirs = doc["created_dirs"]
             .as_array()
@@ -246,7 +272,7 @@ pub(super) fn new(
         })).collect::<Vec<_>>(),
         "created_dirs":dirs, "report":plan.to_json(),
     });
-    let entries = files(&doc, false).map_err(damaged)?;
+    let entries = files(&doc, false, valid_recorded_path).map_err(damaged)?;
     check_restore_paths(&entries)?;
     doc["files_sha256"] = json!(checksum(&doc, &entries).map_err(damaged)?);
     validate(&doc, false).map_err(damaged)?;
@@ -286,7 +312,28 @@ pub(super) fn read(root: &Path, id: u64) -> Result<Value, UpgradeError> {
     {
         return Err(damaged(format!("Invalid version, ID or status for upgrade {id}.")).at(&rel));
     }
-    validate(&doc, version == 1).map_err(|e| damaged(e).at(&rel))?;
+    if version == 1
+        && matches!(
+            doc["status"].as_str(),
+            Some("applied" | "rolled_back" | "abandoned" | "restored")
+        )
+        && backslash_path(&doc).is_some()
+    {
+        // Preview 2 recorded Unix filenames verbatim. Check the alternate
+        // separator interpretation for traversal and aliases only. Retain
+        // the original bytes and never use a normalized name for I/O.
+        let mut names = Paths::default();
+        files(&doc, true, |path, in_place| {
+            if path.contains('\\') {
+                in_place && names.claim_windows_restore(&path.replace('\\', "/"), false)
+            } else {
+                names.claim_windows_restore(path, in_place)
+            }
+        })
+    } else {
+        validate(&doc, version == 1)
+    }
+    .map_err(|e| damaged(e).at(&rel))?;
     Ok(doc)
 }
 
@@ -305,6 +352,8 @@ mod tests {
         "scenes/LPT².scene.json",
     ];
     const DOT_LEAF: &str = "scenes/.draft.scene.json";
+    #[cfg(not(target_family = "wasm"))]
+    const BACKSLASH: &str = r"scenes/chapter\intro.scene.json";
 
     fn completed_v1(path: &str) -> Value {
         let mut record: Value = serde_json::from_slice(V1).unwrap();
@@ -312,6 +361,99 @@ mod tests {
         record["files"][0]["path"] = json!(path);
         record["report"]["files"][0]["path"] = json!(path);
         record
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn closed_v1_backslash_names_are_history_only() {
+        use super::super::{history, read_record, with_project_read};
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(UPGRADE_DIR).join("1");
+        fs::create_dir_all(&dir).unwrap();
+        for status in ["applied", "rolled_back", "abandoned", "restored"] {
+            let mut old = completed_v1(BACKSLASH);
+            old["status"] = json!(status);
+            let bytes = serde_json::to_vec(&old).unwrap();
+            fs::write(dir.join(NAME), &bytes).unwrap();
+            with_project_read(root, || ()).unwrap();
+            assert_eq!(history(root).unwrap()[0].status, status);
+            let observed = read_record(root, 1).unwrap();
+            assert_eq!(observed, old);
+            let error = check_original_restore_paths(&observed).unwrap_err();
+            assert_eq!(error.code, "upgrade.unsafe_path");
+            assert_eq!(error.path.as_deref(), Some(BACKSLASH));
+            assert!(for_restore(observed).is_err());
+            if status == "applied" {
+                let target = root.join("scenes/chapter/intro.scene.json");
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(&target, b"separate file").unwrap();
+                #[cfg(unix)]
+                fs::write(root.join(BACKSLASH), b"original name").unwrap();
+                let refused = super::super::restore(root, 1, "reviewer").unwrap_err();
+                assert_eq!(refused, error);
+                assert_eq!(fs::read(target).unwrap(), b"separate file");
+                #[cfg(unix)]
+                assert_eq!(fs::read(root.join(BACKSLASH)).unwrap(), b"original name");
+                assert!(!dir.join("record-v1.json").exists());
+            }
+            assert_eq!(fs::read(dir.join(NAME)).unwrap(), bytes);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn closed_v1_history_refuses_ambiguous_backslash_paths() {
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(UPGRADE_DIR).join("1");
+        fs::create_dir_all(&dir).unwrap();
+        let refused = |doc: Value| {
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            fs::write(dir.join(NAME), &bytes).unwrap();
+            assert_eq!(read(root, 1).unwrap_err().code, "upgrade.backup_damaged");
+            assert_eq!(fs::read(dir.join(NAME)).unwrap(), bytes);
+        };
+        for path in [
+            r"scenes\..\outside",
+            r"scenes\.\intro",
+            r"\absolute",
+            r"\\share\x",
+            r"C:\absolute",
+            r"scenes\sub\\intro",
+            r".patina-upgrade\1\record.json",
+            r"scenes\NUL.scene.json",
+            r"scenes\intro:stream",
+            r"scenes\intro.autosave.json",
+        ] {
+            refused(completed_v1(path));
+        }
+        let mut old = completed_v1(BACKSLASH);
+        let mut alias = old["files"][0].clone();
+        alias["path"] = json!("scenes/chapter/INTRO.scene.json");
+        old["files"].as_array_mut().unwrap().push(alias);
+        refused(old);
+        let mut interrupted = completed_v1(BACKSLASH);
+        interrupted["status"] = json!("applying");
+        refused(interrupted);
+        let mut created = completed_v1(BACKSLASH);
+        created["files"][0]["existed"] = json!(false);
+        created["files"][0]["before_sha256"] = Value::Null;
+        refused(created);
+
+        // Even with a matching checksum, a migrated journal must stay strict.
+        let (mut current, mut entries) =
+            for_restore(completed_v1("scenes/intro.scene.json")).unwrap();
+        entries[0].path = BACKSLASH.to_owned();
+        current["files"][0]["path"] = json!(BACKSLASH);
+        current["files_sha256"] = json!(checksum(&current, &entries).unwrap());
+        assert!(for_restore(current.clone()).is_err());
+        refused(current);
     }
 
     #[test]
@@ -561,9 +703,11 @@ mod tests {
             let dir = root.join(UPGRADE_DIR).join("1");
             let copy = dir.join("record-v1.json");
             fs::write(&copy, mismatch).unwrap();
+            let error = restore(root, 1, "reviewer").unwrap_err();
+            assert_eq!(error.code, "upgrade.backup_damaged");
             assert_eq!(
-                restore(root, 1, "reviewer").unwrap_err().code,
-                "upgrade.backup_damaged"
+                error.path.as_deref(),
+                Some(".patina-upgrade/1/record-v1.json")
             );
             assert_eq!(fs::read(copy).unwrap(), mismatch);
             assert_eq!(fs::read(dir.join(NAME)).unwrap(), V1);

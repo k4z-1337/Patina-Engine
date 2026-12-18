@@ -16,3 +16,6 @@ serde_json.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tempfile = "3.27"
+
+[target.'cfg(all(unix, not(target_family = "wasm")))'.dependencies]
+libc = "0.2"

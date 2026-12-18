@@ -560,6 +560,14 @@ mod native {
         use std::os::windows::fs::{MetadataExt, symlink_dir, symlink_file};
         use std::process::Command;
 
+        fn unavailable(reason: impl std::fmt::Display) {
+            assert!(
+                std::env::var("PATINA_REQUIRE_WINDOWS_REPARSE").as_deref() != Ok("1"),
+                "Required Windows fixture unavailable. {reason}"
+            );
+            eprintln!("SKIP Windows fixture. {reason}");
+        }
+
         #[test]
         fn wof_regular_file_round_trips_whole_bytes_when_available() {
             const REPARSE_POINT: u32 = 0x400;
@@ -571,8 +579,7 @@ mod native {
             before[..2].copy_from_slice(b"\xff\x01");
             disk::write(&path, &before).unwrap();
             if disk::symlink_metadata(&path).unwrap().file_attributes() & REPARSE_POINT != 0 {
-                eprintln!("SKIP WOF: a fresh file on this volume is already a reparse point.");
-                return;
+                return unavailable("WOF needs a fresh file without a reparse point.");
             }
             let compact = match Command::new("compact.exe")
                 .args(["/C", "/EXE:XPRESS4K", RAW])
@@ -580,21 +587,17 @@ mod native {
                 .output()
             {
                 Ok(output) => output,
-                Err(e) => {
-                    eprintln!("SKIP WOF: compact.exe could not run: {e}");
-                    return;
-                }
+                Err(e) => return unavailable(format_args!("WOF could not run compact.exe ({e}).")),
             };
             let meta = disk::symlink_metadata(&path).unwrap();
             if !compact.status.success() || meta.file_attributes() & REPARSE_POINT == 0 {
-                eprintln!(
-                    "SKIP WOF: compact.exe /C /EXE:XPRESS4K did not produce a reparse file on the temporary volume ({}; attributes {:#x}): {} {}",
+                return unavailable(format_args!(
+                    "compact.exe /C /EXE:XPRESS4K did not produce a WOF reparse file on the temporary volume ({}, attributes {:#x}). {} {}",
                     compact.status,
                     meta.file_attributes(),
                     String::from_utf8_lossy(&compact.stdout),
                     String::from_utf8_lossy(&compact.stderr),
-                );
-                return;
+                ));
             }
             assert!(meta.is_file() && !meta.is_symlink());
             assert_eq!(meta.len(), SIZE);
@@ -630,11 +633,16 @@ mod native {
                 fs::inspect(root, &reg).unwrap().plan.plan_id,
                 review.plan_id
             );
+            println!(
+                "Verified Windows WOF round trip for {SIZE} bytes with attributes {:#x} and original SHA-256 {}",
+                reviewed.file_attributes(),
+                input.sha256
+            );
         }
 
         #[test]
         fn upgrade_journal_refuses_a_junction() {
-            check_journal_link(|root, _| {
+            check_journal_link("junction", |root, _| {
                 let result = Command::new("cmd.exe")
                     .args([
                         "/D",
@@ -654,17 +662,14 @@ mod native {
 
         #[test]
         fn upgrade_journal_refuses_directory_and_file_symlinks_when_permitted() {
-            for directory in [true, false] {
-                check_journal_link(|root, outside| {
+            for (kind, directory) in [("directory symlink", true), ("file symlink", false)] {
+                check_journal_link(kind, |root, outside| {
                     let journal = root.join(fs::UPGRADE_DIR);
-                    let (kind, result) = if directory {
-                        ("directory", symlink_dir(outside, journal))
+                    let result = if directory {
+                        symlink_dir(outside, journal)
                     } else {
                         disk::create_dir(&journal).unwrap();
-                        (
-                            "file",
-                            symlink_file(outside.join("access"), journal.join("access")),
-                        )
+                        symlink_file(outside.join("access"), journal.join("access"))
                     };
                     if let Err(error) = result {
                         // ERROR_PRIVILEGE_NOT_HELD when Developer Mode is unavailable.
@@ -675,17 +680,17 @@ mod native {
                                     | std::io::ErrorKind::Unsupported
                             )
                         {
-                            eprintln!("SKIP Windows {kind} symlink fixture: {error}");
+                            unavailable(format_args!("Could not create the {kind} ({error})."));
                             return false;
                         }
-                        panic!("Could not create the {kind} symlink fixture: {error}");
+                        panic!("Could not create the {kind} ({error}).");
                     }
                     true
                 });
             }
         }
 
-        fn check_journal_link(install: impl FnOnce(&Path, &Path) -> bool) {
+        fn check_journal_link(kind: &str, install: impl FnOnce(&Path, &Path) -> bool) {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("project");
             let outside = dir.path().join("outside");
@@ -715,8 +720,16 @@ mod native {
             if disk::symlink_metadata(&journal).unwrap().is_symlink() {
                 disk::remove_dir(journal).unwrap();
             } else {
+                assert!(
+                    disk::symlink_metadata(journal.join("access"))
+                        .unwrap()
+                        .is_symlink()
+                );
                 disk::remove_file(journal.join("access")).unwrap();
             }
+            println!(
+                "Verified Windows {kind} refusal on inspect, apply and restore with unchanged files"
+            );
         }
     }
 
@@ -1073,6 +1086,10 @@ mod native {
             assert_eq!(error.code, "upgrade.record_failed", "{error}");
             let status = if restoring { "applied" } else { "abandoned" };
             let id = check_closed_record(root, status);
+            assert_eq!(
+                error.path,
+                Some(format!("{}/{id}/record.json", fs::UPGRADE_DIR))
+            );
             if restoring {
                 fs::restore(root, id, ACTOR).unwrap();
                 original(root);
@@ -1089,6 +1106,10 @@ mod native {
             assert_eq!(error.code, "upgrade.record_failed", "{error}");
             let status = if restoring { "applied" } else { "rolled_back" };
             let id = check_closed_record(root, status);
+            assert_eq!(
+                error.path,
+                Some(format!("{}/{id}/record.json", fs::UPGRADE_DIR))
+            );
             if restoring {
                 fs::restore(root, id, ACTOR).unwrap();
                 original(root);
@@ -1129,7 +1150,10 @@ mod native {
                 &json!(error),
                 &format!("{}/{id}/record.json", fs::UPGRADE_DIR),
                 "a synced final journal",
-                "record.json: Injected journal directory sync failure.",
+                &format!(
+                    "{}/{id}/record.json: Injected journal directory sync failure.",
+                    fs::UPGRADE_DIR
+                ),
             );
             let hint = error.hint.to_lowercase();
             assert!(
