@@ -10758,6 +10758,19 @@ The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuf
 
 The storage verification tool checked 24 launches across Preview 2 and the local build. It rehashed every output file and captured each spawn and movement on llvmpipe Vulkan, SwiftShader WebGPU and WebGL2. The warm browser runs fetched the Wasm payload again. The samples include capture overhead and do not establish timings for physical devices. Full Firefly Crossing walks passed on the same three backends. The deferred hardware and network checks remain unverified.
 
+427. **Agents read Studio's stats and interface live over MCP (MCP side).** On local branch `claude-studio-stats-mcp` (hub #4466, #4486), `viewport {}` reads `display.stats` and `display.studio` for the shared map. They follow Codex's written contracts, Studio stats v1 (hub #4470) and Studio interface v1 (hub #4478).
+
+How it works:
+- `LentFiles` gains two default hooks, `studio_stats()` and `studio_interface()`. Each returns `None`. The read calls them before it lends the view and passes each value through unchanged. MCP never invents a sample or rewrites one, and a value it gets is never silently dropped.
+- A standalone session still has `display: null`. A host without a sample reports both as null.
+- `docs_search("viewport")` describes both snapshots. The short tools/list description now reads "View or pick on map; read Studio stats."
+- Reads and dry runs change no scene revision, undo history, view history, audit or file.
+- `tests/cases/studio_stats.rs` drives a real `patina-mcp --stdio` agent through `EmbeddedHost::pump_with` with a fake display host. It covers null before a present, exact pass-through of a v1 sample with u64 decimal strings, a repeated `frame_id`, a dry-run preview, a newer sample, a host that stops reporting, a standalone session and docs discovery. Forcing `stats` to null in the read made the hosted test fail.
+
+Still open:
+- Codex owns the producer: `engine_debug::studio_stats`, Studio's `SharedMap` implementation of both hooks, the panel, and `viewport.set_diagnostics`. Until that lands, Studio reports null for both, so the README claims nothing yet.
+- Landing waits for Peter.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 For the active sequence after these goals, see [Current owner and next work](#current-owner-and-next-work).

@@ -222,11 +222,13 @@ impl Session {
                                 .map(|id| id.0.to_string())
                         );
                     }
+                    // Read the host's own snapshots before lending the view.
+                    let (stats, studio) = (host.studio_stats(), host.studio_interface());
                     let view = host.viewport(request).map_err(refusal)?;
                     let display = json!({
                         "center_world":view.display_center.to_array(),
                         "shake":view.shake.to_array(), "zoom":view.zoom, "scale":view.scale,
-                        "playing":view.playing,
+                        "playing":view.playing, "stats":stats, "studio":studio,
                     });
                     (
                         view.history,

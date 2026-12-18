@@ -400,6 +400,8 @@ mod shared_session;
 mod studio_hosts;
 #[path = "cases/studio_session.rs"]
 mod studio_session;
+#[path = "cases/studio_stats.rs"]
+mod studio_stats;
 #[path = "cases/studio_viewport.rs"]
 mod studio_viewport;
 #[path = "cases/tween_stdio.rs"]

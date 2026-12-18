@@ -209,6 +209,24 @@ pub trait LentFiles {
         })
     }
 
+    /// The latest completed Studio stats sample for the hosted map, read as `viewport`'s
+    /// `display.stats` (Studio stats contract v1). `None` when the host has no telemetry, has
+    /// not presented a frame for this map, or the map is parked. The value is passed to the agent
+    /// unchanged, so the host must never return another scene's sample. Reading it must not
+    /// change the map, its history or its view.
+    fn studio_stats(&self) -> Option<Value> {
+        None
+    }
+
+    /// The program's interface state for the hosted map, read as `viewport`'s `display.studio`
+    /// (Studio interface contract v1): project, selection, workspace, viewport, play, window and
+    /// MCP status from the last actual layout. `None` before a layout or when the active scene is
+    /// not the shared map. The value is passed to the agent unchanged, so the host must leave out
+    /// absolute paths, credentials and unsaved document content.
+    fn studio_interface(&self) -> Option<Value> {
+        None
+    }
+
     /// Return the original absolute spelling of a held target, including aliases.
     fn held_map(&self, _path: &Path) -> Option<std::path::PathBuf> {
         None
