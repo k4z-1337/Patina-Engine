@@ -186,8 +186,8 @@ class HostedParity(unittest.TestCase):
 
     def test_reviewed_baseline_has_only_the_known_benchmarks_ignored(self):
         tests = gate.load_baseline(list(steps(ROOT, OUT, ICD, RUNNER)))
-        # Preserve the original 2,378 cases plus the 13 upgrade cases.
-        self.assertGreaterEqual(sum(len(row["required"]) for row in tests.values()), 2391)
+        # Keep the original 2,378 cases, 13 upgrade cases and 21 more per GPU backend.
+        self.assertGreaterEqual(sum(len(row["required"]) for row in tests.values()), 2433)
         ignored = {key: row["ignored"] for key, row in tests.items() if row["ignored"]}
         self.assertEqual(ignored, {
             "wasi/t17": ["measure:tests/measure.rs::analysis_time_against_the_gates"],
@@ -371,7 +371,29 @@ ONE = {"required": [NAME], "ignored": []}
 OK = f"{HEADER}\nrunning 1 test\ntest camera_view ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n"
 CPU = "engine_render adapter: llvmpipe (LLVM 22.1.2, 256 bits) (Vulkan, Cpu)"
 BACKEND = "[gpu_backend] backend=Vulkan name=llvmpipe (LLVM 22.1.2, 256 bits) driver=llvmpipe"
-SUITE_MARKERS = [CPU, BACKEND, "gpu_ui on Vulkan", "gpu_text on Vulkan",
+
+
+def strict_lines(mesh3d):
+    common = "SHA-256 verified on pinned driver:"
+    backend = "backend=Vulkan"
+    name = 'name="llvmpipe (LLVM 22.1.2, 256 bits)"'
+    digest = "ab" * 32
+    pair = f"scene_sha256={digest} output_sha256={digest}"
+    producers = ["gpu_2d_cross_build_pin"]
+    if mesh3d:
+        producers.extend(["gpu_3d_m3", "gpu_3d_m4", "gpu_3d_m5", "gpu_3d_m6"])
+        yield f"[gpu_3d_m2] STRICT {common} {backend} {name} {pair}"
+        for num, label in [(4, "shadow"), (5, "M5"), (6, "M6")]:
+            yield (f"[gpu_3d_m{num}] STRICT 3D {label} golden {common} {backend} {name} "
+                   f"{label.lower()}_3d_output_sha256={digest}")
+    for producer in producers:
+        flag = f" mesh3d={str(mesh3d).lower()}" if producer == producers[0] else ""
+        for frame in ("canonical_d1", "frac_d2"):
+            extra = f" filt_output_sha256={digest}" if frame == "frac_d2" else ""
+            yield f"[{producer}] STRICT {common} frame={frame} {backend}{flag} {name} {pair}{extra}"
+
+
+SUITE_MARKERS = [CPU, BACKEND, *strict_lines(False), "gpu_ui on Vulkan", "gpu_text on Vulkan",
                  "gpu_chunk on Vulkan: llvmpipe", "gpu_palette_cycle on Vulkan: llvmpipe"]
 
 
@@ -399,6 +421,31 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
         ])
         self.assertEqual(ignored, ["engine_net:unittests src/lib.rs::dedicated::tests::v3_journal_cost"])
         self.assertEqual(counts, {"passed": 4, "failed": 0, "ignored": 1})
+
+    def test_same_target_in_two_crates_keeps_both_identities(self):
+        def run(owner, fingerprint):
+            path = f"target/debug/build/{owner}/{fingerprint}/out/camera_rig-{fingerprint}"
+            return OK.replace(HEADER, f"     Running tests/camera_rig.rs ({path})")
+
+        first = run("engine_gpu", "a" * 16)
+        second = run("engine_gpu_3d", "b" * 16)
+        required = [f"engine_gpu/{NAME}", f"engine_gpu_3d/{NAME}"]
+        baseline = {"required": required, "ignored": []}
+        for log in (first + second, second + run("engine_gpu", "c" * 16)):
+            self.assertEqual(parse_tests(log)[0], required)
+            row, errors = evidence("wasi", "t01", log, baseline)
+            self.assertFalse(errors, errors)
+            self.assertEqual(row["passed"], 2)
+        for bad in (first, second, first + run("other", "b" * 16),
+                    first + second.replace("camera_view", "renamed")):
+            row, errors = evidence("wasi", "t01", bad, baseline)
+            self.assertTrue(row["missing_required"])
+            self.assertTrue(errors)
+        again = run("engine_gpu", "d" * 16)
+        ignored = again.replace("... ok", "... ignored").replace(
+            "1 passed; 0 failed; 0 ignored", "0 passed; 0 failed; 1 ignored")
+        for bad in (first + OK, first + again, first + second + again, first + second + ignored):
+            self.assertIn("Duplicate libtest result", str(parse_tests(bad)[3]))
 
     def test_results_must_reconcile_even_when_the_total_looks_right(self):
         failed = OK.replace("... ok", "... FAILED").replace("ok. 1 passed; 0 failed",
@@ -459,7 +506,7 @@ class Backends(unittest.TestCase):
         cases = {
             "suites": SUITE_MARKERS,
             "phase_timing": [BACKEND],
-            "mesh3d": [BACKEND],
+            "mesh3d": [BACKEND, *strict_lines(True)],
             "area_streaming": [CPU],
             "tile_filter": [CPU, "Studio painted tiles on Vulkan llvmpipe", "vulkan on llvmpipe"],
             "game_view_frame": ["game view frame: Vulkan llvmpipe"],
@@ -493,6 +540,23 @@ class Backends(unittest.TestCase):
                 row, errors = evidence("studio", "game_frame", OK + "gl on llvmpipe\n" + banner, ONE)
                 self.assertEqual(row["skip_banners"], [banner])
                 self.assertTrue(errors)
+
+    def test_positive_strict_proof_matches_every_cross_build_frame_and_golden(self):
+        for step, markers, count in (("suites", SUITE_MARKERS, 2),
+                                     ("mesh3d", [BACKEND, *strict_lines(True)], 14)):
+            log = OK + "\n".join(markers)
+            row, errors = evidence("vulkan", step, log, ONE)
+            self.assertFalse(errors, errors)
+            self.assertEqual(len(row["backend_evidence"]["strict_images"]), count)
+            flag = "mesh3d=" + str(step == "mesh3d").lower()
+            for old, new in [(flag, "mesh3d=other"), ("22.1.2,", "22.1.20,"),
+                             ("frame=frac_d2", "frame=canonical_d1"),
+                             ("filt_output_sha256=", "filt_output_sha256=x"),
+                             ("STRICT", "unverified")]:
+                with self.subTest(step=step, mutation=old):
+                    bad = log.replace(old, new)
+                    self.assertNotEqual(log, bad)
+                    self.assertTrue(evidence("vulkan", step, bad, ONE)[1])
 
     def test_cpu_llvmpipe_and_mixed_adapters(self):
         good = OK + "\n".join(SUITE_MARKERS)

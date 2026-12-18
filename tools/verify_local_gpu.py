@@ -369,6 +369,27 @@ _SUMMARY = re.compile(r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; 
 _RESULT = {"ok": "passed", "FAILED": "failed", "ignored": "ignored"}
 
 
+# Cargo can run two packages with identical integration target and test names
+# in the same invocation. Qualify ambiguous binaries with the crate from the
+# build path, never the changing fingerprint. Repeats in one crate stay red.
+_OWNER = re.compile(r"/build/([^/]+)/[0-9a-f]{16}/out/[^/]+$")
+
+
+def _binaries(lines):
+    headers, owners = {}, {}
+    for line in lines:
+        if start := _RUNNING.match(line):
+            name = f"{start[2]}:{start[1]}"
+            match = _OWNER.search(start[0])
+            owner = match[1] if match else None
+            owners.setdefault(name, set()).add(owner)
+            headers[line] = (name, owner)
+    # An unowned path cannot establish that two results came from different crates.
+    shared = {name for name, crates in owners.items() if None not in crates and len(crates) > 1}
+    return {line: f"{owner}/{name}" if name in shared else name
+            for line, (name, owner) in headers.items()}
+
+
 def parse_tests(log: str):
     """Keep names stable across Cargo hashes. Reconcile every harness before adding totals."""
     totals = dict.fromkeys(_RESULT.values(), 0)
@@ -377,15 +398,17 @@ def parse_tests(log: str):
     errors = []
     binary = pending = announced = None
     waiting = False
-    for line in _ANSI.sub("", log).splitlines():
-        start = _RUNNING.match(line)
+    lines = _ANSI.sub("", log).splitlines()
+    binaries = _binaries(lines)
+    for line in lines:
+        start = binaries.get(line)
         doc = _DOC.match(line)
         if start or doc:
             if waiting:
                 errors.append(f"{binary}: missing libtest summary before {line.strip()}")
                 batch = dict.fromkeys(totals, 0)
                 pending = announced = None
-            binary = f"{start[2]}:{start[1]}" if start else f"doctest:{doc[1]}"
+            binary = start or f"doctest:{doc[1]}"
             waiting = True
             continue
         if count := re.fullmatch(r"running (\d+) tests?", line):
@@ -495,6 +518,59 @@ _FINISHED = re.compile(
 _BUILD = {"clippy", "build_bins", "atspi_build"}
 
 
+# The renderer owns the expected byte digests. Verify it actually compared
+# each image here, including both 2D controls with and without mesh3d.
+def _strict_images(log, step, expected, errors):
+    frames = ("canonical_d1", "frac_d2")
+    required = {"gpu_2d_cross_build_pin": frames}
+    if step == "mesh3d":
+        required.update(gpu_3d_m2=("round_trip",), gpu_3d_m3=frames,
+                        gpu_3d_m4=(*frames, "shadow"), gpu_3d_m5=(*frames, "m5"),
+                        gpu_3d_m6=(*frames, "m6"))
+
+    images = {}
+    for line in log.splitlines():
+        match = re.fullmatch(
+            r"\[(gpu_\w+)\] STRICT (?:3D (\w+) golden )?SHA-256 verified on pinned driver: (.+)", line)
+        if not match:
+            continue
+        producer, golden, fields = match.groups()
+        if producer not in required:
+            continue
+        if not re.search(r'\bname="llvmpipe \(LLVM 22\.1\.2(?:, \d+ bits)?\)"', fields):
+            errors.append(f"Expected pinned llvmpipe for {producer}")
+        if producer == "gpu_2d_cross_build_pin":
+            flag = "true" if step == "mesh3d" else "false"
+            if f"mesh3d={flag}" not in fields.split():
+                errors.append(f"Expected mesh3d={flag} for {producer}")
+        values = dict(re.findall(r"\b(\w+)=(\S+)", fields))
+        if values.get("backend", "").lower() != expected:
+            errors.append(f"Expected {expected} strict image proof for {producer}")
+        if golden:
+            frame = golden.lower()
+            keys = [f"{frame}_3d_output_sha256"]
+        else:
+            frame = values.get("frame", "round_trip")
+            keys = ["scene_sha256", "output_sha256"]
+            if frame == "frac_d2":
+                keys.append("filt_output_sha256")
+        label = f"{producer}/{frame}"
+        if frame not in required[producer] or bool(golden) != (frame in ("shadow", "m5", "m6")):
+            errors.append(f"Unexpected strict image proof for {label}")
+            continue
+        if label in images:
+            errors.append(f"Repeated strict image proof for {label}")
+        if not all(re.fullmatch(r"[0-9a-f]{64}", values.get(key, "")) for key in keys):
+            errors.append(f"Invalid strict image digest for {label}")
+            continue
+        images[label] = {key: values[key] for key in keys}
+    for producer, frames in required.items():
+        for frame in frames:
+            if f"{producer}/{frame}" not in images:
+                errors.append(f"Missing strict image proof for {producer}/{frame}")
+    return images
+
+
 def _gpu(log, leg, step, passed, errors):
     expected = "gl" if leg == "studio" else leg
     proof = {}
@@ -517,6 +593,8 @@ def _gpu(log, leg, step, passed, errors):
     for key in _REQUIRED.get(step, ()):
         if key not in proof:
             errors.append(f"Missing {expected} evidence for {step}: {_MARKERS[key]}")
+    if step in ("suites", "mesh3d"):
+        proof["strict_images"] = _strict_images(log, step, expected, errors)
     if step in _FALLBACK:
         name = "studio_gl_fallback:tests/studio_gl_fallback.rs::" + _FALLBACK[step]
         if name not in passed:
