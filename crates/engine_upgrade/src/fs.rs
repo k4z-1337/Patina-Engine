@@ -447,14 +447,18 @@ impl Held {
         } else {
             file.try_lock_shared()
         };
-        match lock {
-            Ok(()) => Ok(Self(file)),
-            Err(fs::TryLockError::WouldBlock) => Err(busy().at(path)),
-            Err(fs::TryLockError::Error(e)) => Err(UpgradeError::new(
+        lock.map_err(|e| Self::failure(path, &e))?;
+        Ok(Self(file))
+    }
+
+    fn failure(path: &str, error: &fs::TryLockError) -> UpgradeError {
+        match error {
+            fs::TryLockError::WouldBlock => busy().at(path),
+            fs::TryLockError::Error(e) => UpgradeError::new(
                 "upgrade.lock_failed",
                 format!("Could not lock {path} for project access. {e}"),
                 "Check filesystem locking support. If the volume cannot take locks, copy the complete project and journal to a local filesystem with locking before retrying.",
-            ).at(path).compare("a working filesystem lock", e.to_string())),
+            ).at(path).compare("a working filesystem lock", e.to_string()),
         }
     }
 }
@@ -1475,18 +1479,19 @@ fn sync_parent(path: &Path) -> io::Result<()> {
         if !dir.metadata()?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        // Some network and removable volumes don't implement directory sync.
-        // Never apply this exception to file contents or to an actual I/O failure.
-        if let Err(e) = dir.sync_all()
-            && !matches!(
-                e.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            )
-        {
-            return Err(e);
-        }
+        dir.sync_all().or_else(directory_sync_failure)?;
     }
     Ok(())
+}
+
+// Some network and removable volumes don't implement directory sync.
+// Never apply this exception to file contents or to an actual I/O failure.
+#[cfg(unix)]
+fn directory_sync_failure(error: io::Error) -> io::Result<()> {
+    match error.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported => Ok(()),
+        _ => Err(error),
+    }
 }
 
 #[cfg(not(unix))]
@@ -2019,6 +2024,41 @@ pub fn restore_with_fault(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_lock_support_is_not_a_busy_writer() {
+        for path in [".", ".patina-upgrade/access"] {
+            let busy = Held::failure(path, &fs::TryLockError::WouldBlock);
+            assert_eq!(busy.code, "upgrade.busy");
+            assert_eq!(busy.path.as_deref(), Some(path));
+            let cause = io::Error::other("No locks available");
+            let failure = Held::failure(path, &fs::TryLockError::Error(cause));
+            assert_eq!(failure.code, "upgrade.lock_failed");
+            assert_eq!(failure.path.as_deref(), Some(path));
+            assert!(failure.hint.contains("complete project and journal"));
+            assert!(failure.hint.contains("local filesystem with locking"));
+            assert_eq!(failure.comparison.unwrap().got, "No locks available");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsupported_directory_sync_is_distinct_from_a_failed_sync() {
+        use io::ErrorKind;
+        for kind in [ErrorKind::Unsupported, ErrorKind::InvalidInput] {
+            directory_sync_failure(kind.into()).unwrap();
+        }
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::StorageFull,
+            ErrorKind::Other,
+        ] {
+            assert_eq!(
+                directory_sync_failure(kind.into()).unwrap_err().kind(),
+                kind
+            );
+        }
+    }
 
     #[cfg(windows)]
     #[test]
