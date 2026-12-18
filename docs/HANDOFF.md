@@ -6,6 +6,8 @@
 
 ## Current owner and next work
 
+**Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
+
 **Physical review on main.** Use the published Preview 2 build with `docs/physical-proof.md`. Copy `docs/physical-proof-record.md` for each device. Item 422 records the software rehearsal and its limits. See items 420 and 421 for the visual review. Matthew’s playthroughs and visual approval are still open.
 
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
@@ -10737,6 +10739,10 @@ All 15 release-profile runs passed their p95 budgets. A 17.492 ms Vulkan CPU fra
 422. **Physical review of Preview 2.** `docs/physical-proof.md` and `docs/physical-proof-record.md` cover the RTX 5080 and integrated Windows passes, Safari, a controller and two spoken menu runs. Compare driver inventory with the selected adapter in each launch log. Measure the exported game's maximum interval between Present calls separately from the engine's CPU and GPU reports. The Harbor pause menu comes from the shipped SDK and goes into a fresh copy through a validated MCP transaction.
 
 All three public archives and their checksum files matched the publication record. The released Linux Studio and exported game ran with software Vulkan. The Linux player passed the rendered walk. Chromium passed on WebGPU and WebGL2 with the web player from each of the Windows and Linux archives. Both sets of archive checks ran on Linux. Their export steps used the released Linux MCP tool with Linux as the desktop target. On Linux the game stayed paused through both Harbor pages. The accessibility tree contained both status captions. The name field exposed no AT-SPI Text interface, so the restored `Ari7` value was checked on screen. Still needed are the physical runs, real frame traces and what NVDA and VoiceOver actually say. No checklist box changed.
+
+423. **Terrain Painter crossing.** The [Browser 2D job at `dfc0e51d`](https://github.com/k4z-1337/Patina-Engine/actions/runs/50242109386/job/154956911898) missed the WebGPU crossing after the two cells were erased. The public failure annotation recorded two contacts and edits through revision 6. The hosted image required authenticated access. Delaying the first local crossing screenshot by 3.2 seconds reproduced the timeout and every annotated log line. The old sample covered x = 278–341. By the time the screenshot arrived, all 17 coat pixels were at x = 426–432.
+
+`tools/terrain_verify/yard.mjs` checks the stones in both brushed cells and waits for a new collision and the complete coat at each stop. Three ordinary walks and one delayed observation per backend passed on Chromium WebGPU and WebGL2. Without a second Right press the test still timed out at the crossing. Both native example tests passed. The example, renderer and timeout are unchanged.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
