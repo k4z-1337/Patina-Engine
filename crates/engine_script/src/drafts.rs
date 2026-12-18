@@ -579,35 +579,51 @@ impl ScriptDrafts {
         self.recompile_all_package();
     }
 
-    /// Re-links all held documents together via `compile_package` so `extends` inheritance
-    /// and transitive `artifact_hash` invalidation stay synchronized across files.
-    pub fn recompile_all_package(&mut self) {
+    /// Compile the current package without editing any draft, copying its
+    /// history or publishing diagnostics. Play previews use this same link
+    /// step so a change to an inherited script is visible immediately.
+    pub fn compiled_package(&self) -> BTreeMap<String, CompileResult> {
         let sources: BTreeMap<String, String> = self
             .documents
             .iter()
             .map(|(k, d)| (k.clone(), d.source.clone()))
             .collect();
-        let pkg = compile_package(&sources, &self.behavior_registry);
-        for (path, doc) in &mut self.documents {
-            let single = compile_pscript(path, &doc.source, &self.behavior_registry);
-            let ast = pkg.asts.get(path).cloned().or(single.ast);
-            let artifact = pkg.artifacts.get(path).cloned().or(single.artifact);
+        let mut pkg = compile_package(&sources, &self.behavior_registry);
+        let mut compiled = BTreeMap::new();
+        for (path, source) in sources {
+            let single = compile_pscript(&path, &source, &self.behavior_registry);
+            let ast = pkg.asts.remove(&path).or(single.ast);
+            let artifact = pkg.artifacts.remove(&path).or(single.artifact);
             let diagnostics = if single.diagnostics.is_empty() && artifact.is_none() {
                 pkg.diagnostics.clone()
             } else {
                 single.diagnostics
             };
-            if let Some(ref parsed_ast) = ast {
+            compiled.insert(
+                path,
+                CompileResult {
+                    ast,
+                    artifact,
+                    diagnostics,
+                },
+            );
+        }
+        compiled
+    }
+
+    /// Relink held documents and refresh their Cards views.
+    pub fn recompile_all_package(&mut self) {
+        // Both ordered maps have exactly the same keys, including invalid scripts.
+        let compiled = self.compiled_package();
+        debug_assert!(self.documents.keys().eq(compiled.keys()));
+        for (doc, result) in self.documents.values_mut().zip(compiled.into_values()) {
+            if let Some(parsed_ast) = &result.ast {
                 doc.cards = build_cards_from_ast(parsed_ast, &doc.source);
-                doc.cards_stale = diagnostics.iter().any(|d| d.code == "PS0001");
+                doc.cards_stale = result.diagnostics.iter().any(|d| d.code == "PS0001");
             } else {
                 doc.cards_stale = true;
             }
-            doc.compile = CompileResult {
-                ast,
-                artifact,
-                diagnostics,
-            };
+            doc.compile = result;
         }
     }
 
@@ -1590,6 +1606,40 @@ mod apply_tests {
 
     fn rev(d: &ScriptDrafts) -> u64 {
         d.documents[REL].draft_rev
+    }
+
+    #[test]
+    fn compiling_a_play_preview_keeps_history_and_published_diagnostics() {
+        let mut d = store();
+        d.apply(
+            REL,
+            None,
+            ScriptOp::Text {
+                span: None,
+                text: "behavior {".into(),
+            },
+            false,
+        )
+        .unwrap();
+        let before = rev(&d);
+        let undo = d.documents[REL].undo_len();
+        let preview = d.compiled_package();
+        assert!(!preview[REL].is_ok());
+        assert_eq!(rev(&d), before);
+        assert_eq!(d.documents[REL].undo_len(), undo);
+        assert_eq!(
+            d.documents[REL].first_error().unwrap().code,
+            preview[REL]
+                .diagnostics
+                .iter()
+                .find(|d| d.severity == DiagnosticSeverity::Error)
+                .unwrap()
+                .code
+        );
+        d.apply(REL, Some(before), ScriptOp::Undo, false).unwrap();
+        assert!(d.compiled_package()[REL].is_ok());
+        d.apply(REL, None, ScriptOp::Redo, false).unwrap();
+        assert!(!d.compiled_package()[REL].is_ok());
     }
 
     fn first_say(d: &ScriptDrafts) -> Span {

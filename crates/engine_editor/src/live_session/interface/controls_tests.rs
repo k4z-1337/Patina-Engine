@@ -169,6 +169,139 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
 }
 
 #[test]
+fn hosted_explicit_tool_and_context_survive_stop_and_its_inverses() {
+    hosted(false, |studio, sessions| {
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+        let mut player = Client::with_grants(studio, sessions, "player", true, true);
+        let mut view = viewer.read(studio);
+        let brush = ("brush", "tiles");
+        let eraser = ("eraser", "inspector");
+        assert_eq!(view["studio_controls"]["tool"], brush.0);
+        assert_eq!(view["studio_controls"]["context"], brush.1);
+
+        // Stop must restore the latest explicit authoring settings, including a
+        // change made during Play. Undoing that change must retain a real Redo.
+        let undo = json!({"op":"viewport.undo"});
+        let redo = json!({"op":"viewport.redo"});
+        let change_tool = controls(json!({"tool":"eraser","context":"inspector"}));
+        let steps = [
+            (controls(json!({"playing":true})), true, brush, "edit"),
+            (change_tool, true, eraser, "edit"),
+            (controls(json!({"playing":false})), false, eraser, "edit"),
+            (undo.clone(), true, eraser, "undo"),
+            (undo, true, brush, "undo"),
+            (redo.clone(), true, eraser, "redo"),
+            (redo, false, eraser, "redo"),
+        ];
+        for (revision, (op, playing, (tool, context), change)) in (1_u64..).zip(steps) {
+            let mut edit = request(&view, op, true);
+            let preview = viewer.viewport(studio, edit.clone(), true);
+            let proposed = &preview["studio_controls"];
+            assert_eq!(proposed["playing"], playing);
+            assert_eq!(proposed["tool"], tool);
+            assert_eq!(proposed["context"], context);
+            assert_eq!(viewer.read(studio), view);
+
+            edit["dry_run"] = json!(false);
+            let committed = player.viewport(studio, edit, true);
+            assert_eq!(committed["studio_controls"], *proposed);
+            assert_eq!(committed["view_revision"], revision.to_string());
+            view = viewer.read(studio);
+            assert_eq!(view["studio_controls"], *proposed);
+            assert_eq!(studio.pie.is_some(), playing);
+            let last = view["audit"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["change"], change);
+            assert_eq!(last["actor"], "stdio:player");
+        }
+        assert_eq!(view["can_redo"], false);
+        let log = actions(&mut viewer, studio);
+        let tiers = [
+            "execute", "write", "execute", "execute", "write", "write", "execute",
+        ];
+        assert_eq!(log.len(), tiers.len());
+        for (action, tier) in log.iter().zip(tiers) {
+            assert_eq!(action["tier"], tier);
+        }
+        viewer.close(studio);
+        player.close(studio);
+    });
+}
+
+#[test]
+fn hosted_play_and_undo_stop_preview_validate_the_draft_without_changing_studio() {
+    hosted(false, |studio, sessions| {
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+        let mut player = Client::with_grants(studio, sessions, "player", true, true);
+        let mut view = viewer.read(studio);
+        for playing in [true, false] {
+            let op = controls(json!({"playing":playing}));
+            view = player.viewport(studio, request(&view, op, false), true);
+        }
+
+        // The sample already attaches the guide to Rowan. Break the held
+        // source after Stop, leaving the project's saved script playable.
+        const GUIDE: &str = "behaviors/guide.pscript";
+        studio.open_project_file(GUIDE);
+        let source = studio.scripts.drafts.documents[GUIDE].source.clone();
+        studio.update_active_script_source(source.replace("to player", "to unknown_target"));
+        let broken = &studio.scripts.drafts.documents[GUIDE];
+        let code = broken.first_error().unwrap().code.clone();
+        studio.open_project_file(MAIN);
+
+        let before = viewer.read(studio);
+        assert_eq!(before["view_revision"], "2");
+        assert_eq!(before["can_undo"], true);
+        let local_state = |s: &StudioState| {
+            (
+                s.scripts.surface,
+                s.scripts.active_script.clone(),
+                s.scripts.owner_entity,
+                s.scripts.selected_diagnostic,
+                s.scripts.selected_span,
+                s.scripts.blocked_play_banner.clone(),
+                s.last_error_banner.clone(),
+                s.console.len(),
+                s.script_revisions(),
+                s.selected_entity,
+            )
+        };
+        let held = local_state(studio);
+        let log = actions(&mut viewer, studio);
+        let undo = json!({"op":"viewport.undo"});
+        for op in [controls(json!({"playing":true})), undo.clone()] {
+            let error = viewer.viewport(studio, request(&before, op, true), false);
+            assert_eq!(error["code"], "studio_play_failed", "{error}");
+            assert_eq!(error["mutated"], false);
+            let reason = error["got"].as_str().unwrap();
+            assert!(
+                reason.contains("guide.pscript") && reason.contains(&code),
+                "{error}"
+            );
+            assert!(studio.pie.is_none());
+            assert_eq!(local_state(studio), held);
+            assert_eq!(viewer.read(studio), before);
+            assert_eq!(actions(&mut viewer, studio), log);
+        }
+
+        // Repair through script history, then retry the original view inverse
+        // at its original revisions. No fresh Stop entry is needed.
+        studio.open_project_file(GUIDE);
+        assert!(studio.undo_script());
+        assert_eq!(studio.scripts.drafts.documents[GUIDE].source, source);
+        studio.open_project_file(MAIN);
+        let preview = viewer.viewport(studio, request(&before, undo.clone(), true), true);
+        assert_eq!(preview["studio_controls"]["playing"], true);
+        assert!(studio.pie.is_none());
+        let live = player.viewport(studio, request(&before, undo, false), true);
+        assert_eq!(live["view_revision"], "3");
+        assert_eq!(live["studio_controls"]["playing"], true);
+        assert!(studio.pie.is_some());
+        viewer.close(studio);
+        player.close(studio);
+    });
+}
+
+#[test]
 fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
     hosted(false, |studio, sessions| {
         let (mut viewer, mut writer) = connect(studio, sessions);
@@ -231,6 +364,48 @@ fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
         );
         viewer.close(studio);
         writer.close(studio);
+    });
+}
+
+#[test]
+fn hosted_writer_can_undo_a_tab_during_play_but_cannot_stop_it() {
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        let mut player = Client::with_grants(studio, sessions, "player", true, true);
+        let before = viewer.read(studio);
+        let start = request(&before, controls(json!({"playing":true})), false);
+        let running = player.viewport(studio, start, true);
+
+        let tool = request(&running, controls(json!({"tool":"eraser"})), false);
+        let denied = viewer.viewport(studio, tool.clone(), false);
+        assert_eq!(denied["code"], "permission_denied");
+        assert_eq!(denied["mutated"], false);
+        let eraser = writer.viewport(studio, tool, true);
+        let tab = request(&eraser, controls(json!({"context":"inspector"})), false);
+        let inspecting = writer.viewport(studio, tab, true);
+        assert_eq!(inspecting["studio_controls"]["context"], "inspector");
+        let undo = request(&inspecting, json!({"op":"viewport.undo"}), false);
+        let restored = writer.viewport(studio, undo, true);
+        assert_eq!(restored["studio_controls"], eraser["studio_controls"]);
+
+        // Commit Stop immediately after Undo. Its restore point must reflect
+        // the undone tab and the earlier, independent tool change.
+        let stop = request(&restored, controls(json!({"playing":false})), false);
+        let denied = writer.viewport(studio, stop.clone(), false);
+        assert_eq!(denied["code"], "permission_denied");
+        assert_eq!(denied["mutated"], false);
+        assert!(studio.pie.is_some());
+        let stopped = player.viewport(studio, stop, true);
+        assert_eq!(stopped["studio_controls"]["tool"], "eraser");
+        assert_eq!(stopped["studio_controls"]["context"], "tiles");
+        assert_eq!(stopped["studio_controls"]["playing"], false);
+        assert_eq!(
+            viewer.read(studio)["studio_controls"],
+            stopped["studio_controls"]
+        );
+        viewer.close(studio);
+        writer.close(studio);
+        player.close(studio);
     });
 }
 

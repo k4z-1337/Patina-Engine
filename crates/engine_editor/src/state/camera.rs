@@ -181,11 +181,8 @@ impl StudioState {
             allow_execution,
         )?;
         let next = proposed.studio_controls.unwrap_or(current);
-        if request.dry_run {
-            return Ok(proposed);
-        }
         if current.playing != next.playing {
-            if !allow_execution {
+            if !request.dry_run && !allow_execution {
                 return Err(ViewError {
                     code: "permission_denied",
                     path: "ops",
@@ -194,7 +191,10 @@ impl StudioState {
                     hint: "Preview the change or connect with --write --execute.",
                 });
             }
-            self.apply_play_target(next.playing)?;
+            self.apply_play_target(next.playing, request.dry_run)?;
+        }
+        if request.dry_run {
+            return Ok(proposed);
         }
         let mut status = self.view.history.execute_hosted(
             ViewRequest {
@@ -367,4 +367,66 @@ fn diagnostics_follow_scene_edits_and_undo_without_moving_the_camera() {
     studio.undo().unwrap();
     assert_eq!(studio.game_projection(), GridProjection::Orthogonal);
     assert_eq!(studio.camera().projection, diamond);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn play_preview_and_redo_check_the_runtime_world_without_consuming_history() {
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Particle test", 32);
+    let spawn = studio.selected_entity.unwrap();
+    studio
+        .set_scene_property(
+            "game_projection",
+            Some(serde_json::json!("isometric_2_to_1")),
+        )
+        .unwrap();
+    let play = ViewportOp::Studio {
+        controls: engine_scene::viewport::studio::StudioPatch {
+            playing: Some(true),
+            ..Default::default()
+        },
+    };
+    studio.apply_viewport(&[play], 0, false).unwrap();
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], 1, false)
+        .unwrap();
+
+    // A valid authored path with no image fails only when preparing the fork.
+    studio
+        .set_entity_property(
+            spawn,
+            engine_scene::particles::COMPONENT,
+            "image",
+            serde_json::json!("particles/missing.png"),
+            None,
+        )
+        .unwrap();
+    let before = studio.view_status().unwrap();
+    let revision = studio.undo.revision();
+    assert!(before.can_redo);
+    for op in [play, ViewportOp::Redo {}] {
+        let preview = studio
+            .apply_viewport(&[op], before.revision, true)
+            .unwrap_err();
+        assert_eq!(preview.code, "studio_play_failed");
+        assert!(
+            preview.got.contains("Cannot use particle image"),
+            "{preview}"
+        );
+        assert_eq!(studio.view_status().unwrap(), before);
+        assert!(studio.pie.is_none());
+        let error = studio
+            .apply_viewport(&[op], before.revision, false)
+            .unwrap_err();
+        assert_eq!(error.to_string(), preview.to_string());
+        assert_eq!(studio.view_status().unwrap(), before);
+        assert_eq!(studio.undo.revision(), revision);
+        assert!(studio.pie.is_none());
+    }
+    studio.undo().unwrap();
+    studio
+        .apply_viewport(&[ViewportOp::Redo {}], before.revision, false)
+        .unwrap();
+    assert!(studio.pie.is_some());
 }

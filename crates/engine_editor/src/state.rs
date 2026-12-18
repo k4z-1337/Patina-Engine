@@ -22,7 +22,8 @@ use engine_scene::{
     ValidationProblem,
 };
 use engine_script::{
-    InteractionIntent, PatinaBehavior, ScriptCardKind, ScriptRuntime, ScriptValue, Span,
+    CompileResult, DiagnosticSeverity, InteractionIntent, PatinaBehavior, ScriptCardKind,
+    ScriptRuntime, ScriptValue, Span,
 };
 use glam::{IVec2, UVec2, Vec2};
 
@@ -406,6 +407,26 @@ struct PlayMenuAudio {
 #[cfg(not(target_family = "wasm"))]
 fn menu_cue_warning(page: &str, cue: &str, reason: &str) -> String {
     format!("Game menu cue \"{cue}\" on page {page} is not played: {reason}")
+}
+
+/// A validated fork. Starting Play takes ownership of this same world.
+struct PreparedPlay {
+    session: PreviewSession,
+    fixed_controller: bool,
+    attached_behaviors: Vec<(SceneEntityId, String, BTreeMap<String, ScriptValue>)>,
+}
+
+/// Only an actual attempt to start Play can publish script diagnostics.
+enum PlayFeedback {
+    Ready,
+    Missing(String),
+    Blocked(String),
+    Diagnostic {
+        banner: String,
+        asset: String,
+        owner: SceneEntityId,
+        span: Span,
+    },
 }
 
 /// Live Play-In-Editor runtime wrapping an isolated `PreviewSession` (`S4`).
@@ -4787,29 +4808,18 @@ impl StudioState {
 
     // ---------------- Play-In-Editor (F5 / Stop Esc) ----------------
 
-    /// Forks an isolated `PreviewSession` from the current unsaved `self.doc` (`F5` / `▶ Play`)
-    /// and validates + starts all attached `.pscript` behaviors on the deterministic fixed-tick `ScriptRuntime`.
-    pub fn start_play(&mut self) -> Result<u64, SceneSdkError> {
-        if let Some(existing) = &self.pie {
-            return Ok(existing.session.fork_duration_us);
-        }
+    // A loose map can Play from held documents after its temporary folder
+    // disappears. Opening a project and saving a map retain stricter checks.
+    #[cfg(not(target_family = "wasm"))]
+    fn play_from_held_documents(&self) -> bool {
+        self.files.project_root.is_none()
+            && self.loaded_generation.as_ref().is_some_and(|(root, _)| {
+                std::fs::symlink_metadata(root)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
 
-        #[cfg(not(target_family = "wasm"))]
-        let _generation = {
-            // A loose map can still Play entirely from its held documents
-            // after its temporary folder disappears. Keep the stricter
-            // generation check for saves and all open project folders.
-            let offline = self.files.project_root.is_none()
-                && self.loaded_generation.as_ref().is_some_and(|(root, _)| {
-                    std::fs::symlink_metadata(root)
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                });
-            if offline {
-                None
-            } else {
-                self.active_project_read()?
-            }
-        };
+    fn checked_play_projection(&self) -> Result<GridProjection, SceneSdkError> {
         let projection = self.doc.game_projection()?;
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
@@ -4824,12 +4834,29 @@ impl StudioState {
                 reason: format!("{} — {} {}", issue.code, issue.message, issue.hint),
             })?;
         }
-        self.follow_game_projection();
+        Ok(projection)
+    }
 
-        // 1. Validate every `.pscript` asset attached to any entity in `self.doc` before cold-starting Play!
-        self.scripts.recompile_all_package();
-        let mut attached_behaviors: Vec<(SceneEntityId, String, BTreeMap<String, ScriptValue>)> =
-            Vec::new();
+    fn preview_start_play(&self) -> Result<(), SceneSdkError> {
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = if self.play_from_held_documents() {
+            None
+        } else {
+            self.project_generation_guard()?
+        };
+        let projection = self.checked_play_projection()?;
+        let package = self.scripts.drafts.compiled_package();
+        self.prepare_play(projection, |path| package.get(path), &mut None)
+            .map(drop)
+    }
+
+    fn prepare_play<'a>(
+        &self,
+        projection: GridProjection,
+        compiled: impl Fn(&str) -> Option<&'a CompileResult>,
+        feedback: &mut Option<PlayFeedback>,
+    ) -> Result<PreparedPlay, SceneSdkError> {
+        let mut attached_behaviors = Vec::new();
 
         let mut spawns = engine_scene::starter::platformer::PlayerSpawns::default();
         for (&eid, rec) in &self.doc.entities {
@@ -4862,14 +4889,13 @@ impl StudioState {
                 "asset",
                 &Value::String(asset_path.clone()),
             ) {
-                let banner = format!("Play didn't start: {refusal}");
-                self.scripts.blocked_play_banner = Some(banner.clone());
-                self.last_error_banner = Some(banner.clone());
-                self.log(LogLevel::Error, banner);
+                *feedback = Some(PlayFeedback::Blocked(format!(
+                    "Play didn't start: {refusal}"
+                )));
                 return Err(refusal);
             }
 
-            let Some(sdoc) = self.scripts.drafts.documents.get(&asset_path) else {
+            let Some(script) = compiled(&asset_path) else {
                 // A file Studio could not load is judged as validation judges it, refused with
                 // export's reason (unreadable, over the size cap, not UTF-8 text), never "missing".
                 #[cfg(not(target_family = "wasm"))]
@@ -4877,10 +4903,9 @@ impl StudioState {
                     self.validation_root().as_deref(),
                     &asset_path,
                 ) {
-                    let banner = format!("Play didn't start: {reason}");
-                    self.scripts.blocked_play_banner = Some(banner.clone());
-                    self.last_error_banner = Some(banner.clone());
-                    self.log(LogLevel::Error, banner);
+                    *feedback = Some(PlayFeedback::Blocked(format!(
+                        "Play didn't start: {reason}"
+                    )));
                     return Err(SceneSdkError::ValidationFailed {
                         component: "patina.behavior".to_owned(),
                         field: "asset".to_owned(),
@@ -4891,8 +4916,7 @@ impl StudioState {
                     "Play didn't start because `{asset_path}` (attached to #{}) is missing.",
                     eid.0
                 );
-                self.scripts.blocked_play_banner = Some(msg.clone());
-                self.last_error_banner = Some(msg.clone());
+                *feedback = Some(PlayFeedback::Missing(msg.clone()));
                 return Err(SceneSdkError::ValidationFailed {
                     component: "patina.behavior".to_owned(),
                     field: "asset".to_owned(),
@@ -4900,18 +4924,22 @@ impl StudioState {
                 });
             };
 
-            if let Some(first_err) = sdoc.first_error().cloned() {
+            if let Some(first_err) = script
+                .diagnostics
+                .iter()
+                .find(|d| d.severity == DiagnosticSeverity::Error)
+            {
                 let short_file = asset_path.rsplit('/').next().unwrap_or(&asset_path);
                 let banner = format!(
                     "Play didn't start because {short_file} line {} has an error ({}). Your draft is safe.",
                     first_err.span.line, first_err.code
                 );
-                self.scripts.open_script(&asset_path, Some(eid));
-                self.scripts.selected_diagnostic = Some(0);
-                self.scripts.selected_span = Some(first_err.span);
-                self.scripts.blocked_play_banner = Some(banner.clone());
-                self.last_error_banner = Some(banner.clone());
-                self.log(LogLevel::Error, banner.clone());
+                *feedback = Some(PlayFeedback::Diagnostic {
+                    banner: banner.clone(),
+                    asset: asset_path,
+                    owner: eid,
+                    span: first_err.span,
+                });
                 return Err(SceneSdkError::ValidationFailed {
                     component: "patina.behavior".to_owned(),
                     field: "asset".to_owned(),
@@ -4922,17 +4950,16 @@ impl StudioState {
             let mut overrides = BTreeMap::new();
             if let Some(obj) = beh_val.get("params").and_then(Value::as_object) {
                 // Judged as export judges them, against the artifact Play registers below.
-                let refused = sdoc.compile.artifact.as_ref().and_then(|art| {
+                let refused = script.artifact.as_ref().and_then(|art| {
                     engine_script::scene_play::param_problems(art, obj)
                         .into_iter()
                         .next()
                 });
                 if let Some(problem) = refused {
                     let reason = problem.refusal(eid.0, &asset_path);
-                    let banner = format!("Play didn't start: {reason}");
-                    self.scripts.blocked_play_banner = Some(banner.clone());
-                    self.last_error_banner = Some(banner.clone());
-                    self.log(LogLevel::Error, banner);
+                    *feedback = Some(PlayFeedback::Blocked(format!(
+                        "Play didn't start: {reason}"
+                    )));
                     return Err(SceneSdkError::ValidationFailed {
                         component: "patina.behavior".to_owned(),
                         field: "params".to_owned(),
@@ -4948,8 +4975,7 @@ impl StudioState {
             attached_behaviors.push((eid, asset_path, overrides));
         }
 
-        self.scripts.blocked_play_banner = None;
-
+        *feedback = Some(PlayFeedback::Ready);
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
         let fixed_controller = projection == GridProjection::Isometric2to1
             || session
@@ -4966,6 +4992,76 @@ impl StudioState {
         if fixed_controller {
             diamond_sprites::install(self, &mut session)?;
         }
+        Ok(PreparedPlay {
+            session,
+            fixed_controller,
+            attached_behaviors,
+        })
+    }
+
+    fn publish_play_feedback(&mut self, feedback: PlayFeedback) {
+        let (banner, log) = match feedback {
+            PlayFeedback::Ready => {
+                self.scripts.blocked_play_banner = None;
+                return;
+            }
+            PlayFeedback::Missing(banner) => (banner, false),
+            PlayFeedback::Blocked(banner) => (banner, true),
+            PlayFeedback::Diagnostic {
+                banner,
+                asset,
+                owner,
+                span,
+            } => {
+                self.scripts.open_script(&asset, Some(owner));
+                self.scripts.selected_diagnostic = Some(0);
+                self.scripts.selected_span = Some(span);
+                (banner, true)
+            }
+        };
+        self.scripts.blocked_play_banner = Some(banner.clone());
+        self.last_error_banner = Some(banner.clone());
+        if log {
+            self.log(LogLevel::Error, banner);
+        }
+    }
+
+    /// Forks an isolated `PreviewSession` from the current unsaved `self.doc` (`F5` / `▶ Play`)
+    /// and validates + starts all attached `.pscript` behaviors on the deterministic fixed-tick `ScriptRuntime`.
+    pub fn start_play(&mut self) -> Result<u64, SceneSdkError> {
+        if let Some(existing) = &self.pie {
+            return Ok(existing.session.fork_duration_us);
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = if self.play_from_held_documents() {
+            None
+        } else {
+            self.active_project_read()?
+        };
+        let projection = self.checked_play_projection()?;
+        self.follow_game_projection();
+        self.scripts.recompile_all_package();
+        let mut feedback = None;
+        let prepared = self.prepare_play(
+            projection,
+            |path| {
+                self.scripts
+                    .drafts
+                    .documents
+                    .get(path)
+                    .map(|doc| &doc.compile)
+            },
+            &mut feedback,
+        );
+        if let Some(notice) = feedback {
+            self.publish_play_feedback(notice);
+        }
+        let PreparedPlay {
+            mut session,
+            fixed_controller,
+            attached_behaviors,
+        } = prepared?;
         let fork_us = session.fork_duration_us;
 
         let saved_camera_center = self.view.camera.center_world;

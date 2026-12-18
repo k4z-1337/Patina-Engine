@@ -99,16 +99,25 @@ impl StudioState {
         }
     }
 
-    pub(super) fn apply_play_target(&mut self, playing: bool) -> Result<(), ViewError> {
+    pub(super) fn apply_play_target(
+        &mut self,
+        playing: bool,
+        dry_run: bool,
+    ) -> Result<(), ViewError> {
         if playing {
-            self.start_play().map_err(|error| ViewError {
+            let result = if dry_run {
+                self.preview_start_play()
+            } else {
+                self.start_play().map(drop)
+            };
+            result.map_err(|error| ViewError {
                 code: "studio_play_failed",
                 path: "ops[0].controls.playing",
                 expected: "a playable current scene".into(),
                 got: error.to_string(),
                 hint: "Resolve the scene or script diagnostics and preview again.",
             })?;
-        } else {
+        } else if !dry_run {
             self.stop_play();
         }
         Ok(())
@@ -121,6 +130,17 @@ impl StudioState {
         self.theme = next.theme.into();
         self.active_tool = next.tool.into();
         self.simple_tab = next.context.into();
+        // Stop restores the authoring controls. Keep explicit changes and
+        // their inverses, leaving temporary navigation (e.g. focus_problem)
+        // out of the saved state when an unrelated control changes.
+        if let Some(pie) = &mut self.pie {
+            if old.tool != next.tool {
+                pie.saved_tool = self.active_tool;
+            }
+            if old.context != next.context {
+                pie.saved_simple_tab = self.simple_tab;
+            }
+        }
         if old.drawer != next.drawer {
             self.ui_mode = if next.drawer == Drawer::Closed {
                 UiMode::Simple
