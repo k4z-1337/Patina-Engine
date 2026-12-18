@@ -102,37 +102,68 @@ fn digest(mut input: Value) -> String {
     sha256_hex(input.to_string().as_bytes())
 }
 
+/// Everything the build fingerprint covers, held by value so the digest is a
+/// pure function of it.
+pub(crate) struct BuildInputs {
+    version: &'static str,
+    workflow: &'static [&'static str],
+    signatures: Value,
+    tool_docs: &'static [(&'static str, &'static str)],
+    output_docs: &'static [(&'static str, &'static str, &'static str)],
+    docs: Value,
+}
+
+/// The running interface's inputs. `docs` is the docs fingerprint, which a
+/// test can replace to vary one input.
+pub(crate) fn build_inputs_with(docs: Value) -> BuildInputs {
+    let mut tools = schema::tools();
+    tools.extend(crate::progress::tools());
+    tools.extend(crate::project::cold_tools());
+    tools.extend(crate::project::upgrade_tools());
+    let signatures = tools
+        .iter()
+        .map(|t| {
+            let grants = [false, true]
+                .into_iter()
+                .flat_map(|write| [false, true].map(|execute| Permissions { write, execute }));
+            let access = grants
+                .map(|grant| listed(t, grant).map(|v| v["annotations"].clone()))
+                .collect::<Vec<_>>();
+            json!([t.name, t.description, t.input, access])
+        })
+        .collect::<Vec<_>>();
+    BuildInputs {
+        version: env!("CARGO_PKG_VERSION"),
+        workflow: &WORKFLOW,
+        signatures: json!(signatures),
+        tool_docs: schema::TOOL_DOCS,
+        output_docs: schema::OUTPUT_DOCS,
+        docs,
+    }
+}
+
+pub(crate) fn build_inputs() -> BuildInputs {
+    build_inputs_with(docs::fingerprint())
+}
+
+/// Sorted-key JSON hashed with SHA-256. The input holds no pointer-width,
+/// address or capacity value, so the result is the same on every target.
+pub(crate) fn build_digest(inputs: &BuildInputs) -> String {
+    let hash = digest(json!([
+        inputs.workflow,
+        inputs.signatures,
+        inputs.tool_docs,
+        inputs.output_docs,
+        inputs.docs
+    ]));
+    format!("{}+{}", inputs.version, hash)
+}
+
 /// Fingerprint the running interface. Distribution builds and local builds
 /// can share a package version while carrying different tools.
 pub(crate) fn build_id() -> String {
     static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| {
-        let mut tools = schema::tools();
-        tools.extend(crate::progress::tools());
-        tools.extend(crate::project::cold_tools());
-        tools.extend(crate::project::upgrade_tools());
-        let signatures = tools
-            .iter()
-            .map(|t| {
-                let grants = [false, true]
-                    .into_iter()
-                    .flat_map(|write| [false, true].map(|execute| Permissions { write, execute }));
-                let access = grants
-                    .map(|grant| listed(t, grant).map(|v| v["annotations"].clone()))
-                    .collect::<Vec<_>>();
-                json!([t.name, t.description, t.input, access])
-            })
-            .collect::<Vec<_>>();
-        let hash = digest(json!([
-            WORKFLOW,
-            signatures,
-            schema::TOOL_DOCS,
-            schema::OUTPUT_DOCS,
-            docs::fingerprint()
-        ]));
-        format!("{}+{}", env!("CARGO_PKG_VERSION"), hash)
-    })
-    .clone()
+    ID.get_or_init(|| build_digest(&build_inputs())).clone()
 }
 
 /// A cursor addresses only its original ordered, filtered result set. The
@@ -380,4 +411,157 @@ fn matches_page(hits: Vec<Value>, scope: Value, limit: u16, cursor: Option<&str>
         }
         end -= 1;
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_scene::{ComponentRegistry, FieldKind, PrefabRegistry};
+
+    fn digest_with(vocabulary: Value) -> String {
+        build_digest(&build_inputs_with(docs::fingerprint_with(vocabulary)))
+    }
+
+    #[test]
+    fn the_pure_digest_of_the_real_inputs_is_the_build_id() {
+        let id = build_id();
+        assert!(id.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")));
+        // Recomputed from fresh inputs, not read back from the OnceLock.
+        assert_eq!(build_digest(&build_inputs()), id);
+        assert_eq!(digest_with(docs::field_vocabulary()), id);
+    }
+
+    #[test]
+    fn a_vocabulary_change_moves_the_digest_with_no_registered_user() {
+        let id = build_id();
+        let version = docs::FIELD_SCHEMA_VERSION;
+        let next = version.checked_add(1).expect("version below u32::MAX");
+        assert_ne!(
+            digest_with(docs::vocabulary(next, docs::CANONICAL_KINDS)),
+            id
+        );
+        // The changed bounds appear in no registered field, so only the
+        // vocabulary can move the digest.
+        let unused = FieldKind::Int {
+            min: Some(-7),
+            max: Some(7),
+        };
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        engine_scene::starter::register_starter_pack(&mut registry, &mut PrefabRegistry::new());
+        assert!(
+            registry
+                .iter()
+                .flat_map(|c| c.fields)
+                .chain(engine_scene::metadata::FIELDS)
+                .all(|f| schema::field(f.kind) != schema::field(unused))
+        );
+        let mut kinds = docs::CANONICAL_KINDS.to_vec();
+        let int = kinds.iter().position(|k| k.0 == "int").expect("int kind");
+        kinds[int].2 = unused;
+        assert_ne!(digest_with(docs::vocabulary(version, &kinds)), id);
+        let mut renamed = docs::CANONICAL_KINDS.to_vec();
+        renamed[0].0 = "number";
+        assert_ne!(digest_with(docs::vocabulary(version, &renamed)), id);
+        let fewer = &docs::CANONICAL_KINDS[1..];
+        assert_ne!(digest_with(docs::vocabulary(version, fewer)), id);
+    }
+
+    #[test]
+    fn a_second_registry_with_a_game_component_leaves_the_build_alone() {
+        let id = build_id();
+        let mut game = ComponentRegistry::with_engine_defaults();
+        // Copy a built-in under a new ID rather than write a descriptor literal.
+        let mut lantern = *game.get("engine.name").expect("built-in name");
+        lantern.stable_id = "game.c15_lantern";
+        lantern.display_name = "Lantern";
+        game.register(lantern);
+        assert_eq!(build_digest(&build_inputs()), id);
+        assert_eq!(build_id(), id);
+        let query = json!({"query":"game.c15_lantern","kind":"schema"});
+        let found = docs(&game, false, query.clone()).expect("search");
+        assert_eq!(found["build"], id);
+        assert_eq!(found["matches"][0]["component"], "game.c15_lantern");
+        let plain = docs(&ComponentRegistry::with_engine_defaults(), false, query);
+        assert_eq!(plain.expect("search")["total"], 0);
+    }
+
+    /// Every `FieldKind` variant is in the vocabulary, so a schema change to a
+    /// kind no registered field uses still moves build_id. The match has no
+    /// wildcard: a new variant fails to compile here until it is placed.
+    #[test]
+    fn every_field_kind_is_in_the_vocabulary_or_excluded_by_name() {
+        fn vocabulary_name(kind: FieldKind) -> Option<&'static str> {
+            match kind {
+                FieldKind::Float {
+                    min: None,
+                    max: None,
+                } => Some("float"),
+                FieldKind::Float { .. } => Some("float_bounded"),
+                FieldKind::Int { .. } => Some("int"),
+                FieldKind::Bool => Some("bool"),
+                FieldKind::Vec2 => Some("vec2"),
+                FieldKind::IVec2 => Some("ivec2"),
+                FieldKind::Color => Some("color"),
+                FieldKind::String => Some("string"),
+                FieldKind::Text => Some("text"),
+                FieldKind::Enum(_) => Some("enum"),
+                FieldKind::Asset { .. } => Some("asset"),
+                FieldKind::Json => Some("json"),
+                // Its schema is each field's own and is hashed with the
+                // registered components.
+                FieldKind::ValidatedJson(_) => None,
+            }
+        }
+        let names: Vec<&str> = docs::CANONICAL_KINDS.iter().map(|k| k.0).collect();
+        for &(name, _, kind) in docs::CANONICAL_KINDS {
+            assert_eq!(
+                vocabulary_name(kind),
+                Some(name),
+                "{name} is listed under another name"
+            );
+        }
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        engine_scene::starter::register_starter_pack(&mut registry, &mut PrefabRegistry::new());
+        for field in registry
+            .iter()
+            .flat_map(|c| c.fields)
+            .chain(engine_scene::metadata::FIELDS)
+        {
+            if let Some(name) = vocabulary_name(field.kind) {
+                assert!(
+                    names.contains(&name),
+                    "{} uses {name}, missing from the vocabulary",
+                    field.name
+                );
+            }
+        }
+    }
+
+    /// The exact vocabulary bytes. They hold no pointer-width value, and
+    /// serde_json prints each f64 as its shortest round-trip form. MCP builds
+    /// only for native targets, so this is not checked on Wasm. A change here
+    /// changes build_id.
+    #[test]
+    fn the_field_vocabulary_bytes_are_pinned() {
+        let mut vocabulary = docs::field_vocabulary();
+        vocabulary.sort_all_objects();
+        assert_eq!(vocabulary.to_string(), VOCABULARY_V1);
+    }
+
+    const VOCABULARY_V1: &str = concat!(
+        r#"[1,["#,
+        r#"["float","Number with no bounds.",{"type":"number"}],"#,
+        r#"["float_bounded","Number with an inclusive minimum and maximum.",{"maximum":1.0,"minimum":0.0,"type":"number"}],"#,
+        r#"["int","Integer with no bounds.",{"type":"integer"}],"#,
+        r#"["bool","true or false.",{"type":"boolean"}],"#,
+        r#"["vec2","Two numbers, [x, y].",{"items":{"type":"number"},"maxItems":2,"minItems":2,"type":"array"}],"#,
+        r#"["ivec2","Two integers, [x, y].",{"items":{"type":"integer"},"maxItems":2,"minItems":2,"type":"array"}],"#,
+        r#"["color","Four numbers from 0 to 1, [r, g, b, a].",{"items":{"maximum":1,"minimum":0,"type":"number"},"maxItems":4,"minItems":4,"type":"array"}],"#,
+        r#"["string","Single-line text.",{"type":"string"}],"#,
+        r#"["text","Multi-line text.",{"type":"string"}],"#,
+        r#"["enum","One name from the listed values.",{"enum":["a"],"type":"string"}],"#,
+        r#"["asset","Project asset path. x-patina-asset names the asset family.",{"type":"string","x-patina-asset":"image"}],"#,
+        r#"["json","Any JSON value.",{}]"#,
+        r#"]]"#,
+    );
 }

@@ -196,6 +196,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "by",
         "On revision_conflict: the newest change since expected_revision: its actor, entry and change (edit, undo or redo).",
     ),
+    (
+        "docs_search",
+        "field_kind",
+        "A schema match for a built-in field kind (float, float_bounded, int, bool, vec2, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
+    ),
 ];
 
 /// What a tool does in full, for `docs_search`: tools/list carries a short description to stay
@@ -376,7 +381,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "docs_search",
-        "Search the live component and property descriptions by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue. To request more results, pass nextCursor as cursor with the same query and kind.",
+        "Search live component, property and field-kind docs by substring. Limit to kind schema, script, tool or skill. Use expected_build to verify this catalogue. To request more results, pass nextCursor as cursor with the same query and kind.",
     ),
     (
         "tool_search",

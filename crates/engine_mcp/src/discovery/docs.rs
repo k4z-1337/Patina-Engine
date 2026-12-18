@@ -5,7 +5,7 @@ use crate::{
     schema,
     session::{ToolResult, failure},
 };
-use engine_scene::{ComponentRegistry, PrefabRegistry};
+use engine_scene::{ComponentRegistry, FieldKind, PrefabRegistry};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -133,9 +133,101 @@ fn manual() -> Vec<Value> {
     })).collect()
 }
 
-/// Also include the reflected field schemas and the exact F1 vocabulary.
-/// Extra components registered by a game are searched from the live registry.
+/// Version of the field-schema vocabulary. Bump it when a schema keyword's
+/// meaning changes while the emitted JSON stays the same, so `build_id` moves.
+pub(crate) const FIELD_SCHEMA_VERSION: u32 = 1;
+
+/// A named, described field kind with concrete arguments.
+pub(super) type CanonicalKind = (&'static str, &'static str, FieldKind);
+
+/// One instance of each field kind, with concrete arguments where a kind
+/// takes them, so the build fingerprint covers every schema form even when no
+/// registered component uses it. `ValidatedJson` is absent: its schema is the
+/// per-field `JsonField::schema`, fingerprinted through the components that
+/// register it.
+pub(super) const CANONICAL_KINDS: &[CanonicalKind] = &[
+    (
+        "float",
+        "Number with no bounds.",
+        FieldKind::Float {
+            min: None,
+            max: None,
+        },
+    ),
+    (
+        "float_bounded",
+        "Number with an inclusive minimum and maximum.",
+        FieldKind::Float {
+            min: Some(0.0),
+            max: Some(1.0),
+        },
+    ),
+    (
+        "int",
+        "Integer with no bounds.",
+        FieldKind::Int {
+            min: None,
+            max: None,
+        },
+    ),
+    ("bool", "true or false.", FieldKind::Bool),
+    ("vec2", "Two numbers, [x, y].", FieldKind::Vec2),
+    ("ivec2", "Two integers, [x, y].", FieldKind::IVec2),
+    (
+        "color",
+        "Four numbers from 0 to 1, [r, g, b, a].",
+        FieldKind::Color,
+    ),
+    ("string", "Single-line text.", FieldKind::String),
+    ("text", "Multi-line text.", FieldKind::Text),
+    (
+        "enum",
+        "One name from the listed values.",
+        FieldKind::Enum(&["a"]),
+    ),
+    (
+        "asset",
+        "Project asset path. x-patina-asset names the asset family.",
+        FieldKind::Asset { kind: "image" },
+    ),
+    ("json", "Any JSON value.", FieldKind::Json),
+];
+
+/// The vocabulary fingerprint for a given version and set of kinds. Pure, so
+/// tests can change one input and watch the digest change.
+pub(super) fn vocabulary(version: u32, kinds: &[CanonicalKind]) -> Value {
+    let kinds = kinds
+        .iter()
+        .map(|&(name, description, kind)| json!([name, description, schema::field(kind)]))
+        .collect::<Vec<_>>();
+    json!([version, kinds])
+}
+
+pub(super) fn field_vocabulary() -> Value {
+    vocabulary(FIELD_SCHEMA_VERSION, CANONICAL_KINDS)
+}
+
+/// The searchable form of the vocabulary, under `kind: "schema"`.
+fn kind_entries() -> Vec<Value> {
+    CANONICAL_KINDS
+        .iter()
+        .map(|&(name, description, kind)| {
+            json!({
+                "field_kind":name,"description":description,"schema":schema::field(kind),
+                "schema_version":FIELD_SCHEMA_VERSION
+            })
+        })
+        .collect()
+}
+
+/// Also include the reflected field schemas, the exact F1 vocabulary and the
+/// field-kind vocabulary. Extra components registered by a game are searched
+/// from the live registry and never change the fingerprint.
 pub(super) fn fingerprint() -> Value {
+    fingerprint_with(field_vocabulary())
+}
+
+pub(super) fn fingerprint_with(vocabulary: Value) -> Value {
     let mut registry = ComponentRegistry::with_engine_defaults();
     engine_scene::starter::register_starter_pack(&mut registry, &mut PrefabRegistry::new());
     let components = registry.iter().map(schema::describe).collect::<Vec<_>>();
@@ -143,7 +235,7 @@ pub(super) fn fingerprint() -> Value {
         .iter()
         .map(|field| json!([field.name, field.tooltip, schema::field(field.kind)]))
         .collect::<Vec<_>>();
-    json!([components, properties, manual(), skills()])
+    json!([components, properties, manual(), skills(), vocabulary])
 }
 
 pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> ToolResult {
@@ -177,6 +269,11 @@ pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> 
                 .iter()
                 .any(|&k| contains(hit, k, &needle))
         }));
+        hits.extend(kind_entries().into_iter().filter(|hit| {
+            ["field_kind", "description"]
+                .iter()
+                .any(|&k| contains(hit, k, &needle))
+        }));
     }
     if include("script") {
         hits.extend(manual().into_iter().filter(|hit| {
@@ -195,7 +292,15 @@ pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> 
     // Place exact identifiers before incidental mentions. Preserve catalogue
     // order within each rank, including the engine's permission tier order.
     hits.sort_by_key(|hit| {
-        let fields = ["component", "field", "script", "tool", "output", "skill"];
+        let fields = [
+            "component",
+            "field",
+            "field_kind",
+            "script",
+            "tool",
+            "output",
+            "skill",
+        ];
         let mut best = 2u8;
         for key in fields {
             if let Some(value) = hit[key].as_str() {

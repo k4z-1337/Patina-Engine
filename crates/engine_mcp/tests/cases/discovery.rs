@@ -571,3 +571,58 @@ fn a_misspelled_tool_points_back_to_the_granted_catalogue_over_stdio_and_batch()
         assert_eq!(&details, issue);
     }
 }
+
+/// The field-kind vocabulary that build_id covers is searchable with this
+/// build, and each entry's schema is what schema_describe publishes for a
+/// registered field of that kind.
+#[test]
+fn docs_search_finds_the_field_kind_vocabulary_of_this_build() {
+    let dir = tempfile::tempdir().unwrap();
+    initial()
+        .save_to_path(&dir.path().join("map.scene.json"))
+        .unwrap();
+    let mut c = client(dir.path(), false, false, false, None);
+    let build = c.call("tool_search", json!({"name":"docs_search"}), true)["build"].clone();
+    let mut published = |component: &str, key: &str| {
+        let described = c.call("schema_describe", json!({"component":component}), true);
+        described["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap_or_else(|| panic!("{component}.{key} in {described}"))["schema"]
+            .clone()
+    };
+    let pairs = [
+        ("vec2", published("engine.transform", "xy")),
+        ("string", published("engine.name", "value")),
+    ];
+    for (kind, schema) in pairs {
+        let docs = c.call(
+            "docs_search",
+            json!({"query":kind,"kind":"schema","expected_build":build}),
+            true,
+        );
+        assert_eq!(docs["build"], build);
+        let hit = &docs["matches"][0];
+        assert_eq!(hit["field_kind"], kind, "{docs}");
+        assert_eq!(hit["schema_version"], 1);
+        assert_eq!(hit["schema"], schema);
+    }
+    // The kind itself, then docs_search's own output docs, which list it.
+    let bounded = c.call("docs_search", json!({"query":"float_bounded"}), true);
+    assert_eq!(bounded["total"], 2, "{bounded}");
+    assert_eq!(bounded["matches"][0]["field_kind"], "float_bounded");
+    assert_eq!(
+        bounded["matches"][0]["schema"],
+        json!({"type":"number","minimum":0.0,"maximum":1.0})
+    );
+    // Other kinds of search never return the vocabulary.
+    let tools = c.call(
+        "docs_search",
+        json!({"query":"float_bounded","kind":"tool"}),
+        true,
+    );
+    assert_eq!(tools["total"], 1, "{tools}");
+    assert!(tools["matches"][0].get("field_kind").is_none(), "{tools}");
+}

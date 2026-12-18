@@ -244,7 +244,7 @@ const ORIGINAL_HELP: &[(&str, &str)] = &[
     ),
     (
         "docs_search",
-        "Search the live component and property descriptions by substring.",
+        "Search live component, property and field-kind docs by substring.",
     ),
     (
         "entity_get",
