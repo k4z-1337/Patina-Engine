@@ -10801,6 +10801,8 @@ A fourth follow-up (hub #4421) moves that reader into one `tests/common` module 
 
 A closing audit (hub #4424) found no other reader copy and no device open outside the helpers. In engine_gpu's hardening tests, the s47 compute check now reads whether a GPU is required through the same `gpu_run_required` helper as `gpu_or_skip` (hub #4427).
 
+The engine itself now fails closed the same way (hub #4448, item D). When `GpuDevice` opens or recreates a device on native targets, it reads `PATINA_EXPECT_GPU_BACKEND` as raw bytes. A value that is set but not valid UTF-8 fails with `NoAdapter`, where it used to be ignored. `validate_expected_backend` now fails on a set but blank or whitespace-only value, where it used to allow any backend. An unset variable still allows any backend. Its errors name every value it accepts: `vulkan`, `gl`, `metal`, `dx12` and `webgpu`. Before, they named only `vulkan` and `gl`. The names and the error text come from one table. New unit tests in `device.rs` cover the non-UTF-8 and blank cases and the error text. The hardening test checks each accepted name, padded and uppercased, against a matching and a mismatched adapter. The native `lean_proof` example on lavapipe passes when the variable is unset or `vulkan`. It fails with the new error when the variable is empty, a single space, `vulkan` plus a 0xFF byte, or `gl`.
+
 On Homebase, the engine_gpu and engine_gpu_3d tests passed 344 per GPU leg. The Vulkan leg printed no capability skip. The GL leg printed 16 skip lines. Every refusal assert behind them passed. The timestamp and culled-strip skips have no single refusal to check. A temporary probe that turned binding arrays off showed the Vulkan assert failing. The probe was then deleted.
 
 Still open:

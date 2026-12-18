@@ -2191,10 +2191,42 @@ fn fs_main() -> @location(0) vec4<f32> {
 fn validate_expected_backend_enforces_exact_ci_backend_and_rejects_aliases_fail_closed() {
     use engine_gpu::{BackendKind, validate_expected_backend};
 
+    // Unset means any backend.
     assert!(validate_expected_backend(BackendKind::Vulkan, "lvp", None).is_ok());
-    assert!(validate_expected_backend(BackendKind::Vulkan, "lvp", Some("   ")).is_ok());
-    assert!(validate_expected_backend(BackendKind::Vulkan, "lvp", Some("vulkan")).is_ok());
-    assert!(validate_expected_backend(BackendKind::Gl, "llvmpipe", Some("GL")).is_ok());
+    assert!(validate_expected_backend(BackendKind::Metal, "apple", None).is_ok());
+
+    // Each accepted name requires exactly its backend, trimmed and case-insensitive.
+    for (name, backend) in [
+        ("vulkan", BackendKind::Vulkan),
+        ("gl", BackendKind::Gl),
+        ("metal", BackendKind::Metal),
+        ("dx12", BackendKind::Dx12),
+        ("webgpu", BackendKind::BrowserWebGpu),
+    ] {
+        assert!(validate_expected_backend(backend, "adapter", Some(name)).is_ok());
+        let padded_upper = format!("  {}\t", name.to_ascii_uppercase());
+        assert!(validate_expected_backend(backend, "adapter", Some(&padded_upper)).is_ok());
+        let other = if backend == BackendKind::Gl {
+            BackendKind::Vulkan
+        } else {
+            BackendKind::Gl
+        };
+        assert!(
+            validate_expected_backend(other, "adapter", Some(name)).is_err(),
+            "`{name}` must reject a {other:?} adapter"
+        );
+    }
+
+    // Set but blank or whitespace-only fails closed instead of meaning "any backend".
+    for blank in ["", " ", "   ", "\t\n"] {
+        let err = validate_expected_backend(BackendKind::Vulkan, "lvp", Some(blank))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("PATINA_EXPECT_GPU_BACKEND is set but blank"),
+            "blank {blank:?} must fail closed: {err}"
+        );
+    }
 
     let mismatch = validate_expected_backend(BackendKind::Gl, "llvmpipe", Some("vulkan"))
         .unwrap_err()
@@ -2202,9 +2234,12 @@ fn validate_expected_backend_enforces_exact_ci_backend_and_rejects_aliases_fail_
     assert!(mismatch.contains("PATINA_EXPECT_GPU_BACKEND required Vulkan adapter, got Gl"));
 
     for bad_alias in ["vk", "gles", "opengl", "vulkan,gl", "bogus"] {
+        let err = validate_expected_backend(BackendKind::Vulkan, "lvp", Some(bad_alias))
+            .unwrap_err()
+            .to_string();
         assert!(
-            validate_expected_backend(BackendKind::Vulkan, "lvp", Some(bad_alias)).is_err(),
-            "alias/invalid value `{bad_alias}` must fail closed"
+            err.contains(r#"expected exactly one of "vulkan", "gl", "metal", "dx12" or "webgpu""#),
+            "alias/invalid value `{bad_alias}` must fail closed naming every accepted value: {err}"
         );
     }
 }

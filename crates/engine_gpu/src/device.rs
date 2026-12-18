@@ -763,9 +763,11 @@ impl GpuDevice {
     ) -> Result<Self, GpuError> {
         let probe = AdapterProbe::from_adapter(&adapter);
         #[cfg(not(target_family = "wasm"))]
-        if let Ok(expect_raw) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
-            validate_expected_backend(probe.backend, &probe.adapter_name, Some(&expect_raw))?;
-        }
+        validate_expected_backend_env(
+            probe.backend,
+            &probe.adapter_name,
+            std::env::var_os("PATINA_EXPECT_GPU_BACKEND").as_deref(),
+        )?;
         let plan = plan_device_request(&probe, policy);
 
         let ((device, queue), forced_compat, fallback_reason) = match request_device_attempt(
@@ -923,9 +925,11 @@ impl GpuDevice {
         let adapter = request_adapter(&self.instance, None, &self.policy).await?;
         let probe = AdapterProbe::from_adapter(&adapter);
         #[cfg(not(target_family = "wasm"))]
-        if let Ok(expect_raw) = std::env::var("PATINA_EXPECT_GPU_BACKEND") {
-            validate_expected_backend(probe.backend, &probe.adapter_name, Some(&expect_raw))?;
-        }
+        validate_expected_backend_env(
+            probe.backend,
+            &probe.adapter_name,
+            std::env::var_os("PATINA_EXPECT_GPU_BACKEND").as_deref(),
+        )?;
         let plan = plan_device_request(&probe, &self.policy);
 
         let ((device, queue), forced_compat, fallback_reason) = match request_device_attempt(
@@ -6676,41 +6680,74 @@ impl ComputePassEncoder<'_> {
     }
 }
 
+/// The exact `PATINA_EXPECT_GPU_BACKEND` names [`validate_expected_backend`] accepts, and the
+/// backend each one requires. The error text is built from this table, so it always names every
+/// accepted value.
+const EXPECTED_BACKEND_NAMES: [(&str, crate::BackendKind); 5] = [
+    ("vulkan", crate::BackendKind::Vulkan),
+    ("gl", crate::BackendKind::Gl),
+    ("metal", crate::BackendKind::Metal),
+    ("dx12", crate::BackendKind::Dx12),
+    ("webgpu", crate::BackendKind::BrowserWebGpu),
+];
+
+/// `"vulkan", "gl", "metal", "dx12" or "webgpu"`, for error text.
+fn accepted_backend_names() -> String {
+    let quoted: Vec<String> = EXPECTED_BACKEND_NAMES
+        .iter()
+        .map(|(name, _)| format!("{name:?}"))
+        .collect();
+    match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => quoted.concat(),
+    }
+}
+
 /// Validates a negotiated [`crate::BackendKind`] against an optional `PATINA_EXPECT_GPU_BACKEND`
 /// value fail-closed (used by CI's `gpu-tests` matrix to guarantee the exact requested backend).
 ///
-/// - `None` or whitespace-only passes without restriction.
-/// - Exact `"vulkan"`, `"gl"`, `"metal"`, `"dx12"`, or `"webgpu"` requires that exact backend.
-/// - Shorthand aliases (`"vk"`, `"gles"`, `"opengl"`) and multi-backend lists (`"vulkan,gl"`)
-///   fail closed with [`GpuError::NoAdapter`].
+/// - `None` (the variable is unset) passes without restriction.
+/// - A set but blank or whitespace-only value fails closed with [`GpuError::NoAdapter`]: a
+///   malformed CI setting never silently means "any backend".
+/// - Exact `"vulkan"`, `"gl"`, `"metal"`, `"dx12"`, or `"webgpu"` (trimmed, case-insensitive)
+///   requires that exact backend.
+/// - Shorthand aliases (`"vk"`, `"gles"`, `"opengl"`), multi-backend lists (`"vulkan,gl"`) and
+///   any other value fail closed with [`GpuError::NoAdapter`].
+///
+/// [`GpuDevice`] reads the variable itself on native targets and also fails closed when it is
+/// set but not valid UTF-8.
 pub fn validate_expected_backend(
     actual: crate::BackendKind,
     adapter_name: &str,
     patina_expect: Option<&str>,
 ) -> Result<(), GpuError> {
-    let Some(raw) = patina_expect.filter(|s| !s.trim().is_empty()) else {
+    let Some(raw) = patina_expect else {
         return Ok(());
     };
-    let expected = match raw.trim().to_ascii_lowercase().as_str() {
-        "vulkan" => crate::BackendKind::Vulkan,
-        "gl" => crate::BackendKind::Gl,
-        "metal" => crate::BackendKind::Metal,
-        "dx12" => crate::BackendKind::Dx12,
-        "webgpu" => crate::BackendKind::BrowserWebGpu,
-        "vk" | "gles" | "opengl" => {
-            return Err(GpuError::NoAdapter {
-                detail: format!(
-                    "GPU test fail-closed: unsupported backend alias PATINA_EXPECT_GPU_BACKEND={raw:?}; aliases (\"vk\", \"gles\", \"opengl\") are rejected — specify exact \"vulkan\" or \"gl\""
-                ),
-            });
-        }
-        _ => {
-            return Err(GpuError::NoAdapter {
-                detail: format!(
-                    "GPU test fail-closed: invalid PATINA_EXPECT_GPU_BACKEND={raw:?}; expected exact \"vulkan\" or \"gl\""
-                ),
-            });
-        }
+    let name = raw.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Err(GpuError::NoAdapter {
+            detail: format!(
+                "GPU test fail-closed: PATINA_EXPECT_GPU_BACKEND is set but blank ({raw:?}); name exactly one of {}, or unset it to allow any backend",
+                accepted_backend_names()
+            ),
+        });
+    }
+    let Some(&(_, expected)) = EXPECTED_BACKEND_NAMES
+        .iter()
+        .find(|(accepted, _)| *accepted == name)
+    else {
+        let kind = if matches!(name.as_str(), "vk" | "gles" | "opengl") {
+            "unsupported backend alias"
+        } else {
+            "invalid"
+        };
+        return Err(GpuError::NoAdapter {
+            detail: format!(
+                "GPU test fail-closed: {kind} PATINA_EXPECT_GPU_BACKEND={raw:?}; aliases (\"vk\", \"gles\", \"opengl\") and multi-backend lists are rejected — expected exactly one of {}",
+                accepted_backend_names()
+            ),
+        });
     };
     if actual == expected {
         Ok(())
@@ -6721,6 +6758,30 @@ pub fn validate_expected_backend(
             ),
         })
     }
+}
+
+/// Validates `actual` against a raw `PATINA_EXPECT_GPU_BACKEND` environment value.
+///
+/// `None` (unset) passes. A set value that is not valid UTF-8 fails closed instead of being
+/// ignored; every other value goes through [`validate_expected_backend`].
+#[cfg(not(target_family = "wasm"))]
+fn validate_expected_backend_env(
+    actual: crate::BackendKind,
+    adapter_name: &str,
+    raw: Option<&std::ffi::OsStr>,
+) -> Result<(), GpuError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let Some(value) = raw.to_str() else {
+        return Err(GpuError::NoAdapter {
+            detail: format!(
+                "GPU test fail-closed: PATINA_EXPECT_GPU_BACKEND is set but not valid UTF-8 ({raw:?}); name exactly one of {}, or unset it to allow any backend",
+                accepted_backend_names()
+            ),
+        });
+    };
+    validate_expected_backend(actual, adapter_name, Some(value))
 }
 
 /// Selects a portable 8-bit swapchain surface format preferring linear vs. sRGB per `prefer_srgb`.
@@ -6798,4 +6859,77 @@ async fn request_device_attempt(
         })
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod expected_backend_tests {
+    use super::*;
+    use crate::BackendKind;
+
+    #[test]
+    fn error_text_names_every_accepted_backend() {
+        assert_eq!(
+            accepted_backend_names(),
+            "\"vulkan\", \"gl\", \"metal\", \"dx12\" or \"webgpu\""
+        );
+        for bad in ["", "  ", "vk", "bogus"] {
+            let detail = validate_expected_backend(BackendKind::Vulkan, "lvp", Some(bad))
+                .unwrap_err()
+                .to_string();
+            for (name, _) in EXPECTED_BACKEND_NAMES {
+                assert!(
+                    detail.contains(&format!("{name:?}")),
+                    "error for {bad:?} must name {name:?}: {detail}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn env_reader_passes_unset_and_delegates_utf8_values() {
+        use std::ffi::OsStr;
+        assert!(validate_expected_backend_env(BackendKind::Gl, "llvmpipe", None).is_ok());
+        assert!(
+            validate_expected_backend_env(BackendKind::Gl, "llvmpipe", Some(OsStr::new(" GL ")))
+                .is_ok()
+        );
+        let blank =
+            validate_expected_backend_env(BackendKind::Gl, "llvmpipe", Some(OsStr::new("")))
+                .unwrap_err()
+                .to_string();
+        assert!(blank.contains("set but blank"), "{blank}");
+        let mismatch =
+            validate_expected_backend_env(BackendKind::Gl, "llvmpipe", Some(OsStr::new("vulkan")))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            mismatch.contains("PATINA_EXPECT_GPU_BACKEND required Vulkan adapter, got Gl"),
+            "{mismatch}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_reader_fails_closed_on_non_utf8_unix() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"vulkan\xff");
+        let detail = validate_expected_backend_env(BackendKind::Vulkan, "lvp", Some(raw))
+            .unwrap_err()
+            .to_string();
+        assert!(detail.contains("set but not valid UTF-8"), "{detail}");
+        assert!(detail.contains("\"webgpu\""), "{detail}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn env_reader_fails_closed_on_non_utf8_windows() {
+        use std::os::windows::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_wide(&[0x0076, 0xD800]);
+        let detail =
+            validate_expected_backend_env(BackendKind::Vulkan, "lvp", Some(raw.as_os_str()))
+                .unwrap_err()
+                .to_string();
+        assert!(detail.contains("set but not valid UTF-8"), "{detail}");
+    }
 }
