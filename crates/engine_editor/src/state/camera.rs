@@ -322,14 +322,13 @@ impl StudioState {
     pub(crate) fn camera_zoom_index_mut(&mut self) -> &mut usize {
         &mut self.view.camera.zoom_index
     }
+    #[cfg(test)]
     pub(crate) fn camera_show_grid_mut(&mut self) -> &mut bool {
         &mut self.view.camera.show_grid
     }
+    #[cfg(test)]
     pub(crate) fn camera_show_frame_mut(&mut self) -> &mut bool {
         &mut self.view.camera.show_camera_frame
-    }
-    pub(crate) fn camera_show_collision_mut(&mut self) -> &mut bool {
-        &mut self.view.camera.show_collision
     }
 }
 

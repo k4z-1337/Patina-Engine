@@ -120,6 +120,29 @@ pub struct StudioUiInteraction {
 }
 
 impl StudioUiInteraction {
+    fn draw_gizmos(
+        &mut self,
+        ui: &Ui,
+        studio: &StudioState,
+        rect: Rect,
+        vp_px_vec: Vec2,
+        ppp: f32,
+    ) {
+        let controls = studio.controls();
+        if controls.lighting_gizmos && studio.pie.is_none() {
+            self.lighting_gizmos.draw(ui, studio, rect, vp_px_vec, ppp);
+        }
+        if controls.physics_gizmos {
+            self.physics_gizmos.draw(ui, studio, rect, vp_px_vec, ppp);
+        }
+        if controls.spline_gizmos {
+            self.spline_gizmos.draw(ui, studio, rect, vp_px_vec, ppp);
+        }
+        if controls.rig_gizmos {
+            self.rig_gizmos.draw(ui, studio, rect, vp_px_vec, ppp);
+        }
+    }
+
     pub(crate) fn network_stats(&self, origin: u64) -> engine_debug::studio_stats::Network {
         self.net_panel.measured(origin)
     }
@@ -826,36 +849,66 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             ui.separator();
-            if ui
-                .selectable_value(&mut studio.ui_mode, UiMode::Simple, "Simple Mode  (F4)")
-                .clicked()
-            {
-                ui.close();
-            }
-            if ui
-                .selectable_value(
-                    &mut studio.ui_mode,
-                    UiMode::Advanced,
-                    "Advanced Dock Mode  (F4)",
-                )
-                .clicked()
-            {
-                ui.close();
+            for (mode, label) in [
+                (UiMode::Simple, "Simple Mode  (F4)"),
+                (UiMode::Advanced, "Advanced Dock Mode  (F4)"),
+            ] {
+                let selected = studio.ui_mode == mode;
+                if ui.selectable_label(selected, label).clicked() {
+                    if !selected {
+                        studio.execute_command_action(CommandAction::ToggleUiMode);
+                    }
+                    ui.close();
+                }
             }
             ui.separator();
-            if ui
-                .checkbox(&mut studio.focus_map_view, "Focus Map View  (F11)")
-                .clicked()
-            {
+            let mut focus = studio.focus_map_view;
+            if ui.checkbox(&mut focus, "Focus Map View  (F11)").changed() {
+                studio.execute_command_action(CommandAction::ToggleFocusView);
                 ui.close();
             }
-            ui.checkbox(&mut ui_state.lighting_gizmos.visible, "Lighting gizmos");
-            ui.checkbox(&mut ui_state.physics_gizmos.visible, "Physics gizmos");
-            ui.checkbox(&mut ui_state.rig_gizmos.visible, "Rig gizmos");
-            ui.checkbox(&mut ui_state.spline_gizmos.visible, "Spline gizmos");
-            ui.checkbox(studio.camera_show_grid_mut(), "Tile Grid  (H)");
-            ui.checkbox(studio.camera_show_collision_mut(), "Collision Overlay  (C)");
-            ui.checkbox(studio.camera_show_frame_mut(), "640×360 Game Camera Frame");
+            let current = studio.controls();
+            let mut toggle = |label: &str, mut enabled: bool| {
+                ui.checkbox(&mut enabled, label)
+                    .changed()
+                    .then_some(enabled)
+            };
+            let gizmos = engine_scene::viewport::studio::StudioPatch {
+                lighting_gizmos: toggle("Lighting gizmos", current.lighting_gizmos),
+                physics_gizmos: toggle("Physics gizmos", current.physics_gizmos),
+                rig_gizmos: toggle("Rig gizmos", current.rig_gizmos),
+                spline_gizmos: toggle("Spline gizmos", current.spline_gizmos),
+                ..Default::default()
+            };
+            if !gizmos.is_empty() {
+                studio.set_workspace(gizmos);
+            }
+            for (label, mut visible, action) in [
+                (
+                    "Tile Grid  (H)",
+                    studio.camera().show_grid,
+                    CommandAction::ToggleGrid,
+                ),
+                (
+                    "Collision Overlay  (C)",
+                    studio.camera().show_collision,
+                    CommandAction::ToggleCollisionOverlay,
+                ),
+                (
+                    "Entity bounds",
+                    studio.camera().show_bounds,
+                    CommandAction::ToggleBounds,
+                ),
+                (
+                    "640×360 Game Camera Frame",
+                    studio.camera().show_camera_frame,
+                    CommandAction::ToggleCameraFrame,
+                ),
+            ] {
+                if ui.checkbox(&mut visible, label).changed() {
+                    studio.execute_command_action(action);
+                }
+            }
             ui.separator();
             let theme_label = match studio.theme {
                 StudioTheme::PatinaDark => "Switch to Patina Light Theme",
@@ -1253,11 +1306,16 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
     for layer_name_str in &ordered_layers {
         let layer_name = layer_name_str.as_str();
         let is_editing = studio.active_layer == layer_name;
-        let is_visible = studio
-            .layer_visibility
-            .get(layer_name)
-            .copied()
-            .unwrap_or(layer_name != "Collision");
+        let is_collision = layer_name == "Collision";
+        let is_visible = if is_collision {
+            studio.camera().show_collision
+        } else {
+            studio
+                .layer_visibility
+                .get(layer_name)
+                .copied()
+                .unwrap_or(true)
+        };
         let is_locked = studio
             .layer_locked
             .get(layer_name)
@@ -1404,11 +1462,13 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                             })
                             .clicked()
                         {
-                            studio
-                                .layer_visibility
-                                .insert(layer_name.to_owned(), !is_visible);
-                            if layer_name == "Collision" {
-                                *studio.camera_show_collision_mut() = !is_visible;
+                            if is_collision {
+                                studio
+                                    .execute_command_action(CommandAction::ToggleCollisionOverlay);
+                            } else {
+                                studio
+                                    .layer_visibility
+                                    .insert(layer_name.to_owned(), !is_visible);
                             }
                         }
                     });
@@ -1682,6 +1742,26 @@ fn draw_entity_hierarchy(ui: &mut Ui, studio: &mut StudioState) {
 }
 
 // ---------------- Dynamic ComponentRegistry + FieldSpec Inspector (`T-25` Card Style) ----------------
+
+fn add_lighting_component(
+    studio: &mut StudioState,
+    entity: SceneEntityId,
+    component: &str,
+    field: &str,
+    value: Value,
+) {
+    if let Err(error) = studio.set_entity_property(entity, component, field, value, None) {
+        studio.last_error_banner = Some(error.to_string());
+        return;
+    }
+    // The scene edit and the optional reveal belong to their own histories.
+    if !studio.controls().lighting_gizmos {
+        studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            lighting_gizmos: Some(true),
+            ..Default::default()
+        });
+    }
+}
 
 fn draw_inspector_panel(
     ui: &mut Ui,
@@ -2042,11 +2122,7 @@ fn draw_inspector_panel(
                     && ui.button(desc.display_name).clicked()
                 {
                     let value = (desc.default_json)()[field].clone();
-                    studio.last_error_banner = studio
-                        .set_entity_property(entity_id, id, field, value, None)
-                        .err()
-                        .map(|e| e.to_string());
-                    ui_state.lighting_gizmos.visible = true;
+                    add_lighting_component(studio, entity_id, id, field, value);
                     ui.close();
                 }
             }
@@ -3013,24 +3089,7 @@ fn draw_central_workspace(
             }
 
             let map_focused_now = map_has_focus || response.has_focus();
-            if ui_state.lighting_gizmos.visible && studio.pie.is_none() {
-                ui_state
-                    .lighting_gizmos
-                    .draw(ui, studio, rect, vp_px_vec, ppp);
-            }
-            if ui_state.physics_gizmos.visible {
-                ui_state
-                    .physics_gizmos
-                    .draw(ui, studio, rect, vp_px_vec, ppp);
-            }
-            if ui_state.spline_gizmos.visible {
-                ui_state
-                    .spline_gizmos
-                    .draw(ui, studio, rect, vp_px_vec, ppp);
-            }
-            if ui_state.rig_gizmos.visible {
-                ui_state.rig_gizmos.draw(ui, studio, rect, vp_px_vec, ppp);
-            }
+            ui_state.draw_gizmos(ui, studio, rect, vp_px_vec, ppp);
             draw_viewport_overlays(
                 ui,
                 rect,

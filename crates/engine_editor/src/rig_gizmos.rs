@@ -78,21 +78,11 @@ fn tint_to_color32(tint: [f32; 4], alpha_scale: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c(tint[0]), c(tint[1]), c(tint[2]), c(tint[3] * alpha_scale))
 }
 
-pub(crate) struct RigGizmos {
-    pub visible: bool,
-}
-
-impl Default for RigGizmos {
-    fn default() -> Self {
-        Self { visible: true }
-    }
-}
+#[derive(Default)]
+pub(crate) struct RigGizmos;
 
 impl RigGizmos {
     pub fn draw(&self, ui: &Ui, studio: &StudioState, rect: Rect, viewport: Vec2, ppp: f32) {
-        if !self.visible {
-            return;
-        }
         let rigs = collect_scene_rigs(studio);
         if rigs.is_empty() {
             return;
@@ -116,7 +106,7 @@ impl RigGizmos {
                 for tri in mesh.indices.as_chunks::<3>().0 {
                     let pts: Vec<Pos2> = tri
                         .iter()
-                        .filter_map(|&idx| mesh.vertices.get(idx as usize))
+                        .filter_map(|&idx| mesh.vertices.get(usize::try_from(idx).ok()?))
                         .map(|v| project(v.position))
                         .collect();
                     if pts.len() == 3 {

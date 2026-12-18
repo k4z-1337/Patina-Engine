@@ -165,7 +165,6 @@ fn cone_wires(plane: Vec2, spot: &SpotLight) -> Wires {
 
 #[derive(Default)]
 pub(crate) struct LightingGizmos {
-    pub visible: bool,
     root: PathBuf,
     assets: AssetServer,
     handles: BTreeMap<String, Handle<ProxySidecarAsset>>,

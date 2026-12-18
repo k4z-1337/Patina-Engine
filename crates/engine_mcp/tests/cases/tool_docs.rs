@@ -27,6 +27,7 @@ const MOVED: &[(&str, &str)] = &[
     ("sound_loop", "sound_loop.reload"),
     ("sprite_import_stage", "ordered project pngs"),
     ("transaction_apply", "idempotency key"),
+    ("viewport", "spline_gizmos"),
 ];
 
 #[test]

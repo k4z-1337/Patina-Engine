@@ -277,21 +277,11 @@ fn body_kind_label(body: &RigidBody2d) -> &'static str {
     }
 }
 
-pub(crate) struct PhysicsGizmos {
-    pub visible: bool,
-}
-
-impl Default for PhysicsGizmos {
-    fn default() -> Self {
-        Self { visible: true }
-    }
-}
+#[derive(Default)]
+pub(crate) struct PhysicsGizmos;
 
 impl PhysicsGizmos {
     pub fn draw(&self, ui: &Ui, studio: &StudioState, rect: Rect, viewport: Vec2, ppp: f32) {
-        if !self.visible {
-            return;
-        }
         let tile = studio.doc.tile_size.max(1) as f32;
         let painter = ui.painter().with_clip_rect(rect);
         let project = |p: Vec2| -> Pos2 {

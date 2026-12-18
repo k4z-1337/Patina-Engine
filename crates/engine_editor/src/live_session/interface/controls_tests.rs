@@ -44,6 +44,17 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
         let cold = viewer.read(studio);
         absent(&cold, MAIN);
         assert_eq!(cold["studio_controls"]["grid"], true);
+        for key in [
+            "lighting_gizmos",
+            "physics_gizmos",
+            "rig_gizmos",
+            "spline_gizmos",
+        ] {
+            assert_eq!(
+                cold["studio_controls_schema"]["properties"][key]["type"],
+                "boolean"
+            );
+        }
         assert_eq!(
             cold["studio_controls_schema"],
             engine_scene::ComponentRegistry::studio_controls_schema()
@@ -57,7 +68,10 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
         );
 
         let before = published(studio, &mut viewer, FIRST, MAIN);
-        let patch = json!({"grid":false,"theme":"light","mcp":true,"tool":"move"});
+        let patch = json!({
+            "grid":false,"theme":"light","mcp":true,"tool":"move",
+            "lighting_gizmos":true,"physics_gizmos":false,"rig_gizmos":false,"spline_gizmos":false
+        });
         let mut proposed = before["studio_controls"].clone();
         for (key, value) in patch.as_object().unwrap() {
             assert_ne!(proposed[key], *value);
@@ -110,6 +124,7 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
         assert_eq!(studio.theme, StudioTheme::PatinaLight);
         assert_eq!(studio.active_tool, StudioTool::Move);
         assert!(!studio.camera().show_grid);
+        assert_eq!(serde_json::to_value(studio.controls()).unwrap(), proposed);
         let error = writer.viewport(studio, edit, false);
         assert_eq!(error["code"], "view_revision_conflict");
         assert_eq!(error["path"], "expected_view_revision");
@@ -309,6 +324,8 @@ fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
         for dry_run in [true, false] {
             for bad in [
                 controls(json!({"grid":null})),
+                controls(json!({"lighting_gizmos":null})),
+                controls(json!({"spline_gizmos":"on"})),
                 controls(json!({"theme":"sepia"})),
                 controls(json!({"tool":{"move":null}})),
                 controls(json!({"zoom":62})),

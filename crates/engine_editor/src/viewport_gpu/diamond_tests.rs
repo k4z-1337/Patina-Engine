@@ -478,6 +478,72 @@ fn imported_sprite_visual_and_hit_follow_rotated_scaled_clip_pivots() {
 }
 
 #[test]
+fn bounds_and_collision_follow_view_commands_without_changing_handles_picks_or_game_pixels() {
+    use crate::CommandAction;
+    use engine_scene::viewport::ViewportOp;
+    use engine_scene::viewport::studio::{StudioPatch, Zoom};
+
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    for projection in [ISO, GridProjection::Orthogonal] {
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Viewport overlays", 32);
+        if projection == ISO {
+            studio
+                .set_scene_property("game_projection", Some(json!("isometric_2_to_1")))
+                .unwrap();
+        }
+        studio
+            .paint_specific_tile_at("Collision", IVec2::new(3, 0), 1, None)
+            .unwrap();
+        studio.set_workspace(StudioPatch {
+            zoom: Some(Zoom::Full),
+            grid: Some(false),
+            camera_frame: Some(false),
+            ..Default::default()
+        });
+        let foot = engine_scene::starter::game_foot_offset(projection, 32.);
+        studio.set_camera_center(foot).unwrap();
+        assert_eq!(studio.camera().projection, projection);
+        let chest = projection.to_logical(projection.to_view(foot) - Vec2::Y * 28.);
+        let actor = studio.selected_entity.unwrap();
+        assert_eq!(studio.pick_entity_at(chest), Some(actor));
+        let game = shot(&gpu, &mut renderer, &studio);
+        let edit = grid_tests::shot(&gpu, &mut renderer, &studio);
+        studio.execute_command_action(CommandAction::ToggleBounds);
+        let plain = grid_tests::shot(&gpu, &mut renderer, &studio);
+        assert!(plain != edit, "{projection:?} brush outline");
+        assert_eq!(studio.pick_entity_at(chest), Some(actor));
+
+        studio.execute_command_action(CommandAction::SelectTool(StudioTool::Move));
+        let handles = grid_tests::shot(&gpu, &mut renderer, &studio);
+        studio.execute_command_action(CommandAction::ToggleBounds);
+        let outlined = grid_tests::shot(&gpu, &mut renderer, &studio);
+        assert!(handles != outlined, "{projection:?} move outline");
+        // Both axes extend from the foot at the centre of this 640 × 360 texture.
+        for pixel in [180 * 640 + 328, 188 * 640 + 320] {
+            let axis = handles.as_chunks::<4>().0[pixel];
+            assert_ne!(axis, plain.as_chunks::<4>().0[pixel]);
+            assert_eq!(axis, outlined.as_chunks::<4>().0[pixel]);
+        }
+
+        studio.execute_command_action(CommandAction::ToggleCollisionOverlay);
+        let overlay = grid_tests::shot(&gpu, &mut renderer, &studio);
+        assert!(overlay != outlined, "{projection:?} collision");
+        assert!(game == shot(&gpu, &mut renderer, &studio));
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+            .unwrap();
+        assert!(outlined == grid_tests::shot(&gpu, &mut renderer, &studio));
+        studio.execute_command_action(CommandAction::SelectLayerCollision);
+        assert!(overlay == grid_tests::shot(&gpu, &mut renderer, &studio));
+    }
+}
+
+#[test]
 fn shifted_fine_collision_grid_matches_painted_pixels_in_both_views() {
     let Some((_guard, gpu)) = test_gpu() else {
         return;

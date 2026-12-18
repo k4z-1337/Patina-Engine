@@ -11,6 +11,11 @@ pub(crate) struct Workspace {
     pub compact_inspector: bool,
     pub hierarchy: bool,
     pub mcp: bool,
+    // Lighting starts off. The other three overlays start on.
+    lighting_gizmos: bool,
+    hide_physics_gizmos: bool,
+    hide_rig_gizmos: bool,
+    hide_spline_gizmos: bool,
     pub window: Window,
     pub pending_window: Option<Window>,
 }
@@ -79,6 +84,10 @@ impl StudioState {
             mcp: w.mcp,
             command_palette: self.command_palette_open,
             window: w.pending_window.unwrap_or(w.window),
+            lighting_gizmos: w.lighting_gizmos,
+            physics_gizmos: !w.hide_physics_gizmos,
+            rig_gizmos: !w.hide_rig_gizmos,
+            spline_gizmos: !w.hide_spline_gizmos,
             grid: camera.show_grid,
             snap: self.snap_to_grid,
             collision: camera.show_collision,
@@ -161,6 +170,10 @@ impl StudioState {
         self.workspace.compact_inspector = next.compact_properties;
         self.workspace.hierarchy = next.hierarchy;
         self.workspace.mcp = next.mcp;
+        self.workspace.lighting_gizmos = next.lighting_gizmos;
+        self.workspace.hide_physics_gizmos = !next.physics_gizmos;
+        self.workspace.hide_rig_gizmos = !next.rig_gizmos;
+        self.workspace.hide_spline_gizmos = !next.spline_gizmos;
         if old.window != next.window {
             self.workspace.pending_window = Some(next.window);
         }

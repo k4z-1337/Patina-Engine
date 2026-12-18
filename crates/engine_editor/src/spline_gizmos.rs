@@ -76,21 +76,11 @@ fn tint_to_color32(tint: [f32; 4], alpha_scale: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c(tint[0]), c(tint[1]), c(tint[2]), c(tint[3] * alpha_scale))
 }
 
-pub(crate) struct SplineGizmos {
-    pub visible: bool,
-}
-
-impl Default for SplineGizmos {
-    fn default() -> Self {
-        Self { visible: true }
-    }
-}
+#[derive(Default)]
+pub(crate) struct SplineGizmos;
 
 impl SplineGizmos {
     pub fn draw(&self, ui: &Ui, studio: &StudioState, rect: Rect, viewport: Vec2, ppp: f32) {
-        if !self.visible {
-            return;
-        }
         let splines = collect_scene_splines(studio);
         if splines.is_empty() {
             return;
@@ -111,7 +101,7 @@ impl SplineGizmos {
             for tri in eval.fill_indices.as_chunks::<3>().0 {
                 let pts: Vec<Pos2> = tri
                     .iter()
-                    .filter_map(|&idx| eval.fill_vertices.get(idx as usize))
+                    .filter_map(|&idx| eval.fill_vertices.get(usize::try_from(idx).ok()?))
                     .map(|v| project(v.position))
                     .collect();
                 if pts.len() == 3 {
@@ -124,7 +114,7 @@ impl SplineGizmos {
             for tri in eval.cap_indices.as_chunks::<3>().0 {
                 let pts: Vec<Pos2> = tri
                     .iter()
-                    .filter_map(|&idx| eval.cap_vertices.get(idx as usize))
+                    .filter_map(|&idx| eval.cap_vertices.get(usize::try_from(idx).ok()?))
                     .map(|v| project(v.position))
                     .collect();
                 if pts.len() == 3 {

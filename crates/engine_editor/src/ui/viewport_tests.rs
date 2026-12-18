@@ -94,6 +94,104 @@ fn map_game_projection_is_one_scene_edit_and_i_only_changes_the_view() {
 }
 
 #[test]
+fn view_menu_and_palette_use_the_same_undoable_workspace_commands() {
+    use engine_scene::viewport::ViewportOp;
+
+    let mut studio = StudioState::new_with_sample();
+    let mut palette = StudioState::new_with_sample();
+    let mut window = Window::new(
+        |ui, _, studio, state| draw_title_menu_bar(ui, studio, state),
+        vec2(1280., 800.),
+    );
+    window.wait(&mut studio, 2);
+    let scene = studio.undo.revision();
+    window.click(&mut studio, "View");
+    window.click(&mut studio, "Simple Mode  (F4)");
+    assert_eq!(studio.view_revision(), 0);
+
+    let mut previous = Vec::new();
+    for (label, action) in [
+        ("Advanced Dock Mode  (F4)", CommandAction::ToggleUiMode),
+        ("Simple Mode  (F4)", CommandAction::ToggleUiMode),
+        ("Focus Map View  (F11)", CommandAction::ToggleFocusView),
+        ("Tile Grid  (H)", CommandAction::ToggleGrid),
+        (
+            "Collision Overlay  (C)",
+            CommandAction::ToggleCollisionOverlay,
+        ),
+        ("Entity bounds", CommandAction::ToggleBounds),
+        (
+            "640×360 Game Camera Frame",
+            CommandAction::ToggleCameraFrame,
+        ),
+    ] {
+        let before = studio.controls();
+        previous.push(before);
+        window.click(&mut studio, "View");
+        window.click(&mut studio, label);
+        window.key(&mut studio, Key::Escape, Modifiers::NONE);
+        palette.execute_command_action(action);
+        assert_ne!(studio.controls(), before, "{label}");
+        assert_eq!(studio.controls(), palette.controls(), "{label}");
+        assert_eq!(studio.view_revision(), palette.view_revision(), "{label}");
+    }
+    for expected in previous.into_iter().rev() {
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+            .unwrap();
+        assert_eq!(studio.controls(), expected);
+    }
+    assert_eq!(studio.undo.revision(), scene);
+}
+
+#[test]
+fn view_menu_and_collision_eye_refuse_a_live_gesture_without_changing_visibility() {
+    let mut studio = StudioState::new_with_sample();
+    let mut menu = Window::new(
+        |ui, _, studio, state| draw_title_menu_bar(ui, studio, state),
+        vec2(1280., 800.),
+    );
+    let mut layers = Window::new(
+        |ui, _, studio, _| draw_contextual_layers_panel(ui, studio),
+        vec2(420., 640.),
+    );
+    menu.wait(&mut studio, 2);
+    layers.wait(&mut studio, 2);
+    let before = studio.view_status().unwrap();
+    let visibility = studio.layer_visibility.clone();
+    let gesture = studio.start_gesture();
+    menu.click(&mut studio, "View");
+    menu.click(&mut studio, "Tile Grid  (H)");
+    assert!(
+        studio
+            .last_error_banner
+            .take()
+            .unwrap()
+            .contains("view_gesture_active")
+    );
+    assert_eq!(studio.view_status().unwrap(), before);
+    layers.click(&mut studio, "Show Collision layer");
+    assert!(
+        studio
+            .last_error_banner
+            .as_deref()
+            .unwrap()
+            .contains("view_gesture_active")
+    );
+    assert_eq!(studio.view_status().unwrap(), before);
+    assert_eq!(studio.layer_visibility, visibility);
+    studio.undo.end_gesture(gesture);
+
+    layers.click(&mut studio, "Show Collision layer");
+    assert!(studio.camera().show_collision);
+    assert_eq!(studio.view_revision(), 1);
+    studio.execute_command_action(CommandAction::ToggleCollisionOverlay);
+    assert!(!studio.camera().show_collision);
+    assert_eq!(studio.view_revision(), 2);
+    assert_eq!(studio.layer_visibility, visibility);
+}
+
+#[test]
 fn compact_toolbar_surfaces_refusal_then_applies_explicit_target() {
     let mut studio = StudioState::new_with_sample();
     let mut window = Window::new(
@@ -203,6 +301,114 @@ fn first_layout_does_not_replace_an_explicit_focus_or_live_play_follow() {
             );
         }
     }
+}
+
+#[test]
+fn view_gizmo_commands_drive_actual_egui_paths_and_undo_without_scene_edits() {
+    use engine_scene::viewport::ViewportOp;
+
+    // Isolate one component per map. With its overlay hidden the canvas
+    // contains no paths, including those from other enabled gizmos.
+    fn has_path(studio: &StudioState) -> bool {
+        let ctx = egui::Context::default();
+        let mut state = StudioUiInteraction::new();
+        let size = vec2(640., 360.);
+        let rect = Rect::from_min_size(Pos2::ZERO, size);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| state.draw_gizmos(ui, studio, rect, Vec2::new(size.x, size.y), 1.),
+        );
+        // This test reads shapes without submitting the font atlas to a renderer.
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Path(_)))
+    }
+
+    for (label, component, field, default_on) in [
+        ("Lighting gizmos", "engine.point_light2d", "radius", false),
+        (
+            "Physics gizmos",
+            crate::physics_gizmos::RIGID_BODY_COMPONENT,
+            "settings",
+            true,
+        ),
+        (
+            "Rig gizmos",
+            engine_scene::rig2d::COMPONENT,
+            "settings",
+            true,
+        ),
+        (
+            "Spline gizmos",
+            engine_scene::spline_terrain::COMPONENT,
+            "settings",
+            true,
+        ),
+    ] {
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Gizmo", 32);
+        studio.set_camera_center(Vec2::ZERO).unwrap();
+        let actor = studio.selected_entity.unwrap();
+        let value = (studio.registry.get(component).unwrap().default_json)()[field].clone();
+        studio
+            .set_entity_property(actor, component, field, value, None)
+            .unwrap();
+        let doc = studio.doc.clone();
+        let revision = studio.undo.revision();
+        let before = studio.controls();
+        assert_eq!(has_path(&studio), default_on, "{label}");
+
+        let mut window = Window::new(
+            |ui, _, studio, state| draw_title_menu_bar(ui, studio, state),
+            vec2(1280., 800.),
+        );
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "View");
+        window.click(&mut studio, label);
+        assert_eq!(has_path(&studio), !default_on, "{label}");
+        assert_eq!(studio.view_revision(), 1);
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], 1, false)
+            .unwrap();
+        assert_eq!(studio.controls(), before);
+        assert_eq!(has_path(&studio), default_on, "{label}");
+        assert_eq!(studio.doc, doc);
+        assert_eq!(studio.undo.revision(), revision);
+    }
+}
+
+#[test]
+fn inspector_reveals_lighting_only_after_success_and_the_reveal_undo_keeps_the_light() {
+    use engine_scene::viewport::ViewportOp;
+
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Light", 32);
+    let id = studio.selected_entity.unwrap();
+    let light = "engine.point_light2d";
+    let before = studio.doc.clone();
+    add_lighting_component(&mut studio, id, light, "radius", json!("invalid"));
+    assert!(studio.last_error_banner.is_some());
+    assert_eq!(studio.doc, before);
+    assert!(!studio.controls().lighting_gizmos);
+    assert_eq!(studio.view_revision(), 0);
+
+    add_lighting_component(&mut studio, id, light, "radius", json!(54.));
+    assert!(studio.last_error_banner.is_none());
+    assert!(studio.controls().lighting_gizmos);
+    let edited = studio.doc.clone();
+    assert_ne!(edited, before);
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], 1, false)
+        .unwrap();
+    assert!(!studio.controls().lighting_gizmos);
+    assert_eq!(studio.doc, edited);
+    studio.undo().unwrap();
+    assert_eq!(studio.doc, before);
 }
 
 #[test]

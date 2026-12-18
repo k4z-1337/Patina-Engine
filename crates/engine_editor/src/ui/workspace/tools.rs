@@ -369,7 +369,7 @@ pub(in crate::ui) fn view_controls(
                                 CommandAction::ToggleCollisionOverlay,
                             ),
                             (
-                                "Map bounds",
+                                "Entity bounds",
                                 s.camera().show_bounds,
                                 CommandAction::ToggleBounds,
                             ),

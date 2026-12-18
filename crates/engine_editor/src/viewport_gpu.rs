@@ -2504,13 +2504,8 @@ impl WgpuViewportRenderer {
             }
             let active = studio.active_layer == layer.name;
             if layer.name == "Collision" {
-                active
-                    || studio.camera().show_collision
-                    || studio
-                        .layer_visibility
-                        .get(&layer.name)
-                        .copied()
-                        .unwrap_or(false)
+                // Painting needs feedback even when the shared overlay is off.
+                active || studio.camera().show_collision
             } else {
                 diamond_map && layer.kind == engine_scene::SceneLayerKind::IntGrid && active
             }
@@ -3622,18 +3617,21 @@ impl WgpuViewportRenderer {
             let box_min = draw_min - Vec2::splat(3.0);
             let box_size = sprite_size + Vec2::splat(6.0);
             if show_transform_handles {
-                self.push_outline_rect(
-                    box_min - Vec2::splat(1.0 / zoom),
-                    box_size + Vec2::splat(2.0 / zoom),
-                    (3.0 / zoom).max(1.5),
-                    srgb_u8_to_linear([8, 18, 14, 205]),
-                );
-                self.push_outline_rect(
-                    box_min,
-                    box_size,
-                    (1.75 / zoom).max(1.0),
-                    [1.0, 1.0, 1.0, 1.0],
-                );
+                // Hide only the outline. Keep the transform handles and axes usable.
+                if studio.camera().show_bounds {
+                    self.push_outline_rect(
+                        box_min - Vec2::splat(1.0 / zoom),
+                        box_size + Vec2::splat(2.0 / zoom),
+                        (3.0 / zoom).max(1.5),
+                        srgb_u8_to_linear([8, 18, 14, 205]),
+                    );
+                    self.push_outline_rect(
+                        box_min,
+                        box_size,
+                        (1.75 / zoom).max(1.0),
+                        [1.0, 1.0, 1.0, 1.0],
+                    );
+                }
                 let hs = (6.0 / zoom).max(3.0);
                 for corner in [
                     box_min,
@@ -3659,7 +3657,7 @@ impl WgpuViewportRenderer {
                     Vec2::new(bar, len),
                     srgb_u8_to_linear([92, 200, 255, 255]),
                 );
-            } else {
+            } else if studio.camera().show_bounds {
                 self.push_outline_rect(
                     box_min,
                     box_size,
