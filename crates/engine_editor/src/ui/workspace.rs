@@ -6,7 +6,7 @@ use crate::files_ui::{SPLIT_MAP_MIN, SPLIT_SCRIPT_MIN};
 use egui::{Align2, FontId, ScrollArea};
 use engine_scene::viewport::{
     DiagnosticsMode, ViewportOp,
-    studio::{Drawer, StudioPatch},
+    studio::{Drawer, FileFocus, StudioPatch},
 };
 mod inspect;
 mod navigation;
@@ -125,20 +125,55 @@ struct Placement {
     narrow: bool,
 }
 
-/// Compact views keep the split request and show the active tab. Restore the
-/// second pane on widening only while its script is still open and held.
-fn placement(s: &mut StudioState, compact: bool, width: f32) -> Placement {
-    let active = s.files.open_tabs.get(s.files.active_tab);
-    let asset = s.pie.is_none() && matches!(active, Some(OpenTabKind::AssetPreview { .. }));
-    let requested = s.files.split_script_beside_map
-        && !asset
+fn has_split_script(s: &StudioState) -> bool {
+    s.files.split_script_beside_map
         && s.pie.is_none()
-        && !s.focus_map_view
+        && !matches!(
+            s.files.open_tabs.get(s.files.active_tab),
+            Some(OpenTabKind::AssetPreview { .. })
+        )
         && s.scripts.active_doc().is_some_and(|doc| {
             s.files.open_tabs.iter().any(
                 |t| matches!(t, OpenTabKind::Script { rel_path } if rel_path == &doc.asset_path),
             )
-        });
+        })
+}
+
+fn narrow_docks(width: f32, split: bool) -> bool {
+    width < 992. || (split && width < SPLIT_MIN + PROJECT_MIN + STATS_MIN)
+}
+
+/// Show Files and close the palette together. Only hand off keyboard focus
+/// after the active map accepts the whole view edit, including a no-op.
+pub(crate) fn focus_files(ctx: &egui::Context, s: &mut StudioState, action: CommandAction) {
+    let width = ctx.content_rect().width();
+    // Leaving focus mode can restore the held split on this very frame.
+    let split = width >= 1180. && has_split_script(s);
+    let shared = split || surfaces::active(s).project_panel;
+    let narrow = shared && narrow_docks(width, split);
+    let controls = StudioPatch {
+        focus: Some(false),
+        files_focus: Some(match action {
+            CommandAction::FindProjectFile => FileFocus::Search,
+            CommandAction::ToggleProjectFiles => FileFocus::Tree,
+            _ => return,
+        }),
+        command_palette: Some(false),
+        project: shared.then_some(true),
+        hierarchy: shared.then_some(false),
+        compact_properties: narrow.then_some(false),
+        ..Default::default()
+    };
+    if tools::reveal(s, controls, narrow && mode(s) == DiagnosticsMode::Panel) {
+        ctx.request_repaint();
+    }
+}
+
+/// Compact views keep the split request and show the active tab. Restore the
+/// second pane on widening only while its script is still open and held.
+fn placement(s: &mut StudioState, compact: bool, width: f32) -> Placement {
+    let active = s.files.open_tabs.get(s.files.active_tab);
+    let requested = !s.focus_map_view && has_split_script(s);
     if requested
         && matches!(active, Some(OpenTabKind::Script { rel_path }) if s.scripts.active_script.as_ref() == Some(rel_path))
     {
@@ -152,7 +187,7 @@ fn placement(s: &mut StudioState, compact: bool, width: f32) -> Placement {
     let split = requested && !compact && surface.supports_split;
     // Keep the same Inspector / Project switch as the small desktop layout
     // until the two editors and both side docks fit, including Statistics.
-    let narrow = width < 992. || (split && width < SPLIT_MIN + PROJECT_MIN + STATS_MIN);
+    let narrow = narrow_docks(width, split);
     Placement {
         surface,
         split,
@@ -171,13 +206,6 @@ pub(super) fn draw(
     let compact = state.compact;
     let width = root.available_width();
     let before = placement(s, compact, width);
-    if s.files.request_tree_focus
-        || s.files.request_filter_focus
-        || s.files.pending_file_dialog.is_some()
-    {
-        s.workspace.hide_navigation = false;
-        s.workspace.compact_inspector = false;
-    }
 
     tools::strip(root, s, state, before.surface, before.narrow);
     if !s.focus_map_view && s.pie.is_none() && s.files.open_tabs.len() > 1 {

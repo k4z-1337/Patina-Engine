@@ -35,9 +35,6 @@ pub(super) fn project(
     ui.add_space(4.);
     ui.separator();
     let ctx = ui.ctx().clone();
-    if s.files.request_filter_focus || s.files.request_tree_focus {
-        s.workspace.hierarchy = false;
-    }
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.;
         if button(
@@ -73,11 +70,7 @@ pub(super) fn project(
         if ui.available_width() > 35.
             && button(ui, s.theme, Glyph::Search, "", "Search files", false).clicked()
         {
-            s.execute_command_action(CommandAction::FindProjectFile);
-            s.set_workspace(StudioPatch {
-                hierarchy: Some(false),
-                ..Default::default()
-            });
+            focus_files(&ctx, s, CommandAction::FindProjectFile);
         }
     });
     ui.add_space(3.);

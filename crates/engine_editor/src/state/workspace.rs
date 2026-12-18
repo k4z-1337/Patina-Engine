@@ -7,6 +7,7 @@ use engine_scene::viewport::{ViewError, ViewportOp, studio::*};
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub hide_navigation: bool,
+    search_files: bool,
     pub hide_inspector: bool,
     pub compact_inspector: bool,
     pub hierarchy: bool,
@@ -77,6 +78,11 @@ impl StudioState {
                 Drawer::Closed
             },
             project: !w.hide_navigation,
+            files_focus: match self.files.rail_mode {
+                super::LeftRailMode::MapTools => FileFocus::None,
+                super::LeftRailMode::Files if w.search_files => FileFocus::Search,
+                super::LeftRailMode::Files => FileFocus::Tree,
+            },
             properties: !w.hide_inspector,
             compact_properties: w.compact_inspector,
             hierarchy: w.hierarchy,
@@ -130,6 +136,23 @@ impl StudioState {
             self.stop_play();
         }
         Ok(())
+    }
+
+    pub(super) fn clear_file_focus_request(&mut self) {
+        self.files.request_filter_focus = false;
+        self.files.request_tree_focus = false;
+    }
+
+    // The target is part of view history. Only the single-frame handoff to egui
+    // is transient. Repeating a request can return focus after editing a field.
+    pub(super) fn queue_file_focus(&mut self, target: FileFocus) {
+        self.workspace.search_files = target == FileFocus::Search;
+        self.files.rail_mode = match target {
+            FileFocus::None => super::LeftRailMode::MapTools,
+            FileFocus::Search | FileFocus::Tree => super::LeftRailMode::Files,
+        };
+        self.files.request_filter_focus = target == FileFocus::Search;
+        self.files.request_tree_focus = target == FileFocus::Tree;
     }
 
     pub(super) fn apply_controls(&mut self, old: StudioControls, next: StudioControls) {

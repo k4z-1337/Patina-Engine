@@ -121,17 +121,19 @@ pub(super) fn map_tools(
     }
 }
 
-fn reveal(s: &mut StudioState, controls: StudioPatch, dismiss_stats: bool) {
-    if dismiss_stats {
-        s.apply_workspace(&[
-            ViewportOp::Studio { controls },
-            ViewportOp::SetDiagnostics {
-                mode: DiagnosticsMode::Off,
-            },
-        ]);
-    } else {
-        s.set_workspace(controls);
+pub(super) fn reveal(s: &mut StudioState, controls: StudioPatch, dismiss_stats: bool) -> bool {
+    let ops = [
+        ViewportOp::Studio { controls },
+        ViewportOp::SetDiagnostics {
+            mode: DiagnosticsMode::Off,
+        },
+    ];
+    let batch = if dismiss_stats { &ops[..] } else { &ops[..1] };
+    if let Err(error) = s.apply_viewport(batch, s.view_revision(), false) {
+        s.last_error_banner = Some(error.to_string());
+        return false;
     }
+    true
 }
 
 pub(super) fn strip(
@@ -178,7 +180,7 @@ pub(super) fn strip(
                     .clicked()
                     {
                         if script {
-                            s.execute_command_action(CommandAction::ToggleProjectFiles);
+                            focus_files(ui.ctx(), s, CommandAction::ToggleProjectFiles);
                         } else {
                             let controls = StudioPatch {
                                 focus: Some(false),

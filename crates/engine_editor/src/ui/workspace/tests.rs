@@ -35,6 +35,146 @@ fn docks(w: &Window, project: bool, properties: bool) {
     }
 }
 
+fn shortcut(w: &mut Window, s: &mut StudioState, key: egui::Key, chord: egui::Modifiers) {
+    use egui::{Event, Modifiers};
+    for pressed in [true, false] {
+        let modifiers = if pressed { chord } else { Modifiers::NONE };
+        w.frame(
+            s,
+            vec![
+                Event::ModifiersChanged(modifiers),
+                Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn find_files_reveals_the_filter_and_only_displaces_competing_statistics() {
+    use egui::{Key, Modifiers};
+    let cases = [
+        (800., false, true),
+        (1180., true, true),
+        (1440., false, false),
+    ];
+    for (width, split, narrow) in cases {
+        let mut s = StudioState::new_with_sample();
+        if split {
+            s.open_project_file_beside_map("behaviors/guide.pscript");
+        }
+        let mut w = window(width);
+        w.wait(&mut s, 2);
+        s.apply_viewport(
+            &[
+                ViewportOp::Studio {
+                    controls: StudioPatch {
+                        focus: Some(true),
+                        project: Some(false),
+                        hierarchy: Some(true),
+                        compact_properties: Some(true),
+                        ..Default::default()
+                    },
+                },
+                ViewportOp::SetDiagnostics {
+                    mode: DiagnosticsMode::Panel,
+                },
+            ],
+            s.view_revision(),
+            false,
+        )
+        .unwrap();
+        w.wait(&mut s, 2);
+        assert!(!w.shows("files"));
+        let before = s.controls();
+        let revision = s.view_revision();
+        let scene = s.undo.revision();
+        shortcut(
+            &mut w,
+            &mut s,
+            Key::F,
+            Modifiers::COMMAND | Modifiers::SHIFT,
+        );
+        assert_eq!(s.view_revision(), revision.checked_add(1).unwrap());
+        assert!(w.shows("files") && w.focused("patina_files_filter_input"));
+        assert_eq!(w.shows("split_script"), split);
+        assert_eq!(w.shows("diagnostics"), !narrow);
+        let after = s.controls();
+        assert!(after.project && !after.hierarchy && !after.focus);
+        assert_eq!(after.compact_properties, !narrow);
+        apply(&mut w, &mut s, ViewportOp::Undo {});
+        assert_eq!(s.controls(), before);
+        assert!(w.shows("diagnostics") && !w.shows("files"));
+        apply(&mut w, &mut s, ViewportOp::Redo {});
+        assert_eq!(s.controls(), after);
+        assert!(w.shows("files"));
+        assert_eq!(s.undo.revision(), scene);
+    }
+}
+
+#[test]
+fn files_palette_and_shortcuts_respect_view_refusal_and_actual_widget_focus() {
+    use egui::{Event, Key, Modifiers};
+    let mut s = StudioState::new_with_sample();
+    let mut w = window(800.);
+    w.wait(&mut s, 2);
+    w.click(&mut s, "Scene hierarchy");
+    shortcut(&mut w, &mut s, Key::P, Modifiers::COMMAND);
+    w.frame(&mut s, vec![Event::Text("Project Files Tree".into())]);
+    let before = s.controls();
+    assert!(before.command_palette && before.hierarchy);
+    let revision = s.view_revision();
+    let drag = s.start_gesture();
+    w.key(&mut s, Key::Enter, Modifiers::NONE);
+    assert_eq!(s.view_revision(), revision);
+    assert_eq!(s.controls(), before);
+    assert_eq!(s.command_palette_query, "Project Files Tree");
+    assert!(!s.files.request_tree_focus && !s.files.request_filter_focus);
+    assert!(
+        s.last_error_banner
+            .as_deref()
+            .unwrap()
+            .contains("view_gesture_active")
+    );
+    s.undo.end_gesture(drag);
+
+    w.click(&mut s, "[View]  Show / Focus Project Files Tree");
+    assert_eq!(s.view_revision(), revision.checked_add(1).unwrap());
+    assert!(!s.controls().command_palette && !s.controls().hierarchy);
+    assert!(w.shows("files") && w.focused("patina_files_tree_keyboard_host"));
+    apply(&mut w, &mut s, ViewportOp::Undo {});
+    assert_eq!(s.controls(), before);
+    apply(&mut w, &mut s, ViewportOp::Redo {});
+    let revision = s.view_revision();
+    w.click(&mut s, "Search files");
+    assert!(w.focused("patina_files_filter_input"));
+    assert_eq!(s.controls().files_focus, super::FileFocus::Search);
+    assert_eq!(s.view_revision(), revision.checked_add(1).unwrap());
+    shortcut(
+        &mut w,
+        &mut s,
+        Key::E,
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert!(w.focused("patina_files_tree_keyboard_host"));
+    assert_eq!(s.controls().files_focus, super::FileFocus::Tree);
+    assert_eq!(s.view_revision(), revision.checked_add(2).unwrap());
+    shortcut(
+        &mut w,
+        &mut s,
+        Key::E,
+        Modifiers::COMMAND | Modifiers::SHIFT,
+    );
+    assert_eq!(s.view_revision(), revision.checked_add(2).unwrap());
+    apply(&mut w, &mut s, ViewportOp::Undo {});
+    assert!(w.focused("patina_files_filter_input"));
+}
+
 #[test]
 fn revealing_hidden_inspector_replaces_statistics_in_one_view_change() {
     for width in [800., 1024., 1440.] {
@@ -233,7 +373,7 @@ fn a_brush_stroke_updates_the_canvas_label_and_saved_state_in_its_own_frame() {
 
 #[test]
 fn focus_and_palette_shortcuts_share_view_history_with_the_host() {
-    use egui::{Event, Key, Modifiers};
+    use egui::{Key, Modifiers};
 
     let mut s = StudioState::new_with_sample();
     let mut w = window(1440.);
@@ -253,26 +393,7 @@ fn focus_and_palette_shortcuts_share_view_history_with_the_host() {
     apply(&mut w, &mut s, ViewportOp::Redo {});
     assert!(!s.controls().focus);
 
-    for pressed in [true, false] {
-        let modifiers = if pressed {
-            Modifiers::COMMAND
-        } else {
-            Modifiers::NONE
-        };
-        w.frame(
-            &mut s,
-            vec![
-                Event::ModifiersChanged(modifiers),
-                Event::Key {
-                    key: Key::P,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers,
-                },
-            ],
-        );
-    }
+    shortcut(&mut w, &mut s, Key::P, Modifiers::COMMAND);
     assert!(s.controls().command_palette && w.shows("command_palette"));
     let open = s.view_revision();
     let gesture = s.start_gesture();

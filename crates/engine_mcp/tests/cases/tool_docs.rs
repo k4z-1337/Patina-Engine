@@ -28,6 +28,7 @@ const MOVED: &[(&str, &str)] = &[
     ("sprite_import_stage", "ordered project pngs"),
     ("transaction_apply", "idempotency key"),
     ("viewport", "spline_gizmos"),
+    ("viewport", "files_focus"),
 ];
 
 #[test]

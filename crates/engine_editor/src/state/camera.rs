@@ -181,6 +181,17 @@ impl StudioState {
             allow_execution,
         )?;
         let next = proposed.studio_controls.unwrap_or(current);
+        let focus_files = current.files_focus != next.files_focus
+            || request.ops.iter().any(|op| matches!(op, ViewportOp::Studio { controls } if controls.files_focus.is_some()));
+        if focus_files && current.playing {
+            return Err(ViewError {
+                code: "studio_files_during_play",
+                path: "ops[].controls.files_focus",
+                expected: "an active editing workspace".into(),
+                got: "Play".into(),
+                hint: "Stop Play before browsing project files.",
+            });
+        }
         if current.playing != next.playing {
             if !request.dry_run && !allow_execution {
                 return Err(ViewError {
@@ -207,6 +218,9 @@ impl StudioState {
             allow_execution,
         )?;
         self.apply_controls(current, next);
+        if focus_files {
+            self.queue_file_focus(next.files_focus);
+        }
         status.studio_controls = Some(self.controls());
         self.view.display(status, self.camera_shake());
         Ok(status)

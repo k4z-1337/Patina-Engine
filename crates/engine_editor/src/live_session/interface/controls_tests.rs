@@ -380,6 +380,8 @@ fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
                 controls(json!({"lighting_gizmos":null})),
                 controls(json!({"spline_gizmos":"on"})),
                 controls(json!({"theme":"sepia"})),
+                controls(json!({"files_focus":"filter"})),
+                controls(json!({"files_focus":{"search":null}})),
                 controls(json!({"tool":{"move":null}})),
                 controls(json!({"zoom":62})),
                 controls(json!({"share":false})),
@@ -415,6 +417,7 @@ fn strict_controls_and_parked_map_refusals_leave_both_views_intact() {
         for dry_run in [true, false] {
             for op in [
                 controls(json!({"theme":"dark"})),
+                controls(json!({"files_focus":"search"})),
                 json!({"op":"viewport.undo"}),
             ] {
                 let error = writer.viewport(studio, request(&parked, op, dry_run), false);
@@ -544,6 +547,103 @@ fn hosted_play_and_its_history_require_write_and_execute() {
         viewer.close(studio);
         writer.close(studio);
         execute_only.close(studio);
+        player.close(studio);
+    });
+}
+
+#[test]
+fn hosted_files_focus_is_guarded_reversible_and_scoped_to_the_active_map() {
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        // The first frame fits the map. Take the baseline after it has set zoom.
+        let before = published(studio, &mut viewer, FIRST, MAIN);
+        assert_eq!(
+            before["studio_controls_schema"]["properties"]["files_focus"]["enum"],
+            json!(["none", "tree", "search"])
+        );
+        assert_eq!(before["studio_controls"]["files_focus"], "tree");
+        let find = controls(
+            json!({"files_focus":"search","hierarchy":false,"project":true,"focus":false,"compact_properties":false}),
+        );
+        let preview = viewer.viewport(studio, request(&before, find.clone(), true), true);
+        assert_eq!(preview["studio_controls"]["files_focus"], "search");
+        let unchanged = viewer.read(studio);
+        for key in ["revision", "view_revision", "audit", "studio_controls"] {
+            assert_eq!(unchanged[key], before[key]);
+        }
+        let change = request(&before, find, false);
+        assert_eq!(
+            viewer.viewport(studio, change.clone(), false)["code"],
+            "permission_denied"
+        );
+        let lease = studio.lease_command("acquire", None, false).unwrap();
+        assert_eq!(
+            writer.viewport(studio, change.clone(), false)["code"],
+            "lease_held"
+        );
+        studio
+            .lease_command("release", lease["lease"]["lease_id"].as_str(), false)
+            .unwrap();
+        assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        let committed = writer.viewport(studio, change, true);
+        assert_eq!(committed["studio_controls"], preview["studio_controls"]);
+        assert!(studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        let shown = published(studio, &mut viewer, FIRST + 1, MAIN);
+        assert!(
+            shown["display"]["studio"]["workspace"]["panels"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("files"))
+        );
+        assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        let undone = writer.viewport(
+            studio,
+            request(&shown, json!({"op":"viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(undone["studio_controls"], before["studio_controls"]);
+        assert!(studio.files.request_tree_focus && !studio.files.request_filter_focus);
+        let redone = writer.viewport(
+            studio,
+            request(&undone, json!({"op":"viewport.redo"}), false),
+            true,
+        );
+        assert_eq!(redone["studio_controls"], preview["studio_controls"]);
+        assert_eq!(redone["revision"], before["revision"]);
+        assert!(studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        assert_eq!(actions(&mut viewer, studio).len(), 3);
+        studio.open_project_file(OTHER);
+        assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        assert!(viewer.read(studio)["studio_controls"].is_null());
+        viewer.close(studio);
+        writer.close(studio);
+    });
+}
+
+#[test]
+fn hosted_files_focus_never_leaks_through_play() {
+    hosted(false, |studio, sessions| {
+        let mut player = Client::with_grants(studio, sessions, "player", true, true);
+        let before = player.read(studio);
+        let search = controls(json!({"files_focus":"search"}));
+        let editing = player.viewport(studio, request(&before, search.clone(), false), true);
+        assert!(studio.files.request_filter_focus);
+        let playing = player.viewport(
+            studio,
+            request(&editing, controls(json!({"playing":true})), false),
+            true,
+        );
+        assert!(studio.pie.is_some());
+        for dry_run in [true, false] {
+            let error = player.viewport(studio, request(&playing, search.clone(), dry_run), false);
+            assert_eq!(error["code"], "studio_files_during_play", "{error}");
+            assert_eq!(error["mutated"], false);
+        }
+        assert_eq!(
+            player.read(studio)["view_revision"],
+            playing["view_revision"]
+        );
+        assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
         player.close(studio);
     });
 }

@@ -5299,6 +5299,7 @@ impl StudioState {
         let _ = client_transport.poll_events();
         let _ = server_transport.poll_events();
 
+        self.clear_file_focus_request();
         self.pie = Some(LivePieRuntime {
             session,
             player_entity,
@@ -6492,7 +6493,7 @@ end
 
     /// Executes a `CommandAction` selected from the `Ctrl+P` Command Palette or menu bar.
     pub fn execute_command_action(&mut self, action: CommandAction) {
-        use engine_scene::viewport::studio::{Drawer, StudioPatch, Theme};
+        use engine_scene::viewport::studio::{Drawer, FileFocus, StudioPatch, Theme};
         match action {
             CommandAction::OpenStartScreen => self.open_modal(StudioModal::StartScreen),
             CommandAction::LoadSampleScene => self.request_open_sample(),
@@ -6615,15 +6616,18 @@ end
                 self.pending_fit_to_map = true;
             }
             CommandAction::ShowControlsHelp => self.open_modal(StudioModal::ControlsHelp),
-            CommandAction::FindProjectFile => {
-                self.focus_map_view = false;
-                self.files.rail_mode = LeftRailMode::Files;
-                self.files.request_filter_focus = true;
-            }
-            CommandAction::ToggleProjectFiles => {
-                self.focus_map_view = false;
-                self.files.rail_mode = LeftRailMode::Files;
-                self.files.request_tree_focus = true;
+            CommandAction::FindProjectFile | CommandAction::ToggleProjectFiles => {
+                self.set_workspace(StudioPatch {
+                    focus: Some(false),
+                    project: Some(true),
+                    hierarchy: Some(false),
+                    files_focus: Some(if matches!(action, CommandAction::FindProjectFile) {
+                        FileFocus::Search
+                    } else {
+                        FileFocus::Tree
+                    }),
+                    ..Default::default()
+                });
             }
             CommandAction::DeleteSelectedEntity => {
                 let _ = self.delete_selected_entity();
@@ -6958,6 +6962,8 @@ end
                 rel_path: current.clone(),
             });
         }
+        // A queued keyboard handoff belongs to the frame of the map that requested it.
+        self.clear_file_focus_request();
         next.swap_with_active(self);
         // An agent sharing the map may have changed it while it waited in its tab: nothing it
         // deleted stays selected or owns the script pane.
@@ -7887,8 +7893,7 @@ end
         self.files.expanded_folders = built_in.expanded_folders;
         self.files.split_script_beside_map = built_in.split_script_beside_map;
         self.files.reset_filter();
-        self.files.request_filter_focus = false;
-        self.files.request_tree_focus = false;
+        self.queue_file_focus(engine_scene::viewport::studio::FileFocus::None);
         self.files.pending_file_dialog = None;
         FRESH_PLACE_PREFAB.clone_into(&mut self.selected_prefab_id);
         FRESH_PLACE_CATEGORY.clone_into(&mut self.place_category_filter);

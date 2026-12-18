@@ -7,6 +7,7 @@ mod mcp;
 mod scenes;
 mod title_bar;
 mod workspace;
+pub(crate) use workspace::focus_files;
 
 #[path = "ai_preview.rs"]
 mod ai_preview;
@@ -357,8 +358,11 @@ fn draw_studio_ui_frame(
                 keyboard
             }
         };
-        let interact =
-            !editing && ctx.input(|i| i.key_pressed(Key::E) || i.key_pressed(Key::Space));
+        let interact = !editing
+            && ctx.input(|i| {
+                i.key_pressed(Key::Space)
+                    || (i.key_pressed(Key::E) && !(i.modifiers.command && i.modifiers.shift))
+            });
         ui_state
             .comments
             .advance(studio, dt_secs, movement, interact);
@@ -531,11 +535,11 @@ fn handle_global_shortcuts(
     }
 
     if ctrl_shift_f {
-        studio.execute_command_action(CommandAction::FindProjectFile);
+        focus_files(ctx, studio, CommandAction::FindProjectFile);
         return;
     }
     if ctrl_shift_e {
-        studio.execute_command_action(CommandAction::ToggleProjectFiles);
+        focus_files(ctx, studio, CommandAction::ToggleProjectFiles);
         return;
     }
     if ctrl_shift_i {
@@ -827,7 +831,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             }
             ui.separator();
             if ui.button("Find Project File...  (Ctrl+Shift+F)").clicked() {
-                studio.execute_command_action(CommandAction::FindProjectFile);
+                focus_files(ui.ctx(), studio, CommandAction::FindProjectFile);
                 ui.close();
             }
             if ui.button("Command Palette...  (Ctrl+P)").clicked() {
@@ -845,7 +849,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 .button("Project Files Explorer  (Ctrl+Shift+E)")
                 .clicked()
             {
-                studio.execute_command_action(CommandAction::ToggleProjectFiles);
+                focus_files(ui.ctx(), studio, CommandAction::ToggleProjectFiles);
                 ui.close();
             }
             ui.separator();
@@ -3699,6 +3703,7 @@ fn draw_command_palette(
         return;
     }
 
+    let submit = ctx.input(|i| i.key_pressed(Key::Enter));
     let mut chosen_action: Option<CommandAction> = None;
     let mut close_palette = false;
 
@@ -3749,8 +3754,8 @@ fn draw_command_palette(
                 }
             }
 
-            if edit_resp.has_focus()
-                && ctx.input(|i| i.key_pressed(Key::Enter))
+            if submit
+                && (edit_resp.has_focus() || edit_resp.lost_focus())
                 && let Some(sel) = matches.get(studio.command_palette_selected)
             {
                 chosen_action = Some(sel.action);
@@ -3786,6 +3791,12 @@ fn draw_command_palette(
             }
         });
 
+    if let Some(action @ (CommandAction::FindProjectFile | CommandAction::ToggleProjectFiles)) =
+        chosen_action
+    {
+        focus_files(ctx, studio, action);
+        return;
+    }
     if close_palette || chosen_action.is_some() {
         set_command_palette(studio, false);
         if studio.command_palette_open {
@@ -4726,6 +4737,10 @@ mod place_browser_tests {
     impl Window {
         pub(super) fn shows(&self, panel: &str) -> bool {
             self.ui_state.visible_panels.contains(&panel)
+        }
+
+        pub(super) fn focused(&self, id: &'static str) -> bool {
+            self.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(id))
         }
 
         /// A fresh window (no egui memory, as a fresh session's) drawing `draw`.

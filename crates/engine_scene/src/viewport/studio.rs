@@ -35,6 +35,7 @@ macro_rules! choices {
 }
 
 choices!(Theme { Dark => "dark", Light => "light" });
+choices!(FileFocus { None => "none", Tree => "tree", Search => "search" });
 choices!(Tool { Select => "select", Move => "move", Brush => "brush", Eraser => "eraser", Fill => "fill" });
 choices!(Context { Tiles => "tiles", Place => "place", Inspector => "inspector" });
 choices!(Drawer { Closed => "closed", Problems => "problems", Console => "console", History => "undo_history", Comments => "comments", TilePalette => "tile_palette" });
@@ -101,6 +102,7 @@ controls! {
     context: Context => Context::schema(),
     drawer: Drawer => Drawer::schema(),
     project: bool => flag(),
+    files_focus: FileFocus => FileFocus::schema(),
     properties: bool => flag(),
     compact_properties: bool => flag(),
     hierarchy: bool => flag(),
