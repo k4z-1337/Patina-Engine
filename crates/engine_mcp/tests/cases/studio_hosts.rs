@@ -605,6 +605,20 @@ pub(super) fn studio_sharing_meadowbrook_with(
     StudioState,
     Client,
 ) {
+    studio_sharing_meadowbrook_waking(prepare, Arc::new(|| {}))
+}
+
+/// [`studio_sharing_meadowbrook_with`], with Studio calling `wake` when agent requests arrive.
+fn studio_sharing_meadowbrook_waking(
+    prepare: impl FnOnce(&std::path::Path),
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    StudioState,
+    Client,
+) {
     let project = super::meadowbrook::meadowbrook_copy();
     let root = project.path().canonicalize().unwrap();
     std::fs::copy(root.join(MAIN), root.join(NORTH)).unwrap();
@@ -615,7 +629,7 @@ pub(super) fn studio_sharing_meadowbrook_with(
     studio.open_project_directory(&root).unwrap();
     studio.open_project_file(NORTH);
     studio.open_project_file(MAIN);
-    studio.start_sharing(Some(&dir), Arc::new(|| {})).unwrap();
+    studio.start_sharing(Some(&dir), wake).unwrap();
     let mut cmd = command(&root, MAIN, true);
     cmd.env(SESSION_DIR_ENV, &dir);
     let c = pump_while(&mut studio, || Client::launch(cmd));
@@ -2043,17 +2057,36 @@ fn an_agents_move_during_the_persons_drag_stops_the_drag_there() {
     assert_ne!(xy(&studio, 2), dragged);
 }
 
-/// A name reused within one pump inherits no notice. During the person's drag, the agent moves
-/// Rowan and disconnects, and a newcomer connects under the agent's name, all before Studio
-/// pumps; one pump then answers it all. The drag's refusal notifies nobody: the mover is gone,
-/// and the newcomer joined after the change. The newcomer's own move, during a later drag,
-/// brings it exactly one notice.
-#[test]
-fn a_name_reused_in_the_same_pump_inherits_no_gesture_notice() {
-    let (_p, sessions, root, mut studio, mover) = studio_sharing_meadowbrook();
+/// How many times [`a_name_reused_in_the_same_pump_inherits_no_gesture_notice`] builds its
+/// scenario, waiting longer each time, before it fails.
+const NAME_REUSE_BUILDS: usize = 4;
+
+/// [`a_name_reused_in_the_same_pump_inherits_no_gesture_notice`]'s scenario, built up to and
+/// including the pump meant to answer it all.
+struct NameReused {
+    _project: tempfile::TempDir,
+    _sessions: tempfile::TempDir,
+    studio: StudioState,
+    drag: u64,
+    /// The mover's name, which the newcomer should take.
+    actor: Value,
+    newcomer: Client,
+}
+
+/// During the person's drag, the agent moves Rowan and disconnects, and a newcomer connects
+/// under its name; Studio pumps nothing until the move has woken it and the newcomer has had
+/// `settle` to connect and send its initialize. Then Studio pumps once. `Err` says why that
+/// pump did not answer both the move and the initialize; the newcomer then joined over the
+/// pumps after it.
+fn reuse_the_movers_name(settle: Duration) -> (NameReused, Result<(), String>) {
+    let wakes = Arc::new(AtomicU32::new(0));
+    let woken = Arc::clone(&wakes);
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        woken.fetch_add(1, Ordering::SeqCst);
+    });
+    let (project, sessions, root, mut studio, mover) =
+        studio_sharing_meadowbrook_waking(|_| {}, wake);
     let rowan = engine_scene::SceneEntityId(2);
-    let notices =
-        |c: &mut Client| c.call("session_info", json!({}), true)["gesture_notices"].clone();
     let drag = studio.start_gesture();
     studio
         .move_entity_to(rowan, glam::Vec2::new(96.0, 96.0), Some(drag))
@@ -2062,6 +2095,10 @@ fn a_name_reused_in_the_same_pump_inherits_no_gesture_notice() {
         let you = c.call("history_list", json!({}), true)["you"].clone();
         (revision(c), you)
     });
+    // A pump that leaves nothing more found the queue empty, which arms the wake: the next
+    // arrival wakes Studio.
+    while studio.pump_shared_session().unwrap().more {}
+    let armed = wakes.load(Ordering::SeqCst);
 
     // Nothing is pumped until all of it waits: the move, the mover's disconnect, and the
     // newcomer's connection and initialize under the same name.
@@ -2072,23 +2109,111 @@ fn a_name_reused_in_the_same_pump_inherits_no_gesture_notice() {
             "entity": "2", "component": "engine.transform", "field": "xy",
             "value": [480.0, 480.0]}]}}}),
     );
-    thread::sleep(Duration::from_millis(300));
+    // The move waits in Studio's queue once it has woken Studio; the mover killed before then
+    // could take the move with it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while wakes.load(Ordering::SeqCst) == armed {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the mover's move never reached Studio"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    // Killed and waited for, so its connection ends after the move and before the newcomer,
+    // a new process, can connect.
     drop(mover);
     let mut command = command(&root, MAIN, true);
     command.env(SESSION_DIR_ENV, sessions.path().join("s"));
     let joining = thread::spawn(move || Client::launch(command));
-    thread::sleep(Duration::from_millis(1500));
-    studio.pump_shared_session();
-    // The newcomer's initialize was answered by that one pump, or the scenario was not built.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    // Nothing tells Studio the initialize waits short of answering it: the pump's report says
+    // whether it did.
+    thread::sleep(settle);
+    let report = studio.pump_shared_session().unwrap();
+    // Requests count, a connection and a disconnect do not: the move and the initialize.
+    assert!(
+        report.answered <= 2,
+        "only two requests were sent: {report:?}"
+    );
+    let moved = report
+        .foreign
+        .iter()
+        .any(|c| c.actor.as_deref() == actor.as_str());
+    let one_pump = if moved && report.answered == 2 {
+        Ok(())
+    } else if report.more {
+        Err(format!(
+            "the pump's budget ran out (answered={}, more=true, moved={moved})",
+            report.answered
+        ))
+    } else {
+        Err(format!(
+            "the move or the newcomer's initialize had not arrived after {settle:?} \
+             (answered={}, more=false, moved={moved})",
+            report.answered
+        ))
+    };
+    // Answered in that pump, the initialize reaches the newcomer with no further pump.
+    // Otherwise Studio pumps until the newcomer has joined.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     while !joining.is_finished() {
         assert!(
             std::time::Instant::now() < deadline,
-            "the newcomer's initialize was not in the mover's pump"
+            "the newcomer's initialize was never answered ({one_pump:?})"
         );
-        thread::sleep(Duration::from_millis(10));
+        if one_pump.is_err() {
+            studio.pump_shared_session();
+        }
+        thread::sleep(Duration::from_millis(1));
     }
     let newcomer = joining.join().unwrap();
+    let built = NameReused {
+        _project: project,
+        _sessions: sessions,
+        studio,
+        drag,
+        actor,
+        newcomer,
+    };
+    (built, one_pump)
+}
+
+/// A name reused within one pump inherits no notice. During the person's drag, the agent moves
+/// Rowan and disconnects, and a newcomer connects under the agent's name, all before Studio
+/// pumps; one pump then answers it all. The drag's refusal notifies nobody: the mover is gone,
+/// and the newcomer joined after the change. The newcomer's own move, during a later drag,
+/// brings it exactly one notice.
+#[test]
+fn a_name_reused_in_the_same_pump_inherits_no_gesture_notice() {
+    // When the other processes and threads deliver is not Studio's to decide, and a pump has
+    // a time budget, so each build is checked, not assumed. A build that one pump did not
+    // answer whole is built again, waiting longer. If none is, the test fails and names why
+    // each build missed: a pass always reuses the name within one pump.
+    let mut missed = Vec::new();
+    let mut settle = Duration::from_millis(1500);
+    let NameReused {
+        _project: _p,
+        _sessions: _s,
+        mut studio,
+        drag,
+        actor,
+        newcomer,
+    } = loop {
+        let (built, one_pump) = reuse_the_movers_name(settle);
+        let Err(why) = one_pump else {
+            break built;
+        };
+        missed.push(why);
+        assert!(
+            missed.len() < NAME_REUSE_BUILDS,
+            "no pump answered the move, the disconnect and the initialize together in \
+             {NAME_REUSE_BUILDS} builds, so the name was never reused within one pump: \
+             {missed:?}"
+        );
+        settle *= 2;
+    };
+    let rowan = engine_scene::SceneEntityId(2);
+    let notices =
+        |c: &mut Client| c.call("session_info", json!({}), true)["gesture_notices"].clone();
     assert_eq!(
         xy(&studio, 2),
         json!([480.0, 480.0]),

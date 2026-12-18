@@ -10,7 +10,7 @@
 
 **Storage step 2 on main.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. New Project and upgrades share the same no-clobber file publication. Default project formats and bytes are unchanged.
 
-**Upgrade verification.** [Pull request 2](https://github.com/k4z-1337/Patina-Engine/pull/2) passed all 34 hosted checks on `48c626ff` and independent review, and merged at `f412704d`. The GPU test requirements (item 427) and the MCP reads for Studio (item 428) landed next. The desktop redesign remains separate. Verify the merged revision before landing the next change.
+**Upgrade verification.** [Pull request 2](https://github.com/k4z-1337/Patina-Engine/pull/2) passed all 34 hosted checks on `48c626ff` and independent review, and merged at `f412704d`. The GPU test requirements (item 427), the MCP reads for Studio (item 428) and a timing-independent gesture test (item 429) landed next. The desktop redesign remains separate. Verify the merged revision before landing the next change.
 
 **GPU tests fail closed on main.** CI-required GPU tests now fail instead of skipping when the adapter is missing or wrong, guaranteed GPU capabilities are asserted with a refusal check elsewhere, and the SHA-256 goldens match LLVM 22.1.2 (item 427). The branch `claude-gpu-failclosed` at `6fc67a65` merged after Stage 2.
 
@@ -10864,6 +10864,24 @@ How it works:
 Still open:
 - Codex owns the producer: `engine_debug::studio_stats`, Studio's `SharedMap` implementation of both hooks, the panel, and `viewport.set_diagnostics`. Until that lands, Studio reports null for both, so the README claims nothing yet.
 - The MCP stdio test binary hits the parallel llvmpipe SIGSEGV already recorded for the editor library. It happens with `viewport_material::` and both `viewport_tile_filter::` Studio-viewport GPU tests still running. On Homebase the same `-p engine_mcp --test stdio` binary crashed in 2 of 12 runs on main `f412704d`, 1 of 12 with the GPU change and 1 of 12 with this change. Every completed test passed. The cause is unknown and the crash is not hidden.
+
+429. **The name-reuse gesture test no longer depends on timing.** `studio_hosts::a_name_reused_in_the_same_pump_inherits_no_gesture_notice` failed once on hosted Windows (run 50384190094, job 155444744092) because its fixed sleeps sometimes left the move or the newcomer's initialize outside the single pump it inspects.
+- Before the mover is dropped, the test waits for Studio's wake hook, which proves the move is in the queue.
+- The pump's own report checks the result. It requires two answered requests and the mover's change, and a miss names either the 4 ms budget (`more=true`) or a late arrival.
+- A missed build is rebuilt with a longer wait, up to four builds, and then the test fails. Every pass still exercises the single-pump case. No product budget changed.
+- On Homebase it passed 30/30 runs in a row, 160/160 with all 16 CPUs busy, and the `studio_hosts` module 3/3. Hosted Windows is not yet proven.
+
+430. **3D-1 C1 slices are on review branches, not main.** Under Peter's #4626, #4637 and #4665 rulings, each slice has its own branch for review:
+- `claude-c1-rotation`: C1.1, `engine_scene::rotation`, the YXZ Euler conversions (contract #7, 3-16.5).
+- `claude-c1-fieldkinds`, stacked on rotation: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception.
+- `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary.
+
+S2, C2.2–C2.7, C3.2, C4.1 and C4.2 stay parked until Peter signals.
+
+Open, with the C4 CI slice:
+- The rotation goldens and the registry tests pass under Wasmtime locally only. CI's wasip1 job runs `engine_scene --lib command_bus` alone, so CI does not cover them.
+- The C4 CI slice must add separate `--test rotation` and `--lib registry` invocations. A single positional filter would also filter the rotation binary.
+- It must also show from the CI log that the named tests ran, with counts, and land as its own gated commit (hub #4665).
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
