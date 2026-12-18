@@ -199,6 +199,39 @@ fn capability_or_skip(
     false
 }
 
+/// Capability ruling R3 (hub #4409, option (a)): texture binding arrays are required when the
+/// run expects vulkan. The Vulkan spec does not guarantee them, but CI pins Mesa lavapipe,
+/// which has them.
+///
+/// - Present: returns `true`, and the caller runs the block.
+/// - Absent on an expected vulkan run: panics naming the adapter, tier and array limit.
+/// - Absent otherwise: prints exactly `skipped capability: texture_binding_arrays unsupported
+///   on <backend:?>` to stderr and returns `false`; the caller asserts the refusal.
+#[cfg(not(target_family = "wasm"))]
+fn binding_arrays_or_skip(site: &str, gpu: &engine_gpu::GpuDevice) -> bool {
+    let caps = gpu.capabilities();
+    if caps.has_texture_binding_arrays {
+        return true;
+    }
+    let expected = expected_backend();
+    assert!(
+        expected.as_deref() != Some("vulkan"),
+        "[gpu_required] {site}: expected capability texture_binding_arrays on the vulkan run, \
+         got it unsupported (max_binding_array_elements={}, tier {}, backend {:?}, adapter {:?}, \
+         fallback_reason {:?}). Fix: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)",
+        caps.max_binding_array_elements,
+        caps.tier.as_str(),
+        caps.backend,
+        caps.adapter_name,
+        caps.fallback_reason
+    );
+    eprintln!(
+        "skipped capability: texture_binding_arrays unsupported on {:?}",
+        caps.backend
+    );
+    false
+}
+
 /// Asserts that `result` is `Err(GpuError::UnsupportedCapability)` naming `capability`.
 #[cfg(not(target_family = "wasm"))]
 fn assert_capability_refused<T: std::fmt::Debug>(
@@ -1032,7 +1065,10 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
 
         // On NativeBindingArray, Rgba32Float (unfilterable) in TextureArray on BindingKind::Texture2d must return Err!
-        if gpu.capabilities().has_texture_binding_arrays {
+        if super::binding_arrays_or_skip(
+            "create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures",
+            &gpu,
+        ) {
             let arr_bgl = gpu
                 .create_bind_group_layout(&BindGroupLayoutDesc {
                     label: "arr_bgl".to_owned(),
@@ -1067,6 +1103,22 @@ fn fs_main() -> @location(0) vec4<f32> {
             );
             gpu.destroy_texture(f32_tex).unwrap();
             gpu.destroy_bind_group_layout(arr_bgl).unwrap();
+        } else {
+            let refused = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+                label: "arr_bgl_refused".to_owned(),
+                entries: vec![BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    kind: BindingKind::Texture2d,
+                    array_count: Some(2),
+                }],
+            });
+            super::assert_capability_refused(
+                "create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures",
+                "texture_binding_arrays",
+                &gpu,
+                &refused,
+            );
         }
 
         gpu.destroy_texture(unsampled).unwrap();

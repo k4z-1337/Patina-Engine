@@ -452,6 +452,63 @@ fn require_r1_gpu_compute(caps: &GpuCapabilities, site: &str) {
     }
 }
 
+/// Ruling R3 (hub #4409, option (a)): on the run that expects vulkan, texture binding arrays and
+/// the `NativeBindingArray` table mode are required (CI pins Mesa lavapipe, which has them;
+/// the Vulkan spec alone does not guarantee them). Panics with a structured message otherwise.
+fn require_r3_binding_arrays(caps: &GpuCapabilities, site: &str) {
+    if expected_gpu_backend().as_deref() != Some("vulkan") {
+        return;
+    }
+    assert!(
+        caps.has_texture_binding_arrays,
+        "{site}: expected capability texture_binding_arrays on the vulkan run, got it \
+         unsupported (max_binding_array_elements={}, tier={:?}, backend={:?}, adapter={:?}, \
+         fallback_reason={:?}); fix: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)",
+        caps.max_binding_array_elements,
+        caps.tier,
+        caps.backend,
+        caps.adapter_name,
+        caps.fallback_reason
+    );
+    assert_eq!(
+        caps.resource_table_mode,
+        ResourceTableMode::NativeBindingArray,
+        "{site}: expected the NativeBindingArray resource table on the vulkan run \
+         (max_binding_array_elements={}, tier={:?}, adapter={:?}); fix: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)",
+        caps.max_binding_array_elements,
+        caps.tier,
+        caps.adapter_name
+    );
+}
+
+/// Asserts the structured `texture_binding_arrays` refusal of a 2D texture array layout on an
+/// adapter without binding arrays.
+fn assert_r3_refusal(gpu: &mut GpuDevice) {
+    let backend = gpu.capabilities().backend;
+    let refused = gpu.create_bind_group_layout(&engine_gpu::BindGroupLayoutDesc {
+        label: "r3_binding_array_refused".to_owned(),
+        entries: vec![engine_gpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: engine_gpu::ShaderStages::FRAGMENT,
+            kind: engine_gpu::BindingKind::Texture2d,
+            array_count: Some(2),
+        }],
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(GpuError::UnsupportedCapability {
+                capability: "texture_binding_arrays",
+                ..
+            })
+        ),
+        "expected create_bind_group_layout(array_count Some(2)) to refuse with \
+         UnsupportedCapability {{ capability: \"texture_binding_arrays\" }} on {backend:?}, got \
+         {refused:?}; fix: GpuDevice::create_bind_group_layout must check \
+         has_texture_binding_arrays"
+    );
+}
+
 /// Asserts that `engine_gpu` refuses each R1 capability the adapter lacks with a structured
 /// `UnsupportedCapability`: storage buffers, compute passes and, when `check_indirect`,
 /// indirect-draw buffers.
@@ -527,7 +584,7 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         .expect("headless GpuDevice creation failed");
     let caps = gpu.capabilities().clone();
     eprintln!(
-        "[gpu_3d_proof] backend={:?} tier={:?} compute={} storage={} indirect={} hdr={} msaa_rgba8={} msaa_hdr={} table_mode={:?} fallback={:?} adapter={:?}",
+        "[gpu_3d_proof] backend={:?} tier={:?} compute={} storage={} indirect={} hdr={} msaa_rgba8={} msaa_hdr={} binding_arrays={} max_binding_array_elements={} table_mode={:?} fallback={:?} adapter={:?}",
         caps.backend,
         caps.tier,
         caps.has_compute,
@@ -536,9 +593,15 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         caps.has_hdr_render_targets,
         caps.max_msaa_samples_rgba8,
         caps.max_msaa_samples_hdr,
+        caps.has_texture_binding_arrays,
+        caps.max_binding_array_elements,
         caps.resource_table_mode,
         caps.fallback_reason,
         caps.adapter_name
+    );
+    require_r3_binding_arrays(
+        &caps,
+        "forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live",
     );
     require_r1_gpu_compute(
         &caps,
@@ -1276,6 +1339,12 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .unwrap_or(0);
         assert_eq!(max_diff, 0);
         bounded_renderer.destroy(&mut gpu).unwrap();
+    } else {
+        eprintln!(
+            "skipped capability: NativeBindingArray texture binding arrays unsupported on {:?}",
+            caps.backend
+        );
+        assert_r3_refusal(&mut gpu);
     }
 
     // 7. Negotiated MSAA 4x HDR Forward+ resolve proof

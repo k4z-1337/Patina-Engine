@@ -151,6 +151,17 @@ fn quad_verts_for_strip(slot_idx: u32, x0: f32, x1: f32) -> ([QuadVert; 4], [u16
     )
 }
 
+/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND`, falling back to
+/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one; a set but blank
+/// `PATINA_EXPECT_GPU_BACKEND` is rejected by [`gpu_or_skip`] before this is read.
+fn expected_backend() -> Option<String> {
+    ["PATINA_EXPECT_GPU_BACKEND", "WGPU_BACKEND"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
 /// Whether a live `engine_gpu` check must fail closed instead of skipping.
 ///
 /// A GPU is required when `PATINA_EXPECT_GPU_BACKEND` is present at all (CI's `gpu-tests`
@@ -374,8 +385,58 @@ fn texture_table_lowerings_match_pixels_and_enforce_error_slot_retirement_and_ho
         ResourceTableMode::CompatBatched,
         ResourceTableMode::WebGpuBounded,
     ];
-    if gpu.capabilities().has_texture_binding_arrays {
+    // Capability ruling R3 (hub #4409, option (a)): binding arrays are required on the
+    // expected vulkan run (CI pins Mesa lavapipe); elsewhere their absence must be refused.
+    let caps = gpu.capabilities().clone();
+    if caps.has_texture_binding_arrays {
         modes.push(ResourceTableMode::NativeBindingArray);
+    } else {
+        let expected = expected_backend();
+        assert!(
+            expected.as_deref() != Some("vulkan"),
+            "[gpu_required] texture table lowerings: expected capability texture_binding_arrays \
+             on the vulkan run, got it unsupported (max_binding_array_elements={}, tier {}, \
+             backend {:?}, adapter {:?}, fallback_reason {:?}). Fix: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)",
+            caps.max_binding_array_elements,
+            caps.tier.as_str(),
+            caps.backend,
+            caps.adapter_name,
+            caps.fallback_reason
+        );
+        eprintln!(
+            "skipped capability: texture_binding_arrays unsupported on {:?}",
+            caps.backend
+        );
+        let refused = TextureTable::new(
+            &mut gpu,
+            &TextureTableDesc {
+                label: "proof_native_refused".to_owned(),
+                max_slots: 8,
+                retirement_frames: 2,
+                force_mode: Some(ResourceTableMode::NativeBindingArray),
+                ..TextureTableDesc::default()
+            },
+        );
+        match refused {
+            Err(GpuError::UnsupportedCapability {
+                capability: "texture_binding_arrays",
+                ..
+            }) => {}
+            Err(other) => panic!(
+                "[capability_refusal] texture table lowerings: expected \
+                 Err(GpuError::UnsupportedCapability {{ capability: \"texture_binding_arrays\", .. }}) \
+                 from a forced NativeBindingArray table on {:?}, got Err({other}). Fix: \
+                 TextureTable::new must refuse the mode before creating resources",
+                caps.backend
+            ),
+            Ok(_) => panic!(
+                "[capability_refusal] texture table lowerings: expected \
+                 Err(GpuError::UnsupportedCapability {{ capability: \"texture_binding_arrays\", .. }}) \
+                 from a forced NativeBindingArray table on {:?}, got Ok. Fix: \
+                 TextureTable::new must refuse the mode when has_texture_binding_arrays is false",
+                caps.backend
+            ),
+        }
     }
 
     let mut golden_baseline: Option<Vec<u8>> = None;
