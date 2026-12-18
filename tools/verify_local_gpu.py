@@ -354,8 +354,15 @@ def prior_red_runs(directory, tree):
             continue
         if report.get("tree") != tree:
             continue
-        failed = [f"{row['leg']}/{row['step']}" for row in report["steps"]
-                  if row.get("leg") and row["status"] == "failed"]
+        # Frame and package checks have a numbered log but no mirror leg.
+        # Retain those failures too when the same tree runs again.
+        failed = [f"{row['leg']}/{row['step']}" if row.get("leg") else row["log"]
+                  for row in report["steps"] if row["status"] == "failed"]
+        if not failed and report.get("status") == "failed":
+            # An interrupt or a failed preflight can leave no failed command.
+            failed = [row["log"] for row in report["steps"] if row["status"] == "cancelled"]
+            if not failed:
+                failed = ["report.json"]
         if failed:
             red.append({"run": path.parent.name, "steps": failed})
     return red
