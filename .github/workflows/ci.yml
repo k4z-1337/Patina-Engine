@@ -182,6 +182,43 @@ jobs:
         run: cargo build --locked --workspace --bins --examples --features debug
       - name: Run unit and integration tests
         run: python .github/scripts/report-test-failure.py cargo test --locked --workspace --exclude xtask --no-fail-fast
+      - name: Verify Windows WOF round trip, junctions and symlinks
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PATINA_REQUIRE_WINDOWS_REPARSE: '1'
+        run: |
+          # Keep stdout as the only source of proof. Capture stderr too so panics are
+          # visible in the public check even when the full job log needs a sign-in.
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked -p engine_upgrade --test owner_outputs native::windows_reparse:: -- --nocapture --test-threads=1 2>&1 |
+            Tee-Object -Variable transcript | ForEach-Object { Write-Output "cargo | $_" }
+          $status = $LASTEXITCODE
+          $evidence = @($transcript | Where-Object { $_ -is [string] })
+          # Cargo succeeds with zero matching tests. Require each completed fixture.
+          $missing = foreach ($fixture in 'WOF', 'junction', 'directory symlink', 'file symlink') {
+            if (-not ($evidence -like "*Verified Windows $fixture*")) { $fixture }
+          }
+          function Format-FixtureOutput([string[]]$lines) {
+            $plain = ($lines -join "`n") -replace "\x1b\[[0-9;]*m", ""
+            return $plain.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          }
+          $markers = $evidence -match 'Verified Windows|Windows WOF before inspection|windows_reparse::|running \d+ tests?|test result:'
+          if ($status -ne 0 -or $missing) {
+            function Write-FixtureError([string]$title, [string[]]$lines) {
+              $message = Format-FixtureOutput $lines
+              Write-Output "::error title=$($title)::$message"
+            }
+            $summary = "Cargo exit $status. Missing Windows evidence [$($missing -join ', ')]."
+            Write-FixtureError 'Windows upgrade fixtures' (@($summary) + $markers)
+            # Keep the panic together even if stdout overtakes stderr in the pipeline.
+            $stderr = $transcript | Where-Object { $_ -isnot [string] }
+            if ($stderr) { Write-FixtureError 'Windows fixture stderr' ($stderr | Select-Object -Last 40) }
+            Write-FixtureError 'Windows fixture output tail' ($transcript | Select-Object -Last 40)
+            if ($status -ne 0) { exit $status }
+            exit 1
+          }
+          Write-Output "::notice title=Windows upgrade fixtures::$(Format-FixtureOutput $markers)"
 
   gpu-tests:
     # T-137 P1a-0: the GPU readback suites, which are `#[ignore]`d unless `ENGINE_GPU_TESTS=1`
@@ -415,6 +452,7 @@ jobs:
           cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
           cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection --test review --test storage_baseline
+          cargo test --locked -p engine_upgrade --target wasm32-wasip1 --lib --test owner_outputs
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --lib town_gate

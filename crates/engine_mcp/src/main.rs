@@ -1,7 +1,33 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_family = "wasm"))]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+use std::{error::Error, process::ExitCode};
+
+#[cfg(not(target_family = "wasm"))]
+fn main() -> Result<ExitCode, Box<dyn Error>> {
+    finish(run(), std::io::stderr().lock())
+}
+
+// Preserve Rust's normal error reporting for other failures. Upgrade errors
+// carry their own wire fields and must not acquire a second diagnostic line.
+#[cfg(not(target_family = "wasm"))]
+fn finish(
+    result: Result<(), Box<dyn Error>>,
+    mut stderr: impl std::io::Write,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let Err(error) = result else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    let Some(upgrade) = error.downcast_ref::<engine_upgrade::fs::UpgradeError>() else {
+        return Err(error);
+    };
+    serde_json::to_writer(&mut stderr, upgrade)?;
+    stderr.write_all(b"\n")?;
+    Ok(ExitCode::FAILURE)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn run() -> Result<(), Box<dyn Error>> {
     use std::{env, io, path::PathBuf};
     let mut args = env::args_os().skip(1);
     let (mut batch, mut host) = (false, false);
@@ -88,3 +114,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 // The stdio host is a desktop tool. The workspace also checks all targets on wasm.
 #[cfg(target_family = "wasm")]
 fn main() {}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_failure_is_one_json_line_with_its_original_fields() {
+        let mut error = engine_upgrade::fs::UpgradeError::generation_changed();
+        error.comparison = Some(Box::new(engine_upgrade::Comparison {
+            expected: "held".into(),
+            got: "new\nrevision".into(),
+        }));
+        let mut expected = serde_json::to_vec(&error).unwrap();
+        expected.push(b'\n');
+        let mut stderr = Vec::new();
+        let status = finish(Err(Box::new(error)), &mut stderr).unwrap();
+        assert_eq!(status, ExitCode::from(1));
+        assert_eq!(stderr, expected);
+    }
+
+    #[test]
+    fn success_and_other_errors_leave_diagnostics_to_rust() {
+        let mut stderr = Vec::new();
+        assert_eq!(finish(Ok(()), &mut stderr).unwrap(), ExitCode::SUCCESS);
+        let error = finish(Err("missing --scene path".into()), &mut stderr).unwrap_err();
+        assert_eq!(error.to_string(), "missing --scene path");
+        assert!(stderr.is_empty());
+    }
+}

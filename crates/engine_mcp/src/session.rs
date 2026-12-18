@@ -28,10 +28,22 @@ pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str
 }
 /// Takes the project's single-writer lock, `.patina-mcp.lock`, held by every writable host on
 /// the project for as long as it may write.
-pub(crate) fn take_writer_lock(root: &Path) -> Result<LockGuard, String> {
+pub(crate) fn take_writer_lock(root: &Path) -> Result<LockGuard, engine_upgrade::fs::UpgradeError> {
     #[cfg(test)]
     LOCKS_TAKEN.with(|n| n.set(n.get() + 1));
-    engine_scene::project::take_writer_lock(root)
+    engine_scene::project::take_writer_lock(root).map_err(|message| engine_upgrade::fs::UpgradeError {
+        code: "project.writer_lock_failed",
+        path: Some(engine_scene::project::WRITER_LOCK.into()),
+        comparison: Some(Box::new(engine_upgrade::Comparison {
+            expected: "a writable regular file available for exclusive locking".into(),
+            got: message.clone(),
+        })),
+        message,
+        hint: "Save and close any other writable MCP session or stop sharing the project in Studio. \
+               Check write access and filesystem locking support. If locking is unavailable, copy \
+               the complete project and its journal to a local volume with locking."
+            .into(),
+    })
 }
 // Writer locks this thread asked for: a reopen that hands its lock over takes none.
 #[cfg(test)]
@@ -407,6 +419,8 @@ mod viewport;
 
 pub struct Session {
     pub archive: Option<crate::progress::ArchiveSession>,
+    /// Applied upgrade records when this document and its dependencies were loaded.
+    generation: String,
     doc: SceneDocument,
     history: UndoStack,
     registry: ComponentRegistry,
@@ -576,6 +590,7 @@ impl Session {
         mut registry: ComponentRegistry,
         lock: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let generation = engine_upgrade::fs::project_read(root)?;
         let MapPaths {
             root,
             relative,
@@ -598,7 +613,7 @@ impl Session {
         for warning in prefabs.load_project_prefabs(&root) {
             eprintln!("{warning}");
         }
-        Ok(Self::assemble(
+        let mut session = Self::assemble(
             MapPaths {
                 root,
                 relative,
@@ -612,9 +627,11 @@ impl Session {
                 bytes: baseline,
                 viewport: Box::default(),
             },
-            writer,
+            &generation,
             permissions,
-        ))
+        );
+        session.adopt_writer(writer);
+        Ok(session)
     }
 
     /// A session for a map another program holds and lends for each batch of requests
@@ -626,6 +643,7 @@ impl Session {
         relative: &Path,
         permissions: crate::Permissions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        let generation = engine_upgrade::fs::project_read(root)?;
         let paths = MapPaths::check(root, relative)?;
         Ok(Self::assemble(
             paths,
@@ -638,7 +656,7 @@ impl Session {
                 animators: Vec::new(),
                 saved: false,
             },
-            None,
+            &generation,
             permissions,
         ))
     }
@@ -649,7 +667,7 @@ impl Session {
         registry: ComponentRegistry,
         prefabs: PrefabRegistry,
         disk: Disk,
-        writer: Option<LockGuard>,
+        generation: &engine_upgrade::fs::ProjectRead,
         permissions: crate::Permissions,
     ) -> Self {
         let MapPaths {
@@ -677,7 +695,8 @@ impl Session {
             relative,
             path,
             disk,
-            writer,
+            generation: generation.generation().to_owned(),
+            writer: None,
             audit: VecDeque::new(),
             events: None,
             execute: permissions.execute,
@@ -905,6 +924,71 @@ impl Session {
     /// The project folder, canonical.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// A session can outlive another host's upgrade, even after the publication lock
+    /// is gone. Keep the old session intact for inspection of the upgrade and recovery.
+    pub(crate) fn current_project_read(&self) -> Result<engine_upgrade::fs::ProjectRead, Value> {
+        let read = engine_upgrade::fs::project_read(&self.root)
+            .map_err(crate::upgrade::upgrade_failure)?;
+        if read.generation() != self.generation {
+            let mut error = failure(
+                "upgrade.generation_changed",
+                "The project's applied upgrades changed after this session opened.",
+                "project",
+                if self.writer.is_none() && !self.is_lent() {
+                    "Run project_upgrade status to reload this read-only session, then retry."
+                } else {
+                    "Preserve any edits and reopen this project before using scene tools."
+                },
+            );
+            error["expected"] = json!(self.generation);
+            error["got"] = json!(read.generation());
+            return Err(error);
+        }
+        Ok(read)
+    }
+
+    /// A status read can refresh a clean reader after a different host
+    /// published an upgrade. Load first. A failed reload must leave the
+    /// selected map, archive, authority and connection intact.
+    pub(crate) fn refresh_reader(
+        &mut self,
+        read: &engine_upgrade::fs::ProjectRead,
+        permissions: crate::Permissions,
+        registry: &ComponentRegistry,
+    ) -> Result<bool, Value> {
+        if self.generation == read.generation()
+            || permissions.write
+            || self.writer.is_some()
+            || self.is_lent()
+        {
+            return Ok(false);
+        }
+        self.check_retained_upgrade()?;
+        if let Some(what) = self.unsaved_summary() {
+            return Err(failure(
+                "unsaved_changes",
+                format!("Reloading would discard {what}."),
+                "project",
+                "Preserve your edits before reopening this project.",
+            ));
+        }
+        engine_scene::project::refuse_newer_project(&self.root).map_err(|e| {
+            crate::project::refresh_failed(Path::new("patina.project.json"), &e.to_string())
+        })?;
+        let mut fresh = Self::open(&self.root, &self.relative, permissions, registry.clone())
+            .map_err(|e| crate::project::refresh_failed(&self.relative, &e.to_string()))?;
+        fresh.set_actor(&self.actor);
+        fresh.set_grant(self.grant);
+        fresh.archive = self.archive.take();
+        fresh.audit = std::mem::take(&mut self.audit);
+        fresh.events = self.events.take();
+        fresh.present = self.present.take();
+        fresh.binding = self.binding.take();
+        fresh.lease = std::mem::take(&mut self.lease);
+        *self = fresh;
+        Ok(true)
     }
     /// What this session holds unsaved, which a project upgrade would leave out of date: the
     /// map's edits and any unsaved material or sprite drafts. `None` when everything is saved.

@@ -16,6 +16,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_DROP_BYTES: u64 = 64 << 20;
+
+/// Read one extra byte to distinguish EOF at the combined limit from a
+/// truncated source. Only a complete source consumes the remaining budget.
+fn read_dropped_source(source: impl Read, remaining: &mut u64) -> Result<Vec<u8>, String> {
+    let limit = remaining
+        .checked_add(1)
+        .ok_or("sprite drop read limit overflow")?;
+    let mut bytes = Vec::new();
+    source
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let size = u64::try_from(bytes.len()).map_err(|_| "sprite source byte count overflow")?;
+    *remaining = remaining.checked_sub(size).ok_or("drop exceeds 64 MiB")?;
+    Ok(bytes)
+}
+
 /// What the panel shows for one sprite source: cached textures, playback and the pick and
 /// hitbox editors. The source's draft itself lives in [`StudioState::sprite_drafts`].
 struct View {
@@ -246,18 +264,15 @@ impl Panel {
             }
         }
         let mut files = Vec::new();
-        let mut left = 64 * 1024 * 1024usize;
+        let mut left = MAX_DROP_BYTES;
         for path in paths {
             let name = path
                 .file_name()
                 .and_then(|s| s.to_str())
                 .ok_or("source filename is not UTF-8")?
                 .to_owned();
-            let mut bytes = vec![];
-            File::open(path)
-                .and_then(|f| f.take(left as u64 + 1).read_to_end(&mut bytes))
-                .map_err(|e| e.to_string())?;
-            left = left.checked_sub(bytes.len()).ok_or("drop exceeds 64 MiB")?;
+            let source = File::open(path).map_err(|e| e.to_string())?;
+            let bytes = read_dropped_source(source, &mut left)?;
             files.push(SourceFile { name, bytes });
         }
         let id = paths[0]
@@ -280,14 +295,21 @@ impl Panel {
         self.status = error;
     }
     pub(super) fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState, dt: f32) {
-        let Some(root) = studio
-            .files
-            .project_root
-            .as_ref()
-            .and_then(|p| p.canonicalize().ok())
-        else {
+        let Some(project) = studio.files.project_root.as_ref() else {
             ui.label("Open a project folder to import a sprite.");
             return;
+        };
+        let root = match project.canonicalize() {
+            Ok(root) => root,
+            Err(e) => {
+                let reason = if e.kind() == std::io::ErrorKind::NotFound {
+                    crate::project_upgrade::missing_project(project)
+                } else {
+                    format!("Cannot open project `{}`: {e}", project.display())
+                };
+                ui.colored_label(ui.visuals().error_fg_color, reason);
+                return;
+            }
         };
         ui.label("Drop a native Aseprite file, a layered PSD file, a PNG sheet, or an ordered set of PNG/PSD frames.");
         ui.horizontal(|ui| {
@@ -339,14 +361,12 @@ impl Panel {
                     self.status = d.apply(true).err().unwrap_or_default();
                 }
                 if ui.button("Apply settings").clicked() {
-                    self.status = d
-                        .apply(false)
+                    self.status = apply_settings(studio, d)
                         .map(|()| "Changes applied".to_owned())
                         .unwrap_or_else(|e| e);
                 }
                 if ui.button("Save sprite").clicked() {
-                    self.status = d
-                        .save()
+                    self.status = save_sprite(studio, d, |_| Ok(()))
                         .map(|()| format!("Saved {}", d.document().source()))
                         .unwrap_or_else(|e| e);
                 }
@@ -380,14 +400,12 @@ impl Panel {
                     sheet: clip["sheet"].as_str().unwrap_or_default().into(),
                     clip: clip["id"].as_str().unwrap_or_default().into(),
                 };
-                self.status = d
-                    .save()
-                    .and_then(|_| {
-                        engine_sprite::project::place_sprite(&root, self.position, sprite)
-                    })
-                    .and_then(|edit| place(studio, edit))
-                    .map(|id| format!("Placed sprite {}", id.0))
-                    .unwrap_or_else(|e| e);
+                self.status = save_sprite(studio, d, |studio| {
+                    let edit = engine_sprite::project::place_sprite(&root, self.position, sprite)?;
+                    place(studio, edit)
+                })
+                .map(|id| format!("Placed sprite {}", id.0))
+                .unwrap_or_else(|e| e);
             }
             if d.preview()
                 .and_then(|p| p.native.as_ref())
@@ -431,14 +449,13 @@ impl Panel {
                             frame: self.tile_frame,
                             include_hidden: hidden,
                         };
-                        self.status = d
-                            .save()
-                            .and_then(|_| {
-                                engine_sprite::project::place_tilemap(&root, self.position, map)
-                            })
-                            .and_then(|edit| place(studio, edit))
-                            .map(|id| format!("Placed tilemap {}", id.0))
-                            .unwrap_or_else(|e| e);
+                        self.status = save_sprite(studio, d, |studio| {
+                            let edit =
+                                engine_sprite::project::place_tilemap(&root, self.position, map)?;
+                            place(studio, edit)
+                        })
+                        .map(|id| format!("Placed tilemap {}", id.0))
+                        .unwrap_or_else(|e| e);
                     }
                 });
             }
@@ -467,6 +484,25 @@ impl Panel {
         }
     }
 }
+
+// Applying an in-memory revision also reads source media for the preview.
+fn apply_settings(studio: &mut StudioState, draft: &mut SpriteDraft) -> Result<(), String> {
+    let _generation = studio.active_project_read().map_err(|e| e.to_string())?;
+    draft.apply(false)
+}
+
+/// Save can apply pending settings. Guard it before that change and through
+/// optional placement, which reads the saved source back into the scene.
+fn save_sprite<T>(
+    studio: &mut StudioState,
+    draft: &mut SpriteDraft,
+    after: impl FnOnce(&mut StudioState) -> Result<T, String>,
+) -> Result<T, String> {
+    let _generation = studio.active_project_read().map_err(|e| e.to_string())?;
+    draft.save()?;
+    after(studio)
+}
+
 fn place(
     studio: &mut StudioState,
     edit: engine_scene::command_bus::SceneEdit,
@@ -519,6 +555,115 @@ mod tests {
     use serde_json::json;
     const ASE: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.aseprite");
     const PNG: &[u8] = include_bytes!("../../../../testdata/aseprite/basic-16x16.png");
+
+    #[test]
+    fn sprite_drop_byte_budget_limits_reads_and_preserves_wide_counts() {
+        let mut left = 3;
+        assert_eq!(read_dropped_source(&b"a"[..], &mut left).unwrap(), b"a");
+        let mut excess = &b"bcde"[..];
+        assert_eq!(
+            read_dropped_source(&mut excess, &mut left).unwrap_err(),
+            "drop exceeds 64 MiB"
+        );
+        assert_eq!(excess, b"e");
+        assert_eq!(left, 2);
+        assert_eq!(read_dropped_source(&b"bc"[..], &mut left).unwrap(), b"bc");
+        assert_eq!(left, 0);
+        assert!(read_dropped_source(&b"d"[..], &mut left).is_err());
+
+        // Exercise the reader arithmetic independently of the real 64 MiB cap.
+        let mut wide = 1_u64 << 32;
+        assert_eq!(read_dropped_source(&b"xy"[..], &mut wide).unwrap(), b"xy");
+        assert_eq!(wide, (1_u64 << 32) - 2);
+        let mut overflow = u64::MAX;
+        assert!(read_dropped_source(&b""[..], &mut overflow).is_err());
+    }
+
+    #[test]
+    fn stale_project_apply_settings_refuses_before_reading_media_or_changing_the_draft() {
+        use crate::state::studio_history_tests::{
+            preview_before_upgrade, upgrade_in_another_window,
+        };
+        let (project, mut studio) = preview_before_upgrade();
+        let root = project.path();
+        let source = root.join("hero.aseprite");
+        std::fs::write(&source, ASE).unwrap();
+        let mut draft = SpriteDraft::new(SpriteDocument::open(root, "hero.aseprite").unwrap());
+        draft.definition_mut()["padding"] = json!(0);
+        apply_settings(&mut studio, &mut draft).unwrap();
+        save_sprite(&mut studio, &mut draft, |_| Ok(())).unwrap();
+        let sidecar = root.join("hero.aseprite.import.json");
+        let saved = std::fs::read(&sidecar).unwrap();
+        upgrade_in_another_window(root);
+
+        // Missing media would give a different error if the import ran first.
+        let moved = root.join("moved.aseprite");
+        std::fs::rename(&source, &moved).unwrap();
+        assert!(draft.document().preview().is_err());
+        draft.definition_mut()["padding"] = json!(2);
+        let pending = draft.definition().clone();
+        let applied = draft.document().definition();
+        let revision = draft.document().revision();
+        let epochs = (draft.textures_epoch(), draft.playback_epoch());
+        let reason = apply_settings(&mut studio, &mut draft).unwrap_err();
+        assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+        assert_eq!(draft.document().revision(), revision);
+        assert_eq!(draft.document().definition(), applied);
+        assert_eq!(draft.definition(), &pending);
+        assert_eq!((draft.textures_epoch(), draft.playback_epoch()), epochs);
+        assert!(draft.unapplied() && draft.unsaved());
+        assert_eq!(std::fs::read(sidecar).unwrap(), saved);
+        assert!(!source.try_exists().unwrap());
+        assert_eq!(std::fs::read(moved).unwrap(), ASE);
+    }
+
+    #[test]
+    fn stale_project_sprite_save_keeps_settings_and_history_without_placing() {
+        use crate::state::studio_history_tests::{
+            preview_before_upgrade, upgrade_in_another_window,
+        };
+        let (project, mut studio) = preview_before_upgrade();
+        let ase = project.path().join("hero.aseprite");
+        std::fs::write(&ase, ASE).unwrap();
+        let mut panel = Panel::default();
+        panel
+            .drop_files(&mut studio.sprite_drafts, project.path(), &[ase])
+            .unwrap();
+        let (root, source) = panel.selected.unwrap();
+        let mut draft = studio.sprite_drafts.take(&root, &source).unwrap();
+        draft.definition_mut()["padding"] = json!(0);
+        save_sprite(&mut studio, &mut draft, |_| Ok(())).unwrap();
+        let saved = draft.document().definition().unwrap();
+        upgrade_in_another_window(project.path());
+
+        draft.definition_mut()["padding"] = json!(2);
+        draft.apply(false).unwrap();
+        let revision = draft.document().revision();
+        draft.definition_mut()["padding"] = json!(3);
+        let mut placed = false;
+        let reason = save_sprite(&mut studio, &mut draft, |_| {
+            placed = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+        assert!(!placed);
+        assert_eq!(draft.document().revision(), revision);
+        assert_eq!(draft.definition()["padding"], 3);
+        assert!(draft.unapplied() && draft.unsaved());
+        assert_eq!(
+            SpriteDocument::open(&root, &source)
+                .unwrap()
+                .definition()
+                .unwrap(),
+            saved
+        );
+        studio.sprite_drafts.restore(&root, draft);
+        let draft = studio.sprite_drafts.get_mut(&root, &source).unwrap();
+        draft.reload().unwrap();
+        draft.undo_redo(false).unwrap();
+        assert_eq!(draft.definition(), &saved);
+    }
 
     #[test]
     fn settings_and_applied_edits_are_unsaved_until_saved_or_discarded() {

@@ -1239,6 +1239,12 @@ pub struct StudioState {
     /// The open project's upgrade offer, judged when it opened ([`crate::project_upgrade`]).
     #[cfg(not(target_family = "wasm"))]
     pub(crate) upgrade_offer: Option<engine_upgrade::fs::Inspection>,
+    /// A folder refused at open. It is available to recovery only, never to the Files panel.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) upgrade_recovery_root: Option<PathBuf>,
+    /// Project and applied upgrades from the last successful grouped load.
+    #[cfg(not(target_family = "wasm"))]
+    loaded_generation: Option<(PathBuf, String)>,
     /// Whether the Project upgrade window should open on its own for a fresh offer.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) upgrade_prompt: bool,
@@ -1450,6 +1456,10 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             upgrade_offer: None,
             #[cfg(not(target_family = "wasm"))]
+            upgrade_recovery_root: None,
+            #[cfg(not(target_family = "wasm"))]
+            loaded_generation: None,
+            #[cfg(not(target_family = "wasm"))]
             upgrade_prompt: false,
             modal: None,
             command_palette_open: false,
@@ -1635,57 +1645,52 @@ impl StudioState {
         }
     }
 
-    /// Refuses opening script `rel` when Studio holds no copy of it because it could not load the
+    /// Loads an unheld script from this project. Refuses opening `rel` when it cannot load the
     /// file (not UTF-8 text, unreadable, over the size cap, a link) or the file is a link out of
     /// the project: the banner and an error log line give the reason
     /// ([`engine_sprite::project_checks::open_script`], which MCP's `script_read` is, built on
     /// validation's [`engine_sprite::project_checks::project_script`]), and no draft is made up
     /// in its place, so Play never runs one and Save never writes one over the file. A copy
-    /// Studio holds, and a script with no file (which opening creates), are not refused.
+    /// Studio holds, and a script with no file (which opening creates), may be used
+    /// only in the same project generation.
     /// The Files panel (open, "Open beside Map" and "Make an editable copy in Scripts"), the
     /// Inspector's Edit script and its starter templates, and switching to a Script tab all go
-    /// through this. Returns the reason when refused.
+    /// through this. Retain the guard through the caller's template or tab change.
     #[cfg(not(target_family = "wasm"))]
-    fn refuse_unloadable_script(&mut self, rel: &str) -> Result<(), String> {
+    fn load_unheld_script(
+        &mut self,
+        rel: &str,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, String> {
+        let generation = self.active_project_read().map_err(|e| e.to_string())?;
         if self.scripts.drafts.documents.contains_key(rel) {
-            return Ok(());
+            return Ok(generation);
         }
-        let Some(root) = self.validation_root() else {
-            return Ok(());
-        };
-        let reason = match engine_sprite::project_checks::open_script(&root, rel) {
-            Err(refusal) if refusal.code != engine_sprite::project_checks::SCRIPT_FILE_MISSING => {
-                refusal.message
-            }
-            _ => return Ok(()),
-        };
-        self.last_error_banner = Some(reason.clone());
-        self.log(LogLevel::Error, reason.clone());
-        Err(reason)
-    }
-
-    /// Loads script `rel` from the project as opening the project and installing a map do
-    /// ([`ScriptWorkspaceState::load_missing_drafts_from`]) when Studio holds no copy and the
-    /// file reads as text (one it could not load when the project opened, since fixed outside
-    /// Studio), so opening it from Files or the Inspector, making Files' editable library copy
-    /// there, switching to its Script tab, or adding a starter template at its path, uses the
-    /// file's own text, clean, rather than a made-up draft that Play would run and Save would
-    /// write over it, and Problems judge that copy. A copy Studio holds is kept; a script with
-    /// no file loads nothing.
-    #[cfg(not(target_family = "wasm"))]
-    fn load_unheld_script(&mut self, rel: &str) {
         let root = self
             .files
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        let held = self.scripts.drafts.documents.contains_key(rel);
-        self.scripts
-            .load_missing_drafts_from(&root, &[rel.to_owned()]);
-        if !held && self.scripts.drafts.documents.contains_key(rel) {
-            // Problems judged the file Studio could not load; judge the copy it now holds.
-            self.refresh_validation();
+        // A file can arrive after the Files scan. Keep the checked text and
+        // recovery copy together instead of probing and then reading again.
+        match engine_sprite::project_checks::open_script(&root, rel) {
+            Ok(script) => {
+                self.scripts
+                    .drafts
+                    .hold_loaded(&script.path, &script.text, script.recovered);
+                self.scripts.drafts.loaded_from(&root);
+                self.refresh_validation();
+            }
+            Err(refusal) if refusal.code == engine_sprite::project_checks::SCRIPT_FILE_MISSING => {
+                // Establish the recovery root for the new draft the caller creates.
+                self.scripts.drafts.loaded_from(&root);
+            }
+            Err(refusal) => {
+                self.last_error_banner = Some(refusal.message.clone());
+                self.log(LogLevel::Error, refusal.message.clone());
+                return Err(refusal.message);
+            }
         }
+        Ok(generation)
     }
 
     /// The project validation reads files from, and Play reads a script Studio does not hold.
@@ -2137,6 +2142,7 @@ impl StudioState {
         self.refuse_taken_replacement(&pending)?;
         if pending == PendingDestructiveAction::RecoverAutosave {
             self.check_active_lease(None, false)?;
+            let _generation = self.active_project_read()?;
             let recovered = self.read_recovery()?;
             self.apply_map_animators()?;
             // Both revisions must survive a crash between saving this work and adopting recovery.
@@ -2176,13 +2182,18 @@ impl StudioState {
         // Before any draft is discarded: a map created over a taken target is refused anyway.
         #[cfg(not(target_family = "wasm"))]
         self.refuse_taken_replacement(&pending)?;
+        // Replacing a scene discards held drafts and can remove recovery
+        // files. Never remove a newer generation's recovery copies.
         #[cfg(not(target_family = "wasm"))]
-        if !matches!(
+        let _generation = if matches!(
             pending,
             PendingDestructiveAction::CloseWindow | PendingDestructiveAction::RecoverAutosave
         ) {
+            None
+        } else {
             self.check_shared_lease(true)?;
-        }
+            self.active_project_read()?
+        };
         #[cfg(not(target_family = "wasm"))]
         if let PendingDestructiveAction::OpenScene { path } = &pending {
             // Validate the replacement before discarding the project drafts named in this prompt.
@@ -2372,12 +2383,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::TrialCourtyard.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::TrialCourtyard.target())
+        else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2444,12 +2453,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::ApproachRoad.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::ApproachRoad.target())
+        else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2516,12 +2523,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::SupplyWaystation.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::SupplyWaystation.target())
+        else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2589,12 +2594,9 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::RosterGate.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::RosterGate.target()) else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2661,12 +2663,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::ReconnectDigest.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::ReconnectDigest.target())
+        else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2742,12 +2742,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::ErrandNoticeBoard.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::ErrandNoticeBoard.target())
+        else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2814,12 +2812,10 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         let old_path = self.current_map_path();
         #[cfg(not(target_family = "wasm"))]
-        if self
-            .set_replacement_map_target(&Sample::PracticeTrial.target())
-            .is_err()
-        {
+        let Ok(_generation) = self.set_script_template_target(&Sample::PracticeTrial.target())
+        else {
             return;
-        }
+        };
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -2919,6 +2915,18 @@ impl StudioState {
                 self.doc.name, self.doc.tile_size
             ),
         );
+    }
+
+    /// Templates replace scripts and read their on-disk versions through
+    /// `expect_script_file`. Pin that generation before replacing any draft.
+    #[cfg(not(target_family = "wasm"))]
+    fn set_script_template_target(
+        &mut self,
+        rel: &str,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        let generation = self.active_project_read()?;
+        self.set_replacement_map_target(rel)?;
+        Ok(generation)
     }
 
     /// Installs the new/sample target only after checking for a conflicting unsaved document,
@@ -4100,6 +4108,8 @@ impl StudioState {
         // Spelled before the write, with the folders it makes judged as they will resolve.
         let spelled = self.save_as_spelling(path);
         self.check_active_lease(Some(&spelled), false)?;
+        let target = self.scene_read_root(&spelled);
+        let read = self.checked_project_read(&target)?;
         if let Err(err) = self.ensure_map_target_available(&spelled) {
             self.last_error_banner = Some(err.to_string());
             return Err(err);
@@ -4120,6 +4130,22 @@ impl StudioState {
             self.log(LogLevel::Error, msg);
             return Err(err);
         }
+        // The map writer can create a fresh Save As folder. Pin it now, before
+        // saving scripts and retaining it as the target of future autosaves.
+        let read = match read {
+            None => {
+                Some(engine_upgrade::fs::project_read(&target).map_err(|error| {
+                    let msg = format!(
+                        "Wrote `{}`, but could not open its folder. The original drafts remain open. {error}",
+                        path.display()
+                    );
+                    self.last_error_banner = Some(msg.clone());
+                    self.log(LogLevel::Error, msg.clone());
+                    SceneSdkError::Io(msg)
+                })?)
+            }
+            read => read,
+        };
         let referenced_scripts = self.referenced_scripts(&self.doc);
         let project_root = self
             .files
@@ -4136,6 +4162,9 @@ impl StudioState {
             self.files.project_root.is_none(),
         );
         // The map is on disk whatever its scripts' saves did.
+        if self.files.project_root.is_none() {
+            self.remember_generation(&target, read.as_ref());
+        }
         self.scene_path = spelled;
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
@@ -4172,6 +4201,160 @@ impl StudioState {
         path: &Path,
         discard_edits: bool,
     ) -> Result<(), SceneSdkError> {
+        let root = self.scene_read_root(path);
+        let read = self.checked_project_read(&root)?;
+        self.load_scene(path, discard_edits)?;
+        self.remember_generation(&root, read.as_ref());
+        self.dismiss_upgrade_recovery();
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn remember_generation(&mut self, root: &Path, read: Option<&engine_upgrade::fs::ProjectRead>) {
+        self.loaded_generation = read.map(|r| (root.to_owned(), r.generation().to_owned()));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn generation_changed(
+        &self,
+        root: &Path,
+        read: Option<&engine_upgrade::fs::ProjectRead>,
+    ) -> Result<bool, SceneSdkError> {
+        let Some((loaded, generation)) = &self.loaded_generation else {
+            return Ok(false);
+        };
+        if read.is_some_and(|r| r.generation() == generation) || !same_folder(loaded, root) {
+            return Ok(false);
+        }
+        // A new Save As destination can be absent. A folder we already loaded
+        // must come back before we can judge its generation or write into it.
+        if read.is_none() {
+            return Err(SceneSdkError::Io(crate::project_upgrade::missing_project(
+                root,
+            )));
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn loaded_generation_id(&self) -> Option<&str> {
+        self.loaded_generation.as_ref().map(|(_, id)| id.as_str())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn changed_project_error(&self) -> engine_upgrade::fs::UpgradeError {
+        let mut error = engine_upgrade::fs::UpgradeError::generation_changed();
+        if self.has_any_unsaved_changes() {
+            error.hint = "Use Save Scene As in a new folder outside the project to copy the \
+                          current map and all edited scripts, even if you can't switch to their \
+                          tabs. Undo only applies to the active document. Reopen the project \
+                          when clean. To abandon remaining edits, quit Studio and choose Discard."
+                .to_owned();
+        }
+        error
+    }
+
+    /// Pin the retained folder without changing the UI. Keep the returned
+    /// guard alive through the entire operation, including any writes.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn project_generation_guard_typed(
+        &self,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, engine_upgrade::fs::UpgradeError> {
+        let Some((root, generation)) = &self.loaded_generation else {
+            return Ok(None);
+        };
+        let root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root.as_path()
+        };
+        let read = engine_upgrade::fs::project_read(root)?;
+        if generation.as_str() != read.generation() {
+            let mut error = self.changed_project_error();
+            error.comparison = Some(Box::new(engine_upgrade::Comparison {
+                expected: generation.clone(),
+                got: read.generation().to_owned(),
+            }));
+            return Err(error);
+        }
+        Ok(Some(read))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn project_generation_guard(
+        &self,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        self.project_generation_guard_typed().map_err(|error| {
+            let root = self
+                .loaded_generation
+                .as_ref()
+                .map_or(Path::new("."), |(path, _)| path.as_path());
+            SceneSdkError::Io(format!(
+                "{}: {}",
+                root.display(),
+                crate::project_upgrade::message(error)
+            ))
+        })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn checked_project_read(
+        &mut self,
+        root: &Path,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        let read = self.project_read(root)?;
+        if self
+            .generation_changed(root, read.as_ref())
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?
+        {
+            return Err(self.map_change_error(format!(
+                "{}: {}",
+                root.display(),
+                self.changed_project_error()
+            )));
+        }
+        Ok(read)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn active_project_read(
+        &mut self,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        let Some(root) = self
+            .loaded_generation
+            .as_ref()
+            .map(|(root, _)| root.clone())
+        else {
+            return Ok(None);
+        };
+        self.checked_project_read(&root)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn scene_read_root(&self, path: &Path) -> PathBuf {
+        if let Some(root) = &self.files.project_root
+            && path.starts_with(root)
+        {
+            return root.clone();
+        }
+        // A crash can leave the manifest absent. Look as far up as the ordinary loose
+        // scene resolver, stopping at the first project, including one in recovery.
+        for dir in path.ancestors().skip(1).take(4) {
+            if dir.join(engine_upgrade::fs::UPGRADE_DIR).is_dir()
+                || dir.join(engine_scene::project::MANIFEST).exists()
+            {
+                return if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir.to_owned()
+                };
+            }
+        }
+        ScriptWorkspaceState::project_root_for_scene(path)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn load_scene(&mut self, path: &Path, discard_edits: bool) -> Result<(), SceneSdkError> {
         let old_path = self.current_map_path();
         // A map of the current project is held under the project's spelling of its path (one
         // key however its folder is spelled); any other path is held as written.
@@ -4390,6 +4573,7 @@ impl StudioState {
     #[cfg(not(target_family = "wasm"))]
     pub fn recover_autosave(&mut self) -> Result<(), SceneSdkError> {
         self.check_active_lease(None, false)?;
+        let _generation = self.active_project_read()?;
         let recovered = self.read_recovery()?;
         self.install_recovery(recovered)
     }
@@ -4513,61 +4697,62 @@ impl StudioState {
                     pending: PendingDestructiveAction::RecoverAutosave
                 })
             );
-        // Maps open in other tabs keep their own timers and get their own recovery files, so a
-        // dirty map is still protected after switching away from it.
-        #[cfg(not(target_family = "wasm"))] // Parked maps carry a scene path only natively.
-        {
-            let mut notes = Vec::new();
-            for map in self.parked_maps.values_mut() {
-                if paused || !map.undo.is_dirty() {
-                    map.autosave_timer_secs = 0.0;
-                    continue;
-                }
-                map.autosave_timer_secs += dt_secs.max(0.0);
-                if map.autosave_timer_secs >= 60.0 {
-                    map.autosave_timer_secs = 0.0;
-                    notes.push(match map.doc.write_autosave(&map.scene_path) {
-                        Ok(p) => (
-                            LogLevel::Info,
-                            format!("Autosaved recovery snapshot to `{}`.", p.display()),
-                        ),
-                        Err(e) => (
-                            LogLevel::Warn,
-                            format!("Autosave of `{}` skipped: {e}", map.scene_path.display()),
-                        ),
-                    });
-                }
-            }
-            for (level, note) in notes {
-                self.log(level, note);
-            }
-        }
-        // Unsaved script, prefab and loop drafts get their own recovery files on the same
-        // one-minute rhythm.
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let dirty = self.scripts.has_dirty_scripts()
-                || self.prefab_drafts.any_dirty()
-                || self.has_dirty_loops();
+        // Keep the active map, each parked map, and the draft batch on independent
+        // clocks. Check the folder once when a write is due, never on every frame.
+        let due = |timer: &mut f32, dirty: bool| {
             if paused || !dirty {
-                self.draft_autosave_timer_secs = 0.0;
-            } else {
-                self.draft_autosave_timer_secs += dt_secs.max(0.0);
-                if self.draft_autosave_timer_secs >= 60.0
-                    && let Some(root) = self.files.project_root.clone()
-                {
-                    self.draft_autosave_timer_secs = 0.0;
-                    self.write_draft_recovery(&root);
-                }
+                *timer = 0.0;
+                return false;
+            }
+            *timer += dt_secs.max(0.0);
+            if *timer < 60.0 {
+                return false;
+            }
+            *timer = 0.0;
+            true
+        };
+        let mut parked = Vec::new();
+        for (key, map) in &mut self.parked_maps {
+            if due(&mut map.autosave_timer_secs, map.undo.is_dirty()) {
+                parked.push(key.clone());
             }
         }
-        if !self.undo.is_dirty() || paused {
-            self.autosave_timer_secs = 0.0;
+        let dirty_drafts = self.scripts.has_dirty_scripts()
+            || self.prefab_drafts.any_dirty()
+            || self.has_dirty_loops();
+        let drafts = due(&mut self.draft_autosave_timer_secs, dirty_drafts)
+            && self.files.project_root.is_some();
+        let active = due(&mut self.autosave_timer_secs, self.undo.is_dirty());
+        if !active && !drafts && parked.is_empty() {
             return;
         }
-        self.autosave_timer_secs += dt_secs.max(0.0);
-        if self.autosave_timer_secs >= 60.0 {
-            self.autosave_timer_secs = 0.0;
+        let _generation = match self.project_generation_guard() {
+            Ok(read) => read,
+            Err(e) => {
+                let reason = format!("Autosave skipped: {e}");
+                self.last_error_banner = Some(reason.clone());
+                self.log(LogLevel::Warn, reason);
+                return;
+            }
+        };
+        for key in parked {
+            let map = &self.parked_maps[&key];
+            let (level, note) = match map.doc.write_autosave(&map.scene_path) {
+                Ok(p) => (
+                    LogLevel::Info,
+                    format!("Autosaved recovery snapshot to `{}`.", p.display()),
+                ),
+                Err(e) => (
+                    LogLevel::Warn,
+                    format!("Autosave of `{}` skipped: {e}", map.scene_path.display()),
+                ),
+            };
+            self.log(level, note);
+        }
+        if drafts && let Some(root) = self.files.project_root.clone() {
+            self.write_draft_recovery(&root);
+        }
+        if active {
             match self.doc.write_autosave(&self.scene_path) {
                 Ok(p) => self.log(
                     LogLevel::Info,
@@ -4604,6 +4789,22 @@ impl StudioState {
             return Ok(existing.session.fork_duration_us);
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = {
+            // A loose map can still Play entirely from its held documents
+            // after its temporary folder disappears. Keep the stricter
+            // generation check for saves and all open project folders.
+            let offline = self.files.project_root.is_none()
+                && self.loaded_generation.as_ref().is_some_and(|(root, _)| {
+                    std::fs::symlink_metadata(root)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+            if offline {
+                None
+            } else {
+                self.active_project_read()?
+            }
+        };
         let projection = self.doc.game_projection()?;
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
@@ -5763,12 +5964,9 @@ impl StudioState {
     pub fn make_editable_library_copy(&mut self) {
         let rel = EDITABLE_LIBRARY_COPY;
         #[cfg(not(target_family = "wasm"))]
-        {
-            if self.refuse_unloadable_script(rel).is_err() {
-                return;
-            }
-            self.load_unheld_script(rel);
-        }
+        let Ok(_generation) = self.load_unheld_script(rel) else {
+            return;
+        };
         // Browser Studio keeps making the copy over whatever it holds there, as before.
         let make = cfg!(target_family = "wasm") || !self.scripts.drafts.documents.contains_key(rel);
         if make {
@@ -5820,18 +6018,18 @@ impl StudioState {
         // One it can read but holds no copy of (fixed outside Studio since the project opened)
         // is loaded as opening it from Files loads it, so its own text is attached.
         #[cfg(not(target_family = "wasm"))]
-        {
+        let _generation = {
             let template_path = self
                 .scripts
                 .template_script_path(template, slug_opt.as_deref());
-            self.refuse_unloadable_script(&template_path)
-                .map_err(|reason| SceneSdkError::ValidationFailed {
+            self.load_unheld_script(&template_path).map_err(|reason| {
+                SceneSdkError::ValidationFailed {
                     component: "patina.behavior".to_owned(),
                     field: "asset".to_owned(),
                     reason,
-                })?;
-            self.load_unheld_script(&template_path);
-        }
+                }
+            })?
+        };
         let path = self
             .scripts
             .ensure_template_script(template, slug_opt.as_deref());
@@ -5939,12 +6137,9 @@ impl StudioState {
         // A script Studio could not load is refused; one it can read but holds no copy of (fixed
         // outside Studio since the project opened) is loaded as a Files open loads it.
         #[cfg(not(target_family = "wasm"))]
-        {
-            if self.refuse_unloadable_script(&rel).is_err() {
-                return;
-            }
-            self.load_unheld_script(&rel);
-        }
+        let Ok(_generation) = self.load_unheld_script(&rel) else {
+            return;
+        };
         self.secondary_selection.clear();
         self.selected_entity = Some(entity_id);
         self.files.register_script_entry(&rel, false);
@@ -6596,6 +6791,15 @@ end
         if current == rel {
             return Ok(());
         }
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = {
+            let root = self
+                .files
+                .project_root
+                .clone()
+                .unwrap_or_else(|| self.scene_read_root(Path::new(rel)));
+            self.checked_project_read(&root)?
+        };
         let mut next = if let Some(map) = self.parked_maps.remove(rel) {
             map
         } else {
@@ -6743,6 +6947,7 @@ end
     /// first that fails, leaving the rest unsaved.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_unsaved_drafts(&mut self) -> Result<(), String> {
+        let _generation = self.active_project_read().map_err(|e| e.to_string())?;
         self.guard_animator_saves().map_err(|e| e.to_string())?;
         // Save & Continue saves these drafts before it calls confirm_save_and_continue.
         // Check the pending action before writing even an unrelated panel's first draft.
@@ -6903,32 +7108,40 @@ end
     /// left as it was: there is no script to put beside the map. Otherwise the split is turned
     /// on and the file opened as [`Self::open_project_file`] opens it.
     pub fn open_project_file_beside_map(&mut self, rel_path: &str) {
-        let norm = rel_path.replace('\\', "/");
-        let missing = self
-            .files
-            .entries
-            .get(&norm)
-            .is_some_and(|entry| entry.is_missing);
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let script =
-                self.files.entries.get(&norm).is_some_and(|entry| {
-                    entry.kind == ProjectItemKind::Script && !entry.is_missing
-                });
-            if script && self.refuse_unloadable_script(&norm).is_err() {
-                return;
-            }
-        }
-        if !missing {
-            self.files.split_script_beside_map = true;
-        }
-        self.open_project_file(rel_path);
+        self.open_project_file_with_layout(rel_path, true);
     }
 
     /// Opens or focuses `rel_path` in the persistent Document Tab Bar without discarding any draft or undo!
     pub fn open_project_file(&mut self, rel_path: &str) {
+        self.open_project_file_with_layout(rel_path, false);
+    }
+
+    fn open_project_file_with_layout(&mut self, rel_path: &str, beside_map: bool) {
         let norm = rel_path.replace('\\', "/");
-        if let Some(entry) = self.files.entries.get(&norm).cloned() {
+        let entry = self.files.entries.get(&norm).cloned();
+        let unlisted_script = entry.is_none() && norm.ends_with(".pscript");
+        if unlisted_script && self.check_project_rel(&norm).is_err() {
+            return;
+        }
+        // Check both listed scripts and template fallbacks before changing
+        // the layout or focus. Missing rows only open a preview.
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = if unlisted_script
+            || entry
+                .as_ref()
+                .is_some_and(|entry| entry.kind == ProjectItemKind::Script && !entry.is_missing)
+        {
+            let Ok(generation) = self.load_unheld_script(&norm) else {
+                return;
+            };
+            generation
+        } else {
+            None
+        };
+        if beside_map && !entry.as_ref().is_some_and(|entry| entry.is_missing) {
+            self.files.split_script_beside_map = true;
+        }
+        if let Some(entry) = entry {
             if entry.is_missing {
                 let (_, _) = self.files.open_or_focus_tab(OpenTabKind::AssetPreview {
                     rel_path: norm.clone(),
@@ -6956,13 +7169,6 @@ end
                     self.restore_focus_after_stop = false;
                 }
                 ProjectItemKind::Script => {
-                    #[cfg(not(target_family = "wasm"))]
-                    {
-                        if self.refuse_unloadable_script(&norm).is_err() {
-                            return;
-                        }
-                        self.load_unheld_script(&norm);
-                    }
                     self.files.open_or_focus_tab(OpenTabKind::Script {
                         rel_path: norm.clone(),
                     });
@@ -6982,14 +7188,9 @@ end
                     self.scripts.surface = WorkspaceSurface::Map;
                 }
             }
-        } else if norm.ends_with(".pscript") && self.check_project_rel(&norm).is_ok() {
-            // A path the scan does not list is a script to create, unless a file is there that
-            // the scan skipped (a link): that is refused as MCP's `script_read` refuses it,
-            // never covered by a made-up draft.
-            #[cfg(not(target_family = "wasm"))]
-            if self.refuse_unloadable_script(&norm).is_err() {
-                return;
-            }
+        } else if unlisted_script {
+            // The guarded open above has already loaded any file that arrived
+            // after the scan. Only a genuinely missing script needs a template.
             self.files.register_script_entry(&norm, false);
             self.files.open_or_focus_tab(OpenTabKind::Script {
                 rel_path: norm.clone(),
@@ -7019,15 +7220,12 @@ end
                 // read (fixed outside Studio since) is loaded as opening it from Files loads it,
                 // so the tab shows the file's own text.
                 #[cfg(not(target_family = "wasm"))]
-                {
-                    if self.refuse_unloadable_script(&rel_path).is_err() {
-                        if self.files.active_tab == tab_index {
-                            self.show_instead_of_refused_tab(tab_index);
-                        }
-                        return;
+                let Ok(_generation) = self.load_unheld_script(&rel_path) else {
+                    if self.files.active_tab == tab_index {
+                        self.show_instead_of_refused_tab(tab_index);
                     }
-                    self.load_unheld_script(&rel_path);
-                }
+                    return;
+                };
                 if self.files.split_script_beside_map {
                     self.scripts.open_script(&rel_path, self.selected_entity);
                     self.scripts.surface = WorkspaceSurface::Map;
@@ -7095,11 +7293,15 @@ end
             // A script copy with no unsaved edits whose file another host changed since Studio
             // read it is older than the file: closing its tab lets it go, so opening the script
             // again loads the file, as Discard does for a copy with edits.
-            if matches!(self.files.open_tabs[tab_index], OpenTabKind::Script { .. })
-                && self.script_changed_on_disk(&rel)
-            {
-                self.scripts.drafts.documents.remove(&rel);
-                self.scripts.recompile_all_package();
+            if matches!(self.files.open_tabs[tab_index], OpenTabKind::Script { .. }) {
+                #[cfg(not(target_family = "wasm"))]
+                let Ok(_generation) = self.active_project_read() else {
+                    return;
+                };
+                if self.script_changed_on_disk(&rel) {
+                    self.scripts.drafts.documents.remove(&rel);
+                    self.scripts.recompile_all_package();
+                }
             }
             self.remove_tab_unchecked(tab_index);
         }
@@ -7163,6 +7365,8 @@ end
     #[cfg(not(target_family = "wasm"))]
     fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
         // Reopen only scene data. Loading the whole project would replace sibling script drafts.
+        let root = self.scene_read_root(&self.scene_path);
+        let _generation = self.checked_project_read(&root)?;
         let saved = self.known_maps.load(&self.scene_path).map_err(|err| {
             SceneSdkError::Io(format!(
                 "Failed restoring map `{}`: {err}",
@@ -7196,6 +7400,7 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_document(&mut self, tab: &OpenTabKind) -> Result<(), SceneSdkError> {
+        let _generation = self.active_project_read()?;
         match tab {
             OpenTabKind::MapScene { rel_path } => {
                 self.check_tab_lease(rel_path, false)?;
@@ -7239,6 +7444,7 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
+        let _generation = self.active_project_read()?;
         self.guard_animator_saves()?;
         let active = self.current_map_path();
         let mut dirty_maps = self.dirty_map_paths();
@@ -7303,6 +7509,10 @@ end
 
     /// Explicitly discards unsaved edits on `open_tabs[tab_index]` and closes the tab.
     pub fn force_discard_and_close_tab(&mut self, tab_index: usize) {
+        #[cfg(not(target_family = "wasm"))]
+        let Ok(_generation) = self.active_project_read() else {
+            return;
+        };
         match self.files.open_tabs.get(tab_index).cloned() {
             Some(OpenTabKind::Script { rel_path }) => {
                 self.scripts.forget_recovery(&rel_path);
@@ -7410,6 +7620,7 @@ end
         &mut self,
         project_dir: &Path,
     ) -> Result<(), SceneSdkError> {
+        let _generation = self.checked_project_read(project_dir)?;
         self.check_shared_lease(true)?;
         let scenes_dir = project_dir.join("scenes");
         let behaviors_dir = project_dir.join("behaviors");
@@ -7456,6 +7667,10 @@ end
     /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
     #[cfg(not(target_family = "wasm"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
+        let read = self.project_read(project_dir)?;
+        let changed = self
+            .generation_changed(project_dir, read.as_ref())
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
         // A newer Patina's project is refused plainly, before anything is read or opened.
         engine_scene::project::refuse_newer_project(project_dir)?;
         let manifest = crate::project_files::read_project_manifest(project_dir).and_then(|txt| {
@@ -7514,26 +7729,38 @@ end
             .unwrap_or_else(|_| "scenes/meadowbrook.scene.json".to_owned());
         // The current project's folder reached through any spelling (as written, or another
         // that resolves to it: a `..` segment, a symlink, a relative path) reopens it.
-        if self
-            .files
-            .project_root
-            .as_deref()
-            .is_some_and(|root| same_folder(root, project_dir))
+        if !changed
+            && self
+                .files
+                .project_root
+                .as_deref()
+                .is_some_and(|root| same_folder(root, project_dir))
         {
             self.activate_map_document(&rel_scene)?;
             self.files.open_or_focus_tab(OpenTabKind::MapScene {
                 rel_path: rel_scene,
             });
             self.scripts.surface = WorkspaceSurface::Map;
+            self.dismiss_upgrade_recovery();
             return Ok(());
         }
         if self.has_any_unsaved_changes() {
+            if changed {
+                return Err(self.map_change_error(format!(
+                    "{}: {}",
+                    project_dir.display(),
+                    self.changed_project_error()
+                )));
+            }
             return Err(self.map_change_error(
                 "Save or discard the current project's edits before opening another project.",
             ));
         }
         self.check_shared_lease(true)?;
         let loaded = self.known_maps.load(&scene_to_open)?;
+        if changed {
+            self.material_drafts.close_saved(project_dir);
+        }
         self.clear_project_documents();
         // A new project starts with its own asset catalog. Legacy sample projects list the
         // built-in library and prefabs. Files start from the built-in folders, and a sample
@@ -7588,6 +7815,7 @@ end
         self.scripts
             .load_missing_drafts_from(project_dir, &discovered_scripts);
 
+        self.remember_generation(project_dir, read.as_ref());
         self.install_loaded_scene(&scene_to_open, loaded);
 
         // List as Missing every `patina.behavior` asset the map names that the project lacks, as
@@ -7627,7 +7855,7 @@ end
             self.files.project_name.clone(),
             project_dir.display().to_string(),
         );
-        #[cfg(not(target_family = "wasm"))]
+        self.upgrade_recovery_root = None;
         self.refresh_project_upgrade_offer();
         Ok(())
     }
@@ -7664,6 +7892,8 @@ end
     /// when open on disk and recording a reversible `FileUndoRecord::Created` action. The same
     /// operation as MCP's `project_file_edit` `create` ([`engine_scene::file_ops`]).
     pub fn create_project_script(&mut self, rel_path: &str) -> Result<String, SceneSdkError> {
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = self.active_project_read()?;
         let src = BehaviorTemplateKind::TalkingCharacter.template_source();
         let norm = engine_scene::file_ops::create_script(self, rel_path, src)?;
         self.last_error_banner = None;
@@ -7706,6 +7936,8 @@ end
         }
         #[cfg(not(target_family = "wasm"))]
         self.check_file_lease(Some(&old_norm), Some(&new_norm))?;
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = self.active_project_read()?;
         engine_scene::file_ops::rename_or_move(self, &old_norm, &new_norm)?;
         self.last_error_banner = None;
         self.log(
@@ -7762,6 +7994,8 @@ end
                 shared.map
             )));
         }
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = self.active_project_read()?;
         engine_scene::file_ops::trash(self, rel_path)?;
         self.last_error_banner = None;
         self.refresh_validation();
@@ -7776,6 +8010,8 @@ end
     pub fn undo_file_operation(&mut self) -> Result<Option<String>, SceneSdkError> {
         #[cfg(not(target_family = "wasm"))]
         self.check_file_lease(None, None)?;
+        #[cfg(not(target_family = "wasm"))]
+        let _generation = self.active_project_read()?;
         let summary = engine_scene::file_ops::undo(self)?;
         if let Some(summary) = &summary {
             self.log(LogLevel::Info, summary);
@@ -7871,6 +8107,80 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 mod same_folder_tests {
     use super::same_folder;
     use std::path::Path;
+
+    #[test]
+    fn disconnected_project_preserves_held_documents_and_explains_the_missing_folder() {
+        use super::{PendingDestructiveAction, StudioModal, StudioState};
+        use std::fs;
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().to_owned();
+        fs::create_dir(root.join("scenes")).unwrap();
+        let scene = engine_scene::SceneDocument::new_template("Dock", 16);
+        fs::write(
+            root.join("scenes/main.scene.json"),
+            scene.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("patina.project.json"),
+            r#"{"format_version":1,"default_scene":"scenes/main.scene.json","include_sample_assets":false}"#).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(&root).unwrap();
+        let before = studio.doc.clone();
+        project.close().unwrap();
+
+        let mut reports = vec![
+            ("Save", studio.save_scene().unwrap_err().to_string()),
+            (
+                "Save All",
+                studio.save_all_documents().unwrap_err().to_string(),
+            ),
+            (
+                "Discard",
+                studio.discard_map_document().unwrap_err().to_string(),
+            ),
+            ("Play", studio.start_play().unwrap_err().to_string()),
+        ];
+        studio.last_error_banner = None;
+        let missing = "behaviors/missing.pscript";
+        studio.open_project_file(missing);
+        assert!(!studio.scripts.drafts.documents.contains_key(missing));
+        reports.push(("Load script", studio.last_error_banner.clone().unwrap()));
+        studio.modal = Some(StudioModal::UnsavedChangesPrompt {
+            pending: PendingDestructiveAction::RecoverAutosave,
+        });
+        reports.push((
+            "Save before recovery",
+            studio.confirm_save_and_continue().unwrap_err().to_string(),
+        ));
+        studio.modal = None;
+        reports.push((
+            "Recovery",
+            studio.recover_autosave().unwrap_err().to_string(),
+        ));
+        let share_dir = tempfile::tempdir().unwrap();
+        reports.push((
+            "Share",
+            studio
+                .start_sharing(Some(share_dir.path()), std::sync::Arc::new(|| {}))
+                .unwrap_err(),
+        ));
+        reports.push((
+            "Apply",
+            studio.apply_project_upgrade(&"0".repeat(64)).unwrap_err(),
+        ));
+        reports.push(("Restore", studio.restore_project_upgrade(1).unwrap_err()));
+        assert_eq!(studio.doc, before);
+        assert!(studio.sharing_status().is_none());
+        assert!(!root.exists());
+        for (operation, report) in &reports {
+            assert!(
+                report.contains("upgrade.project_missing")
+                    && report.contains("Reconnect")
+                    && !report.contains("upgrade.generation_changed"),
+                "{operation} returned {report}. Diagnostics: {reports:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_folder_is_itself_however_it_is_spelled() {
@@ -8396,7 +8706,7 @@ mod particle_authoring_tests {
 }
 
 #[cfg(test)]
-mod studio_history_tests {
+pub(crate) mod studio_history_tests {
     use super::*;
 
     /// Moves the first entity that has a transform, so the history records one entry.
@@ -8411,6 +8721,540 @@ mod studio_history_tests {
         studio
             .set_entity_property(id, "engine.transform", "xy", json!([3.0, 4.0]), None)
             .unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn disconnected_loose_save_as() -> (tempfile::TempDir, PathBuf, StudioState) {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("new");
+        let path = folder.join("map.scene.json");
+        let mut studio = StudioState::new_with_sample();
+        assert!(!folder.exists());
+        studio.save_scene_to(&path).unwrap();
+        assert!(path.is_file() && studio.files.project_root.is_none());
+        std::fs::rename(&folder, parent.path().join("offline")).unwrap();
+        edit(&mut studio);
+        assert!(studio.undo.is_dirty());
+        (parent, folder, studio)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn disconnected_project_after_loose_save_as_allows_play_but_skips_autosave() {
+        let (_parent, folder, mut studio) = disconnected_loose_save_as();
+        let held = studio.doc.clone();
+        studio.start_play().unwrap();
+        studio.stop_play();
+        studio.tick_autosave(60.0);
+        assert!(!folder.exists(), "autosave recreated the loose map folder");
+        let reason = studio.last_error_banner.as_deref().unwrap();
+        assert!(reason.contains("upgrade.project_missing"), "{reason}");
+        assert_eq!(studio.doc, held);
+        assert!(studio.undo.is_dirty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn disconnected_project_after_loose_save_as_refuses_save_until_reconnected() {
+        let (parent, folder, mut studio) = disconnected_loose_save_as();
+        let held = studio.doc.clone();
+        let saved = studio.save_scene();
+        assert!(
+            !folder.exists(),
+            "Save recreated the loose map folder: {saved:?}"
+        );
+        let error = saved.unwrap_err();
+        assert!(
+            error.to_string().contains("upgrade.project_missing"),
+            "{error}"
+        );
+        assert_eq!(studio.doc, held);
+        assert!(studio.undo.is_dirty());
+        std::fs::rename(parent.path().join("offline"), &folder).unwrap();
+        assert_eq!(studio.save_scene().unwrap(), folder.join("map.scene.json"));
+        assert!(!studio.undo.is_dirty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn disconnected_project_files_create_does_not_recreate_the_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("game");
+        let mut studio = StudioState::new_with_sample();
+        studio.bootstrap_and_open_sample_project(&root).unwrap();
+        std::fs::rename(&root, parent.path().join("offline")).unwrap();
+        let path = "behaviors/disconnected.pscript";
+        let created = studio.create_project_script(path);
+        assert!(!root.exists(), "Files recreated the project: {created:?}");
+        let error = created.unwrap_err();
+        assert!(
+            error.to_string().contains("upgrade.project_missing"),
+            "{error}"
+        );
+        assert!(!studio.scripts.drafts.documents.contains_key(path));
+        assert!(!studio.files.entries.contains_key(path));
+        assert!(studio.files.file_undo_stack.is_empty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn preview_before_upgrade() -> (tempfile::TempDir, StudioState) {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let preview = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/upgrade/preview1/meadowbrook");
+        for rel in ["scenes/meadowbrook.scene.json", "behaviors/guide.pscript"] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::copy(preview.join(rel), path).unwrap();
+        }
+        let mut held = StudioState::new_with_sample();
+        held.open_project_directory(root).unwrap();
+        (project, held)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn upgrade_in_another_window(root: &Path) {
+        let mut writer = StudioState::new_with_sample();
+        writer.open_project_directory(root).unwrap();
+        let plan = writer.project_upgrade_offer().unwrap().plan.plan_id.clone();
+        writer.apply_project_upgrade(&plan).unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn project_upgraded_by_another_window() -> (tempfile::TempDir, StudioState) {
+        let (project, mut held) = preview_before_upgrade();
+        held.create_project_script("lantern").unwrap();
+        held.open_project_file("behaviors/guide.pscript");
+        assert!(!held.has_any_unsaved_changes());
+        upgrade_in_another_window(project.path());
+        (project, held)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn stale_project_direct_prefab_save_preserves_file_recovery_and_undo() {
+        assert_stale_prefab_action(StudioState::save_prefab_draft);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn assert_stale_prefab_action(
+        action: impl FnOnce(&mut StudioState, &str) -> Result<(), SceneSdkError>,
+    ) {
+        use engine_scene::drafts::PrefabOp;
+        use std::fs;
+
+        let (project, mut held) = preview_before_upgrade();
+        let root = project.path();
+        let path = "prefabs/villager.prefab.json";
+        let file = root.join(path);
+        fs::create_dir(root.join("prefabs")).unwrap();
+        let original = held.prefabs.get("npc.villager").unwrap().clone();
+        original.save_to_path(&file).unwrap();
+        let saved = fs::read(&file).unwrap();
+        held.files
+            .register_prefab_entry(path, Some(original.prefab_id.clone()));
+        held.open_project_file(path);
+        assert_eq!(held.active_prefab_path().as_deref(), Some(path));
+        upgrade_in_another_window(root);
+        // The prefab itself did not change, so its individual hash still matches.
+        assert_eq!(fs::read(&file).unwrap(), saved);
+
+        let rename = |studio: &mut StudioState, name: &str| {
+            assert!(
+                studio
+                    .edit_prefab(
+                        path,
+                        PrefabOp::Field {
+                            component: "sample.npc".into(),
+                            field: "display_name".into(),
+                            value: json!(name),
+                        },
+                        None
+                    )
+                    .unwrap()
+            );
+        };
+        let mut current = StudioState::new_with_sample();
+        current.open_project_directory(root).unwrap();
+        current.open_project_file(path);
+        rename(&mut current, "New window");
+        current.tick_autosave(60.0);
+        let sidecar = engine_scene::document::autosave_path_for(&file);
+        let recovered = fs::read(&sidecar).unwrap();
+
+        rename(&mut held, "Stale window");
+        let draft = held.prefab_drafts.get(path).unwrap();
+        let edited = draft.value().clone();
+        let revision = draft.revision();
+        let refusal = action(&mut held, path).unwrap_err();
+        assert!(
+            refusal.to_string().contains("upgrade.generation_changed"),
+            "{refusal}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), saved);
+        assert_eq!(fs::read(&sidecar).unwrap(), recovered);
+        let draft = held.prefab_drafts.get(path).unwrap();
+        assert!(draft.dirty());
+        assert_eq!(draft.value(), &edited);
+        assert_eq!(draft.revision(), revision);
+        assert_eq!(draft.history(), (1, 0));
+        held.undo().unwrap().unwrap();
+        assert_eq!(held.prefab_drafts.get(path).unwrap().value(), &original);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn stale_project_files_actions_preserve_the_current_generation_and_undo() {
+        let (project, mut held) = project_upgraded_by_another_window();
+        let root = project.path();
+        let script = "behaviors/lantern.pscript";
+        let saved = std::fs::read(root.join(script)).unwrap();
+        assert_eq!(held.files.file_undo_stack.len(), 1);
+        for refused in [
+            held.create_project_script("wick").unwrap_err(),
+            held.rename_project_file(script, "torch").unwrap_err(),
+            held.move_project_file(script, "behaviors/new").unwrap_err(),
+            held.trash_project_file(script).unwrap_err(),
+            held.undo_file_operation().unwrap_err(),
+        ] {
+            assert!(
+                refused.to_string().contains("upgrade.generation_changed"),
+                "{refused}"
+            );
+        }
+        assert_eq!(held.files.file_undo_stack.len(), 1);
+        assert!(held.files.entries.contains_key(script));
+        assert_eq!(std::fs::read(root.join(script)).unwrap(), saved);
+        for rel in [
+            "behaviors/wick.pscript",
+            "behaviors/torch.pscript",
+            "behaviors/new",
+        ] {
+            assert!(!root.join(rel).exists(), "{rel}");
+            assert!(!held.files.entries.contains_key(rel));
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn unlisted_script_arriving_after_scan_preserves_its_source_through_save_all() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let rel = "behaviors/arrival.pscript";
+        let path = project.path().join(rel);
+        let source = "object Arrival\r\n  # authored after the Files scan\r\nend\r\n";
+        assert!(!studio.files.entries.contains_key(rel));
+        std::fs::write(&path, source).unwrap();
+        studio.open_project_file(rel);
+        assert_eq!(studio.scripts.active_script.as_deref(), Some(rel));
+        let draft = studio.scripts.active_doc().unwrap();
+        assert_eq!(draft.source, source);
+        assert!(!draft.is_dirty());
+        studio.execute_command_action(CommandAction::SaveAll);
+        assert!(studio.last_error_banner.is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), source.as_bytes());
+
+        let edits = "object Arrival\n  # held edits\nend\n";
+        studio.update_active_script_source(edits.into());
+        studio.open_project_file_beside_map(rel);
+        assert_eq!(studio.scripts.active_doc().unwrap().source, edits);
+        assert!(studio.undo_script());
+        assert_eq!(studio.scripts.active_doc().unwrap().source, source);
+        assert_eq!(std::fs::read(path).unwrap(), source.as_bytes());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn unlisted_script_refuses_unreadable_files_and_only_creates_missing_templates() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let path = project.path().join(EDITABLE_LIBRARY_COPY);
+        assert!(!studio.files.entries.contains_key(EDITABLE_LIBRARY_COPY));
+        std::fs::write(&path, [0xff]).unwrap();
+        let refusal =
+            engine_sprite::project_checks::open_script(project.path(), EDITABLE_LIBRARY_COPY)
+                .unwrap_err();
+        let tab = studio.files.active_tab;
+        studio.open_project_file(EDITABLE_LIBRARY_COPY);
+        assert_eq!(
+            studio.last_error_banner.take().as_ref(),
+            Some(&refusal.message)
+        );
+        studio.make_editable_library_copy();
+        assert_eq!(
+            studio.last_error_banner.take().as_ref(),
+            Some(&refusal.message)
+        );
+        assert_eq!(studio.files.active_tab, tab);
+        assert!(
+            !studio
+                .scripts
+                .drafts
+                .documents
+                .contains_key(EDITABLE_LIBRARY_COPY)
+        );
+        assert!(!studio.files.entries.contains_key(EDITABLE_LIBRARY_COPY));
+
+        let missing = "behaviors/newcomer.pscript";
+        let template = BehaviorTemplateKind::TalkingCharacter.template_source();
+        studio.open_project_file(missing);
+        assert_eq!(studio.scripts.active_script.as_deref(), Some(missing));
+        assert_eq!(studio.scripts.active_doc().unwrap().source, template);
+        assert!(!project.path().join(missing).exists());
+        studio.execute_command_action(CommandAction::SaveAll);
+        assert!(studio.last_error_banner.is_none());
+        assert_eq!(
+            std::fs::read_to_string(project.path().join(missing)).unwrap(),
+            template
+        );
+        assert_eq!(std::fs::read(path).unwrap(), [0xff]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn stale_project_script_templates_preserve_existing_and_unheld_drafts() {
+        let (project, mut held) = project_upgraded_by_another_window();
+        let guide = "behaviors/guide.pscript";
+        let guide_on_disk = std::fs::read(project.path().join(guide)).unwrap();
+        let text = "# held after another window upgraded";
+        held.update_active_script_source(text.into());
+        assert!(held.scripts.has_dirty_scripts());
+        let entity = *held.doc.entities.keys().next().unwrap();
+        let map = held.doc.clone();
+        let tab = held.files.active_tab;
+        let refused = |studio: &mut StudioState| {
+            let reason = studio.last_error_banner.take().unwrap();
+            assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+        };
+        for reuse in [true, false] {
+            held.attach_behavior_template(entity, BehaviorTemplateKind::TalkingCharacter, reuse)
+                .unwrap_err();
+            refused(&mut held);
+        }
+        held.open_script_for_entity(entity, guide);
+        refused(&mut held);
+        held.open_project_file_beside_map("behaviors/not_yet_created.pscript");
+        refused(&mut held);
+        held.open_project_file_beside_map(guide);
+        refused(&mut held);
+        held.make_editable_library_copy();
+        refused(&mut held);
+        held.open_digest_template_scene();
+        refused(&mut held);
+        assert!(!held.files.split_script_beside_map);
+        assert_eq!(held.files.active_tab, tab);
+        assert_eq!(held.doc, map);
+        assert_eq!(held.scripts.drafts.documents[guide].source, text);
+        assert_eq!(
+            std::fs::read(project.path().join(guide)).unwrap(),
+            guide_on_disk
+        );
+        for path in [EDITABLE_LIBRARY_COPY, "behaviors/not_yet_created.pscript"] {
+            assert!(!held.scripts.drafts.documents.contains_key(path));
+            assert!(!held.files.entries.contains_key(path));
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn stale_project_discard_cannot_remove_another_windows_recovery() {
+        let (project, mut held) = project_upgraded_by_another_window();
+        let guide = "behaviors/guide.pscript";
+        let mut current = StudioState::new_with_sample();
+        current.open_project_directory(project.path()).unwrap();
+        current.open_project_file(guide);
+        let newer = "# the new generation's draft";
+        current.update_active_script_source(newer.into());
+        current.tick_autosave(60.0);
+        let recovery = || engine_scene::document::read_script_recovery(project.path(), guide, None);
+        assert_eq!(recovery().as_deref(), Some(newer));
+
+        let old = "# held in the first window";
+        held.update_active_script_source(old.into());
+        let tab = held.files.active_tab;
+        held.request_close_tab(tab);
+        held.force_discard_and_close_tab(tab);
+        let reason = held.last_error_banner.as_deref().unwrap();
+        assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+        assert_eq!(held.files.pending_close_dirty_tab, Some(tab));
+        assert_eq!(held.scripts.drafts.documents[guide].source, old);
+        assert_eq!(recovery().as_deref(), Some(newer));
+        assert!(!held.request_close_window());
+        held.confirm_discard_and_continue().unwrap();
+        assert!(held.should_exit_app);
+        assert_eq!(recovery().as_deref(), Some(newer));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn stale_project_can_reopen_after_undo_or_save_scene_as_outside_the_project() {
+        for save_as in [false, true] {
+            let (project, mut held) = project_upgraded_by_another_window();
+            let scene = held.scene_path.clone();
+            let guide = "behaviors/guide.pscript";
+            let saved_map = std::fs::read(&scene).unwrap();
+            let saved_guide = std::fs::read(project.path().join(guide)).unwrap();
+            edit(&mut held);
+            let map = held.doc.clone();
+            let text = "# unsaved script";
+            held.update_active_script_source(text.into());
+            let reason = held
+                .open_project_directory(project.path())
+                .unwrap_err()
+                .to_string();
+            for help in [
+                "upgrade.generation_changed",
+                "Undo",
+                "Save Scene As",
+                "quit Studio",
+            ] {
+                assert!(reason.contains(help), "{reason}");
+            }
+            assert_eq!(held.doc, map);
+            assert_eq!(held.scripts.drafts.documents[guide].source, text);
+            let outside = tempfile::tempdir().unwrap();
+            if save_as {
+                // The held script cannot be focused to undo it. The active map's
+                // Save Scene As must still copy that tab's pending script edits.
+                let script_tab = held.files.active_tab;
+                let map_tab = held
+                    .files
+                    .open_tabs
+                    .iter()
+                    .position(|tab| matches!(tab, OpenTabKind::MapScene { .. }))
+                    .unwrap();
+                held.activate_open_tab(map_tab);
+                held.last_error_banner = None;
+                held.activate_open_tab(script_tab);
+                assert_eq!(held.files.active_tab, map_tab);
+                let reason = held.last_error_banner.as_deref().unwrap();
+                for help in [
+                    "upgrade.generation_changed",
+                    "Undo only applies to the active document",
+                    "Save Scene As",
+                    "all edited scripts",
+                ] {
+                    assert!(reason.contains(help), "{reason}");
+                }
+                let copy = outside.path().join("map.scene.json");
+                held.save_scene_to(&copy).unwrap();
+                assert_eq!(SceneDocument::load_from_path(&copy).unwrap(), map);
+                assert_eq!(
+                    std::fs::read_to_string(outside.path().join(guide)).unwrap(),
+                    text
+                );
+            } else {
+                assert!(held.undo_script());
+                assert!(held.undo().unwrap().is_some());
+            }
+            assert!(!held.has_any_unsaved_changes());
+            held.open_project_directory(project.path()).unwrap();
+            assert_eq!(held.scene_path, scene);
+            assert_eq!(std::fs::read(scene).unwrap(), saved_map);
+            assert_eq!(
+                std::fs::read(project.path().join(guide)).unwrap(),
+                saved_guide
+            );
+            assert!(held.project_upgrade_offer().is_none());
+            assert!(held.project_generation_guard().unwrap().is_some());
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn busy_project_autosave_names_the_fresh_lock_and_retries() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        edit(&mut studio);
+        let copy = engine_scene::document::autosave_path_for(&studio.scene_path);
+        let marker = project.path().join(".patina-upgrade/lock");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        // A writer can be between creating the marker and writing its timestamp.
+        std::fs::write(&marker, b"").unwrap();
+        studio.tick_autosave(60.0);
+        let reason = studio.last_error_banner.as_deref().unwrap();
+        for help in ["Autosave skipped", "upgrade.busy", "Wait for the writer"] {
+            assert!(reason.contains(help), "{reason}");
+        }
+        assert_eq!(reason.matches(".patina-upgrade/lock").count(), 1);
+        assert_eq!(studio.console.last().unwrap().text, reason);
+        assert!(studio.undo.is_dirty());
+        assert!(!copy.exists());
+
+        std::fs::remove_file(marker).unwrap();
+        studio.tick_autosave(60.0);
+        assert_eq!(
+            engine_scene::document::recover_map(&studio.scene_path).unwrap(),
+            studio.doc
+        );
+        assert!(studio.undo.is_dirty());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn disconnected_project_autosave_preserves_dirty_maps_and_scripts_until_reconnected() {
+        use engine_scene::document::{read_script_recovery, recover_map};
+        use std::fs;
+
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("game");
+        let offline = parent.path().join("disconnected");
+        let mut studio = StudioState::new_with_sample();
+        studio.bootstrap_and_open_sample_project(&root).unwrap();
+        let first = studio.current_map_path();
+        let other = "scenes/other.scene.json";
+        let script = "behaviors/guide.pscript";
+        fs::copy(root.join(&first), root.join(other)).unwrap();
+        studio.files.register_map_entry(other);
+        edit(&mut studio);
+        let held = studio.doc.clone();
+        studio.open_project_file(other);
+        assert_eq!(studio.current_map_path(), other);
+        edit(&mut studio);
+        let active = studio.doc.clone();
+        studio.open_project_file(script);
+        let source = "# unsaved while disconnected";
+        studio.update_active_script_source(source.into());
+        assert!(studio.scripts.has_dirty_scripts());
+        assert_eq!(studio.dirty_map_paths(), [first.clone(), other.to_owned()]);
+
+        fs::rename(&root, &offline).unwrap();
+        studio.last_error_banner = None;
+        studio.tick_autosave(59.0);
+        assert!(studio.last_error_banner.is_none());
+        studio.tick_autosave(1.0);
+        assert!(
+            !root.exists(),
+            "autosave must not recreate the missing folder"
+        );
+        let failure = studio.last_error_banner.as_deref().unwrap();
+        assert!(
+            failure.contains("upgrade.project_missing") && failure.contains("Reconnect"),
+            "{failure}"
+        );
+        assert_eq!(studio.doc, active);
+        assert_eq!(studio.parked_maps[&first].doc, held);
+        assert_eq!(studio.scripts.drafts.documents[script].source, source);
+        assert_eq!(studio.dirty_map_paths(), [first.clone(), other.to_owned()]);
+
+        fs::rename(&offline, &root).unwrap();
+        studio.tick_autosave(60.0);
+        assert_eq!(recover_map(&root.join(first)).unwrap(), held);
+        assert_eq!(recover_map(&root.join(other)).unwrap(), active);
+        assert_eq!(
+            read_script_recovery(&root, script, None).as_deref(),
+            Some(source)
+        );
+        assert!(studio.has_any_unsaved_changes());
     }
 
     #[cfg(not(target_family = "wasm"))]

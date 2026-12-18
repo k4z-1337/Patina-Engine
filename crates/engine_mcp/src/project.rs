@@ -31,14 +31,68 @@ enum Workspace {
         registry: ComponentRegistry,
         draft: ProjectDraft,
     },
-    /// An older project with no map to open yet (no manifest, or one naming no map): only its
-    /// upgrade can run. Applying it opens the map the upgraded manifest names. A writable one
+    /// An older project with no map to open yet, or one with an interrupted upgrade. Applying
+    /// or restoring opens the map the resulting manifest names. A writable one
     /// holds the project's writer lock, as a writable scene session does.
     Upgrade {
         root: PathBuf,
+        // Do not resolve --scene against a half-published tree. Validate
+        // this selection on the same path as a normal open after recovery.
+        requested: Option<PathBuf>,
         writer: Option<engine_scene::project::LockGuard>,
     },
     Scene(Box<Session>),
+}
+impl Workspace {
+    fn upgrade_only(
+        root: &Path,
+        scene: Option<&Path>,
+        archive: Option<&Path>,
+        permissions: Permissions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if archive.is_some() {
+            return Err("Upgrade or restore the project before selecting an archive.".into());
+        }
+        let writer = permissions
+            .write
+            .then(|| crate::session::take_writer_lock(root))
+            .transpose()?;
+        Ok(Self::Upgrade {
+            root: root.to_owned(),
+            requested: scene.map(Path::to_owned),
+            writer,
+        })
+    }
+
+    fn load(
+        root: &Path,
+        scene: Option<&Path>,
+        archive: Option<&Path>,
+        permissions: Permissions,
+        registry: ComponentRegistry,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        // A newer Patina's project is refused plainly, with or without --scene.
+        project::refuse_newer_project(root)?;
+        let relative = selected_scene(root, scene);
+        if let Ok(Some(scene)) = &relative {
+            let mut s = Session::open(root, scene, permissions, registry)?;
+            s.archive = archive.map(|p| ArchiveSession::open(root, p)).transpose()?;
+            Ok(Self::Scene(Box::new(s)))
+        } else if scene.is_none() && names_no_map(root) && crate::upgrade::offers_upgrade(root) {
+            Self::upgrade_only(root, scene, archive, permissions)
+        } else {
+            relative?;
+            if archive.is_some() {
+                return Err("Open a saved project before selecting an archive.".into());
+            }
+            project::check_destination(root)?;
+            Ok(Self::Cold {
+                root: root.to_owned(),
+                registry,
+                draft: ProjectDraft::default(),
+            })
+        }
+    }
 }
 impl Host {
     pub fn open(
@@ -48,41 +102,17 @@ impl Host {
         permissions: Permissions,
         registry: ComponentRegistry,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        // A newer Patina's project is refused plainly, with or without --scene.
-        project::refuse_newer_project(root)?;
-        let relative = match scene {
-            Some(s) => Ok(Some(s.to_owned())),
-            None => project::manifest_scene(root),
-        };
         let base = registry.clone();
-        let state = if let Ok(Some(scene)) = &relative {
-            let mut s = Session::open(root, scene, permissions, registry)?;
-            s.archive = archive.map(|p| ArchiveSession::open(root, p)).transpose()?;
-            Workspace::Scene(Box::new(s))
-        } else if scene.is_none() && names_no_map(root) && crate::upgrade::offers_upgrade(root) {
-            if archive.is_some() {
-                return Err("Upgrade the project before selecting an archive.".into());
+        // Hold one generation from manifest selection through the map, prefabs and archive.
+        // A partially published manifest must not bypass recovery, even with --scene.
+        let state = match engine_upgrade::fs::with_project_read(root, || {
+            Workspace::load(root, scene, archive, permissions, registry)
+        }) {
+            Ok(state) => state?,
+            Err(e) if e.code == "upgrade.interrupted" => {
+                Workspace::upgrade_only(root, scene, archive, permissions)?
             }
-            let writer = if permissions.write {
-                Some(crate::session::take_writer_lock(root)?)
-            } else {
-                None
-            };
-            Workspace::Upgrade {
-                root: root.to_owned(),
-                writer,
-            }
-        } else {
-            relative?;
-            if archive.is_some() {
-                return Err("Open a saved project before selecting an archive.".into());
-            }
-            project::check_destination(root)?;
-            Workspace::Cold {
-                root: root.to_owned(),
-                registry,
-                draft: ProjectDraft::default(),
-            }
+            Err(e) => return Err(e.into()),
         };
         let tools = match &state {
             Workspace::Cold { .. } => cold_tools(),
@@ -193,14 +223,20 @@ impl Host {
                 draft,
             } => (root, registry, draft),
             Workspace::Upgrade { .. } => return upgrade_workspace_call(name, args),
-            Workspace::Scene(s) => return s.call_with(name, access, args, lender),
+            Workspace::Scene(s) => {
+                // Tool documentation is embedded and remains available for recovery.
+                let _generation = (name != "docs_search")
+                    .then(|| s.current_project_read())
+                    .transpose()?;
+                return s.call_with(name, access, args, lender);
+            }
         };
         let fail = |e: String| {
             failure(
                 "project_error",
                 e,
                 "project",
-                "Read project_info and choose an empty project directory.",
+                "Check project_info for the current draft, revision and available history before retrying.",
             )
         };
         let denied = || {
@@ -233,7 +269,14 @@ impl Host {
                 if !dry_run && !writable {
                     return Err(denied());
                 }
-                project::check_destination(root).map_err(|e| fail(e.to_string()))?;
+                project::check_destination(root).map_err(|e| {
+                    failure(
+                        "project_error",
+                        e,
+                        ".",
+                        "Choose an empty, writable project folder.",
+                    )
+                })?;
                 draft
                     .create(revision(&expected_revision)?, project, dry_run, &self.actor)
                     .map_err(fail)
@@ -248,19 +291,14 @@ impl Host {
                 } = arguments(args)?;
                 let rev = revision(&expected_revision)?;
                 if let Operation::Persist = operation {
-                    draft.persist(rev, root).map_err(fail)?;
+                    draft.persist_checked(rev, root).map_err(publish_failure)?;
                     let mut s = Session::open(
                         root,
                         Path::new(project::FIRST_SCENE),
                         self.permissions,
                         registry.clone(),
                     )
-                    .map_err(|e| {
-                        let mut err=fail(format!("Project files were saved. Reopen the project to acquire a scene session. {e}"));
-                        err["mutated"]=json!(true);
-                        err["hint"]=json!("Reopen the saved project before editing.");
-                        err
-                    })?;
+                    .map_err(saved_project_open_failure)?;
                     s.set_actor(&self.actor);
                     let receipt = draft.inspect();
                     self.state = Workspace::Scene(Box::new(s));
@@ -286,10 +324,91 @@ impl Host {
         }
     }
 }
+fn publish_failure(e: engine_upgrade::fs::CreateFailure) -> Value {
+    let hint = if e.incomplete {
+        "Back up this folder and inspect the scene and manifest. Retry in a new folder."
+    } else {
+        "Check the draft and revision with project_info and choose an empty, writable folder."
+    };
+    let mut error = failure("project_error", e.error, ".", hint);
+    if e.incomplete {
+        error["expected"] = json!("a saved scene and manifest, or a complete rollback");
+        error["got"] = error["message"].clone();
+        error["mutated"] = Value::Null;
+        error["mutation"] = json!("possibly_partial");
+    }
+    error["repair"] = json!({"tool":"project_info","arguments":{}});
+    error
+}
+
+fn saved_project_open_failure(e: Box<dyn std::error::Error>) -> Value {
+    const SAVED: &str = "Project files were saved but the scene session could not open.";
+    let mut error = match e.downcast::<engine_upgrade::fs::UpgradeError>() {
+        Ok(typed) => {
+            let mut cause = *typed;
+            cause.message = format!("{SAVED} {}", cause.message);
+            crate::upgrade::upgrade_failure(cause)
+        }
+        Err(e) => failure(
+            "project_error",
+            format!("{SAVED} {e}"),
+            ".",
+            "Resolve the reported error and reopen the saved project before editing.",
+        ),
+    };
+    // This host still serves the draft. A second persist cannot repair an open failure.
+    error["mutated"] = json!(true);
+    error["repair"] = json!({"tool":"project_info","arguments":{}});
+    error
+}
+
 impl Host {
-    /// `project_upgrade` in any workspace. After an apply or restore, a scene session reopens
-    /// its map from disk (its edits were saved first), and an upgrade-only workspace opens the
-    /// map the upgraded manifest names.
+    /// Called only for a read-only host. A narrowed grant on a writable
+    /// session cannot cause another client's work to be reloaded.
+    fn refresh_reader(
+        &mut self,
+        read: &engine_upgrade::fs::ProjectRead,
+        value: &mut Value,
+    ) -> Result<(), Value> {
+        let scene = match &mut self.state {
+            Workspace::Scene(session) => {
+                if !session.refresh_reader(read, self.permissions, &self.registry)? {
+                    return Ok(());
+                }
+                session.scene_path()
+            }
+            Workspace::Upgrade {
+                root, requested, ..
+            } => {
+                let invalid =
+                    |reason: String| refresh_failed(Path::new(project::MANIFEST), &reason);
+                project::refuse_newer_project(root).map_err(|e| invalid(e.to_string()))?;
+                let scene = match selected_scene(root, requested.as_deref()) {
+                    Ok(Some(scene)) => scene,
+                    // A status request still reports a valid upgrade-only workspace.
+                    Ok(None) => return Ok(()),
+                    Err(_) if requested.is_none() && names_no_map(root) => return Ok(()),
+                    Err(e) => return Err(invalid(e.to_string())),
+                };
+                let mut fresh =
+                    Session::open(root, &scene, self.permissions, self.registry.clone())
+                        .map_err(|e| refresh_failed(&scene, &e.to_string()))?;
+                fresh.set_actor(&self.actor);
+                fresh.set_grant(self.grant);
+                let path = fresh.scene_path();
+                self.tools = scene_tools(false);
+                self.state = Workspace::Scene(Box::new(fresh));
+                path
+            }
+            Workspace::Cold { .. } => return Ok(()),
+        };
+        value["workspace"] = json!("scene");
+        value["scene"] = json!(scene);
+        Ok(())
+    }
+
+    /// After apply or restore, reopen the held or explicitly requested scene.
+    /// Fall back to the manifest only if no scene was selected.
     fn upgrade(&mut self, args: Value) -> ToolResult {
         if self.writable()
             && matches!(
@@ -323,29 +442,43 @@ impl Host {
             Workspace::Cold { root, .. } => (root.clone(), None),
         };
         let actor = self.actor.clone();
+        // Keep inspection and any reader refresh in the same generation.
+        // A recovery workspace must still be able to report interruptions.
+        let reader = if !self.permissions.write
+            && args["operation"] == "status"
+            && !matches!(self.state, Workspace::Cold { .. })
+        {
+            match engine_upgrade::fs::project_read(&root) {
+                Ok(read) => Some(read),
+                Err(e) if e.code == "upgrade.interrupted" => None,
+                Err(e) => return Err(crate::upgrade::upgrade_failure(e)),
+            }
+        } else {
+            None
+        };
         let (mut value, effect) = crate::upgrade::call(&root, args, writable, &actor, unsaved)?;
         let crate::upgrade::Effect::FilesChanged { command, label } = effect else {
+            if let Some(read) = reader {
+                self.refresh_reader(&read, &mut value)?;
+            }
             return Ok(value);
         };
-        // The files changed on disk either way; a failure here carries what was done.
-        // The session keeps its writer lock (and its writes) when the reopen fails.
-        let reopen_failed = |e: String, done: &Value| {
-            let mut f = failure(
-                "reopen_failed",
-                format!("The project files changed, but the project could not be reopened: {e}"),
-                "project",
-                "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",
-            );
-            f["result"] = done.clone();
-            f
-        };
+        // The exclusive operation is over. Guard the entire reopen independently.
+        let _generation = engine_upgrade::fs::project_read(&root).map_err(|e| {
+            if let Workspace::Scene(s) = &mut self.state {
+                s.record_upgrade(command, &label);
+            }
+            reopen_failed(e.to_string(), &value)
+        })?;
         // The fresh session opens without taking the writer lock; the one it replaces hands its
         // lock over once it has opened, so no other host can take the lock in between. When it
-        // cannot open, the old session still holds the lock and writes as before.
+        // cannot open, the old session keeps the lock so recovery is still possible.
         let open = |scene: &Path| {
+            project::refuse_newer_project(&root)?;
             Session::open_for_handover(&root, scene, self.permissions, self.registry.clone()).map(
                 |mut s| {
                     s.set_actor(&self.actor);
+                    s.set_grant(self.grant);
                     s
                 },
             )
@@ -358,7 +491,6 @@ impl Host {
                         fresh.archive = archive;
                         fresh.adopt_writer(s.hand_over_writer());
                         fresh.continue_audit(s.take_audit());
-                        value["scene"] = json!(relative.to_string_lossy().replace('\\', "/"));
                         fresh
                     }
                     Err(e) => {
@@ -368,12 +500,13 @@ impl Host {
                     }
                 }
             }
-            Workspace::Upgrade { writer, .. } => match project::manifest_scene(&root) {
+            Workspace::Upgrade {
+                writer, requested, ..
+            } => match selected_scene(&root, requested.as_deref()) {
                 Ok(Some(scene)) => match open(&scene) {
                     Ok(mut fresh) => {
                         fresh.adopt_writer(writer.take());
                         self.tools = scene_tools(false);
-                        value["scene"] = json!(scene.to_string_lossy().replace('\\', "/"));
                         fresh
                     }
                     Err(e) => return Err(reopen_failed(e.to_string(), &value)),
@@ -395,10 +528,39 @@ impl Host {
         };
         let mut fresh = fresh;
         fresh.record_upgrade(command, &label);
+        value["scene"] = json!(fresh.scene_path());
         self.state = Workspace::Scene(Box::new(fresh));
         value["workspace"] = json!("scene");
         Ok(value)
     }
+}
+
+fn selected_scene(root: &Path, requested: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
+    requested.map_or_else(|| project::manifest_scene(root), |p| Ok(Some(p.to_owned())))
+}
+
+pub(crate) fn refresh_failed(path: &Path, reason: &str) -> Value {
+    let mut error = failure(
+        "upgrade.refresh_failed",
+        "This read-only session could not reopen the project after an upgrade or restore.",
+        &path.to_string_lossy(),
+        "Check the requested map and manifest, then retry project_upgrade status.",
+    );
+    error["expected"] = json!("a readable scene in the current project");
+    error["got"] = json!(reason);
+    error
+}
+
+// The files changed on disk either way. Keep the writer lock, and report what was done.
+fn reopen_failed(e: String, done: &Value) -> Value {
+    let mut f = failure(
+        "reopen_failed",
+        format!("The project files changed, but the project could not be reopened: {e}"),
+        "project",
+        "This session still shows the project as it was before. Read `result` for what changed, then restart the MCP server on the project.",
+    );
+    f["result"] = done.clone();
+    f
 }
 
 /// Whether the project at `root` names no map to open: no manifest, or one without a
@@ -544,6 +706,21 @@ mod reopen_tests {
     use super::*;
     use crate::session::LOCKS_TAKEN;
 
+    #[test]
+    fn incomplete_publication_warns_about_files_and_keeps_the_repair_read_only() {
+        let refused = publish_failure(engine_upgrade::fs::CreateFailure {
+            error: std::io::Error::other("Could not finish saving the manifest."),
+            incomplete: true,
+        });
+        assert_eq!(refused["mutation"], "possibly_partial");
+        assert_eq!(refused.get("mutated"), Some(&Value::Null));
+        assert_eq!(
+            refused["repair"],
+            json!({"tool":"project_info","arguments":{}})
+        );
+        assert!(refused["hint"].as_str().unwrap().contains("Back up"));
+    }
+
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
         for entry in std::fs::read_dir(from).unwrap() {
@@ -581,6 +758,57 @@ mod reopen_tests {
             json!({"operation": "apply", "plan_id": plan}),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn reader_refresh_and_writer_handover_keep_the_callers_narrowed_grant() {
+        for scene in [None, Some(Path::new("scenes/meadowbrook.scene.json"))] {
+            let project = preview();
+            let open = |write| {
+                let mut host = Host::open(
+                    project.path(),
+                    scene,
+                    None,
+                    Permissions {
+                        write,
+                        execute: true,
+                    },
+                    ComponentRegistry::with_engine_defaults(),
+                )
+                .unwrap();
+                host.set_grant(Permissions {
+                    write,
+                    execute: false,
+                });
+                host
+            };
+            let mut reader = open(false);
+            let mut writer = open(true);
+            let applied = apply(&mut writer);
+            let status = reader
+                .call(
+                    "project_upgrade",
+                    Access::Read,
+                    json!({"operation":"status"}),
+                )
+                .unwrap();
+            assert_eq!(status["scene"], applied["scene"]);
+            for (host, writable) in [(&mut reader, false), (&mut writer, true)] {
+                assert!(!host.executable());
+                assert_eq!(host.writable(), writable);
+                let info = host.call("session_info", Access::Read, json!({})).unwrap();
+                assert_eq!(info["execute"], false);
+                assert_eq!(info["permission"], if writable { "write" } else { "read" });
+                // A later caller can use the host's original execute permission,
+                // but no grant can make a read-only host writable.
+                host.set_grant(Permissions {
+                    write: true,
+                    execute: true,
+                });
+                assert!(host.executable());
+                assert_eq!(host.writable(), writable);
+            }
+        }
     }
 
     /// After an upgrade, a writable session reopens its map holding the writer lock it held

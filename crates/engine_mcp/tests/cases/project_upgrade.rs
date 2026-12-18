@@ -82,6 +82,13 @@ fn report_for<'a>(reports: &'a [Value], key: &str, value: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {key} {value}"))
 }
 
+fn byte_report(bytes: &[u8]) -> Value {
+    json!({
+        "bytes": u64::try_from(bytes.len()).unwrap(),
+        "sha256": engine_core::digest::sha256_hex(bytes)
+    })
+}
+
 #[test]
 fn dry_run_reports_every_format_and_only_the_steps_each_file_needs() {
     const SETTINGS: &str = "hero.aseprite.import.json";
@@ -176,9 +183,16 @@ fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
         let plan = &dry["plan"];
         assert_eq!(plan["status"], "current", "{name}");
         assert_eq!(plan["counts"], json!({"current":2,"upgrade":0,"blocked":0}));
+        assert_eq!(plan["outputs"], json!([]));
+        assert_eq!(plan["storage"], json!({"backup_bytes":0,"staged_bytes":0}));
         assert_eq!(dry["interrupted"], json!([]));
         assert_eq!(dry["skipped_count"], 0);
         for (path, version) in [("patina.project.json", 1), (scene, 3)] {
+            let input = report_for(plan["inputs"].as_array().unwrap(), "path", path);
+            assert_eq!(
+                input["before"],
+                byte_report(&fs::read(source.join(path)).unwrap())
+            );
             let file = report_for(plan["files"].as_array().unwrap(), "path", path);
             assert_eq!(file["found"], version);
             assert_eq!(file["current"], version);
@@ -217,6 +231,7 @@ fn preview_2_starters_open_current_and_stay_clean_across_inspections() {
 
 const LOOM_MAP: &str = "scenes/loom.scene.json";
 const LOOM_PREFAB: &str = "prefabs/loom.prefab.json";
+const LOOM_MATERIAL: &str = "materials/ink.material.json";
 
 fn loom_project() -> tempfile::TempDir {
     let project = tempfile::tempdir().unwrap();
@@ -230,6 +245,428 @@ fn loom_project() -> tempfile::TempDir {
     )
     .unwrap();
     project
+}
+
+fn assert_disconnected(error: &Value) {
+    assert_eq!(error["code"], "upgrade.project_missing", "{error}");
+    assert_eq!(error["path"], ".");
+    assert_eq!(
+        error["expected"],
+        "the open project folder at its original path"
+    );
+    assert_eq!(error["got"], "project folder missing");
+    assert!(error["hint"].as_str().unwrap().contains("Reconnect"));
+    assert_eq!(error["mutated"], false);
+    assert!(error.get("plan").is_none() && error.get("record").is_none());
+    assert_eq!(
+        error["repair"],
+        json!({"tool":"project_upgrade","arguments":{"operation":"status"}})
+    );
+}
+
+#[test]
+fn disconnected_project_refuses_reads_and_resumes_after_reconnection() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("project");
+    let offline = parent.path().join("offline");
+    copy_dir(loom_project().path(), &root);
+    let mut reader = on_folder(&root, false, false, None);
+    let summary = reader.call("scene_summary", json!({}), true);
+    let discovery = reader.call(
+        "docs_search",
+        json!({"query":"upgrade.project_missing"}),
+        true,
+    );
+    assert!(
+        discovery["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["tool"] == "project_upgrade"
+                && hit["details"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("upgrade.generation_changed")
+                        && text.contains("--scene")))
+    );
+    let review = upgrade(&mut reader, json!({"operation":"dry_run"}), true);
+    fs::rename(&root, &offline).unwrap();
+    for tool in ["session_info", "scene_summary"] {
+        assert_disconnected(&reader.call(tool, json!({}), false));
+    }
+    for args in [
+        json!({"operation":"status"}),
+        json!({"operation":"dry_run"}),
+        json!({"operation":"history"}),
+        json!({"operation":"report","record":"1"}),
+    ] {
+        assert_disconnected(&upgrade(&mut reader, args, false));
+    }
+    let denied = upgrade(
+        &mut reader,
+        json!({"operation":"apply","plan_id":review["plan"]["plan_id"]}),
+        false,
+    );
+    assert_eq!(denied["code"], "permission_denied");
+    assert!(!root.try_exists().unwrap());
+    fs::rename(&offline, &root).unwrap();
+    assert_eq!(reader.call("scene_summary", json!({}), true), summary);
+    assert_eq!(
+        upgrade(&mut reader, json!({"operation":"dry_run"}), true),
+        review
+    );
+}
+
+// A writable session holds an open writer lock. Unix allows the move while it is held.
+#[cfg(unix)]
+#[test]
+fn disconnected_project_refuses_upgrade_writes_before_lock_creation() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("project");
+    let offline = parent.path().join("offline");
+    copy_dir(loom_project().path(), &root);
+    let mut writer = on_folder(&root, true, false, None);
+    let review = upgrade(&mut writer, json!({"operation":"dry_run"}), true);
+    fs::rename(&root, &offline).unwrap();
+    for args in [
+        json!({"operation":"apply","plan_id":review["plan"]["plan_id"]}),
+        json!({"operation":"restore","record":"1"}),
+    ] {
+        let error = upgrade(&mut writer, args, false);
+        assert_disconnected(&error);
+        assert!(!root.try_exists().unwrap());
+    }
+    fs::rename(&offline, &root).unwrap();
+    let status = upgrade(&mut writer, json!({"operation":"status"}), true);
+    assert_eq!(status["plan_id"], review["plan"]["plan_id"]);
+    assert!(!root.join(".patina-upgrade").exists());
+}
+
+#[test]
+fn a_current_manifest_edit_invalidates_the_same_review_in_both_hosts() {
+    let project = loom_project();
+    let root = project.path();
+    let manifest = root.join("patina.project.json");
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let mut c = Client::with_capabilities(command(root, LOOM_MAP, true), "review", json!({}));
+    let tool = c.call("tool_search", json!({"name":"project_upgrade"}), true);
+    let schema = &tool["matches"][0]["inputSchema"];
+    assert_eq!(
+        schema["properties"]["operation"]["enum"],
+        json!(["status", "dry_run", "apply", "restore", "history", "report"])
+    );
+    let docs = c.call("docs_search", json!({"query":"staging bytes"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["tool"] == "project_upgrade"
+                && h["details"].as_str().is_some_and(|d| d.contains("SHA-256")))
+    );
+    let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
+    let reviewed = studio.inspect_project_upgrade().unwrap().plan;
+    assert_eq!(dry["plan"], reviewed.to_json());
+    let map = fs::read(root.join(LOOM_MAP)).unwrap();
+    let mut edited = fs::read(&manifest).unwrap();
+    edited.extend_from_slice(b" \n");
+    fs::write(&manifest, &edited).unwrap();
+    let stale = upgrade(
+        &mut c,
+        json!({"operation":"apply","plan_id":reviewed.plan_id}),
+        false,
+    );
+    assert_eq!(stale["code"], "upgrade.stale_plan");
+    assert_eq!(stale["mutated"], false);
+    assert_eq!(stale["got"], reviewed.plan_id);
+    assert_eq!(
+        stale["repair"],
+        json!({"tool":"project_upgrade","arguments":{"operation":"dry_run"}})
+    );
+    let fresh = upgrade(&mut c, stale["repair"]["arguments"].clone(), true);
+    assert_ne!(fresh["plan"]["plan_id"], reviewed.plan_id);
+    assert_eq!(fresh["plan"]["outputs"], dry["plan"]["outputs"]);
+    let manifest_input = report_for(
+        fresh["plan"]["inputs"].as_array().unwrap(),
+        "path",
+        "patina.project.json",
+    );
+    assert_eq!(manifest_input["before"], byte_report(&edited));
+    drop(c);
+    let refused = studio.apply_project_upgrade(&reviewed.plan_id).unwrap_err();
+    assert!(refused.contains("upgrade.stale_plan"), "{refused}");
+    assert_eq!(
+        studio.inspect_project_upgrade().unwrap().plan.to_json(),
+        fresh["plan"]
+    );
+    assert_eq!(fs::read(root.join(LOOM_MAP)).unwrap(), map);
+    assert_eq!(fs::read(&manifest).unwrap(), edited);
+    assert!(studio.project_upgrade_history().unwrap().is_empty());
+}
+
+#[test]
+fn restore_conflicts_identify_the_failed_path_and_both_hashes() {
+    use engine_core::digest::sha256_hex;
+    let project = loom_project();
+    let root = project.path();
+    let mut writer = on_folder(root, true, false, None);
+    let map = root.join(LOOM_MAP);
+    let before = fs::read(&map).unwrap();
+    let review = upgrade(&mut writer, json!({"operation":"dry_run"}), true);
+    let done = upgrade(
+        &mut writer,
+        json!({"operation":"apply","plan_id":review["plan"]["plan_id"]}),
+        true,
+    );
+    let restore = json!({"operation":"restore","record":done["record"]});
+    let published = fs::read(&map).unwrap();
+    let edited = [published.as_slice(), b"\n"].concat();
+    fs::write(&map, &edited).unwrap();
+    let conflict = upgrade(&mut writer, restore.clone(), false);
+    assert_eq!(conflict["code"], "upgrade.changed_since_upgrade");
+    assert_eq!(conflict["path"], LOOM_MAP);
+    assert_eq!(conflict["expected"], sha256_hex(&published));
+    assert_eq!(conflict["got"], sha256_hex(&edited));
+    assert_eq!(conflict["mutated"], false);
+    assert_eq!(fs::read(&map).unwrap(), edited);
+    fs::write(&map, &published).unwrap();
+    let backup = root.join(".patina-upgrade/1/before").join(LOOM_MAP);
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    fs::write(&backup, b"damaged").unwrap();
+    let damaged = upgrade(&mut writer, restore.clone(), false);
+    assert_eq!(damaged["code"], "upgrade.backup_damaged");
+    assert_eq!(damaged["path"], LOOM_MAP);
+    assert_eq!(damaged["expected"], sha256_hex(&before));
+    assert_eq!(damaged["got"], sha256_hex(b"damaged"));
+    assert_eq!(fs::read(&map).unwrap(), published);
+    fs::write(backup, &before).unwrap();
+    upgrade(&mut writer, restore, true);
+    assert_eq!(fs::read(map).unwrap(), before);
+}
+
+#[test]
+fn an_open_reader_refuses_stale_documents_after_both_apply_and_restore() {
+    let project = loom_project();
+    let root = project.path();
+    let mut old = on_folder(root, false, false, None);
+    let mut untouched = on_folder(root, false, false, None);
+    let original = untouched.call("scene_summary", json!({}), true);
+    let mut writer = on_folder(root, true, false, None);
+    let plan_id =
+        upgrade(&mut old, json!({"operation":"dry_run"}), true)["plan"]["plan_id"].clone();
+    old.call("scene_summary", json!({}), true);
+    upgrade(
+        &mut writer,
+        json!({"operation":"apply","plan_id":plan_id}),
+        true,
+    );
+    let stale = old.call("scene_summary", json!({}), false);
+    assert_eq!(stale["code"], "upgrade.generation_changed");
+    assert_eq!(stale["mutated"], false);
+    assert_ne!(stale["expected"], stale["got"]);
+    assert_eq!(
+        stale["repair"],
+        json!({"tool":"project_upgrade","arguments":{"operation":"status"}})
+    );
+    let refreshed = upgrade(&mut old, stale["repair"]["arguments"].clone(), true);
+    assert_eq!(refreshed["status"], "current");
+    assert_eq!(refreshed["scene"], LOOM_MAP);
+    let mut current = on_folder(root, false, false, None);
+    assert_eq!(
+        old.call("scene_summary", json!({}), true),
+        current.call("scene_summary", json!({}), true)
+    );
+    let denied = upgrade(&mut old, json!({"operation":"restore","record":"1"}), false);
+    assert_eq!(denied["code"], "permission_denied");
+    upgrade(
+        &mut writer,
+        json!({"operation":"restore","record":"1"}),
+        true,
+    );
+    let stale_current = current.call("scene_summary", json!({}), false);
+    assert_eq!(
+        old.call("scene_summary", json!({}), false)["got"],
+        stale_current["got"]
+    );
+    assert_eq!(stale_current["code"], "upgrade.generation_changed");
+    assert_eq!(stale_current["got"], stale["expected"]);
+    assert_eq!(stale_current["expected"], stale["got"]);
+    assert_eq!(
+        upgrade(&mut current, json!({"operation":"status"}), true)["plan_id"],
+        plan_id
+    );
+    // The refreshed reader has exactly the map that an untouched reader pinned.
+    assert_eq!(current.call("scene_summary", json!({}), true), original);
+    assert_eq!(untouched.call("scene_summary", json!({}), true), original);
+    writer.call("scene_summary", json!({}), true);
+}
+
+#[test]
+fn a_failed_refresh_does_not_lose_the_reader_or_change_permissions() {
+    let project = loom_project();
+    let root = project.path();
+    let mut old = on_folder(root, false, false, None);
+    let mut writer = on_folder(root, true, false, None);
+    let review = upgrade(&mut old, json!({"operation":"dry_run"}), true);
+    upgrade(
+        &mut writer,
+        json!({"operation":"apply","plan_id":review["plan"]["plan_id"]}),
+        true,
+    );
+    let map = root.join(LOOM_MAP);
+    let current = fs::read(&map).unwrap();
+    fs::write(&map, b"unreadable map").unwrap();
+    let error = upgrade(&mut old, json!({"operation":"status"}), false);
+    assert_eq!(error["code"], "upgrade.refresh_failed");
+    assert_eq!(error["path"], LOOM_MAP);
+    assert_eq!(error["mutated"], false);
+    assert_eq!(
+        old.call("scene_summary", json!({}), false)["code"],
+        "upgrade.generation_changed"
+    );
+    fs::write(&map, current).unwrap();
+    let result = upgrade(&mut old, error["repair"]["arguments"].clone(), true);
+    assert_eq!(result["scene"], LOOM_MAP);
+    old.call("scene_summary", json!({}), true);
+    assert!(!tool_names(&mut old).iter().any(|name| name == "scene_save"));
+}
+
+fn newer_manifest_keeps_the_reader_in_recovery(root: &Path, reader: &mut Client) {
+    let manifest = root.join("patina.project.json");
+    let before = fs::read(&manifest).unwrap();
+    let future = json!({"format_version":u32::MAX}).to_string();
+    fs::write(&manifest, &future).unwrap();
+    let error = upgrade(reader, json!({"operation":"status"}), false);
+    assert_eq!(error["code"], "upgrade.refresh_failed");
+    assert_eq!(error["path"], "patina.project.json");
+    assert!(error["got"].as_str().unwrap().contains("newer Patina"));
+    assert_eq!(error["mutated"], false);
+    assert_eq!(tool_names(reader), ["project_upgrade", "docs_search"]);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), future);
+    fs::write(manifest, before).unwrap();
+}
+
+#[test]
+fn interrupted_upgrade_restores_the_requested_scene_for_reader_and_writer() {
+    use engine_upgrade::fs::{Fault, apply_with_fault, inspect};
+    let project = loom_project();
+    let root = project.path();
+    let other = "scenes/other.scene.json";
+    fs::copy(root.join(LOOM_MAP), root.join(other)).unwrap();
+    let registry = engine_sprite::upgrade::project_registry().unwrap();
+    let plan = inspect(root, &registry).unwrap().plan;
+    apply_with_fault(
+        root,
+        &registry,
+        &plan.plan_id,
+        "test",
+        Fault::StopAfterRenames(1),
+    )
+    .unwrap();
+    let requested = format!("./{other}");
+    let mut reader = Client::launch(command(root, &requested, false));
+    let mut writer = Client::launch(command(root, &requested, true));
+    assert_eq!(tool_names(&mut reader), ["project_upgrade", "docs_search"]);
+    let interrupted = upgrade(&mut reader, json!({"operation":"status"}), true);
+    assert_eq!(interrupted["interrupted"][0]["record"], "1");
+    let restored = upgrade(
+        &mut writer,
+        json!({"operation":"restore","record":"1"}),
+        true,
+    );
+    tools_changed(&mut writer);
+    assert_eq!(restored["scene"], other);
+    newer_manifest_keeps_the_reader_in_recovery(root, &mut reader);
+    let reopened = upgrade(&mut reader, json!({"operation":"status"}), true);
+    tools_changed(&mut reader);
+    assert_eq!(reopened["scene"], other);
+    for session in [&mut reader, &mut writer] {
+        assert_eq!(
+            session.call("session_info", json!({}), true)["scene"],
+            other
+        );
+    }
+    assert_eq!(
+        reader.call("scene_summary", json!({}), true),
+        writer.call("scene_summary", json!({}), true)
+    );
+    assert!(
+        !tool_names(&mut reader)
+            .iter()
+            .any(|name| name == "scene_save")
+    );
+}
+
+#[test]
+fn interrupted_publication_only_offers_recovery_even_with_an_explicit_scene() {
+    use engine_upgrade::fs::{Fault, apply_with_fault, inspect};
+    let project = loom_project();
+    let root = project.path();
+    let originals = [LOOM_MAP, LOOM_PREFAB, LOOM_MATERIAL]
+        .map(|path| (path, fs::read(root.join(path)).unwrap()));
+    let registry = engine_sprite::upgrade::project_registry().unwrap();
+    let plan = inspect(root, &registry).unwrap().plan;
+    let mut existing = on_folder(root, false, false, None);
+    let original = existing.call("scene_summary", json!({}), true);
+    apply_with_fault(
+        root,
+        &registry,
+        &plan.plan_id,
+        "test",
+        Fault::StopAfterRenames(1),
+    )
+    .unwrap();
+    let blocked = existing.call("scene_summary", json!({}), false);
+    assert_eq!(blocked["code"], "upgrade.interrupted");
+    assert_eq!(blocked["repair"]["tool"], "project_upgrade");
+    let recovery = upgrade(&mut existing, json!({"operation":"status"}), true);
+    assert_eq!(recovery["interrupted"][0]["record"], "1");
+    assert!(recovery.get("scene").is_none());
+    assert_eq!(
+        existing.call("scene_summary", json!({}), false)["code"],
+        "upgrade.interrupted"
+    );
+
+    let mut reader = on_folder(root, false, false, None);
+    assert_eq!(tool_names(&mut reader), ["project_upgrade", "docs_search"]);
+    let dry = upgrade(&mut reader, json!({"operation":"dry_run"}), true);
+    assert_eq!(dry["interrupted"][0]["record"], "1");
+    assert_eq!(dry["interrupted"][0]["status"], "applying");
+    assert_eq!(
+        upgrade(
+            &mut reader,
+            json!({"operation":"restore","record":"1"}),
+            false
+        )["code"],
+        "permission_denied"
+    );
+    drop(reader);
+
+    let mut writer = Client::launch(command(root, LOOM_MAP, true));
+    assert_eq!(tool_names(&mut writer), ["project_upgrade", "docs_search"]);
+    let status = upgrade(&mut writer, json!({"operation":"status"}), true);
+    assert_eq!(status["interrupted"], dry["interrupted"]);
+    let record = upgrade(
+        &mut writer,
+        json!({"operation":"report","record":"1"}),
+        true,
+    );
+    assert_eq!(record["report"], plan.to_json());
+    let restored = upgrade(
+        &mut writer,
+        json!({"operation":"restore","record":"1"}),
+        true,
+    );
+    tools_changed(&mut writer);
+    assert_eq!(restored["scene"], LOOM_MAP);
+    writer.call("scene_summary", json!({}), true);
+    assert_eq!(existing.call("scene_summary", json!({}), true), original);
+    let restored_plan = upgrade(&mut writer, json!({"operation":"dry_run"}), true);
+    assert_eq!(restored_plan["plan"], plan.to_json());
+    assert_eq!(restored_plan["interrupted"], json!([]));
+    for (path, bytes) in originals {
+        assert_eq!(fs::read(root.join(path)).unwrap(), bytes);
+    }
 }
 
 #[test]
@@ -377,22 +814,33 @@ fn a_legacy_map_cannot_silently_rebind_a_filter_inherited_from_a_newer_prefab() 
 
 #[test]
 fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
-    use engine_scene::material::TILE_FILTER;
+    use engine_scene::material::{MaterialDef, TILE_FILTER};
     let project = loom_project();
     let root = project.path();
     let peer = loom_project();
     let mut studio = engine_editor::StudioState::new_with_sample();
     studio.open_project_directory(peer.path()).unwrap();
     let mut c = Client::launch(command(root, LOOM_MAP, true));
-    let before = [LOOM_MAP, LOOM_PREFAB].map(|p| (p, fs::read(root.join(p)).unwrap()));
+    let before =
+        [LOOM_MAP, LOOM_PREFAB, LOOM_MATERIAL].map(|p| (p, fs::read(root.join(p)).unwrap()));
     let dry = upgrade(&mut c, json!({"operation":"dry_run"}), true);
     let plan = dry["plan"]["plan_id"].as_str().unwrap();
     assert_eq!(plan, studio.project_upgrade_offer().unwrap().plan.plan_id);
     let report = dry["report_text"].as_str().unwrap();
+    let reviewed = studio.inspect_project_upgrade().unwrap().plan;
+    assert_eq!(dry["plan"], reviewed.to_json());
+    assert_eq!(report, reviewed.to_text());
+    assert!(
+        !dry.to_string().contains("x_loom"),
+        "no scene or prefab payloads"
+    );
+    let outputs = dry["plan"]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), before.len());
     for phrase in [
         "target on entity 1",
         "target on entity 2",
         "prefab's tile surface filter target",
+        "Recorded material version 1.",
     ] {
         assert!(report.contains(phrase), "{report}");
     }
@@ -401,15 +849,52 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
     }
     let applied = upgrade(&mut c, json!({"operation":"apply","plan_id":plan}), true);
     assert_eq!(applied["status"], "applied");
+    assert_eq!(applied["plan_id"], plan);
+    assert_eq!(applied["storage"], dry["plan"]["storage"]);
+    assert!(!applied.to_string().contains("x_loom"));
     studio.apply_project_upgrade(plan).unwrap();
+    let record = upgrade(&mut c, json!({"operation":"report","record":"1"}), true);
+    assert_eq!(record["report"], dry["plan"]);
+    assert!(!record.to_string().contains("x_loom"));
+    assert_eq!(
+        studio.project_upgrade_report(1).unwrap()["report"],
+        dry["plan"]
+    );
+    let (mut backup, mut staged) = (0_u64, 0_u64);
     for (p, bytes) in &before {
         let current = fs::read(root.join(p)).unwrap();
         assert_eq!(current, fs::read(peer.path().join(p)).unwrap());
+        let output = report_for(outputs, "path", p);
+        assert_eq!(
+            *output,
+            json!({
+                "path":p, "owner":p, "action":"replace", "encoding":"text",
+                "before":byte_report(bytes), "after":byte_report(&current)
+            })
+        );
+        backup = backup
+            .checked_add(u64::try_from(bytes.len()).unwrap())
+            .unwrap();
+        staged = staged
+            .checked_add(u64::try_from(current.len()).unwrap())
+            .unwrap();
         assert_eq!(
             fs::read(root.join(".patina-upgrade/1/before").join(p)).unwrap(),
             *bytes
         );
         let mut expected: Value = serde_json::from_slice(bytes).unwrap();
+        if *p == LOOM_MATERIAL {
+            // The v0 definition gains a version and the writer spells out default fields.
+            assert!(expected.get("version").is_none());
+            let def = MaterialDef::from_file_json(bytes).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&current).unwrap()["version"],
+                1
+            );
+            assert_eq!(MaterialDef::from_file_json(&current).unwrap(), def);
+            assert_eq!(current, def.file_json().unwrap().as_bytes());
+            continue;
+        }
         expected["schema_version"] = if *p == LOOM_MAP {
             json!(engine_scene::SCENE_SCHEMA_VERSION)
         } else {
@@ -424,6 +909,10 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
         }
         assert_eq!(serde_json::from_slice::<Value>(&current).unwrap(), expected);
     }
+    assert_eq!(
+        dry["plan"]["storage"],
+        json!({"backup_bytes":backup,"staged_bytes":staged})
+    );
     for (id, tile) in [(1, 3), (2, 0), (3, -1)] {
         let effective = studio
             .resolve_effective_components(engine_scene::SceneEntityId(id))
@@ -440,6 +929,11 @@ fn studio_and_mcp_upgrade_map_prefab_and_override_then_restore_exact_bytes() {
     let restored = upgrade(&mut c, json!({"operation":"restore","record":"1"}), true);
     assert_eq!(restored["status"], "restored");
     studio.restore_project_upgrade(1).unwrap();
+    assert_eq!(studio.inspect_project_upgrade().unwrap().plan, reviewed);
+    assert_eq!(
+        upgrade(&mut c, json!({"operation":"dry_run"}), true)["plan"],
+        dry["plan"]
+    );
     for (p, bytes) in before {
         for dir in [root, peer.path()] {
             assert_eq!(fs::read(dir.join(p)).unwrap(), bytes);
@@ -483,6 +977,13 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
 
     let dry = upgrade(&mut c, json!({"operation": "dry_run"}), true);
     let plan_id = dry["plan"]["plan_id"].as_str().unwrap().to_owned();
+    assert_eq!(status["storage"], dry["plan"]["storage"]);
+    let source = report_for(
+        dry["plan"]["inputs"].as_array().unwrap(),
+        "path",
+        "patina.project.json",
+    );
+    assert_eq!(source.get("before"), Some(&Value::Null));
     let manifest = &dry["plan"]["files"][0];
     assert_eq!(
         (manifest["path"].as_str(), manifest["creates"].as_bool()),
@@ -523,6 +1024,18 @@ fn a_preview_1_project_upgrades_over_mcp_then_opens_validates_plays_and_exports(
     tools_changed(&mut c);
     assert_eq!(applied["status"], "applied");
     assert_eq!(applied["record"], "1");
+    let created = report_for(
+        dry["plan"]["outputs"].as_array().unwrap(),
+        "path",
+        "patina.project.json",
+    );
+    assert_eq!(
+        *created,
+        json!({
+            "path":"patina.project.json", "owner":"patina.project.json", "action":"create",
+            "encoding":"text", "before":null, "after":byte_report(&fs::read(root.join("patina.project.json")).unwrap())
+        })
+    );
     assert_eq!(
         applied["files"],
         json!(["patina.project.json", "scenes/meadowbrook.scene.json"])
@@ -770,6 +1283,143 @@ fn older_materials_and_loop_sidecars_upgrade_alike_in_mcp_and_studio() {
     }
 }
 
+fn startup_refusal(root: &Path, mode: &str, write: bool) -> Value {
+    let sessions = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+    cmd.env(
+        engine_session::SESSION_DIR_ENV,
+        sessions.path().join("sessions"),
+    );
+    cmd.arg(mode).arg("--project").arg(root);
+    if write {
+        cmd.arg("--write");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if mode == "--batch" {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"[{"name":"project_upgrade","arguments":{"operation":"status"}}]"#)
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{mode}: {out:?}");
+    assert!(out.stdout.is_empty(), "{mode}: {out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{mode}: {stderr}");
+    let error: Value =
+        serde_json::from_str(&stderr).unwrap_or_else(|e| panic!("{mode}: {e}: {stderr}"));
+    for key in ["code", "path", "message", "hint"] {
+        assert!(
+            error[key].as_str().is_some_and(|s| !s.is_empty()),
+            "{mode}: {error}"
+        );
+    }
+    error
+}
+
+#[test]
+fn startup_refuses_a_fresh_marker_with_one_diagnostic_and_no_protocol_output() {
+    let project = preview_meadowbrook();
+    let root = project.path();
+    let dir = root.join(".patina-upgrade");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("lock"), b"").unwrap();
+    for mode in ["--stdio", "--batch", "--host"] {
+        for write in [false, true] {
+            if !write && mode == "--host" {
+                continue;
+            }
+            let error = startup_refusal(root, mode, write);
+            assert_eq!(error["code"], "upgrade.busy", "{error}");
+            assert_eq!(error["path"], ".patina-upgrade/lock");
+            assert!(error["hint"].as_str().unwrap().contains("600"));
+        }
+    }
+    assert!(fs::read(dir.join("lock")).unwrap().is_empty());
+    assert!(!dir.join("access").exists());
+    assert!(!root.join(".patina-mcp.lock").exists());
+}
+
+#[test]
+fn startup_names_the_writer_lock_for_upgrade_and_scene_sessions() {
+    use engine_scene::project::{WRITER_LOCK, take_writer_lock};
+    for project in [preview_meadowbrook(), loom_project()] {
+        let root = project.path();
+        let writer = take_writer_lock(root).unwrap();
+        for mode in ["--stdio", "--batch", "--host"] {
+            let error = startup_refusal(root, mode, true);
+            assert_eq!(error["code"], "project.writer_lock_failed", "{error}");
+            assert_eq!(error["path"], WRITER_LOCK);
+            assert_eq!(error["got"], error["message"]);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not acquire project writer lock")
+            );
+            assert!(error["expected"].as_str().unwrap().contains("exclusive"));
+        }
+        drop(writer);
+        fs::remove_file(root.join(WRITER_LOCK)).unwrap();
+        fs::create_dir(root.join(WRITER_LOCK)).unwrap();
+        let error = startup_refusal(root, "--stdio", true);
+        assert_eq!(error["code"], "project.writer_lock_failed", "{error}");
+        assert_eq!(error["path"], WRITER_LOCK);
+        assert!(error["message"].as_str().unwrap().contains("regular file"));
+        assert!(root.join(WRITER_LOCK).is_dir());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cold_history_separates_an_empty_undo_from_a_saved_project_that_cannot_open() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let mut creator = on_folder(root, true, false, None);
+    let undo = creator.call(
+        "project_history",
+        json!({"operation":"undo","expected_revision":"0"}),
+        false,
+    );
+    assert_eq!(undo["code"], "project_error", "{undo}");
+    assert_eq!(undo["mutated"], false);
+    assert!(!undo["hint"].as_str().unwrap().contains("locking"));
+    let draft = creator.call(
+        "project_create",
+        json!({"expected_revision":"0","project":{"name":"Sunrise","tile_size":12},"dry_run":false}),
+        true,
+    );
+    let lock = fs::File::open(root).unwrap();
+    lock.try_lock().unwrap();
+    let saved = creator.call(
+        "project_history",
+        json!({"operation":"persist","expected_revision":draft["revision"]}),
+        false,
+    );
+    assert_eq!(saved["code"], "upgrade.busy", "{saved}");
+    assert_eq!(saved["path"], ".");
+    assert_eq!(saved["mutated"], true);
+    assert_eq!(
+        saved["repair"],
+        json!({"tool":"project_info","arguments":{}})
+    );
+    assert_eq!(creator.call("project_info", json!({}), true), draft);
+    drop(lock);
+    drop(creator);
+    assert!(root.join("patina.project.json").is_file());
+    assert!(root.join("scenes/main.scene.json").is_file());
+    let mut opened = on_folder(root, true, false, None);
+    assert!(tool_names(&mut opened).contains(&"scene_save".into()));
+}
+
 /// A writable upgrade-only session holds the project's writer lock, so no other writer edits
 /// the files it is about to upgrade; a read-only one does not.
 #[test]
@@ -805,6 +1455,10 @@ fn an_upgrade_that_leaves_no_map_to_open_says_why() {
     let project = tempfile::tempdir().unwrap();
     let root = project.path();
     fs::write(root.join("patina.project.json"), r#"{"name": "Mapless"}"#).unwrap();
+    let mut reader = on_folder(root, false, false, None);
+    let status = upgrade(&mut reader, json!({"operation":"status"}), true);
+    assert_eq!(status["status"], "ready");
+    assert!(status.get("scene").is_none());
     let mut c = on_folder(root, true, false, None);
     assert_eq!(tool_names(&mut c), ["project_upgrade", "docs_search"]);
     let plan = upgrade(&mut c, json!({"operation": "dry_run"}), true)["plan"]["plan_id"].clone();
@@ -814,6 +1468,11 @@ fn an_upgrade_that_leaves_no_map_to_open_says_why() {
         applied["scene_error"]["message"],
         "Project manifest has no default_scene. Supply --scene."
     );
+    let status = upgrade(&mut reader, json!({"operation":"status"}), true);
+    assert_eq!(status["status"], "current");
+    assert!(status.get("scene").is_none());
+    assert_eq!(tool_names(&mut reader), ["project_upgrade", "docs_search"]);
+    newer_manifest_keeps_the_reader_in_recovery(root, &mut reader);
     assert_eq!(
         upgrade(&mut c, json!({"operation": "status"}), true)["status"],
         "current"

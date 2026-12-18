@@ -155,6 +155,42 @@ fn check(issue: &ExportIssue, code: &str) {
     }
 }
 
+#[test]
+fn interrupted_upgrades_block_export_and_play_identity_until_recovery() {
+    use engine_upgrade::fs::{self as upgrade, Fault};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let manifest = root.join("patina.project.json");
+    fs::write(&manifest, r#"{"default_scene":"main.scene.json"}"#).unwrap();
+    let doc = painted();
+    fs::write(root.join("main.scene.json"), doc.to_json_pretty().unwrap()).unwrap();
+    let registry = engine_scene::upgrade::project_registry().unwrap();
+    let plan = upgrade::inspect(root, &registry).unwrap().plan;
+    upgrade::apply_with_fault(
+        root,
+        &registry,
+        &plan.plan_id,
+        "test",
+        Fault::StopAfterRenames(1),
+    )
+    .unwrap();
+    let issue = refused(root, &doc, "upgrade.interrupted");
+    let digest = || {
+        engine_sprite::project::export::play_content_digest(
+            root,
+            Some(""),
+            &doc,
+            &ComponentRegistry::with_engine_defaults(),
+            &PrefabRegistry::default(),
+        )
+    };
+    assert_eq!(*digest().unwrap_err(), issue);
+    let id = upgrade::inspect(root, &registry).unwrap().interrupted[0].id;
+    upgrade::restore(root, id, "test").unwrap();
+    digest().unwrap();
+}
+
 fn refused(root: &Path, doc: &SceneDocument, code: &str) -> ExportIssue {
     let player = web_player();
     let registry = ComponentRegistry::with_engine_defaults();

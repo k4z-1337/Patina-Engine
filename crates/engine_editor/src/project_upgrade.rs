@@ -3,17 +3,25 @@
 //! operations with the same registry as MCP's `project_upgrade` tool, so both write the same
 //! files and read each other's records.
 use crate::StudioState;
+use engine_scene::SceneSdkError;
 use engine_upgrade::{
     PlanStatus, Registry,
     fs::{self, ApplyReceipt, Inspection, RecordSummary, RestoreReceipt, UpgradeError},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Who Studio's upgrade records name.
 pub const STUDIO_ACTOR: &str = engine_scene::actor::STUDIO;
 
-fn message(e: UpgradeError) -> String {
-    format!("{} {}", e.message, e.hint)
+pub(crate) fn message(e: UpgradeError) -> String {
+    match e.path.as_deref() {
+        Some(path) if path != "." && !e.message.contains(path) => format!("{path}: {e}"),
+        _ => e.to_string(),
+    }
+}
+
+pub(crate) fn missing_project(root: &Path) -> String {
+    format!("{}: {}", root.display(), UpgradeError::missing_project())
 }
 
 fn registry() -> Result<Registry, String> {
@@ -22,10 +30,51 @@ fn registry() -> Result<Registry, String> {
 
 impl StudioState {
     fn upgrade_root(&self) -> Result<PathBuf, String> {
-        self.files
-            .project_root
-            .clone()
+        self.upgrade_recovery_root
+            .as_ref()
+            .or(self.files.project_root.as_ref())
+            .cloned()
             .ok_or_else(|| "Open a project folder first.".to_owned())
+    }
+
+    /// Pin one generation for all the reads that make up an open. Only the upgrade
+    /// window sees an interrupted folder. Keep the previous document and its drafts.
+    pub(crate) fn project_read(
+        &mut self,
+        root: &Path,
+    ) -> Result<Option<fs::ProjectRead>, SceneSdkError> {
+        // Match with_project_read for an absent destination of bootstrap or Save As.
+        let root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        match fs::project_read_if_present(root) {
+            Ok(read) => Ok(read),
+            Err(e) => {
+                if e.code == "upgrade.interrupted" {
+                    self.upgrade_recovery_root = Some(root.to_owned());
+                    self.refresh_project_upgrade_offer();
+                    self.upgrade_prompt = true;
+                }
+                let reason = format!("{}: {}", root.display(), message(e));
+                self.last_error_banner = Some(reason.clone());
+                Err(SceneSdkError::Io(reason))
+            }
+        }
+    }
+
+    /// Closing the recovery window returns subsequent commands to the active project.
+    pub(crate) fn dismiss_upgrade_recovery(&mut self) {
+        if self.upgrade_recovery_root.take().is_some() {
+            self.upgrade_offer = self
+                .files
+                .project_root
+                .as_ref()
+                .and_then(|_| self.inspect_project_upgrade().ok())
+                .filter(|i| i.plan.status != PlanStatus::Current || !i.interrupted.is_empty());
+            self.upgrade_prompt = false;
+        }
     }
 
     /// Judges the open project again after it opened: an offer is kept when something needs
@@ -66,6 +115,12 @@ impl StudioState {
     /// Refused while anything is unsaved: the upgrade rewrites project files.
     pub fn apply_project_upgrade(&mut self, plan_id: &str) -> Result<ApplyReceipt, String> {
         let root = self.upgrade_root()?;
+        if self.upgrade_recovery_root.is_some() {
+            return Err(
+                "Restore the interrupted upgrade and open the project before applying a new plan."
+                    .into(),
+            );
+        }
         self.refuse_upgrade_while_sharing()?;
         self.refuse_upgrade_with_unsaved_work()?;
         // This window is clean now; it lets its own lock go at once rather than next frame.
@@ -138,9 +193,9 @@ impl StudioState {
         // The upgrade rewrote files Studio may hold clean drafts of (materials); unsaved ones
         // were refused before it ran.
         self.material_drafts.close_saved(root);
-        self.files.project_root = None;
+        let previous = self.files.project_root.take();
         self.open_project_directory(root).map_err(|e| {
-            self.files.project_root = Some(root.to_owned());
+            self.files.project_root = previous;
             format!(
                 "{done} but the project could not be reopened: {e}. Studio still shows it as it was before; open the project again."
             )
@@ -170,7 +225,7 @@ impl Panel {
 
     /// Reads the open project again. A note already shown (such as an apply's outcome) is kept.
     fn refresh(&mut self, studio: &StudioState) {
-        self.root = studio.files.project_root.clone();
+        self.root = studio.upgrade_root().ok();
         match studio.inspect_project_upgrade() {
             Ok(i) => self.inspection = Some(i),
             Err(e) => {
@@ -188,7 +243,7 @@ impl Panel {
         if !self.open {
             return;
         }
-        if self.root != studio.files.project_root {
+        if self.root != studio.upgrade_root().ok() {
             self.note = None;
             self.show_report = false;
             self.refresh(studio);
@@ -202,26 +257,44 @@ impl Panel {
                 close = self.contents(ui, studio);
             });
         self.open = open && !close;
+        if !self.open {
+            studio.dismiss_upgrade_recovery();
+        }
     }
 
     /// Draws the window's contents. Returns whether "Not now" closed it.
     fn contents(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) -> bool {
         let mut close = false;
         let mut action: Option<Action> = None;
+        if let Some(path) = &studio.upgrade_recovery_root {
+            ui.label(format!(
+                "Recovery only for {}. This folder has not opened.",
+                path.display()
+            ));
+        }
         if let Some(i) = &self.inspection {
             let c = &i.plan.counts;
-            ui.label(match i.plan.status {
-                PlanStatus::Current => "This project is current: nothing to upgrade.".to_owned(),
-                PlanStatus::Ready => format!(
-                    "This project was made with an older Patina. {} file(s) to upgrade, {} already current. \
-                     A backup is kept and the upgrade can be restored.",
-                    c.upgrade, c.current
-                ),
-                PlanStatus::Blocked => format!(
-                    "{} file(s) cannot be upgraded by this Patina; nothing will be written. Read the report.",
-                    c.blocked
-                ),
-            });
+            if i.interrupted.is_empty() {
+                let status = match i.plan.status {
+                    PlanStatus::Current => {
+                        "This project is current: nothing to upgrade.".to_owned()
+                    }
+                    PlanStatus::Ready => format!(
+                        "This project was made with an older Patina. {} document(s) to upgrade, {} already current. \
+                         {} file change(s) require {} backup bytes and {} staging bytes, plus journal and filesystem overhead.",
+                        c.upgrade,
+                        c.current,
+                        i.plan.outputs.len(),
+                        i.plan.storage.backup_bytes,
+                        i.plan.storage.staged_bytes
+                    ),
+                    PlanStatus::Blocked => format!(
+                        "{} file(s) cannot be upgraded by this Patina. Nothing will be written. Read the report.",
+                        c.blocked
+                    ),
+                };
+                ui.label(status);
+            }
             for r in &i.interrupted {
                 ui.label(format!(
                     "Upgrade {} stopped part-way. Restore it before upgrading again.",
@@ -232,7 +305,9 @@ impl Panel {
                 }
             }
             ui.horizontal(|ui| {
-                let ready = i.plan.status == PlanStatus::Ready && i.interrupted.is_empty();
+                let ready = i.plan.status == PlanStatus::Ready
+                    && i.interrupted.is_empty()
+                    && studio.upgrade_recovery_root.is_none();
                 if ui
                     .add_enabled(ready, egui::Button::new("Upgrade"))
                     .clicked()
@@ -249,7 +324,7 @@ impl Panel {
                     close = true;
                 }
             });
-            if i.plan.status == PlanStatus::Ready {
+            if i.plan.status == PlanStatus::Ready && i.interrupted.is_empty() {
                 ui.label(destructive("project.upgrade.apply"));
             }
             if self.show_report {
@@ -293,6 +368,11 @@ impl Panel {
                         r.id, r.status, r.actor, r.files
                     ));
                     if r.status == "applied"
+                        && studio.upgrade_recovery_root.is_none()
+                        && self
+                            .inspection
+                            .as_ref()
+                            .is_none_or(|i| i.interrupted.is_empty())
                         && ui.button(format!("Restore upgrade {}", r.id)).clicked()
                     {
                         action = Some(Action::Restore(r.id));
@@ -372,7 +452,8 @@ fn exclude_unsaved_work(
              Save or discard those edits in that window, then upgrade again."
         )),
         Err(e) => Err(format!(
-            "Could not check for unsaved work in Patina Studio: {e}"
+            "Could not lock {} to check for unsaved work in Patina Studio ({e}). Check access and filesystem locking support. If unavailable, copy the complete project and journal to a local volume with locking.",
+            engine_scene::project::UNSAVED_LOCK
         )),
     }
 }
@@ -382,10 +463,15 @@ fn exclude_unsaved_work(
 /// session holds, and held meanwhile so no writable session starts mid-upgrade.
 fn take_writer_lock(root: &std::path::Path) -> Result<engine_scene::project::LockGuard, String> {
     engine_scene::project::take_writer_lock(root).map_err(|e| {
+        if std::fs::metadata(root).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+            return missing_project(root);
+        }
         format!(
-            "Not upgrading: an agent's MCP session can write this project ({e}), and the \
-             upgrade would rewrite the files it holds. Save and close that session (stop its \
-             `patina-mcp --write`), then upgrade again."
+            "Could not lock {} ({e}). If an agent's MCP session can write this project, \
+             save and close that session (stop its `patina-mcp --write`). Otherwise check \
+             access and filesystem locking support. If unavailable, copy the complete project \
+             and journal to a local volume with locking.",
+            engine_scene::project::WRITER_LOCK
         )
     })
 }
@@ -523,6 +609,11 @@ mod tests {
         w.frame(&mut studio, Vec::new());
         w.frame(&mut studio, Vec::new());
         assert!(w.shows("made with an older Patina"), "{:?}", w.nodes);
+        assert!(
+            w.shows("backup bytes") && w.shows("staging bytes"),
+            "{:?}",
+            w.nodes
+        );
         w.click(&mut studio, "Review report");
         assert!(w.shows("Created patina.project.json"), "{:?}", w.nodes);
         assert!(
@@ -566,6 +657,155 @@ mod tests {
             studio.project_upgrade_offer().is_some(),
             "the old project is offered again"
         );
+    }
+
+    #[test]
+    fn another_windows_upgrade_requires_a_clean_reopen_before_reusing_documents() {
+        let project = preview_meadowbrook();
+        let root = project.path();
+        let mut held = StudioState::new_with_sample();
+        let mut writer = StudioState::new_with_sample();
+        for studio in [&mut held, &mut writer] {
+            studio.open_project_directory(root).unwrap();
+        }
+        let scene = held.scene_path.clone();
+        let before = std::fs::read(&scene).unwrap();
+        let plan_id = held.project_upgrade_offer().unwrap().plan.plan_id.clone();
+        writer.apply_project_upgrade(&plan_id).unwrap();
+        let after = std::fs::read(&scene).unwrap();
+        assert_ne!(before, after);
+        let refused = held.start_play().unwrap_err();
+        assert!(
+            refused.to_string().contains("upgrade.generation_changed"),
+            "{refused}"
+        );
+        assert!(held.pie.is_none());
+        let session = tempfile::tempdir().unwrap();
+        held.session_dir = Some(session.path().to_owned());
+        held.last_error_banner = None;
+        held.execute_command_action(crate::state::CommandAction::ToggleSharingWithAgents);
+        assert!(held.sharing_status().is_none());
+        let banner = held.last_error_banner.take().unwrap();
+        assert!(
+            banner.contains("upgrade.generation_changed") && banner.contains("Reopen"),
+            "{banner}"
+        );
+        let warning = held.console.last().unwrap();
+        assert_eq!(warning.level, crate::state::LogLevel::Warn);
+        assert_eq!(warning.text, banner);
+        let refused = held
+            .start_sharing(Some(session.path()), std::sync::Arc::new(|| {}))
+            .unwrap_err();
+        assert!(refused.contains("upgrade.generation_changed"), "{refused}");
+        assert_eq!(refused, banner);
+        assert!(held.sharing_status().is_none());
+        held.open_project_directory(root).unwrap();
+        assert!(held.project_upgrade_offer().is_none());
+        writer.restore_project_upgrade(1).unwrap();
+
+        // The user edited a clean but now out-of-date map after the restore.
+        let layer = held.doc.tile_layers[0].name.clone();
+        let cell = glam::IVec2::new(-40, -40);
+        let value = if held.doc.tile_layers[0].get_tile(cell) == 5 {
+            6
+        } else {
+            5
+        };
+        held.paint_specific_tile_at(&layer, cell, value, None)
+            .unwrap();
+        for error in [
+            held.save_scene().unwrap_err(),
+            held.open_project_directory(root).unwrap_err(),
+        ] {
+            assert!(
+                error.to_string().contains("upgrade.generation_changed"),
+                "{error}"
+            );
+        }
+        assert!(held.has_any_unsaved_changes());
+        assert_eq!(held.doc.tile_layers[0].get_tile(cell), value);
+        assert_eq!(std::fs::read(scene).unwrap(), before);
+    }
+
+    #[test]
+    fn restore_refusal_does_not_repeat_the_changed_file_prefix() {
+        let project = preview_meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        let plan = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+        let receipt = studio.apply_project_upgrade(&plan).unwrap();
+        let rel = studio.current_map_path();
+        let mut edited = std::fs::read(&studio.scene_path).unwrap();
+        edited.push(b'\n');
+        std::fs::write(&studio.scene_path, &edited).unwrap();
+        let refusal = studio.restore_project_upgrade(receipt.record).unwrap_err();
+        assert!(
+            refusal.contains("upgrade.changed_since_upgrade"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.starts_with(&format!("{rel} changed after upgrade")),
+            "{refusal}"
+        );
+        assert_eq!(std::fs::read(&studio.scene_path).unwrap(), edited);
+    }
+
+    #[test]
+    fn interrupted_project_offers_only_recovery_and_preserves_the_active_folder() {
+        let project = preview_meadowbrook();
+        let root = project.path();
+        let scene = root.join("scenes/meadowbrook.scene.json");
+        let original = std::fs::read(&scene).unwrap();
+        let registry = registry().unwrap();
+        let plan = fs::inspect(root, &registry).unwrap().plan;
+        fs::apply_with_fault(
+            root,
+            &registry,
+            &plan.plan_id,
+            "test",
+            fs::Fault::StopAfterRenames(1),
+        )
+        .unwrap();
+        let active = current_meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(active.path()).unwrap();
+        let prior = studio.scene_path.clone();
+        let refused = studio.open_project_directory(root).unwrap_err();
+        assert!(
+            refused.to_string().contains("upgrade.interrupted"),
+            "{refused}"
+        );
+        assert_eq!(studio.files.project_root.as_deref(), Some(active.path()));
+        assert_eq!(studio.scene_path, prior);
+        assert_eq!(studio.project_upgrade_offer().unwrap().interrupted[0].id, 1);
+        assert!(studio.apply_project_upgrade(&plan.plan_id).is_err());
+        let mut panel = Harness::new();
+        panel.frame(&mut studio, Vec::new());
+        panel.frame(&mut studio, Vec::new());
+        assert!(panel.shows("Recovery only"), "{:?}", panel.nodes);
+        panel.click(&mut studio, "Not now");
+        assert!(studio.project_upgrade_offer().is_none());
+        assert_eq!(
+            studio.inspect_project_upgrade().unwrap().plan.status,
+            PlanStatus::Current
+        );
+
+        // A loose scene is no way around the same incomplete journal.
+        let refused = studio.open_scene_from(&scene).unwrap_err();
+        assert!(
+            refused.to_string().contains("upgrade.interrupted"),
+            "{refused}"
+        );
+        assert_eq!(studio.scene_path, prior);
+        panel.frame(&mut studio, Vec::new());
+        panel.frame(&mut studio, Vec::new());
+        panel.click(&mut studio, "Restore upgrade 1");
+        assert_eq!(studio.files.project_root.as_deref(), Some(root));
+        assert_eq!(studio.scene_path, scene);
+        assert!(studio.upgrade_recovery_root.is_none());
+        assert_eq!(studio.inspect_project_upgrade().unwrap().plan, plan);
+        assert!(!root.join("patina.project.json").exists());
+        assert_eq!(std::fs::read(scene).unwrap(), original);
     }
 
     /// The window left open while another project opens reads that project, not the last one.

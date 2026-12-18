@@ -1,6 +1,6 @@
 # Patina Engine
 
-Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. The engine focuses on 2D games and pixel art. Development is moving to project storage and game packaging before the next phase of 3D work. The same scene, script and game code runs on desktop or in a browser, using WebGPU with a WebGL2 fallback.
+Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the web, with Patina Studio as its desktop editor. The engine focuses on 2D games and pixel art. On main, creators can review project upgrades and recover interrupted changes. The next milestone is editing and playing a 3D scene in Studio. The same scene, script and game code runs on desktop or in a browser, using WebGPU with a WebGL2 fallback.
 
 Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Several agents can share one live session, with one document and one undo history, through `patina-mcp --host` (below). Studio can also share its open map with agents on the same computer (below). An agent's edit then appears in Studio at once, under the agent's name, in Studio's own Undo History. Ctrl+Z takes back Studio's own edits, and the Undo History panel can undo any entry by its ID, as an agent can. Otherwise, neither Studio nor an agent saves over a map or script the other saved after it was opened; the save is refused and the unsaved edits are kept.
 
@@ -8,13 +8,17 @@ Patina is built for people and AI agents to work on the same project. You work i
 
 ## Download Patina Studio
 
-**[Download Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2)** for Windows x86-64, macOS Apple Silicon or Linux x86-64. Choose your platform archive and its matching `.sha256` file. Each archive includes Studio, the engine SDK, the MCP server, project tools, the Meadowbrook starter and players for web and same-OS desktop exports.
+**[Download Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2)** for Windows x86-64, macOS Apple Silicon or Linux x86-64. Choose your platform archive and its matching `.sha256` file. Each archive includes Studio, the engine SDK, the MCP server, project tools, the Meadowbrook and Firefly Crossing starters and players for web and same-OS desktop exports.
 
 The [release workflow](tools/distribution/README.md#prepare-a-release) published this prerelease automatically on 18 December 2026 at 01:04 UTC after verifying the tag, commit and all six files. See [archive hashes and remaining device checks](STATUS.md#preview-2).
 
 **[What’s new since Preview 1](CHANGELOG.md#010-preview2---2026-12-18)** — Export a game with scripts, explore the editable [Firefly Crossing](docs/isometric.md) map or build three games from empty folders with the [MCP recipes](docs/authoring-checks.md#build-three-games-from-empty-directories). Other additions include destruction, sprite animation, native Aseprite and layered PSD import, 2D rigging, spline terrain, shared Studio sessions, draft recovery and project upgrades.
 
 Use matching versions of Studio and MCP. Back up older projects before upgrading. [Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1) cannot open materials saved or upgraded in Preview 2. The SDK supports QUIC and WebTransport. Building a Rust game, the dedicated network server or additional examples requires the Rust toolchain.
+
+**On main, after Preview 2.** [Project upgrades](docs/project-upgrades.md#how-an-upgrade-runs) show which files will change, their hashes and the space needed for backups and staging. Studio and MCP require a volume with working file locks, including for read-only access. They require recovery before opening a partially upgraded project. If the project folder goes missing, Studio keeps unsaved work in memory and skips autosaves until it reconnects. New projects still use the Preview 2 file formats.
+
+When a project lock or upgrade error prevents `patina-mcp` from starting, the server exits with status 1 and writes one JSON diagnostic to stderr. It leaves stdout empty. Check the reported path and hint before retrying. The native upgrade library now uses `tempfile` for staging and, on Unix, `libc` to identify filesystem errors.
 
 **Desktop graphics.** Studio tries Vulkan, Metal or Direct3D 12 first with wgpu's default device limits. On Windows and Linux, the window and headless capture can fall back to OpenGL. OpenGL uses wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. Studio reports the bytes needed and the device limit if a PNG capture exceeds the readback buffer limit. Both fallback paths were tested on Linux with Mesa software rendering only. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares. Preview 1 predates this fallback.
 
@@ -133,7 +137,7 @@ Studio can be the host instead. Start it with `--share`, or choose Share Map wit
 
 [Check sprite art before saving](docs/sprite-import.md#check-a-sprite-against-an-art-brief) with the sprite importer. Declare the source, licence, style, palette and pivot. Inspect the returned contact sheet and diagnose changed bytes or off-palette pixels. People still review rights and style.
 
-A reader attached to Studio can call [`game_frame`](docs/adr/0012-local-scene-command-transport.md#capture-studios-game-frame) with `{}` for a 640 × 360 PNG of the shared map through its game camera, including unsaved edits. The reply names the revision, backend and adapter. Add `state:true` for the camera, actors and diagnostics from the same frame. Use `crop:[x,y,width,height]` to inspect a region. Standalone MCP returns `game_frame_unavailable`.
+A reader attached to Studio can call [`game_frame`](docs/adr/0012-local-scene-command-transport.md#capture-studios-game-frame) with `{}` for a 640 × 360 PNG of the shared map, including unsaved edits. Studio captures the 320 × 180 game camera view at 2×. The reply names the revision, backend and adapter. Add `state:true` for the camera, actors and diagnostics from the same frame. Use `crop:[x,y,width,height]` to inspect a region. Standalone MCP returns `game_frame_unavailable`.
 
 The [Studio sharing test](crates/engine_mcp/tests/cases/studio_session.rs) (Scenario A) runs a real MCP agent against a headless Studio session. It has passed in Linux and Windows CI. On macOS, the session attachment test and the MCP stdio suite that includes Scenario A have passed in CI. Manual checks on Windows and macOS remain open.
 

@@ -151,6 +151,11 @@ fn initial_studio(
         } else {
             studio.bootstrap_and_open_sample_project(proj_dir)
         };
+        // Interactive startup can offer Restore without opening the interrupted
+        // folder or applying any launch actions to the placeholder scene.
+        if studio.upgrade_recovery_root.is_some() {
+            return Ok(studio);
+        }
         res.map_err(|e| {
             format!(
                 "Failed to open requested project {}: {e}",
@@ -160,14 +165,23 @@ fn initial_studio(
     }
     if let Some(ref path) = options.initial_scene
         && let Err(error) = studio.open_scene_from(path)
-        && (options.run_keyboard_acceptance
-            || options.run_files_keyboard_acceptance
-            || options.screenshot_path.is_some())
     {
-        return Err(format!(
-            "Failed to open requested scene {}: {error}",
-            path.display()
-        ));
+        if studio.upgrade_recovery_root.is_some() {
+            return Ok(studio);
+        }
+        if options.run_keyboard_acceptance
+            || options.run_files_keyboard_acceptance
+            || options.screenshot_path.is_some()
+            || options.screenshot_game_frame_path.is_some()
+            || options.share_with_agents
+            || options.start_in_play_mode
+            || options.headless
+        {
+            return Err(format!(
+                "Failed to open requested scene {}: {error}",
+                path.display()
+            ));
+        }
     }
     if let Some(ref ldtk_path) = options.initial_ldtk
         && let Err(error) = studio.import_ldtk_from(ldtk_path, None)
@@ -266,6 +280,18 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         engine_platform::prefers_reduced_motion()
     };
     let mut studio = initial_studio(&options, reduced_motion)?;
+    if studio.upgrade_recovery_root.is_some()
+        && (use_headless
+            || options.run_keyboard_acceptance
+            || options.run_files_keyboard_acceptance
+            || options.screenshot_path.is_some()
+            || options.screenshot_game_frame_path.is_some()
+            || options.share_with_agents)
+    {
+        return Err(studio.last_error_banner.clone().unwrap_or_else(|| {
+            "Restore the interrupted upgrade in Studio or with project_upgrade before launching.".to_owned()
+        }));
+    }
     let keyboard_baseline = if options.run_keyboard_acceptance {
         let ground = studio
             .doc
@@ -1907,6 +1933,49 @@ fn run_headless_patina_studio(
     }
 
     Ok(())
+}
+
+#[test]
+fn interrupted_launch_offers_recovery_before_opening_or_playing() {
+    use engine_upgrade::fs::{Fault, apply_with_fault, inspect};
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let scene = "scenes/meadowbrook.scene.json";
+    std::fs::create_dir(root.join("scenes")).unwrap();
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/upgrade/preview1/meadowbrook")
+            .join(scene),
+        root.join(scene),
+    )
+    .unwrap();
+    let registry = engine_sprite::upgrade::project_registry().unwrap();
+    let plan = inspect(root, &registry).unwrap().plan;
+    apply_with_fault(
+        root,
+        &registry,
+        &plan.plan_id,
+        "test",
+        Fault::StopAfterRenames(1),
+    )
+    .unwrap();
+    for initial_project in [Some(root.to_owned()), None] {
+        let mut studio = initial_studio(
+            &StudioLaunchOptions {
+                initial_project,
+                initial_scene: Some(root.join(scene)),
+                start_in_play_mode: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(studio.upgrade_recovery_root.as_deref(), Some(root));
+        assert!(studio.files.project_root.is_none());
+        assert!(studio.pie.is_none());
+        assert!(studio.take_project_upgrade_prompt());
+        assert_eq!(studio.project_upgrade_offer().unwrap().interrupted[0].id, 1);
+    }
 }
 
 #[test]

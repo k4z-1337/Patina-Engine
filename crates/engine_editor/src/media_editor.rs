@@ -104,7 +104,19 @@ impl LoopPanel {
         });
         Ok(())
     }
-    fn draw(&mut self, ui: &mut Ui, draft: &mut LoopDraft) {
+    fn save_loop(studio: &mut StudioState, relative: &str) -> Result<(), String> {
+        let _generation = studio.active_project_read().map_err(|e| e.to_string())?;
+        studio
+            .loop_drafts
+            .get_mut(relative)
+            .ok_or_else(|| format!("Reopen sound `{relative}` before saving."))?
+            .save()
+    }
+
+    fn draw(&mut self, ui: &mut Ui, studio: &mut StudioState, relative: &str) {
+        let Some(draft) = studio.loop_drafts.get_mut(relative) else {
+            return;
+        };
         ui.label(format!(
             "{} Hz · {} channel{} · {:.2} s",
             self.sound.sample_rate,
@@ -129,23 +141,26 @@ impl LoopPanel {
                 }
             }
         });
-        ui.horizontal(|ui| {
-            if ui.button("Preview loop").clicked() {
-                self.error = self.play(draft).err();
-            }
-            if ui.button("Stop").clicked() {
-                self.playback = None;
-            }
-            if ui.button("Save loop points").clicked() {
-                self.error = draft.save().err();
-            }
-        });
+        let save = ui
+            .horizontal(|ui| {
+                if ui.button("Preview loop").clicked() {
+                    self.error = self.play(draft).err();
+                }
+                if ui.button("Stop").clicked() {
+                    self.playback = None;
+                }
+                ui.button("Save loop points").clicked()
+            })
+            .inner;
         if self
             .playback
             .as_ref()
             .is_some_and(|p| p.range != draft.range())
         {
             self.playback = None;
+        }
+        if save {
+            self.error = Self::save_loop(studio, relative).err();
         }
         if let Some(play) = &mut self.playback {
             play.audio.update(&play.res, &mut play.reader);
@@ -219,9 +234,7 @@ impl MediaPreview {
                     draw_preview(ui, s, t, dt);
                 }
                 Ok(Media::Sound(s)) => {
-                    if let Some(draft) = studio.loop_drafts.get_mut(relative) {
-                        s.draw(ui, draft);
-                    }
+                    s.draw(ui, studio, relative);
                 }
                 Err(e) => {
                     ui.colored_label(ui.visuals().error_fg_color, e.as_str());
@@ -235,6 +248,34 @@ mod tests {
     use super::*;
     use engine_audio::decode_audio;
     use std::fs;
+    #[test]
+    fn stale_project_loop_save_keeps_the_unsaved_range_and_history() {
+        use crate::state::studio_history_tests::{
+            preview_before_upgrade, upgrade_in_another_window,
+        };
+        let (project, mut studio) = preview_before_upgrade();
+        let root = project.path();
+        let rel = "pond.wav";
+        let path = root.join(rel);
+        let sound = encode_wav(&[0.0; 8], 2, 8000);
+        fs::write(&path, &sound).unwrap();
+        let (_, draft) = LoopPanel::load(root, rel).unwrap();
+        studio.loop_drafts.insert(rel.into(), draft);
+        upgrade_in_another_window(root);
+        let draft = studio.loop_drafts.get_mut(rel).unwrap();
+        draft.edit(0, 2, true);
+        draft.finish_drag();
+        let reason = LoopPanel::save_loop(&mut studio, rel).unwrap_err();
+        assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+        assert_eq!(fs::read(&path).unwrap(), sound);
+        assert!(!path.with_added_extension("meta.json").exists());
+        let draft = studio.loop_drafts.get_mut(rel).unwrap();
+        assert!(draft.dirty());
+        assert_eq!(draft.range(), [2, 4]);
+        draft.undo().unwrap();
+        assert_eq!(draft.range(), [0, 4]);
+    }
+
     #[test]
     fn trash_keeps_unsaved_loop_points_and_their_history_in_the_tab() {
         let dir = tempfile::tempdir().unwrap();

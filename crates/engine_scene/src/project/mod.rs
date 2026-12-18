@@ -137,17 +137,31 @@ impl ProjectDraft {
     }
     /// Save the staged documents in a new or empty directory. Existing project files never get overwritten.
     pub fn persist(&self, expected: u64, root: &Path) -> Result<(), String> {
-        self.check(expected)?;
-        let project = self.active.as_ref().ok_or("Stage a project first.")?;
+        self.persist_checked(expected, root)
+            .map_err(|e| e.error.to_string())
+    }
+
+    /// Like [`Self::persist`], preserving whether a failed publication may have left files.
+    #[doc(hidden)]
+    pub fn persist_checked(
+        &self,
+        expected: u64,
+        root: &Path,
+    ) -> Result<(), engine_upgrade::fs::CreateFailure> {
+        self.check(expected).map_err(io::Error::other)?;
+        let project = self
+            .active
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Stage a project first."))?;
         let scene = SceneDocument::new_template("Main", project.tile_size)
             .to_json_pretty()
-            .map_err(|e| e.to_string())?;
+            .map_err(io::Error::other)?;
         let manifest = serde_json::to_string_pretty(
             &json!({"name":project.name, "format_version":crate::upgrade::MANIFEST_FORMAT_VERSION,
                 "default_scene":FIRST_SCENE, "include_sample_assets":false}),
         )
-        .map_err(|e| e.to_string())?;
-        storage::publish(root, &manifest, &scene).map_err(|e| e.to_string())
+        .map_err(io::Error::other)?;
+        storage::publish(root, &manifest, &scene)
     }
 }
 
@@ -159,6 +173,11 @@ struct Manifest {
 
 /// The manifest as JSON, if the project has one: a regular file of at most 1 MiB.
 pub fn read_manifest_value(root: &Path) -> io::Result<Option<Value>> {
+    engine_upgrade::fs::with_project_read(root, || read_manifest_bytes(root))
+        .map_err(io::Error::other)?
+}
+
+fn read_manifest_bytes(root: &Path) -> io::Result<Option<Value>> {
     use std::io::Read;
     let p = root.join(MANIFEST);
     let meta = match fs::symlink_metadata(&p) {
@@ -207,10 +226,17 @@ pub fn check_manifest_version(manifest: &Value) -> Result<(), String> {
 }
 
 /// Refuses to open a project whose manifest a newer Patina wrote ([`check_manifest_version`]).
-/// A project without a readable manifest passes; opening it reports anything else.
+/// Older projects may have no readable manifest. An unfinished transaction must
+/// be recovered before opening even when the caller supplies a map path.
 pub fn refuse_newer_project(root: &Path) -> Result<(), crate::SceneSdkError> {
     match read_manifest_value(root) {
         Ok(Some(raw)) => check_manifest_version(&raw).map_err(crate::SceneSdkError::NewerProject),
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|cause| cause.is::<engine_upgrade::fs::UpgradeError>()) =>
+        {
+            Err(crate::SceneSdkError::Io(e.to_string()))
+        }
         _ => Ok(()),
     }
 }
@@ -301,6 +327,23 @@ pub use storage::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_creation_preserves_the_persist_error_and_writes_nothing() {
+        let draft = ProjectDraft::default();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("new");
+        for (revision, message) in [
+            (0, "Stage a project first."),
+            (1, "Stale project creation revision."),
+        ] {
+            let failure = draft.persist_checked(revision, &root).unwrap_err();
+            assert!(!failure.incomplete);
+            assert_eq!(failure.error.to_string(), message);
+            assert_eq!(draft.persist(revision, &root).unwrap_err(), message);
+            assert!(!root.exists());
+        }
+    }
 
     /// A separator after the map's file name names no map, on every platform.
     #[cfg(not(target_family = "wasm"))]

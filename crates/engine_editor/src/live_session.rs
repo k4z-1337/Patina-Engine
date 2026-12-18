@@ -91,14 +91,20 @@ impl StudioState {
             let words = format!("Studio already shares `{}`.", s.relative);
             return refused(self, words);
         }
-        let Some(root) = self
-            .files
-            .project_root
-            .as_ref()
-            .and_then(|r| r.canonicalize().ok())
-        else {
+        let Some(folder) = &self.files.project_root else {
             let words = "Open a project before sharing a map with agents.".to_owned();
             return refused(self, words);
+        };
+        let root = match folder.canonicalize() {
+            Ok(root) => root,
+            Err(e) => {
+                let words = if e.kind() == std::io::ErrorKind::NotFound {
+                    crate::project_upgrade::missing_project(folder)
+                } else {
+                    format!("Cannot open the project folder {}: {e}", folder.display())
+                };
+                return refused(self, words);
+            }
         };
         let relative = self
             .scene_path
@@ -119,6 +125,12 @@ impl StudioState {
                 );
                 return refused(self, words);
             }
+        };
+        // An open Studio window may predate an upgrade by another host. Check
+        // after taking the writer lock and before lending any retained documents.
+        let _generation = match self.active_project_read() {
+            Ok(read) => read,
+            Err(error) => return refused(self, error.to_string()),
         };
         let grant = Permissions {
             write: true,
