@@ -497,11 +497,18 @@ impl ReadGuard {
 /// recovery operations ([`inspect`], [`history`], [`read_record`] and [`restore`])
 /// are available. Do not call [`apply`] or [`restore`] inside the closure.
 pub fn with_project_read<T>(root: &Path, read: impl FnOnce() -> T) -> Result<T, UpgradeError> {
-    if matches!(fs::symlink_metadata(root), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-        return Ok(read());
-    }
-    let _reader = project_read(root)?;
+    let _reader = project_read_if_present(root)?;
     Ok(read())
+}
+
+/// A new destination or a dangling directory link has no project to pin.
+/// Resolve the root as the file reader does. An inaccessible existing
+/// project must still fail closed.
+pub fn project_read_if_present(root: &Path) -> Result<Option<ProjectRead>, UpgradeError> {
+    if matches!(fs::metadata(root), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    project_read(root).map(Some)
 }
 
 /// Keeps a project generation readable until the guard is dropped.

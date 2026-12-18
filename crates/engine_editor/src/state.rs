@@ -4709,7 +4709,21 @@ impl StudioState {
         }
 
         #[cfg(not(target_family = "wasm"))]
-        let _generation = self.active_project_read()?;
+        let _generation = {
+            // A loose map can still Play entirely from its held documents
+            // after its temporary folder disappears. Keep the stricter
+            // generation check for saves and all open project folders.
+            let offline = self.files.project_root.is_none()
+                && self.loaded_generation.as_ref().is_some_and(|(root, _)| {
+                    std::fs::symlink_metadata(root)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                });
+            if offline {
+                None
+            } else {
+                self.active_project_read()?
+            }
+        };
         let projection = self.doc.game_projection()?;
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {

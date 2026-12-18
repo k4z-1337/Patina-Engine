@@ -45,12 +45,8 @@ impl StudioState {
         } else {
             root
         };
-        if std::fs::symlink_metadata(root).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Ok(None);
-        }
-        match fs::project_read(root) {
-            Ok(read) => Ok(Some(read)),
+        match fs::project_read_if_present(root) {
+            Ok(read) => Ok(read),
             Err(e) => {
                 if e.code == "upgrade.interrupted" {
                     self.upgrade_recovery_root = Some(root.to_owned());

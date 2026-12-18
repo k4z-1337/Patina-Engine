@@ -10762,6 +10762,8 @@ The storage verification tool checked 24 launches across Preview 2 and the local
 
 426. **Reviewed upgrades and recovery.** The upgrade core at `d953c7c4` adds owner codecs, binary companions, staged publication and a version 2 journal with a version 1 migration. Studio and `project_upgrade` review the same inputs, output hashes, actions and byte totals. Project reads, playtest identity and export refuse an interrupted generation. Restore the named record, then reopen the project. See [project upgrades](project-upgrades.md#how-an-upgrade-runs).
 
+The first workspace run caught two Studio regressions. A missing directory link now follows the normal failed-open path and leaves the previous session intact. A repaired loose map can still Play from held documents if its temporary folder disappears. Saves and project reads retain their generation checks. Both regressions and seven related Studio tests passed on rerun. The full workspace then passed 2,974 tests.
+
 The focused checks passed 39 native upgrade tests and seven under Wasmtime. The portable tests compare the exact review ID and migrated journal bytes. Native fault tests stop or fail each publication in both directions, detect competing saves, preserve later edits, reject damaged backups and verify the original bytes, absences and review ID after restore. Studio, stdio MCP, Preview 1 and Preview 2 fixtures and export checks passed. The reviewed map, prefab and material produced identical bytes in both hosts. No project writer switched and no published archive changed.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
