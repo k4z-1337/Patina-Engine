@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {openGame,count} from '../browser_verify/game.mjs';
 const [bundle,backend]=process.argv.slice(2);
-const {browser,page,canvas,errors,read,adapter}=await openGame('terrain_painter',[448,266],bundle,backend);
+const {browser,page,canvas,errors,logs,read,adapter}=await openGame('terrain_painter',[448,266],bundle,backend);
 try {
     const gold=[249,184,85],coat=[64,139,145],stone=[137,144,124];
     const top=31;
@@ -23,25 +23,34 @@ try {
         await page.mouse.up();
         await pointer(16,14);
     }
+    // Sample both brushed cells in one presentation. The courier takes row 5,
+    // but the mason walks through row 6.
+    const wall=[centreX-6,centreY-5,12,16+12];
+    const cellBytes=12*12*4;
+    const contacts=()=>logs.filter(line=>line.includes('yard mason contacted painted terrain')).length;
+    async function walkTo(face,label) {
+        const before=contacts();
+        await page.keyboard.down('ArrowRight');
+        try {
+            // The mason stops three pixels before the wall. Its coat spans
+            // 5, 7, 5 pixels on successive rows. The contact log can arrive
+            // before that frame, so require the full coat at rest until keyup.
+            await read([face-6,top+6*16+5,7,3],p=>contacts()>before && count(p,coat)===17,label);
+        } finally {await page.keyboard.up('ArrowRight');}
+    }
     await drag();
-    await read([centreX-6,centreY-5,12,12],p=>count(p,stone)>15 && count(p,gold)===0,'wall');
+    await read(wall,p=>count(p.slice(0,cellBytes),stone)>15 &&
+        count(p.slice(-cellBytes),stone)>15 && count(p,gold)===0,'wall');
     // The rerouted courier can cross at the lower lane or through the grass above the wall.
     await read([centreX-2,top+15,5,160],p=>{
         const row=y=>count(p.slice(y*5*4,(y+1)*5*4),gold);
         return [1,9,10].some(cell=>row(cell*16+8-15)>0);
     },'detour');
-    await page.keyboard.down('ArrowRight');
-    try {
-        // Half-width 3. The mason stops with its centre x=253 against the wall's x=256 face.
-        await read([249,top+6*16+2,9,7],p=>count(p,coat)>4,'contact');
-    } finally {await page.keyboard.up('ArrowRight');}
+    await walkTo(16*16,'contact');
     await page.keyboard.press('3',{delay:100});
     await drag();
-    await read([centreX-6,centreY-5,12,12],p=>count(p,stone)===0,'erased');
-    await page.keyboard.down('ArrowRight');
-    try {
-        await read([centreX+14,top+6*16+1,64,9],p=>count(p,coat)>5,'through');
-    } finally {await page.keyboard.up('ArrowRight');}
+    await read(wall,p=>count(p,stone)===0,'erased');
+    await walkTo(27*16,'through'); // The next wall is the yard's eastern boundary.
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({backend,adapter:device,route:'detoured',wall:'painted, contacted, erased, crossed'}));
 } finally {await browser.close();}
