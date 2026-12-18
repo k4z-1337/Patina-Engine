@@ -14,7 +14,7 @@ The local host has temporary default read hooks for integration. Wait for the in
 
 In Edit, `viewport.studio` accepts `files_focus` with `search`, `tree` or `none` for map tools. It reports the last requested target. The Files shortcuts reveal the appropriate panel and dismiss a competing Stats panel in a single view change. Undo restores the previous layout. Previews and refused changes leave focus alone. Switching maps cancels any pending focus request.
 
-The camera guide covers 320×180 game pixels. The title keeps the unsaved marker visible when the name is truncated. The MCP button reports its expanded state separately from sharing activity.
+The camera guide covers 320×180 game pixels. The native and custom title bars share the same project and scene caption and account for unsaved drafts on other tabs. The marker stays visible when the name is truncated. The viewport read includes this desktop title and reports the palette on the Start screen when drawn. The MCP button reports its expanded state separately from sharing activity.
 
 A viewport commit returns the current controls. Measurements and the list of drawn panels keep their frame ID until the next present. With both debug binaries built, run `python3 -B tools/share_verify/workspace.py target/debug` on Linux with Xvfb and lavapipe. It launches a private display, checks viewer and writer permissions, compares exported diagnostics with the reported frame, pastes the read-only setup JSON and undoes changes across clients. A third client has write and execute access. The proof checks the Play border and drawer pixels, F9 from the keyboard, the live tick count during pause and resume, a writer lease, Stop and its inverse, and the actor audit. It uses a temporary copy of Meadowbrook.
 

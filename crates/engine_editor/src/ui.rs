@@ -3701,6 +3701,7 @@ fn draw_command_palette(
     if !studio.command_palette_open {
         return;
     }
+    ui_state.visible_panels.push("command_palette");
 
     let submit = ctx.input(|i| i.key_pressed(Key::Enter));
     let mut chosen_action: Option<CommandAction> = None;

@@ -279,9 +279,6 @@ pub(super) fn draw(
             s.open_project_file(&s.current_map_path());
         }
     }
-    if s.command_palette_open {
-        state.visible_panels.push("command_palette");
-    }
     status
 }
 

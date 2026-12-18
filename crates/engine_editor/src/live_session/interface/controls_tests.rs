@@ -807,3 +807,70 @@ fn hosted_comment_pause_requires_execution_lease_and_preserves_the_focus_inverse
         player.close(studio);
     });
 }
+
+#[test]
+fn hosted_title_and_palette_follow_the_start_screen_and_last_presented_panels() {
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+        super::publish(studio, FIRST);
+        let mut view = viewer.read(studio);
+        let palette_count = |reply: &Value| {
+            reply["display"]["studio"]["workspace"]["panels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|panel| **panel == "command_palette")
+                .count()
+        };
+        assert_eq!(palette_count(&view), 0);
+        for (id, op, visible) in [
+            (FIRST + 1, controls(json!({"command_palette":true})), true),
+            (FIRST + 2, json!({"op":"viewport.undo"}), false),
+        ] {
+            let reply = writer.viewport(studio, request(&view, op, false), true);
+            assert_eq!(reply["studio_controls"]["command_palette"], visible);
+            assert_eq!(palette_count(&reply), usize::from(!visible));
+            super::publish(studio, id);
+            view = viewer.read(studio);
+            assert_eq!(palette_count(&view), usize::from(visible));
+            let live = &view["display"]["studio"];
+            assert_eq!(live["workspace"]["surface"], "start");
+            assert_eq!(live["window"]["title"], "Patina Studio — Projects");
+        }
+        studio.cancel_modal();
+        let active = writer.viewport(
+            studio,
+            request(&view, controls(json!({"command_palette":true})), false),
+            true,
+        );
+        assert_eq!(palette_count(&active), 0);
+        super::publish(studio, FIRST + 3);
+        assert_eq!(palette_count(&viewer.read(studio)), 1);
+        writer.close(studio);
+        viewer.close(studio);
+    });
+}
+
+#[test]
+fn hosted_title_tracks_unsaved_scripts_even_when_the_map_is_clean() {
+    hosted(false, |studio, sessions| {
+        const GUIDE: &str = "behaviors/guide.pscript";
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+        studio.files.project_name = "  First play  ".to_owned();
+        let caption = format!("Patina Studio — First play  /  {}", studio.doc.name.trim());
+        studio.open_project_file(GUIDE);
+        let source = studio.scripts.drafts.documents[GUIDE].source.clone();
+        studio.update_active_script_source(format!("{source}\n# local draft sentinel\n"));
+        studio.open_project_file(MAIN);
+        assert!(!studio.active_map_dirty() && studio.has_any_unsaved_changes());
+        super::publish(studio, FIRST);
+        let read = viewer.read(studio);
+        let ui = &read["display"]["studio"];
+        assert_eq!(ui["project"]["dirty"], true);
+        assert_eq!(ui["window"]["title"], format!("{caption} •"));
+        assert_eq!(ui["window"]["title"], studio.window_title());
+        assert!(!read.to_string().contains("local draft sentinel"));
+        viewer.close(studio);
+    });
+}

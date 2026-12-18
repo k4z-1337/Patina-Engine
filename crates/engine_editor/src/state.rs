@@ -1735,11 +1735,28 @@ impl StudioState {
         })
     }
 
-    /// Window title reflecting Patina Studio branding, scene name, dirty marker, and Play state.
+    /// The custom title bar, the desktop window and shared viewport describe
+    /// the same project and scene, including unsaved edits on other tabs.
+    pub(crate) fn title_caption(&self) -> (String, bool) {
+        if matches!(self.modal, Some(StudioModal::StartScreen)) {
+            return ("Projects".into(), false);
+        }
+        let project = self.files.project_name.trim();
+        let scene = self.doc.name.trim();
+        let name = if scene == project || project.is_empty() {
+            scene.to_owned()
+        } else {
+            format!("{project}  /  {scene}")
+        };
+        (name, self.has_any_unsaved_changes())
+    }
+
+    /// Native title with the Studio brand and Play state.
     pub fn window_title(&self) -> String {
-        let dirty = if self.active_map_dirty() { " •" } else { "" };
+        let (caption, dirty) = self.title_caption();
+        let marker = if dirty { " •" } else { "" };
         let mode = if self.pie.is_some() { " [PLAYING]" } else { "" };
-        format!("Patina Studio — {}{}{}", self.doc.name, dirty, mode)
+        format!("Patina Studio — {caption}{marker}{mode}")
     }
 
     /// Opens a modal dialog (can be cancelled safely via `cancel_modal`).

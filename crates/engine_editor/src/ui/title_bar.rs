@@ -69,7 +69,7 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
                 Pos2::new(menu_bounds.right(), bounds.top() + BORDER),
                 Pos2::new(controls_x, bounds.bottom()),
             );
-            let (title, dirty) = scene_title(studio);
+            let (title, dirty) = studio.title_caption();
             let label = if dirty {
                 format!("{title} · Unsaved changes")
             } else {
@@ -160,20 +160,6 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
     if !maximized {
         resize(root);
     }
-}
-
-fn scene_title(studio: &StudioState) -> (String, bool) {
-    if matches!(studio.modal, Some(StudioModal::StartScreen)) {
-        return ("Projects".into(), false);
-    }
-    let project = studio.files.project_name.trim();
-    let scene = studio.doc.name.trim();
-    let name = if scene == project || project.is_empty() {
-        scene.to_owned()
-    } else {
-        format!("{project}  /  {scene}")
-    };
-    (name, studio.has_any_unsaved_changes())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

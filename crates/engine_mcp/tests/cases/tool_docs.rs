@@ -29,6 +29,7 @@ const MOVED: &[(&str, &str)] = &[
     ("transaction_apply", "idempotency key"),
     ("viewport", "spline_gizmos"),
     ("viewport", "files_focus"),
+    ("viewport", "window.title"),
     ("viewport", "comment_paused"),
 ];
 
