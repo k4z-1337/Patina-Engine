@@ -580,7 +580,7 @@ pub fn named_values(schema: &Value) -> Vec<&str> {
 /// Start from the single-page compatibility schemas. Extend only the current
 /// catalogue so existing clients can still request their original signatures.
 pub fn tools() -> Vec<Tool> {
-    let mut tools = legacy_tools();
+    let mut tools = catalogue(transaction_input(false));
     for t in &mut tools {
         match t.name {
             "game_frame" => {
@@ -633,24 +633,33 @@ pub fn tools() -> Vec<Tool> {
     tools
 }
 
-pub(crate) fn legacy_tools() -> Vec<Tool> {
-    // With no declared keys, additionalProperties:false already permits only {}.
-    let none = json!({"type":"object","additionalProperties":false});
-    let revision = object(
-        json!({"expected_revision":decimal()}),
-        &["expected_revision"],
+/// Keep the legacy single-page list within its wire budget without removing
+/// constraints or commands. References are local to this tool's input schema.
+/// Full discovery and search keep their original inline field descriptions.
+fn transaction_input(compact: bool) -> Value {
+    let mut definitions = json!({});
+    let mut define = |name: &str, schema: Value| {
+        if compact {
+            definitions[name] = schema;
+            json!({"$ref":format!("#/$defs/{name}")})
+        } else {
+            schema
+        }
+    };
+    let id = define("id", decimal());
+    let ids = define(
+        "ids",
+        json!({"type":"array","minItems":1,"uniqueItems":true,"items":id}),
     );
-    let step = object(
-        json!({"expected_revision":decimal(),"entry":decimal(),"cascade":{"type":"boolean"}}),
-        &["expected_revision"],
-    );
+    let cell = define("cell", pair());
+    let position = define("xy", array(json!({"type":"number"}), 2));
     // A paint and a fill take the same fields: one branch, either op.
     let tile = object_fields(
-        json!({"op":{"enum":["tile.paint","tile.fill"]},"layer":string(),"cell":pair(),"tile":integer()}),
+        json!({"op":{"enum":["tile.paint","tile.fill"]},"layer":string(),"cell":cell,"tile":integer()}),
         &["op", "layer", "cell", "tile"],
     );
     let set = object_fields(
-        json!({"op":{"const":"component.set"},"entity":decimal(),"component":string(),"field":string(),"value":{}}),
+        json!({"op":{"const":"component.set"},"entity":id,"component":string(),"field":string(),"value":{}}),
         &["op", "entity", "component", "field", "value"],
     );
     let property = object_fields(
@@ -662,20 +671,19 @@ pub(crate) fn legacy_tools() -> Vec<Tool> {
         &["op", "field"],
     );
     let terrain = object_fields(
-        json!({"op":{"const":"terrain.paint"},"layer":string(),"cell":pair(),"terrain":{"type":"integer","minimum":0,"maximum":65535}}),
+        json!({"op":{"const":"terrain.paint"},"layer":string(),"cell":cell,"terrain":{"type":"integer","minimum":0,"maximum":65535}}),
         &["op", "layer", "cell", "terrain"],
     );
-    let position = array(json!({"type":"number"}), 2);
     let spawn = object_fields(
         json!({"op":{"const":"entity.spawn"},"position":position,"name":string(),"prefab":string(),"components":{"type":"object"}}),
         &["op", "position"],
     );
     let delete = object_fields(
-        json!({"op":{"const":"entity.delete"},"entity":decimal()}),
+        json!({"op":{"const":"entity.delete"},"entity":id}),
         &["op", "entity"],
     );
     let remove_component = object_fields(
-        json!({"op":{"const":"component.remove"},"entity":decimal(),"component":string()}),
+        json!({"op":{"const":"component.remove"},"entity":id,"component":string()}),
         &["op", "entity", "component"],
     );
     let sprite = object_fields(
@@ -688,11 +696,11 @@ pub(crate) fn legacy_tools() -> Vec<Tool> {
     );
     let use_slash = object_fields(json!({"op":{"const":"asset_paths.use_slash"}}), &["op"]);
     let group_move = object_fields(
-        json!({"op":{"const":"entities.move"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()},"delta":position}),
+        json!({"op":{"const":"entities.move"},"entities":ids,"delta":position}),
         &["op", "entities", "delta"],
     );
     let group_delete = object_fields(
-        json!({"op":{"const":"entities.delete"},"entities":{"type":"array","minItems":1,"uniqueItems":true,"items":decimal()}}),
+        json!({"op":{"const":"entities.delete"},"entities":ids}),
         &["op", "entities"],
     );
     let tileset = object_fields(
@@ -700,6 +708,31 @@ pub(crate) fn legacy_tools() -> Vec<Tool> {
         &["op", "layer", "path"],
     );
     let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"type":"object","oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,group_move,group_delete]}});
+    let mut input = object(
+        json!({"expected_revision":id,"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
+        &["expected_revision", "label", "edits", "dry_run"],
+    );
+    if compact {
+        input["$defs"] = definitions;
+    }
+    input
+}
+
+pub(crate) fn legacy_tools() -> Vec<Tool> {
+    catalogue(transaction_input(true))
+}
+
+fn catalogue(transaction: Value) -> Vec<Tool> {
+    // With no declared keys, additionalProperties:false already permits only {}.
+    let none = json!({"type":"object","additionalProperties":false});
+    let revision = object(
+        json!({"expected_revision":decimal()}),
+        &["expected_revision"],
+    );
+    let step = object(
+        json!({"expected_revision":decimal(),"entry":decimal(),"cascade":{"type":"boolean"}}),
+        &["expected_revision"],
+    );
     let mut tools = vec![
         Tool {
             name: "crash_inspect",
@@ -870,10 +903,7 @@ pub(crate) fn legacy_tools() -> Vec<Tool> {
             name: "transaction_apply",
             description: "Preview or edit map.",
             access: Access::PreviewOrWrite,
-            input: object(
-                json!({"expected_revision":decimal(),"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
-                &["expected_revision", "label", "edits", "dry_run"],
-            ),
+            input: transaction,
         },
         Tool {
             name: "playtest_bot_run",
@@ -961,6 +991,56 @@ pub(crate) fn legacy_tools() -> Vec<Tool> {
 
 #[cfg(test)]
 mod tier_tests {
+    #[test]
+    fn single_page_transaction_schema_expands_to_every_inline_constraint() {
+        use serde_json::Value;
+
+        // Resolve from the advertised inputSchema, never from a sibling tool
+        // or the surrounding JSON-RPC response. Check nested refs as well.
+        fn expand(root: &Value, value: &mut Value, depth: u8) {
+            assert!(depth < 16, "recursive schema reference");
+            if let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+                assert_eq!(value.as_object().unwrap().len(), 1);
+                let path = reference.strip_prefix('#').unwrap();
+                assert!(path.starts_with("/$defs/"));
+                *value = root.pointer(path).expect("unresolved local type").clone();
+                expand(root, value, depth + 1);
+            } else if let Some(fields) = value.as_object_mut() {
+                for field in fields.values_mut() {
+                    expand(root, field, depth + 1);
+                }
+            } else if let Some(items) = value.as_array_mut() {
+                for item in items {
+                    expand(root, item, depth + 1);
+                }
+            }
+        }
+
+        let compact = super::legacy_tools()
+            .into_iter()
+            .find(|tool| tool.name == "transaction_apply")
+            .unwrap()
+            .input;
+        let mut inline = super::tools()
+            .into_iter()
+            .find(|tool| tool.name == "transaction_apply")
+            .unwrap()
+            .input;
+        // Only the current catalogue offers the optional review argument.
+        inline["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("review")
+            .unwrap();
+        assert_eq!(compact["$defs"].as_object().unwrap().len(), 4);
+        let mut expanded = compact.clone();
+        expanded.as_object_mut().unwrap().remove("$defs");
+        expand(&compact, &mut expanded, 0);
+        assert_eq!(expanded, inline);
+        assert_eq!(super::named_values(&compact), super::named_values(&inline));
+        assert!(compact.to_string().len() < inline.to_string().len());
+    }
+
     #[test]
     fn each_tool_has_one_searchable_description() {
         let mut tools = super::tools();
