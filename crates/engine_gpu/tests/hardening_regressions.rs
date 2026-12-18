@@ -7,6 +7,11 @@ mod common;
 use common::expected_backend;
 use engine_gpu::{MipFilterMode, generate_rgba8_mip_chain};
 
+// Serialize headless device lifetimes across tests on software GPU runners.
+// A single test may need several devices or recreate one while it runs.
+#[cfg(not(target_family = "wasm"))]
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Whether a live `engine_gpu` check must fail closed instead of skipping.
 ///
 /// A GPU is required when `PATINA_EXPECT_GPU_BACKEND` is present at all (CI's `gpu-tests`
@@ -779,6 +784,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn texture_table_insert_replace_and_destroy_rollback_cleanly_on_error() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "texture_table_insert_replace_and_destroy_rollback_cleanly_on_error",
             &NegotiationPolicy::default(),
@@ -845,6 +851,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn create_buffer_init_and_dynamic_buffer_ring_rollback_on_write_failure() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "create_buffer_init_and_dynamic_buffer_ring_rollback_on_write_failure",
             &NegotiationPolicy::default(),
@@ -872,6 +879,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn recreate_device_survives_non_multiple_of_4_retained_buffer_and_destroyed_shader() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "recreate_device_survives_non_multiple_of_4_retained_buffer_and_destroyed_shader",
             &NegotiationPolicy::default(),
@@ -973,6 +981,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures",
             &NegotiationPolicy::default(),
@@ -1134,6 +1143,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn render_pass_rejects_non_finite_or_out_of_range_clears_and_non_attachment_depth() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "render_pass_rejects_non_finite_or_out_of_range_clears_and_non_attachment_depth",
             &NegotiationPolicy::default(),
@@ -1230,6 +1240,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn buffer_transfers_and_map_read_reject_unaligned_and_self_copies_without_panicking() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "buffer_transfers_and_map_read_reject_unaligned_and_self_copies_without_panicking",
             &NegotiationPolicy::default(),
@@ -1312,6 +1323,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors",
             &NegotiationPolicy::default(),
@@ -1495,6 +1507,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn repro_s25_bug1_write_texture_region_retains_subrect_across_device_loss_recovery() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "repro_s25_bug1_write_texture_region_retains_subrect_across_device_loss_recovery",
             &NegotiationPolicy::default(),
@@ -1552,6 +1565,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     fn repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking() {
         use engine_gpu::{CompareOp, FilterMode, SamplerDesc};
 
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking",
             &NegotiationPolicy::default(),
@@ -1790,6 +1804,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds",
             &NegotiationPolicy::default(),
@@ -2018,6 +2033,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn repro_s32_bug1_render_pass_normalizes_zero_sample_count_textures_to_1x() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "repro_s32_bug1_render_pass_normalizes_zero_sample_count_textures_to_1x",
             &NegotiationPolicy::default(),
@@ -2073,6 +2089,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     fn repro_s33_bug1_force_tier0_compat_disables_hdr_render_targets_and_clamps_policy_limits() {
         use engine_gpu::{GpuError, GpuTier};
 
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "repro_s33_bug1_force_tier0_compat_disables_hdr_render_targets_and_clamps_policy_limits",
             &NegotiationPolicy {
@@ -2131,6 +2148,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
     )]
     fn repro_s33_bug2_texture_table_remove_with_zero_retirement_frames_reclaims_slot_immediately() {
+        let _device = super::DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = super::gpu_or_skip(
             "repro_s33_bug2_texture_table_remove_with_zero_retirement_frames_reclaims_slot_immediately",
             &NegotiationPolicy::default(),
@@ -2539,6 +2557,7 @@ fn repro_s35_bug1_render_pass_and_pipeline_reject_depth_color_swaps_duplicate_mr
         ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip("repro_s35_bug1", &NegotiationPolicy::default()) else {
         return;
     };
@@ -2979,6 +2998,7 @@ fn repro_s36_bug2_live_duplicate_bgl_binding_and_attachmentless_pipelines_return
         NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages, TextureFormat,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip("repro_s36_bug2_live", &NegotiationPolicy::default()) else {
         return;
     };
@@ -3146,6 +3166,7 @@ fn repro_s37_bug2_gpu_device_rejects_vertex_rw_storage_nontexture_arrays_nonstor
             VertexStepMode,
         };
 
+        let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = gpu_or_skip("repro_s37_bug2", &NegotiationPolicy::default()) else {
             return;
         };
@@ -3409,6 +3430,7 @@ fn repro_s38_bug2_write_buffer_zero_byte_noop_and_render_pass_viewport_and_slice
         RenderPassDesc, TextureDesc, TextureFormat, TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip("repro_s38_bug2", &NegotiationPolicy::default()) else {
         return;
     };
@@ -3499,6 +3521,7 @@ fn repro_s39_bug1_texture_table_retires_superseded_bind_groups_and_survives_dest
         TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     for policy in [
         NegotiationPolicy {
             force_tier0_compat: true,
@@ -3754,6 +3777,7 @@ fn repro_s40_bug1_unaligned_vertex_attr_bgl_stage_limits_and_9_mrt_return_gpu_er
         VertexBufferLayout, VertexFormat, VertexStepMode,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip("repro_s40_bug1", &NegotiationPolicy::default()) else {
         return;
     };
@@ -3859,6 +3883,7 @@ fn repro_s40_bug2_ring_does_not_starve_recovery_budget_and_policy_caps_below_def
     };
 
     // 1. Explicit sub-default NegotiationPolicy caps must be honored on modern adapters too.
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(capped_gpu) = gpu_or_skip(
         "repro_s40 capped policy",
         &NegotiationPolicy {
@@ -4022,6 +4047,7 @@ fn repro_s42_bug1_texture_table_rebuilds_orphaned_bind_groups_after_recovery_and
         TextureFormat, TextureSlotHandle, TextureTable, TextureTableDesc, TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     for policy in [
         NegotiationPolicy {
             force_tier0_compat: true,
@@ -4322,6 +4348,7 @@ fn repro_s43_bug1_pipeline_entry_stage_ubo_sampler_and_mrt_bytes_per_sample_vali
             ShaderStages, TextureFormat,
         };
 
+        let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = gpu_or_skip(
             "repro_s43_bug1_pipeline_entry_stage_ubo_sampler_and_mrt_bytes_per_sample_validation",
             &NegotiationPolicy::default(),
@@ -4632,6 +4659,7 @@ fn repro_s44_bug1_msaa_non_attachment_usage_multi_bgl_limit_sum_and_non_tri_dept
             RenderPipelineDesc, ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage,
         };
 
+        let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
         let Some(mut gpu) = gpu_or_skip(
             "repro_s44_bug1",
             &NegotiationPolicy {
@@ -4874,6 +4902,7 @@ fn repro_s45_bug1_texture_table_mid_flush_leak_atomic_remove_and_capture_ring_re
         TextureFormat, TextureTable, TextureTableDesc, TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip("repro_s45_bug1", &NegotiationPolicy::default()) else {
         return;
     };
@@ -5094,6 +5123,7 @@ fn repro_s46_bug1_tier0_attachment_and_stride_limits_storage_size_align_and_relo
         force_tier0_compat: true,
         ..NegotiationPolicy::default()
     };
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu_t0) = gpu_or_skip("repro_s46_bug1 tier0", &policy_t0) else {
         return;
     };
@@ -5377,6 +5407,7 @@ fn repro_s47_bug1_compute_workgroup_and_binding_limits_capture_ring_open_encoder
         TextureFormat, TextureTable, TextureTableDesc, TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip(
         "repro_s47_bug1",
         &NegotiationPolicy {
@@ -5707,6 +5738,7 @@ fn repro_hardening1_render_pass_pipeline_attachment_mismatch_returns_error_witho
         RenderPassDesc, RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip(
         "repro_hardening1_render_pass_pipeline_attachment_mismatch_returns_error_without_panic",
         &NegotiationPolicy::default(),
@@ -6032,6 +6064,7 @@ fn repro_hardening3_pass_encoders_reject_multimip_attachments_and_invalid_draw_d
         VertexFormat, VertexStepMode,
     };
 
+    let _device = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut gpu) = gpu_or_skip(
         "repro_hardening3_pass_encoders_reject_multimip_attachments_and_invalid_draw_dispatch_state_without_panic",
         &NegotiationPolicy::default(),
