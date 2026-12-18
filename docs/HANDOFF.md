@@ -10871,10 +10871,10 @@ Still open:
 - A missed build is rebuilt with a longer wait, up to four builds, and then the test fails. Every pass still exercises the single-pump case. No product budget changed.
 - On Homebase it passed 30/30 runs in a row, 160/160 with all 16 CPUs busy, and the `studio_hosts` module 3/3. Hosted Windows is not yet proven.
 
-430. **3D-1 C1 slices are on review branches, not main.** Under Peter's #4626, #4637 and #4665 rulings, each slice has its own branch for review:
-- `claude-c1-rotation`: C1.1, `engine_scene::rotation`, the YXZ Euler conversions (contract #7, 3-16.5).
-- `claude-c1-fieldkinds`, stacked on rotation: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception.
-- `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary.
+430. **3D-1 C1 slices land one at a time.** Each slice was reviewed on its own branch under Peter's #4626, #4637 and #4665 rulings. They are landing in order under #4719:
+- `claude-c1-rotation`: C1.1, `engine_scene::rotation`, the YXZ Euler conversions (contract #7, 3-16.5). **Landed in main at `8a52a2ae`.**
+- `claude-c1-build-digest`: C1.5 part A, the pure build digest and field-kind vocabulary. Still on its review branch.
+- `claude-c1-fieldkinds`, stacked on rotation: C1.2 and C1.3, the BoundedVec2, Vec3 and Quat field kinds and typed `FieldInvalid` refusals, including the #14 f32-overflow exception. Still on its review branch.
 
 S2, C2.2–C2.7, C3.2, C4.1 and C4.2 stay parked until Peter signals.
 
@@ -10882,6 +10882,7 @@ Open, with the C4 CI slice:
 - The rotation goldens and the registry tests pass under Wasmtime locally only. CI's wasip1 job runs `engine_scene --lib command_bus` alone, so CI does not cover them.
 - The C4 CI slice must add separate `--test rotation` and `--lib registry` invocations. A single positional filter would also filter the rotation binary.
 - It must also show from the CI log that the named tests ran, with counts, and land as its own gated commit (hub #4665).
+- Its basis is the `claude-c1-fieldkinds` tip, because the registry tests exist only there. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests. It stays parked until fieldkinds is in main and Peter directs it (#4711, #4713).
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
