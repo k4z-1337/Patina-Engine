@@ -2,6 +2,146 @@
 
 use engine_gpu::{MipFilterMode, generate_rgba8_mip_chain};
 
+/// Whether a live `engine_gpu` check must fail closed instead of skipping.
+///
+/// A GPU is required when `PATINA_EXPECT_GPU_BACKEND` is present at all (CI's `gpu-tests`
+/// legs set it; a blank or non-UTF-8 value still counts), when `ENGINE_GPU_TESTS` is `1` or
+/// `true` in any case (the same test `build.rs` uses), or when this test binary was built
+/// with `cfg(engine_gpu_tests)`.
+fn gpu_required(
+    expect_backend: Option<&std::ffi::OsStr>,
+    engine_gpu_tests: Option<&std::ffi::OsStr>,
+    built_with_gpu_tests: bool,
+) -> bool {
+    expect_backend.is_some()
+        || built_with_gpu_tests
+        || engine_gpu_tests
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Opens a headless `engine_gpu` device for a live check that also runs without
+/// `cfg(engine_gpu_tests)`.
+///
+/// - When [`gpu_required`] holds, any device error panics with the expected backend named.
+///   A backend mismatch reaches this point as `GpuError::NoAdapter` from
+///   `validate_expected_backend`; the backend is checked again on success, so this helper
+///   does not rely on that internal check alone.
+/// - Otherwise it prints exactly `skipped: no GPU adapter` to stderr, then one indented
+///   detail line with the device error, and returns `None`; the caller returns.
+/// - On success it prints the `[gpu_backend]` evidence line that `engine_render`'s GPU
+///   test helper prints.
+#[cfg(not(target_family = "wasm"))]
+fn gpu_or_skip(
+    site: &str,
+    policy: &engine_gpu::NegotiationPolicy,
+) -> Option<engine_gpu::GpuDevice> {
+    let expect = std::env::var_os("PATINA_EXPECT_GPU_BACKEND");
+    let gpu_tests = std::env::var_os("ENGINE_GPU_TESTS");
+    let built = cfg!(engine_gpu_tests);
+    let required = gpu_required(expect.as_deref(), gpu_tests.as_deref(), built);
+    let wanted = expect.as_deref().map_or_else(
+        || "any backend (PATINA_EXPECT_GPU_BACKEND unset)".to_owned(),
+        |raw| format!("PATINA_EXPECT_GPU_BACKEND={:?}", raw.to_string_lossy()),
+    );
+    let gpu = match engine_gpu::GpuDevice::new_headless_blocking(policy) {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            assert!(
+                !required,
+                "[gpu_required] {site}: expected an engine_gpu headless device for {wanted} \
+                 (ENGINE_GPU_TESTS={gpu_tests:?}, cfg(engine_gpu_tests)={built}), got error: \
+                 {err}. Fix: provide that adapter (Mesa lavapipe for vulkan, llvmpipe EGL for \
+                 gl) with WGPU_BACKEND set to the same backend, or unset both \
+                 PATINA_EXPECT_GPU_BACKEND and ENGINE_GPU_TESTS for a deliberate no-GPU run"
+            );
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  engine_gpu: {err}");
+            return None;
+        }
+    };
+    let caps = gpu.capabilities();
+    let report = gpu.diagnostic_report();
+    println!(
+        "[gpu_backend] backend={} name={} driver={} driver_info={}",
+        caps.backend.as_str(),
+        caps.adapter_name,
+        report.driver,
+        report.driver_info
+    );
+    if let Some(raw) = expect.as_deref()
+        && let Err(err) = engine_gpu::validate_expected_backend(
+            caps.backend,
+            &caps.adapter_name,
+            Some(&raw.to_string_lossy()),
+        )
+    {
+        panic!(
+            "[gpu_required] {site}: adapter does not match {wanted}: {err}. \
+             Fix: set WGPU_BACKEND to the backend PATINA_EXPECT_GPU_BACKEND names"
+        );
+    }
+    Some(gpu)
+}
+
+/// Whether `gpu` reached `Tier1WebGpuCore`, for a Tier1-only sub-check.
+///
+/// Below Tier1 it panics when `PATINA_EXPECT_GPU_BACKEND` or `WGPU_BACKEND` is `vulkan`,
+/// because CI's Vulkan leg must reach Tier1+ (`tests/gpu_proof.rs` asserts the same).
+/// Otherwise it prints a skip line naming the backend and tier (expected on the Tier0 GL
+/// leg) and returns `false`.
+#[cfg(not(target_family = "wasm"))]
+fn tier1_or_skip(site: &str, gpu: &engine_gpu::GpuDevice) -> bool {
+    let caps = gpu.capabilities();
+    if caps.tier >= engine_gpu::GpuTier::Tier1WebGpuCore {
+        return true;
+    }
+    let is_vulkan =
+        |var: &str| std::env::var(var).is_ok_and(|v| v.trim().eq_ignore_ascii_case("vulkan"));
+    let expect_vulkan = is_vulkan("PATINA_EXPECT_GPU_BACKEND") || is_vulkan("WGPU_BACKEND");
+    let backend = caps.backend.as_str();
+    let tier = caps.tier.as_str();
+    let name = &caps.adapter_name;
+    assert!(
+        !expect_vulkan,
+        "[gpu_required] {site}: PATINA_EXPECT_GPU_BACKEND or WGPU_BACKEND is vulkan, so \
+         expected Tier1WebGpuCore or better, got {tier} on {backend} adapter {name:?}. Fix: \
+         check the negotiated limits in the diagnostic report:\n{}",
+        gpu.diagnostic_report()
+    );
+    eprintln!(
+        "skipped Tier1 block: {site} needs Tier1WebGpuCore; {backend} adapter {name:?} \
+         negotiated {tier}"
+    );
+    false
+}
+
+#[test]
+fn gpu_required_demands_a_gpu_when_ci_sets_either_variable() {
+    use std::ffi::OsStr;
+
+    assert!(
+        !gpu_required(None, None, false),
+        "a plain cargo test may skip"
+    );
+    assert!(gpu_required(Some(OsStr::new("vulkan")), None, false));
+    assert!(gpu_required(Some(OsStr::new("gl")), None, false));
+    assert!(
+        gpu_required(Some(OsStr::new("")), None, false),
+        "a blank PATINA_EXPECT_GPU_BACKEND still demands a GPU"
+    );
+    assert!(gpu_required(None, Some(OsStr::new("1")), false));
+    assert!(gpu_required(None, Some(OsStr::new("true")), false));
+    assert!(gpu_required(None, Some(OsStr::new("TRUE")), false));
+    assert!(!gpu_required(None, Some(OsStr::new("0")), false));
+    assert!(!gpu_required(None, Some(OsStr::new("")), false));
+    assert!(!gpu_required(None, Some(OsStr::new("yes")), false));
+    assert!(
+        gpu_required(None, None, true),
+        "cfg(engine_gpu_tests) demands a GPU"
+    );
+}
+
 #[test]
 fn generate_rgba8_mip_chain_rejects_oversized_dimensions_and_overflow_lengths() {
     // 32,768 exceeds the 16,384 2D texture cap and must be rejected cleanly without allocating a
@@ -2463,94 +2603,97 @@ fn repro_s36_bug2_ticks_to_nanos_u64_precision_and_bgl_pipeline_descriptor_valid
         u64::MAX - 100,
         "ticks_to_nanos must not round u64::MAX - 100 up to u64::MAX via f64"
     );
+}
 
-    // 2. Live GPU descriptor checks: duplicate BGL `@binding(N)` and attachmentless render pipelines
-    //    must return structured `Err(GpuError)` rather than panicking inside `wgpu`!
-    #[cfg(not(target_family = "wasm"))]
-    if std::env::var("ENGINE_GPU_TESTS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
-        use engine_gpu::{
-            BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
-            GpuDevice, NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages,
-            TextureFormat,
-        };
+#[test]
+#[cfg(not(target_family = "wasm"))]
+#[cfg_attr(
+    not(engine_gpu_tests),
+    ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
+)]
+fn repro_s36_bug2_live_duplicate_bgl_binding_and_attachmentless_pipelines_return_gpu_error() {
+    // Live GPU descriptor checks: duplicate BGL `@binding(N)` and attachmentless render pipelines
+    // must return structured `Err(GpuError)` rather than panicking inside `wgpu`!
+    use engine_gpu::{
+        BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
+        NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages, TextureFormat,
+    };
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
-        let before = gpu.resource_stats();
+    let Some(mut gpu) = gpu_or_skip("repro_s36_bug2_live", &NegotiationPolicy::default()) else {
+        return;
+    };
+    let before = gpu.resource_stats();
 
-        let dup_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
-            label: "s36_dup_bgl".to_owned(),
-            entries: vec![
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    kind: BindingKind::UniformBuffer,
-                    array_count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::VERTEX,
-                    kind: BindingKind::Sampler,
-                    array_count: None,
-                },
-            ],
-        });
-        assert!(
-            dup_bgl.is_err(),
-            "duplicate @binding(0) in BindGroupLayoutDesc must return Err instead of panicking in wgpu"
-        );
+    let dup_bgl = gpu.create_bind_group_layout(&BindGroupLayoutDesc {
+        label: "s36_dup_bgl".to_owned(),
+        entries: vec![
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                kind: BindingKind::UniformBuffer,
+                array_count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                kind: BindingKind::Sampler,
+                array_count: None,
+            },
+        ],
+    });
+    assert!(
+        dup_bgl.is_err(),
+        "duplicate @binding(0) in BindGroupLayoutDesc must return Err instead of panicking in wgpu"
+    );
 
-        let shader = gpu
-            .create_shader(&ShaderDesc {
-                label: "s36_trivial_wgsl".to_owned(),
-                wgsl: r#"
-                    @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
-                        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-                    }
-                    @fragment fn fs_main() -> @location(0) vec4<f32> {
-                        return vec4<f32>(1.0);
-                    }
-                "#
-                .to_owned(),
-            })
-            .unwrap();
+    let shader = gpu
+        .create_shader(&ShaderDesc {
+            label: "s36_trivial_wgsl".to_owned(),
+            wgsl: r#"
+                @vertex fn vs_main(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> {
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                }
+                @fragment fn fs_main() -> @location(0) vec4<f32> {
+                    return vec4<f32>(1.0);
+                }
+            "#
+            .to_owned(),
+        })
+        .unwrap();
 
-        let empty_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "s36_attachmentless_pipe".to_owned(),
-            shader,
-            vertex_entry: "vs_main".to_owned(),
-            fragment_entry: Some("fs_main".to_owned()),
-            color_targets: Vec::new(),
-            depth: None,
-            ..RenderPipelineDesc::default()
-        });
-        assert!(
-            empty_pipe.is_err(),
-            "attachmentless RenderPipelineDesc (0 color targets and depth=None) must return Err instead of panicking in wgpu"
-        );
+    let empty_pipe = gpu.create_render_pipeline(&RenderPipelineDesc {
+        label: "s36_attachmentless_pipe".to_owned(),
+        shader,
+        vertex_entry: "vs_main".to_owned(),
+        fragment_entry: Some("fs_main".to_owned()),
+        color_targets: Vec::new(),
+        depth: None,
+        ..RenderPipelineDesc::default()
+    });
+    assert!(
+        empty_pipe.is_err(),
+        "attachmentless RenderPipelineDesc (0 color targets and depth=None) must return Err instead of panicking in wgpu"
+    );
 
-        let no_frag_with_color = gpu.create_render_pipeline(&RenderPipelineDesc {
-            label: "s36_no_frag_color_pipe".to_owned(),
-            shader,
-            vertex_entry: "vs_main".to_owned(),
-            fragment_entry: None,
-            color_targets: vec![ColorTargetState {
-                format: TextureFormat::Rgba8Unorm,
-                blend: BlendMode::Opaque,
-            }],
-            depth: None,
-            ..RenderPipelineDesc::default()
-        });
-        assert!(
-            no_frag_with_color.is_err(),
-            "RenderPipelineDesc with fragment_entry=None and non-empty color_targets must return Err"
-        );
+    let no_frag_with_color = gpu.create_render_pipeline(&RenderPipelineDesc {
+        label: "s36_no_frag_color_pipe".to_owned(),
+        shader,
+        vertex_entry: "vs_main".to_owned(),
+        fragment_entry: None,
+        color_targets: vec![ColorTargetState {
+            format: TextureFormat::Rgba8Unorm,
+            blend: BlendMode::Opaque,
+        }],
+        depth: None,
+        ..RenderPipelineDesc::default()
+    });
+    assert!(
+        no_frag_with_color.is_err(),
+        "RenderPipelineDesc with fragment_entry=None and non-empty color_targets must return Err"
+    );
 
-        gpu.destroy_shader(shader).unwrap();
-        assert_eq!(gpu.resource_stats(), before);
-    }
+    gpu.destroy_shader(shader).unwrap();
+    assert_eq!(gpu.resource_stats(), before);
 }
 
 #[test]
@@ -2638,12 +2781,12 @@ fn repro_s37_bug2_gpu_device_rejects_vertex_rw_storage_nontexture_arrays_nonstor
     {
         use engine_gpu::{
             BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
-            GpuDevice, NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages,
-            TextureDesc, TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout,
-            VertexFormat, VertexStepMode,
+            NegotiationPolicy, RenderPipelineDesc, ShaderDesc, ShaderStages, TextureDesc,
+            TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout, VertexFormat,
+            VertexStepMode,
         };
 
-        let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+        let Some(mut gpu) = gpu_or_skip("repro_s37_bug2", &NegotiationPolicy::default()) else {
             return;
         };
         let before = gpu.resource_stats();
@@ -2989,9 +3132,9 @@ fn repro_s38_bug2_write_buffer_zero_byte_noop_and_render_pass_viewport_and_slice
 fn repro_s39_bug1_texture_table_retires_superseded_bind_groups_and_survives_destroyed_texture_flush()
  {
     use engine_gpu::{
-        ClearColor, ColorAttachment, ColorTargetState, GpuDevice, NegotiationPolicy,
-        RenderPassDesc, RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureTable,
-        TextureTableDesc, TextureUsage,
+        ClearColor, ColorAttachment, ColorTargetState, NegotiationPolicy, RenderPassDesc,
+        RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureTable, TextureTableDesc,
+        TextureUsage,
     };
 
     for policy in [
@@ -3001,7 +3144,7 @@ fn repro_s39_bug1_texture_table_retires_superseded_bind_groups_and_survives_dest
         },
         NegotiationPolicy::default(),
     ] {
-        let Ok(mut gpu) = GpuDevice::new_headless_blocking(&policy) else {
+        let Some(mut gpu) = gpu_or_skip("repro_s39_bug1", &policy) else {
             return;
         };
         let baseline = gpu.resource_stats();
@@ -3514,7 +3657,7 @@ fn repro_s42_bug1_texture_table_rebuilds_orphaned_bind_groups_after_recovery_and
         },
         NegotiationPolicy::default(),
     ] {
-        let Ok(mut gpu) = GpuDevice::new_headless_blocking(&policy) else {
+        let Some(mut gpu) = gpu_or_skip("repro_s42_bug1", &policy) else {
             return;
         };
         let baseline = gpu.resource_stats();
@@ -4332,11 +4475,11 @@ struct VOut {
 #[test]
 fn repro_s45_bug1_texture_table_mid_flush_leak_atomic_remove_and_capture_ring_reset() {
     use engine_gpu::{
-        CaptureFrameTag, CaptureRing, GpuDevice, NegotiationPolicy, ResourceTableMode, TextureDesc,
+        CaptureFrameTag, CaptureRing, NegotiationPolicy, ResourceTableMode, TextureDesc,
         TextureFormat, TextureTable, TextureTableDesc, TextureUsage,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()) else {
+    let Some(mut gpu) = gpu_or_skip("repro_s45_bug1", &NegotiationPolicy::default()) else {
         return;
     };
     let baseline_bgs = gpu.resource_stats().bind_groups;
@@ -4547,16 +4690,16 @@ fn repro_s46_bug1_tier0_attachment_and_stride_limits_storage_size_align_and_relo
     use engine_gpu::{
         BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
         BindingResource, BlendMode, BufferDesc, BufferUsage, ColorTargetState, CompareOp, CullMode,
-        DepthBias, DepthState, GpuDevice, GpuError, GpuTier, NegotiationPolicy, PrimitiveTopology,
-        RenderPipelineDesc, ShaderDesc, ShaderStages, TextureFormat, VertexAttribute,
-        VertexBufferLayout, VertexFormat, VertexStepMode,
+        DepthBias, DepthState, GpuError, NegotiationPolicy, PrimitiveTopology, RenderPipelineDesc,
+        ShaderDesc, ShaderStages, TextureFormat, VertexAttribute, VertexBufferLayout, VertexFormat,
+        VertexStepMode,
     };
 
     let policy_t0 = NegotiationPolicy {
         force_tier0_compat: true,
         ..NegotiationPolicy::default()
     };
-    let Ok(mut gpu_t0) = GpuDevice::new_headless_blocking(&policy_t0) else {
+    let Some(mut gpu_t0) = gpu_or_skip("repro_s46_bug1 tier0", &policy_t0) else {
         return;
     };
     let sh = gpu_t0
@@ -4697,8 +4840,10 @@ fn repro_s46_bug1_tier0_attachment_and_stride_limits_storage_size_align_and_relo
         "readback_timings on lost device must fail fast with Err(DeviceLost)"
     );
 
-    if let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        && gpu.capabilities().tier >= GpuTier::Tier1WebGpuCore
+    if let Some(mut gpu) = gpu_or_skip(
+        "repro_s46_bug1 Tier1 storage block",
+        &NegotiationPolicy::default(),
+    ) && tier1_or_skip("repro_s46_bug1 storage binding size and alignment", &gpu)
     {
         let s_bgl = gpu
             .create_bind_group_layout(&BindGroupLayoutDesc {
@@ -4833,14 +4978,17 @@ fn repro_s47_bug1_compute_workgroup_and_binding_limits_capture_ring_open_encoder
 
     use engine_gpu::{
         BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, CaptureFrameTag, CaptureRing,
-        ComputePipelineDesc, GpuDevice, NegotiationPolicy, ShaderDesc, ShaderStages, TextureDesc,
+        ComputePipelineDesc, NegotiationPolicy, ShaderDesc, ShaderStages, TextureDesc,
         TextureFormat, TextureTable, TextureTableDesc, TextureUsage,
     };
 
-    let Ok(mut gpu) = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-        max_retained_recovery_bytes: 0,
-        ..NegotiationPolicy::default()
-    }) else {
+    let Some(mut gpu) = gpu_or_skip(
+        "repro_s47_bug1",
+        &NegotiationPolicy {
+            max_retained_recovery_bytes: 0,
+            ..NegotiationPolicy::default()
+        },
+    ) else {
         return;
     };
 
