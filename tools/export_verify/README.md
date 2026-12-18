@@ -39,6 +39,17 @@ done
 
 The guide check creates, edits, validates and reopens Brook through MCP. The Firefly Crossing walk checks the presented frames before and after each depth crossing, the lamp and fireflies, and the stop at the rocks. At the stop, the walk compares 83 opaque shoe pixels at spawn to the atlas and 103 exposed path pixels to the same ground after Pip has left it. It checks the full 31-pixel width across the last five rows of the sprite and one row below. The tile check samples projected pixels from both a painted layer and a rotated Aseprite map. The two flag scenes exercise imported collision bounds as both player and obstacle, including movement held at startup. The [timing check](../../docs/frame-budgets.md#firefly-crossing) uses separate profiling builds.
 
+## Compare WebGPU walks
+
+Save each passing WebGPU walk with its original PNGs and `crossing-webgpu-report.json`. Use the same Playwright installation as the walk. The last argument must name a new directory.
+
+```sh
+node --test tools/export_verify/crossing.test.mjs
+node tools/export_verify/review.mjs docs/visual-review/reference "$work/proof" "$work/review"
+```
+
+Open `contacts.png` for the seven pairs, `depth.png` for enlarged current frames and `comparison.json` for the original file hashes and counts. The [review guide](../../docs/firefly-review.md) explains the alignment. The script leaves the input directories unchanged.
+
 ## More scenes
 
 - `painted` / `painted.mjs`: the painted meadow tile matches the starter atlas pixel for pixel,

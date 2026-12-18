@@ -1,0 +1,149 @@
+[
+  {
+    "label": "01-spawn",
+    "reference": {
+      "dx": 0,
+      "sha256": "1431d1a5505d3e83f72230501f73ff00ab1f1e72674537bc4bd718bfed064bf9"
+    },
+    "current": {
+      "dx": 0,
+      "sha256": "6db859d0e6c95807f3882a381d8513bc9069e5684fbe1b18f8ebf6b8e7a4a4c5"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 23,
+      "peak": 211
+    },
+    "aligned": {
+      "compared": 57600,
+      "changed": 23,
+      "peak": 211
+    }
+  },
+  {
+    "label": "01-fireflies",
+    "reference": {
+      "dx": 0,
+      "sha256": "5e91d2228d74bb689576e04a9b0edb7aa014822f7f6332a49519f9289173acff"
+    },
+    "current": {
+      "dx": 0,
+      "sha256": "15a9f5a507ca76e2562804934880b41014fc3cc4f3d8be3f564be4912770d037"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 16,
+      "peak": 198
+    },
+    "aligned": {
+      "compared": 57600,
+      "changed": 16,
+      "peak": 198
+    }
+  },
+  {
+    "label": "02-behind-guide",
+    "reference": {
+      "dx": 46,
+      "sha256": "7140a587b07aee111c1172c4bc1ef253f7b2617097b12a903ecc2d2701fae637"
+    },
+    "current": {
+      "dx": 46,
+      "sha256": "4d3e42ba7dc5dd38fc2461313bde952ee6b15ae92c3fb9cc13505873e61827d5"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 18,
+      "peak": 199
+    },
+    "aligned": {
+      "compared": 57600,
+      "changed": 18,
+      "peak": 199
+    }
+  },
+  {
+    "label": "03-in-front-of-villager",
+    "reference": {
+      "dx": 78,
+      "sha256": "5687ba7c4285a2fd53fde12dad1678b06a1f7ad0817abf4846d5bc84eb951fc5"
+    },
+    "current": {
+      "dx": 78,
+      "sha256": "93afbedf67da07bfa2f40ca9356ec241adadb8de62fad07609bfbc40d60d10da"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 15,
+      "peak": 227
+    },
+    "aligned": {
+      "compared": 57600,
+      "changed": 15,
+      "peak": 227
+    }
+  },
+  {
+    "label": "04-approach",
+    "reference": {
+      "dx": 87,
+      "sha256": "df4f97b19ead63777f2f0a728c6ea8dce28bbe670576f895f0635380e2a7ff0e"
+    },
+    "current": {
+      "dx": 88,
+      "sha256": "5cb9b0b630c73481fd49d4890265d111bb1bb3df5ee8001e0483bc67dfab893e"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 21943,
+      "peak": 236
+    },
+    "aligned": {
+      "compared": 57420,
+      "changed": 728,
+      "peak": 249
+    }
+  },
+  {
+    "label": "05-stopped",
+    "reference": {
+      "dx": 104,
+      "sha256": "245236c181fbff8ec7261f519cfb39e639c0c236deb50ba6f918497880ee79d7"
+    },
+    "current": {
+      "dx": 104,
+      "sha256": "22ff5f290fde38d6d8d4517d0852cace8d457b7cc2ce4e9b37b7eee14800cb35"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 16,
+      "peak": 239
+    },
+    "aligned": {
+      "compared": 57600,
+      "changed": 16,
+      "peak": 239
+    }
+  },
+  {
+    "label": "06-held",
+    "reference": {
+      "dx": 104,
+      "sha256": "8797bb62521cb12f8d681bca12e5f9520d5cbedec72642184c0c91d67f92b01c"
+    },
+    "current": {
+      "dx": 104,
+      "sha256": "c73ba35763226892b6d872fd606ad14c7b0ee11950754bc53d723abb17a8ad72"
+    },
+    "direct": {
+      "compared": 57600,
+      "changed": 16,
+      "peak": 255
+    },
+    "aligned": {
+      "compared": 57600,
+      "changed": 16,
+      "peak": 255
+    }
+  }
+]

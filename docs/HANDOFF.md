@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-**Visual review in progress.** The top-down fixes and shoe check in item 420 pass locally. Compare both WebGPU crossings against the earlier frames and collect release-profile timings. Matthew’s visual approval remains open.
+**Visual review ready for Matthew.** See `docs/firefly-review.md` in the source checkout. Items 420 and 421 cover the starter art corrections, both crossings, same-scene comparisons and profiling. A Vulkan CPU peak exceeded the 60 Hz target once. No physical result or visual approval has been recorded. The next step is the physical-device walkthrough.
 
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
@@ -10729,6 +10729,10 @@ One local four-thread workspace run stopped with SIGSEGV in the renderer regress
 420. **Starter feet in Studio and exports.** From `5f345f62`, Studio shares the top-down atlas pivot with the exported player and snaps after subtracting the pivot. It no longer draws an unrequested six-row rectangle under starter art. External shadow sprites and the diamond billboard path are unchanged. A blank 32-pixel map at x = −64 reproduced 647 opaque sprite and 119 clear-ground mismatches. Aligning the pivot alone left 49 bad ground pixels. Both counts reached zero in Edit and Play on each side of the origin after removing the strip.
 
 All 39 viewport tests, the Game frame scale test, the saved diamond walk and the two MCP frame tests passed on both Mesa Vulkan and GL. The three original recipe spawns matched the exported hero at x = 145 in the Linux Vulkan, WebGPU and WebGL2 players. Both Studio backends matched all 1,304 opaque hero pixels and exposed ground. The six games reproduced the previous 155 checkpoint state digests on all 11 routes. Both browser backends reached each first line. The Firefly Crossing walk now checks 83 shoe and 103 ground pixels at spawn against the atlas and the later frame after moving 104 logical pixels. The test also passed against 15 earlier walks. The published build retains the old top-down differences.
+
+421. **Firefly Crossing review.** `docs/firefly-review.md` compares seven fresh WebGPU frames from the `b89e68e1` renderer with seven earlier unapproved frames. The guide and villager overlaps drew in the expected order at all 1,114 and 883 distinguishable pixels. Pip and Bram still read as a single silhouette for part of the second crossing. The camera settled at 104 logical pixels. Both browsers and the Vulkan player checked the shoes, clear path, porch light and particles. Run `node tools/export_verify/review.mjs docs/visual-review/reference docs/visual-review/current target/crossing-comparison` with the browser workflow’s Playwright setup and a fresh output path.
+
+All 15 release-profile runs passed their p95 budgets. A 17.492 ms Vulkan CPU frame exceeded the 16.67 ms goal once. Four alternating comparisons against the saved `7dd5a2c1` player on identical scene and atlas bytes did not reproduce that spike. The cause is unknown. The slowest moving WebGPU submission took 16.416 ms. The WebGL2 adapter supplied no GPU timings. Keep Matthew’s visual judgement and the physical GPU, browser, controller and screen-reader checks open.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

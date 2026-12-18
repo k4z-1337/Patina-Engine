@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {camera, fireflies, probes, sampleCenters} from './crossing.mjs';
+import {difference} from './review.mjs';
 
 test('read the centre of every 3x3 cell and keep the original atlas pixels', () => {
     const data = Uint8ClampedArray.from({length: 6 * 6 * 4}, (_, i) => i);
@@ -92,4 +93,38 @@ test('both banks need new additive glints, not static bright art, alpha tint or 
     assert.deepEqual(fireflies(spawn, idle), {oaks: 2, reeds: 2});
     assert.deepEqual(fireflies(idle, idle), {oaks: 0, reeds: 0});
     assert.throws(() => fireflies(spawn, Buffer.alloc(spawn.length, 255)), /broad changes/);
+});
+
+test('one channel over tolerance counts once and appears on the mask at its original location', () => {
+    const a = still(), b = still();
+    b[offset(24, 12)] += 2;
+    b[offset(25, 12) + 1] -= 3;
+    b[offset(25, 12) + 2] += 4;
+    const {stats, mask} = difference(a, b, 0);
+    assert.deepEqual(stats, {compared: 57600, changed: 1, peak: 4});
+    const i = offset(25, 12);
+    assert.deepEqual([...mask.subarray(i, i + 4)], [255, 194, 84, 255]);
+    assert.deepEqual([...mask.subarray(i - 4, i)], [24, 39, 51, 255]);
+});
+
+test('register the same ground in both directions without wrapping either edge', () => {
+    const a = still(), b = still();
+    a[offset(1, 8)] = 77;
+    b[offset(0, 8)] = 77;
+    a[offset(0, 9)] = 125;
+    b[offset(319, 8)] = 133;
+    assert.equal(difference(a, b, 0).stats.changed, 4);
+    for (const [before, after, dx, outside] of [[a, b, 1, 319], [b, a, -1, 0]]) {
+        const {mask, stats} = difference(before, after, dx);
+        assert.deepEqual(stats, {compared: 319 * 180, changed: 0, peak: 0});
+        const i = offset(outside, 8);
+        assert.deepEqual([...mask.subarray(i, i + 4)], [112, 126, 139, 255]);
+    }
+});
+
+test('refuse truncated inputs, fractional shifts and a missing common view', () => {
+    const frame = still();
+    assert.throws(() => difference(frame, frame.subarray(1), 0));
+    for (const dx of [0.5, NaN, -320, 320])
+        assert.throws(() => difference(frame, frame, dx), /displacement/);
 });
