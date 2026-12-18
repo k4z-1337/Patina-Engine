@@ -911,7 +911,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     stats::Present {
                         time: presented,
                         frame_id,
-                        window_px: screen_desc.size_in_pixels,
+                        window_px: [phys_size.width, phys_size.height],
                         cpu: engine_debug::studio_stats::Cpu {
                             frame_ms: Some((presented - now).as_secs_f64() * 1000.0),
                             ui_ms: Some(ui_ms),

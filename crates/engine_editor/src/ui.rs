@@ -119,8 +119,8 @@ pub struct StudioUiInteraction {
 }
 
 impl StudioUiInteraction {
-    pub(crate) fn network_stats(&self) -> engine_debug::studio_stats::Network {
-        self.net_panel.measured()
+    pub(crate) fn network_stats(&self, origin: u64) -> engine_debug::studio_stats::Network {
+        self.net_panel.measured(origin)
     }
 
     pub(crate) fn project_modal(&self) -> Option<&'static str> {
@@ -142,12 +142,17 @@ impl StudioUiInteraction {
             )]
             Some(n as i32)
         }
-        let [w, h] = self.viewport_pixel_size;
+        // The displayed canvas can stretch a capped offscreen texture.
+        // Round the physical edges separately to match the composited image.
+        let x = offset(rect.left() * scale)?;
+        let y = offset(rect.top() * scale)?;
+        let right = offset(rect.right() * scale)?;
+        let bottom = offset(rect.bottom() * scale)?;
         Some((
-            offset(rect.left() * scale)?,
-            offset(rect.top() * scale)?,
-            w,
-            h,
+            x,
+            y,
+            u32::try_from(i64::from(right) - i64::from(x)).ok()?,
+            u32::try_from(i64::from(bottom) - i64::from(y)).ok()?,
         ))
     }
 
@@ -364,6 +369,7 @@ fn draw_studio_ui_frame(
         .show(&ctx, studio, dt_secs, drop_world);
 
     ui_state.viewport_rect = None;
+    ui_state.net_panel.update(&ctx, studio);
     ui_state.new_project.show(&ctx, studio);
     ui_state.project_upgrade.show(&ctx, studio);
     ui_state.export_panel.show(&ctx, studio);

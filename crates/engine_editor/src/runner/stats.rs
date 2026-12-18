@@ -113,7 +113,7 @@ impl Recorder {
                 layers: u32::try_from(studio.doc.tile_layers.len()).ok(),
                 scenes,
             },
-            network: ui.network_stats(),
+            network: ui.network_stats(origin),
         };
         studio.publish_display(snapshot, ui);
     }

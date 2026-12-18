@@ -70,9 +70,29 @@ pub(super) fn draw_pair(ui: &mut Ui, studio: &mut StudioState) {
     }
 }
 
+struct ConformanceSample {
+    origin: u64,
+    completed_unix_ms: Option<u64>,
+    report: Result<ConformanceReport, String>,
+}
+
+// Stamp the result on the worker. The inspector may not poll again for many frames.
+fn conformance_sample(
+    origin: u64,
+    check: impl FnOnce() -> Result<ConformanceReport, String>,
+    clock: impl FnOnce() -> Option<u64>,
+) -> NetCheckOutcome {
+    let report = check();
+    NetCheckOutcome::Conformance(ConformanceSample {
+        origin,
+        completed_unix_ms: clock(),
+        report,
+    })
+}
+
 /// What a check run on a background thread produced.
 enum NetCheckOutcome {
-    Conformance(Result<ConformanceReport, String>),
+    Conformance(ConformanceSample),
     Replication(Result<ReplicationReport, String>),
     Modes(ModesReport),
     Quic(Result<QuicBenchReport, String>),
@@ -98,8 +118,7 @@ struct RunningCheck {
 pub(crate) struct Panel {
     running: Option<RunningCheck>,
     profile: Option<NetProfile>,
-    last_report: Option<Result<ConformanceReport, String>>,
-    completed_unix_ms: Option<u64>,
+    last_report: Option<ConformanceSample>,
     last_replication: Option<Result<ReplicationReport, String>>,
     last_modes: Option<ModesReport>,
     last_quic: Option<Result<QuicBenchReport, String>>,
@@ -115,14 +134,24 @@ pub(crate) struct Panel {
 }
 
 impl Panel {
-    pub(super) fn measured(&self) -> engine_debug::studio_stats::Network {
+    // Studio gives a new history to each newly loaded map, even at the same path.
+    fn conformance(&self, origin: u64) -> Option<&ConformanceSample> {
+        self.last_report.as_ref().filter(|s| s.origin == origin)
+    }
+
+    pub(super) fn measured(&self, origin: u64) -> engine_debug::studio_stats::Network {
         use engine_debug::studio_stats::{Network, NetworkSource};
-        let (Some(Ok(r)), Some(time)) = (&self.last_report, self.completed_unix_ms) else {
+        let Some(ConformanceSample {
+            report: Ok(r),
+            completed_unix_ms: Some(time),
+            ..
+        }) = self.conformance(origin)
+        else {
             return Network::default();
         };
         Network {
             source: NetworkSource::LocalCheck,
-            sample_unix_ms: Some(time),
+            sample_unix_ms: Some(*time),
             inputs_sent: Some(r.inputs_sent),
             inputs_received: Some(r.inputs_received),
             bytes_per_input_packet: Some(r.bytes_per_input_packet),
@@ -170,10 +199,7 @@ impl Panel {
         };
         self.running = None;
         match outcome {
-            NetCheckOutcome::Conformance(r) => {
-                self.completed_unix_ms = engine_debug::studio_stats::unix_ms();
-                self.last_report = Some(r);
-            }
+            NetCheckOutcome::Conformance(sample) => self.last_report = Some(sample),
             NetCheckOutcome::Replication(r) => self.last_replication = Some(r),
             NetCheckOutcome::Modes(r) => self.last_modes = Some(r),
             NetCheckOutcome::Quic(r) => self.last_quic = Some(r),
@@ -188,15 +214,19 @@ impl Panel {
         Ok(())
     }
 
-    pub(crate) fn draw(&mut self, ui: &mut Ui, studio: &mut StudioState, current: &Value) {
+    /// Collect worker results even when the inspector is closed. The running
+    /// check owns this repaint request, so switching to Stats doesn't strand it.
+    pub(super) fn update(&mut self, ctx: &egui::Context, studio: &mut StudioState) {
         if let Err(e) = self.poll_check() {
             studio.last_error_banner = Some(e);
         }
         if self.running.is_some() {
             // Draw again soon so the result shows without waiting for input.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+    }
+
+    pub(crate) fn draw(&mut self, ui: &mut Ui, studio: &mut StudioState, current: &Value) {
         let active_cfg: Option<NetPresetConfig> = if current.is_null() {
             None
         } else {
@@ -281,12 +311,17 @@ impl Panel {
                 };
                 let mut start: Option<(&'static str, CheckFn)> = None;
                 if button(ui, "Run conformance check") {
+                    let origin = studio.undo.origin();
                     start = Some((
                         "conformance",
                         Box::new(move || {
-                            NetCheckOutcome::Conformance(
-                                run_conformance_profile(chosen, 0xC0DE_2026)
-                                    .map_err(|e| e.to_string()),
+                            conformance_sample(
+                                origin,
+                                || {
+                                    run_conformance_profile(chosen, 0xC0DE_2026)
+                                        .map_err(|e| e.to_string())
+                                },
+                                engine_debug::studio_stats::unix_ms,
                             )
                         }),
                     ));
@@ -390,10 +425,11 @@ impl Panel {
                         }),
                     ));
                 }
-                if let Some((label, check)) = start
-                    && let Err(e) = self.start_check(label, check)
-                {
-                    studio.last_error_banner = Some(e);
+                if let Some((label, check)) = start {
+                    match self.start_check(label, check) {
+                        Ok(()) => ui.ctx().request_repaint(),
+                        Err(e) => studio.last_error_banner = Some(e),
+                    }
                 }
             });
             if let Some(running) = &self.running {
@@ -403,13 +439,14 @@ impl Panel {
                 });
             }
 
-            if let Some(Err(e)) = &self.last_report {
+            let report = self.conformance(studio.undo.origin()).map(|s| &s.report);
+            if let Some(Err(e)) = report {
                 ui.label(
                     RichText::new(format!("Conformance check error: {e}"))
                         .color(Color32::from_rgb(248, 113, 113)),
                 );
             }
-            if let Some(Ok(r)) = &self.last_report {
+            if let Some(Ok(r)) = report {
                 let col = if r.passed {
                     Color32::from_rgb(108, 224, 152)
                 } else {
@@ -761,6 +798,83 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use engine_debug::studio_stats::NetworkSource;
+
+    const FINISHED: u64 = 1_800_000_000_000;
+
+    fn delayed_conformance(origin: u64) -> Panel {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut panel = Panel {
+            running: Some(RunningCheck {
+                label: "conformance",
+                rx,
+            }),
+            ..Panel::default()
+        };
+        let now = std::cell::Cell::new(FINISHED - 200);
+        let outcome = conformance_sample(
+            origin,
+            || {
+                now.set(FINISHED);
+                Ok(ConformanceReport {
+                    profile: NetProfile::InProcess,
+                    handshake_ok: true,
+                    auth_refusal_ok: true,
+                    version_and_schema_reject_ok: true,
+                    plaintext_refused_ok: true,
+                    hostile_inputs_shed: 0,
+                    duplicates_dropped: 0,
+                    pre_active_dropped: 0,
+                    rate_limited_dropped: 0,
+                    resume_rotation_ok: true,
+                    inputs_sent: 40,
+                    inputs_received: 39,
+                    median_rtt_ms: Some(8),
+                    bytes_per_input_packet: 23,
+                    codec_ns_per_packet: 20,
+                    degraded_transport: false,
+                    passed: true,
+                })
+            },
+            || Some(now.get()),
+        );
+        assert!(tx.send(outcome).is_ok());
+        now.set(FINISHED + 60_000);
+        panel.poll_check().unwrap();
+        panel
+    }
+
+    #[test]
+    fn conformance_timestamp_survives_delayed_polling() {
+        let origin = crate::state::studio_history(true).origin();
+        let stats = delayed_conformance(origin).measured(origin);
+        assert!(matches!(stats.source, NetworkSource::LocalCheck));
+        assert_eq!(stats.sample_unix_ms, Some(FINISHED));
+        assert_eq!(stats.inputs_sent, Some(40));
+        assert_eq!(stats.inputs_received, Some(39));
+        assert_eq!(stats.median_rtt_ms, Some(8.0));
+        assert_eq!(stats.bytes_per_input_packet, Some(23));
+    }
+
+    #[test]
+    fn conformance_belongs_to_the_launching_history() {
+        let mut original = crate::state::studio_history(true);
+        let origin = original.origin();
+        let other = crate::state::studio_history(true).origin();
+        let panel = delayed_conformance(origin);
+        assert!(panel.conformance(other).is_none());
+        let stale = panel.measured(other);
+        assert!(matches!(stale.source, NetworkSource::None));
+        assert_eq!(stale.sample_unix_ms, None);
+        assert_eq!(stale.inputs_sent, None);
+
+        // Returning to a parked map advances revision but preserves its origin.
+        original.rebind_revision().unwrap();
+        assert_eq!(
+            panel.measured(original.origin()).sample_unix_ms,
+            Some(FINISHED)
+        );
+    }
 
     /// A check runs on its own thread: frames keep drawing (with a spinner and no second
     /// check startable) until its result arrives, and a check that dies reports an error.
@@ -780,6 +894,7 @@ mod tests {
 
         let started = std::time::Instant::now();
         let mut output = ctx.run_ui(Default::default(), |ui| {
+            panel.update(ui.ctx(), &mut studio);
             panel.draw(ui, &mut studio, &current);
         });
         output.textures_delta.clear();
@@ -799,12 +914,26 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
             let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.update(ui.ctx(), &mut studio);
                 panel.draw(ui, &mut studio, &current);
             });
             output.textures_delta.clear();
         }
         assert!(panel.running.is_none());
         assert!(studio.last_error_banner.is_none());
+
+        // An inactive inspector must still collect a finished result.
+        panel
+            .start_check("hidden", || NetCheckOutcome::Modes(run_modes_check()))
+            .unwrap();
+        panel.last_modes = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while panel.running.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            panel.update(&ctx, &mut studio);
+        }
+        assert!(panel.last_modes.is_some());
 
         // A check whose thread panics ends with an error instead of spinning forever.
         panel
@@ -815,6 +944,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(10));
             let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.update(ui.ctx(), &mut studio);
                 panel.draw(ui, &mut studio, &current);
             });
             output.textures_delta.clear();
@@ -862,6 +992,7 @@ mod tests {
         let current = studio.doc.properties[engine_scene::net::FIELD].clone();
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |ui| {
+            panel.update(ui.ctx(), &mut studio);
             panel.draw(ui, &mut studio, &current);
         });
         output.textures_delta.clear();

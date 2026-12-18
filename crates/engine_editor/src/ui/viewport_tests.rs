@@ -182,3 +182,18 @@ fn first_layout_does_not_replace_an_explicit_focus_or_live_play_follow() {
         }
     }
 }
+
+#[test]
+fn reported_canvas_bounds_follow_the_displayed_rect_instead_of_the_render_cap() {
+    let studio = StudioState::new_with_sample();
+    let mut state = StudioUiInteraction::default();
+    assert!(state.viewport_bounds(&studio).is_none());
+    state.viewport_pixel_size = [4096, 64];
+    state.viewport_rect = Some(egui::Rect::from_min_max(
+        egui::pos2(10.6, 15.1),
+        egui::pos2(5000.4, 58.6),
+    ));
+    assert_eq!(state.viewport_bounds(&studio), Some((11, 15, 4989, 44)));
+    state.viewport_rect = Some(egui::Rect::NOTHING);
+    assert!(state.viewport_bounds(&studio).is_none());
+}
