@@ -239,7 +239,7 @@ fn menu(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) 
             p,
         );
     }
-    connection(ui, studio);
+    connection(ui, studio, state);
     note(
         ui,
         "The copied setup is read-only. Clients can add --write for edits or --execute for playtests.",
@@ -412,7 +412,23 @@ impl Bridge {
     }
 }
 
-fn connection(ui: &mut Ui, studio: &StudioState) {
+impl StudioUiInteraction {
+    pub(crate) fn finish_connection_copy(&mut self, ctx: &egui::Context, sent: bool) {
+        let Some((feedback, json)) = self.pending_connection_copy.take() else {
+            return;
+        };
+        if sent {
+            let until = ctx.input(|i| i.time) + 1.6;
+            ctx.data_mut(|d| d.insert_temp(feedback, (json, until)));
+            ctx.request_repaint_after(Duration::from_millis(1650));
+        } else {
+            ctx.data_mut(|d| d.remove::<(bool, f64)>(feedback));
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn connection(ui: &mut Ui, studio: &StudioState, state: &mut StudioUiInteraction) {
     let p = palette_for(studio.theme);
     let Some(bridge) = Bridge::for_project(ui, studio) else {
         note(
@@ -479,9 +495,7 @@ fn connection(ui: &mut Ui, studio: &StudioState) {
             };
             if response.on_hover_text(hint).clicked() {
                 ui.ctx().copy_text(value.to_owned());
-                ui.ctx()
-                    .data_mut(|d| d.insert_temp(feedback, (json, now + 1.6)));
-                ui.ctx().request_repaint_after(Duration::from_millis(1650));
+                state.pending_connection_copy = Some((feedback, json));
             }
         }
     });
@@ -501,6 +515,23 @@ fn connection(ui: &mut Ui, studio: &StudioState) {
 mod tests {
     use super::super::place_browser_tests::Window;
     use super::*;
+
+    #[test]
+    fn clipboard_failure_clears_recent_success_for_the_same_connection() {
+        let ctx = egui::Context::default();
+        let key = menu_id().with("copied");
+        let mut state = StudioUiInteraction::new();
+        let feedback = || ctx.data(|d| d.get_temp::<(bool, f64)>(key));
+        state.pending_connection_copy = Some((key, true));
+        assert!(feedback().is_none());
+        state.finish_connection_copy(&ctx, true);
+        assert!(feedback().is_some_and(|(json, _)| json));
+        state.pending_connection_copy = Some((key, false));
+        state.finish_connection_copy(&ctx, false);
+        assert!(feedback().is_none());
+        state.finish_connection_copy(&ctx, true);
+        assert!(feedback().is_none());
+    }
 
     #[test]
     fn command_quotes_the_project_and_default_config_follows_the_shared_map_read_only() {

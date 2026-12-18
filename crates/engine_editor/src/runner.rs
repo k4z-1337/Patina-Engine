@@ -20,6 +20,7 @@ use crate::state::{
 use crate::ui::{StudioUiInteraction, draw_studio_ui};
 use crate::viewport_gpu::{StudioAtlasData, ViewportRenderTarget, WgpuViewportRenderer};
 
+mod clipboard;
 pub(crate) mod gpu_timing;
 mod play_pair;
 mod stats;
@@ -404,6 +405,7 @@ struct DesktopGpuState {
     surface_config: wgpu::SurfaceConfiguration,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
+    clipboard: clipboard::TextClipboard,
     egui_renderer: egui_wgpu::Renderer,
     atlas_egui_tex: egui::TextureHandle,
     icon_egui_tex: egui::TextureHandle,
@@ -692,8 +694,18 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                     return;
                 }
 
+                let copied = gpu
+                    .clipboard
+                    .publish(&gpu.window, &full_output.platform_output.commands);
                 gpu.egui_state
                     .handle_platform_output(&gpu.window, full_output.platform_output);
+                self.ui_state
+                    .finish_connection_copy(&gpu.egui_ctx, matches!(copied, Ok(true)));
+                if let Err(error) = copied {
+                    self.studio.last_error_banner = Some(format!(
+                        "clipboard_unavailable: Could not copy text to the desktop clipboard ({error}). Check clipboard access and try again."
+                    ));
+                }
 
                 let ppp = full_output.pixels_per_point.max(0.5);
                 let paint_jobs = gpu.egui_ctx.tessellate(full_output.shapes, ppp);
@@ -1480,6 +1492,7 @@ async fn init_desktop_gpu(
         surface_config,
         egui_ctx,
         egui_state,
+        clipboard: clipboard::TextClipboard::default(),
         egui_renderer,
         atlas_egui_tex,
         icon_egui_tex,

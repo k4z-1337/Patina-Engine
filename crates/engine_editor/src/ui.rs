@@ -65,6 +65,7 @@ pub struct StudioUiInteraction {
     pub(crate) visible_panels: Vec<&'static str>,
     pub(crate) drawn_surface: Option<&'static str>,
     pub(crate) compact: bool,
+    pending_connection_copy: Option<(Id, bool)>,
     brand: Option<Result<egui::TextureHandle, ()>>,
     /// Active stroke/drag group ID while primary mouse button is held in Viewport or Inspector sliders.
     pub active_pointer_group: Option<u64>,

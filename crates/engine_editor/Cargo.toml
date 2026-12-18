@@ -77,9 +77,16 @@ pollster.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 
-# Read only the desktop editor's own process working set.
+[target.'cfg(target_os = "linux")'.dependencies]
+egui-winit = { workspace = true, features = ["smithay-clipboard"] }
+x11-clipboard = "0.9.3"
+
 [target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["ApplicationModel_DataTransfer"] }
+# Read only the desktop editor's own process working set.
 windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.6.0"
+objc2-app-kit = { workspace = true, features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
