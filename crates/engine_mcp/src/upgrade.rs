@@ -179,7 +179,7 @@ pub(crate) fn call(
             }
             Err(e) => {
                 return Err(failure(
-                    "upgrade_lock_failed",
+                    "upgrade.lock_failed",
                     format!("Could not check for unsaved work in Patina Studio: {e}"),
                     engine_scene::project::UNSAVED_LOCK,
                     "Check access and filesystem locking support. If locking is unavailable, copy the complete project and journal to a local volume with locking.",

@@ -28,10 +28,22 @@ pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str
 }
 /// Takes the project's single-writer lock, `.patina-mcp.lock`, held by every writable host on
 /// the project for as long as it may write.
-pub(crate) fn take_writer_lock(root: &Path) -> Result<LockGuard, String> {
+pub(crate) fn take_writer_lock(root: &Path) -> Result<LockGuard, engine_upgrade::fs::UpgradeError> {
     #[cfg(test)]
     LOCKS_TAKEN.with(|n| n.set(n.get() + 1));
-    engine_scene::project::take_writer_lock(root)
+    engine_scene::project::take_writer_lock(root).map_err(|message| engine_upgrade::fs::UpgradeError {
+        code: "project.writer_lock_failed",
+        path: Some(engine_scene::project::WRITER_LOCK.into()),
+        comparison: Some(Box::new(engine_upgrade::Comparison {
+            expected: "a writable regular file available for exclusive locking".into(),
+            got: message.clone(),
+        })),
+        message,
+        hint: "Save and close any other writable MCP session or stop sharing the project in Studio. \
+               Check write access and filesystem locking support. If locking is unavailable, copy \
+               the complete project and its journal to a local volume with locking."
+            .into(),
+    })
 }
 // Writer locks this thread asked for: a reopen that hands its lock over takes none.
 #[cfg(test)]

@@ -1,4 +1,5 @@
 use super::{FIRST_SCENE, MANIFEST};
+use engine_upgrade::fs::CreateFailure;
 use std::{fs, io, io::Write, path::Path};
 
 /// The project's single-writer lock file, held by every host that may write the project's files
@@ -31,8 +32,16 @@ pub fn take_writer_lock(root: &Path) -> Result<LockGuard, String> {
     }
     let lock = open_lock(root, WRITER_LOCK)?;
     lock.try_lock()
-        .map_err(|e| format!("could not acquire project writer lock: {e}"))?;
+        .map_err(|e| format!("could not acquire project writer lock: {}", lock_reason(e)))?;
     Ok(LockGuard(lock))
+}
+
+fn lock_reason(failure: fs::TryLockError) -> String {
+    // TryLockError's Display drops the underlying OS cause for I/O failures.
+    match failure {
+        fs::TryLockError::WouldBlock => failure.to_string(),
+        fs::TryLockError::Error(cause) => cause.to_string(),
+    }
 }
 
 /// The lock file Studio holds, shared, while it has unsaved work in the project. A project
@@ -61,7 +70,7 @@ fn open_lock(root: &Path, name: &str) -> Result<fs::File, String> {
 /// The lock cannot be opened, or an upgrade holds it now.
 pub fn hold_unsaved_lock(root: &Path) -> Result<LockGuard, String> {
     let lock = open_lock(root, UNSAVED_LOCK)?;
-    lock.try_lock_shared().map_err(|e| e.to_string())?;
+    lock.try_lock_shared().map_err(lock_reason)?;
     Ok(LockGuard(lock))
 }
 
@@ -113,7 +122,17 @@ fn write_new(path: &Path, data: &str, created: &mut bool) -> io::Result<()> {
     f.sync_all()
 }
 
-pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> io::Result<()> {
+pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> Result<(), CreateFailure> {
+    publish_with(root, scene, |path| {
+        engine_upgrade::fs::publish_new_file(path, manifest.as_bytes())
+    })
+}
+
+fn publish_with(
+    root: &Path,
+    scene: &str,
+    publish_manifest: impl FnOnce(&Path) -> Result<(), CreateFailure>,
+) -> Result<(), CreateFailure> {
     check_destination(root)?;
     let created_root = match fs::create_dir(root) {
         Ok(()) => true,
@@ -121,7 +140,7 @@ pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> io::Result<()
             check_destination(root)?;
             false
         }
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
     let scenes = root.join("scenes");
     // Exclusive ownership of this directory serializes two creators racing for an empty root.
@@ -129,7 +148,7 @@ pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> io::Result<()
         if created_root {
             let _ = fs::remove_dir(root);
         }
-        return Err(e);
+        return Err(e.into());
     }
     let published_scene = root.join(FIRST_SCENE);
     let mut created_scene = false;
@@ -138,10 +157,10 @@ pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> io::Result<()
         Ok(()) => {
             // Publish the manifest last. If it may already refer to our scene,
             // keep both files for recovery even when publication reported an error.
-            match engine_upgrade::fs::publish_new_file(&root.join(MANIFEST), manifest.as_bytes()) {
+            match publish_manifest(&root.join(MANIFEST)) {
                 Ok(()) => return Ok(()),
-                Err(e) if e.incomplete => {
-                    return Err(io::Error::new(
+                Err(mut e) if e.incomplete => {
+                    e.error = io::Error::new(
                         e.error.kind(),
                         format!(
                             "Could not finish saving {MANIFEST} ({}). Kept {FIRST_SCENE}. \
@@ -149,18 +168,88 @@ pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> io::Result<()
                              existing data. Retry in a new folder.",
                             e.error
                         ),
-                    ));
+                    );
+                    return Err(e);
                 }
                 Err(e) => e.error,
             }
         }
     };
-    if created_scene {
-        let _ = fs::remove_file(&published_scene);
+    if created_scene
+        && let Err(cleanup) = fs::remove_file(&published_scene)
+        && cleanup.kind() != io::ErrorKind::NotFound
+    {
+        return Err(CreateFailure {
+            error: io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}. Could not remove {FIRST_SCENE} ({cleanup}). \
+                     Back up this folder and inspect the scene. Retry in a new folder."
+                ),
+            ),
+            incomplete: true,
+        });
     }
     let _ = fs::remove_dir(&scenes);
     if created_root {
         let _ = fs::remove_dir(root);
     }
-    Err(error)
+    Err(error.into())
+}
+
+#[test]
+fn opening_a_writer_preserves_the_actual_lock_failure() {
+    let cause = io::Error::other("No locks available");
+    assert_eq!(
+        lock_reason(fs::TryLockError::Error(cause)),
+        "No locks available"
+    );
+}
+
+#[test]
+fn failed_manifest_publication_distinguishes_rollback_from_retained_files() {
+    for incomplete in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("new");
+        let scene = root.join(FIRST_SCENE);
+        let failure = publish_with(&root, "scene", |dest| {
+            assert_eq!(fs::read(&scene).unwrap(), b"scene");
+            if incomplete {
+                fs::write(dest, b"partial")?;
+            }
+            Err(CreateFailure {
+                error: io::Error::new(io::ErrorKind::StorageFull, "volume full"),
+                incomplete,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(failure.incomplete, incomplete);
+        assert_eq!(failure.error.kind(), io::ErrorKind::StorageFull);
+        if incomplete {
+            assert!(failure.error.to_string().contains("Back up"));
+            assert_eq!(fs::read(scene).unwrap(), b"scene");
+            assert_eq!(fs::read(root.join(MANIFEST)).unwrap(), b"partial");
+        } else {
+            assert_eq!(failure.error.to_string(), "volume full");
+            assert!(!root.exists());
+        }
+    }
+}
+
+#[test]
+fn failed_scene_cleanup_reports_incomplete_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let scene = root.join(FIRST_SCENE);
+    let failure = publish_with(root, "scene", |_| {
+        fs::rename(&scene, root.join("kept"))?;
+        fs::create_dir(&scene)?;
+        Err(io::Error::other("manifest failed").into())
+    })
+    .unwrap_err();
+    assert!(failure.incomplete);
+    assert!(failure.error.to_string().contains("manifest failed"));
+    assert!(failure.error.to_string().contains(FIRST_SCENE));
+    assert!(scene.is_dir());
+    assert_eq!(fs::read(root.join("kept")).unwrap(), b"scene");
 }

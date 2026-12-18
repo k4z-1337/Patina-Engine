@@ -236,7 +236,7 @@ impl Host {
                 "project_error",
                 e,
                 "project",
-                "Check project_info and the reported path. Use an empty, writable directory on a volume with filesystem locking.",
+                "Check project_info for the current draft, revision and available history before retrying.",
             )
         };
         let denied = || {
@@ -269,7 +269,14 @@ impl Host {
                 if !dry_run && !writable {
                     return Err(denied());
                 }
-                project::check_destination(root).map_err(|e| fail(e.to_string()))?;
+                project::check_destination(root).map_err(|e| {
+                    failure(
+                        "project_error",
+                        e,
+                        ".",
+                        "Choose an empty, writable project folder.",
+                    )
+                })?;
                 draft
                     .create(revision(&expected_revision)?, project, dry_run, &self.actor)
                     .map_err(fail)
@@ -284,19 +291,14 @@ impl Host {
                 } = arguments(args)?;
                 let rev = revision(&expected_revision)?;
                 if let Operation::Persist = operation {
-                    draft.persist(rev, root).map_err(fail)?;
+                    draft.persist_checked(rev, root).map_err(publish_failure)?;
                     let mut s = Session::open(
                         root,
                         Path::new(project::FIRST_SCENE),
                         self.permissions,
                         registry.clone(),
                     )
-                    .map_err(|e| {
-                        let mut err=fail(format!("Project files were saved. Reopen the project to acquire a scene session. {e}"));
-                        err["mutated"]=json!(true);
-                        err["hint"]=json!("Reopen the saved project before editing.");
-                        err
-                    })?;
+                    .map_err(saved_project_open_failure)?;
                     s.set_actor(&self.actor);
                     let receipt = draft.inspect();
                     self.state = Workspace::Scene(Box::new(s));
@@ -322,6 +324,44 @@ impl Host {
         }
     }
 }
+fn publish_failure(e: engine_upgrade::fs::CreateFailure) -> Value {
+    let hint = if e.incomplete {
+        "Back up this folder and inspect the scene and manifest. Retry in a new folder."
+    } else {
+        "Check the draft and revision with project_info and choose an empty, writable folder."
+    };
+    let mut error = failure("project_error", e.error, ".", hint);
+    if e.incomplete {
+        error["expected"] = json!("a saved scene and manifest, or a complete rollback");
+        error["got"] = error["message"].clone();
+        error["mutated"] = Value::Null;
+        error["mutation"] = json!("possibly_partial");
+    }
+    error["repair"] = json!({"tool":"project_info","arguments":{}});
+    error
+}
+
+fn saved_project_open_failure(e: Box<dyn std::error::Error>) -> Value {
+    const SAVED: &str = "Project files were saved but the scene session could not open.";
+    let mut error = match e.downcast::<engine_upgrade::fs::UpgradeError>() {
+        Ok(typed) => {
+            let mut cause = *typed;
+            cause.message = format!("{SAVED} {}", cause.message);
+            crate::upgrade::upgrade_failure(cause)
+        }
+        Err(e) => failure(
+            "project_error",
+            format!("{SAVED} {e}"),
+            ".",
+            "Resolve the reported error and reopen the saved project before editing.",
+        ),
+    };
+    // This host still serves the draft. A second persist cannot repair an open failure.
+    error["mutated"] = json!(true);
+    error["repair"] = json!({"tool":"project_info","arguments":{}});
+    error
+}
+
 impl Host {
     /// Called only for a read-only host. A narrowed grant on a writable
     /// session cannot cause another client's work to be reloaded.
@@ -665,6 +705,21 @@ pub(crate) fn cold_tools() -> Vec<Tool> {
 mod reopen_tests {
     use super::*;
     use crate::session::LOCKS_TAKEN;
+
+    #[test]
+    fn incomplete_publication_warns_about_files_and_keeps_the_repair_read_only() {
+        let refused = publish_failure(engine_upgrade::fs::CreateFailure {
+            error: std::io::Error::other("Could not finish saving the manifest."),
+            incomplete: true,
+        });
+        assert_eq!(refused["mutation"], "possibly_partial");
+        assert_eq!(refused.get("mutated"), Some(&Value::Null));
+        assert_eq!(
+            refused["repair"],
+            json!({"tool":"project_info","arguments":{}})
+        );
+        assert!(refused["hint"].as_str().unwrap().contains("Back up"));
+    }
 
     fn copy_dir(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();

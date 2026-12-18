@@ -1283,6 +1283,143 @@ fn older_materials_and_loop_sidecars_upgrade_alike_in_mcp_and_studio() {
     }
 }
 
+fn startup_refusal(root: &Path, mode: &str, write: bool) -> Value {
+    let sessions = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+    cmd.env(
+        engine_session::SESSION_DIR_ENV,
+        sessions.path().join("sessions"),
+    );
+    cmd.arg(mode).arg("--project").arg(root);
+    if write {
+        cmd.arg("--write");
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if mode == "--batch" {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"[{"name":"project_upgrade","arguments":{"operation":"status"}}]"#)
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{mode}: {out:?}");
+    assert!(out.stdout.is_empty(), "{mode}: {out:?}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{mode}: {stderr}");
+    let error: Value =
+        serde_json::from_str(&stderr).unwrap_or_else(|e| panic!("{mode}: {e}: {stderr}"));
+    for key in ["code", "path", "message", "hint"] {
+        assert!(
+            error[key].as_str().is_some_and(|s| !s.is_empty()),
+            "{mode}: {error}"
+        );
+    }
+    error
+}
+
+#[test]
+fn startup_refuses_a_fresh_marker_with_one_diagnostic_and_no_protocol_output() {
+    let project = preview_meadowbrook();
+    let root = project.path();
+    let dir = root.join(".patina-upgrade");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("lock"), b"").unwrap();
+    for mode in ["--stdio", "--batch", "--host"] {
+        for write in [false, true] {
+            if !write && mode == "--host" {
+                continue;
+            }
+            let error = startup_refusal(root, mode, write);
+            assert_eq!(error["code"], "upgrade.busy", "{error}");
+            assert_eq!(error["path"], ".patina-upgrade/lock");
+            assert!(error["hint"].as_str().unwrap().contains("600"));
+        }
+    }
+    assert!(fs::read(dir.join("lock")).unwrap().is_empty());
+    assert!(!dir.join("access").exists());
+    assert!(!root.join(".patina-mcp.lock").exists());
+}
+
+#[test]
+fn startup_names_the_writer_lock_for_upgrade_and_scene_sessions() {
+    use engine_scene::project::{WRITER_LOCK, take_writer_lock};
+    for project in [preview_meadowbrook(), loom_project()] {
+        let root = project.path();
+        let writer = take_writer_lock(root).unwrap();
+        for mode in ["--stdio", "--batch", "--host"] {
+            let error = startup_refusal(root, mode, true);
+            assert_eq!(error["code"], "project.writer_lock_failed", "{error}");
+            assert_eq!(error["path"], WRITER_LOCK);
+            assert_eq!(error["got"], error["message"]);
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("could not acquire project writer lock")
+            );
+            assert!(error["expected"].as_str().unwrap().contains("exclusive"));
+        }
+        drop(writer);
+        fs::remove_file(root.join(WRITER_LOCK)).unwrap();
+        fs::create_dir(root.join(WRITER_LOCK)).unwrap();
+        let error = startup_refusal(root, "--stdio", true);
+        assert_eq!(error["code"], "project.writer_lock_failed", "{error}");
+        assert_eq!(error["path"], WRITER_LOCK);
+        assert!(error["message"].as_str().unwrap().contains("regular file"));
+        assert!(root.join(WRITER_LOCK).is_dir());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cold_history_separates_an_empty_undo_from_a_saved_project_that_cannot_open() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let mut creator = on_folder(root, true, false, None);
+    let undo = creator.call(
+        "project_history",
+        json!({"operation":"undo","expected_revision":"0"}),
+        false,
+    );
+    assert_eq!(undo["code"], "project_error", "{undo}");
+    assert_eq!(undo["mutated"], false);
+    assert!(!undo["hint"].as_str().unwrap().contains("locking"));
+    let draft = creator.call(
+        "project_create",
+        json!({"expected_revision":"0","project":{"name":"Sunrise","tile_size":12},"dry_run":false}),
+        true,
+    );
+    let lock = fs::File::open(root).unwrap();
+    lock.try_lock().unwrap();
+    let saved = creator.call(
+        "project_history",
+        json!({"operation":"persist","expected_revision":draft["revision"]}),
+        false,
+    );
+    assert_eq!(saved["code"], "upgrade.busy", "{saved}");
+    assert_eq!(saved["path"], ".");
+    assert_eq!(saved["mutated"], true);
+    assert_eq!(
+        saved["repair"],
+        json!({"tool":"project_info","arguments":{}})
+    );
+    assert_eq!(creator.call("project_info", json!({}), true), draft);
+    drop(lock);
+    drop(creator);
+    assert!(root.join("patina.project.json").is_file());
+    assert!(root.join("scenes/main.scene.json").is_file());
+    let mut opened = on_folder(root, true, false, None);
+    assert!(tool_names(&mut opened).contains(&"scene_save".into()));
+}
+
 /// A writable upgrade-only session holds the project's writer lock, so no other writer edits
 /// the files it is about to upgrade; a read-only one does not.
 #[test]
