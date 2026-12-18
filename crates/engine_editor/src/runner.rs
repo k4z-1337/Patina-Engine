@@ -787,13 +787,13 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                 );
 
                 // 6. Render egui desktop UI onto the window surface!
-                gpu.timing.begin_ui(&mut encoder);
                 paint_window(
                     &mut encoder,
                     &surface_view,
                     &gpu.egui_renderer,
                     &paint_jobs,
                     &screen_desc,
+                    gpu.timing.ui_writes(),
                 );
                 gpu.timing.resolve(&mut encoder, viewport.as_ref());
 
@@ -1533,6 +1533,7 @@ fn paint_window(
     renderer: &egui_wgpu::Renderer,
     jobs: &[egui::epaint::ClippedPrimitive],
     screen: &egui_wgpu::ScreenDescriptor,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
 ) {
     let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("patina_studio_egui_window_pass"),
@@ -1551,7 +1552,7 @@ fn paint_window(
             },
         })],
         depth_stencil_attachment: None,
-        timestamp_writes: None,
+        timestamp_writes,
         occlusion_query_set: None,
         multiview_mask: None,
     });

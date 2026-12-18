@@ -279,6 +279,33 @@ impl ViewportRenderTarget {
         }
     }
 
+    /// Exercise the separate presentation texture even on timestamp-capable
+    /// adapters with a shared sRGB view. Keep the scene's original render view.
+    #[cfg(test)]
+    pub(crate) fn split_for_test(&mut self, device: &wgpu::Device, ui: &mut egui_wgpu::Renderer) {
+        if self.scene.is_some() {
+            return;
+        }
+        let gamma = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test viewport copy destination"),
+            size: self.texture.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.texture.format(),
+            usage: self.texture.usage() | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.scene = Some(std::mem::replace(&mut self.texture, gamma));
+        self.egui_view = self.texture.create_view(&Default::default());
+        ui.update_egui_texture_from_wgpu_texture(
+            device,
+            &self.egui_view,
+            wgpu::FilterMode::Nearest,
+            self.egui_texture_id,
+        );
+    }
+
     /// Resizes the offscreen texture if `(width, height)` changed and rebinds `self.egui_texture_id`.
     pub fn ensure_size(
         &mut self,
@@ -3811,9 +3838,10 @@ impl WgpuViewportRenderer {
         } else {
             (&target.render_view, &self.pipeline, clear_color)
         };
-        if let Some(markers) = markers {
-            markers.begin_viewport(encoder);
-        }
+        // A copy or additive glow belongs to the same viewport interval.
+        // In those cases defer its end timestamp until both are complete.
+        let copy = target.scene.as_ref().filter(|_| !diamond);
+        let trailing_work = copy.is_some() || !self.glow.lights.is_empty();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("patina_studio_viewport_scene_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3826,7 +3854,7 @@ impl WgpuViewportRenderer {
                 },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: markers.map(|m| m.viewport_writes(trailing_work)),
             occlusion_query_set: None,
             multiview_mask: None,
         });
@@ -3849,7 +3877,7 @@ impl WgpuViewportRenderer {
         drop(pass);
         // Without a shared texture the scene drew into its own: its bytes, unchanged, are the
         // gamma frame the glow adds to and egui shows.
-        if !diamond && let Some(scene) = &target.scene {
+        if let Some(scene) = copy {
             encoder.copy_texture_to_texture(
                 scene.as_image_copy(),
                 target.texture.as_image_copy(),
@@ -3858,7 +3886,7 @@ impl WgpuViewportRenderer {
         }
         self.glow
             .encode(device, queue, encoder, &target.egui_view, &mut stats);
-        if let Some(markers) = markers {
+        if trailing_work && let Some(markers) = markers {
             markers.end_viewport(encoder);
         }
         stats

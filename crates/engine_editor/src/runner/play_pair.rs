@@ -425,7 +425,7 @@ impl View {
         let mut buffers =
             self.renderer
                 .update_buffers(&root.device, &root.queue, &mut encoder, &jobs, &screen);
-        paint_window(&mut encoder, &view, &self.renderer, &jobs, &screen);
+        paint_window(&mut encoder, &view, &self.renderer, &jobs, &screen, None);
         buffers.push(encoder.finish());
         root.queue.submit(buffers);
         root.queue.present(frame);

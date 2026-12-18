@@ -49,8 +49,8 @@ impl Passes {
     }
 }
 
-/// Only pass timestamps are required. Like the World2d timer, use empty
-/// passes for boundaries that can surround texture copies and multiple passes.
+/// Record pass timestamps directly on the primary scene and UI. Only
+/// multi-pass work or a trailing copy needs separate boundary markers.
 pub(crate) struct Markers(wgpu::QuerySet);
 
 impl Markers {
@@ -65,8 +65,15 @@ impl Markers {
         });
     }
 
-    pub(crate) fn begin_viewport(&self, encoder: &mut wgpu::CommandEncoder) {
-        self.stamp(encoder, 0);
+    pub(crate) fn viewport_writes(
+        &self,
+        trailing_work: bool,
+    ) -> wgpu::RenderPassTimestampWrites<'_> {
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.0,
+            beginning_of_pass_write_index: Some(0),
+            end_of_pass_write_index: (!trailing_work).then_some(1),
+        }
     }
 
     pub(crate) fn end_viewport(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -146,7 +153,10 @@ impl GpuTiming {
     /// frame even when a readback fails, never the current frame's ID.
     pub(super) fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Sample> {
         let (_, _, first) = self.pending.front()?;
-        let _ = device.poll(wgpu::PollType::Poll);
+        // A previous submission may already have delivered the map callback.
+        if first.state.load(Ordering::Acquire) == PENDING {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
         let status = first.state.swap(PENDING, Ordering::AcqRel);
         if status == PENDING {
             return None;
@@ -172,10 +182,13 @@ impl GpuTiming {
         self.free.last().map(|slot| &slot.markers)
     }
 
-    pub(super) fn begin_ui(&self, encoder: &mut wgpu::CommandEncoder) {
-        if let Some(markers) = self.markers() {
-            markers.stamp(encoder, 2);
-        }
+    pub(super) fn ui_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        self.markers()
+            .map(|markers| wgpu::RenderPassTimestampWrites {
+                query_set: &markers.0,
+                beginning_of_pass_write_index: Some(2),
+                end_of_pass_write_index: Some(3),
+            })
     }
 
     /// Immediately after egui draws the primary window, before any captures.
@@ -185,7 +198,6 @@ impl GpuTiming {
         viewport: Option<&ViewportStats>,
     ) {
         if let Some(slot) = self.free.last() {
-            slot.markers.stamp(encoder, 3);
             let passes = Passes::for_frame(viewport);
             encoder.resolve_query_set(&slot.markers.0, passes.range(), &slot.resolve, 0);
             encoder.copy_buffer_to_buffer(&slot.resolve, 0, &slot.readback, 0, passes.bytes());
@@ -282,7 +294,12 @@ mod tests {
         use crate::viewport_gpu::{
             StudioAtlasData, ViewportRenderTarget, WgpuViewportRenderer, test_gpu,
         };
+        let expected = std::env::var("PATINA_EXPECT_GPU_TIMESTAMPS").ok();
         let Some((_guard, gpu)) = test_gpu() else {
+            assert!(
+                expected.is_none(),
+                "a GPU was required for timestamp checks"
+            );
             return;
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
@@ -291,6 +308,9 @@ mod tests {
             && device.adapter_info().backend != wgpu::Backend::Gl
             && device.limits().max_compute_workgroups_per_dimension > 0
             && device.limits().max_buffer_size >= Passes::SceneAndMaterials.bytes();
+        if let Some(expected) = expected {
+            assert_eq!(expected, if supported { "1" } else { "0" });
+        }
         let dir = tempfile::tempdir().unwrap();
         let mut studio = crate::StudioState::new_with_sample();
         studio
@@ -326,7 +346,7 @@ mod tests {
         let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
         let mut ui =
             egui_wgpu::Renderer::new(device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
-        let scene = ViewportRenderTarget::new(device, &mut ui, 640, 360);
+        let mut scene = ViewportRenderTarget::new(device, &mut ui, 640, 360);
         let window = ViewportRenderTarget::new(device, &mut ui, 640, 360);
         let ctx = egui::Context::default();
         let mut output = ctx.run_ui(Default::default(), |panel| {
@@ -344,30 +364,45 @@ mod tests {
             size_in_pixels: [640, 360],
             pixels_per_point: 1.,
         };
-        let base = 1_u64 << 32;
-        let mut counts = Vec::new();
-        for index in 0..=IN_FLIGHT {
-            // No intervening poll. The final frame must run without a slot.
-            assert_eq!(timing.markers().is_some(), supported && index < IN_FLIGHT);
+        let mut submit = |timing: &mut GpuTiming,
+                          ui: &mut egui_wgpu::Renderer,
+                          scene: &ViewportRenderTarget,
+                          studio: &crate::StudioState,
+                          id: u64| {
             let mut encoder = device.create_command_encoder(&Default::default());
             let viewport = renderer.render_profiled(
                 device,
                 queue,
                 &mut encoder,
-                &scene,
-                &studio,
+                scene,
+                studio,
                 None,
                 timing.markers(),
             );
-            assert_eq!(viewport.surface_submission, index == 0);
-            counts.push(viewport.counts.unwrap());
             let mut buffers = ui.update_buffers(device, queue, &mut encoder, &jobs, &screen);
-            timing.begin_ui(&mut encoder);
-            super::super::paint_window(&mut encoder, &window.egui_view, &ui, &jobs, &screen);
+            super::super::paint_window(
+                &mut encoder,
+                &window.egui_view,
+                ui,
+                &jobs,
+                &screen,
+                timing.ui_writes(),
+            );
             timing.resolve(&mut encoder, Some(&viewport));
             buffers.push(encoder.finish());
             queue.submit(buffers);
-            timing.submitted(base + u64::try_from(index).unwrap(), Some(&viewport));
+            timing.submitted(id, Some(&viewport));
+            viewport
+        };
+        let base = 1_u64 << 32;
+        let mut counts = Vec::new();
+        for index in 0..=IN_FLIGHT {
+            // No intervening poll. The final frame must run without a slot.
+            assert_eq!(timing.markers().is_some(), supported && index < IN_FLIGHT);
+            let id = base + u64::try_from(index).unwrap();
+            let viewport = submit(&mut timing, &mut ui, &scene, &studio, id);
+            assert_eq!(viewport.surface_submission, index == 0);
+            counts.push(viewport.counts.unwrap());
         }
         let (draws, instances) = counts[1];
         assert!(draws > 0 && instances > 0);
@@ -395,8 +430,14 @@ mod tests {
 
         // Reuse a previously occupied scene slot on an interface-only frame.
         let mut encoder = device.create_command_encoder(&Default::default());
-        timing.begin_ui(&mut encoder);
-        super::super::paint_window(&mut encoder, &window.egui_view, &ui, &jobs, &screen);
+        super::super::paint_window(
+            &mut encoder,
+            &window.egui_view,
+            &ui,
+            &jobs,
+            &screen,
+            timing.ui_writes(),
+        );
         timing.resolve(&mut encoder, None);
         queue.submit([encoder.finish()]);
         timing.submitted(base + 5, None);
@@ -406,6 +447,41 @@ mod tests {
             assert_eq!(id, base + 5);
             assert_eq!(scene, None);
             assert!(ui.is_some_and(|ms| ms > 0. && ms.is_finite()));
+        }
+
+        // GL takes the copy path naturally. Also force it on Vulkan so the
+        // trailing marker is exercised with real timestamps and actual pixels.
+        let plain = engine_render::read_texture_rgba8(&gpu, &scene.texture).unwrap();
+        scene.split_for_test(device, &mut ui);
+        for (id, glow) in [(base + 6, false), (base + 7, true)] {
+            if glow {
+                studio
+                    .set_entity_property(
+                        sign,
+                        "engine.point_light2d",
+                        "radius",
+                        serde_json::json!(1024),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let viewport = submit(&mut timing, &mut ui, &scene, &studio, id);
+            let extra = u32::from(glow);
+            assert_eq!(
+                viewport.counts,
+                draws.checked_add(extra).zip(instances.checked_add(extra))
+            );
+            let pixels = engine_render::read_texture_rgba8(&gpu, &scene.texture).unwrap();
+            assert_eq!(pixels != plain, glow);
+            let sample = timing.poll(device, queue);
+            if supported {
+                let (source, scene_ms, ui_ms) = sample.unwrap();
+                assert_eq!(source, id);
+                assert!(scene_ms.is_some_and(|ms| ms > 0. && ms.is_finite()));
+                assert!(ui_ms.is_some_and(|ms| ms > 0. && ms.is_finite()));
+            } else {
+                assert_eq!(sample, None);
+            }
         }
     }
 
