@@ -10799,6 +10799,8 @@ A third follow-up (hub #4418) closes the review nits. Every expected-backend rea
 
 A fourth follow-up (hub #4421) moves that reader into one `tests/common` module in each crate. The two crates keep their own copy, so neither test tree depends on the other. A new `expected_backend_reader` binary in each crate unit-tests it with eight CPU tests. The device helpers `gpu_or_skip` and `require_gpu` stay in their own files.
 
+A closing audit (hub #4424) found no other reader copy and no device open outside the helpers. In engine_gpu's hardening tests, the s47 compute check now reads whether a GPU is required through the same `gpu_run_required` helper as `gpu_or_skip` (hub #4427).
+
 On Homebase, the engine_gpu and engine_gpu_3d tests passed 344 per GPU leg. The Vulkan leg printed no capability skip. The GL leg printed 16 skip lines. Every refusal assert behind them passed. The timestamp and culled-strip skips have no single refusal to check. A temporary probe that turned binding arrays off showed the Vulkan assert failing. The probe was then deleted.
 
 Still open:
