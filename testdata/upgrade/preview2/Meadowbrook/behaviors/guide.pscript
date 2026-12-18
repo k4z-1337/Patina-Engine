@@ -1,0 +1,13 @@
+# Greets visitors once, then shares a helpful hint on repeat visits.
+object Guide
+  state greeted: Bool = false
+
+  on interact(player)
+    if not greeted
+      say "Welcome to Meadowbrook! The old bridge is east of here." to player
+      set greeted = true
+    else
+      say "Take care near the tall grass north of the path!" to player
+    end
+  end
+end

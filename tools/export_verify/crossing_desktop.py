@@ -91,6 +91,7 @@ def capture(exe, display):
     env.pop("WAYLAND_SOCKET", None)
     env.pop("XAUTHORITY", None)
     with tempfile.TemporaryFile() as log:
+        started = time.monotonic()
         game = subprocess.Popen([exe], env=env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -126,7 +127,13 @@ def capture(exe, display):
                     ], timeout=10)
                     if len(raw) != 960 * 540 * 4:
                         raise RuntimeError(f"Expected 960x540 RGBA, got {len(raw)} bytes")
-                    reply(frame=base64.b64encode(raw).decode("ascii"))
+                    elapsed = time.monotonic() - started
+                    # Read the high-water mark of this player, excluding the capture tool.
+                    status = Path(f"/proc/{game.pid}/status").read_text(encoding="utf-8")
+                    peak = re.search(r"^VmHWM:\s+(\d+) kB$", status, re.M)
+                    reply(frame=base64.b64encode(raw).decode("ascii"),
+                          elapsedMs=round(elapsed * 1000, 2),
+                          peakRssKiB=int(peak[1]) if peak else None)
                 else:
                     raise ValueError("Unknown capture command")
         except Exception:

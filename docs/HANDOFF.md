@@ -6,7 +6,11 @@
 
 ## Current owner and next work
 
-**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. Start with the reader and writer inventory, frozen release inputs and measurements. No file format or shipped behavior changed. Finish storage integration before 3D. SQLite saves are a later project.
+**Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
+
+**Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
+
+**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. The next step is to extend the upgrade readers and file transaction while keeping current writers. No project or game format has changed. Finish storage integration before 3D. SQLite saves are a later project.
 
 **Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
 
@@ -10749,6 +10753,10 @@ All three public archives and their checksum files matched the publication recor
 424. **Storage design for review.** The baseline `6b58cd84` passed [CI](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438713), [Browser 2D](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438633), [frame budgets](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438721) and [download checks](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438656) on the first attempt. All 39 required jobs passed, including Terrain Painter on both browser renderers. Only tag publication skipped.
 
 The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuffers in indexed packs. It separates undo from cold reopen, restoration from migration and range checks from whole-file verification. Ground and Decor in the Firefly Crossing template each span the proposed inline limit of 4,096 cells. The suggested layouts, thresholds and checks still need implementation and measurement. Matthew deferred the five unverified 2D checks. They no longer block storage work.
+
+425. **Release inputs and storage baseline.** Both Preview 2 templates matched the verified Linux archive and its SDK copy. Native and WASI tests pin the original five files and six tile grids. MCP reports the exact eight format chains and opens both starters without changing them. The recorded Meadowbrook replay passed at tick 60. Studio and MCP produced identical files with the real Linux and web players.
+
+The storage verification tool checked 24 launches across Preview 2 and the local build. It rehashed every output file and captured each spawn and movement on llvmpipe Vulkan, SwiftShader WebGPU and WebGL2. The warm browser runs fetched the Wasm payload again. The samples include capture overhead and do not establish timings for physical devices. Full Firefly Crossing walks passed on the same three backends. The deferred hardware and network checks remain unverified.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

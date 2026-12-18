@@ -86,11 +86,11 @@ async function chromium(dir, manifest, atlasFile) {
     }
 }
 
-async function vulkan(atlasFile) {
+export async function vulkan(atlasFile, executable = input) {
     const atlas = execFileSync('ffmpeg', ['-loglevel', 'error', '-i', atlasFile,
         '-pix_fmt', 'rgba', '-threads', '1', '-f', 'rawvideo', '-']);
     const helper = fileURLToPath(new URL('crossing_desktop.py', import.meta.url));
-    const child = spawn('python3', ['-B', helper, resolve(input)], {stdio: ['pipe', 'pipe', 'inherit']});
+    const child = spawn('python3', ['-B', helper, resolve(executable)], {stdio: ['pipe', 'pipe', 'inherit']});
     const closed = once(child, 'close');
     const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
     async function next(command) {
@@ -110,9 +110,10 @@ async function vulkan(atlasFile) {
         return {
             selected, adapter: selected.adapter, atlas, close,
             async frame() {
-                const raw = Buffer.from((await next('frame')).frame, 'base64');
+                const {frame, elapsedMs, peakRssKiB} = await next('frame');
+                const raw = Buffer.from(frame, 'base64');
                 const pixels = Buffer.from(sampleCenters({...size, data: raw}, {width: W, height: H, scale}));
-                return {pixels, raw};
+                return {pixels, raw, elapsedMs, peakRssKiB};
             },
             right: async down => assert.ok((await next(down ? 'down' : 'up')).ok),
             save(frame, path) {

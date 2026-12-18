@@ -414,7 +414,7 @@ jobs:
           cargo test --locked -p engine_physics_rapier2d --features solver --test stack --test polygon --test compound
           cargo test --locked -p engine_physics_rapier2d --features solver --target wasm32-wasip1 --test stack --test polygon --test compound
           cargo test --locked -p engine_scene --target wasm32-wasip1 --lib command_bus
-          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection --test review
+          cargo test --locked -p engine_scene --features materials --target wasm32-wasip1 --test tile_filter_upgrade --test game_projection --test review --test storage_baseline
           cargo test --locked -p engine_save --target wasm32-wasip1 --test portable
           cargo test --locked -p engine_core --features profiling --target wasm32-wasip1 --lib profiling
           cargo test --locked -p engine_playtest --lib town_gate
