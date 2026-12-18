@@ -1,13 +1,12 @@
 //! Applying an [`UpgradePlan`] to a project folder on a desktop file system.
 //!
 //! - [`inspect`] scans the project and plans in memory. It writes nothing.
-//! - [`apply`] re-plans, requires the reviewed `plan_id`, copies every original into
-//!   `.patina-upgrade/<id>/before/`, writes each new file beside its target, then renames them
-//!   into place, checking each target's bytes again just before its rename. If any write,
-//!   check or rename fails, every file already replaced is put back and the created ones
-//!   removed, so the project is as it was.
-//! - [`restore`] undoes an applied (or interrupted) upgrade from its backup, refusing any file
-//!   edited since the upgrade.
+//! - [`with_project_read`] pins a complete generation while the host loads it.
+//! - [`apply`] re-plans, requires the reviewed `plan_id`, backs up the originals and verifies
+//!   all staged outputs before publishing them in dependency order.
+//! - [`restore`] checks all backups and later edits before reversing that order. Either
+//!   operation can stop mid-publication. The journal then gates ordinary readers until a
+//!   restore completes, including when a later edit prevents automatic rollback.
 //!
 //! Each upgrade keeps a record (`.patina-upgrade/<id>/record.json`) with its actor, files,
 //! hashes, status and full report, plus a plain-text `report.txt`. Applying and restoring hold
@@ -17,11 +16,14 @@
 //! and the rename, so the window is kept to one file's check and rename. Hosts that hold
 //! documents in memory (Studio, the MCP server) require them saved before applying.
 
-use crate::{PlanStatus, Registry, UpgradePlan};
+mod record;
+pub use crate::MAX_UPGRADE_FILE_BYTES;
+use crate::{Edit, PlanStatus, Registry, UpgradePlan};
 use engine_core::digest::sha256_hex;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs, io,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -30,8 +32,6 @@ use std::{
 /// The folder, at the project root, that keeps upgrade backups and records. Project scans skip
 /// folders whose names start with a dot.
 pub const UPGRADE_DIR: &str = ".patina-upgrade";
-/// Largest file an upgrade reads, in bytes. A policy limit.
-pub const MAX_UPGRADE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Most files a project scan lists. A policy limit.
 pub const MAX_SCAN_FILES: u64 = 200_000;
 /// Deepest folder a project scan enters below the root. A policy limit.
@@ -40,12 +40,10 @@ pub const MAX_SCAN_DEPTH: u32 = 32;
 pub const MAX_HISTORY: usize = 256;
 /// Most skipped entries an inspection lists. A policy limit; the count is always exact.
 pub const MAX_SKIPPED_NOTES: usize = 64;
-const RECORD_FORMAT: &str = "patina.upgrade_record";
-const RECORD_VERSION: u32 = 1;
 const TMP_SUFFIX: &str = ".patina-upgrade-tmp";
 const LOCK_FILE: &str = "lock";
-/// A lock older than this, in seconds, is left by a Patina that stopped, and is taken over.
-/// A policy limit far beyond any real upgrade or restore.
+const ACCESS_FILE: &str = "access";
+/// The legacy lock expiry. Current writers also hold an OS lock, released on process exit.
 pub const LOCK_STALE_AFTER_S: u64 = 600;
 
 /// A structured upgrade failure.
@@ -214,11 +212,52 @@ pub fn scan_with_notes(root: &Path) -> Result<Scan, UpgradeError> {
     Ok(scan)
 }
 
+// Every component below the approved root must be a real directory. A missing ancestor
+// denotes an absent target, never permission to follow a link when the file is created.
+fn check_parents(root: &Path, rel: &str) -> Result<(), UpgradeError> {
+    let mut dir = root.to_path_buf();
+    let mut components = rel.split('/').peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() {
+            break;
+        }
+        dir.push(component);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !is_link(&meta) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(UpgradeError::io("upgrade.read_failed", rel, &e)),
+            Ok(_) => {
+                return Err(UpgradeError::new(
+                    "upgrade.unsafe_path",
+                    format!("An ancestor of {rel} is a link or not a directory."),
+                    "Use a regular directory inside the project, then inspect again.",
+                )
+                .at(rel));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
+}
+
 /// Reads a regular file of at most [`MAX_UPGRADE_FILE_BYTES`].
 fn read_capped(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    check_parents(root, rel).map_err(|e| e.message)?;
     let path = root.join(rel);
     let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
+    if !meta.is_file() || is_link(&meta) {
         return Err("Not a regular file (a link, folder or device).".into());
     }
     if meta.len() > MAX_UPGRADE_FILE_BYTES {
@@ -240,6 +279,7 @@ fn read_capped(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
 
 /// A file's current bytes, or `None` when it does not exist.
 fn read_optional(root: &Path, rel: &str) -> Result<Option<Vec<u8>>, UpgradeError> {
+    check_parents(root, rel)?;
     match fs::symlink_metadata(root.join(rel)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(UpgradeError::io("upgrade.read_failed", rel, &e)),
@@ -259,7 +299,7 @@ fn read_optional(root: &Path, rel: &str) -> Result<Option<Vec<u8>>, UpgradeError
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Inspection {
     pub plan: UpgradePlan,
-    /// Upgrades whose apply never finished (the process stopped mid-way). Restore them first.
+    /// Upgrades whose apply or restore never finished. Restore them first.
     pub interrupted: Vec<RecordSummary>,
     /// Entries the scan could not look into (at most [`MAX_SKIPPED_NOTES`]).
     pub skipped: Vec<ScanNote>,
@@ -275,8 +315,27 @@ impl Inspection {
 
 /// Scans and plans the project in memory. Writes nothing.
 pub fn inspect(root: &Path, registry: &Registry) -> Result<Inspection, UpgradeError> {
-    let scan = scan_with_notes(root)?;
-    let mut files = scan.files;
+    let _guard = ReadGuard::take(root)?;
+    inspect_locked(root, registry).map(|(inspection, _)| inspection)
+}
+
+fn source_scan(root: &Path) -> Result<Scan, UpgradeError> {
+    let mut scan = scan_with_notes(root)?;
+    // Taking host leases after review cannot invalidate a plan. Keep the
+    // public scan faithful to disk, including lock files, outside planning.
+    scan.files.retain(|path| {
+        !(!path.contains('/') && path.starts_with(".patina-") && path.ends_with(".lock"))
+            && !path.ends_with(TMP_SUFFIX)
+    });
+    Ok(scan)
+}
+
+fn inspect_locked(
+    root: &Path,
+    registry: &Registry,
+) -> Result<(Inspection, Vec<String>), UpgradeError> {
+    let scan = source_scan(root)?;
+    let mut files = scan.files.clone();
     // A required file that exists as something else (a link or folder) is planned, so reading
     // it reports it, instead of the upgrade planning to create it over that entry.
     for path in registry.required_paths() {
@@ -285,67 +344,252 @@ pub fn inspect(root: &Path, registry: &Registry) -> Result<Inspection, UpgradeEr
         }
     }
     let plan = registry.plan(&files, &mut |rel| read_capped(root, rel));
-    let interrupted = history(root)?
-        .into_iter()
-        .filter(|r| r.status == "applying")
-        .collect();
-    Ok(Inspection {
-        plan,
-        interrupted,
-        skipped: scan.skipped,
-        skipped_count: scan.skipped_count,
+    let interrupted = summaries(root, true)?;
+    Ok((
+        Inspection {
+            plan,
+            interrupted,
+            skipped: scan.skipped,
+            skipped_count: scan.skipped_count,
+        },
+        scan.files,
+    ))
+}
+
+fn interrupted(id: u64) -> UpgradeError {
+    UpgradeError::new(
+        "upgrade.interrupted",
+        format!("Upgrade {id} stopped during apply or restore."),
+        format!("Restore upgrade {id} before opening the project or starting another upgrade."),
+    )
+    .at(&format!("{UPGRADE_DIR}/{id}/record.json"))
+}
+
+fn busy() -> UpgradeError {
+    UpgradeError::new(
+        "upgrade.busy",
+        "A project reader, upgrade or restore holds the project generation.",
+        "Wait for the operation to finish, then retry.",
+    )
+}
+
+struct Held(fs::File);
+
+impl Held {
+    fn take(file: fs::File, write: bool) -> Result<Self, UpgradeError> {
+        let lock = if write {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match lock {
+            Ok(()) => Ok(Self(file)),
+            Err(fs::TryLockError::WouldBlock) => Err(busy()),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(UpgradeError::io("upgrade.lock_failed", UPGRADE_DIR, &e))
+            }
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // A child process may still briefly hold a duplicated file descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+// Readers of a pristine, possibly read-only project must not create a lock file.
+// Coordinate with those readers on the root directory, including across the first
+// creation of the persistent access file.
+#[cfg(not(windows))]
+fn directory_guard(root: &Path, write: bool) -> Result<Held, UpgradeError> {
+    let dir = fs::File::open(root).map_err(|e| UpgradeError::io("upgrade.lock_failed", ".", &e))?;
+    Held::take(dir, write)
+}
+
+#[cfg(windows)]
+fn directory_guard(root: &Path, write: bool) -> Result<Held, UpgradeError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Windows byte-range locks do not work on directory handles. A reader opens
+    // the directory for listing. Excluding FILE_SHARE_READ conflicts in either order.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    if write {
+        options.share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    options.open(root).map(Held).map_err(|e| {
+        if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+            busy()
+        } else {
+            UpgradeError::io("upgrade.lock_failed", ".", &e)
+        }
     })
 }
 
-/// Holds `.patina-upgrade/lock` until dropped.
-struct Lock(PathBuf);
+fn regular_or_missing(root: &Path, rel: &str) -> Result<bool, UpgradeError> {
+    check_parents(root, rel)?;
+    match fs::symlink_metadata(root.join(rel)) {
+        Ok(m) if m.is_file() && !is_link(&m) => Ok(true),
+        Ok(_) => Err(UpgradeError::new(
+            "upgrade.unsafe_path",
+            format!("{rel} is not a regular project file."),
+            "Check the project folder and restore its original files.",
+        )
+        .at(rel)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(UpgradeError::io("upgrade.read_failed", rel, &e)),
+    }
+}
+
+/// Return whether a leftover marker was actually observed. If no marker
+/// existed, a concurrent legacy writer can still win the exclusive create.
+fn stale_marker(root: &Path) -> Result<bool, UpgradeError> {
+    let rel = format!("{UPGRADE_DIR}/{LOCK_FILE}");
+    let Some(bytes) = read_optional(root, &rel)? else {
+        return Ok(false);
+    };
+    // Every current marker was created while holding the OS access lock. Once
+    // that lock is ours, a remaining current marker belongs to a stopped writer.
+    if bytes.starts_with(b"patina-v2:") {
+        return Ok(true);
+    }
+    let taken = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|s| s.split_whitespace().next_back()?.parse::<u64>().ok());
+    if taken.is_some_and(|t| unix_seconds().saturating_sub(t) > LOCK_STALE_AFTER_S) {
+        Ok(true)
+    } else {
+        Err(busy())
+    }
+}
+
+struct ReadGuard {
+    _directory: Held,
+    _access: Option<Held>,
+}
+
+impl ReadGuard {
+    fn take(root: &Path) -> Result<Self, UpgradeError> {
+        let directory = directory_guard(root, false)?;
+        let rel = format!("{UPGRADE_DIR}/{ACCESS_FILE}");
+        let access = if regular_or_missing(root, &rel)? {
+            let file = fs::File::open(root.join(&rel))
+                .map_err(|e| UpgradeError::io("upgrade.lock_failed", &rel, &e))?;
+            Some(Held::take(file, false)?)
+        } else {
+            None
+        };
+        stale_marker(root)?;
+        Ok(Self {
+            _directory: directory,
+            _access: access,
+        })
+    }
+}
+
+/// Load a complete project generation. No lock file is created by a read.
+/// Readers may nest. While an upgrade or restore is incomplete, only the
+/// recovery operations ([`inspect`], [`history`], [`read_record`] and [`restore`])
+/// are available. Do not call [`apply`] or [`restore`] inside the closure.
+pub fn with_project_read<T>(root: &Path, read: impl FnOnce() -> T) -> Result<T, UpgradeError> {
+    if matches!(fs::symlink_metadata(root), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        return Ok(read());
+    }
+    let _reader = project_read(root)?;
+    Ok(read())
+}
+
+/// Keeps a project generation readable until the guard is dropped.
+#[must_use]
+pub struct ProjectRead {
+    _reader: ReadGuard,
+    generation: String,
+}
+
+impl ProjectRead {
+    /// Identity of the upgrades currently applied to this project. A client
+    /// retaining loaded documents can compare this before reusing its state.
+    pub fn generation(&self) -> &str {
+        &self.generation
+    }
+}
+
+/// Pin a complete generation of an existing project for a grouped load.
+pub fn project_read(root: &Path) -> Result<ProjectRead, UpgradeError> {
+    let reader = ReadGuard::take(root)?;
+    let mut applied = Vec::new();
+    if let Some(r) = collect_summaries(root, true, &mut applied)?.first() {
+        return Err(interrupted(r.id));
+    }
+    Ok(ProjectRead {
+        _reader: reader,
+        generation: sha256_hex(&applied),
+    })
+}
+
+/// A permanent access file provides process-lifetime exclusion even after the
+/// legacy marker's timeout. The marker still coordinates with older hosts.
+struct Lock {
+    marker: PathBuf,
+    _access: Held,
+}
 
 impl Lock {
     fn take(root: &Path, actor: &str) -> Result<Self, UpgradeError> {
+        let rel = format!("{UPGRADE_DIR}/{ACCESS_FILE}");
+        regular_or_missing(root, &rel)?;
         let base = root.join(UPGRADE_DIR);
         fs::create_dir_all(&base)
             .map_err(|e| UpgradeError::io("upgrade.backup_failed", UPGRADE_DIR, &e))?;
-        let path = base.join(LOCK_FILE);
-        let stale = fs::read_to_string(&path).ok().and_then(|text| {
-            let taken: u64 = text.split_whitespace().last()?.parse().ok()?;
-            Some(unix_seconds().saturating_sub(taken) > LOCK_STALE_AFTER_S)
-        });
-        if stale == Some(true) {
-            let _ = fs::remove_file(&path);
-        }
-        match fs::OpenOptions::new()
+        let access = fs::OpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
-            .open(&path)
+            .create(true)
+            .truncate(false)
+            .open(base.join(ACCESS_FILE))
+            .map_err(|e| UpgradeError::io("upgrade.lock_failed", &rel, &e))?;
+        let access = Held::take(access, true)?;
+        // Any reader that saw no access file still holds the directory. All
+        // later readers see the exclusively locked file, so let go of the
+        // directory before listing it (important for Windows share modes).
+        drop(directory_guard(root, true)?);
+        let marker = base.join(LOCK_FILE);
+        if stale_marker(root)?
+            && let Err(e) = fs::remove_file(&marker)
+            && e.kind() != io::ErrorKind::NotFound
         {
-            Ok(mut f) => {
-                let actor: String = actor
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .take(100)
-                    .collect();
-                let _ = writeln!(f, "{actor} {}", unix_seconds());
-                Ok(Self(path))
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(UpgradeError::new(
-                "upgrade.busy",
-                "Another upgrade or restore of this project is running.",
-                format!(
-                    "Wait for it to finish. A lock left by a Patina that stopped is taken over after {LOCK_STALE_AFTER_S} seconds, or delete {UPGRADE_DIR}/{LOCK_FILE} if no Patina is upgrading this project."
-                ),
-            )),
-            Err(e) => Err(UpgradeError::io(
-                "upgrade.backup_failed",
-                &format!("{UPGRADE_DIR}/{LOCK_FILE}"),
-                &e,
-            )),
+            return Err(UpgradeError::io("upgrade.lock_failed", LOCK_FILE, &e));
         }
+        let mut file = fs::File::create_new(&marker).map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                busy()
+            } else {
+                UpgradeError::io("upgrade.lock_failed", LOCK_FILE, &e)
+            }
+        })?;
+        let held = Self {
+            marker,
+            _access: access,
+        };
+        let actor: String = actor
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .take(100)
+            .collect();
+        writeln!(file, "patina-v2:{actor} {}", unix_seconds())
+            .map_err(|e| UpgradeError::io("upgrade.lock_failed", LOCK_FILE, &e))?;
+        Ok(held)
     }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.marker);
     }
 }
 
@@ -374,6 +618,10 @@ pub enum Fault {
     /// The process "stops" after this many renames: apply returns without rolling back or
     /// finishing its record, as a crash would leave it.
     StopAfterRenames(usize),
+    /// A save to a dependency or to a path that was already published.
+    EditPathBeforeRenameAt(usize, &'static str, &'static [u8]),
+    /// Damage a staged output before its read-back verification.
+    CorruptStageAt(usize),
 }
 
 /// Applies the reviewed plan. Refuses unless a fresh plan has the same `plan_id`, nothing
@@ -395,14 +643,10 @@ pub fn apply_with_fault(
     actor: &str,
     fault: Fault,
 ) -> Result<ApplyReceipt, UpgradeError> {
-    let lock = Lock::take(root, actor)?;
-    let inspection = inspect(root, registry)?;
+    let _lock = Lock::take(root, actor)?;
+    let (inspection, sources) = inspect_locked(root, registry)?;
     if let Some(r) = inspection.interrupted.first() {
-        return Err(UpgradeError::new(
-            "upgrade.interrupted",
-            format!("Upgrade {} stopped part-way and was never finished.", r.id),
-            format!("Restore upgrade {} first, then inspect again.", r.id),
-        ));
+        return Err(interrupted(r.id));
     }
     let plan = inspection.plan;
     if plan.plan_id != plan_id {
@@ -424,7 +668,7 @@ pub fn apply_with_fault(
             return Err(UpgradeError::new(
                 "upgrade.blocked",
                 format!(
-                    "{} file(s) block the upgrade; nothing was written.",
+                    "{} file(s) block the upgrade. Nothing was written.",
                     plan.counts.blocked
                 ),
                 "Read the report, fix what each blocked file names, and run the dry run again.",
@@ -433,203 +677,383 @@ pub fn apply_with_fault(
         PlanStatus::Ready => {}
     }
 
+    let edits = plan.edits();
+    let dirs = missing_parents(root, &edits)?;
     let (id, dir) = new_record_dir(root)?;
     let backup = format!("{UPGRADE_DIR}/{id}");
-    let mut record = json!({
-        "format": RECORD_FORMAT,
-        "format_version": RECORD_VERSION,
-        "id": id,
-        "plan_id": plan.plan_id,
-        "actor": actor,
-        "created_unix_s": unix_seconds(),
-        "status": "applying",
-        "error": null,
-        "files": plan.writes().iter().map(|(rel, w)| json!({
-            "path": rel,
-            "existed": w.original.is_some(),
-            "before_sha256": w.original.as_deref().map(sha256_hex),
-            "after_sha256": sha256_hex(w.text.as_bytes()),
-        })).collect::<Vec<_>>(),
-        "report": plan.to_json(),
-    });
-    // Until a rename happens, any failure leaves the project untouched: the record says so.
-    let abandon = |record: &mut Value, error: UpgradeError| -> UpgradeError {
-        record["status"] = json!("abandoned");
-        record["error"] = json!(error.message);
-        let _ = write_record(&dir, record);
-        error
+    let mut journal = record::new(id, actor, &plan, &edits, &dirs)?;
+    // An interrupted preparation cannot leave a mixed generation. Only the
+    // durable transition to applying, after all backups and staging, can.
+    journal["status"] = json!("abandoned");
+    write_record(&dir, &journal)?;
+    backup_originals(&dir, &edits, &plan.to_text())?;
+    let tx = Publication {
+        root,
+        dir: &dir,
+        id,
+        restoring: false,
+        fault,
     };
-    if let Err(e) = write_record(&dir, &record) {
-        return Err(abandon(&mut record, e));
-    }
-    if let Err(e) = backup_originals(&dir, &plan, &backup) {
-        return Err(abandon(&mut record, e));
-    }
-
-    match place_files(root, &plan, fault) {
-        Ok(()) => {}
-        Err(Placed::Untouched(error)) => return Err(abandon(&mut record, error)),
-        Err(Placed::Stopped) => {
-            return Ok(ApplyReceipt {
-                record: id,
-                backup,
-                files: Vec::new(),
-                plan,
-            });
-        }
-        Err(Placed::Failed { error, rolled_back }) => {
-            record["status"] = json!(if rolled_back {
-                "rolled_back"
-            } else {
-                "applying"
-            });
-            record["error"] = json!(error.message);
-            let saved = write_record(&dir, &record).is_ok();
-            let mut e = error;
-            e.hint = if rolled_back {
-                "Every original was put back. Fix the cause, then apply again.".into()
-            } else if saved {
-                format!(
-                    "Some originals could not be put back. Restore upgrade {id} to finish undoing it."
-                )
-            } else {
-                format!(
-                    "Some originals could not be put back and the record could not be updated. Copy them back from {backup}/before."
-                )
-            };
-            return Err(e);
-        }
-    }
-    record["status"] = json!("applied");
-    if let Err(e) = write_record(&dir, &record) {
-        return Err(UpgradeError::new(
-            "upgrade.record_failed",
-            format!(
-                "Every file was upgraded, but upgrade {id}'s record could not be marked applied: {}",
-                e.message
-            ),
-            format!(
-                "The project is upgraded. Restore upgrade {id} to undo it, or keep it; until one of those, new upgrades are refused."
-            ),
-        ));
-    }
-    drop(lock);
+    let done = tx.run(&mut journal, &edits, actor, |published| {
+        check_review(root, &sources, &plan, &edits, published)
+    })?;
+    let files = if done {
+        edits.iter().map(|e| e.path.to_owned()).collect()
+    } else {
+        Vec::new()
+    };
     Ok(ApplyReceipt {
         record: id,
         backup,
-        files: plan.writes().keys().cloned().collect(),
+        files,
         plan,
     })
 }
 
-fn backup_originals(dir: &Path, plan: &UpgradePlan, backup: &str) -> Result<(), UpgradeError> {
-    for (rel, w) in plan.writes() {
-        if let Some(before) = &w.original {
-            let dest = dir.join("before").join(rel);
+fn missing_parents(root: &Path, edits: &[Edit<'_>]) -> Result<Vec<String>, UpgradeError> {
+    let mut dirs = BTreeSet::new();
+    for edit in edits {
+        check_parents(root, edit.path)?;
+        if edit.after.is_some() {
+            let mut path = edit.path;
+            while let Some((dir, _)) = path.rsplit_once('/') {
+                if root
+                    .join(dir)
+                    .try_exists()
+                    .map_err(|e| UpgradeError::io("upgrade.read_failed", dir, &e))?
+                {
+                    break;
+                }
+                dirs.insert(dir.to_owned());
+                path = dir;
+            }
+        }
+    }
+    Ok(dirs.into_iter().collect())
+}
+
+fn remove_empty_dirs(root: &Path, journal: &Value) {
+    if let Some(dirs) = journal["created_dirs"].as_array() {
+        for dir in dirs.iter().rev().filter_map(Value::as_str) {
+            // Never remove a later save, or a directory which already existed.
+            if check_parents(root, dir).is_ok() {
+                let _ = fs::remove_dir(root.join(dir));
+            }
+        }
+    }
+}
+
+fn backup_originals(dir: &Path, edits: &[Edit<'_>], report: &str) -> Result<(), UpgradeError> {
+    for edit in edits {
+        if let Some(before) = edit.before {
+            let rel = format!("before/{}", edit.path);
+            let dest = dir.join(&rel);
+            check_parents(dir, &rel)?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)
-                    .map_err(|e| UpgradeError::io("upgrade.backup_failed", rel, &e))?;
+                    .map_err(|e| UpgradeError::io("upgrade.backup_failed", edit.path, &e))?;
             }
-            write_synced(&dest, before)
-                .map_err(|e| UpgradeError::io("upgrade.backup_failed", rel, &e))?;
+            write_new(&dest, before)
+                .and_then(|()| sync_parent(&dest))
+                .map_err(|e| UpgradeError::io("upgrade.backup_failed", edit.path, &e))?;
+            if read_capped(dir, &rel).as_deref() != Ok(before) {
+                return Err(record::damaged(format!(
+                    "Could not verify the backup of {}.",
+                    edit.path
+                ))
+                .at(edit.path));
+            }
         }
     }
-    write_synced(&dir.join("report.txt"), plan.to_text().as_bytes())
-        .map_err(|e| UpgradeError::io("upgrade.backup_failed", backup, &e))
+    write_new(&dir.join("report.txt"), report.as_bytes())
+        .map_err(|e| UpgradeError::io("upgrade.backup_failed", "report.txt", &e))
 }
 
-enum Placed {
-    /// Nothing in the project was replaced.
-    Untouched(UpgradeError),
-    Stopped,
-    Failed {
-        error: UpgradeError,
-        rolled_back: bool,
-    },
-}
-
-fn place_files(root: &Path, plan: &UpgradePlan, fault: Fault) -> Result<(), Placed> {
-    let writes: Vec<(&String, &crate::PendingWrite)> = plan.writes().iter().collect();
-    let tmp_of = |rel: &str| root.join(format!("{rel}{TMP_SUFFIX}"));
-    let remove_tmps = || {
-        for (rel, _) in &writes {
-            let _ = fs::remove_file(tmp_of(rel));
+// The plan also binds unmodified inputs and the names seen by migration
+// steps. Check both after staging and before certifying the new generation.
+fn check_review(
+    root: &Path,
+    sources: &[String],
+    plan: &UpgradePlan,
+    edits: &[Edit<'_>],
+    published: bool,
+) -> Result<(), UpgradeError> {
+    let paths: BTreeSet<_> = edits.iter().map(|e| e.path).collect();
+    for input in &plan.inputs {
+        if paths.contains(input.path.as_str()) {
+            continue;
         }
-    };
-    for (rel, w) in &writes {
-        let target = root.join(rel);
-        let written = target
-            .parent()
-            .map_or(Ok(()), fs::create_dir_all)
-            .and_then(|()| {
-                // A leftover from a stopped upgrade carries our suffix; it is ours to replace.
-                let _ = fs::remove_file(tmp_of(rel));
-                write_new(&tmp_of(rel), w.text.as_bytes())
-            });
-        if let Err(e) = written {
-            remove_tmps();
-            return Err(Placed::Untouched(UpgradeError::io(
-                "upgrade.write_failed",
-                rel,
-                &e,
-            )));
+        let current = read_optional(root, &input.path)?;
+        let identity = current.as_deref().map(sha256_hex);
+        if identity.as_ref() != input.before.as_ref().map(|b| &b.sha256) {
+            return Err(UpgradeError::stale(&input.path));
         }
     }
-    for (i, (rel, w)) in writes.iter().enumerate() {
-        if fault == Fault::StopAfterRenames(i) {
-            return Err(Placed::Stopped);
-        }
-        if let Fault::EditBeforeRenameAt(at, edit) = fault
-            && at == i
-        {
-            let _ = fs::write(root.join(rel), edit);
-        }
-        // The target must still be exactly what was planned: never replace a later save.
-        let outcome = match read_optional(root, rel) {
-            Ok(now) if now == w.original => {
-                if fault == Fault::FailRenameAt(i) {
-                    Err(UpgradeError::io(
-                        "upgrade.write_failed",
-                        rel,
-                        &io::Error::other("injected rename failure"),
-                    ))
-                } else {
-                    fs::rename(tmp_of(rel), root.join(rel))
-                        .map_err(|e| UpgradeError::io("upgrade.write_failed", rel, &e))
-                }
-            }
-            Ok(_) => Err(UpgradeError::stale(rel)),
-            Err(e) => Err(e),
-        };
-        if let Err(error) = outcome {
-            let rolled_back = roll_back(root, &writes[..i]);
-            remove_tmps();
-            return Err(if i == 0 {
-                Placed::Untouched(error)
+    let mut expected: BTreeSet<_> = sources.iter().map(String::as_str).collect();
+    if published {
+        for edit in edits {
+            if edit.after.is_some() {
+                expected.insert(edit.path);
             } else {
-                Placed::Failed { error, rolled_back }
-            });
+                expected.remove(edit.path);
+            }
         }
+    }
+    let scan = source_scan(root)?;
+    let current: BTreeSet<_> = scan.files.iter().map(String::as_str).collect();
+    if let Some(changed) = expected.symmetric_difference(&current).next() {
+        return Err(UpgradeError::stale(changed));
     }
     Ok(())
 }
 
-/// Puts back the originals of files already replaced. Returns whether every one went back.
-fn roll_back(root: &Path, placed: &[(&String, &crate::PendingWrite)]) -> bool {
-    let mut ok = true;
-    for (rel, w) in placed.iter().rev() {
-        let target = root.join(rel);
-        let restored = match &w.original {
-            Some(before) => {
-                let tmp = root.join(format!("{rel}{TMP_SUFFIX}"));
-                let _ = fs::remove_file(&tmp);
-                write_new(&tmp, before).and_then(|()| fs::rename(&tmp, &target))
-            }
-            None => fs::remove_file(&target),
+/// Both directions use the same prepare, publish, verify and rollback protocol.
+/// `before` and `after` below always refer to the direction being executed.
+struct Publication<'a> {
+    root: &'a Path,
+    dir: &'a Path,
+    id: u64,
+    restoring: bool,
+    fault: Fault,
+}
+
+impl Publication<'_> {
+    fn error(&self, path: &str, err: &io::Error) -> UpgradeError {
+        let code = if self.restoring {
+            "upgrade.restore_failed"
+        } else {
+            "upgrade.write_failed"
         };
-        ok &= restored.is_ok();
+        UpgradeError::io(code, path, err)
     }
-    ok
+
+    fn check(&self, path: &str, expected: Option<&[u8]>) -> Result<(), UpgradeError> {
+        if read_optional(self.root, path)?.as_deref() == expected {
+            Ok(())
+        } else if self.restoring {
+            Err(changed(self.id, path))
+        } else {
+            Err(UpgradeError::stale(path))
+        }
+    }
+
+    fn staged(&self, path: &str) -> String {
+        format!("stage-{}", sha256_hex(path.as_bytes()))
+    }
+
+    fn stage(&self, edits: &[Edit<'_>]) -> Result<(), UpgradeError> {
+        for (i, edit) in edits.iter().enumerate() {
+            let Some(bytes) = edit.after else { continue };
+            let temp = self.dir.join(self.staged(edit.path));
+            write_new(&temp, bytes).map_err(|e| self.error(edit.path, &e))?;
+            if self.fault == Fault::CorruptStageAt(i) {
+                fs::write(
+                    &temp,
+                    if bytes.is_empty() {
+                        b"x".as_slice()
+                    } else {
+                        b""
+                    },
+                )
+                .map_err(|e| self.error(edit.path, &e))?;
+            }
+        }
+        for edit in edits {
+            self.verify_stage(*edit)?;
+            self.check(edit.path, edit.before)?;
+        }
+        Ok(())
+    }
+
+    fn verify_stage(&self, edit: Edit<'_>) -> Result<(), UpgradeError> {
+        if let Some(bytes) = edit.after
+            && read_capped(self.dir, &self.staged(edit.path)).as_deref() != Ok(bytes)
+        {
+            return Err(self.error(
+                edit.path,
+                &io::Error::other("Staged data did not match its reviewed bytes."),
+            ));
+        }
+        Ok(())
+    }
+
+    fn clear_stages(&self, edits: &[Edit<'_>]) {
+        for edit in edits {
+            let _ = fs::remove_file(self.dir.join(self.staged(edit.path)));
+        }
+    }
+
+    fn place(&self, edit: Edit<'_>) -> Result<(), UpgradeError> {
+        let dest = self.root.join(edit.path);
+        let stage = self.dir.join(self.staged(edit.path));
+        if edit.before.is_none()
+            && let Some(parent) = dest.parent()
+        {
+            check_parents(self.root, edit.path)?;
+            fs::create_dir_all(parent).map_err(|e| self.error(edit.path, &e))?;
+        }
+        self.verify_stage(edit)?;
+        self.check(edit.path, edit.before)?;
+        let result = match (edit.before, edit.after) {
+            // An exclusive create cannot replace a new save that lands after
+            // the absence check. Both names point at the verified staged file.
+            (None, Some(_)) => fs::hard_link(stage, dest),
+            (Some(_), Some(_)) => fs::rename(stage, dest),
+            (Some(_), None) => fs::remove_file(dest),
+            (None, None) => Ok(()),
+        };
+        result.map_err(|e| self.error(edit.path, &e))
+    }
+
+    fn undo(&self, edits: &[Edit<'_>]) -> Option<String> {
+        let mut failed = None;
+        for edit in edits.iter().rev() {
+            let result = (|| {
+                if read_optional(self.root, edit.path)?.as_deref() == edit.before {
+                    return Ok(());
+                }
+                if let Some(bytes) = edit.before {
+                    let temp = self.dir.join(self.staged(edit.path));
+                    write_new(&temp, bytes).map_err(|e| self.error(edit.path, &e))?;
+                }
+                // Roll back only while the path still contains our output.
+                self.place(Edit {
+                    path: edit.path,
+                    before: edit.after,
+                    after: edit.before,
+                })?;
+                sync_parent(&self.root.join(edit.path)).map_err(|e| self.error(edit.path, &e))
+            })();
+            if result.is_err() && failed.is_none() {
+                failed = Some(edit.path.to_owned());
+            }
+        }
+        failed
+    }
+
+    fn inject(&self, index: usize, path: &str) -> Result<(), UpgradeError> {
+        let write = match self.fault {
+            Fault::EditBeforeRenameAt(i, text) if i == index => Some((path, text.as_bytes())),
+            Fault::EditPathBeforeRenameAt(i, target, bytes) if i == index => Some((target, bytes)),
+            Fault::FailRenameAt(i) if i == index => {
+                return Err(self.error(path, &io::Error::other("Injected publication failure.")));
+            }
+            _ => None,
+        };
+        if let Some((target, bytes)) = write {
+            if !crate::valid_output_path(target) {
+                return Err(UpgradeError::stale(target));
+            }
+            regular_or_missing(self.root, target)?;
+            fs::write(self.root.join(target), bytes).map_err(|e| self.error(target, &e))?;
+        }
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        journal: &mut Value,
+        edits: &[Edit<'_>],
+        actor: &str,
+        review: impl Fn(bool) -> Result<(), UpgradeError>,
+    ) -> Result<bool, UpgradeError> {
+        let prior = journal["status"].clone();
+        let active = if self.restoring {
+            "restoring"
+        } else {
+            "applying"
+        };
+        let mut placed = 0;
+        let mut started = false;
+        let outcome: Result<bool, UpgradeError> = (|| {
+            self.stage(edits)?;
+            review(false)?;
+            journal["status"] = json!(active);
+            write_record(self.dir, journal)?;
+            started = true;
+            for (i, &edit) in edits.iter().enumerate() {
+                if self.fault == Fault::StopAfterRenames(i) {
+                    return Ok(false);
+                }
+                self.inject(i, edit.path)?;
+                self.place(edit)?;
+                placed = i + 1;
+                sync_parent(&self.root.join(edit.path)).map_err(|e| self.error(edit.path, &e))?;
+            }
+            if self.fault == Fault::StopAfterRenames(placed) {
+                return Ok(false);
+            }
+            for edit in edits {
+                self.check(edit.path, edit.after)?;
+            }
+            review(true)?;
+            journal["status"] = json!(if self.restoring {
+                "restored"
+            } else {
+                "applied"
+            });
+            if self.restoring {
+                journal["restored_by"] = json!(actor);
+                journal["restored_unix_s"] = json!(unix_seconds());
+            }
+            write_record(self.dir, journal)?;
+            Ok(true)
+        })();
+        if matches!(outcome, Ok(false)) {
+            // Preserve the same working files a stopped process would leave.
+            return outcome;
+        }
+        self.clear_stages(edits);
+        let Err(mut error) = outcome else {
+            return outcome;
+        };
+        if !started {
+            return Err(error);
+        }
+        let failed = self.undo(&edits[..placed]);
+        self.clear_stages(edits);
+        journal["error"] = json!(error.message);
+        if let Some(path) = failed {
+            journal["status"] = json!(active);
+            let _ = write_record(self.dir, journal);
+            return Err(UpgradeError::new(
+                "upgrade.rollback_incomplete",
+                format!("{} Could not roll back {path} without risking a later edit.", error.message),
+                format!("Keep a copy of {path}. Compare it with upgrade {} and restore that upgrade to finish recovery.", self.id),
+            ).at(&path));
+        }
+        journal["status"] = if self.restoring || placed == 0 {
+            prior
+        } else {
+            json!("rolled_back")
+        };
+        if !self.restoring {
+            remove_empty_dirs(self.root, journal);
+        }
+        if write_record(self.dir, journal).is_err() {
+            error.hint = format!(
+                "The files were rolled back. Restore upgrade {} to close the interrupted journal.",
+                self.id
+            );
+        } else if placed > 0 {
+            error.hint = format!("Every original was put back. {}", error.hint);
+        }
+        Err(error)
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent(_path: &Path) -> io::Result<()> {
+    // Rust provides no portable directory fsync. File contents are synced on all hosts.
+    Ok(())
 }
 
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -637,12 +1061,6 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()
-}
-
-fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut f = fs::File::create(path)?;
     f.write_all(bytes)?;
     f.sync_all()
 }
@@ -655,10 +1073,19 @@ fn write_record(dir: &Path, record: &Value) -> Result<(), UpgradeError> {
             "Report this with the project folder.",
         )
     })?;
+    if !matches!(u64::try_from(text.len()), Ok(n) if n <= MAX_UPGRADE_FILE_BYTES) {
+        return Err(UpgradeError::new(
+            "upgrade.record_failed",
+            format!("The recovery journal exceeds the {MAX_UPGRADE_FILE_BYTES}-byte read limit."),
+            "Split the upgrade or use a build with a larger journal limit.",
+        )
+        .at("record.json"));
+    }
     let tmp = dir.join(format!("record.json{TMP_SUFFIX}"));
     let _ = fs::remove_file(&tmp);
     write_new(&tmp, text.as_bytes())
         .and_then(|()| fs::rename(&tmp, dir.join("record.json")))
+        .and_then(|()| sync_parent(&tmp))
         .map_err(|e| UpgradeError::io("upgrade.record_failed", "record.json", &e))
 }
 
@@ -681,9 +1108,14 @@ fn new_record_dir(root: &Path) -> Result<(u64, PathBuf), UpgradeError> {
     for _ in 0..16 {
         let dir = base.join(next.to_string());
         match fs::create_dir(&dir) {
-            Ok(()) => return Ok((next, dir)),
+            Ok(()) => {
+                sync_parent(&dir)
+                    .map_err(|e| UpgradeError::io("upgrade.backup_failed", UPGRADE_DIR, &e))?;
+                return Ok((next, dir));
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                next = next.saturating_add(1);
+                let Some(n) = next.checked_add(1) else { break };
+                next = n;
             }
             Err(e) => return Err(UpgradeError::io("upgrade.backup_failed", UPGRADE_DIR, &e)),
         }
@@ -702,12 +1134,30 @@ fn record_ids(root: &Path) -> Result<Vec<u64>, UpgradeError> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(UpgradeError::io("upgrade.read_failed", UPGRADE_DIR, &e)),
     };
-    let mut ids: Vec<u64> = entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok())
-        .filter(|n| *n > 0)
-        .collect();
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| UpgradeError::io("upgrade.read_failed", UPGRADE_DIR, &e))?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if id == 0 {
+            continue;
+        }
+        if !entry
+            .file_type()
+            .map_err(|e| UpgradeError::io("upgrade.read_failed", UPGRADE_DIR, &e))?
+            .is_dir()
+        {
+            return Err(record::damaged(format!(
+                "Upgrade {id} is not a record directory."
+            )));
+        }
+        ids.push(id);
+    }
     ids.sort_unstable();
     Ok(ids)
 }
@@ -722,7 +1172,7 @@ fn unix_seconds() -> u64 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecordSummary {
     pub id: u64,
-    /// `applying` (stopped part-way), `applied`, `rolled_back`, `abandoned` or `restored`.
+    /// `applying` or `restoring` (stopped part-way), `applied`, `rolled_back`, `abandoned` or `restored`.
     pub status: String,
     pub actor: String,
     pub created_unix_s: u64,
@@ -732,64 +1182,73 @@ pub struct RecordSummary {
 
 /// The project's upgrade records, oldest first (at most [`MAX_HISTORY`], the newest).
 pub fn history(root: &Path) -> Result<Vec<RecordSummary>, UpgradeError> {
+    let _guard = ReadGuard::take(root)?;
+    summaries(root, false)
+}
+
+// Never truncate the search for an interrupted transaction to the history
+// display limit. Never silently skip an unreadable or future journal.
+fn summaries(root: &Path, interrupted_only: bool) -> Result<Vec<RecordSummary>, UpgradeError> {
+    collect_summaries(root, interrupted_only, &mut Vec::new())
+}
+
+fn collect_summaries(
+    root: &Path,
+    interrupted_only: bool,
+    applied: &mut Vec<u8>,
+) -> Result<Vec<RecordSummary>, UpgradeError> {
     let ids = record_ids(root)?;
-    let skip = ids.len().saturating_sub(MAX_HISTORY);
+    let skip = if interrupted_only {
+        0
+    } else {
+        ids.len().saturating_sub(MAX_HISTORY)
+    };
     let mut out = Vec::new();
     for id in ids.into_iter().skip(skip) {
-        let Ok(r) = read_record(root, id) else {
+        let dir = root.join(UPGRADE_DIR).join(id.to_string());
+        if !dir.join("record.json").try_exists().unwrap_or(true)
+            && fs::read_dir(&dir).is_ok_and(|mut d| {
+                d.all(|e| {
+                    e.is_ok_and(|entry| {
+                        entry.file_name() == format!("record.json{TMP_SUFFIX}").as_str()
+                            && entry.file_type().is_ok_and(|k| k.is_file())
+                    })
+                })
+            })
+        {
+            // Reserved the ID, possibly staged the first record, but never
+            // published it. Any other entry could belong to a real backup.
             continue;
-        };
+        }
+        let r = record::read(root, id)?;
         let text = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let status = text("status");
+        if status == "applied" {
+            // Each frame is exactly u64 LE followed by 64 lowercase hex bytes.
+            applied.extend_from_slice(&id.to_le_bytes());
+            applied.extend_from_slice(sha256_hex(text("plan_id").as_bytes()).as_bytes());
+        }
+        if interrupted_only && !matches!(status.as_str(), "applying" | "restoring") {
+            continue;
+        }
+        let files = r["files"].as_array().map_or(0, Vec::len);
         out.push(RecordSummary {
             id,
-            status: text("status"),
+            status,
             actor: text("actor"),
-            created_unix_s: r.get("created_unix_s").and_then(Value::as_u64).unwrap_or(0),
-            files: r
-                .get("files")
-                .and_then(Value::as_array)
-                .map_or(0, |a| u64::try_from(a.len()).unwrap_or(u64::MAX)),
+            created_unix_s: r["created_unix_s"].as_u64().unwrap_or(0),
+            files: u64::try_from(files)
+                .map_err(|_| record::damaged("Too many files in the upgrade record."))?,
             plan_id: text("plan_id"),
         });
     }
     Ok(out)
 }
 
-/// An upgrade's full record: actor, files and hashes, status and the report.
+/// An upgrade's original record, including the report that was reviewed.
 pub fn read_record(root: &Path, id: u64) -> Result<Value, UpgradeError> {
-    let rel = format!("{UPGRADE_DIR}/{id}/record.json");
-    let bytes = read_capped(root, &rel).map_err(|e| {
-        UpgradeError::new(
-            "upgrade.no_record",
-            format!("Upgrade {id} has no readable record: {e}"),
-            "List the project's upgrades and use one of their IDs.",
-        )
-    })?;
-    let record: Value = serde_json::from_slice(&bytes).map_err(|e| {
-        UpgradeError::new(
-            "upgrade.no_record",
-            format!("Upgrade {id}'s record is not valid JSON: {e}"),
-            "The record is damaged; restore files from the backup folder by hand.",
-        )
-    })?;
-    if record.get("format").and_then(Value::as_str) != Some(RECORD_FORMAT) {
-        return Err(UpgradeError::new(
-            "upgrade.no_record",
-            format!("Upgrade {id}'s record is not an upgrade record."),
-            "List the project's upgrades and use one of their IDs.",
-        ));
-    }
-    let version = crate::version_field(&record, "format_version", 0).unwrap_or(u32::MAX);
-    if version != RECORD_VERSION {
-        return Err(UpgradeError::new(
-            "upgrade.future_record",
-            format!(
-                "Upgrade {id}'s record is version {version}; this build reads version {RECORD_VERSION}."
-            ),
-            "Restore it with the Patina that applied it.",
-        ));
-    }
-    Ok(record)
+    let _guard = ReadGuard::take(root)?;
+    record::read(root, id)
 }
 
 /// What [`restore`] did.
@@ -797,6 +1256,7 @@ pub fn read_record(root: &Path, id: u64) -> Result<Value, UpgradeError> {
 pub struct RestoreReceipt {
     pub record: u64,
     /// `restored`, or `abandoned` for a stopped upgrade that never placed a file.
+    /// A simulated stop during restore returns `restoring`.
     pub status: &'static str,
     /// Files put back to their originals.
     pub restored: Vec<String>,
@@ -807,159 +1267,59 @@ pub struct RestoreReceipt {
     pub unchanged: Vec<String>,
 }
 
-/// Whether a project-relative path from a record is plain: `/`-separated names, no root,
-/// drive, backslash, `.` or `..`.
-fn plain_rel(rel: &str) -> bool {
-    !rel.is_empty()
-        && !rel.contains('\\')
-        && !rel.contains(':')
-        && rel
-            .split('/')
-            .all(|s| !s.is_empty() && s != "." && s != "..")
+fn changed(id: u64, path: &str) -> UpgradeError {
+    UpgradeError::new(
+        "upgrade.changed_since_upgrade",
+        format!("{path} changed after upgrade {id}. The later edit was kept."),
+        format!("Keep a copy of {path}. Compare with {UPGRADE_DIR}/{id}/before, then restore the expected version and retry."),
+    ).at(path)
 }
 
-/// Undoes an applied or interrupted upgrade from its backup. Refuses if any file it touched
-/// was edited since, so later work is never overwritten. An interrupted upgrade that never
-/// placed a file is closed as `abandoned` without touching anything.
+fn charge(bytes: &[u8], remaining: &mut u64) -> Result<(), UpgradeError> {
+    *remaining = u64::try_from(bytes.len()).ok()
+        .and_then(|len| remaining.checked_sub(len))
+        .ok_or_else(|| UpgradeError::new(
+            "upgrade.transaction_too_large",
+            "The restore exceeds the transaction byte limit.",
+            "Use a build supporting a larger transaction, or recover files from the backup by hand.",
+        ))?;
+    Ok(())
+}
+
+/// Undoes an applied or interrupted upgrade. A stopped restore is resumable
+/// with the same record ID. Already restored files are kept unchanged.
 pub fn restore(root: &Path, id: u64, actor: &str) -> Result<RestoreReceipt, UpgradeError> {
+    restore_with_fault(root, id, actor, Fault::None)
+}
+
+#[doc(hidden)]
+pub fn restore_with_fault(
+    root: &Path,
+    id: u64,
+    actor: &str,
+    fault: Fault,
+) -> Result<RestoreReceipt, UpgradeError> {
     let _lock = Lock::take(root, actor)?;
-    let mut record = read_record(root, id)?;
-    let status = record
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if !matches!(status.as_str(), "applied" | "applying") {
+    let doc = record::read(root, id)?;
+    if let Some(r) = summaries(root, true)?.iter().find(|r| r.id != id) {
+        return Err(interrupted(r.id));
+    }
+    if !matches!(
+        doc["status"].as_str(),
+        Some("applied" | "applying" | "restoring")
+    ) {
         return Err(UpgradeError::new(
             "upgrade.nothing_to_restore",
-            format!("Upgrade {id} is {status}; its files are already the originals."),
+            format!(
+                "Upgrade {id} is {}. Its files are already the originals.",
+                doc["status"]
+            ),
             "Nothing to restore.",
         ));
     }
+    let legacy = doc["format_version"] == 1;
+    let (mut journal, entries) = record::for_restore(doc).map_err(record::damaged)?;
     let dir = root.join(UPGRADE_DIR).join(id.to_string());
-    let files = record
-        .get("files")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    struct Entry {
-        rel: String,
-        existed: bool,
-        before: Option<String>,
-        after: String,
-    }
-    let mut entries = Vec::new();
-    for f in &files {
-        let rel = f
-            .get("path")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if !plain_rel(&rel) {
-            return Err(UpgradeError::new(
-                "upgrade.backup_damaged",
-                format!("Upgrade {id}'s record names an unsafe path `{rel}`."),
-                "The record is damaged; restore files from the backup folder by hand.",
-            ));
-        }
-        entries.push(Entry {
-            existed: f.get("existed").and_then(Value::as_bool).unwrap_or(true),
-            before: f
-                .get("before_sha256")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            after: f
-                .get("after_sha256")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            rel,
-        });
-    }
-    // Decide every file first; change nothing unless every file can be restored.
-    enum Action {
-        PutBack(Vec<u8>, String),
-        Remove(String),
-        Keep,
-    }
-    let mut actions = Vec::new();
-    let mut edited = Vec::new();
-    let mut placed_any = false;
-    for e in &entries {
-        let now = read_optional(root, &e.rel)?;
-        let now_hash = now.as_deref().map(sha256_hex);
-        let at_after = now_hash.as_deref() == Some(e.after.as_str());
-        placed_any |= at_after;
-        let action = if e.existed {
-            if now_hash.is_some() && now_hash == e.before {
-                Action::Keep
-            } else if at_after {
-                let backup_rel = format!("{UPGRADE_DIR}/{id}/before/{}", e.rel);
-                let bytes = read_capped(root, &backup_rel).map_err(|err| {
-                    UpgradeError::new(
-                        "upgrade.backup_damaged",
-                        format!("The backup of {} is missing or unreadable: {err}", e.rel),
-                        "Restore the file from your own copy.",
-                    )
-                    .at(&e.rel)
-                })?;
-                if Some(sha256_hex(&bytes)) != e.before {
-                    return Err(UpgradeError::new(
-                        "upgrade.backup_damaged",
-                        format!("The backup of {} does not match its recorded hash.", e.rel),
-                        "Restore the file from your own copy.",
-                    )
-                    .at(&e.rel));
-                }
-                Action::PutBack(bytes, e.after.clone())
-            } else {
-                edited.push(e.rel.clone());
-                Action::Keep
-            }
-        } else if now.is_none() {
-            Action::Keep
-        } else if at_after {
-            Action::Remove(e.after.clone())
-        } else {
-            edited.push(e.rel.clone());
-            Action::Keep
-        };
-        actions.push(action);
-    }
-    let remove_tmps = || {
-        // A stopped apply can leave new files beside their targets; they carry our suffix.
-        for e in &entries {
-            let _ = fs::remove_file(root.join(format!("{}{TMP_SUFFIX}", e.rel)));
-        }
-    };
-    if status == "applying" && !placed_any {
-        // The upgrade stopped before placing anything: every file is the original or someone's
-        // later edit, and neither is the upgrade's to touch.
-        remove_tmps();
-        record["status"] = json!("abandoned");
-        record["closed_by"] = json!(actor);
-        record["closed_unix_s"] = json!(unix_seconds());
-        write_record(&dir, &record)?;
-        return Ok(RestoreReceipt {
-            record: id,
-            status: "abandoned",
-            restored: Vec::new(),
-            removed: Vec::new(),
-            unchanged: entries.iter().map(|e| e.rel.clone()).collect(),
-        });
-    }
-    if !edited.is_empty() {
-        return Err(UpgradeError::new(
-            "upgrade.changed_since_upgrade",
-            format!(
-                "These files were edited after upgrade {id}: {}. Nothing was restored.",
-                edited.join(", ")
-            ),
-            format!(
-                "Keep copies of your edits, then restore the originals by hand from {UPGRADE_DIR}/{id}/before."
-            ),
-        ));
-    }
     let mut receipt = RestoreReceipt {
         record: id,
         status: "restored",
@@ -967,51 +1327,204 @@ pub fn restore(root: &Path, id: u64, actor: &str) -> Result<RestoreReceipt, Upgr
         removed: Vec::new(),
         unchanged: Vec::new(),
     };
-    for (e, action) in entries.iter().zip(actions) {
-        let target = root.join(&e.rel);
-        // Each file is checked again just before it changes: never replace a later save.
-        let still = |after: &str| -> Result<(), UpgradeError> {
-            let now = read_optional(root, &e.rel)?;
-            if now.as_deref().map(sha256_hex).as_deref() == Some(after) {
-                Ok(())
-            } else {
-                Err(UpgradeError::new(
-                    "upgrade.changed_since_upgrade",
-                    format!("{} changed while the restore was running.", e.rel),
-                    format!(
-                        "Restore upgrade {id} again; files already put back are kept as originals."
-                    ),
-                )
-                .at(&e.rel))
+    // Keep the actual pre-restore bytes for a conditional rollback in the
+    // opposite direction. Validate every backup, even for an already restored file.
+    let mut actions = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut conflict = None;
+    let mut incomplete_backup = None;
+    let mut remaining = crate::MAX_TRANSACTION_BYTES;
+    for entry in &entries {
+        let now = read_optional(root, &entry.path)?;
+        let hash = now.as_deref().map(sha256_hex);
+        let before = match &entry.before {
+            None => None,
+            Some(expected) => {
+                let rel = format!("before/{}", entry.path);
+                let data = read_capped(&dir, &rel).and_then(|bytes| {
+                    if sha256_hex(&bytes) == *expected {
+                        Ok(bytes)
+                    } else {
+                        Err("The backup does not match its recorded hash.".into())
+                    }
+                });
+                match data {
+                    Ok(bytes) => Some(bytes),
+                    Err(reason) => {
+                        let error = record::damaged(format!(
+                            "Cannot verify the backup of {}. {reason}",
+                            entry.path
+                        ))
+                        .at(&entry.path);
+                        // V1 marked the journal applying before writing its backups.
+                        // A stop there can be abandoned only if nothing was placed.
+                        if legacy && journal["status"] == "applying" && hash != entry.after {
+                            incomplete_backup = Some(error);
+                            None
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                }
             }
         };
-        match action {
-            Action::PutBack(bytes, after) => {
-                let tmp = root.join(format!("{}{TMP_SUFFIX}", e.rel));
-                let _ = fs::remove_file(&tmp);
-                write_new(&tmp, &bytes)
-                    .map_err(|err| UpgradeError::io("upgrade.restore_failed", &e.rel, &err))?;
-                if let Err(err) = still(&after) {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                fs::rename(&tmp, &target)
-                    .map_err(|err| UpgradeError::io("upgrade.restore_failed", &e.rel, &err))?;
-                receipt.restored.push(e.rel.clone());
+        if hash == entry.before {
+            receipt.unchanged.push(entry.path.clone());
+            unchanged.push(entry);
+        } else if hash == entry.after {
+            for bytes in before.iter().chain(now.iter()) {
+                charge(bytes, &mut remaining)?;
             }
-            Action::Remove(after) => {
-                still(&after)?;
-                fs::remove_file(&target)
-                    .map_err(|err| UpgradeError::io("upgrade.restore_failed", &e.rel, &err))?;
-                receipt.removed.push(e.rel.clone());
+            if before.is_some() {
+                receipt.restored.push(entry.path.clone());
+            } else {
+                receipt.removed.push(entry.path.clone());
             }
-            Action::Keep => receipt.unchanged.push(e.rel.clone()),
+            actions.push((entry, now, before));
+        } else {
+            conflict.get_or_insert_with(|| changed(id, &entry.path));
+            receipt.unchanged.push(entry.path.clone());
         }
     }
-    remove_tmps();
-    record["status"] = json!("restored");
-    record["restored_by"] = json!(actor);
-    record["restored_unix_s"] = json!(unix_seconds());
-    write_record(&dir, &record)?;
+    let abandoned =
+        journal["status"] == "applying" && actions.is_empty() && journal["error"].is_null();
+    if !abandoned && let Some(error) = incomplete_backup.or(conflict) {
+        return Err(error);
+    }
+    let tx = Publication {
+        root,
+        dir: &dir,
+        id,
+        restoring: true,
+        fault,
+    };
+    if legacy {
+        // The first explicit restore that updates a v1 journal keeps its
+        // exact old bytes in the same backup directory.
+        let old = read_capped(&dir, "record.json").map_err(record::damaged)?;
+        let backup = "record-v1.json";
+        if !regular_or_missing(&dir, backup)? {
+            write_new(&dir.join(backup), &old)
+                .map_err(|e| UpgradeError::io("upgrade.backup_failed", backup, &e))?;
+        }
+        if read_capped(&dir, backup).as_deref() != Ok(old.as_slice()) {
+            return Err(record::damaged(
+                "The version 1 journal backup differs from the original.",
+            ));
+        }
+    }
+    for entry in &entries {
+        // A real crash can leave staged files. The v1 writer placed them
+        // beside the originals. Never unlink a different, later file there.
+        if legacy {
+            let tmp = format!("{}{TMP_SUFFIX}", entry.path);
+            if let Ok(Some(bytes)) = read_optional(root, &tmp)
+                && Some(sha256_hex(&bytes)) == entry.after
+            {
+                let _ = fs::remove_file(root.join(tmp));
+            }
+        } else {
+            let _ = fs::remove_file(dir.join(tx.staged(&entry.path)));
+        }
+    }
+    if abandoned {
+        journal["status"] = json!("abandoned");
+        journal["closed_by"] = json!(actor);
+        journal["closed_unix_s"] = json!(unix_seconds());
+        write_record(&dir, &journal)?;
+        remove_empty_dirs(root, &journal);
+        receipt.status = "abandoned";
+        return Ok(receipt);
+    }
+    let edits: Vec<_> = actions
+        .iter()
+        .rev()
+        .map(|(entry, now, before)| Edit {
+            path: &entry.path,
+            before: now.as_deref(),
+            after: before.as_deref(),
+        })
+        .collect();
+    let done = tx.run(&mut journal, &edits, actor, |_| {
+        for entry in &unchanged {
+            if read_optional(root, &entry.path)?.as_deref().map(sha256_hex) != entry.before {
+                return Err(changed(id, &entry.path));
+            }
+        }
+        Ok(())
+    })?;
+    if done {
+        remove_empty_dirs(root, &journal);
+    } else {
+        receipt.status = "restoring";
+        receipt.restored.clear();
+        receipt.removed.clear();
+    }
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_readers_and_publication_exclude_each_other_even_before_the_first_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let reader = project_read(root).unwrap();
+        with_project_read(root, || ()).unwrap();
+        assert!(!root.join(UPGRADE_DIR).exists());
+        assert_eq!(restore(root, 1, "test").unwrap_err().code, "upgrade.busy");
+        drop(reader);
+        {
+            let _writer = Lock::take(root, "test").unwrap();
+            assert_eq!(
+                with_project_read(root, || ()).unwrap_err().code,
+                "upgrade.busy"
+            );
+            assert_eq!(history(root).unwrap_err().code, "upgrade.busy");
+            assert_eq!(
+                inspect(root, &Registry::new()).unwrap_err().code,
+                "upgrade.busy"
+            );
+        }
+        let reader = project_read(root).unwrap();
+        assert_eq!(restore(root, 1, "test").unwrap_err().code, "upgrade.busy");
+        drop(reader);
+        with_project_read(root, || ()).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_reservation_is_harmless_but_a_missing_record_with_backups_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let journal = root.join(UPGRADE_DIR).join("1");
+        fs::create_dir_all(&journal).unwrap();
+        assert!(history(root).unwrap().is_empty());
+        let temp = journal.join(format!("record.json{TMP_SUFFIX}"));
+        fs::write(&temp, b"{").unwrap();
+        with_project_read(root, || ()).unwrap();
+        assert!(history(root).unwrap().is_empty());
+        fs::create_dir(journal.join("before")).unwrap();
+        assert_eq!(
+            with_project_read(root, || ()).unwrap_err().code,
+            "upgrade.no_record"
+        );
+        assert_eq!(fs::read(&temp).unwrap(), b"{");
+    }
+
+    #[test]
+    fn project_writer_leases_are_visible_to_scan_but_do_not_stale_the_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let reg = Registry::new();
+        let original = inspect(root, &reg).unwrap().plan;
+        for name in ["studio", "mcp", "sprite", "material"] {
+            fs::write(root.join(format!(".patina-{name}.lock")), "").unwrap();
+        }
+        assert_eq!(scan(root).unwrap().len(), 4);
+        assert_eq!(inspect(root, &reg).unwrap().plan, original);
+        fs::write(root.join("project.lock"), "").unwrap();
+        assert_ne!(inspect(root, &reg).unwrap().plan.plan_id, original.plan_id);
+    }
 }

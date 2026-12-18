@@ -16,6 +16,8 @@ The [release workflow](tools/distribution/README.md#prepare-a-release) published
 
 Use matching versions of Studio and MCP. Back up older projects before upgrading. [Preview 1](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.1) cannot open materials saved or upgraded in Preview 2. The SDK supports QUIC and WebTransport. Building a Rust game, the dedicated network server or additional examples requires the Rust toolchain.
 
+**On this branch, after Preview 2.** [Project upgrades](docs/project-upgrades.md#how-an-upgrade-runs) show which files will change, their hashes and the space needed for backups and staging. New projects still use the Preview 2 file formats.
+
 **Desktop graphics.** Studio tries Vulkan, Metal or Direct3D 12 first with wgpu's default device limits. On Windows and Linux, the window and headless capture can fall back to OpenGL. OpenGL uses wgpu's WebGL2 limits with the adapter's texture dimensions, so compute shaders and storage buffers are optional. Studio reports the bytes needed and the device limit if a PNG capture exceeds the readback buffer limit. Both fallback paths were tested on Linux with Mesa software rendering only. The startup log names the selected backend, and agents read it in `session_info.host_gpu` while Studio shares. Preview 1 predates this fallback.
 
 ## What you can make

@@ -66,21 +66,19 @@ New projects start current. New empty projects, Studio's sample project and the 
 
 ## How an upgrade runs
 
-1. **Inspect, or dry-run.** The project folder is scanned. The scan skips links, dot folders (such as `.patina-upgrade`) and the top-level `exports` and `target` folders. Source-art folders that Studio's Files panel hides, such as `art`, are scanned, because sprite files the engine loads live there. Names that are not UTF-8, folders deeper than 32 levels and unreadable entries are listed as skipped. A required file that exists as a link or folder blocks the upgrade rather than being created over. Each file is matched to the one format that owns it. The steps then run on a copy in memory, and the format's own reader checks the result. A file with a crash-recovery copy beside it (`<file>.autosave.json`) needs a decision: recover or discard those unsaved changes in Studio, or remove the copy, before upgrading, because once the file is rewritten the copy is no longer recovered over it. Nothing is written. The report lists every file with its version, its status, each step and change, warnings, anything that needs a person's decision, and a `plan_id`. A current file with a warning is listed with it; its status stays current.
-2. **Blocking.** Any of the following blocks the whole upgrade, and nothing is written:
-   - a file from a newer Patina (it is never rewritten);
-   - a file older than the oldest version this build upgrades;
-   - an unreadable file, or one that is not JSON;
-   - a failed step;
-   - an upgraded file that no longer loads;
-   - a decision that is still needed.
-3. **Apply.** Applying needs the `plan_id` of the dry run you reviewed. If the project changed since, the plan differs and the apply is refused. Only one upgrade or restore runs on a project at a time: each holds `.patina-upgrade/lock`, and a lock older than 10 minutes, left by a Patina that stopped, is taken over. Applying then:
-   - copies each original into `.patina-upgrade/<id>/before/` and writes `record.json` (actor, files, SHA-256 before and after, status, full report) and `report.txt`;
-   - writes each new file beside its target, checks the target's bytes again, and renames the new file into place;
-   - if any write, check or rename fails, puts every original back and removes created files. A file saved by someone else during the upgrade is never replaced.
-   Files already current are never rewritten. Running the upgrade again finds nothing to do.
-4. **Interrupted.** If the process stops part-way, the record stays `applying`. The next inspection reports it, and no new upgrade is applied until it is restored. Restoring an upgrade that stopped before placing any file closes it as `abandoned` and touches nothing.
-5. **Restore (undo).** Restore puts every original back from the backup and removes the files the upgrade created. It refuses, changing nothing, if any upgraded file was edited since, so later work is never overwritten.
+**Inspect.** Studio and MCP scan regular project files, including source art. They skip links, dot folders, host locks and the top-level `exports` and `target` folders. The report notes unreadable entries, non-UTF-8 names and folders deeper than 32 levels. A link or folder at a required file path blocks creation.
+
+Each registered owner reads its document, reports the version and runs adjacent steps on a copy in memory. The owner reopens the proposed bytes before offering them. Unknown versions, unreadable input, ambiguous owners, invalid output or unresolved decisions block the entire operation. Recover or discard any `<file>.autosave.json` beside a file that would change. A warning on a current document leaves it current.
+
+**Review.** The report includes versions, proposed changes, warnings and decisions. Compare `inputs` to `outputs` in the dry run. Each output names its owner, action (`create`, `replace` or `retire`), encoding and the byte count and SHA-256 before and after. `null` means the file is absent. An empty file has a length of zero and its own hash. `storage.backup_bytes` and `storage.staged_bytes` count file contents. Allow extra space for the journal and filesystem. Each file is limited to 64 MiB and the combined backup and staging data to 512 MiB.
+
+**Apply.** Save pending work first. Supply the exact `plan_id` from the review. The ID covers the paths seen by the steps, every recognized input including unchanged documents, expected absences, step versions and proposed results. Even a whitespace-only save on a current manifest can invalidate it. Run a fresh dry run after any change or when switching builds.
+
+Patina takes a writer lock and rechecks the review. It saves the originals under `.patina-upgrade/<id>/before/`, writes `record.json` and `report.txt`, and verifies the backups and staged files. The journal records the actor, hashes, status and publication order. Companion writes precede primary documents. Retirements come last. A successful upgrade leaves current files alone. Inspect again to confirm there are no further changes.
+
+**Recovery.** An interrupted apply or restore keeps the project closed to normal readers. Inspect the interruption and restore the named record. An interruption before the first file changes can be closed as abandoned. A conflict or damaged backup needs attention before recovery can finish. Preserve the entire journal and any later edits. If an outside editor has saved a conflicting file, keep a separate copy and reconcile the conflict before retrying. External tools do not share Patina’s writer lock.
+
+**Undo.** Restore validates the backup and affected paths, works in reverse publication order, removes created files and reinstates retired files. It refuses to overwrite an unrelated edit. With the same inputs, options and build, the next inspection offers the original plan ID. Recovery supports [version 1 journals](../testdata/upgrade/constructed/upgrade-record-v1/README.md). New journals use version 2 to track retired files, directory creation and interrupted restores. Use the same or a newer build for recovery.
 
 ## In Studio and over MCP
 
@@ -100,15 +98,11 @@ Studio and the MCP server run the same `engine_upgrade` operations with the same
 
 ## Adding a format or a version
 
-The owning crate implements `engine_upgrade::Format`. It supplies:
+The owning crate implements `engine_upgrade::Format`. Register a stable ID, name, paths, version rules and adjacent `Step` functions. Use `required_path` to synthesize a missing document and `advise` for warnings that need no migration.
 
-- an ID, a name and the current version;
-- which paths the format owns;
-- where the version is kept, and what a missing version means;
-- its adjacent `Step`s;
-- optionally `required_path`, for a file every current project has;
-- `finish`, which checks a document with the crate's own reader and returns the text to write;
-- optionally `advise`, warnings about a document at the current version that no step changes but the user should act on. They never change the file, its version or its status.
+The default `decode` reads JSON. The default `encode` uses `finish` to validate the result and return text. Alternate codecs can use the original bytes supplied to `encode` to retain annotations. Return `EncodedDocument` with a text or binary primary. Declare the namespace with `owns_companion` before proposing a `Companion`. A replacement or retirement must identify the original by SHA-256. Overlapping paths, private folders and paths outside the project are refused.
+
+For a complete review use `UpgradePlan::outputs` and `output_bytes(path)`. `writes()` remains the text-only view. A native host that reads a project across multiple files should hold `engine_upgrade::fs::project_read` for the whole load or wrap the operation with `with_project_read`. Release the guard before applying or restoring.
 
 The format is registered next to the others. Studio and MCP share `engine_sprite::upgrade::project_registry()`, which starts from `engine_scene::upgrade::project_registry()`. A crate `engine_scene` cannot depend on registers through the same trait, as the sprite crates do. Registration refuses duplicate IDs, steps at or past the current version, repeated steps and gaps in the chain.
 

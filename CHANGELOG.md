@@ -4,6 +4,8 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- [Project upgrades](docs/project-upgrades.md) now review exact input and output hashes, detect changes to current dependencies and support recovery after an interrupted restore. Format owners can supply their own codecs and companion files. Rust clients can use `UpgradePlan::outputs` and `output_bytes` for the full plan. `writes()` continues to expose text primaries. Inspect again before applying a plan reviewed with an older build.
+
 - Studio now draws top-down starter art at the same pivot as exported games. This corrects a one-pixel shift at negative positions and removes a six-pixel strip that appeared only in Studio. Authored shadows and gameplay are unchanged.
 
 - [Firefly Crossing at Dusk](docs/authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) builds a playable isometric quest from an empty project. Both routes restore the half-full jar and test a different ending. Play now preserves fractional movement across a diagonal walk and reloads saved scene coordinates exactly.

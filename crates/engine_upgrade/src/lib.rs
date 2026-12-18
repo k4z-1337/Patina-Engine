@@ -19,10 +19,22 @@
 use engine_core::digest::sha256_hex;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+mod output;
+pub use output::{
+    ByteReport, Companion, EncodedContent, EncodedDocument, InputReport, MAX_TRANSACTION_BYTES,
+    MAX_UPGRADE_FILE_BYTES, OutputReport, PendingWrite, StorageReport,
+};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use output::{Edit, valid_output_path};
 
 #[cfg(not(target_family = "wasm"))]
 pub mod fs;
+
+#[cfg(all(test, target_family = "wasm"))]
+#[path = "fs/record.rs"]
+mod portable_record;
 
 /// One adjacent upgrade step, from version `from` to `from + 1`.
 pub type StepFn = fn(&mut Value, &StepContext<'_>) -> Result<StepNotes, String>;
@@ -112,6 +124,33 @@ pub trait Format: Send + Sync {
     /// command fixes. Reported as warnings; it never changes the file, its version or its status.
     fn advise(&self, _doc: &Value) -> Vec<String> {
         Vec::new()
+    }
+    /// Decode just enough to recognize the file and read its version. The default
+    /// keeps every existing JSON owner on the same reader.
+    fn decode(&self, _path: &str, bytes: &[u8]) -> Result<Value, Issue> {
+        serde_json::from_slice(bytes).map_err(|e| {
+            Issue::new(
+                "upgrade.not_json",
+                format!("The file is not valid JSON: {e}."),
+                "Fix the file (or restore it from a backup), then inspect again.",
+            )
+        })
+    }
+    /// Validate and encode the current result. Source-preserving codecs receive
+    /// the exact original bytes, including comments and line endings. `None`
+    /// means this plan synthesizes a missing required document.
+    fn encode(
+        &self,
+        _ctx: &StepContext<'_>,
+        _original: Option<&[u8]>,
+        doc: Value,
+    ) -> Result<EncodedDocument, String> {
+        self.finish(doc).map(EncodedDocument::text)
+    }
+    /// Restrict each owner's companion namespace. Claiming a different primary,
+    /// a recovery copy or another owner's output is always refused.
+    fn owns_companion(&self, _owner: &str, _path: &str) -> bool {
+        false
     }
     /// Checks a document at the current version with this build's own reader and returns the
     /// text to write.
@@ -288,9 +327,8 @@ impl Registry {
         let mut sorted: Vec<String> = files.to_vec();
         sorted.sort();
         sorted.dedup();
-        let present: BTreeSet<&str> = sorted.iter().map(String::as_str).collect();
         let mut reports = Vec::new();
-        let mut writes = BTreeMap::new();
+        let mut review = output::Review::new(self, &sorted);
         for path in &sorted {
             let owners: Vec<&Registered> = self
                 .formats
@@ -300,33 +338,51 @@ impl Registry {
             match owners.as_slice() {
                 [] => {}
                 [one] => {
-                    let original = match read(path) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
+                    let (original, identity) = match read(path)
+                        .map_err(|e| {
+                            Issue::new(
+                                "upgrade.unreadable",
+                                e,
+                                "Fix or move the file, then inspect the upgrade again.",
+                            )
+                        })
+                        .and_then(|bytes| ByteReport::measure(path, &bytes).map(|id| (bytes, id)))
+                    {
+                        Ok(input) => input,
+                        Err(issue) => {
                             reports.push(FileReport::blocked(
                                 path,
                                 one.info,
                                 None,
                                 FileStatus::Unreadable,
-                                Issue::new(
-                                    "upgrade.unreadable",
-                                    e,
-                                    "Fix or move the file, then inspect the upgrade again.",
-                                ),
+                                issue,
                             ));
                             continue;
                         }
                     };
-                    if serde_json::from_slice::<Value>(&original)
-                        .is_ok_and(|doc| !one.format.recognizes(&doc))
-                    {
-                        continue;
-                    }
-                    let (report, write) = upgrade_one(one, path, Some(original), &sorted);
-                    if let Some(w) = write {
-                        writes.insert(path.clone(), w);
-                    }
-                    reports.push(report);
+                    let doc = match one.format.decode(path, &original) {
+                        Ok(doc) if one.format.recognizes(&doc) => doc,
+                        Ok(_) => continue,
+                        Err(issue) => {
+                            review.source(path, Some(identity));
+                            reports.push(FileReport::blocked(
+                                path,
+                                one.info,
+                                None,
+                                FileStatus::Unreadable,
+                                issue,
+                            ));
+                            continue;
+                        }
+                    };
+                    reports.push(review_file(
+                        &mut review,
+                        one,
+                        path,
+                        doc,
+                        Some((original, identity)),
+                        read,
+                    ));
                 }
                 many => {
                     let ids: Vec<&str> = many.iter().map(|r| r.info.id).collect();
@@ -352,18 +408,21 @@ impl Registry {
         if marks_project {
             for r in &self.formats {
                 if let Some(path) = r.format.required_path()
-                    && !present.contains(path)
+                    && sorted.binary_search_by(|p| p.as_str().cmp(path)).is_err()
                 {
-                    let (report, write) = upgrade_one(r, path, None, &sorted);
-                    if let Some(w) = write {
-                        writes.insert(path.to_owned(), w);
-                    }
-                    reports.push(report);
+                    reports.push(review_file(
+                        &mut review,
+                        r,
+                        path,
+                        Value::Object(serde_json::Map::new()),
+                        None,
+                        read,
+                    ));
                 }
             }
         }
         reports.sort_by(|a, b| a.path.cmp(&b.path));
-        UpgradePlan::new(reports, writes)
+        UpgradePlan::new(reports, review)
     }
 }
 
@@ -385,35 +444,39 @@ pub struct StepSummary {
     pub summary: &'static str,
 }
 
+fn review_file(
+    review: &mut output::Review<'_>,
+    r: &Registered,
+    path: &str,
+    doc: Value,
+    original: Option<(Vec<u8>, ByteReport)>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> FileReport {
+    review.source(path, original.as_ref().map(|(_, id)| id.clone()));
+    let (mut report, result) = upgrade_one(
+        r,
+        path,
+        doc,
+        original.as_ref().map(|(data, _)| data.as_slice()),
+        review.names,
+    );
+    if let Some(encoded) = result
+        && let Err(issue) = review.propose(r.format.as_ref(), &mut report, original, encoded, read)
+    {
+        report.status = FileStatus::Failed;
+        report.issue = Some(issue);
+    }
+    report
+}
+
 fn upgrade_one(
     r: &Registered,
     path: &str,
-    original: Option<Vec<u8>>,
+    mut doc: Value,
+    original: Option<&[u8]>,
     files: &[String],
-) -> (FileReport, Option<PendingWrite>) {
+) -> (FileReport, Option<EncodedDocument>) {
     let info = r.info;
-    let mut doc = match &original {
-        None => Value::Object(serde_json::Map::new()),
-        Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                return (
-                    FileReport::blocked(
-                        path,
-                        info,
-                        None,
-                        FileStatus::Unreadable,
-                        Issue::new(
-                            "upgrade.not_json",
-                            format!("The file is not valid JSON: {e}."),
-                            "Fix the file (or restore it from a backup), then inspect again.",
-                        ),
-                    ),
-                    None,
-                );
-            }
-        },
-    };
     let found = if original.is_none() {
         0
     } else {
@@ -484,9 +547,22 @@ fn upgrade_one(
     };
     for v in found..info.current {
         let step = r.steps[&v];
-        match (step.apply)(&mut doc, &ctx) {
+        let applied = (step.apply)(&mut doc, &ctx).and_then(|notes| {
+            // The range ends before current, so advancing once cannot overflow u32.
+            let next = v + 1;
+            r.format.set_version(&mut doc, next);
+            // Do not pass a malformed intermediate document to the next step.
+            // The final version is separately checked on the actual encoded bytes.
+            if next < info.current {
+                let seen = r.format.version_of(&doc)?;
+                if seen != next {
+                    return Err(format!("Expected intermediate version {next}, got {seen}."));
+                }
+            }
+            Ok(notes)
+        });
+        match applied {
             Ok(notes) => {
-                r.format.set_version(&mut doc, v + 1);
                 report.warnings.extend(notes.warnings.iter().cloned());
                 report.decisions.extend(notes.decisions.iter().cloned());
                 report.steps.push(StepReport {
@@ -508,7 +584,27 @@ fn upgrade_one(
         }
     }
     report.warnings.extend(r.format.advise(&doc));
-    let text = match r.format.finish(doc) {
+    let result = r.format.encode(&ctx, original, doc).and_then(|encoded| {
+        // Re-open the precise bytes, including owner-specific framing. An
+        // encoder cannot silently produce another version or a foreign file.
+        let bytes = encoded.primary.as_bytes();
+        if !u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_UPGRADE_FILE_BYTES) {
+            return Err(format!("Output exceeds {MAX_UPGRADE_FILE_BYTES} bytes."));
+        }
+        let loaded = r
+            .format
+            .decode(path, bytes)
+            .map_err(|issue| issue.message)?;
+        if !r.format.recognizes(&loaded) {
+            return Err(format!("The result is not recognized as {}.", info.id));
+        }
+        let version = r.format.version_of(&loaded)?;
+        if version != info.current {
+            return Err(format!("Expected version {}, got {version}.", info.current));
+        }
+        Ok(encoded)
+    });
+    let encoded = match result {
         Ok(t) => t,
         Err(e) => {
             report.status = FileStatus::Failed;
@@ -521,7 +617,7 @@ fn upgrade_one(
         }
     };
     let copy = format!("{path}{RECOVERY_COPY_SUFFIX}");
-    if files.contains(&copy) {
+    if files.binary_search(&copy).is_ok() {
         report.decisions.push(format!(
             "`{copy}`, a crash-recovery copy of this file's unsaved changes, is beside it. Open the project in Studio and recover or discard those changes (or remove the copy), then inspect again: once this file is upgraded, the copy would no longer be recovered over it."
         ));
@@ -531,7 +627,7 @@ fn upgrade_one(
     } else {
         FileStatus::NeedsDecision
     };
-    (report, Some(PendingWrite { original, text }))
+    (report, Some(encoded))
 }
 
 /// A structured problem with one file.
@@ -653,30 +749,30 @@ pub struct PlanCounts {
     pub blocked: u64,
 }
 
-/// A file the plan will write.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingWrite {
-    /// The bytes read while planning, or `None` for a file the upgrade creates.
-    pub original: Option<Vec<u8>>,
-    /// The upgraded text.
-    pub text: String,
-}
-
 /// The dry-run result: what an upgrade would do, file by file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UpgradePlan {
-    /// Identifies exactly this plan: the report, every original's bytes and every new text.
+    /// Identifies the exact source set and proposed outputs in this review.
     /// Applying requires it, so what is applied is what was reviewed.
     pub plan_id: String,
     pub status: PlanStatus,
+    /// A project-wide refusal, separate from file-specific diagnostics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<Issue>,
     pub counts: PlanCounts,
     pub files: Vec<FileReport>,
+    /// All recognized primary inputs and companion preconditions, sorted by path.
+    pub inputs: Vec<InputReport>,
+    /// Publication order. Write dependencies first, then primaries, retire last.
+    pub outputs: Vec<OutputReport>,
+    pub storage: StorageReport,
     #[serde(skip)]
-    writes: BTreeMap<String, PendingWrite>,
+    payloads: output::Payloads,
 }
 
 impl UpgradePlan {
-    fn new(files: Vec<FileReport>, writes: BTreeMap<String, PendingWrite>) -> Self {
+    fn new(files: Vec<FileReport>, mut review: output::Review<'_>) -> Self {
+        review.order();
         let mut counts = PlanCounts::default();
         for f in &files {
             match f.status {
@@ -685,26 +781,28 @@ impl UpgradePlan {
                 _ => counts.blocked += 1,
             }
         }
-        let status = if counts.blocked > 0 {
+        let (plan_id, issue) = match plan_digest(&files, &review) {
+            Ok(id) => (id, None),
+            Err(issue) => (String::new(), Some(issue)),
+        };
+        let status = if issue.is_some() || counts.blocked > 0 {
             PlanStatus::Blocked
         } else if counts.upgrade > 0 {
             PlanStatus::Ready
         } else {
             PlanStatus::Current
         };
-        let plan_id = plan_digest(&files, &writes);
         Self {
             plan_id,
+            issue,
             status,
             counts,
             files,
-            writes,
+            inputs: review.inputs,
+            outputs: review.outputs,
+            storage: review.storage,
+            payloads: review.payloads,
         }
-    }
-
-    /// The files this plan writes, by path.
-    pub fn writes(&self) -> &BTreeMap<String, PendingWrite> {
-        &self.writes
     }
 
     /// The report as JSON.
@@ -721,12 +819,21 @@ impl UpgradePlan {
                 "{} file(s) can be upgraded; {} already current.",
                 self.counts.upgrade, self.counts.current
             ),
+            PlanStatus::Blocked if self.issue.is_some() => {
+                "The project upgrade is blocked.".to_owned()
+            }
             PlanStatus::Blocked => format!(
                 "Blocked: {} file(s) need attention before anything is upgraded.",
                 self.counts.blocked
             ),
         };
         out.push_str(&format!("Project upgrade report\n\n{headline}\n"));
+        if !self.plan_id.is_empty() {
+            out.push_str(&format!("Plan ID {}\n", self.plan_id));
+        }
+        if let Some(i) = &self.issue {
+            out.push_str(&format!("  {} ({}). {}\n", i.message, i.code, i.hint));
+        }
         for f in &self.files {
             if f.status == FileStatus::Current {
                 if !f.warnings.is_empty() {
@@ -775,6 +882,28 @@ impl UpgradePlan {
         if !current.is_empty() {
             out.push_str(&format!("\nAlready current: {}\n", current.join(", ")));
         }
+        if !self.inputs.is_empty() {
+            out.push_str("\nReviewed inputs\n");
+            for i in &self.inputs {
+                out.push_str(&format!("  {} — {}\n", i.path, output::describe(&i.before)));
+            }
+        }
+        if !self.outputs.is_empty() {
+            out.push_str(&format!(
+                "\nPublication order ({} bytes to back up, {} bytes to stage, plus filesystem and journal overhead)\n",
+                self.storage.backup_bytes, self.storage.staged_bytes));
+            for o in &self.outputs {
+                out.push_str(&format!(
+                    "  {} {} ({}, owner {}) — {} -> {}\n",
+                    o.action,
+                    o.path,
+                    o.encoding,
+                    o.owner,
+                    output::describe(&o.before),
+                    output::describe(&o.after)
+                ));
+            }
+        }
         out
     }
 }
@@ -792,29 +921,26 @@ fn status_word(s: FileStatus) -> &'static str {
     }
 }
 
-/// Fixed-width framing: every length is a `u64`, little-endian.
-fn plan_digest(files: &[FileReport], writes: &BTreeMap<String, PendingWrite>) -> String {
-    fn put(buf: &mut Vec<u8>, bytes: &[u8]) {
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        buf.extend_from_slice(&len.to_le_bytes());
-        buf.extend_from_slice(bytes);
-    }
-    let mut buf = Vec::new();
-    put(&mut buf, b"patina.upgrade_plan.v1");
-    put(
-        &mut buf,
-        serde_json::to_string(files).unwrap_or_default().as_bytes(),
+/// Bind paths available to steps, versions, decisions, source and result
+/// hashes, absence, and publication order. The plan ID is an ephemeral review
+/// token. Earlier journal records retain their original IDs for recovery.
+fn plan_digest(files: &[FileReport], review: &output::Review<'_>) -> Result<String, Issue> {
+    let mut buf = b"patina.upgrade_plan.v2\0".to_vec();
+    // All fields in these reports are strings, booleans or fixed-width values.
+    // One JSON tuple gives unambiguous framing without any native-width lengths.
+    let fields = (
+        review.names,
+        files,
+        &review.inputs,
+        &review.outputs,
+        review.storage,
     );
-    for (path, w) in writes {
-        put(&mut buf, path.as_bytes());
-        match &w.original {
-            None => buf.push(0),
-            Some(bytes) => {
-                buf.push(1);
-                put(&mut buf, bytes);
-            }
-        }
-        put(&mut buf, w.text.as_bytes());
-    }
-    sha256_hex(&buf)
+    serde_json::to_writer(&mut buf, &fields).map_err(|error| {
+        Issue::new(
+            "upgrade.report_failed",
+            format!("Cannot encode the project review: {error}."),
+            "Report the unreadable upgrade review before applying any changes.",
+        )
+    })?;
+    Ok(sha256_hex(&buf))
 }

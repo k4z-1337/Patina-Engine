@@ -1,0 +1,51 @@
+{
+  "actor": "studio",
+  "created_unix_s": 1797552000,
+  "error": null,
+  "files": [
+    {
+      "after_sha256": "60f4c349ac53baaf15de6a6df6367fc298ccbaeb91be9ed80190022b69532152",
+      "before_sha256": "7d60421ff14e098b60187d4067d6a8373da1b2adf4222f06c3f9896c73080270",
+      "existed": true,
+      "path": "sounds/bell.wav.meta.json"
+    }
+  ],
+  "format": "patina.upgrade_record",
+  "format_version": 1,
+  "id": 1,
+  "plan_id": "3f61f16e93121f0ebbf4bea995321d2f17d98e93cec318768fdaf1e697c5e39d",
+  "report": {
+    "counts": {
+      "blocked": 0,
+      "current": 0,
+      "upgrade": 1
+    },
+    "files": [
+      {
+        "creates": false,
+        "current": 1,
+        "decisions": [],
+        "format": "patina.audio_loop_sidecar",
+        "format_name": "Audio loop sidecar",
+        "found": 0,
+        "issue": null,
+        "path": "sounds/bell.wav.meta.json",
+        "status": "upgrade",
+        "steps": [
+          {
+            "changes": [
+              "Recorded audio loop sidecar version 1."
+            ],
+            "from": 0,
+            "summary": "Record the audio loop sidecar version; the loop and every other key are kept.",
+            "to": 1
+          }
+        ],
+        "warnings": []
+      }
+    ],
+    "plan_id": "3f61f16e93121f0ebbf4bea995321d2f17d98e93cec318768fdaf1e697c5e39d",
+    "status": "ready"
+  },
+  "status": "applying"
+}
