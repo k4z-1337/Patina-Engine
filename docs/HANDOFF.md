@@ -10797,6 +10797,8 @@ A follow-up (hub #4412) routes the remaining plain device opens too: engine_gpu 
 
 A third follow-up (hub #4418) closes the review nits. Every expected-backend reader in these tests now reads `PATINA_EXPECT_GPU_BACKEND` first, else `WGPU_BACKEND`, and fails closed by itself. That includes the Tier1 gate and the resource-table proof. A set but blank value fails. So does any value that is not one exact backend name: the aliases `vk`, `gles` and `opengl`, or a list such as `vulkan,gl`. engine_render's backend resolver rejects those in both variables, and engine_gpu rejects the aliases in `PATINA_EXPECT_GPU_BACKEND`. Accepting `vk` would have made these tests the only gates that take it. The binding-array failure messages now say that `max_binding_array_elements` is 0 whenever binding arrays are unavailable, so it is not the adapter's limit. engine_gpu does not expose the adapter's real limit without the `raw-wgpu` feature.
 
+A fourth follow-up (hub #4421) moves that reader into one `tests/common` module in each crate. The two crates keep their own copy, so neither test tree depends on the other. A new `expected_backend_reader` binary in each crate unit-tests it with eight CPU tests. The device helpers `gpu_or_skip` and `require_gpu` stay in their own files.
+
 On Homebase, the engine_gpu and engine_gpu_3d tests passed 344 per GPU leg. The Vulkan leg printed no capability skip. The GL leg printed 16 skip lines. Every refusal assert behind them passed. The timestamp and culled-strip skips have no single refusal to check. A temporary probe that turned binding arrays off showed the Vulkan assert failing. The probe was then deleted.
 
 Still open:
