@@ -7,6 +7,8 @@
 pub mod crash;
 pub mod debug_pins;
 pub mod replay;
+#[cfg(not(target_family = "wasm"))]
+pub mod studio_stats;
 
 use std::collections::VecDeque;
 
@@ -97,7 +99,8 @@ impl FrameDiagnostics {
         let mut sorted: Vec<f32> = self.frame_times_ms.iter().copied().collect();
         sorted.sort_by(|a, b| a.total_cmp(b));
         if !sorted.is_empty() {
-            let idx = ((sorted.len() as f32 * 0.95) as usize).min(sorted.len() - 1);
+            // Nearest rank, ceil(0.95 * n) - 1, using integer arithmetic at every width.
+            let idx = sorted.len() - sorted.len() / 20 - 1;
             self.p95_frame_ms = sorted[idx];
         }
     }
@@ -214,6 +217,17 @@ impl Plugin for DebugPlugin {
 #[cfg(test)]
 mod diagnostics_tests {
     use super::FrameDiagnostics;
+
+    #[test]
+    fn p95_uses_nearest_rank_even_at_whole_percentiles() {
+        let mut diagnostics = FrameDiagnostics::new(20);
+        for millis in 1_u16..=20 {
+            diagnostics.push_frame_ms(f32::from(millis), 60.);
+        }
+        assert_eq!(diagnostics.p95_frame_ms, 19.);
+        diagnostics.push_frame_ms(21., 60.);
+        assert_eq!(diagnostics.p95_frame_ms, 20.);
+    }
 
     #[test]
     fn frame_diagnostics_report_linear_memory_pages_only_on_wasm() {
