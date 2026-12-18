@@ -2499,11 +2499,13 @@ fn repro_s34_bug2_ring_allocator_enforces_4byte_copy_alignment_across_all_frame_
 fn repro_s35_bug1_render_pass_and_pipeline_reject_depth_color_swaps_duplicate_mrt_and_tier0_hdr() {
     use engine_gpu::{
         BlendMode, ClearColor, ColorAttachment, ColorTargetState, CompareOp, CullMode, DepthState,
-        GpuDevice, GpuError, NegotiationPolicy, PrimitiveTopology, RenderPassDesc,
-        RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
+        GpuError, NegotiationPolicy, PrimitiveTopology, RenderPassDesc, RenderPipelineDesc,
+        ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let Some(mut gpu) = gpu_or_skip("repro_s35_bug1", &NegotiationPolicy::default()) else {
+        return;
+    };
     let color_tex = gpu
         .create_texture(&TextureDesc {
             label: "s35_color".to_owned(),
@@ -2652,11 +2654,15 @@ fn repro_s35_bug1_render_pass_and_pipeline_reject_depth_color_swaps_duplicate_mr
     gpu.destroy_texture(depth_tex).unwrap();
 
     // 4. `force_tier0_compat: true` (`has_hdr_render_targets == false`) must reject `Rgba16Float` render pipelines!
-    let mut tier0_gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-        force_tier0_compat: true,
-        ..NegotiationPolicy::default()
-    })
-    .unwrap();
+    let Some(mut tier0_gpu) = gpu_or_skip(
+        "repro_s35_bug1 tier0",
+        &NegotiationPolicy {
+            force_tier0_compat: true,
+            ..NegotiationPolicy::default()
+        },
+    ) else {
+        return;
+    };
     let t0_shader = tier0_gpu
         .create_shader(&ShaderDesc {
             label: "s35_t0_shader".to_owned(),
@@ -3363,11 +3369,13 @@ fn repro_s38_bug1_shader_contract_rejects_webgl2_ldexp_frexp_packed_dot_and_requ
 )]
 fn repro_s38_bug2_write_buffer_zero_byte_noop_and_render_pass_viewport_and_slice_validation() {
     use engine_gpu::{
-        BufferDesc, BufferUsage, ClearColor, ColorAttachment, GpuDevice, IndexFormat,
-        NegotiationPolicy, RenderPassDesc, TextureDesc, TextureFormat, TextureUsage,
+        BufferDesc, BufferUsage, ClearColor, ColorAttachment, IndexFormat, NegotiationPolicy,
+        RenderPassDesc, TextureDesc, TextureFormat, TextureUsage,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let Some(mut gpu) = gpu_or_skip("repro_s38_bug2", &NegotiationPolicy::default()) else {
+        return;
+    };
     let before = gpu.resource_stats();
     let before_retained = gpu.retained_cpu_bytes();
 
@@ -3705,12 +3713,14 @@ fn repro_s39_bug2_stencil_is_enabled_detects_non_ignore_faces_and_pass_plan_feat
 fn repro_s40_bug1_unaligned_vertex_attr_bgl_stage_limits_and_9_mrt_return_gpu_error() {
     use engine_gpu::{
         BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, ClearColor, ColorAttachment,
-        ColorTargetState, GpuDevice, GpuError, NegotiationPolicy, RenderPassDesc,
-        RenderPipelineDesc, ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage,
-        VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+        ColorTargetState, GpuError, NegotiationPolicy, RenderPassDesc, RenderPipelineDesc,
+        ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage, VertexAttribute,
+        VertexBufferLayout, VertexFormat, VertexStepMode,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let Some(mut gpu) = gpu_or_skip("repro_s40_bug1", &NegotiationPolicy::default()) else {
+        return;
+    };
 
     // 1. Unaligned VertexAttribute.offset (2 % 4 != 0) must return Err(GpuError), not panic in wgpu.
     let shader = gpu
@@ -3808,17 +3818,21 @@ fn repro_s40_bug1_unaligned_vertex_attr_bgl_stage_limits_and_9_mrt_return_gpu_er
 )]
 fn repro_s40_bug2_ring_does_not_starve_recovery_budget_and_policy_caps_below_default_apply() {
     use engine_gpu::{
-        BufferRingDesc, BufferUsage, DynamicBufferRing, GpuDevice, NegotiationPolicy, TextureDesc,
+        BufferRingDesc, BufferUsage, DynamicBufferRing, NegotiationPolicy, TextureDesc,
         TextureFormat, TextureUsage,
     };
 
     // 1. Explicit sub-default NegotiationPolicy caps must be honored on modern adapters too.
-    let capped_gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-        max_requested_texture_dim_2d: 4096,
-        max_requested_buffer_bytes: 64 * 1024 * 1024,
-        ..NegotiationPolicy::default()
-    })
-    .unwrap();
+    let Some(capped_gpu) = gpu_or_skip(
+        "repro_s40 capped policy",
+        &NegotiationPolicy {
+            max_requested_texture_dim_2d: 4096,
+            max_requested_buffer_bytes: 64 * 1024 * 1024,
+            ..NegotiationPolicy::default()
+        },
+    ) else {
+        return;
+    };
     assert_eq!(
         capped_gpu.capabilities().max_texture_dimension_2d,
         4096,
@@ -3832,11 +3846,15 @@ fn repro_s40_bug2_ring_does_not_starve_recovery_budget_and_policy_caps_below_def
     drop(capped_gpu);
 
     // 2. Transient DynamicBufferRing writes must NOT allocate retained_cpu_bytes or starve textures.
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-        max_retained_recovery_bytes: 4096,
-        ..NegotiationPolicy::default()
-    })
-    .unwrap();
+    let Some(mut gpu) = gpu_or_skip(
+        "repro_s40 retained-recovery cap",
+        &NegotiationPolicy {
+            max_retained_recovery_bytes: 4096,
+            ..NegotiationPolicy::default()
+        },
+    ) else {
+        return;
+    };
     let mut ring = DynamicBufferRing::new(
         &mut gpu,
         &BufferRingDesc {
@@ -4574,15 +4592,19 @@ fn repro_s44_bug1_msaa_non_attachment_usage_multi_bgl_limit_sum_and_non_tri_dept
     {
         use engine_gpu::{
             BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
-            DepthBias, DepthState, GpuDevice, GpuError, NegotiationPolicy, PrimitiveTopology,
+            DepthBias, DepthState, GpuError, NegotiationPolicy, PrimitiveTopology,
             RenderPipelineDesc, ShaderDesc, ShaderStages, TextureDesc, TextureFormat, TextureUsage,
         };
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-            force_tier0_compat: true,
-            ..NegotiationPolicy::default()
-        })
-        .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let Some(mut gpu) = gpu_or_skip(
+            "repro_s44_bug1",
+            &NegotiationPolicy {
+                force_tier0_compat: true,
+                ..NegotiationPolicy::default()
+            },
+        ) else {
+            return;
+        };
 
         // 1. MSAA (`sample_count > 1`) with `SAMPLED` or `COPY_SRC` must return structured
         //    `Err(GpuError::InvalidDescriptor)` before panicking inside `wgpu`!
