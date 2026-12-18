@@ -4,7 +4,11 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Studio keeps drafts in memory and skips autosave if the open project disappears. Studio and MCP report `upgrade.project_missing` and explain how to reconnect. Recovery reads earlier upgrade records with Unix filenames, and incomplete lock markers expire.
 - [Project upgrades](docs/project-upgrades.md) now review exact input and output hashes, detect changes to current dependencies and support recovery after an interrupted restore. Format owners can supply their own codecs and companion files. Rust clients can use `UpgradePlan::outputs` and `output_bytes` for the full plan. `writes()` continues to expose text primaries. Inspect again before applying a plan reviewed with an older build.
+- New Project and project upgrades support volumes without hard links. Opening a project now requires filesystem locking, including for read-only sessions. For `upgrade.lock_failed`, copy the entire project and journal to a volume with working locks. If `upgrade.recovery_required` or `upgrade.record_unconfirmed` follows a storage error, check status and history before retrying.
+- Rust hosts should hold `engine_upgrade::fs::project_read` across a grouped load. Handle `upgrade.busy` by retrying after the writer finishes, `upgrade.interrupted` by inspecting the recovery records and `upgrade.backup_damaged` by preserving the journal and recovering the original backup. A missing folder reports `upgrade.project_missing`. Version 2 of the recovery journal supports version 1 records.
+- Rust code that constructs `engine_upgrade::Issue` can use `Issue::new`. Existing struct literals need `path` and `comparison` on `Issue` and `comparison` on `engine_upgrade::fs::UpgradeError`. Set optional details to `None` when unavailable and use `..` in matches that ignore them.
 
 - Studio now draws top-down starter art at the same pivot as exported games. This corrects a one-pixel shift at negative positions and removes a six-pixel strip that appeared only in Studio. Authored shadows and gameplay are unchanged.
 
@@ -207,7 +211,7 @@ Build a 2D game from an empty folder, try a diamond map in Firefly Crossing or e
 
 - The candidate includes editable Meadowbrook and Firefly Crossing templates. The [three recipes](docs/authoring-checks.md#build-three-games-from-empty-directories) are in `sdk/tools/distribution/recipes/` with their runner in `sdk/tools/authoring_verify/`.
 - Main and blank manual builds use numbered development versions. The workflow checks each desktop download, then verifies the three archive names and SHA-256 files together. For a candidate build, enter its version in the manual workflow. The workspace version remains `0.1.0`.
-- A version tag push now stops at a draft release. The workflow refuses a tag that matches a published release, refuses unexpected assets and verifies the three archives and their SHA-256 files after upload. Publishing the draft is a separate manual step.
+- A version tag push publishes automatically after the workflow checks the tag, target commit, draft and three archive and checksum pairs. It refuses unexpected assets and tags that already have a published release. Main and manual checks never publish.
 - Downloads keep only Studio and the documents at the top level. `patina-mcp`, `patina-save`, `patina-debug-capture`, `patina-proxy-fit` and `patina-build` move to `tools/`, and the playable Overworld game to `examples/`. On macOS the capture helper is signed inside the Studio app, and `tools/patina-debug-capture` links to it. `tools/patina-build` finds the bundled SDK from any working directory and reports a missing SDK instead of building another workspace.
 - Third-party notices also cover the crates that only the Wasm players use, from locked host and Wasm metadata deduplicated by package ID.
 - The browser notice check matches each crate's full name and version, including prereleases, so a sibling crate cannot stand in for a missing one.

@@ -8,11 +8,11 @@
 
 **Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
 
-**Storage step 2 on this branch.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. Current project writers are unchanged.
+**Storage step 2 on this branch.** [Upgrade reviews](project-upgrades.md#how-an-upgrade-runs) cover complete file transactions. Item 426 records the recovery tests. New Project and upgrades share the same no-clobber file publication. Default project formats and bytes are unchanged.
 
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
-**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. The next format changes are the JSONC project profile and, separately, TOML preferences. No project or game format has changed. Finish storage integration before 3D. SQLite saves are a later project.
+**Storage plan on main.** `docs/storage-plan.md` sets the implementation order. Step 2 changes the recovery journal from version 1 to version 2. The project, scene and game save formats are unchanged. The first 3D authoring milestone follows the upgrade work. JSONC authoring files, TOML preferences and the remaining storage steps are still planned.
 
 **Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
 
@@ -20,7 +20,7 @@
 
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
-**Deferred 2D review.** On 18 December Matthew cleared storage work to begin. The five outstanding checks remain unverified on the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate and 3D paused.
+**Deferred 2D review.** On 18 December Matthew cleared storage work to begin. The five outstanding checks remain unverified on the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate. The first 3D milestone starts after the upgrade work lands and the parked native-resolution changes are accounted for.
 
 The new network soak has not started. Peter reviewed the plan on the readiness branch at `eb2bd1b0`. Execution remains on hold. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
 
@@ -10764,7 +10764,21 @@ The storage verification tool checked 24 launches across Preview 2 and the local
 
 The first workspace run caught two Studio regressions. A missing directory link now follows the normal failed-open path and leaves the previous session intact. A repaired loose map can still Play from held documents if its temporary folder disappears. Saves and project reads retain their generation checks. Both regressions and seven related Studio tests passed on rerun. The full workspace then passed 2,974 tests.
 
-The focused checks passed 39 native upgrade tests and seven under Wasmtime. The portable tests compare the exact review ID and migrated journal bytes. Native fault tests stop or fail each publication in both directions, detect competing saves, preserve later edits, reject damaged backups and verify the original bytes, absences and review ID after restore. Studio, stdio MCP, Preview 1 and Preview 2 fixtures and export checks passed. The reviewed map, prefab and material produced identical bytes in both hosts. No project writer switched and no published archive changed.
+The first full Linux gate passed all 94 checks on `dd254dae`. Follow-up tests caught an empty marker that blocked reads indefinitely, old Unix journal names rejected by portable output checks and a missing folder recreated by autosave.
+
+The recovery changes starting at `ca5dab18` passed 75 native upgrade tests and 13 Wasmtime tests. Readers respect running writers and recover after a real child process exits. Restore preserves earlier journal bytes, including a short copy linked to another file. Existing primary documents can keep their exact names on the original host. New outputs and companions use portable names.
+
+Linux fault tests ran with hard links denied, then with no-replace rename also unavailable. Nine Preview 1 tests and both MCP creation tests passed in each configuration. The MCP host upgraded Meadowbrook, then restored the original bytes and removed the new manifest. The 45 sync failure cases separated unsupported directory sync from file errors and checked the status after rollback. A fresh MCP process recovered the original bytes and dry-run ID after each of five persistent I/O failures. A volume without locking refused both read-only and writable opens without changing the project.
+
+The Windows tests and strict Clippy passed cross-compilation for `x86_64-pc-windows-msvc`. Windows execution is a separate check. The tests cover working directories, shared handles, readers and writers across processes, and junctions. Inspect test output for unavailable WOF or symlink fixtures. Physical removable storage and OneDrive Files On-Demand remain unverified.
+
+Read-only MCP sessions recover from another host’s upgrade through status. The explicit scene, archive and permissions survive a reload. The MCP changes in `6aa4e7e5` passed 39 unit and 593 stdio checks. Studio and MCP also exported identical Meadowbrook projects using the installed Linux and browser players.
+
+The Studio fixes in `af66d598` protect Files, Save, Reload, autosave and export from using stale project documents. Two-window regressions reproduced both direct prefab failures. Save and Reload now keep the newer window’s recovery file and the older window’s draft and undo history intact. Script tabs read newly arrived files without substituting template text. The 380 Studio tests passed, along with three separate installed-player and OpenGL checks. Both windowed and headless GL rendered Meadowbrook without Vulkan. The README capture uses the current Studio build.
+
+The portable tests compare the exact review ID and migrated journal bytes. Native fault tests stop or fail each publication in both directions, detect competing saves, preserve later edits, reject damaged backups and verify the original bytes, absences and review ID after restore. The reviewed map, prefab and material produced identical bytes in Studio and MCP. No published archive changed.
+
+Open limits include a content diff for the dry run, a bounded way to check journal history and a read-only snapshot design for volumes without locks. Review currently shows actions, sizes and hashes. Reads check all records for interrupted work even though history lists only the newest 256.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

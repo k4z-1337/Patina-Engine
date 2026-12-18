@@ -415,6 +415,19 @@ fn interrupted(id: u64) -> UpgradeError {
     .at(&format!("{UPGRADE_DIR}/{id}/record.json"))
 }
 
+// A persistent device error can fail both a journal write and its recovery.
+// Show the cause once, while retaining distinct errors from the two attempts.
+fn failure_details(first: &UpgradeError, second: &UpgradeError) -> String {
+    if first.message == second.message {
+        first.message.clone()
+    } else {
+        format!(
+            "{} Recovery also reported {}",
+            first.message, second.message
+        )
+    }
+}
+
 fn busy() -> UpgradeError {
     UpgradeError::new(
         "upgrade.busy",
@@ -1305,8 +1318,8 @@ impl Publication<'_> {
         UpgradeError::new(
             "upgrade.recovery_required",
             format!(
-                "{} {state} The journal could not be updated safely. {}",
-                original.message, failure.message
+                "{state} The journal could not be updated safely. {}",
+                failure_details(original, failure)
             ),
             format!(
                 "Check the volume, then run status. Restore upgrade {} if it is interrupted.",
@@ -1398,7 +1411,7 @@ impl Publication<'_> {
                 if let Err(reset) = reset {
                     return Err(UpgradeError::new(
                         "upgrade.record_unconfirmed",
-                        format!("All files were published. The journal update could not be confirmed. {} {}", error.message, reset.message),
+                        format!("All files were published. The journal update could not be confirmed. {}", failure_details(&error, &reset)),
                         format!("Check the volume and run status before editing. Restore upgrade {} if it is interrupted.", self.id),
                     )
                     .at(&format!("{UPGRADE_DIR}/{}/record.json", self.id))
@@ -1439,7 +1452,7 @@ impl Publication<'_> {
             let _ = write_record(self.dir, journal);
             return Err(UpgradeError::new(
                 "upgrade.rollback_incomplete",
-                format!("Could not roll back {path}. {}", failure.message),
+                format!("Could not roll back a published file. {}", failure.message),
                 format!("Keep a copy of {path}. Compare it with upgrade {} and restore that upgrade to finish recovery.", self.id),
             ).at(path));
         }
@@ -2039,6 +2052,15 @@ mod tests {
             assert!(failure.hint.contains("local filesystem with locking"));
             assert_eq!(failure.comparison.unwrap().got, "No locks available");
         }
+    }
+
+    #[test]
+    fn repeated_journal_errors_name_the_cause_once() {
+        let first = record_failure(&io::Error::other("Device error"));
+        let second = record_failure(&io::Error::other("Volume full"));
+        assert_eq!(failure_details(&first, &first), first.message);
+        let details = failure_details(&first, &second);
+        assert!(details.contains(&first.message) && details.contains(&second.message));
     }
 
     #[cfg(unix)]

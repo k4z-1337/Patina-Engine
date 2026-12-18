@@ -164,10 +164,10 @@ class Gate:
         # The portable storage fixtures have their own job on hosted runners.
         runner = self.env.get("CARGO_TARGET_WASM32_WASIP1_RUNNER") or shutil.which("wasmtime")
         self.run("cargo", "test", "--locked", "-p", "engine_upgrade", "--lib", "--test", "owner_outputs",
-                 "--target", "wasm32-wasip1",
+                 "--target", "wasm32-wasip1", RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
         self.run("cargo", "test", "--locked", "-p", "engine_scene", "--features", "materials",
-                 "--target", "wasm32-wasip1", "--test", "storage_baseline",
+                 "--target", "wasm32-wasip1", "--test", "storage_baseline", RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
 
     def frames(self, work):
