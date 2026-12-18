@@ -28,6 +28,31 @@ type ExportResult = Result<Value, Box<ExportIssue>>;
 struct Job {
     kind: Kind,
     rx: mpsc::Receiver<ExportResult>,
+    obsolete: bool,
+}
+
+/// A generation identifies upgrades, not a particular project. Save As
+/// can also change the map's folder without an edit or a new revision.
+struct ExportSource {
+    target: ExportTarget,
+    project: Option<PathBuf>,
+    scene: PathBuf,
+    origin: u64,
+    revision: u64,
+    generation: Option<String>,
+}
+
+impl ExportSource {
+    fn matches(&self, studio: &StudioState, target: ExportTarget) -> bool {
+        // Studio holds the resolved spelling of each map. Path equality
+        // compares normalized components without consulting the filesystem.
+        self.target == target
+            && self.project == studio.files.project_root
+            && self.scene == studio.scene_path
+            && self.origin == studio.undo.origin()
+            && self.revision == studio.undo.revision()
+            && self.generation.as_deref() == studio.loaded_generation_id()
+    }
 }
 
 pub(super) struct Panel {
@@ -37,8 +62,8 @@ pub(super) struct Panel {
     error: Option<Box<ExportIssue>>,
     /// The latest check of the current target, from [`preflight_export`].
     plan: Option<ExportResult>,
-    /// The target and scene revision `plan` describes.
-    checked: Option<(ExportTarget, u64)>,
+    source: Option<ExportSource>,
+    checked: bool,
     job: Option<Job>,
 }
 
@@ -50,7 +75,8 @@ impl Default for Panel {
             receipt: None,
             error: None,
             plan: None,
-            checked: None,
+            source: None,
+            checked: false,
             job: None,
         }
     }
@@ -60,9 +86,36 @@ impl Panel {
     pub(super) fn open(&mut self) {
         self.open = true;
         self.error = None;
-        self.checked = None;
+        self.checked = false;
         if !self.target.host_supported() {
             self.target = ExportTarget::host_desktop().unwrap_or(ExportTarget::Web);
+        }
+    }
+
+    fn select_source(&mut self, studio: &StudioState, target: ExportTarget) {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| source.matches(studio, target))
+        {
+            return;
+        }
+        self.source = Some(ExportSource {
+            target,
+            project: studio.files.project_root.clone(),
+            scene: studio.scene_path.clone(),
+            origin: studio.undo.origin(),
+            revision: studio.undo.revision(),
+            generation: studio.loaded_generation_id().map(str::to_owned),
+        });
+        self.checked = false;
+        self.plan = None;
+        self.error = None;
+        self.receipt = None;
+        if let Some(job) = &mut self.job {
+            // Let the worker finish under its own guard, but never present
+            // its result as belonging to a different project or map.
+            job.obsolete = true;
         }
     }
 
@@ -72,7 +125,7 @@ impl Panel {
         studio: &StudioState,
         kind: Kind,
         target: ExportTarget,
-        template: Result<PathBuf, String>,
+        template: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Result<(), Box<ExportIssue>> {
         let root = studio.files.project_root.clone().ok_or_else(|| {
             ExportIssue::new(
@@ -82,6 +135,24 @@ impl Panel {
                 "Choose a project directory in Studio.",
             )
         })?;
+        // Validate the retained documents before selecting a player or
+        // snapshotting any of them. Keep this pin through the worker's
+        // last operation, even if the window closes or Studio opens a new map.
+        let generation = studio
+            .project_generation_guard_typed()
+            .and_then(|pin| pin.map_or_else(|| engine_upgrade::fs::project_read(&root), Ok))
+            .map_err(|error| {
+                let mut issue = ExportIssue::new(
+                    error.code,
+                    error.path.unwrap_or_else(|| "project".into()),
+                    error.message,
+                    error.hint,
+                );
+                issue.expected = "a complete project generation".into();
+                issue.got = error.code.into();
+                issue
+            })?;
+        let template = template();
         let (doc, registry, prefabs) = (
             studio.doc.clone(),
             studio.registry.clone(),
@@ -129,6 +200,7 @@ impl Panel {
                             })
                     }
                 };
+                drop(generation);
                 // The window may have been closed; nobody is waiting then.
                 let _ = tx.send(out);
             })
@@ -140,7 +212,11 @@ impl Panel {
                     "Close other tasks and retry the export.",
                 )
             })?;
-        self.job = Some(Job { kind, rx });
+        self.job = Some(Job {
+            kind,
+            rx,
+            obsolete: false,
+        });
         Ok(())
     }
 
@@ -157,13 +233,22 @@ impl Panel {
         target: ExportTarget,
         template: impl FnOnce() -> Result<PathBuf, String>,
     ) {
-        self.checked = Some((target, studio.undo.revision()));
+        self.select_source(studio, target);
+        self.checked = true;
         self.plan = None;
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code.starts_with("upgrade."))
+        {
+            self.error = None;
+        }
         if let Some(reason) = target.unavailable_reason() {
             self.plan = Some(Err(ExportIssue::unsupported_target(reason)));
             return;
         }
-        if let Err(e) = self.spawn(studio, Kind::Check, target, template()) {
+        if let Err(e) = self.spawn(studio, Kind::Check, target, template) {
+            self.receipt = None;
             self.plan = Some(Err(e));
         }
     }
@@ -174,11 +259,9 @@ impl Panel {
         studio: &StudioState,
         target: ExportTarget,
     ) -> Result<(), Box<ExportIssue>> {
-        self.start_export_with(
-            studio,
-            target,
-            template_for_scene(target, &studio.doc, &studio.registry, &studio.prefabs),
-        )
+        self.start_export_with(studio, target, || {
+            template_for_scene(target, &studio.doc, &studio.registry, &studio.prefabs)
+        })
     }
 
     /// Export for `target` in the background with the player `template`.
@@ -186,15 +269,22 @@ impl Panel {
         &mut self,
         studio: &StudioState,
         target: ExportTarget,
-        template: Result<PathBuf, String>,
+        template: impl FnOnce() -> Result<PathBuf, String>,
     ) -> Result<(), Box<ExportIssue>> {
         self.target = target;
+        self.select_source(studio, target);
         self.receipt = None;
         let started = match target.unavailable_reason() {
             Some(reason) => Err(ExportIssue::unsupported_target(reason)),
             None => self.spawn(studio, Kind::Export, target, template),
         };
         self.error = started.as_ref().err().cloned();
+        if let Err(error) = &started
+            && error.code.starts_with("upgrade.")
+        {
+            // A previously successful preflight can no longer authorize export.
+            self.plan = Some(Err(error.clone()));
+        }
         started
     }
 
@@ -219,7 +309,11 @@ impl Panel {
             )),
         };
         let kind = job.kind;
+        let obsolete = job.obsolete;
         self.job = None;
+        if obsolete {
+            return;
+        }
         match kind {
             Kind::Check => self.plan = Some(out),
             Kind::Export => match out {
@@ -239,9 +333,9 @@ impl Panel {
         if !self.open {
             return;
         }
+        self.select_source(studio, self.target);
         self.poll();
-        let current = (self.target, studio.undo.revision());
-        if !self.busy() && studio.files.project_root.is_some() && self.checked != Some(current) {
+        if !self.busy() && studio.files.project_root.is_some() && !self.checked {
             self.start_check(studio, self.target);
         }
         if self.busy() {
@@ -257,7 +351,12 @@ impl Panel {
                 for info in available_targets() {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(info.available && !self.busy(), |ui| {
-                            ui.radio_value(&mut self.target, info.target, info.label);
+                            if ui
+                                .radio_value(&mut self.target, info.target, info.label)
+                                .changed()
+                            {
+                                self.select_source(studio, self.target);
+                            }
                         });
                         if let Some(reason) = info.reason {
                             ui.weak(reason);
@@ -589,7 +688,7 @@ mod tests {
             ..Panel::default()
         };
         panel
-            .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
+            .start_export_with(&studio, ExportTarget::Web, || Ok(web.path().to_owned()))
             .unwrap();
         wait(&mut panel);
         assert_eq!(panel.error, None);
@@ -653,6 +752,223 @@ mod tests {
     fn frame(panel: &mut Panel, studio: &StudioState, ctx: &egui::Context) {
         let mut out = ctx.run_ui(Default::default(), |ui| panel.show(ui.ctx(), studio));
         out.textures_delta.clear();
+    }
+
+    fn preview_project() -> (tempfile::TempDir, StudioState) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        copy(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/upgrade/preview1/meadowbrook"),
+            &root,
+        );
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(&root).unwrap();
+        (dir, studio)
+    }
+
+    fn refused_generation(panel: &mut Panel, studio: &StudioState, code: &str, hint: &str) {
+        let target = ExportTarget::Web;
+        panel.start_check_with(studio, target, || {
+            panic!("selected a player from a stale map")
+        });
+        assert!(!panel.busy());
+        let issue = panel.plan.as_ref().unwrap().as_ref().unwrap_err().clone();
+        assert_eq!(issue.code, code);
+        assert_eq!(issue.got, code);
+        assert!(issue.hint.contains(hint), "{issue:?}");
+        assert_eq!(panel.start_export(studio, target).unwrap_err(), issue);
+        assert_eq!(panel.error, Some(issue));
+        assert!(!panel.busy() && panel.receipt.is_none());
+        assert!(
+            !studio
+                .files
+                .project_root
+                .as_ref()
+                .unwrap()
+                .join("exports")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn export_preflight_follows_save_as_without_a_new_revision() {
+        let project = meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        let web = web_player();
+        let mut panel = Panel {
+            target: ExportTarget::Web,
+            ..Panel::default()
+        };
+        panel.open();
+        panel.start_check_with(&studio, ExportTarget::Web, || Ok(web.path().to_owned()));
+        wait(&mut panel);
+        assert_eq!(
+            panel.plan.as_ref().unwrap().as_ref().unwrap()["ready"],
+            true
+        );
+
+        let revision = studio.undo.revision();
+        let generation = studio.loaded_generation_id().unwrap().to_owned();
+        studio
+            .save_scene_to(&project.path().join("other/map.scene.json"))
+            .unwrap();
+        assert_eq!(studio.undo.revision(), revision);
+        assert_eq!(studio.loaded_generation_id(), Some(generation.as_str()));
+        assert_eq!(studio.scene_folder().as_deref(), Some("other"));
+
+        // Give a fresh preflight an observable outcome independent of when
+        // the worker finishes. Reusing the first plan would still say ready.
+        std::fs::remove_file(project.path().join("behaviors/guide.pscript")).unwrap();
+        let ctx = egui::Context::default();
+        frame(&mut panel, &studio, &ctx);
+        wait(&mut panel);
+        assert_eq!(
+            panel.plan.as_ref().unwrap().as_ref().unwrap_err().code,
+            "export_asset_missing"
+        );
+        frame(&mut panel, &studio, &ctx);
+        assert!(!panel.busy(), "the new identity is stable");
+    }
+
+    #[test]
+    fn export_result_in_flight_is_never_shown_under_a_different_project() {
+        let first = meadowbrook();
+        let second = meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(first.path()).unwrap();
+        let generation = studio.loaded_generation_id().unwrap().to_owned();
+        let web = web_player();
+        let mut panel = Panel {
+            target: ExportTarget::Web,
+            ..Panel::default()
+        };
+        panel.open();
+        panel
+            .start_export_with(&studio, ExportTarget::Web, || Ok(web.path().to_owned()))
+            .unwrap();
+        // Switch before polling, including when the worker has already sent its receipt.
+        studio.open_project_directory(second.path()).unwrap();
+        assert_eq!(studio.loaded_generation_id(), Some(generation.as_str()));
+        std::fs::remove_file(second.path().join("behaviors/guide.pscript")).unwrap();
+        let ctx = egui::Context::default();
+        frame(&mut panel, &studio, &ctx);
+        wait(&mut panel);
+        // If the first job was still running on that frame, the next frame
+        // starts the preflight for the second project after it finishes.
+        frame(&mut panel, &studio, &ctx);
+        wait(&mut panel);
+        assert!(first.path().join("exports").is_dir());
+        assert!(!second.path().join("exports").exists());
+        assert!(panel.receipt.is_none() && panel.error.is_none());
+        assert_eq!(
+            panel.plan.unwrap().unwrap_err().code,
+            "export_asset_missing"
+        );
+    }
+
+    #[test]
+    fn stale_export_and_preflight_preserve_drafts_until_a_clean_reopen() {
+        use engine_upgrade::fs::apply;
+        let (dir, mut studio) = preview_project();
+        let root = dir.path().join("project");
+        let guide = "behaviors/guide.pscript";
+        studio.open_project_file(guide);
+        let registry = engine_sprite::upgrade::project_registry().unwrap();
+        let id = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+        let web = web_player();
+        let target = ExportTarget::Web;
+        let mut panel = Panel {
+            target,
+            ..Panel::default()
+        };
+        panel.open();
+        panel.start_check_with(&studio, target, || {
+            // The snapshot and even player selection must use the same generation.
+            assert_eq!(
+                apply(&root, &registry, &id, "other").unwrap_err().code,
+                "upgrade.busy"
+            );
+            Ok(web.path().to_owned())
+        });
+        wait(&mut panel);
+        assert_eq!(
+            panel.plan.as_ref().unwrap().as_ref().unwrap()["ready"],
+            true
+        );
+        apply(&root, &registry, &id, "other").unwrap();
+        // Export must recheck a previously green plan.
+        let issue = panel
+            .start_export_with(&studio, target, || Ok(web.path().to_owned()))
+            .unwrap_err();
+        assert_eq!(issue.code, "upgrade.generation_changed");
+        assert!(issue.hint.contains("Reopen"));
+        assert_eq!(panel.plan, Some(Err(issue)));
+        let draft = "# unsaved guide";
+        studio.update_active_script_source(draft.into());
+        let doc = studio.doc.clone();
+        let revision = studio.undo.revision();
+        refused_generation(
+            &mut panel,
+            &studio,
+            "upgrade.generation_changed",
+            "Save Scene As",
+        );
+        assert_eq!(studio.scripts.drafts.documents[guide].source, draft);
+        assert_eq!(studio.doc, doc);
+        assert_eq!(studio.undo.revision(), revision);
+        assert!(studio.undo_script());
+        studio.open_project_directory(&root).unwrap();
+        // The window stays open. Reopening must refresh a failed preflight
+        // even when the undo revision is unchanged.
+        let ctx = egui::Context::default();
+        frame(&mut panel, &studio, &ctx);
+        assert!(panel.busy());
+        wait(&mut panel);
+        assert!(panel.plan.as_ref().unwrap().is_ok(), "{:?}", panel.plan);
+        assert!(panel.error.is_none());
+        frame(&mut panel, &studio, &ctx);
+        assert!(!panel.busy());
+        panel
+            .start_export_with(&studio, target, || Ok(web.path().to_owned()))
+            .unwrap();
+        wait(&mut panel);
+        assert_eq!(panel.error, None);
+        assert!(
+            root.join(panel.receipt.unwrap()["entry"].as_str().unwrap())
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn export_distinguishes_a_disconnected_folder_from_an_interrupted_upgrade() {
+        use engine_upgrade::fs::{Fault, apply_with_fault};
+        let (dir, studio) = preview_project();
+        let root = dir.path().join("project");
+        let offline = dir.path().join("offline");
+        let mut panel = Panel::default();
+        std::fs::rename(&root, &offline).unwrap();
+        refused_generation(&mut panel, &studio, "upgrade.project_missing", "Reconnect");
+        assert!(!root.exists());
+        std::fs::rename(&offline, &root).unwrap();
+        let registry = engine_sprite::upgrade::project_registry().unwrap();
+        let plan = &studio.project_upgrade_offer().unwrap().plan;
+        apply_with_fault(
+            &root,
+            &registry,
+            &plan.plan_id,
+            "other",
+            Fault::StopAfterRenames(1),
+        )
+        .unwrap();
+        refused_generation(
+            &mut panel,
+            &studio,
+            "upgrade.interrupted",
+            "Restore upgrade 1",
+        );
+        assert_eq!(panel.error.unwrap().path, ".patina-upgrade/1/record.json");
     }
 
     #[test]
@@ -736,7 +1052,7 @@ mod tests {
         assert_eq!(reply["result"]["structuredContent"], expected);
 
         panel
-            .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
+            .start_export_with(&studio, ExportTarget::Web, || Ok(web.path().to_owned()))
             .unwrap();
         wait(&mut panel);
         assert_eq!(panel.error, Some(issue));
@@ -785,7 +1101,7 @@ mod tests {
         let web = web_player();
         let mut panel = checked_panel(&studio, meadowbrook().path(), ExportTarget::Web);
         panel
-            .start_export_with(&studio, ExportTarget::Web, Ok(web.path().to_owned()))
+            .start_export_with(&studio, ExportTarget::Web, || Ok(web.path().to_owned()))
             .unwrap();
         frame(&mut panel, &studio, &egui::Context::default());
         wait(&mut panel);

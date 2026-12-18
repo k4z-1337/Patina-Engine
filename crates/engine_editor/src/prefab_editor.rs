@@ -98,6 +98,9 @@ impl StudioState {
         if !draft.dirty() {
             return Ok(());
         }
+        // The prefab can be byte-identical across a project upgrade, while
+        // a newer window already owns a different recovery copy.
+        let _generation = self.active_project_read()?;
         let root = self.files.project_root.clone().ok_or_else(|| {
             SceneSdkError::Io("Open a project folder to save prefab edits".into())
         })?;
@@ -114,6 +117,8 @@ impl StudioState {
     /// Adopt the disk version with the same undoable operation as MCP.
     #[cfg(not(target_family = "wasm"))]
     fn reload_prefab_draft(&mut self, path: &str) -> Result<(), SceneSdkError> {
+        // Reload can clear the recovery file as well as reading the prefab.
+        let _generation = self.active_project_read()?;
         let root =
             self.files.project_root.as_deref().ok_or_else(|| {
                 SceneSdkError::Io("Open a project folder to reload a prefab".into())
@@ -622,6 +627,13 @@ mod tests {
             .save_to_path(&file)
             .unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
+    fn stale_project_direct_prefab_reload_preserves_file_recovery_and_undo() {
+        crate::state::studio_history_tests::assert_stale_prefab_action(
+            StudioState::reload_prefab_draft,
+        );
     }
 
     #[test]

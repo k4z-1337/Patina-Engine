@@ -94,6 +94,15 @@ fn assign_material_to_entity(
 }
 
 impl MaterialEditor {
+    fn save_material(studio: &mut StudioState, root: &Path, path: &str) -> Result<(), String> {
+        let _generation = studio.active_project_read().map_err(|e| e.to_string())?;
+        studio
+            .material_drafts
+            .get_mut(root, path)
+            .ok_or_else(|| format!("Reopen material `{path}` before saving."))?
+            .save()
+    }
+
     pub fn show(&mut self, ctx: &egui::Context, studio: &mut StudioState) {
         if !self.open {
             return;
@@ -146,6 +155,7 @@ impl MaterialEditor {
                 let playing = studio.pie.is_some();
                 // An assignment edits the scene, so it waits until the draft is no longer borrowed.
                 let mut assign = None;
+                let mut save = false;
                 if let Some(draft) = studio.material_drafts.get_mut(&root, &self.selected) {
                     ui.heading(&self.selected);
                     ui.label(format!(
@@ -224,12 +234,7 @@ impl MaterialEditor {
                                 }
                             }
                         }
-                        if ui.button("Save material").clicked() {
-                            self.status = draft
-                                .save()
-                                .map(|()| "Material saved.".into())
-                                .unwrap_or_else(|e| e);
-                        }
+                        save = ui.button("Save material").clicked();
                         let can_assign =
                             !draft.document().dirty() && draft.document().definition().is_some() && !playing;
                         if let Some(id) = selected_entity {
@@ -277,6 +282,11 @@ impl MaterialEditor {
                         }
                     });
                 }
+                if save {
+                    self.status = Self::save_material(studio, &root, &self.selected)
+                        .map(|()| "Material saved.".into())
+                        .unwrap_or_else(|e| e);
+                }
                 if let Some((id, def, populate_defaults, tile_filter)) = assign {
                     self.status = assign_material_to_entity(
                         studio,
@@ -312,6 +322,40 @@ impl MaterialEditor {
 mod tests {
     use super::*;
     use engine_scene::drafts::{MaterialDraft, UnsavedDraft};
+
+    #[test]
+    fn stale_project_material_save_keeps_pending_text_and_history() {
+        use crate::state::studio_history_tests::{
+            preview_before_upgrade, upgrade_in_another_window,
+        };
+        let (project, mut studio) = preview_before_upgrade();
+        let root = project.path();
+        let path = "river.material.json";
+        std::fs::write(
+            root.join("water.wgsl"),
+            include_str!("../../../testdata/materials/water.wgsl"),
+        )
+        .unwrap();
+        studio.material_drafts.open(root, path).unwrap();
+        upgrade_in_another_window(root);
+        let draft = studio.material_drafts.get_mut(root, path).unwrap();
+        let text = include_str!("../../../testdata/materials/water.material.json");
+        draft.set_text(text.into());
+        draft.apply(false).unwrap();
+        let revision = draft.document().revision();
+        let pending = format!("{text}\n");
+        draft.set_text(pending.clone());
+        let reason = MaterialEditor::save_material(&mut studio, root, path).unwrap_err();
+        assert!(reason.contains("upgrade.generation_changed"), "{reason}");
+        assert!(!root.join(path).exists());
+        let draft = studio.material_drafts.get_mut(root, path).unwrap();
+        assert!(draft.edited());
+        assert_eq!(draft.text(), pending);
+        assert_eq!(draft.document().revision(), revision);
+        draft.reset();
+        draft.history(false).unwrap();
+        assert_eq!(draft.text(), POST_TEMPLATE);
+    }
 
     fn check_pending_material_history(redo: bool, pending: &str) {
         let temp = tempfile::tempdir().unwrap();

@@ -14,10 +14,14 @@ use std::path::{Path, PathBuf};
 pub const STUDIO_ACTOR: &str = engine_scene::actor::STUDIO;
 
 fn message(e: UpgradeError) -> String {
-    match &e.path {
-        Some(path) => format!("{path}: {e}"),
-        None => e.to_string(),
+    match e.path.as_deref() {
+        Some(path) if path != "." && !e.message.contains(path) => format!("{path}: {e}"),
+        _ => e.to_string(),
     }
+}
+
+pub(crate) fn missing_project(root: &Path) -> String {
+    format!("{}: {}", root.display(), UpgradeError::missing_project())
 }
 
 fn registry() -> Result<Registry, String> {
@@ -448,7 +452,8 @@ fn exclude_unsaved_work(
              Save or discard those edits in that window, then upgrade again."
         )),
         Err(e) => Err(format!(
-            "Could not check for unsaved work in Patina Studio: {e}"
+            "Could not lock {} to check for unsaved work in Patina Studio ({e}). Check access and filesystem locking support. If unavailable, copy the complete project and journal to a local volume with locking.",
+            engine_scene::project::UNSAVED_LOCK
         )),
     }
 }
@@ -458,10 +463,15 @@ fn exclude_unsaved_work(
 /// session holds, and held meanwhile so no writable session starts mid-upgrade.
 fn take_writer_lock(root: &std::path::Path) -> Result<engine_scene::project::LockGuard, String> {
     engine_scene::project::take_writer_lock(root).map_err(|e| {
+        if std::fs::metadata(root).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+            return missing_project(root);
+        }
         format!(
-            "Not upgrading: an agent's MCP session can write this project ({e}), and the \
-             upgrade would rewrite the files it holds. Save and close that session (stop its \
-             `patina-mcp --write`), then upgrade again."
+            "Could not lock {} ({e}). If an agent's MCP session can write this project, \
+             save and close that session (stop its `patina-mcp --write`). Otherwise check \
+             access and filesystem locking support. If unavailable, copy the complete project \
+             and journal to a local volume with locking.",
+            engine_scene::project::WRITER_LOCK
         )
     })
 }
@@ -671,10 +681,23 @@ mod tests {
         );
         assert!(held.pie.is_none());
         let session = tempfile::tempdir().unwrap();
+        held.session_dir = Some(session.path().to_owned());
+        held.last_error_banner = None;
+        held.execute_command_action(crate::state::CommandAction::ToggleSharingWithAgents);
+        assert!(held.sharing_status().is_none());
+        let banner = held.last_error_banner.take().unwrap();
+        assert!(
+            banner.contains("upgrade.generation_changed") && banner.contains("Reopen"),
+            "{banner}"
+        );
+        let warning = held.console.last().unwrap();
+        assert_eq!(warning.level, crate::state::LogLevel::Warn);
+        assert_eq!(warning.text, banner);
         let refused = held
             .start_sharing(Some(session.path()), std::sync::Arc::new(|| {}))
             .unwrap_err();
         assert!(refused.contains("upgrade.generation_changed"), "{refused}");
+        assert_eq!(refused, banner);
         assert!(held.sharing_status().is_none());
         held.open_project_directory(root).unwrap();
         assert!(held.project_upgrade_offer().is_none());
@@ -702,6 +725,29 @@ mod tests {
         assert!(held.has_any_unsaved_changes());
         assert_eq!(held.doc.tile_layers[0].get_tile(cell), value);
         assert_eq!(std::fs::read(scene).unwrap(), before);
+    }
+
+    #[test]
+    fn restore_refusal_does_not_repeat_the_changed_file_prefix() {
+        let project = preview_meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        let plan = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+        let receipt = studio.apply_project_upgrade(&plan).unwrap();
+        let rel = studio.current_map_path();
+        let mut edited = std::fs::read(&studio.scene_path).unwrap();
+        edited.push(b'\n');
+        std::fs::write(&studio.scene_path, &edited).unwrap();
+        let refusal = studio.restore_project_upgrade(receipt.record).unwrap_err();
+        assert!(
+            refusal.contains("upgrade.changed_since_upgrade"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.starts_with(&format!("{rel} changed after upgrade")),
+            "{refusal}"
+        );
+        assert_eq!(std::fs::read(&studio.scene_path).unwrap(), edited);
     }
 
     #[test]
