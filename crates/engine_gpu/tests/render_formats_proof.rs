@@ -505,6 +505,28 @@ fn custom_blends_unfilterable_floats_new_formats_vertex_attrs_and_region_uploads
         }
         Err(GpuError::UnsupportedCapability { capability, .. }) => {
             assert_eq!(capability, "rgba32float_render_target");
+            // Measured on Mesa: lavapipe (Vulkan) renders to Rgba32Float, llvmpipe (GL) does
+            // not. So a Vulkan run must have it; elsewhere it is a reported capability skip.
+            let backend = gpu.capabilities().backend;
+            if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+                // A set variable always names a backend; a blank one would otherwise pass anywhere.
+                assert!(
+                    raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+                    "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+                );
+            }
+            let expected = ["PATINA_EXPECT_GPU_BACKEND", "WGPU_BACKEND"]
+                .into_iter()
+                .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()));
+            assert!(
+                !expected
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("vulkan")),
+                "expected backend {expected:?} must render to Rgba32Float (lavapipe does), but \
+                 the {backend:?} adapter refused it: check the Vulkan ICD is lavapipe \
+                 (VK_ICD_FILENAMES)"
+            );
+            eprintln!("skipped capability: Rgba32Float render target unsupported on {backend:?}");
             "unsupported_by_adapter"
         }
         Err(other) => panic!("unexpected Rgba32Float error: {other:?}"),

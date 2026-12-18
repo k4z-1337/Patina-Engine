@@ -787,27 +787,38 @@ fn renders_real_scene_and_matches_between_modern_compute_and_tier0_fallback() {
         .expect("headless GPU device must initialize when ENGINE_GPU_TESTS=1");
     println!("{}", gpu.diagnostic_report());
 
-    if let Ok(expected) = std::env::var("WGPU_BACKEND") {
-        let lower = expected.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "vulkan" => {
-                assert_eq!(gpu.capabilities().backend, BackendKind::Vulkan);
-                assert!(
-                    gpu.capabilities().tier >= GpuTier::Tier1WebGpuCore,
-                    "Vulkan must negotiate >= Tier1WebGpuCore, got {:?}",
-                    gpu.capabilities().tier
-                );
-                assert!(gpu.capabilities().has_compute);
-                assert!(gpu.capabilities().has_storage_buffers);
-            }
-            "gl" => {
-                assert_eq!(gpu.capabilities().backend, BackendKind::Gl);
-                assert_eq!(gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
-                assert!(!gpu.capabilities().has_compute);
-                assert!(!gpu.capabilities().has_storage_buffers);
-            }
-            _ => {}
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        // A set variable always names a backend; a blank one would otherwise pass anywhere.
+        assert!(
+            raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+            "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+        );
+    }
+    // CI names the backend in PATINA_EXPECT_GPU_BACKEND and WGPU_BACKEND alike; pin its tier.
+    let expected = ["PATINA_EXPECT_GPU_BACKEND", "WGPU_BACKEND"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+        .map(|v| v.trim().to_ascii_lowercase());
+    match expected.as_deref() {
+        Some("vulkan") => {
+            assert_eq!(gpu.capabilities().backend, BackendKind::Vulkan);
+            assert!(
+                gpu.capabilities().tier >= GpuTier::Tier1WebGpuCore,
+                "Vulkan must negotiate >= Tier1WebGpuCore, got {:?}",
+                gpu.capabilities().tier
+            );
+            assert!(gpu.capabilities().has_compute);
+            assert!(gpu.capabilities().has_storage_buffers);
         }
+        Some("gl") => {
+            assert_eq!(gpu.capabilities().backend, BackendKind::Gl);
+            assert_eq!(gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
+            assert!(!gpu.capabilities().has_compute);
+            assert!(!gpu.capabilities().has_storage_buffers);
+        }
+        other => println!(
+            "tier pin skipped: no pinned tier for expected backend {other:?} (pinned: vulkan, gl)"
+        ),
     }
 
     let (base_pixels, used_compute) = render_dual_tier_scene(&mut gpu, false);
