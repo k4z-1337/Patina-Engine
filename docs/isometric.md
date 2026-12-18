@@ -14,6 +14,12 @@ For a copy named `MyCrossing`, run `./patina-studio --project MyCrossing` from t
 2. From the start, steer down and left to the planks. Cross the creek and follow the trail on the far bank.
 3. Stop Play. Use **C** to toggle the collision overlay. The creek blocks the player except at the bridge. To widen the bridge, paint **Timber Floor** (tile 7) on **Ground** at `[2,2]`, `[2,3]` and `[2,4]`. Erase the walls at `[2,3]` and `[2,4]` on **Collision**. Play again to try the new crossing.
 
+For a quest with dialogue and two endings, build
+[Firefly Crossing at Dusk](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk)
+from newer source. It starts with the same map commands, moves Bram and
+three oaks, then adds Lark and two pools of light. Keep the original
+template for the walk past Wren and Bram above.
+
 ### Give a tall prop a solid base
 
 Place a sprite with its pivot near the feet. Set the solid rectangle around the base in source pixels. Leave the canopy outside the rectangle so that the player can walk behind it. A frame override follows the active animation frame. Check the collision overlay and try both sides in Play. Moving Right in the diamond view increases logical X and decreases logical Y.

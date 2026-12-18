@@ -3,7 +3,7 @@
 **18 December 2026 · [Preview 2 source `f6a57271`][main] · 2D acceptance is open.**
 
 [Preview 2][release] is public. The playable diamond map and automated authoring
-loop pass. Game coverage, visual review, frame-time measurements, physical
+loop pass. Human playthroughs, visual review, frame-time measurements, physical
 devices and network testing still need work. Matthew makes the final
 [2D acceptance decision](build-plan.md#what-closes-the-2d-gate).
 Keep 3D parked pending separate direction.
@@ -60,10 +60,14 @@ The [separate tag run][tag] passed all six jobs on the same commit.
   checks a clean crossing and recovery from a fall. Both routes restore
   a jump, reach the beacon and restart. The two routes cover 22 checks in
   202 Play steps. This example follows Preview 2.
-- [ ] **Complete the game examples.** Add top-down combat and a complete
-  isometric RPG to the [recipe catalogue](../tools/distribution/recipes).
-  Prove creation from an empty folder, Play, save and reopen, ending and
-  restart. Firefly Crossing currently proves traversal.
+- [x] **Top-down combat from an empty folder.** [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch)
+  checks dodges, counterattacks, a knockout and a retry. Both routes
+  restore a pending sweep, win the bell and restart. The two routes
+  cover 36 checks in 854 Play steps. This example follows Preview 2.
+- [x] **Isometric RPG from an empty folder.** [Firefly Crossing at Dusk](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk)
+  adds a quest after Preview 2. Both routes cross the bridge, save with
+  one light, reopen, gather the second light and return to Wren. Together
+  they cover both endings and restart in 35 checks across 467 Play steps.
 - [ ] **Human game review.** Matthew plays the games through their endings
   and records each build, where play stalled and what needs to change.
 

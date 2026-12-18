@@ -25,7 +25,9 @@ compact older listing. Each list response fits 32 KiB. Use a short request ID.
 ## Build three games from empty directories
 
 Preview 2 includes the three games in the table. Newer source builds use
-the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps).
+the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps),
+[River Watch](#counter-the-sentry-in-river-watch) and
+[Firefly Crossing at Dusk](#choose-a-lamp-in-firefly-crossing-at-dusk).
 
 Use Python 3.10 or newer and a matching Studio and MCP build. The recipe
 runner is an ordinary client. It previews changes, writes scripts and named
@@ -92,7 +94,7 @@ From the repository root, create [Beacon Steps](../tools/distribution/recipes/pl
 and open the saved project.
 
 ```sh
-python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --out target/piers --recipe platformer
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --backend vulkan --out target/piers --recipe platformer
 target/debug/patina-studio --project "$PWD/target/piers/platformer"
 ```
 
@@ -121,6 +123,87 @@ reopen, land on the same pier, light the beacon and restart with it dark.
 The runner repeats both paths from a new MCP process. With `--export`,
 inspect `proof/platformer/export-<host>.json` for the native player's
 height at ticks 1, 22 and 100 with Up held.
+
+## Counter the sentry in River Watch
+
+Use a matching source build after Preview 2. Run the following commands
+in a source checkout to build [River Watch](../tools/distribution/recipes/combat/recipe.json)
+and open its arena.
+
+```sh
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --backend vulkan --out target/river --recipe combat
+target/debug/patina-studio --project "$PWD/target/river/combat"
+```
+
+Walk right to Rue and press E. The flower patches are one tile diagonally
+from Rue. Start at the top right, go to the bottom right and finish at
+the top left. Use the arrows or WASD to move around the sentry post.
+Reach each patch in three seconds to dodge the sweep. Press E **on those
+flowers** in the next four seconds to strike. Each hit starts the next
+sweep immediately. Three hits win the bell. Miss a dodge or let the
+opening expire and you lose a heart. Press E for the result and again
+to continue. Lose both hearts and the next bout starts at full health.
+
+The [sentry script](../tools/distribution/recipes/combat/behaviors/sentry.pscript)
+reads the player's position twice. A timer checks the dodge. The next
+interaction checks the strike. For example, this expression tests just
+the flower patch one tile right and one tile up from the origin.
+
+```text
+patina.player_in_area(left: 1, top: -1, right: 1, bottom: -1)
+```
+
+Each bound is an `Int` in logical world tiles. The rectangle includes
+both edges. The query reads the cell containing the local player's centre
+at the current script tick. It ignores the camera and screen projection.
+It returns false without a player. Reversing either pair of bounds stops
+the handler with `PS0201`. Search `docs_search` for `player_in_area` to see
+the signature, or for `dodging` with `kind` set to `skill` to find the game.
+
+The `counterattack` route tries an early strike and a strike from the wrong
+tile. The `second_wind` route takes a hit, lets an opening expire and
+tries again. Both save before the sweep, reopen, win, wait out the old
+timers and restart. Check the four frames in each strip under `proof/combat`.
+
+## Choose a lamp in Firefly Crossing at Dusk
+
+Pip has one jar of fireflies. The schoolchildren need light to cross the
+bridge and Bram needs it to bring the harvest home by boat. Who gets the lamp?
+
+Build the [isometric RPG](../tools/distribution/recipes/isometric/recipe.json)
+from source with matching Studio and MCP binaries. The runner creates an
+empty project and writes the three characters' scripts. The recipe's
+`map_builder` names the [map commands](../tools/export_verify/crossing.py).
+Preview and apply each batch from `map_transactions()` before the quest
+edits in `transactions`.
+Preview 2 contains the [original walking map](isometric.md#walk-through-firefly-crossing).
+
+```sh
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --backend vulkan --out target/dusk --recipe isometric
+target/debug/patina-studio --project "$PWD/target/dusk/isometric"
+```
+
+1. Press **Play**. Walk a few steps right and press **E** by Wren to take
+   the jar. Press **E** again for directions.
+2. Step left to line up with the bridge. Hold **Down** and **Left** together
+   to cross the planks. Walk through both gold pools among the flowers,
+   one just past the bridge and one farther down the trail.
+3. Speak to Lark beside the second pool. Retrace the path with **Up** and
+   **Right**, then walk right to Wren. Press **E** for the choice.
+4. Press **E** again for the bridge ending. For the ferry ending, walk
+   right to the stones, approach Bram, hear his request and return to
+   Wren. Entering the area by Bram commits Pip to the ferry. Press **E**
+   at Wren to finish. Speak to Wren again to hear who got home.
+5. Stop and restart Play to try the other ending.
+
+Search `docs_search` for `quest` with kind `skill`. Read
+[Wren's script](../tools/distribution/recipes/isometric/behaviors/wren.pscript)
+to change the gathering areas or the choice. The `way_home` and `last_ferry`
+routes save after one light, close Play, restore the jar and finish the
+crossing. The runner compares every step with uninterrupted play. Across
+467 steps it checks 35 points, including both endings and the empty jar
+after restart. A new MCP process repeats both routes. Inspect
+`target/dusk/proof/isometric/` for the two image strips and reopen digests.
 
 ## Reach a checkpoint, close the world and return
 

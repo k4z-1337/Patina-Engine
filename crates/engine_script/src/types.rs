@@ -2,7 +2,7 @@
 //! for **Patina Script** (`SCRIPTING_DESIGN.md` & `docs/design/studio-script-editor.md`).
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// UTF-8 byte range `start..end` and 1-based `(line, col)` source coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -382,6 +382,7 @@ pub struct ScriptProjectManifest {
 }
 
 pub(crate) const HAS_MENU_ANSWER: &str = "patina.has_menu_answer";
+pub(crate) const PLAYER_IN_AREA: &str = "patina.player_in_area";
 pub(crate) const MENU_ANSWER: &str = "patina.menu_answer";
 
 /// ID of the built-in camera cue action `patina.camera_shake(to: Entity, preset: Text)`.
@@ -407,6 +408,9 @@ pub struct BehaviorRegistry {
     triggers: BTreeMap<String, TriggerDescriptor>,
     trigger_aliases: BTreeMap<String, String>,
     queries: BTreeMap<String, QueryDescriptor>,
+    // Additions since Preview 2 enter a compiled artifact's fingerprint when
+    // used. A pre-existing host registration always keeps the old hash rules.
+    additive_queries: BTreeSet<&'static str>,
     actions: BTreeMap<String, ActionDescriptor>,
     registration_errors: Vec<ScriptDiagnostic>,
     frozen: bool,
@@ -420,6 +424,7 @@ impl BehaviorRegistry {
 
     /// Creates a registry populated with Patina's game-agnostic core primitives:
     /// - Shared-world queries `patina.has_menu_answer` and `patina.menu_answer` for kept text
+    /// - Shared-world query `patina.player_in_area` for the local player's logical cell
     /// - Trigger `patina.interact(player: Entity)` (alias `interact`)
     /// - Trigger `patina.enter_zone(player: Entity)` (alias `enter_zone`)
     /// - Action `patina.show_dialogue(text: Text, to: Entity)` (`say <text> to <player>`)
@@ -427,6 +432,30 @@ impl BehaviorRegistry {
     ///   ([`CAMERA_SHAKE_ACTION`]). Preset names are game data; the engine ships none.
     pub fn with_patina_defaults() -> Self {
         let mut reg = Self::new();
+        reg.additive_queries.insert(PLAYER_IN_AREA);
+        reg.register_query(QueryDescriptor {
+            id: PLAYER_IN_AREA.into(),
+            params: [
+                ("left", "Smallest tile X, inclusive."),
+                ("top", "Smallest tile Y, inclusive."),
+                ("right", "Largest tile X, inclusive."),
+                ("bottom", "Largest tile Y, inclusive."),
+            ]
+            .into_iter()
+            .map(|(name, help)| ParamSpec {
+                name: name.into(),
+                ty: ScriptType::Int,
+                default_value: None,
+                help: help.into(),
+            })
+            .collect(),
+            return_type: ScriptType::Bool,
+            label: "Player in area".into(),
+            help: "Is the local player's centre inside these logical world tiles this tick? Edges count. Camera and projection do not affect the result. False without a player.".into(),
+            provider: "patina.core 0.1".into(),
+            access: AccessFootprint::SharedWorld,
+            registered_by: "engine_script::with_patina_defaults".into(),
+        });
         for (id, return_type, label, help) in [
             (
                 HAS_MENU_ANSWER,
@@ -800,6 +829,17 @@ impl BehaviorRegistry {
 
     /// Deterministic 64-bit schema fingerprint covering all registered triggers, queries, and actions.
     pub fn schema_hash(&self) -> u64 {
+        self.hash_signatures(|_| true)
+    }
+
+    /// Keep earlier checkpoints and replays readable when a new built-in
+    /// query is installed. The compiler supplies resolved calls, so comments
+    /// and string literals cannot opt a script into a new signature.
+    pub(crate) fn artifact_schema_hash(&self, used_queries: &BTreeSet<&str>) -> u64 {
+        self.hash_signatures(|id| !self.additive_queries.contains(id) || used_queries.contains(id))
+    }
+
+    fn hash_signatures(&self, include_query: impl Fn(&str) -> bool) -> u64 {
         // FNV-1a over a framed encoding: every string is preceded by its byte length and every
         // list by its count, both as little-endian `u64` (pointer-width hard rule 6), so
         // `x`,`Int` and `xInt` cannot hash alike.
@@ -831,7 +871,7 @@ impl BehaviorRegistry {
             feed(&t.id);
             params(&mut feed, &t.params);
         }
-        for q in self.queries.values() {
+        for q in self.queries.values().filter(|q| include_query(&q.id)) {
             feed("Q");
             feed(&q.id);
             feed(&q.return_type.display_name());
@@ -1153,4 +1193,34 @@ fn edit_distance(a: &str, b: &str) -> usize {
         std::mem::swap(&mut prev, &mut curr);
     }
     prev[bc.len()]
+}
+
+#[cfg(test)]
+#[test]
+fn player_area_only_changes_the_artifacts_that_call_it() {
+    let registry = BehaviorRegistry::with_patina_defaults();
+    let mut old = registry.clone();
+    old.queries.remove(PLAYER_IN_AREA);
+    old.additive_queries.clear();
+    assert_ne!(registry.schema_hash(), old.schema_hash());
+    let compile = |source: &str, reg: &BehaviorRegistry| {
+        let result = crate::compile_pscript("test.pscript", source, reg);
+        assert!(result.is_ok(), "{:?}", result.diagnostics);
+        result.artifact.unwrap()
+    };
+    let text = "object Story\n  on interact(player)\n    say \"patina.player_in_area\" to player\n  end\nend";
+    assert_eq!(
+        compile(text, &old).artifact_hash,
+        compile(text, &registry).artifact_hash
+    );
+    let uses = "object Watch\n  proc look(who: Entity)\n    if patina.player_in_area(left: -3, top: -2, right: 2, bottom: 1)\n      say \"here\" to who\n    end\n  end\n  on interact(player)\n    call look(who: player)\n  end\nend";
+    let current = compile(uses, &registry);
+    assert!(current.handlers.values().all(|h| h.uses_shared_world));
+    let mut changed = registry.clone();
+    changed.queries.get_mut(PLAYER_IN_AREA).unwrap().access = AccessFootprint::InstanceOnly;
+    assert_ne!(current.artifact_hash, compile(uses, &changed).artifact_hash);
+    assert_eq!(
+        compile(text, &registry).artifact_hash,
+        compile(text, &changed).artifact_hash
+    );
 }

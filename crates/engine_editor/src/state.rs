@@ -531,6 +531,17 @@ pub struct ScriptDamageReport {
 }
 
 impl LivePieRuntime {
+    /// Sample the actual Play world for every kind of script tick, including
+    /// a direct interaction before the first movement after reopening a slot.
+    fn sample_script_player(&mut self) {
+        self.script_runtime
+            .set_player_cell(engine_script::scene_play::player_cell(
+                self.session.world(),
+                self.player_entity,
+                self.map.tile_size,
+            ));
+    }
+
     /// The prompt, input, recorded intent and exported game must choose the same actor.
     fn interactable(&self, player: Vec2) -> Option<SceneEntityId> {
         engine_script::scene_play::nearest_interactable(
@@ -5459,6 +5470,7 @@ impl StudioState {
             pie.world_tick = world_tick;
             let tick = pie.script_tick;
             pie.script_tick = next_script_tick;
+            pie.sample_script_player();
             let pool_opt = pie
                 .session
                 .app
@@ -5528,6 +5540,7 @@ impl StudioState {
         let tick = pie.script_tick;
         pie.script_tick += 1;
 
+        pie.sample_script_player();
         let pool_opt = pie
             .session
             .app
@@ -5592,6 +5605,7 @@ impl StudioState {
         pie.next_intent_seq += 1;
         let tick = pie.script_tick;
         pie.script_tick += 1;
+        pie.sample_script_player();
         let pool_opt = pie
             .session
             .app
@@ -5657,6 +5671,7 @@ impl StudioState {
         pie.next_intent_seq += 1;
         let tick = pie.script_tick;
         pie.script_tick += 1;
+        pie.sample_script_player();
         let pool_opt = pie
             .session
             .app

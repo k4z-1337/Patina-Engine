@@ -20,8 +20,8 @@ use serde_json::{Value, json};
 use crate::ast::{BinOp, UnaryOp};
 use crate::compiler::{CompiledBehavior, IrExpr, IrExprKind, IrStmt};
 use crate::types::{
-    CAMERA_SHAKE_ACTION, DiagnosticSeverity, HAS_MENU_ANSWER, MENU_ANSWER, ScriptDiagnostic,
-    ScriptType, ScriptValue, Span,
+    CAMERA_SHAKE_ACTION, DiagnosticSeverity, HAS_MENU_ANSWER, MENU_ANSWER, PLAYER_IN_AREA,
+    ScriptDiagnostic, ScriptType, ScriptValue, Span,
 };
 
 /// Deepest a handler may nest blocks, expressions and procedure calls while it runs, whatever
@@ -489,6 +489,8 @@ pub struct ScriptRuntime {
     next_timer_order: u64,
     last_completed_tick: u64,
     host_queries: BTreeMap<String, HostQueryFn>,
+    // A read-only input to this tick. The world owns the player transform.
+    player_cell: Option<[i32; 2]>,
     host_action_validators: BTreeMap<String, HostActionValidatorFn>,
     cue_rate_limit: CueRateLimit,
     cue_limiter: CueLimiterState,
@@ -526,6 +528,12 @@ impl ScriptRuntime {
     /// Registers a pure host query callback (`inventory.has_key`, etc.).
     pub fn register_query_handler(&mut self, query_id: impl Into<String>, handler: HostQueryFn) {
         self.host_queries.insert(query_id.into(), handler);
+    }
+
+    /// Supply the local player's logical tile before stepping a tick, including
+    /// the first tick after restoring the world. Pass None when there is no player.
+    pub fn set_player_cell(&mut self, cell: Option<[i32; 2]>) {
+        self.player_cell = cell;
     }
 
     /// Replace the kept text visible to `patina.has_menu_answer` and `patina.menu_answer`.
@@ -1052,6 +1060,7 @@ impl ScriptRuntime {
             let token_alloc = Arc::new(AtomicI64::new(next_tok));
             let behaviors_arc = Arc::new(self.behaviors.clone());
             let queries_arc = Arc::new(self.host_queries.clone());
+            let player_cell = self.player_cell;
             let validators_arc = Arc::new(self.host_action_validators.clone());
             let limits = self.limits;
             let cancel = JobCancelToken::new();
@@ -1104,6 +1113,7 @@ impl ScriptRuntime {
                     let env = EvalEnv {
                         behaviors: &behaviors_arc,
                         host_queries: &queries_arc,
+                        player_cell,
                         host_validators: &validators_arc,
                         limits,
                     };
@@ -1180,6 +1190,7 @@ impl ScriptRuntime {
                 let env = EvalEnv {
                     behaviors: &self.behaviors,
                     host_queries: &self.host_queries,
+                    player_cell: self.player_cell,
                     host_validators: &self.host_action_validators,
                     limits: self.limits,
                 };
@@ -1360,6 +1371,7 @@ fn count_u64(n: usize) -> u64 {
 /// What every invocation in a tick evaluates against: behaviors, host callbacks and limits.
 struct EvalEnv<'a> {
     behaviors: &'a BTreeMap<String, CompiledBehavior>,
+    player_cell: Option<[i32; 2]>,
     host_queries: &'a BTreeMap<String, HostQueryFn>,
     host_validators: &'a BTreeMap<String, HostActionValidatorFn>,
     limits: ExecutionLimits,
@@ -1377,6 +1389,7 @@ where
 {
     let EvalEnv {
         behaviors,
+        player_cell,
         host_queries,
         host_validators,
         limits,
@@ -1421,6 +1434,7 @@ where
 
     let mut vm = InvocationVm {
         tick,
+        player_cell,
         self_id: target,
         behavior: beh,
         staged_state: inst.state.clone(),
@@ -1570,6 +1584,7 @@ struct InvocationVm<'a> {
     /// Blocks and expressions being evaluated, nested; see [`MAX_VM_NESTING`].
     nesting: u32,
     limits: ExecutionLimits,
+    player_cell: Option<[i32; 2]>,
     host_queries: &'a BTreeMap<String, HostQueryFn>,
     host_validators: &'a BTreeMap<String, HostActionValidatorFn>,
 }
@@ -2005,6 +2020,28 @@ impl<'a> InvocationVm<'a> {
                         ));
                     }
                     Ok(value)
+                } else if query_id == PLAYER_IN_AREA && expr.ty == ScriptType::Bool {
+                    let [
+                        Some(ScriptValue::Int(left)),
+                        Some(ScriptValue::Int(top)),
+                        Some(ScriptValue::Int(right)),
+                        Some(ScriptValue::Int(bottom)),
+                    ] = ["left", "top", "right", "bottom"].map(|name| map.get(name))
+                    else {
+                        return Err(self.rt_err(
+                            expr.span,
+                            "Invalid player area",
+                            "Pass left, top, right and bottom as Int tile coordinates.",
+                        ));
+                    };
+                    if left > right || top > bottom {
+                        return Err(self.rt_err(expr.span, "Reversed player area",
+                            format!("Got ({left}, {top}) to ({right}, {bottom}). Set left <= right and top <= bottom.")));
+                    }
+                    Ok(ScriptValue::Bool(self.player_cell.is_some_and(|[x, y]| {
+                        (*left..=*right).contains(&i64::from(x))
+                            && (*top..=*bottom).contains(&i64::from(y))
+                    })))
                 } else {
                     Ok(match &expr.ty {
                         crate::types::ScriptType::Bool => ScriptValue::Bool(false),

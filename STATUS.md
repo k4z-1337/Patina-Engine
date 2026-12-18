@@ -32,7 +32,13 @@ Studio, MCP and Rust now share empty project creation, including a previewable d
 
 ## Games after Preview 2
 
-Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps). Linux Studio reproduced both routes from an empty folder, including an airborne save, the landing after reopening, the beacon ending and a fresh start. One route also recovers from a missed jump. Chromium reached Ada with keyboard input and showed her instructions on WebGPU and WebGL2 using SwiftShader. These are software checks. Top-down combat, a full isometric RPG and Matthew’s playthroughs remain open.
+Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps). Linux Studio reproduced both routes from an empty folder, including an airborne save, the landing after reopening, the beacon ending and a fresh start. One route also recovers from a missed jump.
+
+[River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch) adds a top-down duel. A sentry checks which tile the player occupies at the sweep and again at the counterattack. The automated routes cover victory, a knockout, a retry and restoring a pending sweep. The exported player also checks a last-tick dodge and a late arrival. The four previous games keep their reopen digests.
+
+[Firefly Crossing at Dusk](docs/authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) gives Pip one jar and two ways to help the village. Both routes save after the first light and resume a diagonal crossing. They verify the chosen ending, follow-up dialogue and a fresh start. The editable walking map in Preview 2 is unchanged.
+
+The six source games now cover 11 routes, 155 checks and 2,438 Play steps. A new MCP process reproduced each route. Linux Vulkan and GL produced identical checkpoint images and reopen digests. The Linux and web exports passed their opening checks. Chromium reached each opening encounter using keyboard input on WebGPU and WebGL2 with SwiftShader. Separate keyboard runs finished Beacon Steps and River Watch and reached both isometric endings and all four follow-up lines on each browser backend. These are software checks. Matthew’s playthroughs remain open.
 
 ## Earlier 2D checks
 

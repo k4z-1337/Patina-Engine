@@ -145,3 +145,19 @@ def crossing_edits(paint, spawn):
     edits.append(fireflies(-2, 4, "Fireflies under the oaks", 13))
     edits.append(fireflies(6, 2, "Fireflies in the reeds", 71))
     return edits
+
+
+def map_transactions():
+    """Build the recipe's starting map with the template's exact public commands."""
+    def paint(layer, x, y, tile):
+        return {"op": "tile.paint", "layer": layer, "cell": [x, y], "tile": tile}
+
+    def spawn(x, y, name, prefab):
+        return {"op": "entity.spawn", "position": [x, y], "name": name, "prefab": prefab}
+
+    edits = crossing_edits(paint, spawn)
+    # Leave room for the per-cell diff in the staged review response.
+    batch = 128
+    for offset in range(0, len(edits), batch):
+        yield {"label": f"Build Firefly Crossing {1 + offset // batch}",
+               "edits": edits[offset:offset + batch]}

@@ -23,15 +23,15 @@ def reachable(start, walkable):
 
 class CrossingTests(unittest.TestCase):
     def setUp(self):
-        edits = crossing.crossing_edits(
-            lambda layer, x, y, tile: {"op": "tile.paint", "cell": (x, y), "layer": layer, "tile": tile},
+        self.edits = crossing.crossing_edits(
+            lambda layer, x, y, tile: {"op": "tile.paint", "cell": [x, y], "layer": layer, "tile": tile},
             lambda x, y, name, prefab: {"op": "entity.spawn", "position": [x, y],
                                          "name": name, "prefab": prefab})
         self.layers = {"Ground": {}, "Decor": {}, "Collision": {}}
         self.properties, self.spawns = {}, []
         self.props = set()
         players = []
-        for edit in edits:
+        for edit in self.edits:
             if edit["op"] == "scene.property.set":
                 self.properties[edit["field"]] = edit["value"]
             elif edit["op"] == "tile.paint":
@@ -52,6 +52,13 @@ class CrossingTests(unittest.TestCase):
         self.ground = self.layers["Ground"]
         self.walls = {cell for cell, value in self.layers["Collision"].items() if value not in (0, 2)}
         self.inside = set(product(range(1 - crossing.BOUNDARY, crossing.BOUNDARY), repeat=2))
+
+    def test_quest_begins_with_the_same_map_edits_in_reviewable_batches(self):
+        batches = list(crossing.map_transactions())
+        self.assertTrue(all(0 < len(tx["edits"]) <= 256 for tx in batches))
+        self.assertEqual(len({tx["label"] for tx in batches}), len(batches))
+        edits = [edit for tx in batches for edit in tx["edits"]]
+        self.assertEqual(edits, self.edits)
 
     def test_editable_template_matches_public_scene_edits(self):
         root = Path(__file__).resolve().parents[1] / "distribution/templates/FireflyCrossing"

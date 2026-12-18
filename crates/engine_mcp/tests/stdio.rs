@@ -384,6 +384,8 @@ fn rejects_escaping_paths_broken_chunks_and_oversized_transport_frames() {
 
 #[path = "cases/actors.rs"]
 mod actors;
+#[path = "cases/combat.rs"]
+mod combat;
 #[path = "cases/game_frame.rs"]
 mod game_frame;
 #[path = "cases/game_projection.rs"]

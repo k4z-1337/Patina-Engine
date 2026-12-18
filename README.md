@@ -119,11 +119,15 @@ Studio can be the host instead. Start it with `--share`, or choose Share Map wit
 
 **Agent playtests.** With a saved map open, MCP lists eight workflow tools by default. The write grant adds `scene_save` and the execute grant adds `playtest_bot_run`. Find a specialist through `tool_search` and ask `docs_search` for help from the running build. Review a named transaction by changed cell or property before committing. A failed validation or route requirement leaves the scene untouched.
 
-[Play Meadowbrook and repair a blocked path](docs/authoring-checks.md) with `playtest_bot_run` and matching Studio and MCP executables. Check a saved scene at named ticks, compare a strip of up to four game images with the sampled state, save and reopen supported starter worlds, and replay the same inputs after Undo. `scene_validate` can check the peak CPU cost of a Studio Play step. These checks are available from source and are outside the current public download.
+[Play Meadowbrook and repair a blocked path](docs/authoring-checks.md) with `playtest_bot_run` and matching Studio and MCP executables. Check a saved scene at named ticks, compare a strip of up to four game images with the sampled state, save and reopen supported starter worlds, and replay the same inputs after Undo. `scene_validate` can check the peak CPU cost of a Studio Play step. Preview 2 includes both tools and the walkthrough in `sdk/docs/authoring-checks.md`.
 
-[Build three small games from scratch](docs/authoring-checks.md#build-three-games-from-empty-directories) with the SDK recipe runner. Craft a lantern, guide a boat to either of two beacons or defeat Thorn Crown. Each example creates an editable project and checks its ending, save, reopen and restart. In Studio and the exported game, E or Space reaches a scripted actor within 1.85 tiles. A tie goes to the lower scene ID.
+[Build three small games from scratch](docs/authoring-checks.md#build-three-games-from-empty-directories) with the Preview 2 SDK recipe runner. Craft a lantern, guide a boat to either of two beacons or defeat Thorn Crown. Each example creates an editable project and checks its ending, save, reopen and restart. In Studio and the exported game, E or Space reaches a scripted actor within 1.85 tiles. A tie goes to the lower scene ID.
 
-**On main since Preview 2.** In [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps), jump across four piers and light the beacon for a mail boat. Add the Platformer component to an orthogonal map’s player spawn to tune gravity and jump speed in Studio or over MCP.
+**Main adds three more games after Preview 2.** In [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps), jump across four piers and light the beacon for a mail boat. Add the Platformer component to an orthogonal map’s player spawn to tune gravity and jump speed in Studio or over MCP.
+
+[River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch) adds a top-down duel. Dodge onto the flowers and counter three sweeps to win the bell. A script can check the player’s tile with `patina.player_in_area` in Studio and both exported players.
+
+[Firefly Crossing at Dusk](docs/authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) turns the walking map into a short isometric RPG. Collect two lights in one jar, then decide whether to light the schoolchildren’s bridge or guide the harvest boat home.
 
 [Check sprite art before saving](docs/sprite-import.md#check-a-sprite-against-an-art-brief) with the sprite importer. Declare the source, licence, style, palette and pivot. Inspect the returned contact sheet and diagnose changed bytes or off-palette pixels. People still review rights and style.
 

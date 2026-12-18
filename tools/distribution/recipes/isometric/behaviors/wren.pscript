@@ -1,0 +1,76 @@
+# Pip carries one jar. Both lights can save one route before nightfall.
+object Wren
+  state quest: Text = "waiting"
+  state bridge_light: Bool = false
+  state orchard_light: Bool = false
+  state role: Text = "apprentice"
+  signal gather()
+  signal lookout()
+
+  on gather()
+    if quest != "gathering"
+      return
+    end
+    if patina.player_in_area(left: -1, top: 5, right: 2, bottom: 6)
+      set bridge_light = true
+    end
+    if patina.player_in_area(left: 1, top: 8, right: 3, bottom: 9)
+      set orchard_light = true
+    end
+    if bridge_light and orchard_light
+      set quest = "full"
+    else
+      after 2 ticks emit gather()
+    end
+  end
+
+  on lookout()
+    if quest != "choosing"
+      return
+    end
+    if patina.player_in_area(left: 3, top: -5, right: 5, bottom: -1)
+      set quest = "ferry"
+    else
+      after 2 ticks emit lookout()
+    end
+  end
+
+  on interact(player)
+    if role == "bridge"
+      say "The schoolchildren are home. Your bridge lamp still shines." to player
+      return
+    end
+    if role == "ferry"
+      say "The harvest is safe. Bram sings your name from the ferry." to player
+      return
+    end
+    if quest == "waiting"
+      set quest = "gathering"
+      after 2 ticks emit gather()
+      say "Take this jar. Cross the bridge and walk through both gold lights." to player
+      return
+    end
+    if quest == "gathering"
+      if bridge_light
+        say "One spark! Follow the trail past the bridge to Lark's orchard." to player
+      else
+        say "Find the first light at the far end of the plank bridge." to player
+      end
+      return
+    end
+    if quest == "full"
+      set quest = "choosing"
+      after 2 ticks emit lookout()
+      say "E again lights the bridge. Walk right to Bram first for the ferry." to player
+      return
+    end
+    if quest == "ferry"
+      set role = "ferry"
+      say "The harvest boat returns! Pip, Keeper of the Ferry." to player
+    else
+      set role = "bridge"
+      say "The children cross safely! Pip, Keeper of the Bridge." to player
+    end
+    set quest = "finished"
+  end
+end

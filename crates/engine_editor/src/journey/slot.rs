@@ -2,6 +2,7 @@
 //! Play world restores game-owned state from an ordinary checksummed engine_save archive.
 use super::{StudioState, live};
 use engine_core::Transform;
+use engine_ecs::physics2d::{Character2d, CharacterCarry};
 use engine_playtest::journey::issue;
 use engine_save::{
     LoadOutcome, Migrations, NativeSlots, SaveArchive, SaveHeader, SaveSlot, StorageBackend,
@@ -15,7 +16,7 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 const GAME: &str = "patina.journey";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 fn migrations() -> Result<Migrations, engine_save::SaveError> {
     let mut steps = Migrations::new(GAME, VERSION);
@@ -27,47 +28,67 @@ fn migrations() -> Result<Migrations, engine_save::SaveError> {
         }
         Ok(())
     })?;
+    steps.register(2, |world| {
+        // Older diamond walks restarted on the snapped grid. Accept only
+        // that representation. A v2 platformer already owns its carry.
+        if world.state.get("character_carry").is_some() {
+            return Err("unexpected character carry in a version 2 Play slot".into());
+        }
+        Ok(())
+    })?;
     Ok(steps)
 }
 
 #[test]
-fn walking_slot_upgrades_without_changing_the_world_or_source_bytes() {
-    // The runner owns temporary slots, so this is a constructed v1 payload.
-    let mut old = SaveArchive {
-        header: SaveHeader {
-            game_id: GAME.into(),
-            game_version: "0.1.0".into(),
-            schema_version: 1,
-            label: "Journey".into(),
-            saved_unix_seconds: 0,
-        },
-        world: WorldSnapshot {
-            ticks: 0,
-            active_area: "scenes/main.scene.json".into(),
-            state: serde_json::from_str(include_str!(
-                "../../../../testdata/upgrade/constructed/journey-slot-v1.json"
-            ))
-            .unwrap(),
-            areas: Default::default(),
-        },
-        thumbnail: None,
-    };
-    let bytes = old.encode().unwrap();
-    let steps = migrations().unwrap();
-    let upgraded = steps.load(&bytes).unwrap();
-    let decoded: State = serde_json::from_value(upgraded.world.state.clone()).unwrap();
-    assert_eq!(decoded.player, 4_294_967_297);
-    assert!(decoded.platformer.is_none());
-    assert_eq!(serde_json::to_value(decoded).unwrap(), old.world.state);
-    assert_eq!(upgraded.header.schema_version, 2);
-    assert_eq!(
-        upgraded.world.digest().unwrap(),
-        old.world.digest().unwrap()
-    );
-    assert_eq!(steps.load(&upgraded.encode().unwrap()).unwrap(), upgraded);
-    assert_eq!(SaveArchive::decode(&bytes).unwrap(), old);
-    old.header.schema_version = VERSION + 1;
-    assert!(steps.load(&old.encode().unwrap()).is_err());
+fn old_slots_upgrade_without_changing_the_world_or_source_bytes() {
+    // The runner owns temporary slots, so these are constructed payloads.
+    for (version, payload) in [
+        (
+            1,
+            include_str!("../../../../testdata/upgrade/constructed/journey-slot-v1.json"),
+        ),
+        (
+            2,
+            include_str!("../../../../testdata/upgrade/constructed/journey-slot-v2.json"),
+        ),
+    ] {
+        let mut old = SaveArchive {
+            header: SaveHeader {
+                game_id: GAME.into(),
+                game_version: "0.1.0".into(),
+                schema_version: version,
+                label: "Journey".into(),
+                saved_unix_seconds: 0,
+            },
+            world: WorldSnapshot {
+                ticks: 0,
+                active_area: "scenes/main.scene.json".into(),
+                state: serde_json::from_str(payload).unwrap(),
+                areas: Default::default(),
+            },
+            thumbnail: None,
+        };
+        let bytes = old.encode().unwrap();
+        let steps = migrations().unwrap();
+        let upgraded = steps.load(&bytes).unwrap();
+        let decoded: State = serde_json::from_value(upgraded.world.state.clone()).unwrap();
+        assert_eq!(decoded.player, 4_294_967_297);
+        assert_eq!(decoded.platformer.is_some(), version == 2);
+        assert!(decoded.character_carry.is_none());
+        assert_eq!(serde_json::to_value(decoded).unwrap(), old.world.state);
+        assert_eq!(upgraded.header.schema_version, VERSION);
+        assert_eq!(
+            upgraded.world.digest().unwrap(),
+            old.world.digest().unwrap()
+        );
+        assert_eq!(steps.load(&upgraded.encode().unwrap()).unwrap(), upgraded);
+        assert_eq!(SaveArchive::decode(&bytes).unwrap(), old);
+        old.header.schema_version = VERSION + 1;
+        assert!(steps.load(&old.encode().unwrap()).is_err());
+        old.header.schema_version = version;
+        old.world.state["character_carry"] = serde_json::json!(Character2d::default().carry());
+        assert!(steps.load(&old.encode().unwrap()).is_err());
+    }
 }
 
 pub(super) fn failure(reason: impl std::fmt::Display) -> Value {
@@ -106,6 +127,8 @@ struct State {
     player: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     platformer: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    character_carry: Option<CharacterCarry>,
     actors: BTreeMap<u64, Pose>,
     patrols: BTreeMap<u64, [u32; 3]>,
     script: RuntimeCheckpoint,
@@ -135,10 +158,24 @@ impl StudioState {
                 actors.insert(id.0, Pose::from(&*t));
             }
         }
+        let platformer = Checkpoint::capture(pie.session.world(), pie.player_entity);
+        // The pose alone loses the fraction of a collision-grid unit left
+        // over from diagonal steps. Jump checkpoints already include it.
+        let character_carry = if platformer.is_none() {
+            pie.session
+                .world()
+                .get::<&Character2d>(pie.player_entity)
+                .ok()
+                .map(|body| body.carry())
+                .filter(|carry| *carry != Character2d::default().carry())
+        } else {
+            None
+        };
         let state = State {
             content_digest: content.to_owned(),
             player,
-            platformer: Checkpoint::capture(pie.session.world(), pie.player_entity),
+            platformer,
+            character_carry,
             actors,
             patrols: pie.patrol_checkpoint(),
             script: pie.script_runtime.checkpoint(),
@@ -234,8 +271,18 @@ impl StudioState {
             t.scale = glam::Vec3::from_array(pose.scale.map(f32::from_bits));
         }
         if let Some(checkpoint) = state.platformer {
+            if state.character_carry.is_some() {
+                return Err(failure("duplicate character carry in the Play slot"));
+            }
             checkpoint
                 .restore(pie.session.world_mut(), pie.player_entity)
+                .map_err(failure)?;
+        } else if let Some(carry) = state.character_carry {
+            let body = Character2d::from_carry(carry)
+                .ok_or_else(|| failure("invalid subpixel carry in the Play slot"))?;
+            pie.session
+                .world_mut()
+                .insert_one(pie.player_entity, body)
                 .map_err(failure)?;
         }
         pie.world_tick = snapshot.ticks;

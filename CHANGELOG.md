@@ -4,6 +4,8 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- [Firefly Crossing at Dusk](docs/authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) builds a playable isometric quest from an empty project. Both routes restore the half-full jar and test a different ending. Play now preserves fractional movement across a diagonal walk and reloads saved scene coordinates exactly.
+- [River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch) adds a top-down duel and the `patina.player_in_area` script query. Scripts can check whether the player's centre is in a rectangle of world tiles. Earlier scripts keep their replay hashes.
 - [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-steps) adds a platformer to the example catalogue. Attach `sample.platformer` to a starter player on an orthogonal map for gravity and jumping in Studio Play and desktop and web exports. Play checkpoints can resume mid-jump. Older walking checkpoints still load.
 
 ## [0.1.0-preview.2] - 2026-12-18

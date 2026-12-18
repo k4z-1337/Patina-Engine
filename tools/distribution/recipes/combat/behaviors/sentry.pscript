@@ -1,0 +1,97 @@
+# Match the safe flank when Rue sweeps, then strike from the same flowers.
+# A counter expires if Pip hesitates. Old timers cannot catch a new round.
+object Sentry
+  state guard: Int = 3
+  state hearts: Int = 2
+  state serial: Int = 0
+  state phase: Text = "ready"
+  signal sweep(round: Int)
+  signal close(round: Int)
+
+  proc windup(who: Entity)
+    set serial = serial + 1
+    set phase = "windup"
+    if guard == 3
+      say "Top right flowers! Dodge there in 3 seconds. Strike with E at 3-7 s." to who
+    else
+      if guard == 2
+        say "Hit! Bottom right flowers. Dodge in 3 seconds, then E." to who
+      else
+        say "Last guard! Top left flowers. Dodge in 3 seconds, then E." to who
+      end
+    end
+    after 60 ticks emit sweep(round: serial)
+    after 140 ticks emit close(round: serial)
+  end
+
+  proc hit()
+    set hearts = hearts - 1
+    if hearts == 0
+      set phase = "lost"
+    else
+      set phase = "hurt"
+    end
+  end
+
+  proc at_pad() -> Bool
+    if guard == 3
+      return patina.player_in_area(left: 1, top: -1, right: 1, bottom: -1)
+    end
+    if guard == 2
+      return patina.player_in_area(left: 1, top: 1, right: 1, bottom: 1)
+    end
+    return patina.player_in_area(left: -1, top: -1, right: -1, bottom: -1)
+  end
+
+  on sweep(round)
+    if round == serial and phase == "windup"
+      if at_pad()
+        set phase = "open"
+      else
+        call hit()
+      end
+    end
+  end
+
+  on close(round)
+    if round == serial and phase == "open"
+      call hit()
+    end
+  end
+
+  on interact(player)
+    if phase == "won"
+      say "You won the river watch. The bell is yours." to player
+      return
+    end
+    if phase == "lost"
+      set guard = 3
+      set hearts = 2
+      set phase = "ready"
+      say "Knocked out. Press E for another bout." to player
+      return
+    end
+    if phase == "hurt"
+      set phase = "ready"
+      say "Caught by Rue! One heart left. Press E to try again." to player
+      return
+    end
+    if phase == "windup"
+      say "Wait for my sweep. Stay on the flowers." to player
+      return
+    end
+    if phase == "open"
+      if not at_pad()
+        say "Strike only from the flowers where you dodged!" to player
+        return
+      end
+      set guard = guard - 1
+      if guard == 0
+        set phase = "won"
+        say "Three hits! The river bell rings for its new keeper." to player
+        return
+      end
+    end
+    call windup(who: player)
+  end
+end

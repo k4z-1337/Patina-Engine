@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 from art import compare_art, place_and_check, stage
@@ -38,6 +39,17 @@ def build(args, recipe):
         token = stage(client, evidence) if name == "inventory" else None
         for script in recipe["scripts"]:
             client.script(script, (folder / script).read_text(encoding="utf-8"))
+        if "map_builder" in recipe:
+            # Use the SDK's map commands, never copy an already built project.
+            require(recipe["map_builder"] == "tools/export_verify/crossing.py#map_transactions",
+                    f"Unknown map builder for {name}. Check the recipe against this SDK.")
+            sys.path.insert(0, str(ROOT / "tools"))
+            try:
+                from export_verify.crossing import map_transactions
+            finally:
+                sys.path.pop(0)
+            for tx in map_transactions():
+                client.transaction(tx)
         for tx in recipe["transactions"]:
             client.transaction(tx)
         client.save()
