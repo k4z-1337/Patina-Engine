@@ -65,7 +65,11 @@ ENGINE_GPU_TESTS=1 WGPU_BACKEND=vulkan VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/
 ENGINE_GPU_TESTS=1 WGPU_BACKEND=gl EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 \
   cargo test -p engine_gpu --test gpu_proof -- --test-threads=1 --show-output
 
-# Build the 3 Wasm examples and run the 6 Chromium WebGPU + WebGL2 browser gates
+# Browser-free checks of the verifier's own page-error and --backends handling
+python3 -B -m unittest discover -s crates/engine_gpu/scripts -b
+
+# Build the 3 Wasm examples and run the 6 Chromium WebGPU + WebGL2 browser gates. Each gate fails on
+# a wrong backend or tier, a pixel mismatch, or any uncaught exception or console error in the page.
 CARGO_INCREMENTAL=0 cargo build --target wasm32-unknown-unknown --release \
   -p engine_gpu --example lean_proof \
   -p engine_gpu_3d --example forward_plus_3d --example debris_3d
