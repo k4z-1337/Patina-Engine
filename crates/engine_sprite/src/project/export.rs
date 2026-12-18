@@ -1009,6 +1009,7 @@ fn prepare(
     let mut materials = BTreeSet::new();
     let mut needs = Needs::default();
     let mut standing = Standing::default();
+    let mut spawns = engine_scene::starter::platformer::PlayerSpawns::default();
     for record in flattened.entities.values_mut() {
         let id = record.id.0;
         record.components = record.resolve_components(registry, prefabs).map_err(|e| {
@@ -1026,6 +1027,13 @@ fn prepare(
         })?;
         record.prefab = None;
         record.extra.clear();
+        if let Some(reason) = spawns.check(&record.components, diamond) {
+            return Err(ExportIssue::component(
+                id,
+                engine_scene::starter::platformer::COMPONENT,
+                reason,
+            ));
+        }
         for (name, value) in &record.components {
             let invalid = |why: String| ExportIssue::component(id, name, why);
             let at = |issue: Box<ExportIssue>| issue.at(id, name);
@@ -1053,6 +1061,7 @@ fn prepare(
                     | "engine.spline_terrain_2d"
                     | "sample.npc"
                     | "sample.player_spawn"
+                    | engine_scene::starter::platformer::COMPONENT
                     | "sample.prop"
                     | "patina.behavior"
                     | "engine.collider2d"

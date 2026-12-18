@@ -270,6 +270,7 @@ fn installed_guides_and_live_schemas_match_the_running_catalogue() {
         ("crafting", "inventory"),
         ("branching", "dialogue"),
         ("combat", "boss"),
+        ("jumping", "platformer"),
     ] {
         let results = c.call(
             "docs_search",

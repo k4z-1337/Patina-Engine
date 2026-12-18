@@ -42,7 +42,7 @@ pub(super) fn camera_target(
 impl StudioState {
     /// Choose in scene ID order, just as the exported player does. An imported
     /// actor's position is its pivot. A starter position is the top of a cell.
-    pub(super) fn diamond_actor(&self) -> Option<(SceneEntityId, Vec2, bool)> {
+    pub(crate) fn game_actor(&self) -> Option<(SceneEntityId, Vec2, bool)> {
         let mut sprite = None;
         for (&id, record) in &self.doc.entities {
             let Ok(resolved) = record.resolve_components(&self.registry, &self.prefabs) else {
@@ -69,7 +69,7 @@ impl StudioState {
     pub(super) fn diamond_camera_center(&self) -> Vec2 {
         let projection = GridProjection::Isometric2to1;
         let bounds = starter::game_bounds_px(&self.doc, projection);
-        let target = match self.diamond_actor() {
+        let target = match self.game_actor() {
             Some((_, pos, true)) => {
                 pos + starter::game_foot_offset(projection, self.doc.tile_size.max(1) as f32)
             }
@@ -89,7 +89,7 @@ impl StudioState {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn install_diamond_collision(&self, session: &mut engine_scene::PreviewSession) {
+    pub(super) fn install_starter_collision(&self, session: &mut engine_scene::PreviewSession) {
         let entities = self
             .doc
             .entities

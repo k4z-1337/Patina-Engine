@@ -1,0 +1,5 @@
+object Keeper
+  on interact(player)
+    say "Jump right with W or Up. Miss a pier? Walk left below it and climb back." to player
+  end
+end

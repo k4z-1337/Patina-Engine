@@ -1,0 +1,11 @@
+object Beacon
+  state lit: Bool = false
+  on interact(player)
+    if lit
+      say "The mail boat is safely home." to player
+    else
+      set lit = true
+      say "Beacon lit! The mail boat turns for home." to player
+    end
+  end
+end

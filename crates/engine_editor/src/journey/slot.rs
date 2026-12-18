@@ -8,13 +8,67 @@ use engine_save::{
     WorldSnapshot,
 };
 use engine_scene::SceneEntityId;
+use engine_scene::starter::platformer::Checkpoint;
 use engine_script::RuntimeCheckpoint;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 const GAME: &str = "patina.journey";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+
+fn migrations() -> Result<Migrations, engine_save::SaveError> {
+    let mut steps = Migrations::new(GAME, VERSION);
+    steps.register(1, |world| {
+        // v1 had no jumping controller. Its absent field is also the canonical
+        // encoding of a v2 walk-only world, preserving its existing digest.
+        if world.state.get("platformer").is_some() {
+            return Err("unexpected platformer state in a version 1 Play slot".into());
+        }
+        Ok(())
+    })?;
+    Ok(steps)
+}
+
+#[test]
+fn walking_slot_upgrades_without_changing_the_world_or_source_bytes() {
+    // The runner owns temporary slots, so this is a constructed v1 payload.
+    let mut old = SaveArchive {
+        header: SaveHeader {
+            game_id: GAME.into(),
+            game_version: "0.1.0".into(),
+            schema_version: 1,
+            label: "Journey".into(),
+            saved_unix_seconds: 0,
+        },
+        world: WorldSnapshot {
+            ticks: 0,
+            active_area: "scenes/main.scene.json".into(),
+            state: serde_json::from_str(include_str!(
+                "../../../../testdata/upgrade/constructed/journey-slot-v1.json"
+            ))
+            .unwrap(),
+            areas: Default::default(),
+        },
+        thumbnail: None,
+    };
+    let bytes = old.encode().unwrap();
+    let steps = migrations().unwrap();
+    let upgraded = steps.load(&bytes).unwrap();
+    let decoded: State = serde_json::from_value(upgraded.world.state.clone()).unwrap();
+    assert_eq!(decoded.player, 4_294_967_297);
+    assert!(decoded.platformer.is_none());
+    assert_eq!(serde_json::to_value(decoded).unwrap(), old.world.state);
+    assert_eq!(upgraded.header.schema_version, 2);
+    assert_eq!(
+        upgraded.world.digest().unwrap(),
+        old.world.digest().unwrap()
+    );
+    assert_eq!(steps.load(&upgraded.encode().unwrap()).unwrap(), upgraded);
+    assert_eq!(SaveArchive::decode(&bytes).unwrap(), old);
+    old.header.schema_version = VERSION + 1;
+    assert!(steps.load(&old.encode().unwrap()).is_err());
+}
 
 pub(super) fn failure(reason: impl std::fmt::Display) -> Value {
     issue(
@@ -50,6 +104,8 @@ impl From<&Transform> for Pose {
 struct State {
     content_digest: String,
     player: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    platformer: Option<Checkpoint>,
     actors: BTreeMap<u64, Pose>,
     patrols: BTreeMap<u64, [u32; 3]>,
     script: RuntimeCheckpoint,
@@ -82,6 +138,7 @@ impl StudioState {
         let state = State {
             content_digest: content.to_owned(),
             player,
+            platformer: Checkpoint::capture(pie.session.world(), pie.player_entity),
             actors,
             patrols: pie.patrol_checkpoint(),
             script: pie.script_runtime.checkpoint(),
@@ -139,7 +196,7 @@ impl StudioState {
         let storage = NativeSlots::open(directory).map_err(failure)?;
         let copies = pollster::block_on(storage.read(&slot)).map_err(failure)?;
         let LoadOutcome::Primary(archive) = copies
-            .load(&Migrations::new(GAME, VERSION))
+            .load(&migrations().map_err(failure)?)
             .map_err(failure)?
         else {
             return Err(failure("missing or damaged primary"));
@@ -175,6 +232,11 @@ impl StudioState {
             t.position = glam::Vec3::from_array(pose.position.map(f32::from_bits));
             t.rotation = glam::Quat::from_array(pose.rotation.map(f32::from_bits));
             t.scale = glam::Vec3::from_array(pose.scale.map(f32::from_bits));
+        }
+        if let Some(checkpoint) = state.platformer {
+            checkpoint
+                .restore(pie.session.world_mut(), pie.player_entity)
+                .map_err(failure)?;
         }
         pie.world_tick = snapshot.ticks;
         pie.script_tick = state.script_tick;

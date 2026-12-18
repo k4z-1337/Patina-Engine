@@ -59,7 +59,8 @@ def build(args, recipe):
         record(evidence / "reopened.json", proof)
         if args.export:
             steps = recipe["journeys"][0]["journey"]["steps"]
-            export_game(reopened, evidence, next(s["dialogue"] for s in steps if "dialogue" in s))
+            first_line = next(s["dialogue"] for s in steps if "dialogue" in s)
+            export_game(reopened, evidence, name, first_line)
     print("  Reopened and reproduced all checkpoints. " + recipe["controls"])
 
 

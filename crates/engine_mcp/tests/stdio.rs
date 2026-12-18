@@ -390,6 +390,8 @@ mod game_frame;
 mod game_projection;
 #[path = "cases/lend.rs"]
 mod lend;
+#[path = "cases/platformer.rs"]
+mod platformer;
 #[path = "cases/shared_session.rs"]
 mod shared_session;
 #[path = "cases/studio_hosts.rs"]

@@ -499,6 +499,8 @@ pub struct LivePieRuntime {
 /// changes the map, not the game being played.
 struct PlayMap {
     projection: GridProjection,
+    /// Use the exported game's fixed controller and swept colliders.
+    fixed_controller: bool,
     /// Logical offset to the actor's foot, or None for a map without an actor.
     follow_offset: Option<Vec2>,
     /// The map's tile size in pixels, at least 1.
@@ -4612,8 +4614,18 @@ impl StudioState {
         let mut attached_behaviors: Vec<(SceneEntityId, String, BTreeMap<String, ScriptValue>)> =
             Vec::new();
 
+        let mut spawns = engine_scene::starter::platformer::PlayerSpawns::default();
         for (&eid, rec) in &self.doc.entities {
             let resolved = rec.resolve_components(&self.registry, &self.prefabs)?;
+            if let Some(reason) =
+                spawns.check(&resolved, projection == GridProjection::Isometric2to1)
+            {
+                return Err(SceneSdkError::ValidationFailed {
+                    component: engine_scene::starter::platformer::COMPONENT.into(),
+                    field: format!("scene/entities/{}/components/sample.platformer", eid.0),
+                    reason: reason.into(),
+                });
+            }
             let Some(beh_val) = resolved.get("patina.behavior") else {
                 continue;
             };
@@ -4722,9 +4734,19 @@ impl StudioState {
         self.scripts.blocked_play_banner = None;
 
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
+        let fixed_controller = projection == GridProjection::Isometric2to1
+            || session
+                .world()
+                .query::<(&PlayerSpawn, &engine_scene::starter::platformer::Platformer)>()
+                .iter()
+                .next()
+                .is_some();
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
             particles::install(self, &mut session)?;
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if fixed_controller {
             diamond_sprites::install(self, &mut session)?;
         }
         let fork_us = session.fork_duration_us;
@@ -4776,10 +4798,10 @@ impl StudioState {
 
         let ts = self.doc.tile_size.max(1) as f32;
         let diamond = projection == GridProjection::Isometric2to1;
-        let found_player = if diamond {
+        let found_player = if fixed_controller {
             #[cfg(not(target_family = "wasm"))]
-            self.install_diamond_collision(&mut session);
-            self.diamond_actor().and_then(|(id, pos, starter)| {
+            self.install_starter_collision(&mut session);
+            self.game_actor().and_then(|(id, pos, starter)| {
                 let entity = *session.map.scene_to_ecs.get(&id)?;
                 Some((entity, pos, !starter))
             })
@@ -4820,7 +4842,7 @@ impl StudioState {
             }
         };
 
-        if !diamond {
+        if !fixed_controller {
             crate::triggers::install(&mut session, player_entity, ts);
         }
         let player_scene_u64 = session
@@ -5010,6 +5032,7 @@ impl StudioState {
             temp_tweak_count: 0,
             map: PlayMap {
                 projection,
+                fixed_controller,
                 follow_offset,
                 tile_size: ts,
                 bounds: if diamond {
@@ -5335,7 +5358,7 @@ impl StudioState {
         };
 
         let from = player_pos;
-        if diamond && cfg!(not(target_family = "wasm")) {
+        if pie.map.fixed_controller && cfg!(not(target_family = "wasm")) {
             // An imported actor's active frame can supply its first solid
             // hitbox at any fixed tick, including midway through this frame.
             #[cfg(not(target_family = "wasm"))]

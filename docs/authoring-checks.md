@@ -24,6 +24,9 @@ compact older listing. Each list response fits 32 KiB. Use a short request ID.
 
 ## Build three games from empty directories
 
+Preview 2 includes the three games in the table. Newer source builds use
+the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps).
+
 Use Python 3.10 or newer and a matching Studio and MCP build. The recipe
 runner is an ordinary client. It previews changes, writes scripts and named
 map transactions, saves the result and keeps the generated projects. Run
@@ -54,8 +57,8 @@ press leaves the actor alone. Each ending has an assertion on gameplay state,
 an image and a check after restart. Open the finished projects to try them
 yourself. The automated paths cannot tell you whether the game is fun.
 
-When comparing top-down exports, allow for two existing differences. The
-starter hero spawns one pixel farther right in these exported recipes, and
+When comparing the three Preview 2 exports, allow for two existing differences.
+The starter hero spawns one pixel farther right in these exported recipes, and
 Studio draws six-pixel shadow strips under starter art that exports omit. See
 [the verification notes](../STATUS.md).
 
@@ -81,6 +84,43 @@ Linux. From source, build the players using the [distribution guide](../tools/di
 The browser checks use real keyboard input in Chromium to verify the first
 line and displayed text on WebGPU and WebGL2. Complete ending and slot
 checks run inside Studio Play.
+
+## Jump between piers in Beacon Steps
+
+Use a source build after Preview 2 with matching tools and players.
+From the repository root, create [Beacon Steps](../tools/distribution/recipes/platformer/recipe.json)
+and open the saved project.
+
+```sh
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --out target/piers --recipe platformer
+target/debug/patina-studio --project "$PWD/target/piers/platformer"
+```
+
+Press Play. Walk right and press E to ask Ada about the river. Hold Right
+and tap Up at the end of the dock. Release Up between jumps. Cross the
+four rising piers and press E at the beacon to guide the mail boat home.
+If you fall, walk left along the lower bank and jump left onto the dock.
+W and D work in place of Up and Right.
+
+To add a jump to another orthogonal map, select the first player spawn
+in scene ID order and click **Add Platformer** in the Inspector. Paint solid
+ground on the Collision layer below the player. The default collider reaches
+the soles. A custom player collider must be solid. Keep the lower bank
+or another floor beneath gaps so a missed jump has a way back.
+
+Use `docs_search` with `{"kind":"skill","query":"jumping"}` for the
+recipe. Read `schema_describe` for `sample.platformer` and preview
+`component.set` in a `transaction_apply` batch to tune `gravity`
+(900 pixels per second squared) and `jump_speed` (360 pixels per second).
+Horizontal speed comes from the spawn. The controller accepts a press
+just before landing or just after leaving a ledge. Holding Up through
+a landing does not jump again.
+
+The `mail_boat` and `return_from_bank` routes save mid-jump, close Play,
+reopen, land on the same pier, light the beacon and restart with it dark.
+The runner repeats both paths from a new MCP process. With `--export`,
+inspect `proof/platformer/export-<host>.json` for the native player's
+height at ticks 1, 22 and 100 with Up held.
 
 ## Reach a checkpoint, close the world and return
 
