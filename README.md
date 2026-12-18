@@ -127,6 +127,8 @@ Studio can be the host instead. Start it with `--share`, or choose Share Map wit
 
 **On the game examples branch.** [River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch) adds a top-down duel. Dodge onto the flowers and counter three sweeps to win the bell. A script can check the player’s tile with `patina.player_in_area` in Studio and both exported players.
 
+[Firefly Crossing at Dusk](docs/authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) on the same branch turns the walking map into a short isometric RPG. Collect two lights in one jar, then decide whether to light the schoolchildren’s bridge or guide the harvest boat home.
+
 [Check sprite art before saving](docs/sprite-import.md#check-a-sprite-against-an-art-brief) with the sprite importer. Declare the source, licence, style, palette and pivot. Inspect the returned contact sheet and diagnose changed bytes or off-palette pixels. People still review rights and style.
 
 A reader attached to Studio can call [`game_frame`](docs/adr/0012-local-scene-command-transport.md#capture-studios-game-frame) with `{}` for a 640 × 360 PNG of the shared map through its game camera, including unsaved edits. The reply names the revision, backend and adapter. Add `state:true` for the camera, actors and diagnostics from the same frame. Use `crop:[x,y,width,height]` to inspect a region. Standalone MCP returns `game_frame_unavailable`.

@@ -36,7 +36,9 @@ Main adds [Beacon Steps](docs/authoring-checks.md#jump-between-piers-in-beacon-s
 
 The game examples branch adds [River Watch](docs/authoring-checks.md#counter-the-sentry-in-river-watch). A sentry checks which tile the player occupies at the sweep and again at the counterattack. The automated routes cover victory, a knockout, a retry and restoring a pending sweep. The exported player also checks a last-tick dodge and a late arrival. The four previous games keep their reopen digests.
 
-Across these five source examples, Vulkan and GL produced identical checkpoint images and digests for nine routes. Chromium reached each opening encounter using keyboard input on WebGPU and WebGL2 with SwiftShader. These are software checks. A full isometric RPG and Matthew’s playthroughs remain open.
+Also on this branch, [Firefly Crossing at Dusk](docs/authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) gives Pip one jar and two ways to help the village. Both routes save after the first light and resume a diagonal crossing. They verify the chosen ending, follow-up dialogue and a fresh start. The editable walking map in Preview 2 is unchanged.
+
+The six source games now cover 11 routes, 155 checks and 2,438 Play steps. A new MCP process reproduced each route. Linux Vulkan and GL produced identical checkpoint images and reopen digests. The Linux and web exports passed their opening checks. Chromium reached each opening encounter using keyboard input on WebGPU and WebGL2 with SwiftShader. A separate keyboard run reached both isometric endings and Wren’s follow-up lines on each browser backend. These are software checks. Matthew’s playthroughs remain open.
 
 ## Earlier 2D checks
 

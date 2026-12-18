@@ -23,10 +23,18 @@ struct Host {
 
 impl Host {
     fn open(execute: bool) -> Self {
+        Self::from_template(execute, "Meadowbrook", MAP, &["behaviors/guide.pscript"])
+    }
+
+    fn from_template(execute: bool, template: &str, scene: &str, extra: &[&str]) -> Self {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tools/distribution/templates/Meadowbrook");
+            .join("../../tools/distribution/templates")
+            .join(template);
         let project = tempfile::tempdir().unwrap();
-        for path in ["patina.project.json", MAP, "behaviors/guide.pscript"] {
+        for path in ["patina.project.json", scene]
+            .into_iter()
+            .chain(extra.iter().copied())
+        {
             let dest = project.path().join(path);
             fs::create_dir_all(dest.parent().unwrap()).unwrap();
             fs::copy(source.join(path), dest).unwrap();
@@ -36,7 +44,7 @@ impl Host {
             .arg("--write")
             .arg("--project")
             .arg(project.path())
-            .args(["--scene", MAP]);
+            .args(["--scene", scene]);
         if execute {
             cmd.arg("--execute");
         }
@@ -187,6 +195,27 @@ fn journey() -> Value {
 fn obstruction(dry: bool) -> Value {
     json!({"expected_revision":"0","dry_run":dry,"label":"Block the west path",
         "edits":[{"op":"tile.paint","layer":"Collision","cell":[1,3],"tile":1}]})
+}
+
+#[test]
+fn diagonal_bridge_walk_keeps_subpixel_motion_after_a_cold_reopen() {
+    if std::env::var_os("PATINA_STUDIO_BIN").is_none() {
+        return;
+    }
+    let mut host = Host::from_template(true, "FireflyCrossing", "scenes/main.scene.json", &[]);
+    let request = json!({"expected_revision":"0","journey":{"seed":"0","steps":[
+        {"op":"advance","ticks":5,"movement":[-1,0]},
+        {"op":"advance","ticks":44,"movement":[-1,1]},
+        {"op":"check","name":"over_bridge","cell":[1,6]},
+        {"op":"save"},{"op":"close"},{"op":"reopen"},
+        {"op":"advance","ticks":20,"movement":[-1,1]},
+        {"op":"check","name":"orchard","cell":[2,8]}
+    ]}});
+    // The runner compares every resumed step with a second uninterrupted
+    // world. An error of one collision-grid unit still lands in the same cell.
+    let report = host.call(PLAY, request, true);
+    assert_eq!(report["complete"], true);
+    assert_eq!(report["checkpoints"][1]["passed"], true);
 }
 
 #[test]

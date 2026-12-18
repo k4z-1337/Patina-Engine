@@ -65,6 +65,12 @@ fn skills() -> Vec<Value> {
             &["top-down", "combat", "dodging", "counterattacks"],
             &["bell_won"],
         ),
+        recipe(
+            "isometric",
+            "Firefly Crossing at Dusk",
+            &["isometric", "RPG", "quest", "dialogue", "branching"],
+            &["bridge_keeper", "ferry_keeper"],
+        ),
         json!({"skill":"inspect_scene","title":"Inspect a scene and one entity","steps":[
             {"tool":"session_info","arguments":{},"instruction":"Check the current map and revision."},
             {"tool":"scene_summary","arguments":{"limit":8},"instruction":"Choose an entity ID from the open map."},

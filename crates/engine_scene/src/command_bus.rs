@@ -1168,6 +1168,38 @@ mod tests {
     }
 
     #[test]
+    fn fractional_spawn_survives_the_saved_scene_check_on_reopen() {
+        // The first orchard layout put Lark 6.8 tiles down a 32-pixel map. Spawn
+        // accepts an f32 and the scene stores its exact value as a JSON number.
+        let mut doc = SceneDocument::new_template("orchard", 32);
+        let id = SceneEntityId(doc.next_entity_id);
+        let spawn: SceneEdit =
+            serde_json::from_str(r#"{"op":"entity.spawn","position":[104,217.6],"name":"Lark"}"#)
+                .unwrap();
+        spawn
+            .execute(
+                &mut UndoStack::new(),
+                &mut doc,
+                &ComponentRegistry::with_engine_defaults(),
+                &PrefabRegistry::new(),
+                None,
+            )
+            .unwrap();
+        let saved = doc.to_json_pretty().unwrap();
+        let opened = SceneDocument::from_json(&saved).unwrap();
+        let y = |scene: &SceneDocument| {
+            scene.entities[&id].components["engine.transform"]["xy"][1]
+                .as_f64()
+                .unwrap()
+                .to_bits()
+        };
+        assert_eq!(y(&doc), f64::from(217.6_f32).to_bits());
+        assert_eq!(y(&opened), y(&doc));
+        assert_eq!(opened, doc);
+        assert_eq!(opened.to_json_pretty().unwrap(), saved);
+    }
+
+    #[test]
     fn spawn_remove_component_and_delete_roundtrip_atomically_across_widths() {
         let mut doc = SceneDocument::new_template("harbor", 16);
         doc.next_entity_id = u64::MAX - 2;

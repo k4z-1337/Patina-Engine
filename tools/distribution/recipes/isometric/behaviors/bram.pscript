@@ -1,0 +1,11 @@
+object Bram
+  state met: Bool = false
+  on interact(player)
+    if met
+      say "One light for two banks. Wren will honour your choice." to player
+    else
+      set met = true
+      say "Our harvest boat needs a lamp. Take word back to Wren." to player
+    end
+  end
+end

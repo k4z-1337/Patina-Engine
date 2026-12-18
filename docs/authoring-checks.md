@@ -25,8 +25,9 @@ compact older listing. Each list response fits 32 KiB. Use a short request ID.
 ## Build three games from empty directories
 
 Preview 2 includes the three games in the table. Newer source builds use
-the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps)
-and [River Watch](#counter-the-sentry-in-river-watch).
+the same runner for [Beacon Steps](#jump-between-piers-in-beacon-steps),
+[River Watch](#counter-the-sentry-in-river-watch) and
+[Firefly Crossing at Dusk](#choose-a-lamp-in-firefly-crossing-at-dusk).
 
 Use Python 3.10 or newer and a matching Studio and MCP build. The recipe
 runner is an ordinary client. It previews changes, writes scripts and named
@@ -93,7 +94,7 @@ From the repository root, create [Beacon Steps](../tools/distribution/recipes/pl
 and open the saved project.
 
 ```sh
-python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --out target/piers --recipe platformer
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --backend vulkan --out target/piers --recipe platformer
 target/debug/patina-studio --project "$PWD/target/piers/platformer"
 ```
 
@@ -130,7 +131,7 @@ in a source checkout to build [River Watch](../tools/distribution/recipes/combat
 and open its arena.
 
 ```sh
-python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --out target/river --recipe combat
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --backend vulkan --out target/river --recipe combat
 target/debug/patina-studio --project "$PWD/target/river/combat"
 ```
 
@@ -163,6 +164,46 @@ The `counterattack` route tries an early strike and a strike from the wrong
 tile. The `second_wind` route takes a hit, lets an opening expire and
 tries again. Both save before the sweep, reopen, win, wait out the old
 timers and restart. Check the four frames in each strip under `proof/combat`.
+
+## Choose a lamp in Firefly Crossing at Dusk
+
+Pip has one jar of fireflies. The schoolchildren need light to cross the
+bridge and Bram needs it to bring the harvest home by boat. Who gets the lamp?
+
+Build the [isometric RPG](../tools/distribution/recipes/isometric/recipe.json)
+from source with matching Studio and MCP binaries. The runner creates an
+empty project and writes the three characters' scripts. The recipe's
+`map_builder` names the [map commands](../tools/export_verify/crossing.py).
+Preview and apply each batch from `map_transactions()` before the quest
+edits in `transactions`.
+Preview 2 contains the [original walking map](isometric.md#walk-through-firefly-crossing).
+
+```sh
+python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp --backend vulkan --out target/dusk --recipe isometric
+target/debug/patina-studio --project "$PWD/target/dusk/isometric"
+```
+
+1. Press **Play**. Walk a few steps right and press **E** by Wren to take
+   the jar. Press **E** again for directions.
+2. Step left to line up with the bridge. Hold **Down** and **Left** together
+   to cross the planks. Walk through both gold pools among the flowers,
+   one just past the bridge and one farther down the trail.
+3. Speak to Lark beside the second pool. Retrace the path with **Up** and
+   **Right**, then walk right to Wren. Press **E** for the choice.
+4. Press **E** again for the bridge ending. For the ferry ending, walk
+   right to the stones, approach Bram, hear his request and return to
+   Wren. Entering the area by Bram commits Pip to the ferry. Press **E**
+   at Wren to finish. Speak to Wren again to hear who got home.
+5. Stop and restart Play to try the other ending.
+
+Search `docs_search` for `quest` with kind `skill`. Read
+[Wren's script](../tools/distribution/recipes/isometric/behaviors/wren.pscript)
+to change the gathering areas or the choice. The `way_home` and `last_ferry`
+routes save after one light, close Play, restore the jar and finish the
+crossing. The runner compares every step with uninterrupted play. Across
+467 steps it checks 35 points, including both endings and the empty jar
+after restart. A new MCP process repeats both routes. Inspect
+`target/dusk/proof/isometric/` for the two image strips and reopen digests.
 
 ## Reach a checkpoint, close the world and return
 

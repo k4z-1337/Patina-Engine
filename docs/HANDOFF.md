@@ -10,9 +10,9 @@
 
 **2D acceptance remains open.** Start with the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate and 3D paused.
 
-The new network soak has not started. Peter reviews the checked-in plan before Matthew approves a run on a specific green main commit. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
+The new network soak has not started. Peter reviewed the plan on the readiness branch at `eb2bd1b0`. Execution remains on hold. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
 
-**Game examples in progress.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps) is on main. [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch) covers top-down combat on this branch. The isometric RPG follows. Matthew's playthroughs remain open. Preview 2 predates these examples.
+**Game examples.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps) is on main. This branch adds [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch) and [Firefly Crossing at Dusk](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk). All six games have automated checks from empty project through restart. Matthew's playthroughs remain open. Preview 2 predates the three new examples.
 
 ## Earlier 2D work (from 2026-12-11)
 
@@ -10713,6 +10713,10 @@ Offline testing on Python 3.12, 3.13 and 3.14 covered fresh, stale and unlinked 
 416. **Beacon Steps.** The platformer from `be9e9ead` joins the three Preview 2 games on main. The starter player's optional Platformer component uses shared fixed-tick collisions in Studio and both exported players. Play slot version 2 restores the jump edge, velocity, grace and input windows and subpixel movement. A version 1 walking slot keeps its world digest on upgrade. The two automated routes restore mid-jump and check the ending and restart. The second takes the recovery path below the dock. Run the [recipe checks](authoring-checks.md#jump-between-piers-in-beacon-steps) with matching Studio and MCP binaries.
 
 417. **River Watch.** The shared script registry exposes `patina.player_in_area` to Studio and MCP. Studio Play and both players sample the logical player cell for the current script tick. Adding a query to the full registry originally changed Meadowbrook's replay digest at tick 60. The compiler now includes this additive signature only in scripts that call it, including transitive dependencies. The unmodified bundled replay and all four prior games keep their digests. The two combat routes check position at both the sweep and the strike, pending timers at reopen, loss, retry, the bell and restart.
+
+418. **Firefly Crossing at Dusk.** Build the isometric quest with `--recipe isometric` and the [authoring runner](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk). The runner applies the template's commands in reviewed batches and adds the quest through the same MCP session. The two routes check both keeper roles, follow-up dialogue and restart. All eleven routes reproduced their digests after a fresh process opened each scene. The packaged SDK matched the source run, and each Vulkan checkpoint strip matched its GL counterpart byte for byte. Chromium reached all six opening encounters and both isometric endings on WebGPU and WebGL2.
+
+Two precision bugs surfaced during the quest. The scene reader could change the last bit of an authored coordinate, making a clean scene look dirty to Play. Exact JSON float reads preserve that coordinate on native and Wasm. Play slot version 3 also keeps the fractional movement left after rounding each diagonal step to the collision grid. The [bridge regression](../crates/engine_mcp/tests/journey.rs) compares the resumed walk with uninterrupted Play. Constructed v1 and v2 slots upgrade with unchanged world digests. The runner owns these temporary slots. Project files and player saves keep their formats.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

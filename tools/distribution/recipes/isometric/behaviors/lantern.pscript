@@ -1,0 +1,11 @@
+object Lark
+  state story: Bool = false
+  on interact(player)
+    if story
+      say "Walk back up the trail and across the bridge to Wren." to player
+    else
+      set story = true
+      say "The children need a bridge lamp. The boat needs one too. Choose well." to player
+    end
+  end
+end

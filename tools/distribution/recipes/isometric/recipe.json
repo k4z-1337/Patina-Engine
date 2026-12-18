@@ -1,0 +1,163 @@
+{
+  "id": "isometric",
+  "title": "Firefly Crossing at Dusk",
+  "systems": [
+    "isometric",
+    "RPG",
+    "quest",
+    "dialogue",
+    "branching"
+  ],
+  "controls": "Walk right from spawn and press E at Wren. Cross the bridge to the left and below. Gather the two pools of light on the far trail. Talk to Lark and return to Wren. Press E again for the bridge ending or go right to Bram by the stones, then return to Wren for the ferry ending.",
+  "project": {
+    "name": "Firefly Crossing at Dusk",
+    "tile_size": 32
+  },
+  "map_builder": "tools/export_verify/crossing.py#map_transactions",
+  "scripts": [
+    "behaviors/wren.pscript",
+    "behaviors/bram.pscript",
+    "behaviors/lantern.pscript"
+  ],
+  "transactions": [
+    {
+      "label": "Give Pip the jar quest and light the trail",
+      "edits": [
+        {"op": "component.set", "entity": "2", "component": "patina.behavior", "field": "asset", "value": "behaviors/wren.pscript"},
+        {"op": "component.set", "entity": "3", "component": "patina.behavior", "field": "asset", "value": "behaviors/bram.pscript"},
+        {"op": "component.set", "entity": "3", "component": "engine.transform", "field": "xy", "value": [148.0, -85.0]},
+        {"op": "component.set", "entity": "11", "component": "engine.transform", "field": "xy", "value": [-32, 320]},
+        {"op": "component.set", "entity": "22", "component": "engine.transform", "field": "xy", "value": [224, 256]},
+        {"op": "component.set", "entity": "23", "component": "engine.transform", "field": "xy", "value": [320, 320]},
+        {"op": "entity.spawn", "position": [12.8, 275.2], "name": "Lark", "prefab": "npc.ranger", "components": {"sample.npc": {"display_name": "Lark", "patrol_mode": "idle", "walk_speed": 0}, "patina.behavior": {"asset": "behaviors/lantern.pscript"}}},
+        {"op": "entity.spawn", "position": [16.0, 176.0], "name": "Bridge fireflies", "components": {"engine.point_light2d": {"color": [1, 0.73, 0.24, 1], "radius": 23, "intensity": 0.4, "bands": 8}}},
+        {"op": "entity.spawn", "position": [80.0, 272.0], "name": "Orchard fireflies", "components": {"engine.point_light2d": {"color": [1, 0.73, 0.24, 1], "radius": 23, "intensity": 0.4, "bands": 8}}},
+        {"op": "tile.paint", "layer": "Decor", "cell": [-1, 5], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [1, 5], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [-1, 6], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [1, 6], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [1, 8], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [3, 8], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [1, 9], "tile": 6},
+        {"op": "tile.paint", "layer": "Decor", "cell": [3, 9], "tile": 6}
+      ]
+    }
+  ],
+  "journeys": [
+    {
+      "id": "way_home",
+      "ending": "bridge_keeper",
+      "journey": {
+        "seed": "0",
+        "steps": [
+          {"op": "check", "name": "start", "cell": [0, 0], "script": {"entity": "2", "field": "quest", "value": "waiting"}},
+          {"op": "advance", "ticks": 6, "movement": [1, 0]},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "the_jar", "cell": [1, -1], "dialogue": "Take this jar. Cross the bridge and walk through both gold lights.", "script": {"entity": "2", "field": "quest", "value": "gathering"}},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "clue", "cell": [1, -1], "dialogue": "Find the first light at the far end of the plank bridge.", "script": {"entity": "2", "field": "role", "value": "apprentice"}},
+          {"op": "advance", "ticks": 11, "movement": [-1, 0]},
+          {"op": "advance", "ticks": 22, "movement": [-1, 1]},
+          {"op": "check", "name": "on_the_bridge", "cell": [0, 3], "script": {"entity": "2", "field": "bridge_light", "value": false}},
+          {"op": "advance", "ticks": 22, "movement": [-1, 1]},
+          {"op": "check", "name": "first_spark", "cell": [1, 6], "script": {"entity": "2", "field": "bridge_light", "value": true}},
+          {"op": "check", "name": "one_to_go", "cell": [1, 6], "script": {"entity": "2", "field": "orchard_light", "value": false}},
+          {"op": "save"},
+          {"op": "close"},
+          {"op": "reopen"},
+          {"op": "check", "name": "same_jar", "cell": [1, 6], "script": {"entity": "2", "field": "bridge_light", "value": true}},
+          {"op": "advance", "ticks": 20, "movement": [-1, 1]},
+          {"op": "advance", "ticks": 2},
+          {"op": "check", "name": "second_spark", "cell": [2, 8], "script": {"entity": "2", "field": "orchard_light", "value": true}},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "the_choice", "cell": [2, 8], "dialogue": "The children need a bridge lamp. The boat needs one too. Choose well.", "script": {"entity": "27", "field": "story", "value": true}},
+          {"op": "check", "name": "full_jar", "cell": [2, 8], "script": {"entity": "2", "field": "quest", "value": "full"}},
+          {"op": "advance", "ticks": 64, "movement": [1, -1]},
+          {"op": "check", "name": "home_bank", "cell": [0, 0], "script": {"entity": "2", "field": "quest", "value": "full"}},
+          {"op": "advance", "ticks": 11, "movement": [1, 0]},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "offer", "cell": [1, -1], "dialogue": "E again lights the bridge. Walk right to Bram first for the ferry.", "script": {"entity": "2", "field": "quest", "value": "choosing"}},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "bridge_keeper", "cell": [1, -1], "dialogue": "The children cross safely! Pip, Keeper of the Bridge.", "script": {"entity": "2", "field": "role", "value": "bridge"}},
+          {"op": "advance", "ticks": 20, "movement": [1, 0]},
+          {"op": "advance", "ticks": 11, "movement": [1, 1]},
+          {"op": "advance", "ticks": 3},
+          {"op": "check", "name": "too_late_to_switch", "cell": [4, -2], "script": {"entity": "2", "field": "role", "value": "bridge"}},
+          {"op": "advance", "ticks": 11, "movement": [-1, -1]},
+          {"op": "advance", "ticks": 20, "movement": [-1, 0]},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "school_is_home", "cell": [1, -1], "dialogue": "The schoolchildren are home. Your bridge lamp still shines.", "script": {"entity": "2", "field": "quest", "value": "finished"}},
+          {"op": "restart"},
+          {"op": "check", "name": "new_dusk", "cell": [0, 0], "script": {"entity": "2", "field": "role", "value": "apprentice"}},
+          {"op": "check", "name": "empty_jar", "cell": [0, 0], "script": {"entity": "2", "field": "bridge_light", "value": false}}
+        ],
+        "captures": [
+          "the_jar",
+          "on_the_bridge",
+          "second_spark",
+          "bridge_keeper"
+        ],
+        "entity": "2"
+      }
+    },
+    {
+      "id": "last_ferry",
+      "ending": "ferry_keeper",
+      "journey": {
+        "seed": "0",
+        "steps": [
+          {"op": "check", "name": "start", "cell": [0, 0], "script": {"entity": "2", "field": "quest", "value": "waiting"}},
+          {"op": "advance", "ticks": 6, "movement": [1, 0]},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "the_jar", "cell": [1, -1], "dialogue": "Take this jar. Cross the bridge and walk through both gold lights.", "script": {"entity": "2", "field": "quest", "value": "gathering"}},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "clue", "cell": [1, -1], "dialogue": "Find the first light at the far end of the plank bridge.", "script": {"entity": "2", "field": "role", "value": "apprentice"}},
+          {"op": "advance", "ticks": 11, "movement": [-1, 0]},
+          {"op": "advance", "ticks": 22, "movement": [-1, 1]},
+          {"op": "check", "name": "on_the_bridge", "cell": [0, 3], "script": {"entity": "2", "field": "bridge_light", "value": false}},
+          {"op": "advance", "ticks": 22, "movement": [-1, 1]},
+          {"op": "check", "name": "first_spark", "cell": [1, 6], "script": {"entity": "2", "field": "bridge_light", "value": true}},
+          {"op": "check", "name": "one_to_go", "cell": [1, 6], "script": {"entity": "2", "field": "orchard_light", "value": false}},
+          {"op": "save"},
+          {"op": "close"},
+          {"op": "reopen"},
+          {"op": "check", "name": "same_jar", "cell": [1, 6], "script": {"entity": "2", "field": "bridge_light", "value": true}},
+          {"op": "advance", "ticks": 20, "movement": [-1, 1]},
+          {"op": "advance", "ticks": 2},
+          {"op": "check", "name": "second_spark", "cell": [2, 8], "script": {"entity": "2", "field": "orchard_light", "value": true}},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "the_choice", "cell": [2, 8], "dialogue": "The children need a bridge lamp. The boat needs one too. Choose well.", "script": {"entity": "27", "field": "story", "value": true}},
+          {"op": "check", "name": "full_jar", "cell": [2, 8], "script": {"entity": "2", "field": "quest", "value": "full"}},
+          {"op": "advance", "ticks": 64, "movement": [1, -1]},
+          {"op": "check", "name": "home_bank", "cell": [0, 0], "script": {"entity": "2", "field": "quest", "value": "full"}},
+          {"op": "advance", "ticks": 11, "movement": [1, 0]},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "offer", "cell": [1, -1], "dialogue": "E again lights the bridge. Walk right to Bram first for the ferry.", "script": {"entity": "2", "field": "quest", "value": "choosing"}},
+          {"op": "advance", "ticks": 20, "movement": [1, 0]},
+          {"op": "advance", "ticks": 11, "movement": [1, 1]},
+          {"op": "advance", "ticks": 3},
+          {"op": "check", "name": "at_the_stones", "cell": [4, -2], "script": {"entity": "2", "field": "quest", "value": "ferry"}},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "the_ferryman", "cell": [4, -2], "dialogue": "Our harvest boat needs a lamp. Take word back to Wren.", "script": {"entity": "3", "field": "met", "value": true}},
+          {"op": "advance", "ticks": 11, "movement": [-1, -1]},
+          {"op": "advance", "ticks": 20, "movement": [-1, 0]},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "ferry_keeper", "cell": [1, -1], "dialogue": "The harvest boat returns! Pip, Keeper of the Ferry.", "script": {"entity": "2", "field": "role", "value": "ferry"}},
+          {"op": "advance", "ticks": 8},
+          {"op": "advance", "ticks": 1, "interact": true},
+          {"op": "check", "name": "the_boat_is_home", "cell": [1, -1], "dialogue": "The harvest is safe. Bram sings your name from the ferry.", "script": {"entity": "2", "field": "quest", "value": "finished"}},
+          {"op": "restart"},
+          {"op": "check", "name": "new_dusk", "cell": [0, 0], "script": {"entity": "2", "field": "role", "value": "apprentice"}},
+          {"op": "check", "name": "empty_jar", "cell": [0, 0], "script": {"entity": "2", "field": "bridge_light", "value": false}}
+        ],
+        "captures": [
+          "first_spark",
+          "the_choice",
+          "the_ferryman",
+          "ferry_keeper"
+        ],
+        "entity": "2"
+      }
+    }
+  ]
+}

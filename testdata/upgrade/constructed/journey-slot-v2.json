@@ -1,0 +1,33 @@
+{
+  "content_digest": "9cec786a5cee7c857c8d926a52885c9fcf706feb92786b5f2c4219703c0f23cf",
+  "player": 4294967297,
+  "platformer": {
+    "motion": {"vertical_speed": -360.0, "held": true, "buffered": 0, "grace": 0},
+    "carry": {"remainder": [0, 0], "position": null}
+  },
+  "actors": {
+    "4294967297": {
+      "position": [0, 0, 0],
+      "rotation": [0, 0, 0, 1065353216],
+      "scale": [1065353216, 1065353216, 1065353216]
+    }
+  },
+  "patrols": {},
+  "script": {
+    "completed_tick": 0,
+    "instances": {},
+    "timers": [],
+    "accepted_session_seq": {},
+    "next_delivery_id": 1,
+    "next_timer_order": 0,
+    "cue_limiter": {"recent": {}, "last_from_source": {}}
+  },
+  "script_tick": 1,
+  "next_intent": 1,
+  "elapsed": 0,
+  "fixed_accumulator": 0,
+  "rig_accumulator": 0,
+  "active_interaction": null,
+  "dialogue": null,
+  "camera": [0, 0]
+}

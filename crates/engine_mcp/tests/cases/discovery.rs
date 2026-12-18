@@ -272,6 +272,7 @@ fn installed_guides_and_live_schemas_match_the_running_catalogue() {
         ("combat", "boss"),
         ("jumping", "platformer"),
         ("dodging", "combat"),
+        ("quest", "isometric"),
     ] {
         let results = c.call(
             "docs_search",
