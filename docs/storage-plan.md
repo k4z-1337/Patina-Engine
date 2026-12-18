@@ -1,6 +1,6 @@
 # Patina storage plan
 
-**Design for review · 18 December 2026 · [source baseline `6b58cd84`][baseline]**
+**Implementation plan · 18 December 2026 · [source baseline `6b58cd84`][baseline]**
 
 [Implementation order](#implementation-order) · [Acceptance evidence](#acceptance-evidence) · [Current formats](project-upgrades.md)
 
@@ -11,9 +11,10 @@ rollout are proposals for review. Preview 2 and the source baseline still
 export loose game files. This plan changes no reader, writer, dependency
 or download.
 
-Implementation starts only after Matthew closes [2D acceptance](2d-acceptance.md)
-and Peter directs the work. Finish the storage integration before starting
-3D. Keep SQLite saves in a later, separately directed project.
+Matthew cleared storage work to begin on 18 December. The remaining
+[2D checks](2d-acceptance.md) are deferred and still unverified. Finish
+the storage integration before starting 3D. Keep SQLite saves in a later,
+separately directed project.
 
 | Data | Decision | What a creator works with |
 | --- | --- | --- |
@@ -23,7 +24,7 @@ and Peter directs the work. Finish the storage integration before starting
 | Shipped content | Verified FlatBuffers payloads inside indexed packs, zstd per chunk | A player and the packs its game needs |
 | Local progress, later | SQLite per game profile | Slots, migration and portable transfer through the existing save interface |
 
-**First deliverable after approval.** Freeze fixtures and prove a
+**First deliverable.** Freeze fixtures and prove a
 read-only path through the existing upgrade and command APIs. Do not
 change the default writer or ship a new player until each has a verified
 reader, migration and rollback path.

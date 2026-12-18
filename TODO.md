@@ -2,7 +2,7 @@
 
 The original 2D batch is on public `main`. Checked entries record tested runtime or desktop paths. Shared command and MCP coverage for existing Studio paths is tracked separately below.
 
-The current priority is finishing the 2D browser and networking playtest verification. Target-device lighting, physical-device networking and debugger acceptance gates are listed below. M7–M9, Studio E4 and 3D debugger pins wait for the 3D plan.
+The current priority is project storage and cooked game exports. See `docs/storage-plan.md` for the staged rollout. The automated 2D work is complete. Human review, physical testing and the network soak are deferred. M7–M9, Studio E4 and the 3D debugger pins wait for storage integration and separate direction.
 
 ---
 

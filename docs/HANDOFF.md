@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-**Storage plan on this branch.** See `docs/storage-plan.md` for the approved formats, proposed migrations and release checks. No file format or shipped behavior changed. Implementation waits for Matthew’s 2D decision and Peter’s direction. Finish storage integration before 3D. SQLite saves are a later project.
+**Storage plan on this branch.** `docs/storage-plan.md` sets the implementation order. Start with the reader and writer inventory, frozen release inputs and measurements. No file format or shipped behavior changed. Finish storage integration before 3D. SQLite saves are a later project.
 
 **Terrain Painter check on main.** The browser test now observes the mason against the far wall after the crossing. Item 423 records the WebGPU failure at `dfc0e51d` and the local regression checks.
 
@@ -14,7 +14,7 @@
 
 **Preview 2 shipped on 18 December 2026 at 01:04 UTC.** The [tag workflow](https://github.com/k4z-1337/Patina-Engine/actions/runs/50192708495) verified the draft, target commit and all six assets before publishing automatically. Verify downloads against the [published archive hashes](../STATUS.md#preview-2).
 
-**2D acceptance remains open.** Start with the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate and 3D paused.
+**Deferred 2D review.** On 18 December Matthew cleared storage work to begin. The five outstanding checks remain unverified on the [2D checklist](https://github.com/k4z-1337/Patina-Engine/blob/main/docs/2d-acceptance.md) and [build order](build-plan.md). Art and frame-time evidence is partial. Physical Windows play on the RTX 5080, integrated graphics, Safari, controllers and screen readers still need testing. Keep the four held changes separate and 3D paused.
 
 The new network soak has not started. Peter reviewed the plan on the readiness branch at `eb2bd1b0`. Execution remains on hold. The earlier private run at `c3403757` passed all 36 resumes on one host. Replay covered only the final 2,013 retained ticks.
 
@@ -10748,7 +10748,7 @@ All three public archives and their checksum files matched the publication recor
 
 424. **Storage design for review.** The baseline `6b58cd84` passed [CI](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438713), [Browser 2D](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438633), [frame budgets](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438721) and [download checks](https://github.com/k4z-1337/Patina-Engine/actions/runs/50248438656) on the first attempt. All 39 required jobs passed, including Terrain Painter on both browser renderers. Only tag publication skipped.
 
-The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuffers in indexed packs. It separates undo from cold reopen, restoration from migration and range checks from whole-file verification. Ground and Decor in the Firefly Crossing template each span the proposed inline limit of 4,096 cells. The suggested layouts, thresholds and checks still need implementation and measurement. The five open 2D checks stay open.
+The plan covers JSONC projects, TOML preferences, binary tile chunks and FlatBuffers in indexed packs. It separates undo from cold reopen, restoration from migration and range checks from whole-file verification. Ground and Decor in the Firefly Crossing template each span the proposed inline limit of 4,096 cells. The suggested layouts, thresholds and checks still need implementation and measurement. Matthew deferred the five unverified 2D checks. They no longer block storage work.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 

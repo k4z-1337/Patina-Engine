@@ -1,12 +1,13 @@
 # 2D acceptance and 3D readiness
 
-**18 December 2026 · [Preview 2 source `f6a57271`][main] · 2D acceptance is open.**
+**18 December 2026 · [Preview 2 source `f6a57271`][main] · Automated 2D work complete · Further tests deferred.**
 
 [Preview 2][release] is public. The playable diamond map and automated authoring
-loop pass. Human playthroughs, visual review, frame-time measurements, physical
-devices and network testing still need work. Matthew makes the final
-[2D acceptance decision](build-plan.md#what-closes-the-2d-gate).
-Keep 3D parked pending separate direction.
+loop pass. Matthew deferred human playthroughs, visual approval, device
+measurements and the network soak. The five unchecked items below remain
+unverified. [Storage work](storage-plan.md) can proceed. The remaining
+[2D acceptance criteria](build-plan.md#what-closes-the-2d-gate) still
+describe the evidence to collect. Keep 3D parked pending separate direction.
 
 ## Checks on the same commit
 
@@ -107,8 +108,8 @@ Art review and performance coverage are partial.
 ## Release and handoff
 
 - [ ] **Network.** The new [network soak](netem-soak.md) has not started.
-  Peter reviews the checked-in plan. Execution requires Matthew’s fresh
-  approval for the exact plan and green main commit.
+  Peter reviewed the plan. Execution is deferred. Before any run, confirm
+  the approved plan, exact green main revision and authorization with Peter.
   The [earlier private run](../STATUS.md#earlier-2d-checks) on `c3403757`
   passed all 36 reconnects on one host. Replay covered only 2,013 retained ticks.
   Separate machines and real internet conditions remain unverified.
