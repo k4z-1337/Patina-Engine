@@ -167,20 +167,22 @@ fn initial_studio(
             )
         })?;
     }
+    // Interactive opens can report an error and keep the project map. Never
+    // share that fallback when the person explicitly requested another map.
+    let require_requested_map = options.share_with_agents
+        || options.run_keyboard_acceptance
+        || options.run_files_keyboard_acceptance
+        || options.screenshot_path.is_some()
+        || options.screenshot_game_frame_path.is_some()
+        || options.start_in_play_mode
+        || options.headless;
     if let Some(ref path) = options.initial_scene
         && let Err(error) = studio.open_scene_from(path)
     {
         if studio.upgrade_recovery_root.is_some() {
             return Ok(studio);
         }
-        if options.run_keyboard_acceptance
-            || options.run_files_keyboard_acceptance
-            || options.screenshot_path.is_some()
-            || options.screenshot_game_frame_path.is_some()
-            || options.share_with_agents
-            || options.start_in_play_mode
-            || options.headless
-        {
+        if require_requested_map {
             return Err(format!(
                 "Failed to open requested scene {}: {error}",
                 path.display()
@@ -189,9 +191,7 @@ fn initial_studio(
     }
     if let Some(ref ldtk_path) = options.initial_ldtk
         && let Err(error) = studio.import_ldtk_from(ldtk_path, None)
-        && (options.run_keyboard_acceptance
-            || options.run_files_keyboard_acceptance
-            || options.screenshot_path.is_some())
+        && require_requested_map
     {
         return Err(format!(
             "Failed to import requested LDtk file {}: {error}",
@@ -2116,6 +2116,48 @@ fn interrupted_launch_offers_recovery_before_opening_or_playing() {
         assert!(studio.pie.is_none());
         assert!(studio.take_project_upgrade_prompt());
         assert_eq!(studio.project_upgrade_offer().unwrap().interrupted[0].id, 1);
+    }
+}
+
+#[test]
+fn sharing_requires_the_requested_scene_or_ldtk_import_to_succeed() {
+    let project = tempfile::tempdir().unwrap();
+    let base = StudioLaunchOptions {
+        initial_project: Some(project.path().to_owned()),
+        ..Default::default()
+    };
+    let fallback = initial_studio(&base, None).unwrap().scene_path.clone();
+    assert!(fallback.is_file());
+    for (scene, ldtk, expected) in [
+        (
+            Some(project.path().join("missing.scene.json")),
+            None,
+            "Failed to open requested scene",
+        ),
+        (
+            None,
+            Some(project.path().join("missing.ldtk")),
+            "Failed to import requested LDtk file",
+        ),
+    ] {
+        let mut options = StudioLaunchOptions {
+            initial_scene: scene,
+            initial_ldtk: ldtk,
+            share_with_agents: true,
+            ..base.clone()
+        };
+        let Err(error) = initial_studio(&options, None) else {
+            panic!("a failed request would have shared the fallback map");
+        };
+        assert!(
+            error.starts_with(expected) && error.contains("missing."),
+            "{error}"
+        );
+
+        options.share_with_agents = false;
+        let interactive = initial_studio(&options, None).unwrap();
+        assert_eq!(interactive.scene_path, fallback);
+        assert!(interactive.last_error_banner.is_some());
     }
 }
 
