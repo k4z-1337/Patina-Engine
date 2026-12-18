@@ -123,7 +123,7 @@ pub(super) fn draw(
             ui.spacing_mut().button_padding = vec2(4.0, 3.0);
             ui.spacing_mut().interact_size = vec2(24.0, 27.0);
             ui.add_space(3.0);
-            if ui.available_width() > 204.0 {
+            if ui.available_width() > 216.0 {
                 let (rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 scene_icon(ui, rect.center(), p.accent_text);
             }
@@ -134,6 +134,7 @@ pub(super) fn draw(
                     .color(p.text_secondary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 14.0;
                 for (text, label, key, action) in [
                     (
                         "Open",
@@ -152,6 +153,14 @@ pub(super) fn draw(
                         ui.add(Button::new(semibold(text, 13.5).color(p.accent_text)).frame(false));
                     button.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
                     paint_focus_ring(ui, &button, theme);
+                    if key == egui::Key::O {
+                        let edge = button.rect.left_center();
+                        ui.painter().vline(
+                            edge.x - 7.0,
+                            edge.y - 6.0..=edge.y + 6.0,
+                            egui::Stroke::new(1.0, p.border_default),
+                        );
+                    }
                     let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
                     let hint = format!("{label} ({})", ui.ctx().format_shortcut(&shortcut));
                     if button.on_hover_text(hint).clicked() {

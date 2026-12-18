@@ -69,26 +69,39 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
                 Pos2::new(menu_bounds.right(), bounds.top() + BORDER),
                 Pos2::new(controls_x, bounds.bottom()),
             );
-            let title = scene_title(studio);
+            let (title, dirty) = scene_title(studio);
+            let label = if dirty {
+                format!("{title} · Unsaved changes")
+            } else {
+                title.clone()
+            };
             let drag = ui.interact(
                 drag_rect,
                 Id::unique("patina-title-drag"),
                 Sense::click_and_drag(),
             );
-            drag.widget_info(|| WidgetInfo::labeled(Role::Label, true, &title));
+            drag.widget_info(|| WidgetInfo::labeled(Role::Label, true, &label));
             let text_bounds = drag_rect.shrink2(vec2(9., 0.));
             if text_bounds.width() > 24.0 {
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    title.clone(),
+                    title,
                     FontId::proportional(13.),
                     p.text_secondary,
                 );
-                job.wrap = egui::text::TextWrapping::truncate_at_width(text_bounds.width());
+                // Keep the unsaved indicator outside the truncated title.
+                let marker = if dirty { 14. } else { 0. };
+                job.wrap =
+                    egui::text::TextWrapping::truncate_at_width(text_bounds.width() - marker);
                 let galley = ui.painter().layout_job(job);
-                let left = (bounds.center().x - galley.size().x * 0.5).clamp(
+                let width = (galley.size().x + marker).min(text_bounds.width());
+                let left = (bounds.center().x - width * 0.5).clamp(
                     text_bounds.left(),
-                    (text_bounds.right() - galley.size().x).max(text_bounds.left()),
+                    (text_bounds.right() - width).max(text_bounds.left()),
                 );
+                if dirty {
+                    let dot = Pos2::new(left + width - 4., center);
+                    ui.painter().circle_filled(dot, 3.5, p.copper);
+                }
                 let pos = Pos2::new(left, center - galley.size().y * 0.5);
                 ui.painter()
                     .with_clip_rect(text_bounds)
@@ -106,7 +119,7 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
             } else if drag.drag_started_by(egui::PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            drag.on_hover_text(title);
+            drag.on_hover_text(label);
             let theme = studio.theme;
             let control = |x: f32, kind| {
                 let rect = Rect::from_min_size(Pos2::new(x, bounds.top()), vec2(BUTTON, HEIGHT));
@@ -149,9 +162,9 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
     }
 }
 
-fn scene_title(studio: &StudioState) -> String {
+fn scene_title(studio: &StudioState) -> (String, bool) {
     if matches!(studio.modal, Some(StudioModal::StartScreen)) {
-        return "Projects".into();
+        return ("Projects".into(), false);
     }
     let project = studio.files.project_name.trim();
     let scene = studio.doc.name.trim();
@@ -160,11 +173,7 @@ fn scene_title(studio: &StudioState) -> String {
     } else {
         format!("{project}  /  {scene}")
     };
-    if studio.has_any_unsaved_changes() {
-        format!("{name}  •")
-    } else {
-        name
-    }
+    (name, studio.has_any_unsaved_changes())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,6 +293,52 @@ fn edge(frame: Rect, point: Pos2) -> Option<(ResizeDirection, CursorIcon)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_titles_keep_the_unsaved_dot_inside_the_drag_region() {
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_name = "Long project name ".repeat(16);
+        let tile = IVec2::new(-2, 1);
+        let value = studio.doc.layer("Ground").unwrap().get_tile(tile);
+        studio
+            .paint_specific_tile_at("Ground", tile, if value == 3 { 1 } else { 3 }, None)
+            .unwrap();
+        let ctx = egui::Context::default();
+        crate::theme::install_studio_fonts(&ctx);
+        ctx.enable_accesskit();
+        let mut state = StudioUiInteraction::new();
+        for width in [800., 1280.] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| draw(ui, &mut studio, &mut state));
+            out.textures_delta.clear();
+            let tree = out.platform_output.accesskit_update.unwrap();
+            let drag = tree
+                .nodes
+                .iter()
+                .find_map(|(_, node)| {
+                    let text = node.label().or_else(|| node.value())?;
+                    if text.starts_with(&studio.files.project_name)
+                        && text.ends_with("Unsaved changes")
+                    {
+                        node.bounds()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let copper = palette_for(studio.theme).copper;
+            assert!(out.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Circle(dot)
+                    if dot.fill == copper
+                        && f64::from(dot.center.x - dot.radius) >= drag.x0
+                        && f64::from(dot.center.x + dot.radius) <= drag.x1
+                        && shape.clip_rect.contains(dot.center))
+            }));
+        }
+    }
+
     #[test]
     fn client_area_has_eight_resize_handles_around_the_interactive_content() {
         use ResizeDirection as D;

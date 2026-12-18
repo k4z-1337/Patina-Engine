@@ -14,7 +14,12 @@ pub(super) fn metrics(
             if button(ui, s.theme, Glyph::Close, "", "Close statistics", false).clicked() {
                 set_mode(s, DiagnosticsMode::Off);
             }
-            if ui.small_button("Show FPS only").clicked() {
+            let summary = ui.add(egui::Button::new("Show summary").min_size(vec2(0., 28.)));
+            paint_focus_ring(ui, &summary, s.theme);
+            if summary
+                .on_hover_text("FPS, last frame time and p95")
+                .clicked()
+            {
                 set_mode(s, DiagnosticsMode::Summary);
             }
         });

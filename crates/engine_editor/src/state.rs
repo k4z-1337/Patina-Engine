@@ -1014,7 +1014,7 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
     },
     CommandPaletteEntry {
         action: CommandAction::ToggleCameraFrame,
-        label: "Toggle 640×360 Camera Frame",
+        label: "Toggle 320×180 Camera Frame",
         category: "View",
         shortcut: "",
     },

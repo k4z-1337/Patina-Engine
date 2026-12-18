@@ -904,7 +904,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                     CommandAction::ToggleBounds,
                 ),
                 (
-                    "640×360 Game Camera Frame",
+                    "320×180 Game Camera Frame",
                     studio.camera().show_camera_frame,
                     CommandAction::ToggleCameraFrame,
                 ),

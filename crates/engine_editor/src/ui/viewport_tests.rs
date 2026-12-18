@@ -94,6 +94,45 @@ fn map_game_projection_is_one_scene_edit_and_i_only_changes_the_view() {
 }
 
 #[test]
+fn scene_actions_and_stats_summary_fit_compact_and_wide_workspaces() {
+    use engine_scene::viewport::DiagnosticsMode;
+
+    for width in [800., 1280.] {
+        let mut studio = StudioState::new_with_sample();
+        let mut window = Window::new(
+            |ui, _, s, state| {
+                draw_studio_ui(
+                    ui,
+                    s,
+                    state,
+                    egui::TextureId::default(),
+                    egui::TextureId::default(),
+                    0.,
+                );
+            },
+            vec2(width, 640.),
+        );
+        window.wait(&mut studio, 2);
+        let create = window.rect_where("New", |label, _, _| label == "Create new scene");
+        let open = window.rect_where("Open", |label, _, _| label == "Open scene file");
+        assert!(
+            open.left() - create.right() >= 12.,
+            "{width}: {create:?} {open:?}"
+        );
+        assert!(create.y_range().intersects(open.y_range()));
+
+        window.click(&mut studio, "Toggle performance panel");
+        let summary = window.rect_where("Summary", |label, _, _| label == "Show summary");
+        assert!(summary.height() >= 28. && summary.right() <= width);
+        window.click(&mut studio, "Show summary");
+        assert_eq!(
+            studio.view_status().unwrap().diagnostics_mode,
+            DiagnosticsMode::Summary
+        );
+    }
+}
+
+#[test]
 fn view_menu_and_palette_use_the_same_undoable_workspace_commands() {
     use engine_scene::viewport::ViewportOp;
 
@@ -109,6 +148,13 @@ fn view_menu_and_palette_use_the_same_undoable_workspace_commands() {
     window.click(&mut studio, "Simple Mode  (F4)");
     assert_eq!(studio.view_revision(), 0);
 
+    let view = crate::state::GAME_VIEW_PX;
+    let size = format!("{}×{}", view.x, view.y);
+    let camera_frame = format!("{size} Game Camera Frame");
+    let toggle = format!("Toggle {size} Camera Frame");
+    assert!(STUDIO_COMMANDS.iter().any(|entry| {
+        entry.action == CommandAction::ToggleCameraFrame && entry.label == toggle
+    }));
     let mut previous = Vec::new();
     for (label, action) in [
         ("Advanced Dock Mode  (F4)", CommandAction::ToggleUiMode),
@@ -120,10 +166,7 @@ fn view_menu_and_palette_use_the_same_undoable_workspace_commands() {
             CommandAction::ToggleCollisionOverlay,
         ),
         ("Entity bounds", CommandAction::ToggleBounds),
-        (
-            "640×360 Game Camera Frame",
-            CommandAction::ToggleCameraFrame,
-        ),
+        (camera_frame.as_str(), CommandAction::ToggleCameraFrame),
     ] {
         let before = studio.controls();
         previous.push(before);

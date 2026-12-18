@@ -43,7 +43,7 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 6., bg);
-    let dot = rect.left_center() + vec2(13., 0.);
+    let dot = rect.left_center() + vec2(if running { 10. } else { 13. }, 0.);
     if running {
         painter.circle_filled(dot, 3.5, p.accent);
     } else {
@@ -61,15 +61,6 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
         FontId::proportional(13.5),
         ink,
     );
-    let corner = rect.right_center() - vec2(13., 0.);
-    let dy = if open { -1.8 } else { 1.8 };
-    for dx in [-3.8, 3.8] {
-        painter.line_segment(
-            [corner + vec2(dx, -dy), corner + vec2(0., dy)],
-            Stroke::new(1.4, ink),
-        );
-    }
-    paint_focus_ring(ui, &button, studio.theme);
 
     let frame = Frame::popup(ui.style())
         .fill(p.bg_overlay)
@@ -119,6 +110,19 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
             ..Default::default()
         });
     }
+    ui.ctx().accesskit_node_builder(button.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(studio.workspace.mcp);
+    });
+    let corner = rect.right_center() - vec2(10., 0.);
+    let dy = if studio.workspace.mcp { -1.8 } else { 1.8 };
+    for dx in [-3.8, 3.8] {
+        painter.line_segment(
+            [corner + vec2(dx, -dy), corner + vec2(0., dy)],
+            Stroke::new(1.4, ink),
+        );
+    }
+    paint_focus_ring(ui, &button, studio.theme);
     if open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         button.request_focus();
     }
@@ -588,6 +592,34 @@ mod tests {
             },
             vec2(1024., 640.),
         )
+    }
+
+    #[test]
+    fn accesskit_reports_the_mcp_menu_state_independently_of_sharing() {
+        let mut studio = StudioState::new_with_sample();
+        let mut state = StudioUiInteraction::new();
+        let ctx = egui::Context::default();
+        crate::theme::install_studio_fonts(&ctx);
+        ctx.enable_accesskit();
+        for expanded in [true, false] {
+            studio.set_workspace(StudioPatch {
+                mcp: Some(expanded),
+                ..Default::default()
+            });
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.horizontal(|ui| draw(ui, &mut studio, &mut state));
+            });
+            output.textures_delta.clear();
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let (_, button) = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button && node.label() == Some("MCP off"))
+                .unwrap();
+            assert_eq!(button.has_popup(), Some(egui::accesskit::HasPopup::Menu));
+            assert_eq!(button.is_expanded(), Some(expanded));
+            assert!(studio.sharing_activity().is_none());
+        }
     }
 
     #[test]

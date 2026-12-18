@@ -14,6 +14,8 @@ The local host has temporary default read hooks for integration. Wait for the in
 
 In Edit, `viewport.studio` accepts `files_focus` with `search`, `tree` or `none` for map tools. It reports the last requested target. The Files shortcuts reveal the appropriate panel and dismiss a competing Stats panel in a single view change. Undo restores the previous layout. Previews and refused changes leave focus alone. Switching maps cancels any pending focus request.
 
+The camera guide covers 320×180 game pixels. The title keeps the unsaved marker visible when the name is truncated. The MCP button reports its expanded state separately from sharing activity.
+
 A viewport commit returns the current controls. Measurements and the list of drawn panels keep their frame ID until the next present. With both debug binaries built, run `python3 -B tools/share_verify/workspace.py target/debug` on Linux with Xvfb and lavapipe. It launches a private display, checks viewer and writer permissions, compares exported diagnostics with the reported frame, pastes the read-only setup JSON and undoes changes across clients. It uses a temporary copy of Meadowbrook.
 
 The single-page catalog shares transaction input definitions. A regression check expands them and compares every field with the inline signature. With both new viewport operations, all eight grant and archive combinations fit the 32 KiB limit. The largest response was 32,716 bytes for request ID 2. Recheck after integrating the independent MCP read changes. Five headless GPU fixtures now hold the same test lock for each device’s lifetime. All 588 parallel stdio tests passed. Finish the performance comparison, full local gate and physical desktop verification before claiming those results.
