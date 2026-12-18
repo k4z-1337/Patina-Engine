@@ -94,8 +94,9 @@ fn gpu_or_skip(
 
 /// Whether `gpu` reached `Tier1WebGpuCore`, for a Tier1-only sub-check.
 ///
-/// Below Tier1 it panics when `PATINA_EXPECT_GPU_BACKEND` or `WGPU_BACKEND` is `vulkan`,
-/// because CI's Vulkan leg must reach Tier1+ (`tests/gpu_proof.rs` asserts the same).
+/// Below Tier1 it panics when the expected backend ([`expected_backend`]:
+/// `PATINA_EXPECT_GPU_BACKEND` first, else `WGPU_BACKEND`) is `vulkan`, because CI's Vulkan
+/// leg must reach Tier1+ (`tests/gpu_proof.rs` asserts the same).
 /// Otherwise it prints a skip line naming the backend and tier (expected on the Tier0 GL
 /// leg) and returns `false`.
 #[cfg(not(target_family = "wasm"))]
@@ -104,17 +105,17 @@ fn tier1_or_skip(site: &str, gpu: &engine_gpu::GpuDevice) -> bool {
     if caps.tier >= engine_gpu::GpuTier::Tier1WebGpuCore {
         return true;
     }
-    let is_vulkan =
-        |var: &str| std::env::var(var).is_ok_and(|v| v.trim().eq_ignore_ascii_case("vulkan"));
-    let expect_vulkan = is_vulkan("PATINA_EXPECT_GPU_BACKEND") || is_vulkan("WGPU_BACKEND");
+    let expected = expected_backend();
+    let expect_vulkan = expected.as_deref() == Some("vulkan");
     let backend = caps.backend.as_str();
     let tier = caps.tier.as_str();
     let name = &caps.adapter_name;
     assert!(
         !expect_vulkan,
-        "[gpu_required] {site}: PATINA_EXPECT_GPU_BACKEND or WGPU_BACKEND is vulkan, so \
-         expected Tier1WebGpuCore or better, got {tier} on {backend} adapter {name:?}. Fix: \
-         check the negotiated limits in the diagnostic report:\n{}",
+        "[gpu_required] {site}: the expected backend is {expected:?} \
+         (PATINA_EXPECT_GPU_BACKEND, else WGPU_BACKEND), so expected Tier1WebGpuCore or \
+         better, got {tier} on {backend} adapter {name:?}. Fix: check the negotiated limits in \
+         the diagnostic report:\n{}",
         gpu.diagnostic_report()
     );
     eprintln!(
@@ -124,24 +125,42 @@ fn tier1_or_skip(site: &str, gpu: &engine_gpu::GpuDevice) -> bool {
     false
 }
 
-/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND`, falling back to
-/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one; a set but blank
-/// `PATINA_EXPECT_GPU_BACKEND` panics.
+/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND` when it is set, else
+/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one.
+///
+/// It fails closed on its own: a set but blank or non-UTF-8 `PATINA_EXPECT_GPU_BACKEND`
+/// panics, and so does a value in either variable that is not one exact backend name (the
+/// aliases `vk`, `gles` and `opengl`, or a comma list such as `vulkan,gl`). wgpu accepts those,
+/// but engine_render's `resolve_expected_backend` rejects them in both variables and
+/// engine_gpu's `validate_expected_backend` rejects the aliases in `PATINA_EXPECT_GPU_BACKEND`,
+/// so neither can silently turn a required capability check off here.
 #[cfg(not(target_family = "wasm"))]
 fn expected_backend() -> Option<String> {
-    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
-        let name = raw.to_str().map(str::trim).filter(|v| !v.is_empty());
-        let name = name.unwrap_or_else(|| {
-            panic!(
-                "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
-            )
-        });
-        return Some(name.to_ascii_lowercase());
-    }
-    std::env::var("WGPU_BACKEND")
-        .ok()
-        .map(|v| v.trim().to_ascii_lowercase())
-        .filter(|v| !v.is_empty())
+    let (source, raw) = if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        let raw = raw
+            .to_str()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name \
+                     vulkan or gl, or unset it"
+                )
+            })
+            .to_owned();
+        ("PATINA_EXPECT_GPU_BACKEND", raw)
+    } else {
+        let raw = std::env::var("WGPU_BACKEND")
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        ("WGPU_BACKEND", raw)
+    };
+    let name = raw.trim().to_ascii_lowercase();
+    assert!(
+        !name.contains(',') && !matches!(name.as_str(), "vk" | "gles" | "opengl"),
+        "{source}={raw:?} is not one exact backend name: Patina's GPU gates reject the aliases \
+         vk, gles and opengl and multi-backend lists; name exactly vulkan or gl"
+    );
+    Some(name)
 }
 
 /// Capability ruling R1: compute, storage buffers and indirect draws are guaranteed when the
@@ -217,13 +236,16 @@ fn binding_arrays_or_skip(site: &str, gpu: &engine_gpu::GpuDevice) -> bool {
     assert!(
         expected.as_deref() != Some("vulkan"),
         "[gpu_required] {site}: expected capability texture_binding_arrays on the vulkan run, \
-         got it unsupported (max_binding_array_elements={}, tier {}, backend {:?}, adapter {:?}, \
-         fallback_reason {:?}). Fix: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)",
-        caps.max_binding_array_elements,
+         got it unsupported (tier {}, backend {:?}, adapter {:?}, fallback_reason {:?}; \
+         max_binding_array_elements={} is the value engine_gpu reports whenever binding arrays \
+         are unavailable, not the adapter's limit). Fix: check the Vulkan ICD is lavapipe \
+         (VK_ICD_FILENAMES); diagnostic report:\n{}",
         caps.tier.as_str(),
         caps.backend,
         caps.adapter_name,
-        caps.fallback_reason
+        caps.fallback_reason,
+        caps.max_binding_array_elements,
+        gpu.diagnostic_report()
     );
     eprintln!(
         "skipped capability: texture_binding_arrays unsupported on {:?}",
