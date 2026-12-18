@@ -20,7 +20,10 @@
 //! 8. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
 #![cfg(not(target_family = "wasm"))]
 
-use engine_gpu::{GpuDevice, NegotiationPolicy, ResourceTableMode, TextureFormat};
+use engine_gpu::{
+    BackendKind, BufferDesc, BufferUsage, GpuCapabilities, GpuDevice, GpuError, NegotiationPolicy,
+    ResourceTableMode, TextureFormat,
+};
 use engine_gpu_3d::{
     AlphaMode3d, AnimationBlender3d, AnimationClip3d, Billboard3d, BillboardBlend3d,
     BillboardOrientation3d, BillboardShape3d, CLUSTER_COUNT, Camera3d, ClusterMasks3d, ColorLut3d,
@@ -407,6 +410,113 @@ fn rgb_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
 }
 
+/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND`, else `WGPU_BACKEND`, trimmed and
+/// lowercased. `None` when neither names one; a set but blank `PATINA_EXPECT_GPU_BACKEND` panics.
+fn expected_gpu_backend() -> Option<String> {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        let name = raw.to_str().map(str::trim).filter(|v| !v.is_empty());
+        let name = name.unwrap_or_else(|| {
+            panic!(
+                "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+            )
+        });
+        return Some(name.to_ascii_lowercase());
+    }
+    std::env::var("WGPU_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// Ruling R1 (hub #4409): compute, storage buffers and indirect draw are required on every
+/// adapter that is not GL and either negotiated without a fallback or is the Vulkan run CI
+/// expects. Panics with a structured message naming `site` when a required capability is missing.
+fn require_r1_gpu_compute(caps: &GpuCapabilities, site: &str) {
+    let expected = expected_gpu_backend();
+    let required = caps.backend != BackendKind::Gl
+        && (caps.fallback_reason.is_none() || expected.as_deref() == Some("vulkan"));
+    if required {
+        assert!(
+            caps.has_compute && caps.has_storage_buffers && caps.has_indirect_draw,
+            "{site}: expected compute=true storage_buffers=true indirect_draw=true on {:?} \
+             (expected backend {expected:?}), got compute={} storage_buffers={} indirect_draw={} \
+             tier={:?} fallback_reason={:?}; fix: check the Vulkan ICD is lavapipe and the device \
+             did not take the forced_compat reduced retry",
+            caps.backend,
+            caps.has_compute,
+            caps.has_storage_buffers,
+            caps.has_indirect_draw,
+            caps.tier,
+            caps.fallback_reason
+        );
+    }
+}
+
+/// Asserts that `engine_gpu` refuses each R1 capability the adapter lacks with a structured
+/// `UnsupportedCapability`: storage buffers, compute passes and, when `check_indirect`,
+/// indirect-draw buffers.
+fn assert_r1_refusals(gpu: &mut GpuDevice, check_indirect: bool) {
+    let caps = gpu.capabilities().clone();
+    if !caps.has_storage_buffers {
+        let refused = gpu.create_buffer(&BufferDesc {
+            label: "r1_storage_refused".to_owned(),
+            size_bytes: 256,
+            usage: BufferUsage::STORAGE,
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "storage_buffers",
+                    ..
+                })
+            ),
+            "expected create_buffer(STORAGE) to refuse with UnsupportedCapability {{ capability: \
+             \"storage_buffers\" }} on {:?}, got {refused:?}; fix: GpuDevice::create_buffer must \
+             check has_storage_buffers",
+            caps.backend
+        );
+    }
+    if !caps.has_compute {
+        let mut enc = gpu.create_encoder("r1_compute_refused");
+        let refused = enc.compute_pass(gpu, "r1_compute_refused", |_| Ok(()));
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "compute_shaders",
+                    ..
+                })
+            ),
+            "expected compute_pass to refuse with UnsupportedCapability {{ capability: \
+             \"compute_shaders\" }} on {:?}, got {refused:?}; fix: FrameEncoder::compute_pass must \
+             check has_compute",
+            caps.backend
+        );
+        gpu.try_submit(enc).unwrap();
+    }
+    if check_indirect && !caps.has_indirect_draw {
+        let refused = gpu.create_buffer(&BufferDesc {
+            label: "r1_indirect_refused".to_owned(),
+            size_bytes: 256,
+            usage: BufferUsage::INDIRECT,
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "indirect_draw",
+                    ..
+                })
+            ),
+            "expected create_buffer(INDIRECT) to refuse with UnsupportedCapability {{ capability: \
+             \"indirect_draw\" }} on {:?}, got {refused:?}; fix: GpuDevice::create_buffer must \
+             check has_indirect_draw",
+            caps.backend
+        );
+    }
+}
+
 #[test]
 #[cfg_attr(
     not(engine_gpu_tests),
@@ -417,14 +527,22 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         .expect("headless GpuDevice creation failed");
     let caps = gpu.capabilities().clone();
     eprintln!(
-        "[gpu_3d_proof] backend={:?} tier={:?} compute={} hdr={} msaa_hdr={} table_mode={:?} adapter={:?}",
+        "[gpu_3d_proof] backend={:?} tier={:?} compute={} storage={} indirect={} hdr={} msaa_rgba8={} msaa_hdr={} table_mode={:?} fallback={:?} adapter={:?}",
         caps.backend,
         caps.tier,
         caps.has_compute,
+        caps.has_storage_buffers,
+        caps.has_indirect_draw,
         caps.has_hdr_render_targets,
+        caps.max_msaa_samples_rgba8,
         caps.max_msaa_samples_hdr,
         caps.resource_table_mode,
+        caps.fallback_reason,
         caps.adapter_name
+    );
+    require_r1_gpu_compute(
+        &caps,
+        "GPU compute clusters, frustum culling and forced-Tier0 parity",
     );
 
     let width = 320u32;
@@ -526,10 +644,24 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         let cpu_masks = assign_clusters_cpu(view, near, far, tan_x, tan_y, &gpu_lights);
         assert!(gpu_masks.non_empty_clusters() > 20);
         assert_eq!(gpu_masks, cpu_masks);
+    } else {
+        eprintln!(
+            "skipped capability: compute clusters (compute+storage) unsupported on {:?}",
+            caps.backend
+        );
+        assert_r1_refusals(&mut gpu, false);
     }
 
     // 2b. GPU @compute frustum culling vs CPU IndirectBatch3d bit-exact parity!
-    if let Some(ind_buf) = renderer.indirect_draws_buffer() {
+    if expected_gpu_cull {
+        let ind_buf = renderer.indirect_draws_buffer().unwrap_or_else(|| {
+            panic!(
+                "GPU frustum culling: expected an indirect draws buffer on {:?} with compute, \
+                 storage and indirect draw, got None; fix: Renderer3d must build the compute \
+                 frustum cull when all three capabilities are present",
+                caps.backend
+            )
+        });
         let gpu_ind_bytes = gpu
             .readback_buffer(ind_buf)
             .expect("indirect draw buffer readback failed");
@@ -583,6 +715,18 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             "item 10 outline must be GPU-culled"
         );
         eprintln!("[gpu_3d_proof] gpu_frustum_cull_exact=true visible=9/11 gpu_culled=2");
+    } else {
+        assert!(
+            renderer.indirect_draws_buffer().is_none(),
+            "GPU frustum culling: expected no indirect draws buffer on {:?} without compute, \
+             storage and indirect draw, got Some; fix: Renderer3d must use CPU culling there",
+            caps.backend
+        );
+        eprintln!(
+            "skipped capability: GPU frustum culling (compute+storage+indirect) unsupported on {:?}",
+            caps.backend
+        );
+        assert_r1_refusals(&mut gpu, true);
     }
 
     // 3. Camera-relative f64 world shift (+100_000 m): 100% bit-identical RGBA!
@@ -1168,6 +1312,20 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
         .render_frame(&mut gpu, &m_scene, None)
         .unwrap();
     assert_eq!(m_stats.msaa_samples, expected_msaa);
+    // Ruling R2 (hub #4409): wgpu-hal grants 4x MSAA on every Vulkan and GL adapter.
+    if matches!(caps.backend, BackendKind::Vulkan | BackendKind::Gl) {
+        assert_eq!(
+            expected_msaa,
+            4,
+            "4x MSAA: expected 4 samples on {:?}, got {expected_msaa} (hdr={} msaa_hdr={} \
+             msaa_rgba8={}); fix: Vulkan and GL always grant 4x, so check the adapter's format \
+             features in gpu.diagnostic_report()",
+            caps.backend,
+            caps.has_hdr_render_targets,
+            caps.max_msaa_samples_hdr,
+            caps.max_msaa_samples_rgba8
+        );
+    }
     let msaa_rgba = gpu
         .readback_rgba8(msaa_renderer.ldr_output_texture())
         .unwrap();
@@ -1183,6 +1341,11 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .count();
         eprintln!("[gpu_3d_proof] msaa4_edge_smoothed_pixels={edge_smoothed_px}");
         assert!(edge_smoothed_px > 200);
+    } else {
+        eprintln!(
+            "skipped capability: 4x MSAA unsupported on {:?}",
+            caps.backend
+        );
     }
     msaa_renderer.destroy(&mut gpu).unwrap();
 
@@ -1226,6 +1389,12 @@ fn forward_plus_3d_textured_pbr_glb_skinning_msaa4_and_features_live() {
             .unwrap_or(0);
         assert!(max_diff <= 1);
         cpu_renderer.destroy(&mut gpu).unwrap();
+    } else {
+        eprintln!(
+            "skipped capability: forced-Tier0 CPU parity (compute+storage) unsupported on {:?}",
+            caps.backend
+        );
+        assert_r1_refusals(&mut gpu, false);
     }
 
     // 8b. Removable Ssao3dFeature proof (enable_ssao = false binds neutral AO = 1.0 fallback)
@@ -3915,6 +4084,7 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
         "hidden crimson sphere behind the wall must not leak onto screen, got {crimson_px} px"
     );
 
+    require_r1_gpu_compute(gpu.capabilities(), "GPU Hi-Z occlusion culling");
     let expect_gpu_hiz = gpu.capabilities().has_compute
         && gpu.capabilities().has_storage_buffers
         && gpu.capabilities().has_indirect_draw;
@@ -4063,6 +4233,12 @@ fn live_3d_hiz_occlusion_culling_parity_and_pixel_identity() {
             gpu_indirect_far, gpu_indirect,
             "Hi-Z IndirectBatch3d at +100 km must be bit-identical to origin!"
         );
+    } else {
+        eprintln!(
+            "skipped capability: GPU Hi-Z occlusion (compute+storage+indirect) unsupported on {:?}",
+            gpu.capabilities().backend
+        );
+        assert_r1_refusals(&mut gpu, true);
     }
 
     eprintln!(

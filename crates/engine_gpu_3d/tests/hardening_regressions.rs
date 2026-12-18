@@ -51,6 +51,13 @@ fn check_gpu_backend(gpu: &engine_gpu::GpuDevice, expected: Option<&str>) {
 fn require_gpu(
     created: Result<engine_gpu::GpuDevice, engine_gpu::GpuError>,
 ) -> engine_gpu::GpuDevice {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        // A set variable always names a backend; a blank one would otherwise pass anywhere.
+        assert!(
+            raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+            "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+        );
+    }
     let expected = non_empty_env("PATINA_EXPECT_GPU_BACKEND");
     match created {
         Ok(gpu) => {
@@ -80,6 +87,7 @@ fn gpu_or_skip(
     created: Result<engine_gpu::GpuDevice, engine_gpu::GpuError>,
 ) -> Option<engine_gpu::GpuDevice> {
     if live_gpu_required() {
+        // require_gpu also rejects a set but blank PATINA_EXPECT_GPU_BACKEND.
         return Some(require_gpu(created));
     }
     match created {
@@ -5185,7 +5193,9 @@ fn repro_s40_bug10_upload_mesh_and_parse_glb_validate_triangles_oob_and_pbr_fact
     );
 
     // 3. Renderer3d::upload_mesh must reject OOB vertex indices and non-multiple-of-3 triangle lists.
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r3d = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -5964,8 +5974,9 @@ fn repro_s44_bug7_orthographic_and_oblique2p5d_decals_and_stale_ssr_debug_guard(
             generate_box, generate_ground_plane,
         };
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-            .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+            &NegotiationPolicy::default(),
+        ));
         let mut renderer = Renderer3d::new(
             &mut gpu,
             Renderer3dConfig {
@@ -7997,7 +8008,9 @@ fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
         f32::from_bits(f32_bits)
     }
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -8044,7 +8057,21 @@ fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
 
     // 1.Linear-light `TextureFormat::Rgba16Float` external target must receive linear `0.5`
     //   (not double-gamma sRGB `~0.735`) when rendering unlit `[0.5, 0.5, 0.5]` with `TonemapMode::None`.
-    if gpu.capabilities().has_hdr_render_targets {
+    // Ruling R2 (hub #4409): Vulkan core mandates a renderable, filterable `Rgba16Float`, so the
+    // HDR target is required there. GL exposes it only by extension, so GL may skip.
+    let backend = gpu.capabilities().backend;
+    let has_hdr = gpu.capabilities().has_hdr_render_targets;
+    if backend == engine_gpu::BackendKind::Vulkan {
+        assert!(
+            has_hdr,
+            "Rgba16Float HDR render target: expected has_hdr_render_targets=true on {backend:?}, \
+             got false (fallback_reason={:?}); fix: Vulkan core mandates a renderable, filterable \
+             Rgba16Float, so check the Vulkan ICD is lavapipe and NegotiationPolicy did not force \
+             Tier0WebGl2Compat",
+            gpu.capabilities().fallback_reason
+        );
+    }
+    if has_hdr {
         let hdr_ext = gpu
             .create_texture(&TextureDesc {
                 label: "hardening1_rgba16f_ext".to_owned(),
@@ -8081,6 +8108,28 @@ fn repro_hardening1_rgba16f_external_target_outputs_linear_hdr() {
             "Rgba16Float external target received gamma-encoded ({r_f32:.4}, {g_f32:.4}, {b_f32:.4}) instead of linear 0.5000!"
         );
         gpu.destroy_texture(hdr_ext).unwrap();
+    } else {
+        eprintln!("skipped capability: Rgba16Float HDR render target unsupported on {backend:?}");
+        let refused = gpu.create_texture(&TextureDesc {
+            label: "hardening1_rgba16f_ext_refused".to_owned(),
+            width: 32,
+            height: 32,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::COPY_SRC,
+            ..TextureDesc::default()
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(engine_gpu::GpuError::UnsupportedCapability {
+                    capability: "hdr_render_targets",
+                    ..
+                })
+            ),
+            "Rgba16Float HDR render target: expected create_texture to refuse with \
+             UnsupportedCapability {{ capability: \"hdr_render_targets\" }} on {backend:?}, got \
+             {refused:?}; fix: GpuDevice::create_texture must check has_hdr_render_targets"
+        );
     }
 
     r.destroy(&mut gpu).unwrap();
@@ -8100,7 +8149,9 @@ fn repro_hardening1_multi_viewport_encode_to_target_preserves_inflight_ubos_and_
         ShadingStyle3d, TargetLoadOp3d, TonemapMode, generate_box,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -8570,7 +8621,9 @@ fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimi
         SharedDepthTarget3d, TargetLoadOp3d,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let mut gpu = require_gpu(GpuDevice::new_headless_blocking(
+        &NegotiationPolicy::default(),
+    ));
     let mut r = Renderer3d::new(
         &mut gpu,
         Renderer3dConfig {
@@ -8658,7 +8711,21 @@ fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimi
 
     // 3. 128x128 multisampled (`sample_count: 4`) target must fail upfront before resizing `r`!
     let mut msaa_tex_opt = None;
-    if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+    // Ruling R2 (hub #4409): wgpu-hal grants 4x `Rgba8Unorm` MSAA on every Vulkan and GL adapter.
+    let backend = gpu.capabilities().backend;
+    let msaa_rgba8 = gpu.capabilities().max_msaa_samples_rgba8;
+    if matches!(
+        backend,
+        engine_gpu::BackendKind::Vulkan | engine_gpu::BackendKind::Gl
+    ) {
+        assert!(
+            msaa_rgba8 >= 4,
+            "4x MSAA Rgba8Unorm: expected max_msaa_samples_rgba8 >= 4 on {backend:?}, got \
+             {msaa_rgba8}; fix: Vulkan and GL always grant 4x Rgba8Unorm, so check the adapter's \
+             Rgba8Unorm format features in gpu.diagnostic_report()"
+        );
+    }
+    if msaa_rgba8 >= 4 {
         let msaa4_128 = gpu
             .create_texture(&TextureDesc {
                 label: "h4_msaa4_128".to_owned(),
@@ -8692,6 +8759,29 @@ fn repro_hardening4_validate_external_target_rejects_non_attachment_msaa_multimi
             "rejected multisampled ExternalTarget3d must NOT resize Renderer3d before failing"
         );
         msaa_tex_opt = Some(msaa4_128);
+    } else {
+        eprintln!("skipped capability: 4x MSAA Rgba8Unorm unsupported on {backend:?}");
+        let refused = gpu.create_texture(&TextureDesc {
+            label: "h4_msaa4_128_refused".to_owned(),
+            width: 128,
+            height: 128,
+            sample_count: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        });
+        assert!(
+            matches!(
+                refused,
+                Err(GpuError::UnsupportedCapability {
+                    capability: "msaa_4x",
+                    ..
+                })
+            ),
+            "4x MSAA Rgba8Unorm: expected create_texture to refuse with UnsupportedCapability \
+             {{ capability: \"msaa_4x\" }} on {backend:?} (max_msaa_samples_rgba8={msaa_rgba8}), \
+             got {refused:?}; fix: GpuDevice::create_texture must check max_msaa_samples_rgba8"
+        );
     }
 
     // 4. Non-finite ClearColor on a valid 128x128 1x attachment must also fail upfront before resizing `r`!

@@ -9,8 +9,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::{
-    BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
-    BindingResource, BlendMode, BufferDesc, BufferRingDesc, BufferUsage, ClearColor,
+    BackendKind, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
+    BindingKind, BindingResource, BlendMode, BufferDesc, BufferRingDesc, BufferUsage, ClearColor,
     ColorAttachment, ColorTargetState, ComputePipelineDesc, CullMode, DrawIndexedIndirectArgs,
     DynamicBufferRing, FilterMode, GpuDevice, GpuError, GpuTier, IndexFormat, NegotiationPolicy,
     PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, SamplerDesc, ShaderDesc, ShaderStages,
@@ -129,7 +129,181 @@ fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
 }
 
-fn render_culled_strips(gpu: &mut GpuDevice, visible: [u32; 3]) -> Vec<u8> {
+/// Whether a live `engine_gpu` check must fail closed instead of skipping.
+///
+/// A GPU is required when `PATINA_EXPECT_GPU_BACKEND` is present at all (CI's `gpu-tests`
+/// legs set it; a blank or non-UTF-8 value still counts), when `ENGINE_GPU_TESTS` is `1` or
+/// `true` in any case (the same test `build.rs` uses), or when this test binary was built
+/// with `cfg(engine_gpu_tests)`. Same contract as `tests/hardening_regressions.rs`.
+fn gpu_required() -> bool {
+    std::env::var_os("PATINA_EXPECT_GPU_BACKEND").is_some()
+        || cfg!(engine_gpu_tests)
+        || std::env::var_os("ENGINE_GPU_TESTS")
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Opens a headless `engine_gpu` device with `policy`, failing closed when a GPU is required.
+///
+/// - When [`gpu_required`] holds, any device error panics with the expected backend named.
+/// - Otherwise it prints exactly `skipped: no GPU adapter` to stderr, then one indented
+///   detail line with the device error, and returns `None`; the caller returns.
+/// - On success it prints the `[gpu_backend]` evidence line and checks the adapter against
+///   `PATINA_EXPECT_GPU_BACKEND` with [`engine_gpu::validate_expected_backend`].
+fn gpu_or_skip(site: &str, policy: &NegotiationPolicy) -> Option<GpuDevice> {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        // A set variable always names a backend; a blank one would otherwise pass anywhere.
+        assert!(
+            raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+            "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+        );
+    }
+    let expect = std::env::var_os("PATINA_EXPECT_GPU_BACKEND");
+    let required = gpu_required();
+    let wanted = expect.as_deref().map_or_else(
+        || "any backend (PATINA_EXPECT_GPU_BACKEND unset)".to_owned(),
+        |raw| format!("PATINA_EXPECT_GPU_BACKEND={:?}", raw.to_string_lossy()),
+    );
+    let gpu = match GpuDevice::new_headless_blocking(policy) {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            assert!(
+                !required,
+                "[gpu_required] {site}: expected an engine_gpu headless device for {wanted} \
+                 (ENGINE_GPU_TESTS={:?}, cfg(engine_gpu_tests)={}), got error: {err}. Fix: \
+                 provide that adapter (Mesa lavapipe for vulkan, llvmpipe EGL for gl) with \
+                 WGPU_BACKEND set to the same backend, or unset both PATINA_EXPECT_GPU_BACKEND \
+                 and ENGINE_GPU_TESTS for a deliberate no-GPU run",
+                std::env::var_os("ENGINE_GPU_TESTS"),
+                cfg!(engine_gpu_tests)
+            );
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  engine_gpu: {err}");
+            return None;
+        }
+    };
+    let caps = gpu.capabilities();
+    let report = gpu.diagnostic_report();
+    println!(
+        "[gpu_backend] backend={} name={} driver={} driver_info={}",
+        caps.backend.as_str(),
+        caps.adapter_name,
+        report.driver,
+        report.driver_info
+    );
+    if let Some(raw) = expect.as_deref()
+        && let Err(err) = engine_gpu::validate_expected_backend(
+            caps.backend,
+            &caps.adapter_name,
+            Some(&raw.to_string_lossy()),
+        )
+    {
+        panic!(
+            "[gpu_required] {site}: adapter does not match {wanted}: {err}. \
+             Fix: set WGPU_BACKEND to the backend PATINA_EXPECT_GPU_BACKEND names"
+        );
+    }
+    Some(gpu)
+}
+
+/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND`, falling back to
+/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one; a set but blank
+/// `PATINA_EXPECT_GPU_BACKEND` panics.
+fn expected_backend() -> Option<String> {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        let name = raw.to_str().map(str::trim).filter(|v| !v.is_empty());
+        let name = name.unwrap_or_else(|| {
+            panic!(
+                "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+            )
+        });
+        return Some(name.to_ascii_lowercase());
+    }
+    std::env::var("WGPU_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// Capability ruling R1: compute, storage buffers and indirect draws are guaranteed when the
+/// actual adapter is not GL and either no fallback profile was negotiated or the run expects
+/// vulkan (CI's lavapipe leg must never pass vacuously on a reduced profile).
+fn compute_storage_indirect_guaranteed(caps: &engine_gpu::GpuCapabilities) -> bool {
+    caps.backend != BackendKind::Gl
+        && (caps.fallback_reason.is_none() || expected_backend().as_deref() == Some("vulkan"))
+}
+
+/// Gates a capability block under the capability rulings.
+///
+/// - `present`: returns `true`, and the caller runs the block.
+/// - Absent but `guaranteed`: panics with the adapter, tier, fallback reason and report.
+/// - Absent and not guaranteed: prints exactly `skipped capability: <capability> unsupported
+///   on <backend:?>` to stderr and returns `false`; the caller then asserts the structured
+///   refusal where `engine_gpu` returns one.
+fn capability_or_skip(
+    site: &str,
+    capability: &str,
+    present: bool,
+    guaranteed: bool,
+    gpu: &GpuDevice,
+) -> bool {
+    if present {
+        return true;
+    }
+    let caps = gpu.capabilities();
+    let backend = caps.backend;
+    assert!(
+        !guaranteed,
+        "[gpu_required] {site}: expected capability {capability} on {backend:?} adapter {:?} \
+         (tier {}, fallback_reason {:?}, expected backend {:?}), got it unsupported. Fix: \
+         check that the Vulkan ICD is Mesa lavapipe and that the device was not negotiated \
+         down; diagnostic report:\n{}",
+        caps.adapter_name,
+        caps.tier.as_str(),
+        caps.fallback_reason,
+        expected_backend(),
+        gpu.diagnostic_report()
+    );
+    eprintln!("skipped capability: {capability} unsupported on {backend:?}");
+    false
+}
+
+/// Asserts that `result` is `Err(GpuError::UnsupportedCapability)` naming `capability`.
+fn assert_capability_refused<T: std::fmt::Debug>(
+    site: &str,
+    capability: &str,
+    gpu: &GpuDevice,
+    result: &Result<T, GpuError>,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(GpuError::UnsupportedCapability { capability: got, .. }) if *got == capability
+        ),
+        "[capability_refusal] {site}: expected Err(GpuError::UnsupportedCapability {{ \
+         capability: {capability:?}, .. }}) on {:?} without {capability}, got {result:?}. Fix: \
+         the device must refuse the request with a structured error instead of creating it",
+        gpu.capabilities().backend
+    );
+}
+
+/// Capability ruling R2: 4x MSAA on `Rgba8Unorm` is guaranteed on Vulkan (required sample
+/// counts include 4) and on GL (wgpu-hal gles always grants 4x).
+fn msaa_4x_rgba8_guaranteed(caps: &engine_gpu::GpuCapabilities) -> bool {
+    matches!(caps.backend, BackendKind::Vulkan | BackendKind::Gl)
+}
+
+/// Capability ruling R2: renderable `Rgba16Float` is mandatory in Vulkan; elsewhere
+/// (including GL, where it is an extension) it is a printed skip.
+fn hdr_render_targets_guaranteed(caps: &engine_gpu::GpuCapabilities) -> bool {
+    caps.backend == BackendKind::Vulkan
+}
+
+/// Renders three strips culled by `visible` and returns the pixels plus `used_gpu_path`:
+/// `true` when the compute-cull + `draw_indexed_indirect` path ran, `false` for the CPU
+/// draw-list fallback.
+fn render_culled_strips(gpu: &mut GpuDevice, visible: [u32; 3]) -> (Vec<u8>, bool) {
     let w = 96u32;
     let h = 32u32;
     let mut verts = Vec::new();
@@ -227,7 +401,8 @@ fn render_culled_strips(gpu: &mut GpuDevice, visible: [u32; 3]) -> Vec<u8> {
         })
         .unwrap();
 
-    if gpu.capabilities().has_compute && gpu.capabilities().has_indirect_draw {
+    let used_gpu_path = gpu.capabilities().has_compute && gpu.capabilities().has_indirect_draw;
+    if used_gpu_path {
         let flags_buf = gpu
             .create_buffer_init(
                 "cull_flags",
@@ -356,7 +531,7 @@ fn render_culled_strips(gpu: &mut GpuDevice, visible: [u32; 3]) -> Vec<u8> {
         gpu.submit(enc);
     }
 
-    gpu.readback_rgba8(target).unwrap()
+    (gpu.readback_rgba8(target).unwrap(), used_gpu_path)
 }
 
 #[test]
@@ -365,21 +540,40 @@ fn render_culled_strips(gpu: &mut GpuDevice, visible: [u32; 3]) -> Vec<u8> {
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU indirect/HDR/MSAA/profiler proof"
 )]
 fn gpu_indirect_culling_matches_cpu_fallback_and_tier0_rejects_indirect() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    const SITE: &str = "gpu_indirect_culling_matches_cpu_fallback_and_tier0_rejects_indirect";
+    let Some(mut gpu) = gpu_or_skip(SITE, &NegotiationPolicy::default()) else {
+        return;
+    };
     let visible = [1u32, 0u32, 1u32]; // Middle strip culled!
-    let pixels = render_culled_strips(&mut gpu, visible);
+    let (pixels, used_gpu_path) = render_culled_strips(&mut gpu, visible);
+    capability_or_skip(
+        &format!("{SITE} gpu cull path"),
+        "compute_shaders+indirect_draw",
+        used_gpu_path,
+        compute_storage_indirect_guaranteed(gpu.capabilities()),
+        &gpu,
+    );
 
     assert_eq!(pixel_at(&pixels, 96, 16, 16), [224, 64, 64, 255]);
     assert_eq!(pixel_at(&pixels, 96, 48, 16), [0, 0, 0, 255]); // Culled!
     assert_eq!(pixel_at(&pixels, 96, 80, 16), [64, 128, 240, 255]);
 
-    if gpu.capabilities().has_indirect_draw {
-        let mut tier0 = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-            force_tier0_compat: true,
-            ..NegotiationPolicy::default()
-        })
-        .unwrap();
+    if capability_or_skip(
+        SITE,
+        "indirect_draw",
+        gpu.capabilities().has_indirect_draw,
+        compute_storage_indirect_guaranteed(gpu.capabilities()),
+        &gpu,
+    ) {
+        let Some(mut tier0) = gpu_or_skip(
+            &format!("{SITE} tier0"),
+            &NegotiationPolicy {
+                force_tier0_compat: true,
+                ..NegotiationPolicy::default()
+            },
+        ) else {
+            return;
+        };
         assert_eq!(tier0.capabilities().tier, GpuTier::Tier0WebGl2Compat);
         assert!(matches!(
             tier0.create_buffer(&BufferDesc {
@@ -392,8 +586,21 @@ fn gpu_indirect_culling_matches_cpu_fallback_and_tier0_rejects_indirect() {
                 ..
             })
         ));
-        let fallback_pixels = render_culled_strips(&mut tier0, visible);
+        let (fallback_pixels, tier0_gpu_path) = render_culled_strips(&mut tier0, visible);
+        assert!(
+            !tier0_gpu_path,
+            "[capability_refusal] {SITE}: expected the forced Tier0WebGl2Compat device to take \
+             the CPU draw-list path, got the GPU compute+indirect path on {:?}",
+            tier0.capabilities().backend
+        );
         assert_eq!(pixels, fallback_pixels);
+    } else {
+        let refused = gpu.create_buffer(&BufferDesc {
+            label: "refused_indirect".to_owned(),
+            size_bytes: 20,
+            usage: BufferUsage::INDIRECT,
+        });
+        assert_capability_refused(SITE, "indirect_draw", &gpu, &refused);
     }
 }
 
@@ -403,11 +610,19 @@ fn gpu_indirect_culling_matches_cpu_fallback_and_tier0_rejects_indirect() {
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU indirect/HDR/MSAA/profiler proof"
 )]
 fn hdr_rgba16f_preserves_super_white_radiance_and_msaa4_smooths_diagonal_edge() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    const SITE: &str = "hdr_rgba16f_preserves_super_white_radiance_and_msaa4_smooths_diagonal_edge";
+    let Some(mut gpu) = gpu_or_skip(SITE, &NegotiationPolicy::default()) else {
+        return;
+    };
 
     // 1. HDR Rgba16Float (> 1.0 radiance) -> Reinhard tonemap -> Rgba8Unorm.
-    if gpu.capabilities().has_hdr_render_targets {
+    if capability_or_skip(
+        &format!("{SITE} hdr"),
+        "hdr_render_targets",
+        gpu.capabilities().has_hdr_render_targets,
+        hdr_render_targets_guaranteed(gpu.capabilities()),
+        &gpu,
+    ) {
         let hdr_tex = gpu
             .create_texture(&TextureDesc {
                 label: "hdr_scene".to_owned(),
@@ -540,10 +755,26 @@ fn hdr_rgba16f_preserves_super_white_radiance_and_msaa4_smooths_diagonal_edge() 
             "HDR green expected ~170, got {c:?}"
         );
         assert!(c[2].abs_diff(85) <= 2, "HDR blue expected ~85, got {c:?}");
+    } else {
+        let refused = gpu.create_texture(&TextureDesc {
+            label: "refused_hdr_scene".to_owned(),
+            width: 16,
+            height: 16,
+            format: TextureFormat::Rgba16Float,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::SAMPLED,
+            ..TextureDesc::default()
+        });
+        assert_capability_refused(SITE, "hdr_render_targets", &gpu, &refused);
     }
 
     // 2. MSAA 4x resolve anti-aliasing proof on a diagonal triangle edge.
-    if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+    if capability_or_skip(
+        &format!("{SITE} msaa"),
+        "msaa_4x",
+        gpu.capabilities().max_msaa_samples_rgba8 >= 4,
+        msaa_4x_rgba8_guaranteed(gpu.capabilities()),
+        &gpu,
+    ) {
         let size = 32u32;
         let msaa_tex = gpu
             .create_texture(&TextureDesc {
@@ -658,6 +889,17 @@ fn hdr_rgba16f_preserves_super_white_radiance_and_msaa4_smooths_diagonal_edge() 
             intermediate_edge_pixels >= 8,
             "MSAA 4x resolve must produce anti-aliased intermediate edge pixels, found {intermediate_edge_pixels}"
         );
+    } else {
+        let refused = gpu.create_texture(&TextureDesc {
+            label: "refused_msaa_color".to_owned(),
+            width: 32,
+            height: 32,
+            sample_count: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT,
+            ..TextureDesc::default()
+        });
+        assert_capability_refused(SITE, "msaa_4x", &gpu, &refused);
     }
 }
 
@@ -667,11 +909,16 @@ fn hdr_rgba16f_preserves_super_white_radiance_and_msaa4_smooths_diagonal_edge() 
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU indirect/HDR/MSAA/profiler proof"
 )]
 fn dynamic_buffer_ring_and_honest_gpu_timestamp_profiler_work_across_tiers() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-        request_timestamps: true,
-        ..NegotiationPolicy::default()
-    })
-    .expect("headless GPU device");
+    const SITE: &str = "dynamic_buffer_ring_and_honest_gpu_timestamp_profiler_work_across_tiers";
+    let Some(mut gpu) = gpu_or_skip(
+        SITE,
+        &NegotiationPolicy {
+            request_timestamps: true,
+            ..NegotiationPolicy::default()
+        },
+    ) else {
+        return;
+    };
 
     let mut ring = DynamicBufferRing::new(
         &mut gpu,
@@ -847,6 +1094,18 @@ fn dynamic_buffer_ring_and_honest_gpu_timestamp_profiler_work_across_tiers() {
         assert!(timings.timestamp_period_ns > 0.0);
         assert!(timings.passes[0].gpu_ns.is_some());
     } else {
+        let backend = gpu.capabilities().backend;
+        assert_eq!(
+            backend,
+            BackendKind::Gl,
+            "[gpu_required] {SITE}: expected GPU timestamps on every backend but GL, got \
+             has_timestamps=false on {backend:?} adapter {:?}. Fix: check that the Vulkan ICD \
+             is Mesa lavapipe (VK_DRIVER_FILES/VK_ICD_FILENAMES) and that TIMESTAMP_QUERY was \
+             requested; diagnostic report:\n{}",
+            gpu.capabilities().adapter_name,
+            gpu.diagnostic_report()
+        );
+        eprintln!("skipped capability: timestamps unsupported on {backend:?}");
         assert_eq!(timings.source, TimingSource::CpuOnly);
         assert_eq!(timings.passes[0].gpu_ns, None);
     }

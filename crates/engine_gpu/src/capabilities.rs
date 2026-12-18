@@ -430,11 +430,13 @@ impl fmt::Display for DiagnosticReport {
         )?;
         writeln!(
             f,
-            "  limits: max_tex2d={} max_buf={} max_storage={} max_ubo={}",
+            "  limits: max_tex2d={} max_buf={} max_storage={} max_ubo={} msaa_rgba8={} msaa_hdr={}",
             self.capabilities.max_texture_dimension_2d,
             self.capabilities.max_buffer_size_bytes,
             self.capabilities.max_storage_buffer_binding_bytes,
             self.capabilities.max_uniform_buffer_binding_bytes,
+            self.capabilities.max_msaa_samples_rgba8,
+            self.capabilities.max_msaa_samples_hdr,
         )?;
         for (subsystem, path) in &self.active_paths {
             writeln!(f, "  path[{subsystem}]: {path}")?;

@@ -151,6 +151,84 @@ fn quad_verts_for_strip(slot_idx: u32, x0: f32, x1: f32) -> ([QuadVert; 4], [u16
     )
 }
 
+/// Whether a live `engine_gpu` check must fail closed instead of skipping.
+///
+/// A GPU is required when `PATINA_EXPECT_GPU_BACKEND` is present at all (CI's `gpu-tests`
+/// legs set it; a blank or non-UTF-8 value still counts), when `ENGINE_GPU_TESTS` is `1` or
+/// `true` in any case (the same test `build.rs` uses), or when this test binary was built
+/// with `cfg(engine_gpu_tests)`. Same contract as `tests/hardening_regressions.rs`.
+fn gpu_required() -> bool {
+    std::env::var_os("PATINA_EXPECT_GPU_BACKEND").is_some()
+        || cfg!(engine_gpu_tests)
+        || std::env::var_os("ENGINE_GPU_TESTS")
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Opens a headless `engine_gpu` device with `policy`, failing closed when a GPU is required.
+///
+/// - When [`gpu_required`] holds, any device error panics with the expected backend named.
+/// - Otherwise it prints exactly `skipped: no GPU adapter` to stderr, then one indented
+///   detail line with the device error, and returns `None`; the caller returns.
+/// - On success it prints the `[gpu_backend]` evidence line and checks the adapter against
+///   `PATINA_EXPECT_GPU_BACKEND` with [`engine_gpu::validate_expected_backend`].
+fn gpu_or_skip(site: &str, policy: &NegotiationPolicy) -> Option<GpuDevice> {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        // A set variable always names a backend; a blank one would otherwise pass anywhere.
+        assert!(
+            raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+            "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+        );
+    }
+    let expect = std::env::var_os("PATINA_EXPECT_GPU_BACKEND");
+    let required = gpu_required();
+    let wanted = expect.as_deref().map_or_else(
+        || "any backend (PATINA_EXPECT_GPU_BACKEND unset)".to_owned(),
+        |raw| format!("PATINA_EXPECT_GPU_BACKEND={:?}", raw.to_string_lossy()),
+    );
+    let gpu = match GpuDevice::new_headless_blocking(policy) {
+        Ok(gpu) => gpu,
+        Err(err) => {
+            assert!(
+                !required,
+                "[gpu_required] {site}: expected an engine_gpu headless device for {wanted} \
+                 (ENGINE_GPU_TESTS={:?}, cfg(engine_gpu_tests)={}), got error: {err}. Fix: \
+                 provide that adapter (Mesa lavapipe for vulkan, llvmpipe EGL for gl) with \
+                 WGPU_BACKEND set to the same backend, or unset both PATINA_EXPECT_GPU_BACKEND \
+                 and ENGINE_GPU_TESTS for a deliberate no-GPU run",
+                std::env::var_os("ENGINE_GPU_TESTS"),
+                cfg!(engine_gpu_tests)
+            );
+            eprintln!("skipped: no GPU adapter");
+            eprintln!("  engine_gpu: {err}");
+            return None;
+        }
+    };
+    let caps = gpu.capabilities();
+    let report = gpu.diagnostic_report();
+    println!(
+        "[gpu_backend] backend={} name={} driver={} driver_info={}",
+        caps.backend.as_str(),
+        caps.adapter_name,
+        report.driver,
+        report.driver_info
+    );
+    if let Some(raw) = expect.as_deref()
+        && let Err(err) = engine_gpu::validate_expected_backend(
+            caps.backend,
+            &caps.adapter_name,
+            Some(&raw.to_string_lossy()),
+        )
+    {
+        panic!(
+            "[gpu_required] {site}: adapter does not match {wanted}: {err}. \
+             Fix: set WGPU_BACKEND to the backend PATINA_EXPECT_GPU_BACKEND names"
+        );
+    }
+    Some(gpu)
+}
+
 fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let idx = usize::try_from((y * width + x) * 4).unwrap();
     [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
@@ -280,8 +358,12 @@ fn render_three_slots(
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU resource table proof"
 )]
 fn texture_table_lowerings_match_pixels_and_enforce_error_slot_retirement_and_hot_replace() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let Some(mut gpu) = gpu_or_skip(
+        "texture_table_lowerings_match_pixels_and_enforce_error_slot_retirement_and_hot_replace",
+        &NegotiationPolicy::default(),
+    ) else {
+        return;
+    };
 
     let red_tex = make_solid_texture(&mut gpu, "red", SLOT_RED);
     let green_tex = make_solid_texture(&mut gpu, "green", SLOT_GREEN);
@@ -379,8 +461,12 @@ fn texture_table_lowerings_match_pixels_and_enforce_error_slot_retirement_and_ho
     ignore = "set ENGINE_GPU_TESTS=1 to run live GPU device-loss recovery proof"
 )]
 fn simulated_device_loss_rebuilds_all_resources_behind_unchanged_handles() {
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-        .expect("headless GPU device");
+    let Some(mut gpu) = gpu_or_skip(
+        "simulated_device_loss_rebuilds_all_resources_behind_unchanged_handles",
+        &NegotiationPolicy::default(),
+    ) else {
+        return;
+    };
 
     let tex = make_solid_texture(&mut gpu, "recoverable_tex", SLOT_GREEN);
     let sampler = gpu

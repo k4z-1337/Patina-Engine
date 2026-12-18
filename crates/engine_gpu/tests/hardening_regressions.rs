@@ -20,9 +20,10 @@ fn gpu_required(
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-/// Opens a headless `engine_gpu` device for a live check that also runs without
-/// `cfg(engine_gpu_tests)`.
+/// Opens the headless `engine_gpu` device for every live check in this file, whether it
+/// runs without `cfg(engine_gpu_tests)` or only with it.
 ///
+/// - A set but blank `PATINA_EXPECT_GPU_BACKEND` panics.
 /// - When [`gpu_required`] holds, any device error panics with the expected backend named.
 ///   A backend mismatch reaches this point as `GpuError::NoAdapter` from
 ///   `validate_expected_backend`; the backend is checked again on success, so this helper
@@ -36,6 +37,13 @@ fn gpu_or_skip(
     site: &str,
     policy: &engine_gpu::NegotiationPolicy,
 ) -> Option<engine_gpu::GpuDevice> {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        // A set variable always names a backend; a blank one would otherwise pass anywhere.
+        assert!(
+            raw.to_str().is_some_and(|v| !v.trim().is_empty()),
+            "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+        );
+    }
     let expect = std::env::var_os("PATINA_EXPECT_GPU_BACKEND");
     let gpu_tests = std::env::var_os("ENGINE_GPU_TESTS");
     let built = cfg!(engine_gpu_tests);
@@ -114,6 +122,142 @@ fn tier1_or_skip(site: &str, gpu: &engine_gpu::GpuDevice) -> bool {
          negotiated {tier}"
     );
     false
+}
+
+/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND`, falling back to
+/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one; a set but blank
+/// `PATINA_EXPECT_GPU_BACKEND` panics.
+#[cfg(not(target_family = "wasm"))]
+fn expected_backend() -> Option<String> {
+    if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
+        let name = raw.to_str().map(str::trim).filter(|v| !v.is_empty());
+        let name = name.unwrap_or_else(|| {
+            panic!(
+                "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name vulkan or gl, or unset it"
+            )
+        });
+        return Some(name.to_ascii_lowercase());
+    }
+    std::env::var("WGPU_BACKEND")
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty())
+}
+
+/// Capability ruling R1: compute, storage buffers and indirect draws are guaranteed when the
+/// actual adapter is not GL and either no fallback profile was negotiated or the run expects
+/// vulkan (CI's lavapipe leg must never pass vacuously on a reduced profile).
+#[cfg(not(target_family = "wasm"))]
+fn compute_storage_indirect_guaranteed(caps: &engine_gpu::GpuCapabilities) -> bool {
+    caps.backend != engine_gpu::BackendKind::Gl
+        && (caps.fallback_reason.is_none() || expected_backend().as_deref() == Some("vulkan"))
+}
+
+/// Capability ruling R2: 4x MSAA on `Rgba8Unorm` is guaranteed on Vulkan (required sample
+/// counts include 4) and on GL (wgpu-hal gles always grants 4x).
+#[cfg(not(target_family = "wasm"))]
+fn msaa_4x_rgba8_guaranteed(caps: &engine_gpu::GpuCapabilities) -> bool {
+    matches!(
+        caps.backend,
+        engine_gpu::BackendKind::Vulkan | engine_gpu::BackendKind::Gl
+    )
+}
+
+/// Gates a capability block under the capability rulings.
+///
+/// - `present`: returns `true`, and the caller runs the block.
+/// - Absent but `guaranteed`: panics with the adapter, tier, fallback reason and report.
+/// - Absent and not guaranteed: prints exactly `skipped capability: <capability> unsupported
+///   on <backend:?>` to stderr and returns `false`; the caller then asserts the structured
+///   refusal where `engine_gpu` returns one.
+#[cfg(not(target_family = "wasm"))]
+fn capability_or_skip(
+    site: &str,
+    capability: &str,
+    present: bool,
+    guaranteed: bool,
+    gpu: &engine_gpu::GpuDevice,
+) -> bool {
+    if present {
+        return true;
+    }
+    let caps = gpu.capabilities();
+    let backend = caps.backend;
+    assert!(
+        !guaranteed,
+        "[gpu_required] {site}: expected capability {capability} on {backend:?} adapter {:?} \
+         (tier {}, fallback_reason {:?}, expected backend {:?}), got it unsupported. Fix: \
+         check that the Vulkan ICD is Mesa lavapipe and that the device was not negotiated \
+         down; diagnostic report:\n{}",
+        caps.adapter_name,
+        caps.tier.as_str(),
+        caps.fallback_reason,
+        expected_backend(),
+        gpu.diagnostic_report()
+    );
+    eprintln!("skipped capability: {capability} unsupported on {backend:?}");
+    false
+}
+
+/// Asserts that `result` is `Err(GpuError::UnsupportedCapability)` naming `capability`.
+#[cfg(not(target_family = "wasm"))]
+fn assert_capability_refused<T: std::fmt::Debug>(
+    site: &str,
+    capability: &str,
+    gpu: &engine_gpu::GpuDevice,
+    result: &Result<T, engine_gpu::GpuError>,
+) {
+    assert!(
+        matches!(
+            result,
+            Err(engine_gpu::GpuError::UnsupportedCapability { capability: got, .. })
+                if *got == capability
+        ),
+        "[capability_refusal] {site}: expected Err(GpuError::UnsupportedCapability {{ \
+         capability: {capability:?}, .. }}) on {:?} without {capability}, got {result:?}. Fix: \
+         the device must refuse the request with a structured error instead of creating it",
+        gpu.capabilities().backend
+    );
+}
+
+/// Asserts the structured `msaa_4x` refusal of a 4x `Rgba8Unorm` render target.
+#[cfg(not(target_family = "wasm"))]
+fn assert_msaa_4x_refused(site: &str, gpu: &mut engine_gpu::GpuDevice) {
+    let refused = gpu.create_texture(&engine_gpu::TextureDesc {
+        label: format!("{site}_msaa_4x_refused"),
+        width: 4,
+        height: 4,
+        sample_count: 4,
+        format: engine_gpu::TextureFormat::Rgba8Unorm,
+        usage: engine_gpu::TextureUsage::RENDER_ATTACHMENT,
+        ..engine_gpu::TextureDesc::default()
+    });
+    assert_capability_refused(site, "msaa_4x", gpu, &refused);
+}
+
+/// Asserts the structured `compute_shaders` refusal of a trivial compute pipeline.
+#[cfg(not(target_family = "wasm"))]
+fn assert_compute_refused(site: &str, gpu: &mut engine_gpu::GpuDevice) {
+    let shader = gpu
+        .create_shader(&engine_gpu::ShaderDesc {
+            label: format!("{site}_compute_refused"),
+            wgsl: "@compute @workgroup_size(1) fn cs_main() {}".to_owned(),
+        })
+        .unwrap_or_else(|err| {
+            panic!(
+                "[capability_refusal] {site}: expected a compute shader module to be created \
+                 so the pipeline refusal can be checked, got {err}. Fix: create_shader must \
+                 not reject compute entry points itself"
+            )
+        });
+    let refused = gpu.create_compute_pipeline(&engine_gpu::ComputePipelineDesc {
+        label: format!("{site}_compute_refused_pipe"),
+        shader,
+        entry_point: "cs_main".to_owned(),
+        bind_group_layouts: Vec::new(),
+    });
+    assert_capability_refused(site, "compute_shaders", gpu, &refused);
+    gpu.destroy_shader(shader).unwrap();
 }
 
 #[test]
@@ -573,9 +717,9 @@ mod live_gpu_hardening {
         BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
         BindingResource, BlendMode, BufferDesc, BufferRingDesc, BufferUsage, ClearColor,
         ColorAttachment, ColorTarget, ColorTargetState, ComputePipelineDesc, DepthAttachment,
-        DynamicBufferRing, GpuDevice, LoadOp, NegotiationPolicy, RenderPassDesc,
-        RenderPipelineDesc, ShaderDesc, ShaderStages, StoreOp, TextureDesc, TextureFormat,
-        TextureHandle, TextureTable, TextureTableDesc, TextureUsage,
+        DynamicBufferRing, LoadOp, NegotiationPolicy, RenderPassDesc, RenderPipelineDesc,
+        ShaderDesc, ShaderStages, StoreOp, TextureDesc, TextureFormat, TextureHandle, TextureTable,
+        TextureTableDesc, TextureUsage,
     };
 
     const MINIMAL_RENDER_WGSL: &str = r#"
@@ -601,7 +745,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn texture_table_insert_replace_and_destroy_rollback_cleanly_on_error() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "texture_table_insert_replace_and_destroy_rollback_cleanly_on_error",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let mut table = TextureTable::new(
             &mut gpu,
             &TextureTableDesc {
@@ -662,7 +811,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn create_buffer_init_and_dynamic_buffer_ring_rollback_on_write_failure() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "create_buffer_init_and_dynamic_buffer_ring_rollback_on_write_failure",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
 
         // 6-byte slice fails COPY_BUFFER_ALIGNMENT (4 bytes) and must leak zero GPU buffers.
         assert!(
@@ -684,7 +838,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn recreate_device_survives_non_multiple_of_4_retained_buffer_and_destroyed_shader() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "recreate_device_survives_non_multiple_of_4_retained_buffer_and_destroyed_shader",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
 
         let odd_buf = gpu
             .create_buffer(&BufferDesc {
@@ -780,7 +939,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "create_bind_group_rejects_zero_sized_buffers_and_unfilterable_or_unsampled_textures",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let ubo_bgl = gpu
             .create_bind_group_layout(&BindGroupLayoutDesc {
                 label: "ubo_bgl".to_owned(),
@@ -917,7 +1081,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn render_pass_rejects_non_finite_or_out_of_range_clears_and_non_attachment_depth() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "render_pass_rejects_non_finite_or_out_of_range_clears_and_non_attachment_depth",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let color_rt = gpu
             .create_texture(&TextureDesc {
                 label: "c_rt".to_owned(),
@@ -1008,7 +1177,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn buffer_transfers_and_map_read_reject_unaligned_and_self_copies_without_panicking() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "buffer_transfers_and_map_read_reject_unaligned_and_self_copies_without_panicking",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
 
         // MAP_READ combined with COPY_SRC is illegal in WebGPU and must return Err, not panic!
         assert!(
@@ -1085,7 +1259,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
 
         // MSAA with mip_levels > 1 or without RENDER_ATTACHMENT or with STORAGE must fail cleanly.
         assert!(
@@ -1112,22 +1291,42 @@ fn fs_main() -> @location(0) vec4<f32> {
             })
             .is_err()
         );
-        if gpu.capabilities().has_storage_buffers {
+        let msaa_storage = gpu.create_texture(&TextureDesc {
+            label: "msaa_storage".to_owned(),
+            width: 8,
+            height: 8,
+            mip_levels: 1,
+            sample_count: 4,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::STORAGE,
+        });
+        if super::capability_or_skip(
+            "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors storage",
+            "storage_textures",
+            gpu.capabilities().has_storage_buffers,
+            super::compute_storage_indirect_guaranteed(gpu.capabilities()),
+            &gpu,
+        ) {
             assert!(
-                gpu.create_texture(&TextureDesc {
-                    label: "msaa_storage".to_owned(),
-                    width: 8,
-                    height: 8,
-                    mip_levels: 1,
-                    sample_count: 4,
-                    format: TextureFormat::Rgba8Unorm,
-                    usage: TextureUsage::RENDER_ATTACHMENT | TextureUsage::STORAGE,
-                })
-                .is_err()
+                msaa_storage.is_err(),
+                "a 4x STORAGE texture must be rejected, got {msaa_storage:?}"
+            );
+        } else {
+            super::assert_capability_refused(
+                "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors storage",
+                "storage_textures",
+                &gpu,
+                &msaa_storage,
             );
         }
 
-        if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+        if super::capability_or_skip(
+            "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors msaa",
+            "msaa_4x",
+            gpu.capabilities().max_msaa_samples_rgba8 >= 4,
+            super::msaa_4x_rgba8_guaranteed(gpu.capabilities()),
+            &gpu,
+        ) {
             let msaa = gpu
                 .create_texture(&TextureDesc {
                     label: "msaa_valid".to_owned(),
@@ -1166,6 +1365,11 @@ fn fs_main() -> @location(0) vec4<f32> {
             );
             gpu.destroy_texture(single).unwrap();
             gpu.destroy_texture(msaa).unwrap();
+        } else {
+            super::assert_msaa_4x_refused(
+                "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors",
+                &mut gpu,
+            );
         }
 
         // Invalid sample_count = 3 on render pipeline must fail cleanly.
@@ -1193,7 +1397,13 @@ fn fs_main() -> @location(0) vec4<f32> {
         gpu.destroy_shader(shader).unwrap();
 
         // Compute pipeline exceeding max_bind_groups must return SizeOutOfBounds, not panic!
-        if gpu.capabilities().has_compute {
+        if super::capability_or_skip(
+            "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors compute",
+            "compute_shaders",
+            gpu.capabilities().has_compute,
+            super::compute_storage_indirect_guaranteed(gpu.capabilities()),
+            &gpu,
+        ) {
             let cs = gpu
                 .create_shader(&ShaderDesc {
                     label: "cs".to_owned(),
@@ -1218,6 +1428,11 @@ fn fs_main() -> @location(0) vec4<f32> {
             );
             gpu.destroy_bind_group_layout(bgl).unwrap();
             gpu.destroy_shader(cs).unwrap();
+        } else {
+            super::assert_compute_refused(
+                "multisample_textures_transfers_and_pipeline_limits_fail_with_structured_errors",
+                &mut gpu,
+            );
         }
     }
 
@@ -1227,7 +1442,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn repro_s25_bug1_write_texture_region_retains_subrect_across_device_loss_recovery() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "repro_s25_bug1_write_texture_region_retains_subrect_across_device_loss_recovery",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let tex = gpu
             .create_texture(&TextureDesc {
                 label: "region_only_recoverable_tex".to_owned(),
@@ -1279,7 +1499,12 @@ fn fs_main() -> @location(0) vec4<f32> {
     fn repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking() {
         use engine_gpu::{CompareOp, FilterMode, SamplerDesc};
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let color_tex = gpu
             .create_texture(&TextureDesc {
                 label: "bg_color".to_owned(),
@@ -1432,7 +1657,13 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
 
         // 3. Multisampled texture bound to non-multisampled BindingKind::Texture2d.
-        if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+        if super::capability_or_skip(
+            "repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking",
+            "msaa_4x",
+            gpu.capabilities().max_msaa_samples_rgba8 >= 4,
+            super::msaa_4x_rgba8_guaranteed(gpu.capabilities()),
+            &gpu,
+        ) {
             let msaa_tex = gpu
                 .create_texture(&TextureDesc {
                     label: "msaa_sampled".to_owned(),
@@ -1456,6 +1687,11 @@ fn fs_main() -> @location(0) vec4<f32> {
                 .is_err()
             );
             gpu.destroy_texture(msaa_tex).unwrap();
+        } else {
+            super::assert_msaa_4x_refused(
+                "repro_s25_bug2_create_bind_group_validates_resource_and_sampler_kinds_without_panicking",
+                &mut gpu,
+            );
         }
 
         // 4. Sampler mismatches: comparison sampler on FilteringSampler, non-comparison on ComparisonSampler,
@@ -1501,7 +1737,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let color_64 = gpu
             .create_texture(&TextureDesc {
                 label: "c64".to_owned(),
@@ -1575,7 +1816,13 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
 
         // 3. MSAA sample_count mismatch (4x color + 1x depth) or mismatched resolve_target dimensions.
-        if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+        if super::capability_or_skip(
+            "repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds",
+            "msaa_4x",
+            gpu.capabilities().max_msaa_samples_rgba8 >= 4,
+            super::msaa_4x_rgba8_guaranteed(gpu.capabilities()),
+            &gpu,
+        ) {
             let msaa_64 = gpu
                 .create_texture(&TextureDesc {
                     label: "msaa64".to_owned(),
@@ -1636,6 +1883,11 @@ fn fs_main() -> @location(0) vec4<f32> {
             );
             gpu.destroy_texture(depth_64_1x).unwrap();
             gpu.destroy_texture(msaa_64).unwrap();
+        } else {
+            super::assert_msaa_4x_refused(
+                "repro_s28_bug1_render_pass_validates_attachment_mismatches_and_viewport_scissor_bounds",
+                &mut gpu,
+            );
         }
 
         // 4. Out-of-bounds or non-finite viewport and scissor_rect inside render_pass must fail cleanly!
@@ -1713,7 +1965,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live engine_gpu hardening regressions"
     )]
     fn repro_s32_bug1_render_pass_normalizes_zero_sample_count_textures_to_1x() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "repro_s32_bug1_render_pass_normalizes_zero_sample_count_textures_to_1x",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let color_0 = gpu
             .create_texture(&TextureDesc {
                 label: "color_sample_count_0".to_owned(),
@@ -1763,12 +2020,16 @@ fn fs_main() -> @location(0) vec4<f32> {
     fn repro_s33_bug1_force_tier0_compat_disables_hdr_render_targets_and_clamps_policy_limits() {
         use engine_gpu::{GpuError, GpuTier};
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy {
-            force_tier0_compat: true,
-            max_requested_texture_dim_2d: 2048,
-            ..NegotiationPolicy::default()
-        })
-        .unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "repro_s33_bug1_force_tier0_compat_disables_hdr_render_targets_and_clamps_policy_limits",
+            &NegotiationPolicy {
+                force_tier0_compat: true,
+                max_requested_texture_dim_2d: 2048,
+                ..NegotiationPolicy::default()
+            },
+        ) else {
+            return;
+        };
         assert_eq!(gpu.capabilities().tier, GpuTier::Tier0WebGl2Compat);
         assert!(
             !gpu.capabilities().has_hdr_render_targets,
@@ -1817,7 +2078,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         ignore = "set ENGINE_GPU_TESTS=1 to run live GPU hardening tests"
     )]
     fn repro_s33_bug2_texture_table_remove_with_zero_retirement_frames_reclaims_slot_immediately() {
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+        let Some(mut gpu) = super::gpu_or_skip(
+            "repro_s33_bug2_texture_table_remove_with_zero_retirement_frames_reclaims_slot_immediately",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let mut table = TextureTable::new(
             &mut gpu,
             &TextureTableDesc {
@@ -3946,12 +4212,16 @@ fn repro_s43_bug1_pipeline_entry_stage_ubo_sampler_and_mrt_bytes_per_sample_vali
     {
         use engine_gpu::{
             BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind, BlendMode, ColorTargetState,
-            ComputePipelineDesc, GpuDevice, GpuError, NegotiationPolicy, RenderPipelineDesc,
-            ShaderDesc, ShaderStages, TextureFormat,
+            ComputePipelineDesc, GpuError, NegotiationPolicy, RenderPipelineDesc, ShaderDesc,
+            ShaderStages, TextureFormat,
         };
 
-        let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default())
-            .expect("headless GPU device required when ENGINE_GPU_TESTS=1");
+        let Some(mut gpu) = gpu_or_skip(
+            "repro_s43_bug1_pipeline_entry_stage_ubo_sampler_and_mrt_bytes_per_sample_validation",
+            &NegotiationPolicy::default(),
+        ) else {
+            return;
+        };
         let sh = gpu
             .create_shader(&ShaderDesc {
                 label: "s43_sh".to_owned(),
@@ -3980,16 +4250,31 @@ fn repro_s43_bug1_pipeline_entry_stage_ubo_sampler_and_mrt_bytes_per_sample_vali
             }),
             Err(GpuError::InvalidDescriptor { .. })
         ));
-        if gpu.capabilities().has_compute {
-            assert!(matches!(
-                gpu.create_compute_pipeline(&ComputePipelineDesc {
-                    label: "wrong_stage_cs".to_owned(),
-                    shader: sh,
-                    entry_point: "vs_main".to_owned(),
-                    bind_group_layouts: Vec::new(),
-                }),
-                Err(GpuError::InvalidDescriptor { .. })
-            ));
+        let wrong_stage = gpu.create_compute_pipeline(&ComputePipelineDesc {
+            label: "wrong_stage_cs".to_owned(),
+            shader: sh,
+            entry_point: "vs_main".to_owned(),
+            bind_group_layouts: Vec::new(),
+        });
+        if capability_or_skip(
+            "repro_s43_bug1 compute",
+            "compute_shaders",
+            gpu.capabilities().has_compute,
+            compute_storage_indirect_guaranteed(gpu.capabilities()),
+            &gpu,
+        ) {
+            assert!(
+                matches!(wrong_stage, Err(GpuError::InvalidDescriptor { .. })),
+                "a vertex entry used as a compute entry must be InvalidDescriptor, got \
+                 {wrong_stage:?}"
+            );
+        } else {
+            assert_capability_refused(
+                "repro_s43_bug1 compute",
+                "compute_shaders",
+                &gpu,
+                &wrong_stage,
+            );
         }
 
         // 2. Excessive per-stage UBOs & Samplers must return structured `Err(GpuError)` before `wgpu` panics:
@@ -5011,8 +5296,21 @@ fn repro_s47_bug1_compute_workgroup_and_binding_limits_capture_ring_open_encoder
     );
 
     // 2. `@compute @workgroup_size(1024, 1, 1)` and oversized `var<workgroup>` shared memory must
-    //    return structured `Err(GpuError)` instead of panicking inside `wgpu`!
-    if gpu.capabilities().has_compute {
+    //    return structured `Err(GpuError)` instead of panicking inside `wgpu`! This test is not
+    //    `cfg_attr`-ignored (desktop-build runs it on any adapter), so compute is only
+    //    guaranteed when a GPU run is required as well.
+    let required = gpu_required(
+        std::env::var_os("PATINA_EXPECT_GPU_BACKEND").as_deref(),
+        std::env::var_os("ENGINE_GPU_TESTS").as_deref(),
+        cfg!(engine_gpu_tests),
+    );
+    if capability_or_skip(
+        "repro_s47_bug1 compute",
+        "compute_shaders",
+        gpu.capabilities().has_compute,
+        required && compute_storage_indirect_guaranteed(gpu.capabilities()),
+        &gpu,
+    ) {
         let max_wg_x = gpu.capabilities().max_compute_invocations_per_workgroup;
         let over_wg_x = max_wg_x.saturating_add(256).max(512);
         let sh_over = gpu
@@ -5058,6 +5356,8 @@ fn repro_s47_bug1_compute_workgroup_and_binding_limits_capture_ring_open_encoder
             "var<workgroup> exceeding max_compute_workgroup_storage_size must return Err(GpuError), got {mem_res:?}"
         );
         gpu.destroy_shader(sh_mem).unwrap();
+    } else {
+        assert_compute_refused("repro_s47_bug1", &mut gpu);
     }
 
     // 3. `CaptureRing`: polling while `FrameEncoder` is still open or after dropping an unsubmitted
@@ -5297,11 +5597,16 @@ fn repro_s47_bug2_dual_tier_feature_manifest_fallback_and_pass_plan_inactive_out
 fn repro_hardening1_render_pass_pipeline_attachment_mismatch_returns_error_without_panic() {
     use engine_gpu::{
         BlendMode, ClearColor, ColorAttachment, ColorTargetState, CompareOp, CullMode,
-        DepthAttachment, DepthState, GpuDevice, GpuError, NegotiationPolicy, PrimitiveTopology,
+        DepthAttachment, DepthState, GpuError, NegotiationPolicy, PrimitiveTopology,
         RenderPassDesc, RenderPipelineDesc, ShaderDesc, TextureDesc, TextureFormat, TextureUsage,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let Some(mut gpu) = gpu_or_skip(
+        "repro_hardening1_render_pass_pipeline_attachment_mismatch_returns_error_without_panic",
+        &NegotiationPolicy::default(),
+    ) else {
+        return;
+    };
     let shader = gpu
         .create_shader(&ShaderDesc {
             label: "hardening1_mismatch_wgsl".to_owned(),
@@ -5528,7 +5833,13 @@ fn fs_two() -> MrtOut {
     gpu.try_submit(enc4).unwrap();
 
     // 4. Sample count mismatch (`1x` attachment vs `4x` MSAA pipeline when supported) + unbound draw guard.
-    if gpu.capabilities().max_msaa_samples_rgba8 >= 4 {
+    if capability_or_skip(
+        "repro_hardening1_render_pass_pipeline_attachment_mismatch_returns_error_without_panic",
+        "msaa_4x",
+        gpu.capabilities().max_msaa_samples_rgba8 >= 4,
+        msaa_4x_rgba8_guaranteed(gpu.capabilities()),
+        &gpu,
+    ) {
         let pipe_msaa4 = gpu
             .create_render_pipeline(&RenderPipelineDesc {
                 label: "hardening1_pipe_msaa4".to_owned(),
@@ -5570,6 +5881,8 @@ fn fs_two() -> MrtOut {
             "expected structured InvalidDescriptor on MSAA sample_count mismatch, got {err5:?}"
         );
         gpu.try_submit(enc5).unwrap();
+    } else {
+        assert_msaa_4x_refused("repro_hardening1", &mut gpu);
     }
 
     let mut enc6 = gpu.create_encoder("hardening1_unbound_draw");
@@ -5607,13 +5920,18 @@ fn repro_hardening3_pass_encoders_reject_multimip_attachments_and_invalid_draw_d
     use engine_gpu::{
         BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry, BindingKind,
         BindingResource, BlendMode, BufferDesc, BufferUsage, ClearColor, ColorAttachment,
-        ColorTargetState, ComputePipelineDesc, GpuDevice, GpuError, IndexFormat, NegotiationPolicy,
+        ColorTargetState, ComputePipelineDesc, GpuError, IndexFormat, NegotiationPolicy,
         PrimitiveTopology, RenderPassDesc, RenderPipelineDesc, ShaderDesc, ShaderStages,
         TextureDesc, TextureFormat, TextureUsage, VertexAttribute, VertexBufferLayout,
         VertexFormat, VertexStepMode,
     };
 
-    let mut gpu = GpuDevice::new_headless_blocking(&NegotiationPolicy::default()).unwrap();
+    let Some(mut gpu) = gpu_or_skip(
+        "repro_hardening3_pass_encoders_reject_multimip_attachments_and_invalid_draw_dispatch_state_without_panic",
+        &NegotiationPolicy::default(),
+    ) else {
+        return;
+    };
     let rt = gpu
         .create_texture(&TextureDesc {
             label: "h3_guard_rt".to_owned(),
@@ -5909,7 +6227,13 @@ fn fs_ubo() -> @location(0) vec4<f32> {
     ));
 
     // 5. Compute `dispatch` without `set_pipeline` and with missing/incompatible bind group.
-    if gpu.capabilities().has_compute {
+    if capability_or_skip(
+        "repro_hardening3 compute",
+        "compute_shaders",
+        gpu.capabilities().has_compute,
+        compute_storage_indirect_guaranteed(gpu.capabilities()),
+        &gpu,
+    ) {
         let cs = gpu
             .create_shader(&ShaderDesc {
                 label: "h3_guard_cs".to_owned(),
@@ -5948,6 +6272,14 @@ fn fs_ubo() -> @location(0) vec4<f32> {
                 cp.dispatch(1, 1, 1)
             })
             .is_err()
+        );
+    } else {
+        let refused = enc.compute_pass(&gpu, "h3_refused_cs", |cp| cp.dispatch(1, 1, 1));
+        assert_capability_refused(
+            "repro_hardening3 compute",
+            "compute_shaders",
+            &gpu,
+            &refused,
         );
     }
 
