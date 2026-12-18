@@ -12,7 +12,10 @@
 //! ```
 #![cfg(not(target_family = "wasm"))]
 
+mod common;
+
 use bytemuck::{Pod, Zeroable};
+use common::expected_backend;
 use engine_gpu::{
     AddressMode, BindGroupDesc, BindGroupEntry, BindGroupLayoutDesc, BindGroupLayoutEntry,
     BindingKind, BindingResource, BlendComponent, BlendFactor, BlendMode, BlendOperation,
@@ -230,43 +233,6 @@ fn near(got: [u8; 4], want: [u8; 4]) -> bool {
 
 fn first_px(bytes: &[u8]) -> [u8; 4] {
     [bytes[0], bytes[1], bytes[2], bytes[3]]
-}
-
-/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND` when it is set, else
-/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one.
-///
-/// It fails closed on its own: a set but blank or non-UTF-8 `PATINA_EXPECT_GPU_BACKEND`
-/// panics, and so does a value in either variable that is not one exact backend name (the
-/// aliases `vk`, `gles` and `opengl`, or a comma list such as `vulkan,gl`). wgpu accepts those,
-/// but engine_render's `resolve_expected_backend` rejects them in both variables and
-/// engine_gpu's `validate_expected_backend` rejects the aliases in `PATINA_EXPECT_GPU_BACKEND`,
-/// so neither can silently turn a required capability check off here.
-fn expected_backend() -> Option<String> {
-    let (source, raw) = if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
-        let raw = raw
-            .to_str()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| {
-                panic!(
-                    "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name \
-                     vulkan or gl, or unset it"
-                )
-            })
-            .to_owned();
-        ("PATINA_EXPECT_GPU_BACKEND", raw)
-    } else {
-        let raw = std::env::var("WGPU_BACKEND")
-            .ok()
-            .filter(|v| !v.trim().is_empty())?;
-        ("WGPU_BACKEND", raw)
-    };
-    let name = raw.trim().to_ascii_lowercase();
-    assert!(
-        !name.contains(',') && !matches!(name.as_str(), "vk" | "gles" | "opengl"),
-        "{source}={raw:?} is not one exact backend name: Patina's GPU gates reject the aliases \
-         vk, gles and opengl and multi-backend lists; name exactly vulkan or gl"
-    );
-    Some(name)
 }
 
 /// Opens the headless device for a live proof in this file. Every caller is ignored unless

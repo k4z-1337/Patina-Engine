@@ -20,6 +20,9 @@
 //! 8. Camera-relative `f64` world shift (`+100_000.0` m) renders 100% bit-identically to origin.
 #![cfg(not(target_family = "wasm"))]
 
+mod common;
+
+use common::expected_backend;
 use engine_gpu::{
     BackendKind, BufferDesc, BufferUsage, GpuCapabilities, GpuDevice, GpuError, NegotiationPolicy,
     ResourceTableMode, TextureFormat,
@@ -410,52 +413,15 @@ fn rgb_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
     [rgba[idx], rgba[idx + 1], rgba[idx + 2]]
 }
 
-/// The backend this run expects: `PATINA_EXPECT_GPU_BACKEND` when it is set, else
-/// `WGPU_BACKEND`, trimmed and lowercased. `None` when neither names one.
-///
-/// It fails closed on its own: a set but blank or non-UTF-8 `PATINA_EXPECT_GPU_BACKEND`
-/// panics, and so does a value in either variable that is not one exact backend name (the
-/// aliases `vk`, `gles` and `opengl`, or a comma list such as `vulkan,gl`). wgpu accepts those,
-/// but engine_render's `resolve_expected_backend` rejects them in both variables and
-/// engine_gpu's `validate_expected_backend` rejects the aliases in `PATINA_EXPECT_GPU_BACKEND`,
-/// so neither can silently turn a required capability check off here.
-fn expected_gpu_backend() -> Option<String> {
-    let (source, raw) = if let Some(raw) = std::env::var_os("PATINA_EXPECT_GPU_BACKEND") {
-        let raw = raw
-            .to_str()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| {
-                panic!(
-                    "PATINA_EXPECT_GPU_BACKEND is set but blank or not UTF-8 ({raw:?}); name \
-                     vulkan or gl, or unset it"
-                )
-            })
-            .to_owned();
-        ("PATINA_EXPECT_GPU_BACKEND", raw)
-    } else {
-        let raw = std::env::var("WGPU_BACKEND")
-            .ok()
-            .filter(|v| !v.trim().is_empty())?;
-        ("WGPU_BACKEND", raw)
-    };
-    let name = raw.trim().to_ascii_lowercase();
-    assert!(
-        !name.contains(',') && !matches!(name.as_str(), "vk" | "gles" | "opengl"),
-        "{source}={raw:?} is not one exact backend name: Patina's GPU gates reject the aliases \
-         vk, gles and opengl and multi-backend lists; name exactly vulkan or gl"
-    );
-    Some(name)
-}
-
 /// The headless device for a live proof here. Every caller is ignored unless
 /// `cfg(engine_gpu_tests)` is on, so a run that reaches this always requires a GPU.
 ///
-/// - A set but blank `PATINA_EXPECT_GPU_BACKEND` panics (through [`expected_gpu_backend`]).
+/// - A set but blank `PATINA_EXPECT_GPU_BACKEND` panics (through [`expected_backend`]).
 /// - No adapter panics, naming the expected backend and the device error.
 /// - On success it prints the `[gpu_backend]` evidence line and fails closed when the adapter is
 ///   not the backend `PATINA_EXPECT_GPU_BACKEND` names.
 fn require_gpu(site: &str, policy: &NegotiationPolicy) -> GpuDevice {
-    let expected = expected_gpu_backend();
+    let expected = expected_backend();
     let named = std::env::var("PATINA_EXPECT_GPU_BACKEND")
         .ok()
         .map(|v| v.trim().to_owned());
@@ -490,7 +456,7 @@ fn require_gpu(site: &str, policy: &NegotiationPolicy) -> GpuDevice {
 /// adapter that is not GL and either negotiated without a fallback or is the Vulkan run CI
 /// expects. Panics with a structured message naming `site` when a required capability is missing.
 fn require_r1_gpu_compute(caps: &GpuCapabilities, site: &str) {
-    let expected = expected_gpu_backend();
+    let expected = expected_backend();
     let required = caps.backend != BackendKind::Gl
         && (caps.fallback_reason.is_none() || expected.as_deref() == Some("vulkan"));
     if required {
@@ -514,7 +480,7 @@ fn require_r1_gpu_compute(caps: &GpuCapabilities, site: &str) {
 /// the `NativeBindingArray` table mode are required (CI pins Mesa lavapipe, which has them;
 /// the Vulkan spec alone does not guarantee them). Panics with a structured message otherwise.
 fn require_r3_binding_arrays(caps: &GpuCapabilities, site: &str) {
-    if expected_gpu_backend().as_deref() != Some("vulkan") {
+    if expected_backend().as_deref() != Some("vulkan") {
         return;
     }
     assert!(
