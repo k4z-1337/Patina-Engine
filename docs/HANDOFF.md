@@ -10793,13 +10793,14 @@ The capability blocks that had no else now follow Peter's rulings (hub #4409 on 
 - The listed plain device opens in the engine_gpu hardening, indirect/HDR/MSAA and resource-table tests, and five engine_gpu_3d hardening tests, go through the fail-closed helpers. The diagnostic `limits:` line gains `msaa_rgba8` and `msaa_hdr`.
 - Texture binding arrays, and the 3D proof's `NativeBindingArray` table mode, are required when the run expects vulkan. The Vulkan spec does not guarantee them, but CI pins lavapipe. This is commit `201817e6`, which can be reverted alone if the first hosted run shows an adapter without them.
 
+A follow-up (hub #4412) routes the remaining plain device opens too: engine_gpu hardening s35, s38, s40 and s44, and all 40 in the 3D proof. Every device open in the engine_gpu hardening, indirect/HDR/MSAA and resource-table tests and in both engine_gpu_3d test files now goes through a fail-closed helper that prints the `[gpu_backend]` line. A blank `PATINA_EXPECT_GPU_BACKEND` or a backend mismatch failed every newly routed test.
+
 On Homebase, the engine_gpu and engine_gpu_3d tests passed 344 per GPU leg. The Vulkan leg printed no capability skip. The GL leg printed 16 skip lines. Every refusal assert behind them passed. The timestamp and culled-strip skips have no single refusal to check. A temporary probe that turned binding arrays off showed the Vulkan assert failing. The probe was then deleted.
 
 Still open:
 - The hosted Mesa 25.2.8 capabilities are unmeasured. The first hosted run is the measurement for the R1, R2 and R3 asserts.
 - The MSAA and HDR refusal arms never run locally, because both local backends have 4x MSAA and HDR.
 - engine_gpu's Tier1 panic is unproven, because lavapipe always reaches Tier1.
-- Some device opens still use a plain `expect`: engine_gpu hardening s35, s38, s40 and s44, and the engine_gpu_3d `gpu_3d_proof` tests. They still fail on a backend mismatch inside engine_gpu, but print no `[gpu_backend]` line, and `gpu_3d_proof` rejects a blank `PATINA_EXPECT_GPU_BACKEND` only in the two tests that read it.
 - The dead guard in engine_gpu hardening near the old line 3432 is left as it is, by ruling.
 - The hosted gpu_layers step has no `--show-output`, so its backend and skip lines appear only when a test fails.
 
