@@ -8,9 +8,9 @@ use egui::{
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, WidgetInfo, vec2,
 };
 
-use crate::project_files::{
-    LeftRailMode, OpenTabKind, PendingFileDialog, ProjectItemKind, VisibleTreeRow,
-};
+use engine_scene::viewport::studio::{FileFocus, StudioPatch};
+
+use crate::project_files::{OpenTabKind, PendingFileDialog, ProjectItemKind, VisibleTreeRow};
 use crate::script_workspace::WorkspaceSurface;
 use crate::state::{StudioModal, StudioState};
 use crate::theme::{
@@ -53,8 +53,9 @@ pub fn draw_left_activity_rail(
                 ui.spacing_mut().item_spacing.y = 6.0;
 
                 // 1. Map button
-                let map_active = studio.files.rail_mode == LeftRailMode::MapTools
-                    && studio.scripts.surface == WorkspaceSurface::Map;
+                let focus = studio.controls().files_focus;
+                let map_active =
+                    focus == FileFocus::None && studio.scripts.surface == WorkspaceSurface::Map;
                 if rail_button(
                     ui,
                     studio.theme,
@@ -65,12 +66,24 @@ pub fn draw_left_activity_rail(
                     map_active,
                     false,
                 ) {
-                    studio.files.rail_mode = LeftRailMode::MapTools;
-                    studio.scripts.surface = WorkspaceSurface::Map;
+                    if matches!(
+                        studio.files.open_tabs.get(studio.files.active_tab),
+                        Some(OpenTabKind::MapScene { .. })
+                    ) && studio.scripts.surface == WorkspaceSurface::Map
+                    {
+                        studio.set_workspace(StudioPatch {
+                            files_focus: Some(FileFocus::None),
+                            focus: Some(false),
+                            ..Default::default()
+                        });
+                    } else {
+                        studio.last_error_banner =
+                            Some("Select the map tab to show Map tools.".into());
+                    }
                 }
 
                 // 2. Files button (with dirty indicator dot when any project file has unsaved changes!)
-                let files_active = studio.files.rail_mode == LeftRailMode::Files;
+                let files_active = focus == FileFocus::Tree;
                 if rail_button(
                     ui,
                     studio.theme,
@@ -85,8 +98,11 @@ pub fn draw_left_activity_rail(
                     files_active,
                     any_dirty,
                 ) {
-                    studio.files.rail_mode = LeftRailMode::Files;
-                    studio.files.request_tree_focus = true;
+                    crate::ui::focus_files(
+                        ui.ctx(),
+                        studio,
+                        crate::CommandAction::ToggleProjectFiles,
+                    );
                 }
 
                 // 3. Search button (`Ctrl+Shift+F` filter in Files)
@@ -97,11 +113,10 @@ pub fn draw_left_activity_rail(
                     StudioIcon::Search,
                     "Search",
                     "Filter project files (Ctrl+Shift+F)",
-                    false,
+                    focus == FileFocus::Search,
                     false,
                 ) {
-                    studio.files.rail_mode = LeftRailMode::Files;
-                    studio.files.request_filter_focus = true;
+                    crate::ui::focus_files(ui.ctx(), studio, crate::CommandAction::FindProjectFile);
                 }
 
                 // Bottom Help button (`F1`)
@@ -1849,6 +1864,71 @@ mod document_tabs {
     use super::*;
     use egui::accesskit::{Action, ActionRequest, TreeId, TreeUpdate};
     use egui::{Context, Event, Modifiers};
+
+    #[test]
+    fn activity_rail_focus_uses_view_history_and_keeps_the_tab_on_refusal() {
+        use engine_scene::viewport::ViewportOp;
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install_studio_fonts(&ctx);
+        let mut studio = StudioState::new_with_sample();
+        let state = StudioUiInteraction::default();
+        let draw = |s: &mut StudioState, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 540.))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                draw_left_activity_rail(ui, s, &state);
+                if s.controls().files_focus != FileFocus::None {
+                    draw_files_panel_contents(ui, &ctx, s, &state);
+                }
+            });
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update.unwrap()
+        };
+        let tabs = studio.files.open_tabs.clone();
+        let initial = studio.controls();
+        let tree = draw(&mut studio, vec![]);
+        let search = click(&tree, Role::Tab, "Filter project files");
+        let gesture = studio.start_gesture();
+        let revision = studio.view_revision();
+        draw(&mut studio, vec![search.clone()]);
+        assert_eq!(studio.controls(), initial);
+        assert_eq!(studio.view_revision(), revision);
+        assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        studio.undo.end_gesture(gesture);
+
+        let tree = draw(&mut studio, vec![search]);
+        assert_eq!(studio.controls().files_focus, FileFocus::Search);
+        assert_eq!(studio.view_revision(), revision.checked_add(1).unwrap());
+        let focused = || ctx.memory(|m| m.focused());
+        assert_eq!(focused(), Some(Id::unique("patina_files_filter_input")));
+        let files = click(&tree, Role::Tab, "Project Files explorer");
+        let tree = draw(&mut studio, vec![files]);
+        assert_eq!(studio.controls().files_focus, FileFocus::Tree);
+        assert_eq!(
+            focused(),
+            Some(Id::unique("patina_files_tree_keyboard_host"))
+        );
+        draw(
+            &mut studio,
+            vec![click(&tree, Role::Tab, "Map tools panel")],
+        );
+        assert_eq!(studio.controls().files_focus, FileFocus::None);
+        for target in [FileFocus::Tree, FileFocus::Search, FileFocus::None] {
+            studio
+                .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+                .unwrap();
+            draw(&mut studio, vec![]);
+            assert_eq!(studio.controls().files_focus, target);
+            assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+        }
+        assert_eq!(studio.controls(), initial);
+        assert_eq!(studio.files.open_tabs, tabs);
+        assert_eq!(studio.files.active_tab, 0);
+    }
 
     #[test]
     fn width_and_active_path_bound_a_stable_slice_of_the_existing_order() {

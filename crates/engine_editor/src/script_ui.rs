@@ -5,6 +5,10 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Id, Key, Layout, Margin, Panel, Pos2, Rect,
     RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, WidgetInfo, vec2,
 };
+use engine_scene::viewport::{
+    ViewportOp,
+    studio::{FileFocus, StudioPatch},
+};
 use engine_scene::{ProblemSeverity, SceneEntityId};
 use engine_script::ast::MemberDecl;
 use engine_script::{
@@ -423,12 +427,30 @@ fn close_help(ctx: &egui::Context, studio: &mut StudioState) {
     }
 }
 
+// Apply before moving keyboard focus or replacing the compact side rail.
+fn request_controls(studio: &mut StudioState, controls: StudioPatch) -> bool {
+    let op = ViewportOp::Studio { controls };
+    if let Err(error) = studio.apply_viewport(&[op], studio.view_revision(), false) {
+        studio.last_error_banner = Some(error.to_string());
+        return false;
+    }
+    true
+}
+
 pub(crate) fn toggle_help(ctx: &egui::Context, studio: &mut StudioState, compact_width: bool) {
     if !studio.focus_map_view && studio.scripts.help_visible(compact_width) {
         close_help(ctx, studio);
     } else {
-        if studio.focus_map_view {
-            studio.execute_command_action(CommandAction::ToggleFocusView);
+        if studio.focus_map_view
+            && !request_controls(
+                studio,
+                StudioPatch {
+                    focus: Some(false),
+                    ..Default::default()
+                },
+            )
+        {
+            return;
         }
         studio.scripts.set_help_open(true);
     }
@@ -482,10 +504,11 @@ pub fn draw_script_workspace(
 ) {
     handle_script_shortcuts(ctx, studio);
     let single_rail = compact_width || root_ui.available_width() < 1050.;
+    draw_script_strip(root_ui, studio, compact_width, single_rail);
+    // Keyboard, hosted and strip actions queue the same one-shot focus handoff.
     if single_rail && (studio.files.request_tree_focus || studio.files.request_filter_focus) {
         studio.scripts.set_help_open(false);
     }
-    draw_script_strip(root_ui, studio, compact_width, single_rail);
     let help = studio.scripts.help_visible(compact_width) && !studio.focus_map_view;
     if !(studio.focus_map_view || single_rail && help) {
         ui_state
@@ -515,13 +538,17 @@ fn toggle_find(ctx: &egui::Context, studio: &mut StudioState) {
 }
 
 fn show_side(ctx: &egui::Context, studio: &mut StudioState, tab: ScriptLeftTab, compact: bool) {
-    if studio.focus_map_view {
-        studio.execute_command_action(CommandAction::ToggleFocusView);
+    let controls = StudioPatch {
+        focus: Some(false),
+        files_focus: Some(FileFocus::None),
+        ..Default::default()
+    };
+    if !request_controls(studio, controls) {
+        return;
     }
     if compact && studio.scripts.help_open {
         close_help(ctx, studio);
     }
-    studio.files.rail_mode = LeftRailMode::MapTools;
     studio.scripts.left_tab = tab;
 }
 
@@ -640,10 +667,7 @@ fn draw_script_strip(root_ui: &mut Ui, studio: &mut StudioState, compact: bool, 
                     Role::Tab,
                     sidebar && studio.files.rail_mode == LeftRailMode::Files,
                 ) {
-                    if single_rail {
-                        studio.scripts.set_help_open(false);
-                    }
-                    studio.execute_command_action(CommandAction::ToggleProjectFiles);
+                    crate::ui::focus_files(ui.ctx(), studio, CommandAction::ToggleProjectFiles);
                 }
                 let problems = studio
                     .scripts
@@ -2261,7 +2285,64 @@ fn script_strip_navigates_real_panels_without_discarding_the_draft() {
     };
     let (wide, _) = frame(&mut studio, 1440., None);
     assert!(wide.contains(&"script_outline") && wide.contains(&"script_help"));
-    studio.scripts.set_help_open(false);
+    // On the narrow surface, a refused Files click must not dismiss Help.
+    studio.scripts.set_help_open(true);
+    let (_, controls) = frame(&mut studio, 800., None);
+    let files = controls["Project Files (Ctrl+Shift+E)"];
+    let before = studio.controls();
+    let active = studio.files.active_tab;
+    let gesture = studio.start_gesture();
+    let revision = studio.view_revision();
+    let (visible, _) = frame(&mut studio, 800., Some(files));
+    assert!(visible.contains(&"script_help") && !visible.contains(&"files"));
+    assert_eq!(studio.controls(), before);
+    assert_eq!(studio.view_revision(), revision);
+    assert_eq!(studio.files.active_tab, active);
+    assert!(!studio.files.request_filter_focus && !studio.files.request_tree_focus);
+    studio.undo.end_gesture(gesture);
+
+    let (visible, _) = frame(&mut studio, 800., Some(files));
+    assert!(visible.contains(&"files") && !visible.contains(&"script_help"));
+    assert_eq!(studio.controls().files_focus, FileFocus::Tree);
+    assert_eq!(studio.view_revision(), revision.checked_add(1).unwrap());
+    let focused = || ctx.memory(|m| m.focused());
+    let tree = Id::unique("patina_files_tree_keyboard_host");
+    assert_eq!(focused(), Some(tree));
+
+    let search = ViewportOp::Studio {
+        controls: StudioPatch {
+            files_focus: Some(FileFocus::Search),
+            ..Default::default()
+        },
+    };
+    studio
+        .apply_viewport(&[search], studio.view_revision(), false)
+        .unwrap();
+    let (_, controls) = frame(&mut studio, 800., None);
+    let filter = Id::unique("patina_files_filter_input");
+    assert_eq!(focused(), Some(filter));
+    let gesture = studio.start_gesture();
+    let (visible, _) = frame(&mut studio, 800., Some(controls["Outline"]));
+    assert!(visible.contains(&"files"));
+    assert_eq!(studio.controls().files_focus, FileFocus::Search);
+    assert_eq!(focused(), Some(filter));
+    studio.undo.end_gesture(gesture);
+    for target in [FileFocus::Tree, FileFocus::None] {
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+            .unwrap();
+        let (visible, _) = frame(&mut studio, 800., None);
+        assert_eq!(studio.controls().files_focus, target);
+        if target == FileFocus::Tree {
+            assert_eq!(focused(), Some(tree));
+        } else {
+            assert!(visible.contains(&"script_outline"));
+        }
+    }
+    assert_eq!(studio.controls(), before);
+    assert_eq!(studio.files.active_tab, active);
+    assert_eq!(studio.scripts.active_doc().unwrap().draft_rev, draft);
+
     let (_, controls) = frame(&mut studio, 800., None);
     frame(&mut studio, 800., Some(controls["Dialogue"]));
     let (_, expanded) = frame(&mut studio, 800., None);
