@@ -1,6 +1,7 @@
 //! The profiling GPU timer splits each measured World2d frame at a marker before every
 //! `RenderPhase`, and the split sums to the frame. Adapters without timestamp queries report no
-//! timing at all. Needs a GPU: set `ENGINE_GPU_TESTS=1`.
+//! timing at all; only Gl may lack them, so a Vulkan run without them fails. Needs a GPU: set
+//! `ENGINE_GPU_TESTS=1`.
 #![cfg(all(not(target_family = "wasm"), feature = "profiling"))]
 
 use engine_assets::{AssetServer, ImageAsset};
@@ -101,8 +102,18 @@ fn measured_frames_split_at_each_phase_and_sum_to_the_frame() {
         renderer.gpu_samples().count()
     );
     if !timestamps {
+        // engine_render requests timestamps on every backend but Gl (src/gpu.rs), and lavapipe
+        // offers them, so only Gl may land here: anywhere else the split was never measured.
+        let backend = renderer.gpu().backend();
+        assert_eq!(
+            backend,
+            wgpu::Backend::Gl,
+            "{backend:?} adapter offered no TIMESTAMP_QUERY, so no phase split was measured; \
+             only Gl may lack it: check the Vulkan ICD is lavapipe (VK_ICD_FILENAMES)"
+        );
         assert_eq!(renderer.gpu_frame_ns(), None);
         assert_eq!(renderer.gpu_samples().count(), 0);
+        eprintln!("no timestamp queries on {backend:?}: checked that no GPU time is reported");
         return;
     }
     let samples: Vec<_> = renderer.gpu_samples().copied().collect();
