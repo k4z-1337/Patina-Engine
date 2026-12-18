@@ -30,6 +30,14 @@ The new network soak has not started. Peter reviewed the plan on the readiness b
 
 **Game examples on main.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps), [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch) and [Firefly Crossing at Dusk](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) cover platforming, top-down combat and an isometric quest. All six games have automated checks from empty project through restart. Matthew's playthroughs remain open. Preview 2 predates the three new examples.
 
+### Linux verification on `codex-linux-gate`
+
+The expanded gate adds the hosted WASI commands, Studio GL fallback, Vulkan and GL readbacks, project recipes and native accessibility check. It needs Python 3.11+ with PyYAML, Rust 1.100.1 with Clippy, rustfmt, `wasm32-wasip1` and `wasm32-unknown-unknown`, Wasmtime 51.0.1, Mesa lavapipe and EGL, Xvfb with xauth, D-Bus, AT-SPI and Python D-Bus for `/usr/bin/python3`. The runner checks the local installations. Set `CARGO_TARGET_WASM32_WASIP1_RUNNER` to an executable path to select an installed Wasmtime binary.
+
+Keep the checkout and build directory idle during verification. Each leg stops on its first failure. Other legs finish before the gate decides whether to measure frames and check the archive. Inspect `report.json` and the numbered logs for the selected adapter, command, environment changes, test counts, missing names and failures on earlier runs of the same tree. The local comparison requires exact SHA-256 image hashes on llvmpipe LLVM 22.1.2. The hosted runner last reported LLVM 20.1.2 and allows different Mesa versions. Local verification still leaves Windows, macOS, most browser checks, benchmark packaging and the hosted release round trip to CI.
+
+When changing a hosted command, update the command table in [verify_local_gpu.py](../tools/verify_local_gpu.py) and run `python3 -B tools/test_verify_local_gpu_parity.py`. For an intentional test rename, review the affected log against [the required tests](../tools/verify_local_gpu_tests.json) and update the matching binary and test name in the same change. The gate never rewrites this list.
+
 ## Earlier 2D work (from 2026-12-11)
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.

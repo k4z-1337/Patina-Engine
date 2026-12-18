@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """Run the Linux merge checks from the repository root, with timed logs under target/local-gate.
 
-Use the project's Rust toolchain and installed Linux CI prerequisites including
-Chromium and Playwright. No workflow dispatch, tag or external publication.
+Requires the Linux CI prerequisites, PyYAML, Mesa, Chromium and Playwright.
+See docs/HANDOFF.md. No workflow dispatch, tag or external publication.
 """
 
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+
+import verify_local_gpu as gpu
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +29,7 @@ PLAYER = "scene,aseprite-native,sprite-import,input,tilemap,animator,script,text
 # Keep runner provisioning and hosted-only commands out of the local check.
 LINUX = (
     "python3 -W error .github/scripts/test_report_test_failure.py",
+    "python3 -W error -B tools/test_verify_local_gpu_parity.py",
     "python3 -W error -B -m unittest discover -s tools/net_verify -p 'test_*.py'",
     "python3 -W error -B -m unittest discover -s tools/release_bundle -p 'test_*.py'",
     "cargo fmt --all -- --check",
@@ -92,6 +96,10 @@ def elapsed(start):
     return (time.monotonic_ns() - start) // 1_000_000
 
 
+class StepFailed(RuntimeError):
+    """One mirrored command failed. Other independent legs still run."""
+
+
 class Gate:
     def __init__(self):
         self.start = time.monotonic_ns()
@@ -99,9 +107,12 @@ class Gate:
         self.output = TARGET / "local-gate" / stamp.strftime("%Y%m%dT%H%M%S.%fZ")
         self.output.mkdir(parents=True)
         self.report = {"started": stamp.isoformat(), "tree": tree(), "steps": [], "status": "running"}
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("PATINA_")}
-        for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUST_LOG", "WGPU_BACKEND"):
-            self.env.pop(key, None)
+        prior = gpu.prior_red_runs(self.output.parent, self.report["tree"])
+        self.report.update(prior_red_runs=prior, deviations=gpu.DEVIATIONS, red_legs=[])
+        for failed in prior:
+            print(f"Warning: same tree failed in {failed['run']}: {failed['steps']}", file=sys.stderr)
+        self.runner = os.environ.get("CARGO_TARGET_WASM32_WASIP1_RUNNER")
+        self.env = gpu.base_environment(os.environ)
         runtime = self.output / "runtime"
         runtime.mkdir(mode=0o700)
         self.env.update(CARGO_TARGET_DIR=str(TARGET), CARGO_INCREMENTAL="0",
@@ -122,9 +133,15 @@ class Gate:
         tmp.replace(path)
 
     def run(self, *argv, **env):
+        return self.execute(argv, env)
+
+    def execute(self, argv, env, step=None, baseline=None):
         name = shlex.join(map(str, argv))
         log = self.output / f"{len(self.report['steps']) + 1:03}.log"
         row = {"command": name, "log": log.name, "status": "running"}
+        if step:
+            row.update(leg=step.leg, step=step.name, hosted_job=step.hosted_job,
+                       hosted_step=step.hosted_step, argv=argv, env_delta=env)
         self.report["steps"].append(row)
         self.save()
         print(f"[{elapsed(self.start) / 1000:.1f}s] {log.name}  {name}", flush=True)
@@ -135,11 +152,25 @@ class Gate:
             if 10 * used > 9 * (used + space.f_bavail):
                 raise RuntimeError("Root exceeds 90% usage. Prune stale outputs before building.")
             with log.open("wb") as out:
-                subprocess.run(argv, env={**self.env, **env}, check=True,
-                               stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT)
+                result = subprocess.run(argv, env={**self.env, **env}, stdin=subprocess.DEVNULL,
+                                        stdout=out, stderr=subprocess.STDOUT)
+            row["exit_code"] = result.returncode
+            if step:
+                contents = log.read_text(encoding="utf-8", errors="replace")
+                details, errors = gpu.evidence(step.leg, step.name, contents, baseline)
+                row.update(details)
+                adapter = re.search(r"llvmpipe \(LLVM [^)]+\)", contents)
+                if adapter:
+                    self.report["host"]["adapter"] = adapter.group()
+                if result.returncode:
+                    errors.insert(0, f"exit {result.returncode}")
+                if errors:
+                    raise StepFailed(f"{step.leg}/{step.name}: " + ", ".join(errors))
+            result.check_returncode()
             row["status"] = "passed"
-        except BaseException:
+        except BaseException as error:
             row["status"] = "failed"
+            row["error"] = str(error)
             if log.exists():
                 with log.open("rb") as out:
                     out.seek(max(0, log.stat().st_size - 4096))
@@ -156,19 +187,32 @@ class Gate:
         for command in LINUX:
             self.run(*shlex.split(command), RUSTFLAGS="-D warnings")
         self.run("python3", "-B", "-m", "unittest", "discover", "-s", "tools/distribution")
-        deny = shutil.which("cargo-deny") or TARGET / "local-tools/bin/cargo-deny"
+        deny = shutil.which("cargo-deny", path=self.env["PATH"]) or TARGET / "local-tools/bin/cargo-deny"
         if not Path(deny).exists():
             self.run("cargo", "install", "--locked", "--root", TARGET / "local-tools",
                      "cargo-deny", "--version", "0.22.3")
         self.run(deny, "check", "licenses", "bans", "sources")
-        # The portable storage fixtures have their own job on hosted runners.
-        runner = self.env.get("CARGO_TARGET_WASM32_WASIP1_RUNNER") or shutil.which("wasmtime")
-        self.run("cargo", "test", "--locked", "-p", "engine_upgrade", "--lib", "--test", "owner_outputs",
-                 "--target", "wasm32-wasip1", RUSTFLAGS="-D warnings",
-                 CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
-        self.run("cargo", "test", "--locked", "-p", "engine_scene", "--features", "materials",
-                 "--target", "wasm32-wasip1", "--test", "storage_baseline", RUSTFLAGS="-D warnings",
-                 CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
+
+    def mirror(self):
+        # Run alone. The GPU cfg changes in-place cargo outputs, and Studio,
+        # timing probes, Xvfb and AT-SPI must not race a build or one another.
+        host = self.report["host"]
+        host["loadavg"] = list(os.getloadavg())
+        rows = list(gpu.steps(ROOT, self.output, host["icd"], host["runner"]))
+        baseline = gpu.load_baseline(rows)
+        red = self.report["red_legs"]
+        for step in rows:
+            if step.leg in red:
+                continue
+            argv, env = gpu.invocation(step, self.output)
+            try:
+                self.execute(argv, env, step, baseline[f"{step.leg}/{step.name}"])
+            except StepFailed as error:
+                print(error, file=sys.stderr, flush=True)
+                red.append(step.leg)
+                self.save()
+        if red:
+            raise StepFailed("Failed local CI legs: " + ", ".join(red))
 
     def frames(self, work):
         # Run measurements serially, after all builds for the scene have stopped.
@@ -226,7 +270,10 @@ class Gate:
 
     def verify(self):
         try:
+            self.report["host"] = gpu.preflight(ROOT, self.env, self.runner)
+            self.save()
             self.linux()
+            self.mirror()
             with tempfile.TemporaryDirectory(dir=self.output) as scratch:
                 self.frames(Path(scratch))
                 self.bundle(Path(scratch))

@@ -281,7 +281,7 @@ jobs:
         run: cargo test --locked -p engine_render --features profiling --test gpu_phase_timing -- --test-threads=1 --show-output
 
       - name: Stream Studio-painted area tiles and check every pixel on this backend
-        run: cargo test --locked -p engine --test area_streaming -- --test-threads=1
+        run: cargo test --locked -p engine --test area_streaming -- --test-threads=1 --show-output
 
       - name: Compare Studio tile surface selections in Edit and Play on Vulkan
         if: matrix.backend == 'vulkan'
@@ -313,20 +313,23 @@ jobs:
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
 
       - name: GPU layer and 3D renderer suites (engine_gpu, engine_gpu_3d)
-        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_gpu -p engine_gpu_3d --all-features -- --test-threads=1
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_gpu -p engine_gpu_3d --all-features -- --test-threads=1 --show-output
 
       # The 2D renderer through the benchmark harness on its scenes, Meadowbrook included. A
       # smoke only: software rendering judges no frame time (hub #2970).
       - name: Renderer benchmark smoke (tools/render_bench)
-        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p render_bench --features current,meadowbrook -- --test-threads=1
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p render_bench --features current,meadowbrook -- --test-threads=1 --show-output
 
       - name: Check modern glyph pixels against the independently rasterized silhouette
-        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_text --features modern-text --test gpu_text --test modern_atlas --test modern_shaping -- --test-threads=1
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_text --features modern-text --test gpu_text --test modern_atlas --test modern_shaping -- --test-threads=1 --show-output
+
+      - name: Install AT-SPI and Xvfb for the native accessibility check
+        if: matrix.backend == 'vulkan' && runner.environment == 'github-hosted'
+        run: sudo apt-get install -y xvfb xauth at-spi2-core python3-dbus libxkbcommon-x11-0
 
       - name: Exercise a game menu through the native AT-SPI accessibility bus
         if: matrix.backend == 'vulkan'
         run: |
-          sudo apt-get install -y xvfb xauth at-spi2-core python3-dbus libxkbcommon-x11-0
           cargo build --locked -p engine --features accessibility --example harbor_menu
           dbus-run-session -- xvfb-run -a /usr/bin/python3 tools/accessibility_verify/desktop.py target/debug/examples/harbor_menu
 
@@ -425,6 +428,8 @@ jobs:
 
       - uses: bytecodealliance/actions/wasmtime/setup@v1
         if: runner.environment == 'github-hosted'
+        with:
+          version: v51.0.1
       - name: Set up wasmtime in the runner tool cache (self-hosted runner)
         # The setup action hard-codes /home/<user>/downloader on Linux (os.userInfo, not $HOME), so
         # on the shared Homebase runner install a pinned release inside the runner directory instead.
