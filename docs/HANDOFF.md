@@ -8,7 +8,7 @@
 
 **Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
 
-**GPU tests fail closed on branch `claude-gpu-failclosed`.** CI-required GPU tests now fail instead of skipping when the adapter is missing or wrong, and the SHA-256 goldens match LLVM 22.1.2 (item 426). This merges after Stage 2.
+**GPU tests fail closed on branch `claude-gpu-failclosed`.** CI-required GPU tests now fail instead of skipping when the adapter is missing or wrong, guaranteed GPU capabilities are asserted with a refusal check elsewhere, and the SHA-256 goldens match LLVM 22.1.2 (item 426). This merges after Stage 2.
 
 **Storage baseline on main.** `docs/storage-baseline.md` records the Preview 2 starter projects, readers, writers, Play checks and the Linux and browser measurements. Item 425 lists the checks and limits. The accepted plan landed at `95c06c0d`.
 
@@ -10786,10 +10786,22 @@ The SHA-256 goldens were re-recorded for Mesa llvmpipe with LLVM 22.1.2. Only th
 
 The phase-timing test now requires timestamp queries on every backend except GL. This box's Mesa 26.2.4 has them. Hosted Mesa 25.2.8 is unverified, so that assert is in its own commit. The local mirror of the hosted GPU jobs passed all 70 steps at `a091c1bd` on Homebase (Mesa 26.2.4 lavapipe and llvmpipe). Both GPU legs printed no skip line. The CPU workspace tests passed 2,937, with 171 ignored.
 
+The capability blocks that had no else now follow Peter's rulings (hub #4409 on packet #4407). They are asserted where a capability is guaranteed. Elsewhere the test prints exactly `skipped capability: <capability> unsupported on <backend>` and asserts the structured `UnsupportedCapability` refusal engine_gpu returns.
+- Compute, storage buffers and indirect draws are required on any adapter that is not GL when no fallback was negotiated or the run expects vulkan. The ungated s47 check also needs a required GPU.
+- 4x MSAA on `Rgba8Unorm` is required on Vulkan and GL, and HDR targets on Vulkan.
+- Missing timestamp queries are accepted only on GL.
+- The listed plain device opens in the engine_gpu hardening, indirect/HDR/MSAA and resource-table tests, and five engine_gpu_3d hardening tests, go through the fail-closed helpers. The diagnostic `limits:` line gains `msaa_rgba8` and `msaa_hdr`.
+- Texture binding arrays, and the 3D proof's `NativeBindingArray` table mode, are required when the run expects vulkan. The Vulkan spec does not guarantee them, but CI pins lavapipe. This is commit `201817e6`, which can be reverted alone if the first hosted run shows an adapter without them.
+
+On Homebase, the engine_gpu and engine_gpu_3d tests passed 344 per GPU leg. The Vulkan leg printed no capability skip. The GL leg printed 16 skip lines. Every refusal assert behind them passed. The timestamp and culled-strip skips have no single refusal to check. A temporary probe that turned binding arrays off showed the Vulkan assert failing. The probe was then deleted.
+
 Still open:
-- Capability blocks with no else, which are filed for a ruling: fifteen in engine_gpu and seven in engine_gpu_3d. They cover compute, MSAA, Tier1, storage buffers, binding arrays, indirect draws and HDR targets.
+- The hosted Mesa 25.2.8 capabilities are unmeasured. The first hosted run is the measurement for the R1, R2 and R3 asserts.
+- The MSAA and HDR refusal arms never run locally, because both local backends have 4x MSAA and HDR.
 - engine_gpu's Tier1 panic is unproven, because lavapipe always reaches Tier1.
-- The hosted gpu_layers step has no `--show-output`, so its backend lines appear only when a test fails.
+- Some device opens still use a plain `expect`: engine_gpu hardening s35, s38, s40 and s44, and the engine_gpu_3d `gpu_3d_proof` tests. They still fail on a backend mismatch inside engine_gpu, but print no `[gpu_backend]` line, and `gpu_3d_proof` rejects a blank `PATINA_EXPECT_GPU_BACKEND` only in the two tests that read it.
+- The dead guard in engine_gpu hardening near the old line 3432 is left as it is, by ruling.
+- The hosted gpu_layers step has no `--show-output`, so its backend and skip lines appear only when a test fails.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
