@@ -102,6 +102,7 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
         .layout(Layout::top_down(Align::Min))
         .width(width + 32.)
         .show(|ui| {
+            state.visible_panels.push("mcp");
             ui.set_width(width);
             ui.set_height(height.min(if running { 572. } else { 424. }));
             ui.spacing_mut().item_spacing = vec2(8., 7.);

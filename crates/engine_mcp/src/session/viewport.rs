@@ -114,7 +114,7 @@ impl Session {
     pub(super) fn viewport(
         &mut self,
         args: Value,
-        files: Option<&mut dyn LentFiles>,
+        mut files: Option<&mut dyn LentFiles>,
     ) -> ToolResult {
         // A bare pump cannot substitute the session's detached history for a display.
         let unavailable = || {
@@ -169,8 +169,8 @@ impl Session {
         };
         let before = request.as_ref().map(|edit| edit.expected_revision);
         let mut hit = Value::Null;
-        let (viewport, status, center, display, game_projection, tile_size) =
-            match (&mut self.disk, files) {
+        let (viewport, status, center, mut display, game_projection, tile_size) =
+            match (&mut self.disk, &mut files) {
                 (Disk::Baseline { viewport, .. }, None) => {
                     let projection = self.doc.game_projection().map_err(super::scene_error)?;
                     viewport.follow_game_projection(projection);
@@ -222,13 +222,13 @@ impl Session {
                                 .map(|id| id.0.to_string())
                         );
                     }
-                    // Read the host's own snapshots before lending the view.
-                    let (stats, studio) = (host.studio_stats(), host.studio_interface());
+                    let stats = host.studio_stats();
                     let view = host.viewport(request).map_err(refusal)?;
                     let display = json!({
                         "center_world":view.display_center.to_array(),
                         "shake":view.shake.to_array(), "zoom":view.zoom, "scale":view.scale,
-                        "playing":view.playing, "stats":stats, "studio":studio,
+                        "playing":view.playing,
+                        "stats":stats,
                     });
                     (
                         view.history,
@@ -251,6 +251,12 @@ impl Session {
                 })
             })
             .collect();
+        // The view borrow ends at the audit. Read live controls after a commit
+        // while keeping the measurements and layout from the last present.
+        // A preview only changes the proposed status.
+        if let Some(host) = files {
+            display["studio"] = host.studio_interface().unwrap_or(Value::Null);
+        }
         let scene = self.scene_path();
         let view_revision = status.revision.to_string();
         if before.is_some_and(|r| r != status.revision) {

@@ -37,6 +37,57 @@ fn actions(client: &mut Client, studio: &mut StudioState) -> Vec<Value> {
         .collect()
 }
 
+fn assert_live_controls(reply: &Value, last_present: &Value) {
+    let controls = &reply["studio_controls"];
+    let live = &reply["display"]["studio"];
+    let drawn = &last_present["display"]["studio"];
+    assert_eq!(live["workspace"]["theme"], controls["theme"]);
+    assert_eq!(live["selection"]["tool"], controls["tool"]);
+    assert_eq!(
+        live["viewport"]["diagnostics_mode"],
+        reply["diagnostics_mode"]
+    );
+    assert_eq!(live["frame_id"], drawn["frame_id"]);
+    assert_eq!(live["workspace"]["panels"], drawn["workspace"]["panels"]);
+    assert_eq!(reply["display"]["stats"], last_present["display"]["stats"]);
+}
+
+#[test]
+fn start_screen_reports_the_mcp_menu_on_the_frame_that_draws_it() {
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        studio.execute_command_action(crate::state::CommandAction::OpenStartScreen);
+        super::publish(studio, FIRST);
+        let mut view = viewer.read(studio);
+        let menu_drawn = |reply: &Value| {
+            reply["display"]["studio"]["workspace"]["panels"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("mcp"))
+        };
+        assert!(!menu_drawn(&view));
+        for (id, op, open) in [
+            (FIRST + 1, controls(json!({"mcp":true})), true),
+            (FIRST + 2, json!({"op":"viewport.undo"}), false),
+        ] {
+            let reply = writer.viewport(studio, request(&view, op, false), true);
+            assert_eq!(reply["studio_controls"]["mcp"], open);
+            assert_live_controls(&reply, &view);
+            assert_eq!(menu_drawn(&reply), !open);
+
+            super::publish(studio, id);
+            view = viewer.read(studio);
+            let live = &view["display"]["studio"];
+            assert_eq!(live["frame_id"], id.to_string());
+            assert_eq!(live["workspace"]["surface"], "start");
+            assert_eq!(menu_drawn(&view), open);
+            assert_eq!(live["mcp"]["shared_map"], MAIN);
+        }
+        viewer.close(studio);
+        writer.close(studio);
+    });
+}
+
 #[test]
 fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
     hosted(false, |studio, sessions| {
@@ -121,6 +172,7 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
         assert_eq!(committed["studio_controls"], proposed);
         assert_eq!(committed["diagnostics_mode"], "summary");
         assert_eq!(committed["view_revision"], "1");
+        assert_live_controls(&committed, &before);
         assert_eq!(studio.theme, StudioTheme::PatinaLight);
         assert_eq!(studio.active_tool, StudioTool::Move);
         assert!(!studio.camera().show_grid);
@@ -151,6 +203,7 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
         assert_eq!(undone["can_redo"], true);
         assert_eq!(undone["diagnostics_mode"], before["diagnostics_mode"]);
         assert_eq!(undone["studio_controls"], before["studio_controls"]);
+        assert_live_controls(&undone, &now);
         assert!(studio.sharing_status().is_some());
         let restored = published(studio, &mut viewer, FIRST + 2, MAIN);
         assert_eq!(restored["studio_controls"], before["studio_controls"]);

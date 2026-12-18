@@ -253,9 +253,6 @@ pub(super) fn draw(
     if s.command_palette_open {
         state.visible_panels.push("command_palette");
     }
-    if s.workspace.mcp {
-        state.visible_panels.push("mcp");
-    }
     status
 }
 
