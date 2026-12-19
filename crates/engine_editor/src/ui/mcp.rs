@@ -474,7 +474,10 @@ fn connection(ui: &mut Ui, studio: &StudioState, state: &mut StudioUiInteraction
         .response
         .on_hover_text(preview);
     let feedback = menu_id().with((&bridge.root, &bridge.program, &bridge.sessions, "copied"));
-    ui.horizontal_wrapped(|ui| {
+    // Each button has its own identity scope. A wrapped horizontal layout
+    // cannot know the scope's intrinsic width until the button is drawn.
+    const BUTTON_WIDTH: f32 = 146.;
+    let copy_buttons = |ui: &mut Ui| {
         let now = ui.input(|i| i.time);
         let copied = ui.ctx().data(|d| d.get_temp::<(bool, f64)>(feedback));
         for (json, name, value) in [
@@ -486,7 +489,8 @@ fn connection(ui: &mut Ui, studio: &StudioState, state: &mut StudioUiInteraction
             let response = ui
                 .push_id((feedback, json), |ui| {
                     ui.add(
-                        Button::new(if recent { "Copied" } else { name }).min_size(vec2(146., 28.)),
+                        Button::new(if recent { "Copied" } else { name })
+                            .min_size(vec2(BUTTON_WIDTH, 28.)),
                     )
                 })
                 .inner;
@@ -503,7 +507,13 @@ fn connection(ui: &mut Ui, studio: &StudioState, state: &mut StudioUiInteraction
                 state.pending_connection_copy = Some((feedback, json));
             }
         }
-    });
+    };
+    if ui.available_width() < 2. * BUTTON_WIDTH + ui.spacing().item_spacing.x {
+        ui.vertical(copy_buttons);
+    } else {
+        // Allocate one row, rather than centering inside the remaining menu.
+        ui.horizontal(copy_buttons);
+    }
     if bridge.sessions.is_some() {
         note(
             ui,
@@ -582,6 +592,10 @@ mod tests {
     }
 
     fn menu_window() -> Window {
+        sized_menu_window(vec2(1024., 640.))
+    }
+
+    fn sized_menu_window(size: egui::Vec2) -> Window {
         Window::new(
             |ui, ctx, studio, state| {
                 if ctx.cumulative_pass_nr() == 0 {
@@ -590,8 +604,35 @@ mod tests {
                 }
                 ui.horizontal(|ui| draw(ui, studio, state));
             },
-            vec2(1024., 640.),
+            size,
         )
+    }
+
+    #[test]
+    fn zoomed_sharing_popup_stays_inside_the_desktop() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        for size in [vec2(267., 180.), vec2(400., 270.)] {
+            let mut window = sized_menu_window(size);
+            window.wait(&mut studio, 3);
+            window.click(&mut studio, "MCP off");
+            window.wait(&mut studio, 3);
+            for name in ["Local MCP", "Share scene", "Copy server JSON"] {
+                let rect =
+                    window.rect_where(name, |label, value, _| label == name || value == Some(name));
+                assert!(
+                    rect.left() >= 0. && rect.right() <= size.x,
+                    "{size:?} {name} {rect:?}"
+                );
+            }
+            window.key(&mut studio, egui::Key::Escape, egui::Modifiers::NONE);
+            window.wait(&mut studio, 2);
+            assert!(!studio.workspace.mcp);
+            assert!(studio.sharing_activity().is_none());
+        }
     }
 
     #[test]
