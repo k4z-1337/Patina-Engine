@@ -43,11 +43,11 @@ shaders, ports, cuts or M7 changes. The optional native raw device and
 queue exception covers benchmark waits and timestamps only.
 
 Use the [client contract](../tools/render_bench/three_d/README.md).
-The local Linux and Windows bundles include B only. Windows execution
-and integrated GPU and RTX 5080 measurements await device access.
-The integrated owner supplies and reviews A after the current landings.
-Rebuild A and B together on a common reviewed tree, alternate them
-and compare images before any speed decision. Keep the integrated
+Client A (`render-bench-3d-a`, `bench_a.js`) is on branch `claude-3d2-a`.
+[A's paired software rows](lean-3d-a.md) come from A and B built together
+at `6581dd22` and alternated (item 432). Windows execution and integrated
+GPU and RTX 5080 measurements await device access. Compare images before
+any speed decision. Keep the integrated
 renderer and preserve the standalone SDK and tests pending review.
 
 ## Earlier 2D work (from 2026-12-11)
@@ -10928,6 +10928,16 @@ Open, with the C4 CI slice:
   - Exact pins hold on Linux x86_64 only.
   - Windowed and browser play are not covered.
   - The check has not been run against a real v4 bump, because none exists yet. The tool and the Rust test only unit-test the schema_version allowance.
+
+432. **3D-2 client A and its paired software rows (#4757), on branch `claude-3d2-a`.**
+- **What A is.** `tools/render_bench` gains the `gate-integrated` feature: native `render-bench-3d-a` and browser `bench_a.js` with `measure(requestText)`. A drives `engine_render` with `mesh3d` through an ECS world and the RenderPlugin extract systems, with no renderer changes. It shares B's `common.rs` request and `input.rs` fixture, and every input SHA-256 agrees.
+- **Results.** [lean-3d-a.md](lean-3d-a.md). 184 of 192 entries captured on Homebase software APIs.
+  - Flat and grid are byte-identical to B on Vulkan, GL, WebGPU and WebGL2.
+  - A passes both guards B fails: box 65 is red, and the 48-light tie matches M5.
+  - Speed is inconclusive and software-only.
+- **Defect A1, open, renderer owner.** `mesh3d/sky3d.wgsl` lines 120 and 122 mix `>>` and `&` without parentheses. Chromium's Tint rejects the shader, so the M6 sky dome fails on browser WebGPU, and A's WebGPU fog and clear rows are unavailable. Native and WebGL2 are unaffected. Not fixed in this lane.
+- **Also unavailable.** WebGL2 simulated recovery, for both clients. One A WebGPU grid run had a transparent canvas, as B's did.
+- **Not proven.** No A GPU timestamps without the `profiling` feature. No encode/submit split. No physical-GPU, DX12 or Windows rows. The visual review of record is pending.
 
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
