@@ -187,6 +187,15 @@ pub fn propagate_transforms_and_visibility(world: &mut World, _resources: &mut R
     }
 }
 
+/// Opt-in authored-world preflight and cache propagation.
+#[cfg(feature = "mesh3d")]
+pub mod hierarchy3d;
+#[cfg(feature = "mesh3d")]
+pub use hierarchy3d::{
+    HierarchyError3d, HierarchyPlan3d, HierarchyState3d, preflight_hierarchy_3d,
+    propagate_hierarchy_3d,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

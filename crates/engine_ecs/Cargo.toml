@@ -9,6 +9,9 @@ description = "ECS world extensions, parent-child hierarchy propagation, and Net
 [lints]
 workspace = true
 
+[features]
+mesh3d = ["engine_core/mesh3d"]
+
 [dependencies]
 engine_core.workspace = true
 hecs.workspace = true

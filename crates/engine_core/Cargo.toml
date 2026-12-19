@@ -10,6 +10,8 @@ description = "Core app loop, plugins, resources, events, time, scene stack, tra
 workspace = true
 
 [features]
+# Opt-in render keys and asset receipts. Keep ordinary sprite games independent.
+mesh3d = []
 animator = []
 profiling = []
 accessibility = []
