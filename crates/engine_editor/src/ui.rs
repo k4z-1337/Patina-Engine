@@ -3480,14 +3480,18 @@ fn draw_viewport_overlays(
         );
     }
 
-    if studio.pie.is_none() && (map_has_focus || pointer_inside) {
+    // At high UI zoom the canvas can be smaller than the cell label's margins.
+    // Skip just the label when there is no valid origin. An exact fit is valid.
+    let label_origins =
+        Rect::from_min_max(rect.min + vec2(12.0, 44.0), rect.max - vec2(220.0, 36.0));
+    if studio.pie.is_none() && (map_has_focus || pointer_inside) && !label_origins.is_negative() {
         let tc = studio.cursor_tile;
         let cell_world = Vec2::new((tc.x as f32 + 1.0) * ts, tc.y as f32 * ts);
         let cell_px = studio.camera().world_to_screen(cell_world, vp_px_vec, ts);
-        let anchor = Pos2::new(
-            (rect.min.x + cell_px.x / ppp + 8.0).clamp(rect.min.x + 12.0, rect.max.x - 220.0),
-            (rect.min.y + cell_px.y / ppp - 12.0).clamp(rect.min.y + 44.0, rect.max.y - 36.0),
-        );
+        let anchor = label_origins.clamp(Pos2::new(
+            rect.min.x + cell_px.x / ppp + 8.0,
+            rect.min.y + cell_px.y / ppp - 12.0,
+        ));
         let caption = if map_has_focus {
             let action = match studio.active_tool {
                 StudioTool::Brush | StudioTool::Fill => "Enter paints",

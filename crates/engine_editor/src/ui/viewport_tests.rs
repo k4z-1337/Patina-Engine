@@ -263,6 +263,86 @@ fn compact_toolbar_surfaces_refusal_then_applies_explicit_target() {
 }
 
 #[test]
+fn tiny_canvas_hover_tracks_the_cell_in_a_narrow_view() {
+    let mut studio = StudioState::new_with_sample();
+    let mut window = Window::new(
+        |ui, ctx, studio, state| {
+            draw_central_workspace(ui, ctx, studio, state, egui::TextureId::default(), true);
+        },
+        vec2(220., 260.),
+    );
+    window.wait(&mut studio, 2);
+    let canvas = window.rect_where("canvas", |l, _, _| l.starts_with("Map viewport ("));
+    assert!(canvas.width() < 232. && canvas.height() > 80., "{canvas:?}");
+    let start = studio.cursor_tile;
+    let pos = canvas.center() + vec2(-80., 0.);
+    assert!(canvas.contains(pos));
+    window.frame(&mut studio, vec![Event::PointerMoved(pos)]);
+    assert_ne!(studio.cursor_tile, start);
+    assert!(!window.focused("patina_map_viewport_canvas"));
+    assert!(!studio.has_any_unsaved_changes());
+}
+
+#[test]
+fn tiny_canvas_keyboard_focus_still_moves_the_cursor_in_a_short_view() {
+    let mut studio = StudioState::new_with_sample();
+    let mut window = Window::new(
+        |ui, ctx, studio, state| {
+            handle_global_shortcuts(ctx, studio, state, false);
+            if state.viewport_rect.is_none() {
+                state.request_map_keyboard_focus = true;
+            }
+            draw_central_workspace(ui, ctx, studio, state, egui::TextureId::default(), true);
+        },
+        vec2(640., 72.),
+    );
+    window.wait(&mut studio, 2);
+    let canvas = window.rect_where("canvas", |l, _, _| l.starts_with("Map viewport ("));
+    assert!(canvas.width() > 232. && canvas.height() < 80., "{canvas:?}");
+    assert!(window.focused("patina_map_viewport_canvas"));
+    let start = studio.cursor_tile;
+    window.key(&mut studio, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(studio.cursor_tile, start + IVec2::X);
+    assert!(!studio.has_any_unsaved_changes());
+}
+
+#[test]
+fn tiny_canvas_keeps_the_focus_badge_and_shows_the_cell_label_at_an_exact_fit() {
+    let studio = StudioState::new_with_sample();
+    let state = StudioUiInteraction::new();
+    let ctx = egui::Context::default();
+    crate::theme::install_studio_fonts(&ctx);
+    for (size, show_label) in [
+        (vec2(231.75, 80.), false),
+        (vec2(232., 79.75), false),
+        (vec2(232., 80.), true),
+        (vec2(640., 360.), true),
+    ] {
+        let rect = Rect::from_min_size(Pos2::new(16., 32.), size);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            draw_viewport_overlays(
+                ui,
+                rect,
+                Vec2::new(size.x, size.y),
+                1.,
+                &studio,
+                &state,
+                true,
+                false,
+            );
+        });
+        output.textures_delta.clear();
+        let shows = |prefix: &str| {
+            output.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().starts_with(prefix)),
+            )
+        };
+        assert!(shows("Map has keyboard focus"), "{size:?}");
+        assert_eq!(shows("Cell "), show_label, "{size:?}");
+    }
+}
+
+#[test]
 fn isometric_drag_and_zoom_keep_picking_in_logical_pixels() {
     let mut studio = StudioState::new_with_sample();
     studio.pending_fit_to_map = false;
