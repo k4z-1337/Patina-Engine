@@ -4,6 +4,41 @@
 //! coordinate never feeds back on a projection switch.
 //! Neither the viewport nor its history is part of a saved scene.
 
+// Derived structs and internally tagged enums also accept positional arrays.
+// Keep the field declaration and Serde validation shared, but enter through a
+// map visitor so even a history command must name its operation.
+macro_rules! named_object {
+    ($(#[$attr:meta])* pub $kind:ident $name:ident $body:tt) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+        $(#[$attr])*
+        pub $kind $name $body
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                type Target = $name;
+                #[derive(serde::Deserialize)]
+                #[serde(remote = "Target")]
+                $(#[$attr])*
+                $kind Fields $body
+
+                struct Object;
+                impl<'de> serde::de::Visitor<'de> for Object {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str(concat!("a named ", stringify!($name), " object"))
+                    }
+
+                    fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                        Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    }
+                }
+                d.deserialize_map(Object)
+            }
+        }
+    };
+}
+
 pub mod studio;
 use studio::{StudioControls, StudioPatch};
 
@@ -46,21 +81,22 @@ impl TryFrom<String> for DiagnosticsMode {
     }
 }
 
-/// Explicit targets make retries unambiguous. Empty struct variants
-/// reject stray fields on history commands too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
-pub enum ViewportOp {
-    #[serde(rename = "viewport.set_projection")]
-    SetProjection { projection: GridProjection },
-    #[serde(rename = "viewport.set_diagnostics")]
-    SetDiagnostics { mode: DiagnosticsMode },
-    #[serde(rename = "viewport.studio")]
-    Studio { controls: StudioPatch },
-    #[serde(rename = "viewport.undo")]
-    Undo {},
-    #[serde(rename = "viewport.redo")]
-    Redo {},
+named_object! {
+    /// Explicit targets make retries unambiguous. Empty struct variants
+    /// reject stray fields on history commands too.
+    #[serde(tag = "op", deny_unknown_fields)]
+    pub enum ViewportOp {
+        #[serde(rename = "viewport.set_projection")]
+        SetProjection { projection: GridProjection },
+        #[serde(rename = "viewport.set_diagnostics")]
+        SetDiagnostics { mode: DiagnosticsMode },
+        #[serde(rename = "viewport.studio")]
+        Studio { controls: StudioPatch },
+        #[serde(rename = "viewport.undo")]
+        Undo {},
+        #[serde(rename = "viewport.redo")]
+        Redo {},
+    }
 }
 
 impl ViewportOp {

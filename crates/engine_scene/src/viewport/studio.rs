@@ -50,19 +50,23 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Optio
 // Omitting a field preserves it. An explicit null is always an error.
 macro_rules! controls {
     ($($name:ident: $ty:ty => $schema:expr),+ $(,)?) => {
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct StudioControls {
-            $(pub $name: $ty,)+
+        named_object! {
+            #[derive(Default)]
+            #[serde(deny_unknown_fields)]
+            pub struct StudioControls {
+                $(pub $name: $ty,)+
+            }
         }
 
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
-        pub struct StudioPatch {
-            $(
-                #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-                pub $name: Option<$ty>,
-            )+
+        named_object! {
+            #[derive(Default)]
+            #[serde(deny_unknown_fields)]
+            pub struct StudioPatch {
+                $(
+                    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+                    pub $name: Option<$ty>,
+                )+
+            }
         }
 
         impl StudioPatch {
@@ -157,6 +161,11 @@ mod tests {
         let schema = ComponentRegistry::studio_controls_schema();
         let state = StudioControls::default();
         let values = serde_json::to_value(state).unwrap();
+        assert_eq!(
+            serde_json::from_value::<StudioControls>(values.clone()).unwrap(),
+            state
+        );
+        assert!(serde_json::from_value::<StudioControls>(json!({"theme":"light"})).is_err());
         let fields = schema["properties"].as_object().unwrap();
         assert_eq!(fields.len(), values.as_object().unwrap().len());
         for (field, spec) in fields {
@@ -177,6 +186,9 @@ mod tests {
             }
         }
         for wire in [
+            json!(null),
+            json!([]),
+            json!(["light"]),
             json!({"tool":{"brush":null}}),
             json!({"share":true}),
             json!({"theme":"ochre"}),

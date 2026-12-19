@@ -7,6 +7,7 @@ use engine_scene::{
         GridProjection::{Isometric2to1, Orthogonal},
         ViewError, ViewRequest, ViewStatus, Viewport,
         ViewportOp::{self, Redo, SetDiagnostics, SetProjection, Undo},
+        studio::StudioPatch,
     },
 };
 use glam::{IVec2, Vec2};
@@ -326,6 +327,15 @@ fn commands_have_a_closed_explicit_spelling() {
             r#"{"op":"viewport.set_diagnostics","mode":"summary"}"#,
         ),
         (PANEL, r#"{"op":"viewport.set_diagnostics","mode":"panel"}"#),
+        (
+            ViewportOp::Studio {
+                controls: StudioPatch {
+                    grid: Some(false),
+                    ..Default::default()
+                },
+            },
+            r#"{"op":"viewport.studio","controls":{"grid":false}}"#,
+        ),
         (Undo {}, r#"{"op":"viewport.undo"}"#),
         (Redo {}, r#"{"op":"viewport.redo"}"#),
     ] {
@@ -334,7 +344,16 @@ fn commands_have_a_closed_explicit_spelling() {
         assert_eq!(serde_json::from_str::<ViewportOp>(text).unwrap(), op);
     }
     for bad in [
+        r#"["viewport.undo"]"#,
+        r#"["viewport.redo"]"#,
+        r#"["viewport.studio",{"theme":"light"}]"#,
+        r#"["viewport.set_diagnostics","panel"]"#,
         r#"{"op":"toggle"}"#,
+        r#"{"op":"viewport.studio","controls":["light"]}"#,
+        r#"{"op":"viewport.studio","controls":[]}"#,
+        r#"{"op":"viewport.studio","controls":null}"#,
+        r#"{"op":"viewport.studio","controls":{"grid":null}}"#,
+        r#"{"op":"viewport.studio","controls":{"grid":true,"grid":false}}"#,
         r#"{"op":"viewport.set_projection","projection":{"isometric_2_to_1":null}}"#,
         r#"{"op":"viewport.set_projection","projection":null}"#,
         r#"{"op":"viewport.set_projection"}"#,
@@ -348,7 +367,7 @@ fn commands_have_a_closed_explicit_spelling() {
         r#"{"op":"viewport.undo","extra":true}"#,
         r#"{"op":"viewport.set_projection","projection":"orthogonal","extra":true}"#,
     ] {
-        assert!(serde_json::from_str::<ViewportOp>(bad).is_err());
+        assert!(serde_json::from_str::<ViewportOp>(bad).is_err(), "{bad}");
     }
 }
 

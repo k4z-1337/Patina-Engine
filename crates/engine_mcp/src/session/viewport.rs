@@ -30,11 +30,25 @@ fn refusal(mut e: ViewError) -> Value {
 }
 
 fn parse(args: Value) -> Result<Option<Edit>, Value> {
-    if args.as_object().is_some_and(serde_json::Map::is_empty) {
+    let invalid = |got: String| {
+        refusal(ViewError {
+            code: "invalid_arguments",
+            path: "arguments",
+            expected: "{} or a complete viewport edit object".into(),
+            got,
+            hint: "Read viewport with {} and follow the published ops_schema.",
+        })
+    };
+    // In-process callers can bypass the JSON-RPC object check. A positional
+    // edit would also bypass the batch bound below.
+    let Some(fields) = args.as_object() else {
+        return Err(invalid("non-object arguments".into()));
+    };
+    if fields.is_empty() {
         return Ok(None);
     }
     // Reject oversized arrays before allocating a second, typed collection.
-    if let Some(ops) = args["ops"].as_array()
+    if let Some(ops) = fields.get("ops").and_then(Value::as_array)
         && (ops.is_empty() || !u32::try_from(ops.len()).is_ok_and(|n| n <= MAX_OPS))
     {
         return Err(refusal(ViewError {
@@ -50,15 +64,15 @@ fn parse(args: Value) -> Result<Option<Edit>, Value> {
             hint: "Send a bounded batch or a single undo or redo.",
         }));
     }
-    serde_json::from_value(args).map(Some).map_err(|e| {
-        refusal(ViewError {
-            code: "invalid_arguments",
-            path: "arguments",
-            expected: "{} or a complete viewport edit".into(),
-            got: e.to_string(),
-            hint: "Read viewport with {} and follow the published ops_schema.",
-        })
-    })
+    serde_json::from_value(args)
+        .map(Some)
+        .map_err(|e| invalid(e.to_string()))
+}
+
+#[test]
+fn direct_viewport_edit_requires_named_arguments() {
+    let positional = json!(["0", "1", false, [{"op":"viewport.undo"}]]);
+    assert!(matches!(parse(positional), Err(e) if e["code"] == "invalid_arguments"));
 }
 
 #[derive(Deserialize)]

@@ -336,6 +336,13 @@ fn malformed_and_stale_diagnostics_batches_preserve_the_redo_branch() {
         request(&initial, diagnostics("panel"), false),
         true,
     );
+    for dry_run in [true, false] {
+        let invalid = request(&panel, json!(["viewport.undo"]), dry_run);
+        let error = c.call("viewport", invalid, false);
+        assert_eq!(error["code"], "invalid_arguments");
+        assert_eq!(error["mutated"], false);
+        assert_eq!(c.call("viewport", json!({}), true), panel);
+    }
     let view = c.call(
         "viewport",
         request(&panel, json!({"op":"viewport.undo"}), false),
@@ -353,12 +360,24 @@ fn malformed_and_stale_diagnostics_batches_preserve_the_redo_branch() {
         assert_eq!(stale["expected"], "2");
         assert_eq!(stale["got"], "0");
         assert_eq!(stale["mutated"], false);
+        let invalid = request(&view, json!(["viewport.redo"]), dry_run);
+        assert_eq!(
+            c.call("viewport", invalid, false)["code"],
+            "invalid_arguments"
+        );
         for bad in [
             diagnostics("expanded"),
             json!({"op":"viewport.set_diagnostics"}),
             json!({"op":"viewport.set_diagnostics","mode":null}),
             json!({"op":"viewport.set_diagnostics","mode":{"panel":null}}),
             json!({"op":"viewport.set_diagnostics","mode":"panel","extra":true}),
+            json!(["viewport.set_diagnostics", "panel"]),
+            json!(["viewport.studio",{"theme":"light"}]),
+            json!({"op":"viewport.studio","controls":["light"]}),
+            json!({"op":"viewport.studio","controls":[]}),
+            json!({"op":"viewport.studio","controls":null}),
+            json!({"op":"viewport.studio","controls":{"playing":null}}),
+            json!({"op":"viewport.studio","controls":{"grid":true,"extra":false}}),
         ] {
             let ops = json!([set(), diagnostics("summary"), bad]);
             let error = c.call("viewport", view_batch(&view, ops, dry_run), false);
