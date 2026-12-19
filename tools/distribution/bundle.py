@@ -54,6 +54,7 @@ SDK_FILES = {
     "docs/frame-budgets.md", "docs/material-authoring.md", "docs/destruction.md", "docs/sprite-animator.md", "docs/game-accessibility.md",
     "docs/crash-replay.md", "docs/dynamics-spike.md", "docs/networking.md", "docs/rig2d.md", "docs/spline-terrain.md", "docs/sprite-import.md",
     "docs/renderer-head-to-head.md", "docs/netem-soak.md", "docs/project-upgrades.md",
+    "docs/lean-3d-gate.md", "docs/lean-3d-results.md", "docs/lean-3d-a.md",
     ".cargo/config.toml", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md",
     "LICENSE-MIT", "LICENSE-APACHE", "ARCHITECTURE.md", "STATUS.md", "TODO.md",
     "CONTRIBUTING.md", "AGENTS.md", "docs/HANDOFF.md", "docs/LOCALIZATION.md", "docs/save-slots.md",
