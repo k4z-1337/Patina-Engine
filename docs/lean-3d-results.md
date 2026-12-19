@@ -245,7 +245,7 @@ branch has no hosted validation claim. No workflow changed.
    limit or a different light-selection policy to obtain a faster number.
 3. **No safe crate deletion shown.** B is outside the player dependency
    path, so deleting its source would save no demonstrated player bytes.
-   The [SDK package](../tools/distribution/bundle.py) includes the standalone
+   The SDK package built by `tools/distribution/bundle.py` includes the standalone
    source. Preserve the shared device, capture ring and timing interfaces.
    The [standalone tests](../crates/engine_gpu_3d/tests/gpu_3d_proof.rs)
    cover skinned GLB animation, morph recovery, picking, depth, oblique
