@@ -311,6 +311,11 @@ pub fn create_script<H: ProjectFileHost + ?Sized>(
                     format!("File `{}` already exists on disk.", full.display()),
                 ));
             }
+            // Written, but its folder could not be confirmed durable: the script is there, so
+            // it is registered and Undo File Action can remove it.
+            Err(failure)
+                if failure.incomplete
+                    && std::fs::read(&full).is_ok_and(|on_disk| on_disk == source.as_bytes()) => {}
             Err(failure) if failure.incomplete => {
                 return Err(SceneSdkError::Io(format!(
                     "{}. `{}` may have been written; check it before creating the script \

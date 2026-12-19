@@ -1070,18 +1070,22 @@ impl From<io::Error> for CreateFailure {
     }
 }
 
-/// For a command publishing a new project manifest. The caller has already
-/// validated the destination and owns the project directory. Never replace
-/// a competing creation, even on filesystems without hard links.
+/// For a command publishing a new project file (a manifest, a new script). The
+/// caller has already validated the destination and owns the project directory.
+/// Never replace a competing creation, even on filesystems without hard links.
+/// The file gets the mode any new file would (`0666` less the umask), not a
+/// staging file's owner-only `0600`.
 #[doc(hidden)]
 pub fn publish_new_file(destination: &Path, reviewed: &[u8]) -> Result<(), CreateFailure> {
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing project directory."))?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(".patina-new-")
-        .suffix(TMP_SUFFIX)
-        .tempfile_in(parent)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".patina-new-").suffix(TMP_SUFFIX);
+    // The kernel masks this with the umask when it creates the file, as for `File::create`.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let mut staged = builder.tempfile_in(parent)?;
     staged.write_all(reviewed)?;
     staged.as_file().sync_all()?;
     publish_new(staged.into_temp_path(), destination, reviewed, Fault::None)?;
@@ -2984,5 +2988,21 @@ mod tests {
         assert_eq!(inspect(root, &reg).unwrap().plan, original);
         fs::write(root.join("project.lock"), "").unwrap();
         assert_ne!(inspect(root, &reg).unwrap().plan.plan_id, original.plan_id);
+    }
+
+    /// A published file has the mode a plain new file in the same folder gets, not the
+    /// staging file's owner-only `0600`, so a project shared with a group stays readable.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_file_gets_a_new_files_ordinary_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let published = dir.path().join("new.pscript");
+        publish_new_file(&published, b"object A\nend\n").unwrap();
+        let plain = dir.path().join("plain.txt");
+        fs::write(&plain, b"x").unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&published), mode(&plain));
+        assert_eq!(fs::read(&published).unwrap(), b"object A\nend\n");
     }
 }
