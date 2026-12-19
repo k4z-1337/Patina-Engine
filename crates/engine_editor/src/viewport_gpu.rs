@@ -11,6 +11,7 @@
 mod diamond;
 #[cfg(test)]
 mod diamond_tests;
+mod followers;
 #[cfg(test)]
 mod grid_tests;
 mod imported;
@@ -1179,69 +1180,6 @@ struct ExternalTextureGpu {
 
 pub use engine_scene::project_path::find_project_png as find_external_png_in_project;
 
-/// Discovers runtime `follower_*.png` companion sprite stems inside `root` without any
-/// game-specific species names, preferring animated sprite sheets with `.json` sidecars.
-fn discover_project_follower_stems(root: &Path) -> Vec<String> {
-    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-        if depth == 0 {
-            return;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            // A folder link may lead out of the project (or to `/`): never walk one, as the
-            // PNG lookup's own search does not. File links stay: the lookup checks each.
-            if entry.file_type().is_ok_and(|t| t.is_symlink()) && p.is_dir() {
-                continue;
-            }
-            if p.is_file() {
-                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    let lower = name.to_ascii_lowercase();
-                    if lower.starts_with("follower_") && lower.ends_with(".png") {
-                        out.push(p);
-                    }
-                }
-            } else if p.is_dir()
-                && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                    let nl = n.to_ascii_lowercase();
-                    !nl.starts_with('.')
-                        && !matches!(
-                            nl.as_str(),
-                            "target"
-                                | "art"
-                                | "art-tests"
-                                | "source"
-                                | "mannequin"
-                                | "masks"
-                                | "candidates"
-                                | "rejected"
-                                | "hd"
-                        )
-                })
-            {
-                walk(&p, depth - 1, out);
-            }
-        }
-    }
-    let mut found = Vec::new();
-    walk(root, 6, &mut found);
-    found.sort_by_key(|p| {
-        let has_json = p.with_extension("json").is_file();
-        let len = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-        (
-            std::cmp::Reverse(has_json),
-            std::cmp::Reverse(len),
-            p.clone(),
-        )
-    });
-    found
-        .into_iter()
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(str::to_owned))
-        .collect()
-}
-
 /// Decode `path` to 8-bit RGBA, or `None` (with a warning) for a PNG this GPU cannot hold:
 /// a side of 0 or over `max_side`. 16-bit channels are reduced to 8 bits, the upload format.
 fn decode_rgba_png(path: &Path, max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
@@ -1343,6 +1281,8 @@ pub struct WgpuViewportRenderer {
     external_textures: HashMap<String, Option<ExternalTextureGpu>>,
     /// Reload bookkeeping for the `{scope}::{name}` entries of `external_textures`.
     external_probes: HashMap<String, ExternalProbe>,
+    /// The project's `follower_*` sprites, kept until the disk shows a change.
+    follower_stems: followers::FollowerStems,
     /// The project or scene the external textures were loaded for.
     external_scope: String,
     /// The light glow pass ([`VIEWPORT_GLOW_WGSL`]) and this frame's lights.
@@ -1718,6 +1658,7 @@ impl WgpuViewportRenderer {
             imports: Default::default(),
             external_textures: HashMap::new(),
             external_probes: HashMap::new(),
+            follower_stems: Default::default(),
             external_scope: String::new(),
             glow,
             upscale: None,
@@ -2131,6 +2072,7 @@ impl WgpuViewportRenderer {
         markers: Option<&Markers>,
     ) -> ViewportStats {
         self.imports.begin(&mut self.external_textures);
+        self.follower_stems.begin_frame();
         self.instances.clear();
         self.draw_runs.clear();
         let destruction_art = self.prepare_destruction_art(device, queue, studio);
@@ -3213,7 +3155,8 @@ impl WgpuViewportRenderer {
                                     cands.push(df.to_owned());
                                 }
                                 if let Some(proj_root) = project_root.as_deref() {
-                                    cands.extend(discover_project_follower_stems(proj_root));
+                                    cands
+                                        .extend(self.follower_stems.get(proj_root).iter().cloned());
                                 }
                                 cands.push("follower".to_owned());
                                 (cands, format!("idle_{facing}"), Some("shadow_30x8"))
@@ -4591,22 +4534,69 @@ mod external_png_tests {
         );
     }
 
-    /// The follower search, run while drawing each FollowerSpawn, lists only the project: a
-    /// folder link is not walked, so no folder outside is read. A link to `/` made each walk
-    /// take about 10 s here.
-    #[cfg(unix)]
+    /// Studio's frames of a map with a FollowerSpawn walk the project for its followers once,
+    /// not once a frame, and the next frame after a follower is added walks it again.
     #[test]
-    fn the_follower_search_never_walks_a_folder_link() {
-        let outside = tempfile::tempdir().unwrap();
-        std::fs::write(outside.path().join("follower_ghost.png"), b"png").unwrap();
+    fn frames_of_a_follower_map_walk_the_project_once() {
+        let Some((_guard, gpu)) = test_gpu() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
+        renderer.follower_stems.ahead = std::time::Duration::from_secs(60);
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("creatures")).unwrap();
-        std::fs::write(dir.path().join("creatures/follower_fox.png"), b"png").unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("creatures/linked")).unwrap();
-        std::os::unix::fs::symlink("/", dir.path().join("everything")).unwrap();
+        std::fs::create_dir_all(dir.path().join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pets")).unwrap();
+        write_png(
+            &dir.path().join("pets/follower_fox.png"),
+            4,
+            4,
+            png::BitDepth::Eight,
+        );
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(dir.path().to_path_buf());
+        studio.scene_path = dir.path().join("scenes/a.scene.json");
+        for at in [[160.0, 120.0], [200.0, 120.0]] {
+            let id = studio.doc.allocate_entity_id();
+            let mut components = std::collections::BTreeMap::new();
+            components.insert(
+                "engine.transform".to_owned(),
+                serde_json::json!({ "xy": at }),
+            );
+            components.insert(
+                "engine.ldtk_entity".to_owned(),
+                serde_json::json!({"identifier": "FollowerSpawn", "fields": {},
+                    "pivot": [0.5, 1.0], "size": [32, 32]}),
+            );
+            studio.doc.entities.insert(
+                id,
+                engine_scene::EntityRecord {
+                    extra: Default::default(),
+                    id,
+                    prefab: None,
+                    components,
+                },
+            );
+        }
+        for _ in 0..10 {
+            renderer.render_game_frame_to_texture(device, queue, &studio, 640, 360);
+        }
         assert_eq!(
-            discover_project_follower_stems(dir.path()),
-            ["follower_fox"]
+            renderer.follower_stems.walks, 1,
+            "two followers, ten frames"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_png(
+            &dir.path().join("pets/follower_owl.png"),
+            8,
+            8,
+            png::BitDepth::Eight,
+        );
+        renderer.render_game_frame_to_texture(device, queue, &studio, 640, 360);
+        assert_eq!(renderer.follower_stems.walks, 2, "the new follower is seen");
+        assert_eq!(
+            renderer.follower_stems.get(dir.path()),
+            ["follower_owl", "follower_fox"]
         );
     }
 
