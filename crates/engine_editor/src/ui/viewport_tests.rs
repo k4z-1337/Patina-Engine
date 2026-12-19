@@ -653,3 +653,55 @@ fn a_click_beyond_the_cell_grid_edits_nothing_and_says_why() {
         }
     }
 }
+
+/// A drag released past the cells drops only a Ctrl+Brush stamp's corner, and says why. A
+/// corner marked in the Tile stamp panel survives any other drag there.
+#[test]
+fn only_a_ctrl_brush_release_past_the_cells_drops_its_stamp_corner() {
+    for (tool, held, dropped) in [
+        (StudioTool::Eraser, Modifiers::NONE, false),
+        (StudioTool::Fill, Modifiers::NONE, false),
+        (StudioTool::Brush, Modifiers::NONE, false),
+        (StudioTool::Brush, Modifiers::COMMAND, true),
+    ] {
+        let mut studio = StudioState::new_with_sample();
+        studio.pending_fit_to_map = false;
+        studio.set_camera_center(Vec2::splat(1e30)).unwrap();
+        studio.active_tool = tool;
+        studio.stamp_corner = Some(IVec2::new(2, 3));
+        let mut window = Window::new(
+            |ui, ctx, studio, state| {
+                draw_central_workspace(ui, ctx, studio, state, egui::TextureId::default(), false);
+            },
+            vec2(1280., 800.),
+        );
+        window.wait(&mut studio, 2);
+        let canvas = window.rect_where("canvas", |l, _, _| l.starts_with("Map viewport ("));
+        let (from, to) = (canvas.center(), canvas.center() + vec2(60., 0.));
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: held,
+        };
+        window.frame(
+            &mut studio,
+            vec![
+                Event::ModifiersChanged(held),
+                Event::PointerMoved(from),
+                button(from, true),
+            ],
+        );
+        window.frame(&mut studio, vec![Event::PointerMoved(to)]);
+        studio.last_error_banner = None;
+        window.frame(&mut studio, vec![button(to, false)]);
+        let what = format!("{tool:?} {held:?}");
+        assert_eq!(studio.stamp_corner.is_none(), dropped, "{what}");
+        let banner = studio.last_error_banner.clone().unwrap_or_default();
+        assert_eq!(
+            banner.contains("beyond the map's cells"),
+            dropped,
+            "{what}: {banner:?}"
+        );
+    }
+}

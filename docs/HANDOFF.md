@@ -153,7 +153,7 @@
     - `a_point_past_the_cell_range_has_no_cell` covers the exact edges, non-finite points and a zero-sized cell.
   - **Review follow-up.**
     - With the map keyboard-focused, a pointer past the cells is passed through as itself. Select, Move, Shift+place, the footprint and the status bar no longer fall back to the keyboard cursor's cell.
-    - A Ctrl+Brush stamp released past the cells now says why it was dropped.
+    - A Ctrl+Brush stamp released past the cells is dropped and says why. A corner marked in the Tile stamp panel survives any other drag there. Check: `only_a_ctrl_brush_release_past_the_cells_drops_its_stamp_corner`, which failed for Eraser before.
     - The grid-line range keeps its old saturating bounds: it draws lines and edits nothing.
     - The egui check covers the focused map too. That half failed without the pass-through.
 - **A script stops at the `after` that goes over its timer cap (scripting P1-5a).** `after N ticks emit …` checked `max_timers_per_instance` only once the whole handler had run, with an empty span. `repeat 1000` scheduling a timer each time allocated every timer, or spent the instruction budget first and was refused for that instead. Each `after` now checks the cap, timers already queued included, before it allocates anything. It is refused with PS0201 "Timer queue limit exceeded" at its own line, and the end-of-handler check stays as a backstop. The camera-cue window and the due tick now compare as fixed-width `u64`, no longer through `as` (pointer-width rule 5). Checks in `engine_script/tests/timer_cap.rs` both failed before:

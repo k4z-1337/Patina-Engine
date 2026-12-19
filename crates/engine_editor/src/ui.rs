@@ -3147,7 +3147,8 @@ fn draw_central_workspace(
                     if response.clicked_by(egui::PointerButton::Primary)
                         || response.clicked_by(egui::PointerButton::Secondary)
                         || response.drag_started_by(egui::PointerButton::Primary)
-                        || (ctx.input(|i| i.pointer.primary_released())
+                        || (studio.active_tool == StudioTool::Brush
+                            && ctx.input(|i| i.modifiers.command && i.pointer.primary_released())
                             && studio.stamp_corner.take().is_some())
                     {
                         studio.last_error_banner = Some(crate::state::BEYOND_CELLS.into());
