@@ -10933,6 +10933,24 @@ Open, with the C4 CI slice:
 - It must also show from the CI log that the named tests ran, with counts, and land as its own gated commit (hub #4665).
 - Its basis is main from `7f4ef126` on, because the registry tests arrived with fieldkinds. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests. It stays parked until fieldkinds is in main and Peter directs it (#4711, #4713).
 
+431. **3D-1 C4.0: pre-v4 2D export goldens, landed in main from review branch `claude-c4-0-goldens` (#4719).** Peter's #4681 rulings (a)–(e) apply.
+- The Preview 2 maps are exported with `scene_export` and played headless. Their goldens are in `testdata/export_goldens/pre_v4/`, and SOURCE.md records how they were made:
+  - `scene.json`;
+  - the READY, SCRIPTED and DIALOGUE lines. Firefly Crossing has no scripted entity, so its SCRIPTED and DIALOGUE files are empty.
+- The goldens were generated twice from fresh copies at `548fd138`, the checker commit rebased onto the Windows fixture fix `c77ad1ba`. Both runs were identical. The scene.json SHA-256s equal the `storage_export.rs` pins. Every golden file was byte-identical to the review branch's first pins, made at `fa8ac7a0` before the rebase. Only SOURCE.md's commit changed. .gitattributes marks `testdata/export_goldens/**` `-text`, so Windows checks out the same bytes.
+- **What checks them:**
+  - `cargo test --workspace` checks scene.json through `crates/engine_sprite/tests/pre_v4_export_goldens.rs`, so CI covers it.
+  - `tools/export_verify/pre_v4_goldens.py` checks the played lines and the MCP export. No workflow runs it, and ci.yml is unchanged.
+- **Duties for S2, the scene format bump:**
+  - Run the played-line check in its local gate.
+  - Keep v4 additive for 2D: only `scene.schema_version` may differ from a golden, as 3 against the current version.
+  - Re-pin `storage_export.rs` deliberately.
+- **Re-pinning.** A deliberate re-pin with `--write` is allowed until S2. After S2 the set is frozen.
+- **Not proven:**
+  - Exact pins hold on Linux x86_64 only.
+  - Windowed and browser play are not covered.
+  - The check has not been run against a real v4 bump, because none exists yet. The tool and the Rust test only unit-test the schema_version allowance.
+
 ### Goals, in order (Matthew's order via Peter, hub #2992, 2026-12-14: "just get it done but set clear goals")
 
 For the active sequence after these goals, see [Current owner and next work](#current-owner-and-next-work).
