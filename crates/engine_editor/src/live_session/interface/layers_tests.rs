@@ -448,6 +448,12 @@ fn hosted_agent_tile_edits_on_a_person_locked_layer_are_refused_with_layer_locke
         let before = studio.doc.clone();
         let rev = scene_revision(&mut writer, studio);
         let paint = json!([{"op":"terrain.paint","layer":"Collision","cell":[3, 0],"terrain":1}]);
+        // tile.paint and tile.fill on a terrain source run the terrain brush too.
+        let brushes = [
+            paint.clone(),
+            json!([{"op":"tile.paint","layer":"Collision","cell":[3, 0],"tile":1}]),
+            json!([{"op":"tile.fill","layer":"Collision","cell":[3, 0],"tile":1}]),
+        ];
         for (locked, name, via) in [
             (ground, "Ground", Some("terrain display")),
             (collision, "Collision", None),
@@ -458,15 +464,18 @@ fn hosted_agent_tile_edits_on_a_person_locked_layer_are_refused_with_layer_locke
                 request(&view, controls(json!({"locked_layers":[locked]})), false),
                 true,
             );
-            for dry_run in [true, false] {
+            for (dry_run, edits) in [true, false]
+                .into_iter()
+                .flat_map(|dry_run| brushes.iter().map(move |edits| (dry_run, edits)))
+            {
                 let error = call(
                     &mut writer,
                     studio,
                     "transaction_apply",
-                    transaction(&rev, dry_run, paint.clone()),
+                    transaction(&rev, dry_run, edits.clone()),
                     false,
                 );
-                assert_eq!(error["code"], "layer_locked", "{error}");
+                assert_eq!(error["code"], "layer_locked", "{edits}: {error}");
                 assert_eq!(error["path"], "edits[0].layer");
                 assert_eq!(error["got"], name);
                 assert_eq!(error["layer_index"], locked);
@@ -487,6 +496,57 @@ fn hosted_agent_tile_edits_on_a_person_locked_layer_are_refused_with_layer_locke
             transaction(&rev, false, paint),
             true,
         );
+        viewer.close(studio);
+        writer.close(studio);
+    });
+}
+
+/// Layers sharing a name share the first one's eye and lock on both doors: the read shows the
+/// first's flags on every row with the name, and a later row's own index is refused.
+#[test]
+fn hosted_layers_sharing_a_name_share_the_first_ones_eye_and_lock() {
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        let decor = index(studio, "Decor");
+        studio
+            .doc
+            .tile_layers
+            .push(engine_scene::TileLayerDoc::new("Decor", 0.0));
+        let twin = u32::try_from(studio.doc.tile_layers.len() - 1).unwrap();
+        let view = viewer.read(studio);
+        assert_eq!(
+            view["layers"][3],
+            json!({"index":twin,"name":"Decor","hidden":false,"locked":false,
+                "addressable":false,"same_as":decor}),
+        );
+        for field in ["hidden_layers", "locked_layers"] {
+            let error = writer.viewport(
+                studio,
+                request(&view, controls(json!({field: [twin]})), false),
+                false,
+            );
+            assert_eq!(error["code"], "duplicate_view_layer", "{error}");
+            assert_eq!(error["path"], format!("ops[].controls.{field}"));
+            assert_eq!(
+                studio_flags(studio),
+                (LayerSet::default(), LayerSet::default())
+            );
+        }
+        let view = viewer.read(studio);
+        let done = writer.viewport(
+            studio,
+            request(
+                &view,
+                controls(json!({"hidden_layers":[decor],"locked_layers":[decor]})),
+                false,
+            ),
+            true,
+        );
+        for row in [1, 3] {
+            assert_eq!(done["layers"][row]["hidden"], true, "{done}");
+            assert_eq!(done["layers"][row]["locked"], true, "{done}");
+        }
+        assert_eq!(studio_flags(studio), (set(&[decor]), set(&[decor])));
         viewer.close(studio);
         writer.close(studio);
     });

@@ -227,6 +227,53 @@ fn layer_eyes_change_edit_but_not_clean_game_or_play() {
     }
 }
 
+/// Layers sharing a name share the first one's eye, as the Layers panel shows one state for
+/// every row with that name and every edit resolves the name to the first.
+#[test]
+fn a_layer_eye_hides_every_layer_with_its_name() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let dir = tempfile::tempdir().unwrap();
+    write_checker(dir.path().join("checker.png"));
+    let has_red = |frame: &[u8]| frame.as_chunks::<4>().0.contains(&quadrant(0, 0));
+    let mut studio = painted_checker(dir.path(), GridProjection::Orthogonal);
+    let mut twin = studio.doc.layer("Ground").unwrap().clone();
+    twin.name = "Trees".into();
+    studio.doc.tile_layers.push(twin.clone());
+    studio.doc.tile_layers.push(twin);
+    let at = |name| engine_scene::viewport::layers::layer_index(&studio.doc, name).unwrap();
+    let (ground, trees) = (at("Ground"), at("Trees"));
+    let hide = |studio: &mut StudioState, indices: &[u32]| {
+        let set = indices
+            .iter()
+            .try_fold(engine_scene::viewport::LayerSet::default(), |set, &i| {
+                set.with(i, true)
+            });
+        studio
+            .apply_viewport(
+                &[engine_scene::viewport::ViewportOp::Studio {
+                    controls: engine_scene::viewport::studio::StudioPatch {
+                        hidden_layers: set,
+                        ..Default::default()
+                    },
+                }],
+                studio.view_revision(),
+                false,
+            )
+            .unwrap();
+    };
+    hide(&mut studio, &[ground]);
+    assert!(has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));
+    hide(&mut studio, &[ground, trees]);
+    assert!(
+        !has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)),
+        "the second Trees layer follows the first's eye"
+    );
+}
+
 #[test]
 fn collision_feedback_survives_an_opaque_imported_layer() {
     let Some((_guard, gpu)) = test_gpu() else {

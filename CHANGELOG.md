@@ -35,7 +35,9 @@ All notable changes to the engine repository are documented in this file.
   change reverts them, and agents read and set them over MCP (`viewport`
   `layers`, `viewport.studio` `hidden_layers` and `locked_layers`). A locked
   layer refuses tile, fill, tileset and terrain edits from agents
-  (`layer_locked`) as it does from Studio, but never undo or redo. API:
+  (`layer_locked`) as it does from Studio, including a paint or fill of a
+  terrain source whose display layer is locked, but never undo or redo.
+  Layers sharing a name share the first one's eye and lock. API:
   `StudioState.layer_visibility` and `layer_locked` are removed;
   `LentMap` gains `locked_layers` and `LentView` gains `layers`
   (`engine_mcp::embed::LentLayers`); `SceneSdkError` gains `LayerLocked`;

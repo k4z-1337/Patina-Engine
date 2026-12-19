@@ -210,6 +210,29 @@ fn studio_terrain_brush_refuses_a_locked_display_layer() {
         assert_eq!(studio.doc, before);
         assert_eq!(studio.undo.undo_len(), entries);
     }
+    // The wider brushes and the Fill tool paint a terrain source through the terrain brush
+    // as well, so the display's lock refuses them too.
+    studio.active_layer = "Collision".into();
+    studio.selected_tile_id = 1;
+    lock(&mut studio, &[ground]);
+    let wide: [(&str, Edit); 2] = [
+        ("wide brush", |s| {
+            s.brush_footprint = 2;
+            let result = s.paint_tile_at(IVec2::new(3, 0), None);
+            s.brush_footprint = 1;
+            result
+        }),
+        ("fill", |s| s.flood_fill_at(IVec2::new(3, 0)).map(drop)),
+    ];
+    for (what, edit) in wide {
+        let error = edit(&mut studio).unwrap_err();
+        assert!(
+            matches!(&error, SceneSdkError::LayerLocked { layer, index } if layer == "Ground" && *index == ground),
+            "{what}: {error:?}"
+        );
+        assert_eq!(studio.doc, before, "{what}");
+        assert_eq!(studio.undo.undo_len(), entries, "{what}");
+    }
     lock(&mut studio, &[]);
     studio
         .paint_specific_tile_at("Collision", IVec2::new(3, 0), 1, None)

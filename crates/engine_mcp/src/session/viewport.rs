@@ -130,16 +130,20 @@ fn pick_cells(
 /// view holds them (`flags`; null in a standalone session, which has no Studio view), and
 /// whether `hidden_layers` and `locked_layers` can name it. A layer at or past
 /// [`MAX_VIEW_LAYERS`] is listed, never dropped, with null flags. The Collision layer's eye is
-/// `collision` (`"eye":"collision"`), so its `hidden` is the overlay switched off.
+/// `collision` (`"eye":"collision"`), so its `hidden` is the overlay switched off. A later
+/// layer with an earlier one's name has `same_as` that layer's index and shows its flags: it
+/// is not addressable, because every door resolves the name to the first.
 fn layer_rows(doc: &engine_scene::SceneDocument, flags: Option<LentLayers>) -> Value {
     let rows: Vec<Value> = doc
         .tile_layers
         .iter()
         .enumerate()
         .map(|(position, layer)| {
-            let index = u32::try_from(position)
+            let own = u32::try_from(position)
                 .ok()
                 .filter(|&i| i < MAX_VIEW_LAYERS);
+            // A later layer sharing a name shows, and is drawn and edited by, the first's flags.
+            let index = engine_scene::viewport::layers::view_index(doc, position);
             let collision = layer.name == COLLISION_LAYER;
             let (hidden, locked) = match (flags, index) {
                 (Some(flags), Some(i)) => (
@@ -155,10 +159,14 @@ fn layer_rows(doc: &engine_scene::SceneDocument, flags: Option<LentLayers>) -> V
             let mut row = json!({
                 // Lossless on every pointer width up to 64 bits; null past u64.
                 "index": u64::try_from(position).ok(), "name": layer.name,
-                "hidden": hidden, "locked": locked, "addressable": index.is_some(),
+                "hidden": hidden, "locked": locked,
+                "addressable": own.is_some() && own == index,
             });
             if collision {
                 row["eye"] = json!("collision");
+            }
+            if let Some(first) = index.filter(|&first| Some(first) != own) {
+                row["same_as"] = json!(first);
             }
             row
         })

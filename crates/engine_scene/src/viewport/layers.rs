@@ -118,6 +118,14 @@ pub fn layer_index(doc: &SceneDocument, name: &str) -> Option<u32> {
     u32::try_from(at).ok()
 }
 
+/// The eye and lock index of the tile layer at `position`: the first index with its name, the
+/// one every edit, the Layers panel and the renderer resolve that name to. `None` past the
+/// layers or past [`MAX_VIEW_LAYERS`].
+#[must_use]
+pub fn view_index(doc: &SceneDocument, position: usize) -> Option<u32> {
+    layer_index(doc, &doc.tile_layers.get(position)?.name).filter(|&i| i < MAX_VIEW_LAYERS)
+}
+
 /// Tile layer names in scene order, the order eye and lock indices count in.
 pub fn layer_names(doc: &SceneDocument) -> impl Iterator<Item = &str> {
     doc.tile_layers.iter().map(|l| l.name.as_str())
@@ -128,8 +136,9 @@ pub fn layer_names(doc: &SceneDocument) -> impl Iterator<Item = &str> {
 /// clamped: an unknown index or a bit on the Collision layer's eye is refused.
 ///
 /// # Errors
-/// `unknown_view_layer` for an index past the map's tile layers, and `collision_layer_eye` for
-/// a hidden Collision layer.
+/// `unknown_view_layer` for an index past the map's tile layers, `duplicate_view_layer` for a
+/// layer whose name an earlier layer already has, and `collision_layer_eye` for a hidden
+/// Collision layer.
 pub fn check_controls(
     doc: &SceneDocument,
     current: &StudioControls,
@@ -159,6 +168,26 @@ pub fn check_controls(
                 got: i.to_string(),
                 hint: "Read viewport layers for this map's indices.",
             });
+        }
+        // A later layer with an earlier one's name shares that layer's eye and lock: edits,
+        // the Layers panel and the renderer all resolve the name to the first.
+        for i in after.indices() {
+            let Some(at) = usize::try_from(i).ok() else {
+                continue;
+            };
+            let Some(layer) = doc.tile_layers.get(at) else {
+                continue;
+            };
+            if let Some(first) = view_index(doc, at).filter(|&first| first != i) {
+                return Err(ViewError {
+                    code: "duplicate_view_layer",
+                    path,
+                    expected: format!("index {first}, the first tile layer named {}", layer.name),
+                    got: format!("index {i} ({})", layer.name),
+                    hint: "Layers sharing a name share the first one's eye and lock; name its \
+                           index, or rename the layer.",
+                });
+            }
         }
     }
     if current.hidden_layers != next.hidden_layers
@@ -212,7 +241,8 @@ impl From<LayerLocked> for crate::SceneSdkError {
 }
 
 /// Refuses the first edit that writes a tile layer in `locked`: a paint, fill or tileset change
-/// on it, or a terrain paint on it or on its display layer. Entity, component, scene property
+/// on it, or a paint, fill or terrain paint on a terrain source whose display layer is locked
+/// (the terrain brush repaints the display). Entity, component, scene property
 /// and asset path edits never write tiles and pass. Layer names resolve as
 /// [`SceneDocument::layer`] does, so a duplicate name means the first layer with it.
 ///
@@ -236,19 +266,23 @@ pub fn refuse_locked(
         _ => Ok(()),
     };
     for (at, edit) in edits.iter().enumerate() {
-        match edit {
-            SceneEdit::Paint { layer, .. }
-            | SceneEdit::Fill { layer, .. }
-            | SceneEdit::SetTileset { layer, .. } => refuse(at, layer, false)?,
+        let (layer, brush) = match edit {
+            SceneEdit::Paint { layer, .. } | SceneEdit::Fill { layer, .. } => (layer, true),
+            SceneEdit::SetTileset { layer, .. } => (layer, false),
             #[cfg(feature = "terrain")]
-            SceneEdit::Terrain { layer, .. } => {
-                refuse(at, layer, false)?;
-                if let Some(display) = crate::terrain::display_for(doc, layer) {
-                    refuse(at, display, true)?;
-                }
-            }
-            _ => {}
+            SceneEdit::Terrain { layer, .. } => (layer, true),
+            _ => continue,
+        };
+        refuse(at, layer, false)?;
+        // A paint or fill on a terrain source runs the terrain brush, which repaints the
+        // source's display layer as well. The binding is read from `doc` as it is before the
+        // batch, so a batch that binds a display and then paints is checked against the old one.
+        #[cfg(feature = "terrain")]
+        if brush && let Some(display) = crate::terrain::display_for(doc, layer) {
+            refuse(at, display, true)?;
         }
+        #[cfg(not(feature = "terrain"))]
+        let _ = brush;
     }
     Ok(())
 }
@@ -434,6 +468,32 @@ mod tests {
                     .unwrap_err()
                     .via_terrain_display
             );
+            // A paint or fill on a terrain source repaints its display through the terrain
+            // brush too (Studio's wider brushes, stamps and Fill tool, and tile.paint and
+            // tile.fill), so the display's lock refuses it.
+            for edit in [
+                paint("Ground"),
+                SceneEdit::Fill {
+                    layer: "Ground".into(),
+                    cell: [0, 0],
+                    tile: 1,
+                },
+            ] {
+                assert_eq!(
+                    refuse_locked(&doc, set(&[2, 3]), std::slice::from_ref(&edit)),
+                    Ok(())
+                );
+                assert_eq!(
+                    refuse_locked(&doc, set(&[1]), std::slice::from_ref(&edit)),
+                    Err(LayerLocked {
+                        edit: 0,
+                        index: 1,
+                        layer: "Decor".into(),
+                        via_terrain_display: true,
+                    }),
+                    "{edit:?}"
+                );
+            }
         }
     }
 
@@ -468,6 +528,27 @@ mod tests {
             assert_eq!(e.got, got);
             assert!(!e.expected.is_empty() && !e.hint.is_empty());
         }
+        // A later layer sharing an earlier one's name has no eye or lock of its own: every
+        // door resolves the name to the first, so naming the later index is refused.
+        let mut twins = doc.clone();
+        twins.tile_layers.push(TileLayerDoc::new("Ground", 0.0));
+        assert!(check_controls(&twins, &current, &with(&[0], &[0])).is_ok());
+        for (next, path) in [
+            (with(&[3], &[]), "hidden_layers"),
+            (with(&[], &[1, 3]), "locked_layers"),
+        ] {
+            let e = check_controls(&twins, &current, &next).unwrap_err();
+            assert_eq!(e.code, "duplicate_view_layer");
+            assert_eq!(e.path, format!("ops[].controls.{path}"));
+            assert_eq!(e.got, "index 3 (Ground)");
+            assert_eq!(e.expected, "index 0, the first tile layer named Ground");
+        }
+        // Each layer's eye and lock is its name's first index.
+        assert_eq!(
+            (0..4).map(|at| view_index(&twins, at)).collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(2), Some(0)]
+        );
+        assert_eq!(view_index(&twins, 4), None);
         // Only a changed field is checked: a lock change never re-judges the eyes.
         let stale = with(&[9], &[]);
         let lock = StudioControls {

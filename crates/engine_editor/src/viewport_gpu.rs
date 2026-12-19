@@ -2516,8 +2516,9 @@ impl WgpuViewportRenderer {
             if matches!(extra_layer.name.as_str(), "Ground" | "Decor" | "Collision") {
                 continue;
             }
-            if !visible(extra_layer, u32::try_from(at).ok()) || draw_own_tileset(self, extra_layer)
-            {
+            // A later layer sharing a name follows the first one's eye, as the panel shows it.
+            let index = engine_scene::viewport::layers::view_index(&studio.doc, at);
+            if !visible(extra_layer, index) || draw_own_tileset(self, extra_layer) {
                 continue;
             }
             let layout = studio.grid_for(&extra_layer.name);
