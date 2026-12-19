@@ -7,15 +7,18 @@ pub(super) fn project(
     state: &mut StudioUiInteraction,
     _atlas: egui::TextureId,
 ) {
-    if ui.available_height() < STACKED_DOCK_HEIGHT {
-        // Scroll the entire navigator when even one scene, the Files filter
-        // and their headers cannot fit. Bound the two nested scrolling lists.
+    // Below this height one scene, the Files filter, their headers and a few
+    // tree rows cannot fit. The navigator would overflow its dock, clipping rows
+    // and extending the dock's edge into the status bar.
+    const NAVIGATOR_HEIGHT: f32 = 410.;
+    if ui.available_height() < NAVIGATOR_HEIGHT {
+        // Scroll the entire navigator instead. Bound the two nested scrolling lists.
         ScrollArea::vertical()
             .id_salt("short_project")
             .min_scrolled_height(1.)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_height(410.);
+                ui.set_height(NAVIGATOR_HEIGHT);
                 project_contents(ui, s, state);
             });
     } else {
@@ -48,10 +51,13 @@ fn project_contents(ui: &mut Ui, s: &mut StudioState, state: &mut StudioUiIntera
         }
     });
     ui.separator();
-    // Keep the switcher, file actions, filter, summary and a tree row in reach
-    // when the drawer grows. Both views keep the same switcher position.
+    // Keep the switcher, file actions, filter, summary and tree rows in reach.
+    // Files is the main navigator, so a long scene list scrolls within at most
+    // 40% of the column instead of taking all but the Files minimum.
+    // Both views keep the same switcher position.
     const BROWSER_HEIGHT: f32 = 200.;
-    scenes::draw(ui, s, state, state.compact, BROWSER_HEIGHT);
+    let below = BROWSER_HEIGHT.max(ui.available_height() * 0.6);
+    scenes::draw(ui, s, state, state.compact, below);
     ui.add_space(4.);
     ui.separator();
     let ctx = ui.ctx().clone();
@@ -276,65 +282,118 @@ mod tests {
     use super::*;
     use crate::ui::place_browser_tests::Window;
 
+    fn chord(w: &mut Window, s: &mut StudioState, key: egui::Key) {
+        use egui::{Event, Modifiers};
+        for pressed in [true, false] {
+            let modifiers = if pressed {
+                Modifiers::COMMAND | Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            };
+            w.frame(
+                s,
+                vec![
+                    Event::ModifiersChanged(modifiers),
+                    Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+            );
+        }
+    }
+
     #[test]
-    fn many_scenes_leave_files_and_objects_reachable_above_the_drawer() {
+    fn many_scenes_leave_files_and_objects_reachable_beside_the_drawer() {
         let project = tempfile::tempdir().unwrap();
-        let mut s = StudioState::new_with_sample();
-        s.bootstrap_and_open_sample_project(project.path()).unwrap();
+        let mut base = StudioState::new_with_sample();
+        base.bootstrap_and_open_sample_project(project.path())
+            .unwrap();
         for chapter in 1..=16 {
-            s.save_scene_to(
+            base.save_scene_to(
                 &project
                     .path()
                     .join(format!("scenes/chapter-{chapter:02}.scene.json")),
             )
             .unwrap();
         }
-        assert!(
-            s.files
-                .entries
-                .values()
-                .filter(|e| e.kind == crate::ProjectItemKind::MapScene)
-                .count()
-                >= 17
-        );
-        s.set_workspace(StudioPatch {
-            project: Some(true),
-            compact_properties: Some(false),
-            hierarchy: Some(false),
-            drawer: Some(Drawer::Console),
-            ..Default::default()
-        });
-        let mut w = Window::new(
-            |ui, _, s, state| {
-                crate::ui::draw_studio_ui(
-                    ui,
-                    s,
-                    state,
-                    egui::TextureId::default(),
-                    egui::TextureId::default(),
-                    0.,
-                );
-            },
-            vec2(800., 640.),
-        );
-        w.wait(&mut s, 5);
-        assert!(w.shows("drawer") && w.shows("scenes") && w.shows("files"));
-        let drawer = w.rect_where("drawer", |name, _, _| name == "Close bottom panel (F4)");
-        let filter = w.rect_where("search", |name, _, _| name == "Filter project files");
-        let active = w.rect_where("current map", |name, _, _| {
-            name.starts_with("Open scene ") && name.contains(", active")
-        });
-        let switcher = w.rect_where("objects", |name, _, _| name == "Scene hierarchy");
-        assert!(active.bottom() <= switcher.top(), "{active:?} {switcher:?}");
-        assert!(
-            filter.bottom() + 28. <= drawer.top(),
-            "{filter:?} {drawer:?}"
-        );
-        w.click(&mut s, "Scene hierarchy");
-        assert!(w.shows("hierarchy"));
-        w.click(&mut s, "Project files");
-        assert!(w.shows("files"));
-        w.click(&mut s, "Filter project files");
-        assert!(w.focused("patina_files_filter_input"));
+        // A compact and a wide window, each with the minimum tree rows visible.
+        for (size, min_rows) in [(vec2(800., 640.), 4), (vec2(1440., 900.), 8)] {
+            let mut s = StudioState::new_with_sample();
+            s.bootstrap_and_open_sample_project(project.path()).unwrap();
+            assert!(
+                s.files
+                    .entries
+                    .values()
+                    .filter(|e| e.kind == crate::ProjectItemKind::MapScene)
+                    .count()
+                    >= 17
+            );
+            s.set_workspace(StudioPatch {
+                project: Some(true),
+                compact_properties: Some(false),
+                hierarchy: Some(false),
+                drawer: Some(Drawer::Console),
+                ..Default::default()
+            });
+            let mut w = Window::new(
+                |ui, _, s, state| {
+                    crate::ui::draw_studio_ui(
+                        ui,
+                        s,
+                        state,
+                        egui::TextureId::default(),
+                        egui::TextureId::default(),
+                        0.,
+                    );
+                },
+                size,
+            );
+            w.wait(&mut s, 5);
+            assert!(w.shows("drawer") && w.shows("scenes") && w.shows("files"));
+            let filter = w.rect_where("search", |name, _, _| name == "Filter project files");
+            let active = w.rect_where("current map", |name, _, _| {
+                name.starts_with("Open scene ") && name.contains(", active")
+            });
+            let switcher = w.rect_where("objects", |name, _, _| name == "Scene hierarchy");
+            assert!(active.bottom() <= switcher.top(), "{active:?} {switcher:?}");
+            // Files runs down to the status bar beside the drawer, never above
+            // it, so the drawer cannot shorten the tree or clip a row there.
+            let tab = w.rect_where("drawer tab", |name, _, _| name == "Undo history");
+            let close = w.rect_where("drawer close", |name, _, _| {
+                name == "Close bottom panel (F4)"
+            });
+            assert!(tab.left() >= filter.right(), "{tab:?} {filter:?}");
+            assert!(close.right() <= size.x && close.top() <= tab.bottom());
+            let floor = size.y - 36.;
+            let column = |r: &egui::Rect| r.right() <= tab.left() && r.bottom() <= floor;
+            let rows =
+                w.rects_where(|name, _, _| name.starts_with("chapter-") && name.contains(" ("));
+            let shown = rows
+                .iter()
+                .filter(|r| column(r) && r.top() >= filter.bottom())
+                .count();
+            assert!(
+                rows.iter().any(|r| column(r) && r.top() >= tab.top()),
+                "no Files row beside the drawer: {rows:?}"
+            );
+            assert!(shown >= min_rows, "only {shown} Files rows fit: {rows:?}");
+            // Pointer: switch views and reach the filter.
+            w.click(&mut s, "Scene hierarchy");
+            assert!(w.shows("hierarchy"));
+            w.click(&mut s, "Project files");
+            assert!(w.shows("files"));
+            w.click(&mut s, "Filter project files");
+            assert!(w.focused("patina_files_filter_input"));
+            // Keyboard: return to the tree and find files again.
+            chord(&mut w, &mut s, egui::Key::E);
+            assert!(w.focused("patina_files_tree_keyboard_host"));
+            chord(&mut w, &mut s, egui::Key::F);
+            assert!(w.focused("patina_files_filter_input"));
+            assert!(w.shows("drawer") && w.shows("files"));
+        }
     }
 }

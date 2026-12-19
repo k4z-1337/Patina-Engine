@@ -4870,6 +4870,18 @@ mod place_browser_tests {
                 .unwrap_or_else(|| panic!("no {what} drawn: {:?}", self.nodes))
         }
 
+        /// Every drawn node matching `pick`, in AccessKit order.
+        pub(super) fn rects_where(
+            &self,
+            pick: impl Fn(&str, Option<&str>, bool) -> bool,
+        ) -> Vec<egui::Rect> {
+            self.nodes
+                .iter()
+                .filter(|(label, value, text_input, _)| pick(label, value.as_deref(), *text_input))
+                .map(|n| n.3)
+                .collect()
+        }
+
         fn click_at(
             &mut self,
             studio: &mut StudioState,

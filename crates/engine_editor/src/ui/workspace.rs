@@ -23,6 +23,8 @@ const INSPECTOR_MIN: f32 = 258.;
 const STATS_MIN: f32 = 326.;
 // Allow space for the 110-point drawer, its handle, and a readable panel body.
 const STACKED_DOCK_HEIGHT: f32 = 190.;
+// The drawer's tabs and a readable row of its contents beside the Project dock.
+const DRAWER_BESIDE_MIN: f32 = 300.;
 const SPLIT_MIN: f32 = SPLIT_MAP_MIN + SPLIT_SCRIPT_MIN + 2.;
 
 #[derive(Clone, Copy)]
@@ -277,10 +279,15 @@ pub(super) fn draw(
     let short = root.available_height() < STACKED_DOCK_HEIGHT;
     let paused = drawer && s.bottom_tab == BottomTab::Comments && s.comment_paused();
     let show_metrics = mode(s) == DiagnosticsMode::Panel && !(short && paused);
-    if drawer && (!short || !show_metrics) {
+    let show_drawer = drawer && (!short || !show_metrics);
+    // Project normally runs the full height to the status bar, as a sidebar
+    // does, and the drawer sits under the canvas and right dock only. Then the
+    // drawer never takes rows from the Files tree or meets it at a clipped row.
+    // A window too narrow for the drawer beside Project keeps it full width.
+    let drawer_first = show_drawer && root.available_width() < PROJECT_MIN + DRAWER_BESIDE_MIN;
+    if drawer_first {
         panel(root, &OUTPUT, s, state, atlas, 0.);
     }
-
     let edit = !s.focus_map_view && s.pie.is_none();
     let inspector = surface.context.filter(|_| {
         edit && !s.workspace.hide_inspector && (!narrow || s.workspace.compact_inspector)
@@ -299,6 +306,9 @@ pub(super) fn draw(
             0.
         };
         panel(root, &PROJECT, s, state, atlas, reserve + right_min);
+    }
+    if show_drawer && !drawer_first {
+        panel(root, &OUTPUT, s, state, atlas, 0.);
     }
     if show_metrics {
         panel(root, &METRICS, s, state, atlas, reserve);

@@ -102,29 +102,9 @@ pub(super) fn drawer(
     state: &mut StudioUiInteraction,
     atlas: egui::TextureId,
 ) {
+    // Place Close first so it stays in reach when the tabs overflow a narrow
+    // drawer beside the Project dock. The tabs scroll in the remaining width.
     ui.horizontal(|ui| {
-        let comments_only = s.pie.is_some() || !surfaces::active(s).supports_drawer;
-        for (tab, label) in [
-            (BottomTab::Problems, "Problems"),
-            (BottomTab::Console, "Console"),
-            (BottomTab::UndoHistory, "Undo history"),
-            (BottomTab::Comments, "Comments"),
-            (BottomTab::TilePalette, "Tile palette"),
-        ] {
-            if comments_only && tab != BottomTab::Comments {
-                continue;
-            }
-            if ui.selectable_label(s.bottom_tab == tab, label).clicked() {
-                if tab == BottomTab::Comments {
-                    crate::comments::open_dock(s);
-                } else {
-                    s.set_workspace(StudioPatch {
-                        drawer: Some(tab.into()),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if button(
                 ui,
@@ -138,6 +118,14 @@ pub(super) fn drawer(
             {
                 s.execute_command_action(CommandAction::ToggleUiMode);
             }
+            ScrollArea::horizontal()
+                .id_salt("drawer_tabs")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        drawer_tabs(ui, s)
+                    })
+                });
         });
     });
     ui.separator();
@@ -158,4 +146,29 @@ pub(super) fn drawer(
             BottomTab::Console => draw_console_panel(ui, s),
             BottomTab::Comments => state.comments.draw(ui, s),
         });
+}
+
+fn drawer_tabs(ui: &mut Ui, s: &mut StudioState) {
+    let comments_only = s.pie.is_some() || !surfaces::active(s).supports_drawer;
+    for (tab, label) in [
+        (BottomTab::Problems, "Problems"),
+        (BottomTab::Console, "Console"),
+        (BottomTab::UndoHistory, "Undo history"),
+        (BottomTab::Comments, "Comments"),
+        (BottomTab::TilePalette, "Tile palette"),
+    ] {
+        if comments_only && tab != BottomTab::Comments {
+            continue;
+        }
+        if ui.selectable_label(s.bottom_tab == tab, label).clicked() {
+            if tab == BottomTab::Comments {
+                crate::comments::open_dock(s);
+            } else {
+                s.set_workspace(StudioPatch {
+                    drawer: Some(tab.into()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
 }
