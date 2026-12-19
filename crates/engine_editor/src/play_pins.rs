@@ -53,6 +53,9 @@ pub(crate) struct PlayRecorder {
     pub(crate) accumulator: f64,
     /// Interact presses waiting for the next step.
     pub(crate) interactions: u64,
+    /// The last tick the journal holds: Play's tick when the recorder began, then each tick
+    /// it recorded. A pin at any other tick would replay to a moment nobody saw.
+    last_recorded_tick: u64,
 }
 
 impl PlayRecorder {
@@ -215,11 +218,16 @@ impl StudioState {
     /// Why a pin made now would keep a screenshot only, or `None` when it would carry Play's
     /// journal: what the dock shows, `display.studio.play.recording` reports and a pin records.
     pub(crate) fn replay_unavailable(&self, recorder: &PlayRecorder) -> Option<String> {
-        if recorder.journaling() && self.preview_changed(recorder) {
-            Some(PREVIEW_CHANGED.to_owned())
-        } else {
-            recorder.recording_error.clone()
+        if !recorder.journaling() {
+            return recorder.recording_error.clone();
         }
+        if self.preview_changed(recorder) {
+            return Some(PREVIEW_CHANGED.to_owned());
+        }
+        // Play stepped outside the recorder with no Studio frame since to stop the journal.
+        let tick = self.pie.as_ref().map(|pie| pie.world_tick)?;
+        (tick != recorder.last_recorded_tick)
+            .then(|| moved_outside_recorder(recorder.last_recorded_tick, tick))
     }
 
     /// Recorded Play as agents read it in `display.studio.play.recording`: the live tick (a
@@ -329,6 +337,7 @@ impl StudioState {
             script_revisions,
             accumulator: 0.,
             interactions: 0,
+            last_recorded_tick: world_tick,
         })
     }
 
@@ -368,21 +377,19 @@ impl StudioState {
         play.interactions = pending;
         play.accumulator += f64::from(dt.clamp(0., 0.1));
         while play.accumulator >= 0.05 {
-            let Some(before) = self.pie.as_ref().map(|pie| pie.world_tick) else {
+            if self.pie.is_none() {
                 return;
-            };
+            }
             play.accumulator -= 0.05;
             self.step_play(0.05, movement);
             let Some(tick) = self.pie.as_ref().map(|pie| pie.world_tick) else {
                 return;
             };
-            if before.checked_add(1) != Some(tick) && play.writer.is_some() {
+            let from = play.last_recorded_tick;
+            if from.checked_add(1) != Some(tick) && play.writer.is_some() {
                 // Something else stepped or rewound Play: the journal no longer matches it.
                 play.writer = None;
-                play.recording_error = Some(format!(
-                    "Play tick moved outside the recorder (from {before} to {tick}). This pin \
-                     contains a screenshot only."
-                ));
+                play.recording_error = Some(moved_outside_recorder(from, tick));
             }
             let mut intents = Vec::new();
             for _ in 0..std::mem::take(&mut play.interactions) {
@@ -397,11 +404,14 @@ impl StudioState {
                     intents.push(hit.intent());
                 }
             }
-            if let Some(w) = &mut play.writer
-                && let Err(e) = replay::record_tick(w, self, tick, movement, &intents)
-            {
-                play.recording_error = Some(format!("Journal stopped: {e}"));
-                play.writer = None;
+            if let Some(w) = &mut play.writer {
+                match replay::record_tick(w, self, tick, movement, &intents) {
+                    Ok(()) => play.last_recorded_tick = tick,
+                    Err(e) => {
+                        play.recording_error = Some(format!("Journal stopped: {e}"));
+                        play.writer = None;
+                    }
+                }
             }
         }
     }
@@ -685,6 +695,14 @@ impl StudioState {
     }
 }
 
+/// Why a journal stopped matching Play: its tick moved from `from` to `to` outside the recorder.
+fn moved_outside_recorder(from: u64, to: u64) -> String {
+    format!(
+        "Play tick moved outside the recorder (from {from} to {to}). This pin contains a \
+         screenshot only."
+    )
+}
+
 fn not_playing() -> PinError {
     PinError::new(
         "studio_not_playing",
@@ -828,6 +846,37 @@ mod tests {
                 .replay_unavailable
                 .is_some()
         );
+    }
+
+    /// A tick stepped outside the recorder just before a pause, with no Studio frame after it
+    /// to notice, still leaves the pin without replay: the journal ends a tick short of it.
+    #[test]
+    fn a_tick_stepped_outside_the_recorder_just_before_a_pause_leaves_the_pin_without_replay() {
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        for _ in 0..3 {
+            studio.advance_play(0.05, Vec2::ZERO, false);
+        }
+        studio.step_play(0.05, Vec2::X);
+        pause(&mut studio, true);
+        assert_eq!(studio.play_recording_tick(), Some(4));
+        assert_eq!(studio.play_recording_wire()["replay"], false);
+        let plan = studio
+            .plan_live_pin(&LivePinRequest {
+                target: PinTarget::Player,
+                note: "Unseen".into(),
+                category: PinCategory::default(),
+                expected_tick: Some(4),
+            })
+            .unwrap();
+        let why = plan.scene.replay_unavailable.clone().unwrap_or_default();
+        assert!(why.contains("from 3 to 4"), "{why}");
+        assert_eq!(plan.wire(None, 0, "test")["has_replay"], false);
+        let pin = pin_player(&mut studio);
+        assert_eq!(pin.pin.comment.paused_at_fixed_tick, 4);
+        assert!(!pin.pin.has_replay());
     }
 
     /// A temporary edit while paused makes the very next pin screenshot-only, before any

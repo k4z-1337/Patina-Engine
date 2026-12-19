@@ -1136,13 +1136,14 @@ impl Lender for SharedMap<'_, '_> {
         };
         // The person's selection, note draft, category, drawer, focus and pause stay theirs.
         let plan = studio.plan_live_pin(&request).map_err(|e| e.wire())?;
-        if call.dry_run {
-            return Ok(plan.wire(None, studio.pins_revision(), call.actor));
-        }
+        // Checked before a dry run answers, so a plan is approved only where it can be written.
         let render = self
             .render
             .as_mut()
             .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
+        if call.dry_run {
+            return Ok(plan.wire(None, studio.pins_revision(), call.actor));
+        }
         // The frame the person's Save captures: the paused game, as the renderer draws it.
         let frame = crate::observation::still(studio, &mut **render)?;
         // Never the person's system clipboard.

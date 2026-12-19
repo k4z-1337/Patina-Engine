@@ -675,8 +675,8 @@ impl EmbeddedHost {
                     self.hub.handle_with(event, &mut self.host, Some(lender));
                 }
                 LenderCall::Pins { live: false } => {
-                    // Every other pin call reads the lent map (an isolated debugger pin, a
-                    // replay check) and the program's own pin store.
+                    // Every other pin call, and an isolated debugger session whose journal its
+                    // pins join, reads the lent map and the program's own pin store.
                     let root = lender.pin_data_root();
                     let wrote = with_lent(&mut self.host, &mut lender.lend(), |host| {
                         if let Some(session) = host.session_mut() {
@@ -870,7 +870,8 @@ enum LenderCall {
     SessionInfo,
     Viewport,
     GameFrame,
-    /// `debug_pins`; `live` when it pins the paused Studio Play moment.
+    /// `debug_pins` or `debug_session`, against the program's pin store; `live` when it pins
+    /// the paused Studio Play moment.
     Pins {
         live: bool,
     },
@@ -908,6 +909,8 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         "debug_pins" => Some(LenderCall::Pins {
             live: args["source"] == "studio_play",
         }),
+        // An isolated debugger session journals into the store its pins are listed from.
+        "debug_session" => Some(LenderCall::Pins { live: false }),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
         "playtest_bot_run"
             if ["journey", "replay", "bisect"]

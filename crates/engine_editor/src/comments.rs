@@ -311,29 +311,44 @@ impl StudioComments {
             self.editing_id = None;
             self.edit_note.clear();
         }
-        if let Some((id, note, cat)) = pending_edit {
-            let project = studio.pin_project_root();
-            match edit_project_pin(
-                &studio.pin_data_root(),
-                &project,
-                &id,
-                Some(&note),
-                Some(cat),
-            ) {
-                Ok(updated) => {
-                    if let Some(slot) = self
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.comment.comment_id == updated.comment.comment_id)
-                    {
-                        slot.comment = updated.comment;
-                    }
-                    self.editing_id = None;
-                    self.edit_note.clear();
-                }
-                Err(e) => studio.last_error_banner = Some(e),
-            }
+        if let Some((id, note, cat)) = pending_edit
+            && let Err(e) = self.edit(studio, &id, &note, cat)
+        {
+            studio.last_error_banner = Some(e);
         }
+    }
+    /// The person's Save of an edited pin note and category.
+    fn edit(
+        &mut self,
+        studio: &mut StudioState,
+        id: &str,
+        note: &str,
+        category: PinCategory,
+    ) -> Result<(), String> {
+        let project = studio.pin_project_root();
+        let updated = edit_project_pin(
+            &studio.pin_data_root(),
+            &project,
+            id,
+            Some(note),
+            Some(category),
+        )?;
+        // An edit is a pin written, as an agent's edit counts: views of the store read it again.
+        let before = studio.pins_revision();
+        studio.note_pins_changed();
+        if self.seen_revision == before {
+            self.seen_revision = studio.pins_revision();
+        }
+        if let Some(slot) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.comment.comment_id == updated.comment.comment_id)
+        {
+            slot.comment = updated.comment;
+        }
+        self.editing_id = None;
+        self.edit_note.clear();
+        Ok(())
     }
 }
 /// Write the pin's allow-listed ZIP to its session's `exports` folder.
@@ -547,6 +562,24 @@ mod tests {
         let shown: Vec<_> = dock.entries.iter().map(|e| &e.comment.comment_id).collect();
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert!(shown.contains(&&agent.pin.comment.comment_id));
+
+        // The person's edit moves the pins revision, as an agent's edit of the pin does, and
+        // the dock that made it stays current without reading the store again.
+        let id = agent.pin.comment.comment_id.clone();
+        dock.edit(
+            &mut studio,
+            &id,
+            "Edited by the person",
+            PinCategory::Gameplay,
+        )
+        .unwrap();
+        assert_eq!(studio.pins_revision(), 3);
+        assert_eq!(dock.seen_revision, 3);
+        let edited = dock.entries.iter().find(|e| e.comment.comment_id == id);
+        assert_eq!(
+            edited.map(|e| e.comment.note.as_str()),
+            Some("Edited by the person")
+        );
     }
 
     #[test]

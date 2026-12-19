@@ -178,7 +178,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "viewport",
         "display.studio.play.recording",
-        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame. display.studio.play.pins_revision (decimal string) counts pins written in Studio by either door; it moves when a pin appears.",
+        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame. display.studio.play.pins_revision (decimal string) counts pins written in Studio by either door; it moves when a pin is made or edited.",
     ),
     (
         "viewport",

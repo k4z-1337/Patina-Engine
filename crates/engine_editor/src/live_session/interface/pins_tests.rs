@@ -417,17 +417,26 @@ fn hosted_play_pins_are_refused_with_code_and_path_and_write_nothing() {
             "op",
         );
         // A reader may plan a pin, as it may preview any change.
-        let (planned, failed) = pins(&mut viewer, studio, create(json!({"dry_run":true})), None);
+        let (planned, failed) = pins(
+            &mut viewer,
+            studio,
+            create(json!({"dry_run":true})),
+            Some(&renders),
+        );
         assert!(!failed, "{planned}");
         assert_eq!(planned["tick"], 3);
         assert_eq!(renders.get(), 0);
 
-        // A pump without a renderer cannot capture the frame the pin keeps.
-        let before = listing(data.path());
-        let (error, failed) = pins(&mut artist, studio, create(json!({})), None);
-        assert!(failed);
-        assert_eq!(error["code"], "game_frame_unavailable", "{error}");
-        assert_eq!(listing(data.path()), before);
+        // A pump without a renderer cannot capture the frame the pin keeps, and its dry run
+        // says so rather than approve a pin that cannot be written.
+        for dry_run in [true, false] {
+            let before = listing(data.path());
+            let args = create(json!({"dry_run":dry_run}));
+            let (error, failed) = pins(&mut artist, studio, args, None);
+            assert!(failed, "dry_run {dry_run}: {error}");
+            assert_eq!(error["code"], "game_frame_unavailable", "{error}");
+            assert_eq!(listing(data.path()), before);
+        }
 
         // Stop, then Undo Stop: a fresh Play that no Studio frame has recorded yet.
         let stop = ViewportOp::Studio {

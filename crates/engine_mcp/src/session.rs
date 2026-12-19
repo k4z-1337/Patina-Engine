@@ -579,7 +579,7 @@ pub struct Session {
     pub(crate) lent_activity: Option<crate::embed::HostActivity>,
     /// Open-tab check for one loop reload. A map-only lender cannot confirm this.
     pub(crate) lent_loop_tab: Option<bool>,
-    /// The lending program's pin store for one `debug_pins` request
+    /// The lending program's pin store for one `debug_pins` or `debug_session` request
     /// ([`crate::embed::Lender::pin_data_root`]); `None` otherwise.
     pub(crate) lent_pin_root: Option<PathBuf>,
     /// A `debug_pins` call wrote a pin since the last ask ([`Self::take_pins_written`]).

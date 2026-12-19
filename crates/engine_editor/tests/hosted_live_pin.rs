@@ -271,6 +271,47 @@ fn an_agent_pins_the_paused_studio_play_tick_the_person_recorded() {
     assert_eq!(verified["verified"], true, "{verified}");
     assert_eq!(verified["simulated_ticks"], 61, "{verified}");
 
+    // A host that keeps its pins elsewhere keeps an agent's isolated debugger session there
+    // too, so the agent's own list, the dock and the pin counter find the pin it makes.
+    let store = tempfile::tempdir().unwrap();
+    studio.pin_store_root = Some(store.path().to_owned());
+    let (started, failed) = player.call(&mut studio, "debug_session", json!({"op":"start"}));
+    assert!(!failed, "{started}");
+    let debug = started["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        !data.join("debug-sessions").join(&debug).exists(),
+        "{debug}"
+    );
+    let debug_dir = store.path().join("debug-sessions").join(&debug);
+    assert!(debug_dir.is_dir(), "{debug}");
+    for args in [json!({"op":"step","ticks":2}), json!({"op":"freeze"})] {
+        let (reply, failed) = player.call(&mut studio, "debug_session", args);
+        assert!(!failed, "{reply}");
+    }
+    let revision = studio.pins_revision();
+    let (isolated, failed) = player.call(
+        &mut studio,
+        "debug_pins",
+        json!({"op":"create","note":"isolated door","source":"debug_session"}),
+    );
+    assert!(!failed, "{isolated}");
+    assert_eq!(isolated["has_replay"], true, "{isolated}");
+    let isolated = isolated["id"].as_str().unwrap().to_owned();
+    assert!(debug_dir.join("comments").join(&isolated).is_dir());
+    assert_eq!(studio.pins_revision(), revision + 1);
+    let (listed, failed) = player.call(&mut studio, "debug_pins", json!({"op":"list"}));
+    assert!(!failed, "{listed}");
+    assert!(
+        listed["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == isolated.as_str()),
+        "{listed}"
+    );
+    let (stopped, failed) = player.call(&mut studio, "debug_session", json!({"op":"stop"}));
+    assert!(!failed, "{stopped}");
+
     player.close(&mut studio);
     studio.stop_sharing();
 }
