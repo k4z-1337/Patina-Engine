@@ -366,9 +366,9 @@ fn hosted_viewport_respects_live_gestures_and_the_writers_map_lease() {
     let disk = std::fs::read(root.join(MAIN)).unwrap();
     let doc = studio.doc.clone();
     let initial = studio.undo.revision();
-    let set = |dry_run| {
+    let set = |dry_run, view: &str| {
         json!({
-            "expected_revision":initial.to_string(),"expected_view_revision":"0","dry_run":dry_run,
+            "expected_revision":initial.to_string(),"expected_view_revision":view,"dry_run":dry_run,
             "ops":[{"op":"viewport.set_projection","projection":"isometric_2_to_1"}]
         })
     };
@@ -378,11 +378,11 @@ fn hosted_viewport_respects_live_gestures_and_the_writers_map_lease() {
         assert_eq!(flat["scene"], MAIN);
         assert!(!flat["display"].is_null());
         assert_eq!(
-            c.call("viewport", set(true), true)["projection"],
+            c.call("viewport", set(true, "0"), true)["projection"],
             "isometric_2_to_1"
         );
         assert_eq!(
-            c.call("viewport", set(false), false)["code"],
+            c.call("viewport", set(false, "0"), false)["code"],
             "document_busy"
         );
         assert_eq!(c.call("viewport", json!({}), true), flat);
@@ -394,24 +394,25 @@ fn hosted_viewport_respects_live_gestures_and_the_writers_map_lease() {
     let (owner, lease) = agent(&mut studio, owner, |c| {
         c.call("session_lease", acquire.clone(), true)["lease"].clone()
     });
+    // The lease reserves the map, not the person's own view (#4819).
+    studio.last_error_banner = None;
     studio.execute_command_action(CommandAction::ToggleProjection);
-    assert!(
-        studio
-            .last_error_banner
-            .as_deref()
-            .unwrap()
-            .contains(lease["holder"].as_str().unwrap())
-    );
+    assert_eq!(studio.last_error_banner, None);
+    assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
+    studio.execute_command_action(CommandAction::ToggleProjection);
     assert_eq!(studio.camera().projection, GridProjection::Orthogonal);
+    assert_eq!(studio.view_revision(), 2);
     let (other, ()) = agent(&mut studio, other, |c| {
         assert_eq!(
-            c.call("viewport", set(true), true)["projection"],
+            c.call("viewport", set(true, "2"), true)["projection"],
             "isometric_2_to_1"
         );
-        let refused = c.call("viewport", set(false), false);
+        let refused = c.call("viewport", set(false, "2"), false);
         assert_eq!(refused["code"], "lease_held");
         assert_eq!(refused["lease_id"], lease["lease_id"]);
-        assert_eq!(c.call("viewport", json!({}), true), flat);
+        let now = c.call("viewport", json!({}), true);
+        assert_eq!(now["projection"], flat["projection"]);
+        assert_eq!(now["view_revision"], "2");
     });
     let (_owner, ()) = agent(&mut studio, owner, |c| {
         c.call(
@@ -422,9 +423,15 @@ fn hosted_viewport_respects_live_gestures_and_the_writers_map_lease() {
     });
     let (other, ()) = agent(&mut studio, other, |c| {
         c.call("session_lease", acquire, true);
-        let changed = c.call("viewport", set(false), true);
-        assert_eq!(changed["view_revision"], "1");
-        assert_eq!(changed["audit"][0]["actor"], "stdio:second");
+        let changed = c.call("viewport", set(false, "2"), true);
+        assert_eq!(changed["view_revision"], "3");
+        let actors: Vec<_> = changed["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["actor"].clone())
+            .collect();
+        assert_eq!(actors, ["studio", "studio", "stdio:second"]);
     });
     assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
     drop(other);
@@ -438,7 +445,7 @@ fn hosted_viewport_respects_live_gestures_and_the_writers_map_lease() {
         std::thread::yield_now();
     }
     studio.set_projection(GridProjection::Orthogonal).unwrap();
-    assert_eq!(studio.view_revision(), 2);
+    assert_eq!(studio.view_revision(), 4);
     assert_eq!(studio.undo.revision(), initial);
     assert!(!studio.undo.is_dirty());
     assert_eq!(studio.doc, doc);

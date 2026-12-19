@@ -375,7 +375,7 @@ impl Session {
             .filter(|h| h.owner.is_some())
             .map(|h| {
                 let reason = format!(
-                    "{} is leased by {}. Wait for release or break the lease in Undo History.",
+                    "{} is leased by {}. Wait for release or break the lease in Studio's Undo history drawer.",
                     self.scene_path(),
                     h.actor
                 );

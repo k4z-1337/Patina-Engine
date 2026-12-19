@@ -125,32 +125,26 @@ impl StudioState {
         Ok(status)
     }
 
-    /// Preview or commit an explicit batch against the active view revision.
+    /// Preview or commit the person's own batch against the active view revision.
+    ///
+    /// An agent's lease reserves the map document, never the person's view: zoom,
+    /// tool, theme, panels, Play and Stop always work at Studio (#4819). Agents
+    /// are still refused while the person holds the lease (`session/viewport.rs`),
+    /// and a stale `expected_view_revision` still tells them the view moved.
     pub fn apply_viewport(
         &mut self,
         ops: &[ViewportOp],
         expected_revision: u64,
         dry_run: bool,
     ) -> Result<ViewStatus, ViewError> {
-        if !dry_run {
-            #[cfg(not(target_family = "wasm"))]
-            self.check_active_lease(None, false)
-                .map_err(|error| ViewError {
-                    code: "view_lease_required",
-                    path: "lease",
-                    expected: "Studio write access to this map".into(),
-                    got: error.to_string(),
-                    hint: "Release the other writer's lease before editing the view.",
-                })?;
-            if self.undo.has_live_gesture() {
-                return Err(ViewError {
-                    code: "view_gesture_active",
-                    path: "gesture",
-                    expected: "no live map gesture".into(),
-                    got: "active gesture".into(),
-                    hint: "Finish or cancel the gesture before changing the view.",
-                });
-            }
+        if !dry_run && self.undo.has_live_gesture() {
+            return Err(ViewError {
+                code: "view_gesture_active",
+                path: "gesture",
+                expected: "no live map gesture".into(),
+                got: "active gesture".into(),
+                hint: "Finish or cancel the gesture before changing the view.",
+            });
         }
         self.apply_desktop(
             ViewRequest {

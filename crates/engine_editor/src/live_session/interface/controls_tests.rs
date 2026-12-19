@@ -874,3 +874,77 @@ fn hosted_title_tracks_unsaved_scripts_even_when_the_map_is_clean() {
         viewer.close(studio);
     });
 }
+
+/// The person at Studio keeps their own view: an agent's lease reserves the map,
+/// not the person's zoom, tool, theme, diagnostics, Play or F5 Stop (#4819).
+#[test]
+fn an_agent_lease_never_locks_the_person_out_of_local_view_controls() {
+    use crate::state::CommandAction;
+    use engine_scene::viewport::{
+        DiagnosticsMode,
+        studio::{StudioPatch, Theme},
+    };
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        let held = writer.rpc(
+            studio,
+            "tools/call",
+            json!({"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}),
+        );
+        assert_eq!(held["isError"], false, "{held}");
+        // The lease still reserves the map document for the agent.
+        assert!(studio.check_active_lease(None, false).is_err());
+        studio.last_error_banner = None;
+
+        let zoom = studio.camera().zoom_index;
+        studio.step_zoom(1);
+        assert_ne!(
+            studio.camera().zoom_index,
+            zoom,
+            "{:?}",
+            studio.last_error_banner
+        );
+        studio.execute_command_action(CommandAction::SelectTool(StudioTool::Move));
+        assert_eq!(
+            studio.active_tool,
+            StudioTool::Move,
+            "{:?}",
+            studio.last_error_banner
+        );
+        studio.set_workspace(StudioPatch {
+            theme: Some(Theme::Light),
+            ..Default::default()
+        });
+        assert_eq!(
+            studio.theme,
+            StudioTheme::PatinaLight,
+            "{:?}",
+            studio.last_error_banner
+        );
+        studio.set_diagnostics(DiagnosticsMode::Summary).unwrap();
+        studio.execute_command_action(CommandAction::TogglePlayStop);
+        assert!(studio.pie.is_some(), "{:?}", studio.last_error_banner);
+        studio.execute_command_action(CommandAction::TogglePlayStop);
+        assert!(
+            studio.pie.is_none(),
+            "F5 Stop: {:?}",
+            studio.last_error_banner
+        );
+        assert_eq!(studio.last_error_banner, None);
+
+        // The agent sees the person's view changes and plans against them.
+        let view = viewer.read(studio);
+        assert_eq!(view["studio_controls"]["theme"], "light");
+        assert_eq!(view["view_revision"], "6");
+        let mut stale = request(&view, controls(json!({"theme":"dark"})), false);
+        stale["expected_view_revision"] = json!("5");
+        let refused = writer.viewport(studio, stale, false);
+        assert_eq!(refused["code"], "view_revision_conflict", "{refused}");
+        let dark = request(&view, controls(json!({"theme":"dark"})), false);
+        let changed = writer.viewport(studio, dark, true);
+        assert_eq!(changed["view_revision"], "7");
+        assert_eq!(studio.theme, StudioTheme::PatinaDark);
+        viewer.close(studio);
+        writer.close(studio);
+    });
+}

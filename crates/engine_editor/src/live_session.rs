@@ -815,7 +815,7 @@ impl StudioState {
 fn lease_message(error: &Value) -> String {
     if error["code"] == "lease_held" {
         return format!(
-            "{} ({}) · lease #{}. Wait for release or expiry, or review the lease in Undo History.",
+            "{} ({}) · lease #{}. Wait for release or expiry, or review the lease in the Undo history drawer.",
             error["message"].as_str().unwrap_or("Map leased"),
             error["path"].as_str().unwrap_or("shared map"),
             error["lease_id"].as_str().unwrap_or_default()

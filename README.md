@@ -117,7 +117,7 @@ A preview of a different map lists the state it would clear in `would_reset`. A 
 
 Studio's **Share this map instead**, in the Undo history drawer or the MCP menu, switches sharing to the map you are viewing once all agents disconnect. Selecting a tab alone leaves sharing unchanged. A sole attached writer can also switch to another saved project map. Studio keeps the current view and reuses any open destination tab, including unsaved edits. A new destination opens in the background. Stop sharing to end this access.
 
-A writer can reserve the one saved map shared by Studio or `patina-mcp --host`. Use **Acquire lease** in the Undo history drawer or call `session_lease` with `{"op":"acquire","dry_run":false}`. Everyone can still read and preview. Other writers see `lease_held` with the holder and remaining time. Revisions and disk checks still apply. Editing an unleased map works as before.
+A writer can reserve the one saved map shared by Studio or `patina-mcp --host`. Use **Acquire lease** in the Undo history drawer or call `session_lease` with `{"op":"acquire","dry_run":false}`. Everyone can still read and preview, and the person at Studio keeps their own view controls, Play and Stop. Other writers see `lease_held` with the holder and remaining time. Revisions and disk checks still apply. Editing an unleased map works as before.
 
 The lease heartbeat requires local session handshake version 3. Update and restart the host (Studio or `patina-mcp --host`) and all `--stdio` bridges together. Older versions cannot join.
 
