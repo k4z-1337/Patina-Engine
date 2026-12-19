@@ -25,6 +25,13 @@ size = ["dep:wasm-bindgen-cli-support", "dep:brotli"]
 # The 3D comparison clients use the same neutral inputs and run separately.
 gate-input = ["dep:engine_core", "dep:engine_mesh", "dep:glam", "dep:log", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "dep:web-time", "dep:console_error_panic_hook"]
 gate-lean = ["gate-input", "dep:engine_gpu", "dep:engine_gpu_3d"]
+# Client A: the integrated renderer, `engine_render` with `mesh3d`, as games use it.
+gate-integrated = ["gate-input", "dep:engine_render", "engine_render/mesh3d", "dep:engine_assets"]
+
+[[bin]]
+name = "render-bench-3d-a"
+path = "src/three_d/a.rs"
+required-features = ["gate-integrated"]
 
 [[bin]]
 name = "render-bench-3d-b"

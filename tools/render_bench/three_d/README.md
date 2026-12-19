@@ -2,8 +2,9 @@
 
 Use the [comparison protocol](../../../docs/lean-3d-gate.md). These clients are
 developer tools. No game, Studio build, MCP tool or export uses them. The
-optional `gate-lean` feature selects the standalone client B on this branch.
-The owner of the integrated renderer supplies A separately. Compare only
+optional `gate-lean` feature selects the standalone client B and
+`gate-integrated` selects client A, `engine_render` with `mesh3d` driven
+through its public ECS extract and `render_to_external` path. Compare only
 clients built from the same reviewed tree and toolchain.
 
 ## Single-run interface
@@ -18,6 +19,14 @@ cargo build --locked --release -p render_bench --features gate-lean --bin render
 cargo build --locked --target wasm32-unknown-unknown --profile wasm-release -p render_bench --features gate-lean --bin render-bench-3d-b
 wasm-bindgen --target web --out-dir target/lean-3d/site --out-name bench_b target/wasm32-unknown-unknown/wasm-release/render-bench-3d-b.wasm
 ```
+
+Build A the same way with `--features gate-integrated --bin render-bench-3d-a`
+and `--out-name bench_a`. A records its frame as `prep_ns` for the ECS
+extract and `render_ns` for `render_to_external`, which records and submits
+in one call, so its separate `encode_ns` and `submit_ns` are null. Its
+unprofiled `engine_render` build requests no timestamp queries, so A reports
+no GPU pass durations. On the web A builds the `GpuContext` from the
+`#proof` canvas with the limits `engine_render` requests for each backend.
 
 Use `wasm-bindgen` matching `Cargo.lock`. An example of a single native smoke
 check on Mesa software Vulkan follows. Select the lavapipe ICD first.
