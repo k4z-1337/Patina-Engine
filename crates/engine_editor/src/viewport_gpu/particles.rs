@@ -33,10 +33,11 @@ impl WgpuViewportRenderer {
                         );
                         None
                     } else {
-                        let mut texture =
-                            self.upload_external(device, queue, image, Vec2::ZERO, None);
-                        texture.rgba = Vec::new();
-                        Some(texture)
+                        self.upload_external(device, queue, image, Vec2::ZERO, None)
+                            .map(|mut texture| {
+                                texture.rgba = Vec::new();
+                                texture
+                            })
                     }
                 }
                 Err(why) => {

@@ -334,9 +334,14 @@ impl WgpuViewportRenderer {
             }) => {
                 let keys = pages.iter().map(|(k, _)| k.clone()).collect();
                 for (k, img) in pages {
-                    let mut uploaded = self.upload_external(device, queue, img, Vec2::ZERO, None);
-                    uploaded.rgba = Vec::new();
-                    self.external_textures.insert(k, Some(uploaded));
+                    // `prepare` already refused pages over the device limit.
+                    let uploaded = self
+                        .upload_external(device, queue, img, Vec2::ZERO, None)
+                        .map(|mut gpu| {
+                            gpu.rgba = Vec::new();
+                            gpu
+                        });
+                    self.external_textures.insert(k, uploaded);
                 }
                 let cached = self.imports.entries.get_mut(&key).unwrap();
                 for old in std::mem::replace(&mut cached.textures, keys) {

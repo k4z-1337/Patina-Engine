@@ -44,3 +44,4 @@ engine_session.workspace = true
 engine_editor.workspace = true
 engine_render.workspace = true
 engine_sprite_import.workspace = true
+pollster.workspace = true

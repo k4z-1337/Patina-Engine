@@ -1934,3 +1934,63 @@ fn a_scene_whose_script_hits_its_destructible_exports_from_studio_and_mcp_alike(
     expected.retain(|p| !p.ends_with(".lock"));
     assert_eq!(after, expected, "refusals wrote nothing");
 }
+
+/// Play on a GPU that allows textures of at most 2048 pixels a side, as a GLES 3.0 adapter
+/// Studio accepts may, draws a wall whose art is 2100 pixels wide without panicking: the art
+/// is refused with a warning and none of it is drawn, from its own texture or any other.
+#[test]
+fn studio_play_draws_a_wall_whose_art_is_wider_than_the_gpu_allows() {
+    use engine_editor::viewport_gpu::{StudioAtlasData, WgpuViewportRenderer};
+    use engine_render::wgpu;
+    let _gpu_guard = super::hold_headless_gpu();
+    let Some(gpu) = super::headless_gpu() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (doc, wall, _) = walled_project(root.path());
+    let colour = [90, 60, 220, 255];
+    let mut png_bytes = Vec::new();
+    let mut enc = png::Encoder::new(&mut png_bytes, 2100, 64);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header()
+        .unwrap()
+        .write_image_data(&colour.repeat(2100 * 64))
+        .unwrap();
+    std::fs::write(root.path().join("art/wall.png"), png_bytes).unwrap();
+
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = doc;
+    studio.files.project_root = Some(root.path().to_owned());
+    studio.start_play().unwrap();
+    let structure = engine_destruction::StructureId(wall.0);
+    let art = studio.play_destruction_art().unwrap();
+    assert_eq!(art.get(structure).map(|a| a.width), Some(2100));
+
+    let (device, queue) = pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_texture_dimension_2d: 2048,
+            ..gpu.adapter.limits()
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    let small = engine_render::GpuContext {
+        instance: gpu.instance.clone(),
+        adapter: gpu.adapter.clone(),
+        device,
+        queue,
+    };
+    studio
+        .set_camera_center(glam::Vec2::new(160.0, 120.0))
+        .unwrap();
+    let mut renderer =
+        WgpuViewportRenderer::new(&small.device, &small.queue, &StudioAtlasData::build());
+    for _ in 0..2 {
+        let texture =
+            renderer.render_game_frame_to_texture(&small.device, &small.queue, &studio, 320, 180);
+        let frame = engine_render::read_texture_rgba8(&small, &texture).unwrap();
+        let near = |p: &[u8]| (0..3).all(|k| p[k].abs_diff(colour[k]) <= 2);
+        assert!(!frame.as_chunks::<4>().0.iter().any(|p| near(p)));
+    }
+}

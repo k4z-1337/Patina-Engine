@@ -16,6 +16,7 @@ pub(super) fn shot(
         egui_texture_id: egui::TextureId::default(),
         width: 640,
         height: 360,
+        render_scale: 1.0,
     };
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     renderer.render(&gpu.device, &gpu.queue, &mut encoder, &target, studio, None);

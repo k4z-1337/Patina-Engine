@@ -249,11 +249,37 @@ pub struct ViewportRenderTarget {
     /// frame its bytes are copied unchanged into `texture` before the glow. `None` where
     /// `texture` has both views.
     scene: Option<wgpu::Texture>,
+    /// Texture pixels per panel pixel: 1, or less where the panel is larger than the device
+    /// allows a texture. The scene is drawn at this fraction of its zoom, so the stretched
+    /// texture shows the same world the panel maps pointer positions to.
+    pub render_scale: f32,
 }
 
 impl ViewportRenderTarget {
     /// Format used by scene render pipelines targeting `self.render_view`.
     pub const RENDER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    /// The texture size for a panel of `(width, height)` pixels, and its `render_scale`. Each
+    /// side is at least 64 pixels and at most the smaller of 4096 and the device's texture
+    /// limit, which a WebGL2-class adapter may set at 2048. A larger panel shrinks both sides
+    /// by one factor, so the texture keeps the panel's shape and egui stretches it to fill.
+    fn fit(device: &wgpu::Device, width: u32, height: u32) -> (u32, u32, f32) {
+        let max = device.limits().max_texture_dimension_2d.clamp(64, 4096);
+        let (width, height) = (width.max(64), height.max(64));
+        let longest = width.max(height);
+        if longest <= max {
+            return (width, height, 1.0);
+        }
+        // `side * max / longest` is at most `max`, so it fits `u32`; computed in `u64`.
+        let shrink = |side: u32| {
+            u32::try_from(u64::from(side) * u64::from(max) / u64::from(longest))
+                .unwrap_or(max)
+                .max(64)
+        };
+        // `max` is at most 4096, exact in `f32`; `longest` only needs to be close.
+        let scale = max as f32 / longest as f32;
+        (shrink(width), shrink(height), scale)
+    }
 
     /// Allocates and registers a new offscreen viewport render target.
     pub fn new(
@@ -262,8 +288,7 @@ impl ViewportRenderTarget {
         width: u32,
         height: u32,
     ) -> Self {
-        let width = width.clamp(64, 4096);
-        let height = height.clamp(64, 4096);
+        let (width, height, render_scale) = Self::fit(device, width, height);
         let (texture, scene, render_view, egui_view) =
             create_viewport_texture_and_views(device, width, height);
         let egui_texture_id =
@@ -276,6 +301,7 @@ impl ViewportRenderTarget {
             width,
             height,
             scene,
+            render_scale,
         }
     }
 
@@ -314,8 +340,8 @@ impl ViewportRenderTarget {
         width: u32,
         height: u32,
     ) {
-        let width = width.clamp(64, 4096);
-        let height = height.clamp(64, 4096);
+        let (width, height, render_scale) = Self::fit(device, width, height);
+        self.render_scale = render_scale;
         if self.width == width && self.height == height {
             return;
         }
@@ -1800,7 +1826,7 @@ impl WgpuViewportRenderer {
                     },
                     visible_foot_pivot,
                     aseprite,
-                );
+                )?;
                 // Only Aseprite sheets sample the pixels again (per-frame pivots); everything
                 // else needs just the GPU copy.
                 if uploaded.aseprite.is_none() {
@@ -1865,6 +1891,8 @@ impl WgpuViewportRenderer {
         })
     }
 
+    /// Uploads `image` as a texture, or `None` with a warning when the device cannot hold a
+    /// texture that size or the pixels do not fill it: wgpu would panic on either.
     fn upload_external(
         &self,
         device: &wgpu::Device,
@@ -1872,12 +1900,27 @@ impl WgpuViewportRenderer {
         image: engine_assets::ImageAsset,
         visible_foot_pivot: Vec2,
         aseprite: Option<AsepriteSheetMeta>,
-    ) -> ExternalTextureGpu {
+    ) -> Option<ExternalTextureGpu> {
         let engine_assets::ImageAsset {
             width: w,
             height: h,
             rgba8: rgba,
         } = image;
+        let max_side = device.limits().max_texture_dimension_2d;
+        if !(1..=max_side).contains(&w) || !(1..=max_side).contains(&h) {
+            log::warn!(
+                "viewport: a {w}x{h} image is not drawn; this GPU allows at most {max_side} \
+                 pixels a side"
+            );
+            return None;
+        }
+        if rgba_len(w, h) != Some(rgba.len()) {
+            log::warn!(
+                "viewport: a {w}x{h} image is not drawn; it has {} bytes of pixels, not {w}x{h}x4",
+                rgba.len()
+            );
+            return None;
+        }
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("patina_external_texture"),
             size: wgpu::Extent3d {
@@ -1914,7 +1957,7 @@ impl WgpuViewportRenderer {
             },
         );
         let bg = self.texture_bind_group(device, &tex);
-        ExternalTextureGpu {
+        Some(ExternalTextureGpu {
             texture: tex,
             bind_group: bg,
             width: w,
@@ -1922,7 +1965,7 @@ impl WgpuViewportRenderer {
             rgba,
             visible_foot_pivot,
             aseprite,
-        }
+        })
     }
 
     fn ensure_external_tileset(
@@ -2000,6 +2043,7 @@ impl WgpuViewportRenderer {
             width: inner.x,
             height: inner.y,
             scene,
+            render_scale: 1.0,
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("patina_studio_game_frame_parity_encoder"),
@@ -2079,12 +2123,16 @@ impl WgpuViewportRenderer {
         // A temporary isometric grid on an orthogonal game keeps its schematic overlay.
         let diamond_map = game_projection == GridProjection::Isometric2to1;
         let diamond = is_iso && diamond_map;
-        let zoom = if hide_editor_chrome {
+        // Panel pixels per world pixel: chrome (outlines, handles, grid lines) is sized in
+        // these, so it keeps its look on a texture shrunk to the device's limit.
+        let chrome_zoom = if hide_editor_chrome {
             // The game's own scale; `render_game_frame_to_texture` upscales the result.
             1.0
         } else {
             studio.camera().effective_px_scale().max(0.25)
         };
+        // Texture pixels per world pixel, which places everything drawn.
+        let zoom = chrome_zoom * target.render_scale;
         let active_cam_center = if hide_editor_chrome {
             game_frame_center(studio)
         } else {
@@ -2157,7 +2205,7 @@ impl WgpuViewportRenderer {
                 StudioTheme::PatinaDark => srgb_u8_to_linear([36, 42, 46, 255]),
                 StudioTheme::PatinaLight => srgb_u8_to_linear([176, 184, 188, 255]),
             };
-            let dot_sz = (2.0 / zoom).max(1.0);
+            let dot_sz = (2.0 / chrome_zoom).max(1.0);
             let (first, last) = local_cells(paint);
             for ty in first.y..=last.y {
                 for tx in first.x..=last.x {
@@ -2606,7 +2654,7 @@ impl WgpuViewportRenderer {
                     // The intersection bounds all coordinates to i32::MIN
                     // through i32::MAX + 1, exactly representable in f64.
                     let span = ((last - first).as_dvec2() * tile).as_vec2();
-                    let line_w = (1.0 / zoom).max(0.5);
+                    let line_w = (1.0 / chrome_zoom).max(0.5);
                     let grid_col = srgb_u8_to_linear([24, 52, 28, 48]);
                     let start = self.instances.len();
                     for x in first.x..=last.x {
@@ -3482,7 +3530,7 @@ impl WgpuViewportRenderer {
                     self.push_outline_rect(
                         *rect_min,
                         *rect_size,
-                        (1.5 / zoom).max(1.0),
+                        (1.5 / chrome_zoom).max(1.0),
                         srgb_u8_to_linear([61, 190, 163, 185]),
                     );
                     if !hide_editor_chrome
@@ -3503,7 +3551,7 @@ impl WgpuViewportRenderer {
                     let pin_min = p_view - pin_sz * 0.5;
                     let col = srgb_u8_to_linear(*color_rgba);
                     self.push_solid_rect_shaped(pin_min, pin_sz, col, 2.0);
-                    let cross = (2.0 / zoom).max(1.0);
+                    let cross = (2.0 / chrome_zoom).max(1.0);
                     self.push_solid_rect(
                         Vec2::new(p_view.x - 4.0, p_view.y - cross * 0.5),
                         Vec2::new(8.0, cross),
@@ -3583,7 +3631,7 @@ impl WgpuViewportRenderer {
                 self.push_outline_rect(
                     center - half,
                     half * 2.0,
-                    (1.5 / zoom).max(1.0),
+                    (1.5 / chrome_zoom).max(1.0),
                     srgb_u8_to_linear([252, 186, 68, 220]),
                 );
             }
@@ -3601,13 +3649,13 @@ impl WgpuViewportRenderer {
                 self.push_outline_rect(
                     center - Vec2::splat(far_r),
                     Vec2::splat(far_r * 2.0),
-                    (1.25 / zoom).max(0.9),
+                    (1.25 / chrome_zoom).max(0.9),
                     srgb_u8_to_linear([78, 214, 198, 128]),
                 );
                 self.push_outline_rect(
                     center - Vec2::splat(near_r),
                     Vec2::splat(near_r * 2.0),
-                    (1.75 / zoom).max(1.1),
+                    (1.75 / chrome_zoom).max(1.1),
                     srgb_u8_to_linear([110, 242, 224, 230]),
                 );
             }
@@ -3621,19 +3669,19 @@ impl WgpuViewportRenderer {
                 // Hide only the outline. Keep the transform handles and axes usable.
                 if studio.camera().show_bounds {
                     self.push_outline_rect(
-                        box_min - Vec2::splat(1.0 / zoom),
-                        box_size + Vec2::splat(2.0 / zoom),
-                        (3.0 / zoom).max(1.5),
+                        box_min - Vec2::splat(1.0 / chrome_zoom),
+                        box_size + Vec2::splat(2.0 / chrome_zoom),
+                        (3.0 / chrome_zoom).max(1.5),
                         srgb_u8_to_linear([8, 18, 14, 205]),
                     );
                     self.push_outline_rect(
                         box_min,
                         box_size,
-                        (1.75 / zoom).max(1.0),
+                        (1.75 / chrome_zoom).max(1.0),
                         [1.0, 1.0, 1.0, 1.0],
                     );
                 }
-                let hs = (6.0 / zoom).max(3.0);
+                let hs = (6.0 / chrome_zoom).max(3.0);
                 for corner in [
                     box_min,
                     Vec2::new(box_min.x + box_size.x, box_min.y),
@@ -3646,7 +3694,7 @@ impl WgpuViewportRenderer {
                         [1.0, 1.0, 1.0, 1.0],
                     );
                 }
-                let bar = (3.0 / zoom).max(1.5);
+                let bar = (3.0 / chrome_zoom).max(1.5);
                 let len = ts * 1.15;
                 self.push_solid_rect(
                     Vec2::new(foot_center.x, foot_center.y - bar * 0.5),
@@ -3662,7 +3710,7 @@ impl WgpuViewportRenderer {
                 self.push_outline_rect(
                     box_min,
                     box_size,
-                    (1.25 / zoom).max(0.75),
+                    (1.25 / chrome_zoom).max(0.75),
                     srgb_u8_to_linear([255, 255, 255, 160]),
                 );
             }
@@ -3707,7 +3755,7 @@ impl WgpuViewportRenderer {
                         self.push_outline_rect(
                             omin,
                             osize,
-                            (2.0 / zoom).max(1.0),
+                            (2.0 / chrome_zoom).max(1.0),
                             [1.0, 1.0, 1.0, 0.92],
                         );
                     } else {
@@ -3733,7 +3781,7 @@ impl WgpuViewportRenderer {
                         self.push_outline_rect(
                             cell_min,
                             cell_size,
-                            (2.0 / zoom).max(1.0),
+                            (2.0 / chrome_zoom).max(1.0),
                             srgb_u8_to_linear([242, 112, 95, 235]),
                         );
                     }
@@ -3753,7 +3801,7 @@ impl WgpuViewportRenderer {
             self.push_outline_rect(
                 cam_center - cam_half,
                 cam_half * 2.0,
-                (1.5 / zoom).max(1.0),
+                (1.5 / chrome_zoom).max(1.0),
                 srgb_u8_to_linear([218, 138, 82, 165]),
             );
         }
@@ -3949,10 +3997,16 @@ impl WgpuViewportRenderer {
                         height: a.height,
                         rgba8: a.rgba8.clone(),
                     };
+                    // Art this GPU cannot hold is remembered as missing, so it is not tried
+                    // again every frame. Its structure is then drawn as its entity, whose
+                    // sprite page is as large and so is refused too: the missing-sprite pin.
                     let tex = self.upload_external(device, queue, image, Vec2::ZERO, None);
-                    self.external_textures.insert(key.clone(), Some(tex));
+                    self.external_textures.insert(key.clone(), tex);
                 }
                 keep.insert(key.clone());
+                if !matches!(self.external_textures.get(&key), Some(Some(_))) {
+                    continue;
+                }
                 let size = Vec2::new(a.width as f32, a.height as f32);
                 let (lo, wh) = (
                     Vec2::new(q.src[0] as f32, q.src[1] as f32),
@@ -4154,6 +4208,137 @@ pub(crate) fn test_gpu() -> Option<(
         assert_eq!(format!("{:?}", info.backend).to_lowercase(), expected);
     }
     Some((guard, gpu))
+}
+
+/// A device from `gpu`'s adapter that allows textures of at most 2048 pixels a side, as a
+/// GLES 3.0 adapter Studio accepts may.
+#[cfg(test)]
+fn small_texture_device(gpu: &engine_render::GpuContext) -> (wgpu::Device, wgpu::Queue) {
+    let limits = wgpu::Limits {
+        max_texture_dimension_2d: 2048,
+        ..gpu.adapter.limits()
+    };
+    pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .unwrap()
+}
+
+/// Destruction art larger than the device allows, or whose pixels do not fill it, is refused
+/// with a warning instead of reaching wgpu, which panics on either.
+#[test]
+fn external_images_larger_than_the_device_allows_are_refused() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let (device, queue) = small_texture_device(&gpu);
+    let renderer = WgpuViewportRenderer::new(&device, &queue, &StudioAtlasData::build());
+    let upload = |w: u32, h: u32, len: usize| {
+        let image = engine_assets::ImageAsset {
+            width: w,
+            height: h,
+            rgba8: vec![255; len],
+        };
+        renderer.upload_external(&device, &queue, image, Vec2::ZERO, None)
+    };
+    let fits = upload(2048, 2, 2048 * 2 * 4).expect("an image at the limit uploads");
+    assert_eq!((fits.width, fits.height), (2048, 2));
+    assert!(upload(2049, 2, 2049 * 2 * 4).is_none());
+    assert!(upload(2, 3000, 2 * 3000 * 4).is_none());
+    assert!(upload(0, 2, 0).is_none());
+    assert!(upload(4, 4, 4 * 4 * 4 - 1).is_none(), "too few bytes");
+    assert!(upload(4, 4, 4 * 4 * 4 + 4).is_none(), "too many bytes");
+}
+
+/// The viewport panel's texture fits the device's texture limit, so a panel wider than a
+/// 2048-pixel GL adapter allows draws stretched instead of panicking in wgpu.
+#[test]
+fn the_viewport_texture_fits_the_devices_limit() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let (device, _queue) = small_texture_device(&gpu);
+    let mut ui = egui_wgpu::Renderer::new(
+        &device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        egui_wgpu::RendererOptions::default(),
+    );
+    let fitted = |t: &ViewportRenderTarget| (t.width, t.height, t.render_scale);
+    let mut target = ViewportRenderTarget::new(&device, &mut ui, 960, 560);
+    assert_eq!(fitted(&target), (960, 560, 1.0));
+    // Both sides shrink by one factor, keeping the panel's shape.
+    target.ensure_size(&device, &mut ui, 4096, 1024);
+    assert_eq!(fitted(&target), (2048, 512, 0.5));
+    assert_eq!(target.texture.width(), 2048);
+    target.ensure_size(&device, &mut ui, 1000, 8192);
+    assert_eq!(fitted(&target), (250, 2048, 0.25));
+    target.ensure_size(&device, &mut ui, 2048, 2048);
+    assert_eq!(fitted(&target), (2048, 2048, 1.0));
+    target.ensure_size(&device, &mut ui, 5000, 10);
+    assert_eq!((target.width, target.height), (2048, 64));
+    assert_eq!(
+        ViewportRenderTarget::new(&device, &mut ui, 4096, 4096).width,
+        2048
+    );
+}
+
+/// A target drawn at half scale shows the same world as a full-size one, at half the pixels:
+/// the stretched texture then agrees with where the panel maps the pointer.
+#[test]
+fn a_scaled_viewport_texture_shows_the_panels_whole_world() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let mut studio = StudioState::new_with_sample();
+    *studio.camera_show_grid_mut() = false;
+    *studio.camera_show_frame_mut() = false;
+    let mut shot = |width: u32, height: u32, render_scale: f32| {
+        let (texture, scene, render_view, egui_view) =
+            create_viewport_texture_and_views(&gpu.device, width, height);
+        let target = ViewportRenderTarget {
+            texture,
+            render_view,
+            egui_view,
+            egui_texture_id: egui::TextureId::default(),
+            width,
+            height,
+            scene,
+            render_scale,
+        };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.render(
+            &gpu.device,
+            &gpu.queue,
+            &mut encoder,
+            &target,
+            &studio,
+            None,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        engine_render::read_texture_rgba8(&gpu, &target.texture).unwrap()
+    };
+    let full = shot(640, 360, 1.0);
+    let half = shot(320, 180, 0.5);
+    fn px(img: &[u8], w: usize, x: usize, y: usize) -> &[u8] {
+        &img[(y * w + x) * 4..][..4]
+    }
+    let mut same = 0;
+    for y in 0..180 {
+        for x in 0..320 {
+            let h = px(&half, 320, x, y);
+            if (0..2).any(|dy| (0..2).any(|dx| px(&full, 640, 2 * x + dx, 2 * y + dy) == h)) {
+                same += 1;
+            }
+        }
+    }
+    assert!(
+        same * 10 >= 320 * 180 * 9,
+        "{same} of {} pixels match",
+        320 * 180
+    );
 }
 
 #[test]
@@ -4731,6 +4916,7 @@ mod glow_tests {
                 width: 640,
                 height: 360,
                 scene,
+                render_scale: 1.0,
             };
             let mut encoder = device.create_command_encoder(&Default::default());
             let stats =

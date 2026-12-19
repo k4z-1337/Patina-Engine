@@ -2991,8 +2991,10 @@ fn draw_central_workspace(
             workspace::view_controls(ui, studio, ui_state, compact_width);
             let avail = ui.available_size();
             let ppp = ctx.pixels_per_point();
-            let px_w = ((avail.x * ppp).round() as u32).clamp(64, 4096);
-            let px_h = ((avail.y * ppp).round() as u32).clamp(64, 4096);
+            // The panel's own size: the render target fits it to the device's texture limit
+            // with one scale for both sides, so the drawn world matches the pointer's.
+            let px_w = ((avail.x * ppp).round() as u32).max(64);
+            let px_h = ((avail.y * ppp).round() as u32).max(64);
             ui_state.viewport_pixel_size = [px_w, px_h];
 
             if studio.pending_fit_to_map && avail.x > 120.0 && avail.y > 120.0 {

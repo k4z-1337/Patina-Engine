@@ -1548,6 +1548,7 @@ dependencies = [
  "getrandom 0.2.17",
  "glam 0.34.3",
  "png",
+ "pollster",
  "serde",
  "serde_json",
  "tempfile",
