@@ -21,16 +21,20 @@
 mod extract;
 mod gpu_cache;
 mod pass;
+mod resources;
+
+pub use resources::apply_authored_render_resources_3d;
 
 pub use engine_mesh::{
     HeightFogEvalParams3d, HeightFogSample3d, HeightFogSettings3d, SkyDomeSettings3d,
     compute_base_fog_inscatter_linear, evaluate_exponential_height_fog_cpu,
 };
 pub use extract::{
-    DirectionalShadowSettings3d, ExtractedAtmosphere3d, ExtractedCamera3d, ExtractedDirLight3d,
-    ExtractedLightRig3d, ExtractedLocalLight3d, ExtractedLocalLightKind3d, ExtractedMeshItem3d,
-    ExtractedScene3d, MAX_DIR_LIGHTS_3D, MAX_HIERARCHY_DEPTH_3D, MAX_LOCAL_LIGHTS_3D,
-    ShadowCaster3d, SpawnedGltfScene, extract_mesh3d, sanitize_spot_cone_cosines, spawn_gltf_scene,
+    Camera3dOverride, CameraRef3d, DirectionalShadowSettings3d, ExtractedAtmosphere3d,
+    ExtractedCamera3d, ExtractedDirLight3d, ExtractedLightRig3d, ExtractedLocalLight3d,
+    ExtractedLocalLightKind3d, ExtractedMeshItem3d, ExtractedScene3d, ExtractionReport3d,
+    MAX_DIR_LIGHTS_3D, MAX_HIERARCHY_DEPTH_3D, MAX_LOCAL_LIGHTS_3D, ShadowCaster3d,
+    SpawnedGltfScene, extract_mesh3d, sanitize_spot_cone_cosines, spawn_gltf_scene,
     yup_meters_to_ground_light,
 };
 pub use gpu_cache::{CpuMipLevel, Mesh3dGpuCache, build_cpu_mipmap_chain};

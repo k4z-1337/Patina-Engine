@@ -1307,7 +1307,7 @@ impl Mesh3dState {
                     loc.color_times_intensity.x,
                     loc.color_times_intensity.y,
                     loc.color_times_intensity.z,
-                    loc.bands.max(1) as f32,
+                    loc.bands as f32,
                 ],
                 direction_kind: [dir_yup.x, dir_yup.y, dir_yup.z, is_spot],
                 cone_cosines: [cos_inner, cos_outer, 0.0, 0.0],

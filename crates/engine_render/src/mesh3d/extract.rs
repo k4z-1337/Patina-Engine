@@ -1,5 +1,8 @@
 //! 3D scene and unified light-rig extraction (`ADR-0010` §4.0, §4.1.2 & §5.1).
 
+mod authored;
+pub use authored::{Camera3dOverride, CameraRef3d, ExtractionReport3d};
+use engine_core::RenderOrderKey3d;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,7 +17,7 @@ use engine_mesh::{
     MAX_GLTF_HIERARCHY_DEPTH, Mesh3d, MeshAsset, MeshInstanceGpu, ShadowCascadeCount3d,
     SkyDomeSettings3d, SkyMode3d, StandardMaterial3d, is_mirrored_winding,
 };
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::components::PointLight2d;
 use crate::extract::interpolated_world_matrix;
@@ -162,7 +165,9 @@ pub struct ShadowCaster3d(pub bool);
 /// Extracted active 3D camera for the current frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedCamera3d {
-    /// Deterministic camera entity bits.
+    /// Portable camera identity or the editor/legacy view discriminator.
+    pub camera_ref: CameraRef3d,
+    /// Root scene ID for authored views, zero for editor, local bits for legacy.
     pub entity_bits: u64,
     /// Camera component snapshot.
     pub camera: Camera3d,
@@ -173,7 +178,9 @@ pub struct ExtractedCamera3d {
 /// Extracted directional light converted into right-handed Y-up coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExtractedDirLight3d {
-    /// Deterministic entity bits.
+    /// Complete source order, including glTF indices where present.
+    pub order_key: RenderOrderKey3d,
+    /// Root scene ID for authored draws or legacy entity bits.
     pub stable_id: u64,
     /// Unit vector **toward** the light in right-handed Y-up space (`xyh_to_yup(direction)`).
     pub direction_yup: Vec3,
@@ -204,7 +211,9 @@ pub enum ExtractedLocalLightKind3d {
 /// Extracted local (`PointLight2d` or `SpotLight`) light converted into right-handed Y-up metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExtractedLocalLight3d {
-    /// Deterministic entity bits.
+    /// Complete source order, including glTF indices where present.
+    pub order_key: RenderOrderKey3d,
+    /// Root scene ID for authored draws or legacy entity bits.
     pub stable_id: u64,
     /// Light centre in right-handed Y-up metres (`ppm.xyh_to_yup_meters(center_xyh_px)`).
     pub position_yup: Vec3,
@@ -212,7 +221,8 @@ pub struct ExtractedLocalLight3d {
     pub color_times_intensity: Vec3,
     /// Reach radius in Y-up metres (`radius_px * ppm.meters_per_pixel()`, `> 0`).
     pub radius_m: f32,
-    /// Radial ceiling-quantization band count (`>= 1`, matching `ADR-0007` `light_band`).
+    /// Authored Light3d uses 0 for continuous falloff. Legacy point/spot
+    /// lights keep positive ceiling-quantization counts (ADR-0007).
     pub bands: u32,
     /// Omnidirectional point vs cone-attenuated spot profile.
     pub kind: ExtractedLocalLightKind3d,
@@ -236,36 +246,7 @@ pub fn yup_meters_to_ground_light(
     )
 }
 
-/// Panic-free spot-cone half-angle sanitizer (`ADR-0010` `M5`):
-/// - Rejects any non-finite (`NaN`, `±Inf`) `inner_deg` or `outer_deg` and any zero-volume
-///   `outer_deg <= 0.0` (`None`), never invoking `f32::clamp(lo, hi)`.
-/// - Clamps `outer_deg` to `(0.0, 180.0]` and `inner_deg` into `[0.0, outer_clamped]` (so inverted
-///   `inner_deg > outer_deg` collapses cleanly to a crisp step cone `cos_inner == cos_outer`),
-///   evaluating cosines in `f64` and guaranteeing `1.0 >= cos_inner >= cos_outer >= -1.0`.
-#[inline]
-pub fn sanitize_spot_cone_cosines(inner_deg: f32, outer_deg: f32) -> Option<(f32, f32)> {
-    if !(inner_deg.is_finite() && outer_deg.is_finite() && outer_deg > 0.0) {
-        return None;
-    }
-    let outer_clamped = if outer_deg > 180.0 { 180.0 } else { outer_deg };
-    let inner_nonneg = if inner_deg < 0.0 { 0.0 } else { inner_deg };
-    let inner_clamped = if inner_nonneg > outer_clamped {
-        outer_clamped
-    } else {
-        inner_nonneg
-    };
-    let cos_inner = f64::from(inner_clamped).to_radians().cos() as f32;
-    let cos_outer = f64::from(outer_clamped).to_radians().cos() as f32;
-    if !(cos_inner.is_finite() && cos_outer.is_finite()) {
-        return None;
-    }
-    let (ci, co) = if cos_inner < cos_outer {
-        (cos_outer, cos_outer)
-    } else {
-        (cos_inner, cos_outer)
-    };
-    Some((ci, co))
-}
+pub use engine_mesh::sanitize_spot_cone_cosines;
 
 #[inline]
 fn decode_srgb_light_color_checked(c: engine_core::Color) -> Option<Vec3> {
@@ -283,9 +264,9 @@ fn decode_srgb_light_color_checked(c: engine_core::Color) -> Option<Vec3> {
 /// `SkyLight` + `ADR-0007` `E_ref(+Y)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedLightRig3d {
-    /// Visible directional lights sorted deterministically by entity id.
+    /// Visible directional lights sorted by full source key in authored worlds, by entity ID otherwise.
     pub directionals: Vec<ExtractedDirLight3d>,
-    /// Visible local point and spot lights converted to Y-up metres, sorted deterministically by entity id.
+    /// Visible local point and spot lights converted to Y-up metres, sorted by full source key in authored worlds, by entity ID otherwise.
     pub locals: Vec<ExtractedLocalLight3d>,
     /// Hemispherical sky light resource.
     pub sky: SkyLight,
@@ -326,7 +307,9 @@ impl Default for ExtractedLightRig3d {
 /// One extracted visible `Mesh3d` entity ready for frustum culling and GPU batching.
 #[derive(Debug, Clone)]
 pub struct ExtractedMeshItem3d {
-    /// Deterministic entity bits.
+    /// Complete source order, including glTF indices where present.
+    pub order_key: RenderOrderKey3d,
+    /// Root scene ID for authored draws or legacy entity bits.
     pub entity_bits: u64,
     /// Geometry handle.
     pub mesh: Handle<MeshAsset>,
@@ -366,6 +349,8 @@ pub struct ExtractedAtmosphere3d {
 /// the zero-allocation, byte-identical 2D off-pin (`ADR-0010` §4.0 & §6).
 #[derive(Debug, Clone)]
 pub struct ExtractedScene3d {
+    /// Counts and key audit for this exact snapshot.
+    pub report: ExtractionReport3d,
     /// Active 3D camera owning the 3D route.
     pub camera: ExtractedCamera3d,
     /// Unified 3D light rig.
@@ -374,11 +359,11 @@ pub struct ExtractedScene3d {
     pub shadow_settings: Option<DirectionalShadowSettings3d>,
     /// Optional Milestone `M6` procedural sky-dome & analytical 3D height-fog snapshot.
     pub atmosphere: ExtractedAtmosphere3d,
-    /// Visible `Mesh3d` entities sorted deterministically by `entity_bits`.
+    /// Visible `Mesh3d` entities sorted by `order_key`.
     pub meshes: Vec<ExtractedMeshItem3d>,
-    /// Per-frame memoization table `(world_matrix, root_depth)` reused across frames to avoid
+    /// Per-frame matrix, orientation and depth cache reused across frames to avoid
     /// per-frame `HashMap` reallocations while keeping `MAX_HIERARCHY_DEPTH_3D` order-independent.
-    pub(crate) interp_cache: HashMap<u64, (Mat4, usize)>,
+    interp_cache: HashMap<u64, WorldFrame3d>,
     /// Scratch ancestor walk buffer reused across frames.
     pub(crate) scratch_chain: Vec<Entity>,
 }
@@ -540,18 +525,48 @@ pub fn spawn_gltf_scene(
     }
 }
 
+// A rotated child of a nonuniformly scaled parent can have a sheared
+// world matrix. Use the full matrix for positions and vertices, but
+// compose rotations independently for camera and light directions.
+#[derive(Debug, Clone, Copy)]
+struct WorldFrame3d {
+    matrix: Mat4,
+    rotation: Quat,
+    depth: usize,
+}
+
 #[inline]
-fn local_interpolated_matrix_3d(entity: Entity, world: &World, alpha: f32, is_root: bool) -> Mat4 {
+fn local_frame_3d(
+    entity: Entity,
+    world: &World,
+    alpha: f32,
+    is_root: bool,
+    authored: bool,
+) -> Option<(Mat4, Quat)> {
     let tr = world.get::<&Transform>(entity).ok();
     let prev = world.get::<&PreviousTransform>(entity).ok();
-    match (tr.as_deref(), prev.as_deref()) {
-        (Some(t), Some(p)) => Transform::interpolate(&p.0, t, alpha).compute_matrix(),
-        (Some(t), None) => t.compute_matrix(),
-        (None, _) if is_root => world
-            .get::<&GlobalTransform>(entity)
-            .map_or(Mat4::IDENTITY, |g| g.0),
-        (None, _) => Mat4::IDENTITY,
+    let Some(t) = tr.as_deref() else {
+        if is_root && let Ok(g) = world.get::<&GlobalTransform>(entity) {
+            let det = g.0.determinant();
+            if g.0.is_finite() && det.is_finite() && det != 0.0 {
+                return Some((g.0, g.0.to_scale_rotation_translation().1));
+            }
+            return (!authored).then_some((g.0, Quat::IDENTITY));
+        }
+        return Some((Mat4::IDENTITY, Quat::IDENTITY));
+    };
+    if authored
+        && (!authored::unit(t.rotation)
+            || prev
+                .as_deref()
+                .is_some_and(|p| !authored::unit(p.0.rotation)))
+    {
+        return None;
     }
+    let local = prev
+        .as_deref()
+        .map_or(*t, |p| Transform::interpolate(&p.0, t, alpha));
+    Some((local.compute_matrix(), local.rotation))
 }
 
 /// Evaluates `Mesh3d` / `Camera3d` world matrices **root-first** along `Parent` chains at
@@ -565,23 +580,27 @@ fn resolve_interpolated_world_matrix_3d(
     entity: Entity,
     world: &World,
     alpha: f32,
-    cache: &mut HashMap<u64, (Mat4, usize)>,
+    authored: bool,
+    cache: &mut HashMap<u64, WorldFrame3d>,
     scratch_chain: &mut Vec<Entity>,
-) -> Option<Mat4> {
+) -> Option<WorldFrame3d> {
     let leaf_bits = entity.to_bits().get();
-    if let Some(&(cached_mat, _depth)) = cache.get(&leaf_bits) {
-        return Some(cached_mat);
+    if let Some(&cached) = cache.get(&leaf_bits) {
+        return Some(cached);
     }
 
     scratch_chain.clear();
     let mut cur = entity;
-    let mut anchor_world = Mat4::IDENTITY;
-    let mut anchor_depth: usize = 0;
+    let mut frame = WorldFrame3d {
+        matrix: Mat4::IDENTITY,
+        rotation: Quat::IDENTITY,
+        depth: 0,
+    };
 
     loop {
         let cur_bits = cur.to_bits().get();
-        if let Some(&(cached_mat, cached_depth)) = cache.get(&cur_bits) {
-            let total_depth = cached_depth.saturating_add(scratch_chain.len());
+        if let Some(&cached) = cache.get(&cur_bits) {
+            let total_depth = cached.depth.saturating_add(scratch_chain.len());
             if total_depth > MAX_HIERARCHY_DEPTH_3D {
                 if !WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D.swap(true, Ordering::Relaxed) {
                     log::warn!(
@@ -597,8 +616,7 @@ fn resolve_interpolated_world_matrix_3d(
                 }
                 return None;
             }
-            anchor_world = cached_mat;
-            anchor_depth = cached_depth;
+            frame = cached;
             break;
         }
         if scratch_chain.contains(&cur) {
@@ -629,20 +647,22 @@ fn resolve_interpolated_world_matrix_3d(
         scratch_chain.push(cur);
         match world.get::<&Parent>(cur) {
             Ok(p) if world.contains(p.0) => cur = p.0,
+            Ok(_) if authored => return None,
             _ => break,
         }
     }
 
-    for (i, &node) in scratch_chain.iter().rev().enumerate() {
-        let is_root = i == 0 && anchor_depth == 0;
-        let local_mat = local_interpolated_matrix_3d(node, world, alpha, is_root);
-        anchor_world *= local_mat;
-        anchor_depth += 1;
-        debug_assert!(anchor_depth <= MAX_HIERARCHY_DEPTH_3D);
-        cache.insert(node.to_bits().get(), (anchor_world, anchor_depth));
+    for &node in scratch_chain.iter().rev() {
+        let (matrix, rotation) = local_frame_3d(node, world, alpha, frame.depth == 0, authored)?;
+        frame.matrix *= matrix;
+        if authored {
+            frame.rotation = (frame.rotation * rotation).normalize();
+        }
+        frame.depth += 1;
+        debug_assert!(frame.depth <= MAX_HIERARCHY_DEPTH_3D);
+        cache.insert(node.to_bits().get(), frame);
     }
-
-    Some(anchor_world)
+    Some(frame)
 }
 
 fn unparented_or_fallback_transform_3d(entity: Entity, world: &World, alpha: f32) -> Transform {
@@ -676,64 +696,86 @@ fn interpolate_camera_transform_3d(
     entity: Entity,
     world: &World,
     alpha: f32,
-    cache: &mut HashMap<u64, (Mat4, usize)>,
+    authored: bool,
+    cache: &mut HashMap<u64, WorldFrame3d>,
     scratch_chain: &mut Vec<Entity>,
-) -> Transform {
+) -> Option<Transform> {
     if world.get::<&Parent>(entity).is_err() {
-        return unparented_or_fallback_transform_3d(entity, world, alpha);
+        return Some(unparented_or_fallback_transform_3d(entity, world, alpha));
     }
-    let Some(world_mat) =
-        resolve_interpolated_world_matrix_3d(entity, world, alpha, cache, scratch_chain)
+    let Some(frame) =
+        resolve_interpolated_world_matrix_3d(entity, world, alpha, authored, cache, scratch_chain)
     else {
-        return unparented_or_fallback_transform_3d(entity, world, alpha);
+        return (!authored).then(|| unparented_or_fallback_transform_3d(entity, world, alpha));
     };
-    let (scale, rotation, position) = world_mat.to_scale_rotation_translation();
-    Transform {
+    if authored {
+        let m = frame.matrix;
+        let det = m.determinant();
+        if !m.is_finite() || !det.is_finite() || det <= 0.0 {
+            return None;
+        }
+        return Some(Transform {
+            position: m.w_axis.truncate(),
+            rotation: frame.rotation,
+            scale: Vec3::new(m.x_axis.length(), m.y_axis.length(), m.z_axis.length()),
+        });
+    }
+    let (scale, rotation, position) = frame.matrix.to_scale_rotation_translation();
+    Some(Transform {
         position,
         rotation: rotation.normalize(),
         scale,
-    }
+    })
 }
 
 /// Extracts the active [`Camera3d`], visible [`Mesh3d`] entities, and unified 3D light rig into
 /// `render_world` as [`ExtractedScene3d`].
 ///
 /// ### Zero-Regression 2D Guarantee (`ADR-0010` §4.0 & §6)
-/// When no active visible `Camera3d` exists in `world`, this function removes any stale
-/// `ExtractedScene3d` and returns **immediately** without querying lights or meshes or allocating
+/// In an unmarked world without an override or active visible camera, remove any stale
+/// `ExtractedScene3d` and return **immediately** without querying lights or meshes or allocating
 /// heap memory.
 pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resources) {
-    let winning_camera_entity = {
-        let mut q = world.query::<(
-            Entity,
-            &Camera3d,
-            Option<&Visibility>,
-            Option<&InheritedVisibility>,
-        )>();
-        let mut best: Option<(i32, u64, Entity, Camera3d)> = None;
-        for (entity, cam, vis, inh) in q.iter() {
-            if !cam.active || hidden(vis, inh) {
-                continue;
-            }
-            let bits = entity.to_bits().get();
-            let key = (cam.order, bits);
-            if best.as_ref().is_none_or(|(bo, bb, _, _)| key < (*bo, *bb)) {
-                best = Some((cam.order, bits, entity, cam.clone()));
-            }
+    let mut order = match authored::Order::inspect(world, res) {
+        Ok(order) => order,
+        Err(error) => {
+            render_world.remove::<ExtractedScene3d>();
+            render_world.insert(ExtractionReport3d {
+                authored: true,
+                first_error: Some(error),
+                ..Default::default()
+            });
+            return;
         }
-        best
     };
-
-    let Some((_, cam_bits, cam_entity, camera)) = winning_camera_entity else {
+    if !order.report.authored {
+        render_world.remove::<ExtractionReport3d>();
+    }
+    let Some(authored::CameraChoice {
+        reference,
+        source,
+        camera,
+    }) = order.camera(world, res)
+    else {
         render_world.remove::<ExtractedScene3d>();
+        if order.report.authored {
+            render_world.insert(order.report);
+        }
         return;
+    };
+    let cam_bits = match reference {
+        CameraRef3d::Authored(key) => key.scene_entity,
+        CameraRef3d::Editor => 0,
+        CameraRef3d::Unkeyed(bits) => bits,
     };
 
     // Reuse previous frame's vectors & interpolation memoization allocations when already active.
     let mut scene = render_world
         .remove::<ExtractedScene3d>()
         .unwrap_or_else(|| ExtractedScene3d {
+            report: order.report,
             camera: ExtractedCamera3d {
+                camera_ref: reference,
                 entity_bits: cam_bits,
                 camera: camera.clone(),
                 transform: Transform::IDENTITY,
@@ -749,14 +791,28 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
     scene.scratch_chain.clear();
 
     let alpha = res.get::<Time>().map_or(1.0, Time::fixed_alpha);
-    let cam_transform = interpolate_camera_transform_3d(
-        cam_entity,
-        world,
-        alpha,
-        &mut scene.interp_cache,
-        &mut scene.scratch_chain,
-    );
+    let cam_transform = match source {
+        authored::CameraSource::World(cam_entity) => interpolate_camera_transform_3d(
+            cam_entity,
+            world,
+            alpha,
+            order.report.authored,
+            &mut scene.interp_cache,
+            &mut scene.scratch_chain,
+        ),
+        authored::CameraSource::Override(transform) => Some(transform),
+    };
+    // Do not fall through to another lens or leave a stale scene available
+    // when the selected view cannot supply a finite, rigid camera basis.
+    let Some(cam_transform) =
+        cam_transform.filter(|t| !order.report.authored || authored::valid_pose(*t))
+    else {
+        order.report.invalid_transforms += 1;
+        render_world.insert(order.report);
+        return;
+    };
     scene.camera = ExtractedCamera3d {
+        camera_ref: reference,
         entity_bits: cam_bits,
         camera,
         transform: cam_transform,
@@ -782,6 +838,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         clock_phase_radians,
     };
     scene.meshes.clear();
+    order.lights(world, alpha, &mut scene);
 
     // Extract 3D light rig independently of 2D `LookSettings::lighting.enabled` (`ADR-0010` §5.1).
     {
@@ -792,19 +849,27 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             Option<&InheritedVisibility>,
         )>();
         for (entity, light, vis, inh) in q.iter() {
-            if hidden(vis, inh)
-                || light.intensity <= 0.0
-                || !light.intensity.is_finite()
+            order.report.directionals += 1;
+            if hidden(vis, inh) || light.intensity <= 0.0 {
+                continue;
+            }
+            let Some(key) = order.key(entity) else {
+                continue;
+            };
+            if !light.intensity.is_finite()
                 || !light.direction.is_finite()
                 || !light.color.is_finite()
             {
+                order.report.invalid_lights += 1;
                 continue;
             }
             let dir_yup = world_space::xyh_to_yup(light.direction)
                 .try_normalize()
                 .unwrap_or(Vec3::Y);
+            order.report.eligible_directionals += 1;
             scene.lights.directionals.push(ExtractedDirLight3d {
-                stable_id: entity.to_bits().get(),
+                order_key: key,
+                stable_id: key.scene_entity,
                 direction_yup: dir_yup,
                 color_times_intensity: light.color * light.intensity,
                 intensity: light.intensity,
@@ -815,7 +880,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
     scene
         .lights
         .directionals
-        .sort_unstable_by_key(|d| d.stable_id);
+        .sort_unstable_by_key(|d| d.order_key);
 
     let look = res.get::<LookSettings>();
     let lighting_settings = look.map_or_else(LightingSettings::default, |l| l.lighting);
@@ -848,22 +913,32 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             Option<&InheritedVisibility>,
         )>();
         for (entity, light, height, transform, previous, global, parent, vis, inh) in q.iter() {
-            if hidden(vis, inh)
-                || !(light.radius.is_finite() && light.radius > 0.0)
+            order.report.locals += 1;
+            if hidden(vis, inh) || light.intensity <= 0.0 {
+                continue;
+            }
+            let Some(key) = order.key(entity) else {
+                continue;
+            };
+            if !(light.radius.is_finite() && light.radius > 0.0)
                 || !(light.intensity.is_finite() && light.intensity > 0.0)
             {
+                order.report.invalid_lights += 1;
                 continue;
             }
             let Some(linear_rgb) = decode_srgb_light_color_checked(light.color) else {
+                order.report.invalid_lights += 1;
                 continue;
             };
             let lh = height.copied().unwrap_or(default_point_height);
             if !lh.height.is_finite() {
+                order.report.invalid_lights += 1;
                 continue;
             }
             let world_matrix =
                 interpolated_world_matrix(transform, previous, global, parent, alpha);
             if !world_matrix.is_finite() {
+                order.report.invalid_transforms += 1;
                 continue;
             }
             let plane = Vec2::new(world_matrix.w_axis.x, world_matrix.w_axis.y);
@@ -876,10 +951,13 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
                 && radius_m > 0.0
                 && color_times_intensity.is_finite())
             {
+                order.report.invalid_lights += 1;
                 continue;
             }
+            order.report.eligible_locals += 1;
             scene.lights.locals.push(ExtractedLocalLight3d {
-                stable_id: entity.to_bits().get(),
+                order_key: key,
+                stable_id: key.scene_entity,
                 position_yup,
                 color_times_intensity,
                 radius_m,
@@ -901,34 +979,46 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             Option<&InheritedVisibility>,
         )>();
         for (entity, spot, height, transform, previous, global, parent, vis, inh) in q.iter() {
-            if hidden(vis, inh)
-                || !(spot.radius.is_finite() && spot.radius > 0.0)
+            order.report.locals += 1;
+            if hidden(vis, inh) || spot.intensity <= 0.0 {
+                continue;
+            }
+            let Some(key) = order.key(entity) else {
+                continue;
+            };
+            if !(spot.radius.is_finite() && spot.radius > 0.0)
                 || !(spot.intensity.is_finite() && spot.intensity > 0.0)
                 || !spot.direction.is_finite()
             {
+                order.report.invalid_lights += 1;
                 continue;
             }
             let Some(linear_rgb) = decode_srgb_light_color_checked(spot.color) else {
+                order.report.invalid_lights += 1;
                 continue;
             };
             let Some(direction_yup) = world_space::xyh_to_yup(spot.direction).try_normalize()
             else {
+                order.report.invalid_lights += 1;
                 continue;
             };
             let Some((cos_inner, cos_outer)) =
                 sanitize_spot_cone_cosines(spot.inner_deg, spot.outer_deg)
             else {
+                order.report.invalid_lights += 1;
                 continue;
             };
             let lh = height
                 .copied()
                 .unwrap_or_else(|| LightHeight::screen(spot.height));
             if !lh.height.is_finite() {
+                order.report.invalid_lights += 1;
                 continue;
             }
             let world_matrix =
                 interpolated_world_matrix(transform, previous, global, parent, alpha);
             if !world_matrix.is_finite() {
+                order.report.invalid_transforms += 1;
                 continue;
             }
             let plane = Vec2::new(world_matrix.w_axis.x, world_matrix.w_axis.y);
@@ -941,10 +1031,13 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
                 && radius_m > 0.0
                 && color_times_intensity.is_finite())
             {
+                order.report.invalid_lights += 1;
                 continue;
             }
+            order.report.eligible_locals += 1;
             scene.lights.locals.push(ExtractedLocalLight3d {
-                stable_id: entity.to_bits().get(),
+                order_key: key,
+                stable_id: key.scene_entity,
                 position_yup,
                 color_times_intensity,
                 radius_m,
@@ -959,7 +1052,7 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
     }
     scene.lights.locals.sort_by_key(|l| {
         (
-            l.stable_id,
+            l.order_key,
             matches!(l.kind, ExtractedLocalLightKind3d::Spot { .. }),
         )
     });
@@ -1039,19 +1132,34 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             Option<&InheritedVisibility>,
         )>();
         for (entity, mesh3d, shadow_override, vis, inh) in q.iter() {
+            order.report.meshes += 1;
+            let Some(key) = order.key(entity) else {
+                continue;
+            };
             if hidden(vis, inh) {
                 continue;
             }
-            let Some(world_matrix) = resolve_interpolated_world_matrix_3d(
+            let Some(WorldFrame3d {
+                matrix: world_matrix,
+                ..
+            }) = resolve_interpolated_world_matrix_3d(
                 entity,
                 world,
                 alpha,
+                order.report.authored,
                 &mut scene.interp_cache,
                 &mut scene.scratch_chain,
-            ) else {
+            )
+            else {
+                order.report.invalid_transforms += 1;
                 continue;
             };
-            if !world_matrix.is_finite() {
+            if !world_matrix.is_finite()
+                || (order.report.authored
+                    && (!world_matrix.determinant().is_finite()
+                        || world_matrix.determinant() == 0.0))
+            {
+                order.report.invalid_transforms += 1;
                 continue;
             }
             let mut instance = MeshInstanceGpu::from_world_matrix(world_matrix, mesh3d.tint);
@@ -1062,8 +1170,10 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             let cast_shadows = mesh3d.cast_shadows && shadow_override.is_none_or(|ov| ov.0);
             let blend_shadow_opted_in =
                 mesh3d.cast_shadows && shadow_override.is_some_and(|ov| ov.0);
+            order.report.eligible_meshes += 1;
             scene.meshes.push(ExtractedMeshItem3d {
-                entity_bits: entity.to_bits().get(),
+                order_key: key,
+                entity_bits: key.scene_entity,
                 mesh: mesh3d.mesh.clone(),
                 materials: mesh3d.materials.clone(),
                 world_matrix,
@@ -1074,7 +1184,11 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
             });
         }
     }
-    scene.meshes.sort_unstable_by_key(|m| m.entity_bits);
+    scene.meshes.sort_unstable_by_key(|m| m.order_key);
+    scene.report = order.report;
+    if scene.report.authored {
+        render_world.insert(scene.report);
+    }
 
     render_world.insert(scene);
 }
