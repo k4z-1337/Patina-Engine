@@ -1,6 +1,7 @@
-//! Transient projection and diagnostics of one map. Hosts keep one [`Viewport`] with the held
-//! map (including while parked) and lend it to every client. The caller owns
-//! the logical camera center. A pan survives undo and a rounded screen
+//! Transient 2D projection, 3D editor camera and diagnostics of one map.
+//! Hosts keep one [`Viewport`] with the held map (including while parked)
+//! and lend it to every client. The caller owns
+//! the 2D logical camera center. A pan survives undo and a rounded screen
 //! coordinate never feeds back on a projection switch.
 //! Neither the viewport nor its history is part of a saved scene.
 
@@ -8,8 +9,8 @@
 // Keep the field declaration and Serde validation shared, but enter through a
 // map visitor so even a history command must name its operation.
 macro_rules! named_object {
-    ($(#[$attr:meta])* pub $kind:ident $name:ident $body:tt) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+    (@derive [$($extra:ident),*] $(#[$attr:meta])* pub $kind:ident $name:ident $body:tt) => {
+        #[derive(Clone, Copy, Debug, PartialEq, $($extra,)* serde::Serialize)]
         $(#[$attr])*
         pub $kind $name $body
 
@@ -37,10 +38,17 @@ macro_rules! named_object {
             }
         }
     };
+    // Studio controls retain Eq. Camera operations carry floating point inputs.
+    ($($declaration:tt)*) => {
+        named_object! { @derive [Eq] $($declaration)* }
+    };
 }
 
+pub mod geometry3d;
+pub mod gizmo3d;
 pub mod layers;
 pub mod studio;
+use geometry3d::EditorPose3d;
 pub use layers::{LayerSet, MAX_VIEW_LAYERS};
 use studio::{StudioControls, StudioPatch};
 
@@ -85,12 +93,15 @@ impl TryFrom<String> for DiagnosticsMode {
 }
 
 named_object! {
+    @derive []
     /// Explicit targets make retries unambiguous. Empty struct variants
     /// reject stray fields on history commands too.
     #[serde(tag = "op", deny_unknown_fields)]
     pub enum ViewportOp {
         #[serde(rename = "viewport.set_projection")]
         SetProjection { projection: GridProjection },
+        #[serde(rename = "viewport.set_camera_3d")]
+        SetCamera3d { position_m: [f64; 3], rotation_xyzw: [f64; 4] },
         #[serde(rename = "viewport.set_diagnostics")]
         SetDiagnostics { mode: DiagnosticsMode },
         #[serde(rename = "viewport.studio")]
@@ -99,6 +110,38 @@ named_object! {
         Undo {},
         #[serde(rename = "viewport.redo")]
         Redo {},
+    }
+}
+
+impl ComponentRegistry {
+    /// Keep the two view schemas identical apart from the dimension-specific
+    /// command. The rotation is validated jointly, before and after narrowing.
+    #[must_use]
+    pub fn viewport_ops_schema_3d() -> serde_json::Value {
+        use serde_json::json;
+        let mut schema = Self::viewport_ops_schema();
+        let EditorPose3d {
+            position_m,
+            rotation_xyzw,
+        } = EditorPose3d::default();
+        let camera = json!(ViewportOp::SetCamera3d {
+            position_m,
+            rotation_xyzw
+        });
+        // The first variant of viewport_ops_schema is the grid projection.
+        schema["items"]["oneOf"][0] = json!({
+            "additionalProperties":false,
+            "properties":{
+                "op":{"const":camera["op"]},
+                "position_m":{"type":"array","minItems":3,"maxItems":3,
+                    "items":{"type":"number","minimum":-10000,"maximum":10000}},
+                "rotation_xyzw":{"type":"array","minItems":4,"maxItems":4,
+                    "items":{"type":"number"},
+                    "description":"Unit quaternion, squared length 1 ± 0.0001 before and after f32 conversion."}
+            },
+            "required":["op","position_m","rotation_xyzw"]
+        });
+        schema
     }
 }
 
@@ -126,7 +169,10 @@ pub struct ViewRequest<'a> {
 /// A preview describes the proposed view at the unchanged revision.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewStatus {
+    /// The 2D grid projection. Fixed to Orthogonal for a 3D viewport.
     pub projection: GridProjection,
+    /// Present only for a 3D viewport. Independent of the authored camera.
+    pub camera_3d: Option<EditorPose3d>,
     pub diagnostics_mode: DiagnosticsMode,
     /// Actual settings on a read and target settings in a Studio preview.
     /// Absent when the map is parked or standalone.
@@ -151,6 +197,7 @@ fn history_error(error: SceneSdkError) -> ViewError {
 #[derive(Clone, Copy, Default)]
 struct Settings {
     projection: GridProjection,
+    camera_3d: Option<EditorPose3d>,
     diagnostics_mode: DiagnosticsMode,
     projection_pinned: bool,
     studio: StudioControls,
@@ -158,9 +205,11 @@ struct Settings {
 
 /// Only swap fields changed by this batch. An authored projection can change
 /// while a diagnostics edit is on either side of the undo stack.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct ViewEdit {
     projection: Option<GridProjection>,
+    camera_3d: Option<EditorPose3d>,
+    camera_gesture_start: Option<u64>,
     diagnostics_mode: Option<DiagnosticsMode>,
     studio: StudioPatch,
 }
@@ -178,6 +227,9 @@ impl ViewEdit {
             std::mem::swap(&mut view.projection, projection);
             // Once a projection was chosen, undo and redo keep their own view.
             view.projection_pinned = true;
+        }
+        if let (Some(current), Some(pose)) = (&mut view.camera_3d, &mut self.camera_3d) {
+            std::mem::swap(current, pose);
         }
         if let Some(mode) = &mut self.diagnostics_mode {
             std::mem::swap(&mut view.diagnostics_mode, mode);
@@ -198,6 +250,13 @@ impl EditorCommand<Settings> for ViewEdit {
         }
         if !self.studio.is_empty() {
             return "Change Studio workspace";
+        }
+        if self.camera_3d.is_some() {
+            return if self.diagnostics_mode.is_some() {
+                "Set viewport 3D camera and diagnostics"
+            } else {
+                "Set viewport 3D camera"
+            };
         }
         match (self.projection, self.diagnostics_mode) {
             (Some(_), None) => "Set viewport projection",
@@ -226,12 +285,21 @@ impl EditorCommand<Settings> for ViewEdit {
         Ok(())
     }
 
+    fn merge_with(&mut self, next: &mut dyn Any) -> bool {
+        // Both swaps have already happened. Retain the first pose as the
+        // inverse. Undo's swap will capture the last pose for redo.
+        self.camera_gesture_start.is_some()
+            && next
+                .downcast_ref::<Self>()
+                .is_some_and(|frame| frame.camera_gesture_start == self.camera_gesture_start)
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }
 
-/// One map's transient history. A new view starts on its authored projection.
+/// One map's transient history, independent of authored camera transforms.
 pub struct Viewport {
     settings: Settings,
     history: UndoStack<Settings>,
@@ -257,10 +325,19 @@ impl Viewport {
         }
     }
 
-    /// Only a committed change of projection breaks the link with the map.
+    /// A new 3D editor view starts looking at the origin from [0, 5, 10] m.
+    /// The dimension is fixed for the lifetime of its history.
+    #[must_use]
+    pub fn new_3d() -> Self {
+        let mut view = Self::new(GridProjection::Orthogonal);
+        view.settings.camera_3d = Some(EditorPose3d::default());
+        view
+    }
+
+    /// In 2D only a committed projection change breaks the link with the map.
     #[must_use]
     pub fn follows_game_projection(&self) -> bool {
-        !self.settings.projection_pinned
+        self.settings.camera_3d.is_none() && !self.settings.projection_pinned
     }
 
     /// Follow authored scene changes, including undo, independently of diagnostics.
@@ -287,7 +364,7 @@ impl Viewport {
     }
 
     /// Starts an empty history over the current settings, for when the map's layer list
-    /// changed under stored layer inverses. Projection, its pin and diagnostics are kept. The
+    /// changed under stored layer inverses. Camera and display settings are kept. The
     /// revision moves past every one the old history issued, so a read of the old history can
     /// never commit against the new one and no entry ID is reused. The audit restarts empty.
     pub fn restart_history(&mut self) {
@@ -302,6 +379,7 @@ impl Viewport {
     pub fn status(&self, logical_center: Vec2) -> Result<ViewStatus, ViewError> {
         Ok(ViewStatus {
             projection: self.settings.projection,
+            camera_3d: self.settings.camera_3d,
             diagnostics_mode: self.settings.diagnostics_mode,
             studio_controls: None,
             center_world: self.settings.projection.project(logical_center)?,
@@ -319,7 +397,7 @@ impl Viewport {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<ViewStatus, ViewError> {
-        self.run(request, registry, prefabs, None, false)
+        self.run(request, registry, prefabs, None, false, None)
     }
 
     /// Execute against an active Studio desktop. The owner supplies its state
@@ -332,7 +410,68 @@ impl Viewport {
         current: StudioControls,
         allow_execution: bool,
     ) -> Result<ViewStatus, ViewError> {
-        self.run(request, registry, prefabs, Some(current), allow_execution)
+        self.run(
+            request,
+            registry,
+            prefabs,
+            Some(current),
+            allow_execution,
+            None,
+        )
+    }
+
+    /// Execute one absolute 3D editor camera frame. Freeze the view revision
+    /// at pointer-down as `start_revision` and send the latest expected revision
+    /// on every frame. A new gesture uses the then-current revision. An active
+    /// Studio host supplies its controls, a parked or standalone map passes None.
+    pub fn execute_camera_gesture(
+        &mut self,
+        request: ViewRequest<'_>,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        current: Option<StudioControls>,
+        start_revision: u64,
+    ) -> Result<ViewStatus, ViewError> {
+        self.run(
+            request,
+            registry,
+            prefabs,
+            current,
+            false,
+            Some(start_revision),
+        )
+    }
+
+    fn check_camera_gesture(&mut self, actor: &str, start: u64) -> Result<(), ViewError> {
+        let revision = self.revision();
+        if start == revision {
+            return Ok(());
+        }
+        // Inspect the latest audit change as well as the inverse. After
+        // undo/redo the same command could be back on top of the stack.
+        let latest = self.history.log().next_back().is_some_and(|change| {
+            change.kind == ChangeKind::Edit
+                && change.actor.as_deref() == Some(actor)
+                && change.revision == revision
+                && change.first_revision.checked_sub(1) == Some(start)
+        });
+        if latest
+            && self
+                .history
+                .next_command_copy::<ViewEdit>(true)
+                .is_some_and(|edit| edit.camera_gesture_start == Some(start))
+        {
+            return Ok(());
+        }
+        Err(ViewError {
+            code: "view_gesture_conflict",
+            path: "camera_gesture_start",
+            expected: format!(
+                "this actor's uninterrupted camera gesture or a new one at {revision}"
+            ),
+            got: start.to_string(),
+            hint: "Read the latest view and start a new gesture from its camera and revision.",
+        })
     }
 
     fn run(
@@ -342,6 +481,7 @@ impl Viewport {
         prefabs: &PrefabRegistry,
         current: Option<StudioControls>,
         allow_execution: bool,
+        camera_gesture_start: Option<u64>,
     ) -> Result<ViewStatus, ViewError> {
         let ViewRequest {
             ops,
@@ -378,6 +518,23 @@ impl Viewport {
         }
         let mut result = self.status(logical_center)?;
         result.studio_controls = current;
+        let dimension_mismatch = || ViewError {
+            code: "view_dimension_mismatch",
+            path: "ops",
+            expected: if result.camera_3d.is_some() {
+                "2D viewport"
+            } else {
+                "3D viewport"
+            }
+            .into(),
+            got: if result.camera_3d.is_some() {
+                "3D viewport"
+            } else {
+                "2D viewport"
+            }
+            .into(),
+            hint: "Use viewport.set_camera_3d in 3D or viewport.set_projection in 2D.",
+        };
         let unavailable = || ViewError {
             code: "studio_unavailable",
             path: "ops",
@@ -393,6 +550,18 @@ impl Viewport {
             got: reason.into(),
             hint: "Send history, playing or comment_paused changes individually.",
         };
+        if let Some(start) = camera_gesture_start {
+            if !matches!(ops, [ViewportOp::SetCamera3d { .. }]) {
+                return Err(ViewError {
+                    code: "invalid_view_batch",
+                    path: "ops",
+                    expected: "a single viewport.set_camera_3d".into(),
+                    got: "other operation or batch".into(),
+                    hint: "Send a single camera frame or omit camera_gesture_start.",
+                });
+            }
+            self.check_camera_gesture(actor, start)?;
+        }
         let (kind, mut edit) = match ops {
             [] => return Err(invalid_batch("empty batch")),
             _ if !within_limit => return Err(invalid_batch("too many operations")),
@@ -429,8 +598,23 @@ impl Viewport {
                 for &op in ops {
                     match op {
                         ViewportOp::SetProjection { projection } => {
+                            if self.settings.camera_3d.is_some() {
+                                return Err(dimension_mismatch());
+                            }
                             edit.projection =
                                 (projection != self.settings.projection).then_some(projection);
+                        }
+                        ViewportOp::SetCamera3d {
+                            position_m,
+                            rotation_xyzw,
+                        } => {
+                            let current = self.settings.camera_3d.ok_or_else(dimension_mismatch)?;
+                            let pose = EditorPose3d {
+                                position_m,
+                                rotation_xyzw,
+                            };
+                            pose.validate()?;
+                            edit.camera_3d = (pose != current).then_some(pose);
                         }
                         ViewportOp::SetDiagnostics { mode } => {
                             edit.diagnostics_mode =
@@ -512,6 +696,7 @@ impl Viewport {
             if edit == ViewEdit::default() {
                 return Ok(result);
             }
+            edit.camera_gesture_start = camera_gesture_start;
             result.can_undo = true;
             result.can_redo = false;
         }
@@ -522,6 +707,7 @@ impl Viewport {
         preview.swap(&mut target);
         result.studio_controls = current.map(|_| target.studio);
         result.projection = target.projection;
+        result.camera_3d = target.camera_3d;
         result.diagnostics_mode = target.diagnostics_mode;
         result.center_world = target.projection.project(logical_center)?;
         if dry_run {

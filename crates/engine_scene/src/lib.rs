@@ -48,6 +48,7 @@ pub mod net;
 pub mod particles;
 #[cfg(feature = "save")]
 pub mod persistence;
+pub mod pivot;
 pub mod preview;
 #[cfg(not(target_family = "wasm"))]
 pub mod project;
@@ -101,6 +102,7 @@ pub use document::{
     TileLayerDoc,
 };
 pub use ldtk::{LdtkEntityMeta, builtin_ldtk_entity_descriptor};
+pub use pivot::{PivotError, PivotFrame, PivotOp, PivotStart, plan_pivot};
 pub use preview::{
     BuiltInSceneValidator, PreviewSession, ProblemSeverity, SceneValidator, ValidationProblem,
     validate_scene,

@@ -306,6 +306,7 @@ fn mixed_sets_preview_commit_and_reverse_each_field_as_one_edit() {
             ViewStatus {
                 projection,
                 diagnostics_mode: mode,
+                camera_3d: None,
                 studio_controls: None,
                 center_world: projection.project(panned).unwrap(),
                 revision,
@@ -587,6 +588,7 @@ fn viewport_ops_schema_matches_the_typed_commands() {
                 assert_eq!(wire["controls"]["mcp"], true);
                 assert_eq!(studio["properties"]["controls"]["minProperties"], 1);
             }
+            ViewportOp::SetCamera3d { .. } => unreachable!("the 2D table excludes camera motion"),
             Undo {} | Redo {} => assert!(history_ids.contains(&wire["op"])),
         }
     }
