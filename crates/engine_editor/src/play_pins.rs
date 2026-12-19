@@ -20,7 +20,7 @@ use engine_debug::{
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, write_studio_pin_bundle},
-        history::{PinCommand, PinRefusal},
+        history::{PinCommand, PinRefusal, create_label},
         store::{MAX_NOTE_BYTES, StoredPin, resolve_data_root, studio_project_prefix},
     },
     replay::{JournalWriter, SessionHeader},
@@ -200,9 +200,13 @@ impl LivePinPlan {
             "artifacts": pin.map(|p| &p.comment.artifacts),
             "actor": actor,
             "pins_revision": pins_revision.to_string(),
+            "op": "create",
             "command": PinCommand::CreateLive.id(),
             "entry": receipt.map(|r| r.entry.to_string()),
             "tier": "write",
+            "trashed": false,
+            // The label the history records; a plan has no ID to name yet.
+            "label": pin.map(|p| create_label(&p.comment)),
         })
     }
 }
@@ -1033,7 +1037,10 @@ mod tests {
             (1, PinCommand::CreateLive, "test")
         );
 
-        let undone = studio.undo_pin_change("studio").unwrap();
+        // Undo pin change takes only the actor's own steps, as Ctrl+Z does on the map.
+        let none = studio.undo_pin_change("studio").unwrap_err();
+        assert_eq!((none.code, studio.pins_revision()), ("empty_history", 1));
+        let undone = studio.undo_pin_change("test").unwrap();
         assert!(undone.trashed);
         assert_eq!(studio.pins_revision(), 2);
         let trashed = find_trashed_pin(data.path(), &project, &id).unwrap();
@@ -1044,7 +1051,7 @@ mod tests {
         assert!(find_project_pin(data.path(), &project, &id).is_err());
         assert!(studio.pin_history.next_undo().is_none());
 
-        let redone = studio.redo_pin_change("studio").unwrap();
+        let redone = studio.redo_pin_change("test").unwrap();
         assert!(!redone.trashed);
         assert_eq!(studio.pins_revision(), 3);
         let live = find_project_pin(data.path(), &project, &id).unwrap();
@@ -1064,8 +1071,8 @@ mod tests {
             lines,
             [
                 format!("test pinned {id} at tick {tick}"),
-                format!("studio undid pinned {id} at tick {tick}"),
-                format!("studio redid pinned {id} at tick {tick}"),
+                format!("test undid pinned {id} at tick {tick}"),
+                format!("test redid pinned {id} at tick {tick}"),
             ]
         );
     }

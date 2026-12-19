@@ -88,8 +88,12 @@ All notable changes to the engine repository are documented in this file.
 - Pins can be moved to Trash, restored, and their changes undone and redone,
   from the Comments dock and over MCP alike, through the one pin history.
   The dock gains Move to Trash on each pin (its hover says it is
-  destructive), a Trash (n) list with Restore, and Undo pin change and Redo
-  pin change, whose hover names the step's actor; Ctrl+Z stays with the map.
+  destructive), a Trash (n) list with Restore, Undo pin change and Redo pin
+  change, which take the person's own newest step as Ctrl+Z does on the map
+  (Ctrl+Z stays with the map), and a Pin history list with Undo or Redo on
+  every step, an agent's too; each hover names the step's actor. Redo is per
+  actor: a new change drops only the changer's own undone steps, those on the
+  same pin and those built on them.
   Studio's console names the actor of every pin change, an agent's included.
   Undo of a pin's creation moves it to Trash and redo restores it; IDs and
   bytes never change and nothing is deleted. Undoing an edit puts back the
@@ -122,10 +126,21 @@ All notable changes to the engine repository are documented in this file.
   the next tick, and so do opening another project and quitting Studio. The
   outcome shows in the dock and Studio's console. An agent's `debug_pins`
   `verify_replay` from a Studio-hosted session still blocks Studio until it
-  ends.
+  ends. A pin an agent's `debug_session` recorded is verified with the
+  isolated debugger's check, as `verify_replay` does; with no project open a
+  map's pin replays against that map. The job reports to the console and
+  stops for another project whichever drawer tab shows.
+  - Wire: `debug_pins` `verify_replay` replays a Studio Play pin against the
+    map it was recorded on, not the session's map. `create` results, dry runs
+    included, carry `op`, `trashed` and `label` like every other change
+    result.
   - API: `engine_editor::replay` gains `verify_studio_pin_cancellable` and
-    `REPLAY_CANCELLED`; `verify_studio_pin_with_options` calls it with a
-    fresh token and reports as before.
+    `REPLAY_CANCELLED` (re-exported from `engine_debug::replay`);
+    `verify_studio_pin_with_options` calls it with a fresh token and reports
+    as before. `engine_mcp::embed` gains `verify_isolated_pin`,
+    `engine_debug::debug_pins::store::StoredPin` gains `is_studio_play`, and
+    `history` gains `create_label`, `PinHistory::next_undo_by` and
+    `next_redo_by`.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;

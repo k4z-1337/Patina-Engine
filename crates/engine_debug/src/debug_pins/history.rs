@@ -209,9 +209,10 @@ pub struct PinCall<'a> {
 /// Which entry an undo or redo takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinTarget<'a> {
-    /// The newest, whoever made it: Studio's Undo pin change.
+    /// The newest, whoever made it.
     Newest,
-    /// The newest this actor made: an agent's plain undo.
+    /// The newest this actor made: an actor's plain undo or redo, the person's Undo pin
+    /// change and an agent's `undo` alike.
     NewestBy(&'a str),
     /// This entry.
     Entry(u64),
@@ -335,6 +336,14 @@ impl From<PinRefusal> for Value {
     }
 }
 
+/// The label a create is recorded, logged and reported with: "pinned DBG-… at tick N".
+pub fn create_label(comment: &CommentJsonV1) -> String {
+    format!(
+        "pinned {} at tick {}",
+        comment.comment_id, comment.paused_at_fixed_tick
+    )
+}
+
 fn exhausted() -> PinRefusal {
     PinRefusal::new(
         "pins_revision_exhausted",
@@ -450,16 +459,44 @@ impl PinHistory {
         }
     }
 
-    /// Records a new change: it clears redo and keeps the newest [`PIN_HISTORY_LIMIT`] steps.
+    /// Records a new change: it drops the redo steps the change makes unreachable
+    /// ([`Self::prune_redo`]) and keeps the newest [`PIN_HISTORY_LIMIT`] steps.
     fn push(&mut self, revision: u64, entry: PinEntry) {
         self.next_entry = entry.entry;
         self.note_change(revision, &entry.actor, &entry.label);
-        self.redo.clear();
+        self.prune_redo(&entry.actor, &entry.pin_id);
         self.undo.push(entry);
         if self.undo.len() > PIN_HISTORY_LIMIT {
             let over = self.undo.len() - PIN_HISTORY_LIMIT;
             self.undo.drain(..over);
         }
+    }
+
+    /// Redo is per actor, as the map's history (ADR-0014 (g)): a new change by `actor` on pin
+    /// `pin_id` drops that actor's own undone steps, every undone step on `pin_id`, and every
+    /// undone step built on a dropped one (on the same pin and undone before it, so made after
+    /// it). Another actor's undone step on another pin stays redoable.
+    fn prune_redo(&mut self, actor: &str, pin_id: &str) {
+        let mut keep: Vec<bool> = self
+            .redo
+            .iter()
+            .map(|e| e.actor != actor && e.pin_id != pin_id)
+            .collect();
+        let mut dropped: Vec<usize> = (0..keep.len()).filter(|&k| !keep[k]).collect();
+        while let Some(d) = dropped.pop() {
+            let pin = &self.redo[d].pin_id;
+            for (k, (kept, e)) in keep.iter_mut().zip(&self.redo).enumerate().take(d) {
+                if *kept && &e.pin_id == pin {
+                    *kept = false;
+                    dropped.push(k);
+                }
+            }
+        }
+        let mut k = 0;
+        self.redo.retain(|_| {
+            k += 1;
+            keep[k - 1]
+        });
     }
 
     /// Records a pin just written by `cmd` ([`PinCommand::Create`] or
@@ -485,7 +522,7 @@ impl PinHistory {
         let (revision, entry) = (self.next_revision()?, self.next_entry_id()?);
         let digest = sha256_hex(&comment_json_bytes(&pin.comment).map_err(store::store_failed)?);
         let id = &pin.comment.comment_id;
-        let label = format!("pinned {id} at tick {}", pin.comment.paused_at_fixed_tick);
+        let label = create_label(&pin.comment);
         self.push(
             revision,
             PinEntry {
@@ -873,14 +910,25 @@ impl PinHistory {
         Ok(outcome)
     }
 
-    /// The entry Studio's Undo pin change would take.
+    /// The newest entry, whoever made it.
     pub fn next_undo(&self) -> Option<&PinEntry> {
         self.undo.last()
     }
 
-    /// The entry Studio's Redo pin change would take.
+    /// The most recently undone entry, whoever made it.
     pub fn next_redo(&self) -> Option<&PinEntry> {
         self.redo.last()
+    }
+
+    /// The newest entry `actor` made: what that actor's plain undo takes (Studio's Undo pin
+    /// change for the person, an agent's `undo` without `entry`).
+    pub fn next_undo_by(&self, actor: &str) -> Option<&PinEntry> {
+        self.undo.iter().rev().find(|e| e.actor == actor)
+    }
+
+    /// The most recently undone entry `actor` made: what that actor's plain redo takes.
+    pub fn next_redo_by(&self, actor: &str) -> Option<&PinEntry> {
+        self.redo.iter().rev().find(|e| e.actor == actor)
     }
 
     /// The entries that can be undone, oldest first.
@@ -1102,6 +1150,53 @@ mod tests {
             .redo(&artist, PinTarget::Newest)
             .unwrap_err();
         assert_eq!((empty.code, empty.path), ("empty_history", "op"));
+    }
+
+    /// Redo is per actor, as the map's history (ADR-0014 (g)): a new change drops only the redo
+    /// steps it makes unreachable, the changer's own, those on the pin it changed and those built
+    /// on a dropped one. Another actor's undone step on another pin can still be redone.
+    #[test]
+    fn a_new_change_keeps_another_actors_redo_on_another_pin() {
+        let r = Roots::new("per_actor_redo");
+        let mut h = PinHistory::default();
+        let (artist, person) = (call(&r, "stdio:artist"), call(&r, "studio"));
+        let (p, _) = created(&mut h, &r, "studio", "P");
+        let (q, _) = created(&mut h, &r, "studio", "Q");
+        let (s, _) = created(&mut h, &r, "studio", "S");
+        let edit = h.edit(&artist, &p, Some("P by artist"), None).unwrap();
+        let edit = edit.entry.unwrap();
+        h.undo(&artist, PinTarget::NewestBy("stdio:artist"))
+            .unwrap();
+        assert_eq!(entries(h.redo_entries()), [edit]);
+
+        // The person's change of another pin leaves the agent's redo, from either target.
+        h.trash(&person, &q).unwrap();
+        assert_eq!(entries(h.redo_entries()), [edit]);
+        h.redo(&artist, PinTarget::NewestBy("stdio:artist"))
+            .unwrap();
+        assert_eq!(note(&r, &p), "P by artist");
+
+        // A change of the same pin drops it, whoever makes it.
+        h.undo(&artist, PinTarget::Entry(edit)).unwrap();
+        h.edit(&person, &p, Some("P by person"), None).unwrap();
+        assert!(h.redo_entries().is_empty());
+
+        // The changer's own undone steps go, and another actor's step built on one of them
+        // goes with it; an unrelated step stays.
+        let person_s = h.edit(&person, &s, Some("S by person"), None).unwrap();
+        let person_s = person_s.entry.unwrap();
+        let artist_q = h.restore(&artist, &q).unwrap().entry.unwrap();
+        let person_q = h.edit(&person, &q, Some("Q by person"), None).unwrap();
+        let person_q = person_q.entry.unwrap();
+        for entry in [person_s, person_q, artist_q] {
+            h.undo(&person, PinTarget::Entry(entry)).unwrap();
+        }
+        assert_eq!(entries(h.redo_entries()), [person_s, person_q, artist_q]);
+        let (other, _) = created(&mut h, &r, "stdio:artist", "Other");
+        assert_eq!(live(&r, &other), Some(true));
+        assert_eq!(entries(h.redo_entries()), [person_s]);
+        h.redo(&person, PinTarget::NewestBy("studio")).unwrap();
+        assert_eq!(note(&r, &s), "S by person");
     }
 
     #[test]

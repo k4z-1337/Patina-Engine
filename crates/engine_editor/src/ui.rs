@@ -410,6 +410,9 @@ fn draw_studio_ui_frame(
         ui_state.comments.stop();
         studio.tick_autosave_at(web_time::Instant::now());
     }
+    // Whichever drawer tab shows: a running Verify replay reports, or stops for another
+    // project's pins.
+    ui_state.comments.tick(&ctx, studio);
     // During Play too: editors such as materials stay editable while the game runs.
     #[cfg(not(target_family = "wasm"))]
     {

@@ -12,13 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine_core::{
     EventReader, Rig2dConfig, SplineTerrain2dConfig, Time, Transform, ViewportConfig, World,
+    jobs::JobCancelToken,
 };
 use engine_debug::{
     BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, sha256_hex, write_studio_pin_bundle},
-        history::{PinCall, PinCommand, PinEntry, PinHistory, PinOutcome, PinTarget},
+        history::{PinCall, PinCommand, PinEntry, PinHistory, PinOutcome, PinTarget, create_label},
         store::{
             self as pin_store, MAX_NOTE_BYTES, PinPlace, StoredPin, export_project_pin_zip,
             find_project_pin, find_trashed_pin, list_project_pins, list_trashed_pins,
@@ -26,7 +27,10 @@ use engine_debug::{
         },
         unproject::unproject_2d_pin,
     },
-    replay::{self, DIGEST_INTERVAL, JournalWriter, ReplayGame, SessionHeader, canonical_digest},
+    replay::{
+        self, DIGEST_INTERVAL, JournalWriter, REPLAY_CANCELLED, ReplayGame, ReplayReport,
+        SessionHeader, canonical_digest,
+    },
 };
 use engine_destruction::{StructureId, journal::DamageKind};
 use engine_destruction_2d::runtime::{
@@ -2229,8 +2233,13 @@ pub(crate) fn call_pins(
                     "mutated": false,
                     "dry_run": true,
                     "source": "debug_session",
+                    "op": "create",
                     "command": PinCommand::Create.id(),
                     "tier": "write",
+                    // As every change's dry run: nothing is recorded, and no ID is chosen yet.
+                    "entry": null,
+                    "trashed": false,
+                    "label": null,
                     "actor": actor,
                     "pins_revision": pins.revision().to_string(),
                     "id": null,
@@ -2315,16 +2324,14 @@ pub(crate) fn call_pins(
                 "mutated": true,
                 "dry_run": false,
                 "source": "debug_session",
+                "op": "create",
                 "command": PinCommand::Create.id(),
                 "tier": "write",
                 "entry": entry.to_string(),
                 "actor": actor,
                 "pins_revision": revision.to_string(),
                 "trashed": false,
-                "label": format!(
-                    "pinned {} at tick {}",
-                    stored.comment.comment_id, stored.comment.paused_at_fixed_tick
-                ),
+                "label": create_label(&stored.comment),
                 "id": stored.comment.comment_id,
                 "session_id": stored.comment.session_id,
                 "tick": stored.comment.paused_at_fixed_tick,
@@ -2447,18 +2454,7 @@ pub(crate) fn call_pins(
                 ));
             }
             let ignore_fp = a.ignore_scene_fingerprint.unwrap_or(false);
-            let save_path = [
-                stored.session_dir.join("starting_save_redacted.json"),
-                stored.comment_dir.join("starting_save_redacted.json"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file());
-            let is_studio_play = save_path
-                .as_deref()
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .is_some_and(|v| v.get("studio_project_digest").is_some());
-            if is_studio_play {
+            if stored.is_studio_play() {
                 let studio_bin = resolve_studio_binary().ok_or_else(|| {
                     debug_err(
                         "studio_binary_missing",
@@ -2467,7 +2463,9 @@ pub(crate) fn call_pins(
                         "Build or bundle patina-studio alongside patina-mcp, or set PATINA_STUDIO_BIN.",
                     )
                 })?;
-                let scene_path = project_root.join(scene_relative);
+                // The map the pin was recorded on, as the dock's Verify replay opens it, not
+                // the map this session is attached to.
+                let scene_path = studio_pin_map(project_root, scene_relative, &stored);
                 let mut cmd = std::process::Command::new(&studio_bin);
                 cmd.arg("--verify-replay")
                     .arg(&stored.comment_dir)
@@ -2509,27 +2507,16 @@ pub(crate) fn call_pins(
             let current_fp = scene_fingerprint(doc, prefabs).map_err(|e| {
                 debug_err("debug_replay_error", e, "scene", "Could not hash scene.")
             })?;
-            let res = replay::verify_pin(
-                &stored.comment_dir,
-                Some(&stored.session_dir),
-                |header, save| {
-                    let adapter = save.get("mcp_adapter").and_then(Value::as_str);
-                    if adapter != Some("isolated_preview_v1") {
-                        return Err(format!(
-                            "Unsupported replay adapter `{}`",
-                            adapter.unwrap_or("unknown")
-                        ));
-                    }
-                    let recorded_fp = save.get("mcp_scene_digest").and_then(Value::as_str);
-                    if !ignore_fp && recorded_fp != Some(current_fp.as_str()) {
-                        return Err(format!(
-                            "Scene fingerprint changed before tick 1 (expected {}, got {})",
-                            recorded_fp.unwrap_or("missing"),
-                            current_fp
-                        ));
-                    }
-                    IsolatedSim::new(doc, registry, prefabs, header.fixed_hz, Some(project_root))
+            let res = replay_isolated_pin(
+                &stored,
+                IsolatedScene {
+                    doc,
+                    registry,
+                    prefabs,
+                    project_root,
                 },
+                (!ignore_fp).then_some(current_fp.as_str()),
+                &JobCancelToken::new(),
             );
             let focus = stored
                 .comment
@@ -2652,6 +2639,101 @@ fn diff_against_saved_png(saved_path: &Path, current: &RgbaImage) -> Option<Valu
         "changed_pixels": changed,
         "total_pixels": total,
     }))
+}
+
+/// The map a Studio Play pin replays against: the one it was recorded on, under the project
+/// root, as the dock's Verify replay opens it; `session_scene` only for a pin naming none.
+fn studio_pin_map(project_root: &Path, session_scene: &Path, stored: &StoredPin) -> PathBuf {
+    stored.comment.studio_scene.as_ref().map_or_else(
+        || project_root.join(session_scene),
+        |scene| project_root.join(&scene.map),
+    )
+}
+
+/// The map, components, prefabs and project an isolated debugger pin replays against.
+#[derive(Clone, Copy)]
+pub(crate) struct IsolatedScene<'a> {
+    pub(crate) doc: &'a SceneDocument,
+    pub(crate) registry: &'a ComponentRegistry,
+    pub(crate) prefabs: &'a PrefabRegistry,
+    pub(crate) project_root: &'a Path,
+}
+
+/// An isolated replay that stops at its next tick once `cancel` is cancelled.
+struct Stoppable<'a> {
+    sim: IsolatedSim,
+    cancel: &'a JobCancelToken,
+}
+
+impl ReplayGame for Stoppable<'_> {
+    fn step(&mut self, tick: u64, input: &Value, intents: &[Value]) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err(REPLAY_CANCELLED.into());
+        }
+        self.sim.step(tick, input, intents)
+    }
+
+    fn canonical_state(&self) -> Result<Value, String> {
+        self.sim.canonical_state()
+    }
+}
+
+/// Replays an isolated debugger pin (`isolated_preview_v1`) against `scene`, checking every
+/// state digest. With `fingerprint`, a scene that differs from the recorded one refuses before
+/// tick 1. `debug_pins` `verify_replay` and the Comments dock's Verify replay
+/// ([`crate::embed::verify_isolated_pin`]) both run it, so a pin gets one verdict.
+fn replay_isolated_pin(
+    stored: &StoredPin,
+    scene: IsolatedScene<'_>,
+    fingerprint: Option<&str>,
+    cancel: &JobCancelToken,
+) -> Result<(IsolatedSim, ReplayReport), String> {
+    let (replayed, report) = replay::verify_pin(
+        &stored.comment_dir,
+        Some(&stored.session_dir),
+        |header, save| {
+            if cancel.is_cancelled() {
+                return Err(REPLAY_CANCELLED.into());
+            }
+            let adapter = save.get("mcp_adapter").and_then(Value::as_str);
+            if adapter != Some("isolated_preview_v1") {
+                return Err(format!(
+                    "Unsupported replay adapter `{}`",
+                    adapter.unwrap_or("unknown")
+                ));
+            }
+            let recorded_fp = save.get("mcp_scene_digest").and_then(Value::as_str);
+            if let Some(current) = fingerprint
+                && recorded_fp != Some(current)
+            {
+                return Err(format!(
+                    "Scene fingerprint changed before tick 1 (expected {}, got {current})",
+                    recorded_fp.unwrap_or("missing"),
+                ));
+            }
+            let sim = IsolatedSim::new(
+                scene.doc,
+                scene.registry,
+                scene.prefabs,
+                header.fixed_hz,
+                Some(scene.project_root),
+            )?;
+            Ok(Stoppable { sim, cancel })
+        },
+    )?;
+    Ok((replayed.sim, report))
+}
+
+/// [`replay_isolated_pin`] for the Comments dock: the scene's fingerprint is checked, and the
+/// replayed final state digest is returned with the report.
+pub(crate) fn verify_isolated_pin(
+    stored: &StoredPin,
+    scene: IsolatedScene<'_>,
+    cancel: &JobCancelToken,
+) -> Result<(String, ReplayReport), String> {
+    let fingerprint = scene_fingerprint(scene.doc, scene.prefabs)?;
+    let (sim, report) = replay_isolated_pin(stored, scene, Some(&fingerprint), cancel)?;
+    Ok((sim.state_digest()?, report))
 }
 
 pub(crate) fn resolve_studio_binary() -> Option<PathBuf> {

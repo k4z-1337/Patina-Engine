@@ -321,7 +321,7 @@ pub fn verify_studio_pin(
 }
 
 /// What a cancelled [`verify_studio_pin_cancellable`] returns.
-pub const REPLAY_CANCELLED: &str = "Replay cancelled";
+pub use engine_debug::replay::REPLAY_CANCELLED;
 
 /// A restored Studio Play that stops at its next tick once `cancel` is cancelled.
 struct Cancellable<'a> {

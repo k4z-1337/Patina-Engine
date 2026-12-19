@@ -232,6 +232,22 @@ fn an_agent_pins_the_paused_play_moment_the_person_pins() {
         }
         let line = format!("stdio:artist pinned {id} at tick 61");
         assert!(studio.console.iter().any(|e| e.text == line), "{line}");
+        // The plan and the pin have the fields every change result has, as TOOL_DOCS says.
+        for (v, entry, label) in [
+            (&planned, Value::Null, Value::Null),
+            (&pin, json!("2"), json!(format!("pinned {id} at tick 61"))),
+        ] {
+            assert_eq!(
+                (&v["op"], &v["command"], &v["trashed"]),
+                (
+                    &json!("create"),
+                    &json!("debug_pin.create_live"),
+                    &json!(false)
+                ),
+                "{v}"
+            );
+            assert_eq!((&v["entry"], &v["label"]), (&entry, &label), "{v}");
+        }
 
         // The person's view of Play is as they left it.
         assert_eq!(studio.controls(), controls);
@@ -527,9 +543,10 @@ fn dock_after(studio: &mut StudioState, dock: &mut crate::comments::StudioCommen
         .clear();
 }
 
-/// One pin history across both doors: an agent's trash is the person's to undo, an agent
-/// undoes and redoes its own steps and names the person's by entry, and each is listed,
-/// logged and audited with its actor and tier. No lease is consulted.
+/// One pin history across both doors: the person's Undo pin change takes only the person's own
+/// steps and names an agent's trash by entry to undo it, an agent undoes and redoes its own
+/// steps and names the person's by entry, and each is listed, logged and audited with its actor
+/// and tier. No lease is consulted.
 #[test]
 fn the_person_and_an_agent_share_one_pin_history() {
     hosted(false, |studio, sessions| {
@@ -592,10 +609,18 @@ fn the_person_and_an_agent_share_one_pin_history() {
         assert_eq!(dock.listed(), Vec::<String>::new());
         assert_eq!(dock.listed_trash(), std::slice::from_ref(&id));
 
-        // The person's Undo pin change takes the newest step, the agent's.
-        let next = studio.pin_history.next_undo().unwrap();
-        assert_eq!(next.actor, "stdio:artist");
-        studio.undo_pin_change("studio").unwrap();
+        // The person's Undo pin change takes the person's own newest step, as Ctrl+Z does on
+        // the map, never the agent's: here the create, which the agent's trash builds on.
+        assert_eq!(
+            studio.pin_history.next_undo().unwrap().actor,
+            "stdio:artist"
+        );
+        assert_eq!(studio.pin_history.next_undo_by("studio").unwrap().entry, 1);
+        let refused = studio.undo_pin_change("studio").unwrap_err();
+        assert_eq!((refused.code, refused.entry), ("undo_conflict", Some(1)));
+        assert_eq!(place(studio, data.path(), &id), "trash");
+        // The person takes back the agent's trash by naming it, from Pin history.
+        studio.undo_pin_entry(2, "studio").unwrap();
         assert_eq!(place(studio, data.path(), &id), "live");
         // The agent's own newest step is now undone, so its undo has nothing; its redo
         // takes its trash again.
@@ -797,7 +822,8 @@ fn hosted_pin_history_refusals_carry_code_and_path() {
 }
 
 /// An agent's hosted debug_session pin is one step of Studio's history: the dock lists it
-/// with no Refresh, names the agent on Undo pin change, and its undo moves the pin to Trash.
+/// with no Refresh, Undo pin change leaves it (not the person's), and the person's undo of it by
+/// entry moves the pin to Trash.
 #[test]
 fn a_hosted_debug_session_pin_is_undone_from_the_dock() {
     hosted(false, |studio, sessions| {
@@ -823,16 +849,91 @@ fn a_hosted_debug_session_pin_is_undone_from_the_dock() {
         assert_eq!(dock.listed(), std::slice::from_ref(&id));
         let next = studio.pin_history.next_undo().unwrap();
         assert_eq!(
-            (next.actor.as_str(), next.pin_id.as_str()),
-            ("stdio:artist", id.as_str())
+            (next.actor.as_str(), next.pin_id.as_str(), next.entry),
+            ("stdio:artist", id.as_str(), 1)
         );
-        studio.undo_pin_change("studio").unwrap();
+        // Undo pin change takes only the person's own steps; Pin history names the agent's.
+        let none = studio.undo_pin_change("studio").unwrap_err();
+        assert_eq!((none.code, none.path), ("empty_history", "op"));
+        studio.undo_pin_entry(1, "studio").unwrap();
         assert_eq!(place(studio, data.path(), &id), "trash");
         dock_after(studio, &mut dock);
         assert_eq!(dock.listed_trash(), std::slice::from_ref(&id));
         let (listed, _) = pins(&mut artist, studio, json!({"op":"list"}), None);
         assert_eq!(listed["redo"][0]["id"], id.as_str(), "{listed}");
         assert_eq!(listed["pins_revision"], "2");
+        artist.close(studio);
+    });
+}
+
+/// The dock's Verify replay of a pin an agent's `debug_session` recorded runs the isolated
+/// debugger's check, as the agent's `verify_replay` does, so both doors give the pin one verdict
+/// and one final state digest; Studio Play's verifier would refuse it.
+#[test]
+fn the_dock_verifies_an_agents_debug_session_pin_as_verify_replay_does() {
+    hosted(false, |studio, sessions| {
+        let data = tempfile::tempdir().unwrap();
+        studio.pin_store_root = Some(data.path().to_owned());
+        let mut artist = Client::with_grants(studio, sessions, "artist", true, true);
+        let mut session = |studio: &mut StudioState, args: Value| {
+            let result = artist.rpc(
+                studio,
+                "tools/call",
+                json!({"name":"debug_session","arguments":args}),
+            );
+            assert_eq!(result["isError"], false, "{result}");
+        };
+        session(studio, json!({"op":"start","hz":20}));
+        session(studio, json!({"op":"step","ticks":30,"movement":[1.0,0.0]}));
+        let (pin, failed) = pins(
+            &mut artist,
+            studio,
+            json!({"op":"create","source":"debug_session","note":"Isolated gate"}),
+            None,
+        );
+        assert!(!failed, "{pin}");
+        assert_eq!(pin["has_replay"], true, "{pin}");
+        let id = pin["id"].as_str().unwrap().to_owned();
+        let (agent, failed) = pins(
+            &mut artist,
+            studio,
+            json!({"op":"verify_replay","id":id}),
+            None,
+        );
+        assert!(!failed, "{agent}");
+        assert_eq!(
+            (&agent["adapter"], &agent["verified"]),
+            (&json!("isolated_preview_v1"), &json!(true))
+        );
+
+        let stored = engine_debug::debug_pins::store::find_project_pin(
+            data.path(),
+            &studio.pin_project_root(),
+            &id,
+        )
+        .unwrap();
+        assert!(stored.has_replay() && !stored.is_studio_play());
+        let mut dock = crate::comments::StudioComments::default();
+        dock_after(studio, &mut dock);
+        dock.start_verify(studio, &stored).unwrap();
+        let ctx = egui::Context::default();
+        let start = Instant::now();
+        while dock.verified().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(60), "never verified");
+            thread::sleep(Duration::from_millis(5));
+            dock.tick(&ctx, studio);
+        }
+        let (verified, out) = dock.verified().unwrap();
+        assert_eq!(verified, &id);
+        let (digest, report) = out.as_ref().unwrap();
+        assert_eq!(agent["state_digest"], digest.as_str());
+        assert_eq!(agent["simulated_ticks"], report.simulated_ticks);
+        assert_eq!(agent["verified_checkpoints"], report.verified_checkpoints);
+        let line = format!("studio verified {id}: ");
+        assert!(
+            studio.console.iter().any(|e| e.text.starts_with(&line)),
+            "{line}"
+        );
         artist.close(studio);
     });
 }

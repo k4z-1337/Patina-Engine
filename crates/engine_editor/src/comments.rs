@@ -213,12 +213,7 @@ impl StudioComments {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) {
-        if self.prefix != Self::project_prefix(studio) {
-            // Another project's pins: a verify of this one's stops (dropping it cancels).
-            self.verify = None;
-            self.verified = None;
-        }
-        self.poll_verify(ui.ctx(), studio);
+        self.tick(ui.ctx(), studio);
         if (self.prefix != Self::project_prefix(studio)
             || self.seen_revision != studio.pins_revision())
             && let Err(e) = self.load_entries(studio)
@@ -240,20 +235,30 @@ impl StudioComments {
             if ui.button("Refresh pins").clicked() {
                 studio.last_error_banner = self.load_entries(studio).err();
             }
-            // The pin history both doors share; Ctrl+Z stays with the map's history.
-            let undo = studio.pin_history.next_undo().map(|e| step_text("Undo", e));
+            // The pin history both doors share. Like Ctrl+Z on the map (which stays with the
+            // map's history), these take the person's own newest step; Pin history below
+            // reaches any step, an agent's too.
+            let undo = studio
+                .pin_history
+                .next_undo_by(STUDIO_ACTOR)
+                .map(|e| step_text("Undo", e));
             if ui
                 .add_enabled(undo.is_some(), egui::Button::new("Undo pin change"))
-                .on_hover_text(undo.unwrap_or_else(|| "No pin change to undo".into()))
+                .on_hover_text(undo.unwrap_or_else(|| nothing_of_yours("undo")))
+                .on_disabled_hover_text(nothing_of_yours("undo"))
                 .clicked()
             {
                 let done = studio.undo_pin_change(STUDIO_ACTOR).map(|_| ());
                 self.finish(studio, done);
             }
-            let redo = studio.pin_history.next_redo().map(|e| step_text("Redo", e));
+            let redo = studio
+                .pin_history
+                .next_redo_by(STUDIO_ACTOR)
+                .map(|e| step_text("Redo", e));
             if ui
                 .add_enabled(redo.is_some(), egui::Button::new("Redo pin change"))
-                .on_hover_text(redo.unwrap_or_else(|| "No pin change to redo".into()))
+                .on_hover_text(redo.unwrap_or_else(|| nothing_of_yours("redo")))
+                .on_disabled_hover_text(nothing_of_yours("redo"))
                 .clicked()
             {
                 let done = studio.redo_pin_change(STUDIO_ACTOR).map(|_| ());
@@ -362,8 +367,9 @@ impl StudioComments {
                     && ui
                         .add_enabled(self.verify.is_none(), egui::Button::new("Verify replay"))
                         .on_hover_text(
-                            "Replay this pin's journal against the saved project and check \
-                             every state digest. Studio keeps running while it replays.",
+                            "Replay this pin's journal and check every state digest, as \
+                             debug_pins verify_replay does. Studio keeps running while it \
+                             replays.",
                         )
                         .clicked()
                 {
@@ -434,8 +440,17 @@ impl StudioComments {
                     }
                 });
         }
+        let step = self.draw_history(ui, studio);
         if let Some(pin) = verify {
             studio.last_error_banner = self.start_verify(studio, &pin).err();
+        }
+        if let Some((entry, undo)) = step {
+            let done = if undo {
+                studio.undo_pin_entry(entry, STUDIO_ACTOR)
+            } else {
+                studio.redo_pin_entry(entry, STUDIO_ACTOR)
+            };
+            self.finish(studio, done.map(|_| ()));
         }
         if let Some(id) = move_to_trash {
             let moved = studio.trash_pin(&id, STUDIO_ACTOR, false).map(|_| ());
@@ -460,10 +475,17 @@ impl StudioComments {
             studio.last_error_banner = Some(e);
         }
     }
-    /// Start verifying `pin`'s replay on its own thread, as `patina-studio --verify-replay`
-    /// does: a fresh Studio opens the saved project and the pin's own map (the sample when no
-    /// project is open) and replays the journal, checking every state digest.
-    fn start_verify(&mut self, studio: &StudioState, pin: &StoredPin) -> Result<(), String> {
+    /// Start verifying `pin`'s replay on its own thread, with the verifier `debug_pins`
+    /// `verify_replay` picks for it ([`StoredPin::is_studio_play`]). A Studio Play pin replays
+    /// as `patina-studio --verify-replay` does: a fresh Studio opens the saved project and the
+    /// pin's own map (that map alone when no project is open) and replays the journal, checking
+    /// every state digest. A pin an agent's `debug_session` recorded replays its isolated
+    /// debugger against the map shown, as a hosted agent's `verify_replay` does.
+    pub(crate) fn start_verify(
+        &mut self,
+        studio: &StudioState,
+        pin: &StoredPin,
+    ) -> Result<(), String> {
         if let Some(job) = &self.verify {
             return Err(format!(
                 "Verify replay of {} is still running; wait for it or Cancel it",
@@ -473,10 +495,26 @@ impl StudioComments {
         let id = pin.comment.comment_id.clone();
         let comment_dir = pin.comment_dir.clone();
         let project = studio.files.project_root.clone();
-        let scene: Option<PathBuf> = project
-            .as_ref()
-            .zip(pin.comment.studio_scene.as_ref())
-            .map(|(root, scene)| root.join(&scene.map));
+        // A map key is project-relative, or with no project open the map's own path; a key
+        // naming no file there is the built-in sample, which the verifier starts from.
+        let scene: Option<PathBuf> =
+            pin.comment
+                .studio_scene
+                .as_ref()
+                .and_then(|scene| match &project {
+                    Some(root) => Some(root.join(&scene.map)),
+                    None => Some(PathBuf::from(&scene.map)).filter(|p| p.is_file()),
+                });
+        // An isolated pin replays against copies of the map shown, made here on the UI thread.
+        let isolated = (!pin.is_studio_play()).then(|| {
+            (
+                pin.clone(),
+                studio.doc.clone(),
+                studio.registry.clone(),
+                studio.prefabs.clone(),
+                studio.pin_project_root(),
+            )
+        });
         let cancel = JobCancelToken::new();
         let token = cancel.clone();
         let (tx, rx) = mpsc::channel();
@@ -491,13 +529,20 @@ impl StudioComments {
                     // the UI thread by mistake is released by the timeout, failing the test.
                     let _ = hold.recv_timeout(Duration::from_secs(20));
                 }
-                let out = studio_replay::verify_studio_pin_cancellable(
-                    &comment_dir,
-                    project.as_deref(),
-                    scene.as_deref(),
-                    false,
-                    &token,
-                );
+                let out = match &isolated {
+                    Some((pin, doc, registry, prefabs, root)) => {
+                        engine_mcp::embed::verify_isolated_pin(
+                            pin, doc, registry, prefabs, root, &token,
+                        )
+                    }
+                    None => studio_replay::verify_studio_pin_cancellable(
+                        &comment_dir,
+                        project.as_deref(),
+                        scene.as_deref(),
+                        false,
+                        &token,
+                    ),
+                };
                 // The dock may have gone or moved on; then nobody waits for the outcome.
                 let _ = tx.send(out);
             })
@@ -524,6 +569,49 @@ impl StudioComments {
         let (level, line) = verify_line(&id, &out);
         studio.log(level, format!("{STUDIO_ACTOR} {line}"));
         self.verified = Some((id, out));
+    }
+    /// Pin history: every step of the history both doors share, newest first, each with its
+    /// own Undo or Redo, as the map's Undo History panel (ADR-0014 (g)). The step clicked, and
+    /// whether to undo it.
+    fn draw_history(&self, ui: &mut egui::Ui, studio: &StudioState) -> Option<(u64, bool)> {
+        let history = &studio.pin_history;
+        if history.undo_entries().is_empty() && history.redo_entries().is_empty() {
+            return None;
+        }
+        let mut step = None;
+        egui::CollapsingHeader::new("Pin history")
+            .id_salt("pin_history")
+            .show(ui, |ui| {
+                for (entries, undo, way) in [
+                    (history.undo_entries(), true, "Undo"),
+                    (history.redo_entries(), false, "Redo"),
+                ] {
+                    for e in entries.iter().rev() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .small_button(format!("{way} step {}", e.entry))
+                                .on_hover_text(step_text(way, e))
+                                .clicked()
+                            {
+                                step = Some((e.entry, undo));
+                            }
+                            ui.label(format!("{} {}", e.actor, e.label));
+                        });
+                    }
+                }
+            });
+        step
+    }
+    /// What the dock does every frame, drawn or not: a running Verify replay is polled, so its
+    /// outcome reaches the console while another drawer tab shows, and another project's pins
+    /// cancel it. [`Self::draw`] runs it too.
+    pub(crate) fn tick(&mut self, ctx: &egui::Context, studio: &mut StudioState) {
+        if self.prefix != Self::project_prefix(studio) {
+            // Another project's pins: a verify of this one's stops (dropping it cancels).
+            self.verify = None;
+            self.verified = None;
+        }
+        self.poll_verify(ctx, studio);
     }
     /// The running Verify replay with its Cancel, or the last one's outcome.
     fn draw_verify(&mut self, ui: &mut egui::Ui) {
@@ -611,6 +699,10 @@ fn verify_line(id: &str, out: &VerifyOutcome) -> (LogLevel, String) {
         }
         Err(e) => (LogLevel::Warn, format!("could not verify {id}: {e}")),
     }
+}
+/// Why Undo or Redo pin change is unavailable while the history may hold others' steps.
+fn nothing_of_yours(verb: &str) -> String {
+    format!("No pin change of yours to {verb}. Pin history lists every step, an agent's too.")
 }
 /// What an Undo or Redo pin change button would take back or do again, naming its actor:
 /// "Undo stdio:artist's Move to Trash of DBG-… (step 3)".

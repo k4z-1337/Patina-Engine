@@ -168,6 +168,34 @@ pub fn studio_play_unavailable(got: &str) -> Value {
     })
 }
 
+/// The Comments dock's Verify replay of a pin an agent's `debug_session` recorded
+/// (`isolated_preview_v1`): the same check `debug_pins` `verify_replay` runs, against `doc`,
+/// `registry` and `prefabs` (the map an agent attached to it would see) under `project_root`.
+/// It returns the replayed final state digest and what it checked, or why it stopped;
+/// `cancel` stops it with [`engine_debug::replay::REPLAY_CANCELLED`] at the next tick.
+///
+/// # Errors
+/// A changed scene fingerprint, an unsupported adapter, a damaged pin or a divergent tick.
+pub fn verify_isolated_pin(
+    pin: &engine_debug::debug_pins::store::StoredPin,
+    doc: &engine_scene::SceneDocument,
+    registry: &engine_scene::ComponentRegistry,
+    prefabs: &engine_scene::PrefabRegistry,
+    project_root: &std::path::Path,
+    cancel: &engine_core::jobs::JobCancelToken,
+) -> Result<(String, engine_debug::replay::ReplayReport), String> {
+    crate::debugger::verify_isolated_pin(
+        pin,
+        crate::debugger::IsolatedScene {
+            doc,
+            registry,
+            prefabs,
+            project_root,
+        },
+        cancel,
+    )
+}
+
 /// An agent's checked request to pin the paused Studio Play moment ([`Lender::live_pin`]).
 #[derive(Clone, Copy, Debug)]
 pub struct LivePinCall<'a> {

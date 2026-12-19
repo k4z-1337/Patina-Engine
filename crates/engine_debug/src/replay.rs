@@ -14,6 +14,10 @@ const SAVE: &str = "starting_save_redacted.json";
 const JOURNAL: &str = "session_journal.jsonl";
 pub const DIGEST_INTERVAL: u64 = 60;
 
+/// What a replay stopped by its cancel token reports, whichever verifier ran it: Studio Play's
+/// (`engine_editor::replay`) or an isolated debugger pin's (`engine_mcp`).
+pub const REPLAY_CANCELLED: &str = "Replay cancelled";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionHeader {

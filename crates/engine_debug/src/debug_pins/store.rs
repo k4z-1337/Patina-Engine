@@ -55,6 +55,22 @@ impl StoredPin {
             .iter()
             .any(|a| a.filename == "session_journal.jsonl")
     }
+
+    /// True when Studio Play recorded the pin's journal: its starting save carries
+    /// `studio_project_digest`, so `patina-studio --verify-replay` replays it. Otherwise an
+    /// agent's isolated debugger (`debug_session`) recorded it. Both doors' Verify replay pick
+    /// their verifier by this one test, so they give one pin one verdict.
+    pub fn is_studio_play(&self) -> bool {
+        [
+            self.session_dir.join("starting_save_redacted.json"),
+            self.comment_dir.join("starting_save_redacted.json"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v.get("studio_project_digest").is_some())
+    }
 }
 
 /// Resolves the local debugger data root, honouring `PATINA_DEBUG_DATA_ROOT` when set.
@@ -671,11 +687,19 @@ mod tests {
         (e.code, e.path)
     }
 
+    /// Pin `id` as the store reads it back. A moved pin is compared with this, not with the
+    /// comment the writer held: serde JSON's default float parse can move `save_latency_ms` by
+    /// one ULP from the value written, while the bytes on disk stay the same.
+    fn read_back(r: &Roots, id: &str) -> StoredPin {
+        find_project_pin(&r.data, &r.project, id).unwrap()
+    }
+
     #[test]
     fn trash_then_restore_keeps_the_pin_byte_identical() {
         let r = Roots::new("trash_restore");
-        let pin = r.pin("A crate floats");
-        let id = pin.comment.comment_id.clone();
+        let written = r.pin("A crate floats");
+        let id = written.comment.comment_id.clone();
+        let pin = read_back(&r, &id);
         let bytes = snapshot(&pin.comment_dir);
         assert!(bytes.contains_key(Path::new("comment.json")), "{bytes:?}");
         assert!(
@@ -819,7 +843,7 @@ mod tests {
         ));
         assert!(!r.data.exists());
 
-        let pin = r.pin("Only live");
+        let pin = read_back(&r, &r.pin("Only live").comment.comment_id);
         let id = &pin.comment.comment_id;
         let before = snapshot(&r.data);
         assert_eq!(

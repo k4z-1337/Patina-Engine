@@ -496,6 +496,125 @@ fn studio_play_f9_pin_is_discoverable_replay_verified_editable_and_exportable_ov
     assert_eq!(shared[0].comment.note, "Triaged by MCP agent");
 }
 
+/// `verify_replay` of a Studio Play pin replays the map the pin was recorded on, as the Comments
+/// dock's Verify replay does, not the map this session is attached to: a pin from map B checked
+/// by a session on map A gets the dock's verdict. A stand-in Studio echoes its arguments.
+#[cfg(unix)]
+#[test]
+fn verify_replay_replays_a_studio_play_pin_against_its_own_map() {
+    use engine_debug::{
+        BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
+        debug_pins::{
+            WritePinBundleArgs,
+            bundle::{StudioSceneRef, write_studio_pin_bundle},
+            store::studio_project_prefix,
+            unproject::unproject_2d_pin,
+        },
+        replay::{ReplayGame, SessionHeader},
+    };
+    use engine_editor::{
+        StudioState,
+        replay::{record_tick, start_recording},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    for map in ["scenes/a.scene.json", "scenes/b.scene.json"] {
+        let path = root.path().join(map);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        studio.doc.save_to_path(&path).unwrap();
+    }
+    studio.open_project_directory(root.path()).unwrap();
+    studio
+        .open_scene_from(&root.path().join("scenes/b.scene.json"))
+        .unwrap();
+    let session_id = format!("{}200-1", studio_project_prefix(root.path()));
+    let session_dir = data_root.path().join("debug-sessions").join(&session_id);
+    let header = SessionHeader {
+        schema_version: 1,
+        fixed_hz: 20,
+        session_seed: 0,
+        encounter_seed: 0,
+        starting_area: studio.doc.name.clone(),
+        starting_unix_secs: 1_700_000_000,
+        build: BuildProvenanceV1::default(),
+    };
+    let mut writer = start_recording(&session_dir, &studio, header).unwrap();
+    studio.start_play().unwrap();
+    for tick in 1..=3 {
+        studio
+            .step(tick, &json!({"movement": [1.0, 0.0]}), &[])
+            .unwrap();
+        record_tick(&mut writer, &studio, tick, glam::Vec2::X, &[]).unwrap();
+    }
+    drop(writer);
+    let resolved = unproject_2d_pin(
+        &engine_core::World::new(),
+        &engine_core::Resources::new(),
+        &Default::default(),
+        glam::Vec2::new(32.0, 32.0),
+        None,
+    );
+    let pin = write_studio_pin_bundle(
+        WritePinBundleArgs {
+            session_dir: &session_dir,
+            session_id: &session_id,
+            build: BuildProvenanceV1::default(),
+            paused_at_frame: 3,
+            paused_at_fixed_tick: 3,
+            resolved_pin: &resolved,
+            camera: CameraSnapshotV1 {
+                position: [0.0, 0.0],
+                zoom: 1,
+                zoom_steps: 0,
+                viewport_logical_size: [320, 180],
+                viewport_surface_size: [320, 180],
+                viewport_scale: 1,
+                scene_density: 1,
+                rig_look_at_xyh: None,
+            },
+            category: PinCategory::Visual,
+            note: "Pinned on map B",
+            clean_frame: &RgbaImage::solid(64, 32, [20, 60, 40, 255]),
+            clipboard: &MemoryClipboard::default(),
+        },
+        StudioSceneRef {
+            map: "scenes/b.scene.json".to_owned(),
+            scene_entity_id: None,
+            replay_unavailable: None,
+        },
+    )
+    .unwrap();
+    // A stand-in patina-studio that reports the arguments it was given.
+    let fake = tools.path().join("patina-studio");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '{\"verified\":true,\"argv\":\"%s\"}\\n' \"$*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cmd = command(root.path(), "scenes/a.scene.json", false);
+    cmd.env("PATINA_DEBUG_DATA_ROOT", data_root.path())
+        .env("PATINA_STUDIO_BIN", &fake);
+    let mut c = Client::launch(cmd);
+    let verified = c.call(
+        "debug_pins",
+        json!({"op": "verify_replay", "id": pin.comment_id}),
+        true,
+    );
+    assert_eq!(verified["adapter"], "studio_play_v1", "{verified}");
+    let argv = verified["argv"].as_str().unwrap();
+    let scene = root.path().join("scenes/b.scene.json");
+    assert!(
+        argv.contains(&format!("--scene {}", scene.display())),
+        "{argv}"
+    );
+}
+
 /// Without Studio there is no Play to pin: a standalone agent is told so, its old create still
 /// pins the isolated debugger, a dry run writes nothing, and reads are audited as reads.
 #[test]
@@ -626,6 +745,29 @@ fn standalone_pins_name_their_source_and_preview_without_writing() {
     assert_eq!(preview["tick"], 0);
     assert_eq!(preview["plane_xy"], json!([16.0, 16.0]));
     assert_eq!(listing(data_root.path()), before);
+    // A create's result has the fields every change result has, as TOOL_DOCS says.
+    let common = |v: &Value| {
+        for key in [
+            "mutated",
+            "dry_run",
+            "op",
+            "command",
+            "tier",
+            "entry",
+            "actor",
+            "pins_revision",
+            "trashed",
+            "label",
+        ] {
+            assert!(v.get(key).is_some(), "{key}: {v}");
+        }
+        assert_eq!((&v["op"], &v["trashed"]), (&json!("create"), &json!(false)));
+    };
+    common(&preview);
+    assert_eq!(
+        (&preview["entry"], &preview["label"]),
+        (&Value::Null, &Value::Null)
+    );
 
     // An agent from before `source` existed pins the isolated debugger, as it always did.
     let created = c.call(
@@ -636,6 +778,8 @@ fn standalone_pins_name_their_source_and_preview_without_writing() {
     assert_eq!(created["tick"], 0);
     assert_eq!(created["has_replay"], false);
     let id = created["id"].as_str().unwrap().to_owned();
+    common(&created);
+    assert_eq!(created["label"], format!("pinned {id} at tick 0"));
     let edit = json!({"op":"edit","id":id,"note":"  gate ","dry_run":true});
     let previewed = c.call("debug_pins", edit, true);
     assert_eq!(previewed["mutated"], false, "{previewed}");
