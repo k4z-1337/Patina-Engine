@@ -517,6 +517,7 @@ mod document;
 mod events;
 mod game_frame;
 mod lease;
+mod pins;
 pub(crate) use lease::Heartbeats;
 mod project_files;
 mod review;
@@ -578,6 +579,11 @@ pub struct Session {
     pub(crate) lent_activity: Option<crate::embed::HostActivity>,
     /// Open-tab check for one loop reload. A map-only lender cannot confirm this.
     pub(crate) lent_loop_tab: Option<bool>,
+    /// The lending program's pin store for one `debug_pins` request
+    /// ([`crate::embed::Lender::pin_data_root`]); `None` otherwise.
+    pub(crate) lent_pin_root: Option<PathBuf>,
+    /// A `debug_pins` call wrote a pin since the last ask ([`Self::take_pins_written`]).
+    pins_written: bool,
     pub(crate) opened_target: Option<(String, u64)>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
@@ -839,6 +845,8 @@ impl Session {
             lent_map_drafts: false,
             lent_activity: None,
             lent_loop_tab: None,
+            lent_pin_root: None,
+            pins_written: false,
             host_gpu: None,
             locked_layers: Default::default(),
         }
@@ -860,6 +868,7 @@ impl Session {
         self.lent_map_drafts = false;
         self.lent_activity = None;
         self.lent_loop_tab = None;
+        self.lent_pin_root = None;
         animators.clear();
         std::mem::swap(&mut self.doc, map.doc);
         std::mem::swap(&mut self.history, map.history);
@@ -925,6 +934,11 @@ impl Session {
     /// Whether another program holds this session's map ([`Self::lent`]).
     pub(crate) fn is_lent(&self) -> bool {
         matches!(self.disk, Disk::Lent { .. })
+    }
+
+    /// Whether a `debug_pins` call wrote a pin since the last ask.
+    pub(crate) fn take_pins_written(&mut self) -> bool {
+        std::mem::take(&mut self.pins_written)
     }
 
     /// Whether a save landed since the last ask, in a lent session.
@@ -1275,6 +1289,11 @@ impl Session {
         if name == "game_frame" {
             return self.game_frame(args, lender);
         }
+        if name == "debug_pins"
+            && let Some(host) = lender
+        {
+            return self.live_pin(args, host);
+        }
         let files = lender.map(|host| host as &mut dyn crate::embed::LentFiles);
         if name == "project_file_edit" && args.get("op").and_then(Value::as_str) == Some("open") {
             return self.open_document(args, files);
@@ -1335,6 +1354,10 @@ impl Session {
         } else {
             Tier::Write
         };
+        let data_root = self
+            .lent_pin_root
+            .clone()
+            .unwrap_or_else(engine_debug::debug_pins::store::resolve_data_root);
         if name == "debug_session" {
             let ctx = crate::debugger::DebugContext {
                 project_root: &self.root,
@@ -1344,12 +1367,15 @@ impl Session {
                 prefabs: &self.prefabs,
                 scene_revision: self.history.revision(),
                 writable: self.writable(),
+                hosted: self.is_lent(),
+                data_root: &data_root,
             };
             let result = crate::debugger::call_session(&mut self.debugger, &ctx, args)?;
             self.record("debug_session", "Isolated debugger control", tier);
             return Ok(result);
         }
         if name == "debug_pins" {
+            let pin = crate::debugger::PinArgs::parse(args)?;
             let ctx = crate::debugger::DebugContext {
                 project_root: &self.root,
                 scene_relative: &self.relative,
@@ -1358,9 +1384,21 @@ impl Session {
                 prefabs: &self.prefabs,
                 scene_revision: self.history.revision(),
                 writable: self.writable(),
+                hosted: self.is_lent(),
+                data_root: &data_root,
             };
-            let result = crate::debugger::call_pins(&mut self.debugger, &ctx, args)?;
-            self.record("debug_pins", "Local debugger world-comment pins", tier);
+            let (op, writes, dry_run) = (pin.op.clone(), pin.writes(), pin.dry_run());
+            let result = crate::debugger::call_pins(&mut self.debugger, &ctx, pin)?;
+            // A preview changes nothing, so it leaves no audit row; a read is audited as one.
+            if !dry_run {
+                let (label, tier) = if writes {
+                    self.pins_written = true;
+                    ("Wrote a local debugger pin", Tier::Write)
+                } else {
+                    ("Read local debugger pins", Tier::Read)
+                };
+                self.record("debug_pins", &format!("{label} ({op})"), tier);
+            }
             return Ok(result);
         }
         if name == "crash_inspect" {

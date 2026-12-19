@@ -29,6 +29,12 @@ fn guard<T>(work: impl FnOnce() -> Result<T, Value>) -> Result<T, Value> {
         .unwrap_or_else(|_| Err(failed("Studio's renderer stopped during capture")))
 }
 
+/// The clean 640 × 360 game frame of the moment `studio` shows, as a pin keeps it: a failed
+/// or panicking render is `game_frame_failed`.
+pub(crate) fn still(studio: &StudioState, render: &mut Render<'_>) -> Result<RgbaImage, Value> {
+    guard(|| render(studio).map_err(failed))
+}
+
 /// A paused borrow of the shared map. Keep all fallible work inside the
 /// guard so a failed read also gives the host its parked map back.
 pub(crate) fn live(

@@ -46,6 +46,8 @@ mod controls_tests;
 mod first_steps_tests;
 #[path = "layers_tests.rs"]
 mod layers_tests;
+#[path = "pins_tests.rs"]
+mod pins_tests;
 impl Client {
     fn connect(studio: &mut StudioState, sessions: &Path, name: &str, write: bool) -> Self {
         Self::with_grants(studio, sessions, name, write, false)

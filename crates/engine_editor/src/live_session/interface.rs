@@ -119,7 +119,9 @@ impl Presented {
             "project":{"name":files.project_name,"scene":s.doc.name,
                 "path":project_path.as_deref().and_then(key),"dirty":s.has_any_unsaved_changes()},
             "selection":selection, "workspace":workspace, "viewport":viewport,
-            "play":{"playing":s.pie.is_some(), "tick":s.pie.as_ref().map(|pie|pie.world_tick.to_string())},
+            "play":{"playing":s.pie.is_some(), "tick":s.pie.as_ref().map(|pie|pie.world_tick.to_string()),
+                // What the Comments dock shows and a pin of the paused moment would keep.
+                "recording":s.play_recording_wire(), "pins_revision":s.pins_revision().to_string()},
             "window":{"title":title, "size_px":self.stats.resolution.window_px,
                 "maximized":self.window.maximized, "minimized":self.window.minimized, "focused":self.window.focused},
             "mcp":mcp,

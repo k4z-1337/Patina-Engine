@@ -61,6 +61,14 @@ impl StudioComments {
         self.entries = list_project_pins(&studio.pin_data_root(), &project)?;
         Ok(())
     }
+    /// The pins the dock lists, by ID, as it last read them.
+    #[cfg(test)]
+    pub(crate) fn listed(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|e| e.comment.comment_id.clone())
+            .collect()
+    }
     /// Outside Play no pin can be saved, so a pending Save is dropped.
     pub fn stop(&mut self) {
         self.request = false;
@@ -169,7 +177,8 @@ impl StudioComments {
                 && let Some(recorder) = &pie.recorder
             {
                 ui.label(format!("Tick {} · 20 Hz", pie.world_tick));
-                if let Some(e) = &recorder.recording_error {
+                // As agents read it in display.studio.play.recording.
+                if let Some(e) = studio.replay_unavailable(recorder) {
                     ui.label(e);
                 }
             }

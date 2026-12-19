@@ -21,7 +21,9 @@ use engine_mcp::{
     Permissions,
     embed::{EmbeddedHost, Lender, LentFiles, LentMap, MapTarget, OpenedMap, PumpReport},
 };
-use engine_scene::{ChangeKind, SceneSdkError, UndoStack, file_ops::ProjectFileHost};
+use engine_scene::{
+    ChangeKind, SceneEntityId, SceneSdkError, UndoStack, file_ops::ProjectFileHost,
+};
 use serde_json::{Value, json};
 
 pub(crate) mod interface;
@@ -475,6 +477,17 @@ impl StudioState {
     /// Hosts with a GPU use [`Self::pump_shared_session_with_renderer`] for game frame reads.
     pub fn pump_shared_session(&mut self) -> Option<PumpReport> {
         self.pump_with_capture(None)
+    }
+
+    /// [`Self::pump_shared_session`] for a host that draws the 640 × 360 game frame itself (an
+    /// offscreen or software renderer): `render` is called only when an agent reads the game
+    /// frame or pins the paused Play moment. Studio's window uses
+    /// [`Self::pump_shared_session_with_renderer`].
+    pub fn pump_shared_session_with_frames(
+        &mut self,
+        render: &mut dyn FnMut(&StudioState) -> Result<engine_debug::RgbaImage, String>,
+    ) -> Option<PumpReport> {
+        self.pump_with_capture(Some(render))
     }
 
     pub(crate) fn pump_with_capture(
@@ -1103,6 +1116,49 @@ impl Lender for SharedMap<'_, '_> {
 
     fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         self.studio.unsaved_animators()
+    }
+
+    fn live_pin(&mut self, call: engine_mcp::embed::LivePinCall<'_>) -> Result<Value, Value> {
+        use crate::play_pins::{LivePinRequest, PinTarget};
+        use engine_mcp::embed::{game_frame_unavailable, studio_play_unavailable};
+        let studio = &mut *self.studio;
+        // Play runs on the active tab: a parked shared map is never swapped in for a pin.
+        if studio.undo.origin() != self.origin {
+            return Err(studio_play_unavailable("shared map is parked"));
+        }
+        let request = LivePinRequest {
+            target: call
+                .entity
+                .map_or(PinTarget::Player, |id| PinTarget::Entity(SceneEntityId(id))),
+            note: call.note.to_owned(),
+            category: call.category,
+            expected_tick: call.expected_tick,
+        };
+        // The person's selection, note draft, category, drawer, focus and pause stay theirs.
+        let plan = studio.plan_live_pin(&request).map_err(|e| e.wire())?;
+        if call.dry_run {
+            return Ok(plan.wire(None, studio.pins_revision(), call.actor));
+        }
+        let render = self
+            .render
+            .as_mut()
+            .ok_or_else(|| game_frame_unavailable("no renderer in this pump"))?;
+        // The frame the person's Save captures: the paused game, as the renderer draws it.
+        let frame = crate::observation::still(studio, &mut **render)?;
+        // Never the person's system clipboard.
+        let clipboard = engine_debug::MemoryClipboard::new();
+        let receipt = studio
+            .commit_live_pin(plan.clone(), &frame, &clipboard, call.actor)
+            .map_err(|e| e.wire())?;
+        Ok(plan.wire(Some(&receipt), receipt.pins_revision, call.actor))
+    }
+
+    fn pin_data_root(&self) -> Option<PathBuf> {
+        Some(self.studio.pin_data_root())
+    }
+
+    fn pins_changed(&mut self) {
+        self.studio.note_pins_changed();
     }
 
     fn lend(&mut self) -> LentMap<'_> {

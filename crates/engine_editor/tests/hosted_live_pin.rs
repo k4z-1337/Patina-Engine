@@ -1,8 +1,10 @@
 //! An agent pins the paused Studio Play moment the person sees, over the shared session.
 //!
-//! This binary holds exactly one test. `debug_pins` finds its data root through
+//! This binary holds exactly one test. Studio and `debug_pins` find their data root through
 //! `PATINA_DEBUG_DATA_ROOT`, so the test runs itself again as a child process with that set to
-//! a temporary folder: no pin lands in the developer's own data directory.
+//! a temporary folder: no pin lands in the developer's own data directory. Studio's pumps here
+//! draw a fixed 640x360 frame, as a host without a GPU would; the journal, tick and camera are
+//! Studio's own.
 #![cfg(not(target_family = "wasm"))]
 
 use engine_editor::{StudioState, ui::StudioUiInteraction};
@@ -27,7 +29,14 @@ fn pump<T>(studio: &mut StudioState, mut ready: impl FnMut() -> Option<T>) -> T 
             Instant::now() < deadline,
             "shared session stopped answering"
         );
-        assert!(!studio.pump_shared_session().unwrap().closed);
+        let mut frame =
+            |_: &StudioState| Ok(engine_debug::RgbaImage::solid(640, 360, [30, 80, 50, 255]));
+        assert!(
+            !studio
+                .pump_shared_session_with_frames(&mut frame)
+                .unwrap()
+                .closed
+        );
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -166,7 +175,6 @@ const CHILD: &str = "PATINA_HOSTED_LIVE_PIN_CHILD";
 const NAME: &str = "an_agent_pins_the_paused_studio_play_tick_the_person_recorded";
 
 #[test]
-#[ignore = "stage B: debug_pins has no studio_play source yet; the shared door lands next"]
 fn an_agent_pins_the_paused_studio_play_tick_the_person_recorded() {
     if std::env::var_os(CHILD).is_none() {
         let data = tempfile::tempdir().unwrap();
@@ -174,6 +182,8 @@ fn an_agent_pins_the_paused_studio_play_tick_the_person_recorded() {
             .args(["--exact", NAME, "--include-ignored", "--nocapture"])
             .env(CHILD, "1")
             .env("PATINA_DEBUG_DATA_ROOT", data.path())
+            // `verify_replay` replays a Studio Play pin in a sibling Studio process.
+            .env("PATINA_STUDIO_BIN", env!("CARGO_BIN_EXE_patina-studio"))
             .status()
             .unwrap();
         assert!(status.success(), "{status}");
@@ -237,12 +247,29 @@ fn an_agent_pins_the_paused_studio_play_tick_the_person_recorded() {
         json!({"op":"create","note":"door clips","source":"studio_play","expected_tick":"61"}),
     );
     assert!(!failed, "{pin}");
-    assert_eq!(pin["tick"], "61");
+    // As every debug_pins result gives a tick.
+    assert_eq!(pin["tick"], 61);
     assert_eq!(pin["has_replay"], true);
     assert_eq!(pin["session_id"], session.as_str());
+    assert_eq!(pin["actor"], "stdio:player");
     for key in ["source", "expected_tick", "dry_run"] {
         assert!(properties.get(key).is_some(), "{key}: {pins}");
     }
+    let id = pin["id"].as_str().unwrap();
+    let comment = recorded[0].join("comments").join(id);
+    assert!(comment.join("comment.json").is_file());
+    assert!(comment.join("frame_clean.png").is_file());
+
+    // The agent's pin replays to the tick it keeps, as the person's F9 pin does.
+    let (verified, failed) = player.call(
+        &mut studio,
+        "debug_pins",
+        json!({"op":"verify_replay","id":id}),
+    );
+    assert!(!failed, "{verified}");
+    assert_eq!(verified["adapter"], "studio_play_v1", "{verified}");
+    assert_eq!(verified["verified"], true, "{verified}");
+    assert_eq!(verified["simulated_ticks"], 61, "{verified}");
 
     player.close(&mut studio);
     studio.stop_sharing();

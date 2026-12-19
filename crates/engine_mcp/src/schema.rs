@@ -177,6 +177,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "viewport",
+        "display.studio.play.recording",
+        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame. display.studio.play.pins_revision (decimal string) counts pins written in Studio by either door; it moves when a pin appears.",
+    ),
+    (
+        "viewport",
         "layers",
         "Each tile layer in scene order (Studio's Layers panel draws it reversed): index, name, hidden (its eye is closed in Studio's Edit view), locked (tile edits to it are refused layer_locked) and addressable (index below max_view_layers, 256, so hidden_layers and locked_layers can name it; past it the flags are null). A later layer sharing an earlier one's name has same_as, that layer's index, shows its flags and is not addressable (duplicate_view_layer). The Collision layer has eye \"collision\": its hidden is controls.collision false. A preview shows the proposed flags. A parked map shows its real flags while studio_controls is null. Standalone sessions show null flags.",
     ),
@@ -281,7 +286,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "debug_pins",
-        "Local DBG-* world-comment pins shared with Studio. List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio.",
+        "Local DBG-* world-comment pins shared with Studio. List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio. Pin IDs look like DBG-20261219-7K3M9Q; entity and expected_tick are canonical decimal strings. Pin paused Studio Play: create with source studio_play pins the tick the person paused at (F9, or viewport studio {comment_paused:true} with execute) through Studio's own pin, with the same journal, camera and 640x360 game frame as the person's pin, so verify_replay replays it alike. It needs a session attached to the map Studio is playing, in its active tab. Read display.studio.play.recording (tick, session_id, replay, replay_unavailable) and send its tick as expected_tick (decimal). entity (decimal) pins a scene object; without it the Preview player. position, id and ignore_scene_fingerprint are refused with studio_play. Studio's selection, note draft, pause and clipboard are untouched, and no lease is needed. source debug_session pins this session's isolated debugger and is the standalone default; Studio-hosted, a create without source is refused source_required. create and edit accept dry_run, which needs only read and writes, renders and copies nothing. Notes are trimmed to 1 to 4096 bytes. Refusals: studio_play_unavailable (got standalone, no shared display, shared map is parked or host without Play pins), studio_not_playing, play_not_paused, recording_not_started (Play has had no Studio frame yet), recording_ended, pin_tick_conflict (expected_tick), pin_target_absent and pin_target_outside_frame (entity), game_frame_unavailable and game_frame_failed. Results give tick as a JSON number; a studio_play result adds source, map, target, window_px, replay_unavailable, actor, tier and pins_revision (decimal). list, read, export_zip and verify_replay are audited as read, create and edit as write. Pins cannot be deleted or undone yet, from Studio or MCP.",
     ),
     (
         "material_edit",

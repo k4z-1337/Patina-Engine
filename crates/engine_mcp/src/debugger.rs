@@ -19,8 +19,8 @@ use engine_debug::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, sha256_hex, write_studio_pin_bundle},
         store::{
-            StoredPin, edit_project_pin, export_project_pin_zip, find_project_pin,
-            list_project_pins, resolve_data_root, studio_project_prefix,
+            MAX_NOTE_BYTES, StoredPin, edit_project_pin, export_project_pin_zip, find_project_pin,
+            list_project_pins, preview_edit_project_pin, studio_project_prefix,
         },
         unproject::unproject_2d_pin,
     },
@@ -57,7 +57,6 @@ const PREVIEW_W: u32 = 320;
 const PREVIEW_H: u32 = 180;
 
 pub fn tools() -> Vec<Tool> {
-    let pin_id = json!({"type":"string","pattern":"^DBG-[0-9]{8}-[0-9A-HJKMNP-TV-Z]{6}$"});
     let decimal = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
     let vec2 = json!({"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2});
     let categories =
@@ -111,10 +110,15 @@ pub fn tools() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "op": {"enum": ["list", "read", "create", "edit", "export_zip", "verify_replay"]},
-                    "id": pin_id,
-                    "note": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    // Patterns and the note's minimum are checked by the server, which trims
+                    // notes first, so the legacy catalogue fits one tools/list response.
+                    "source": {"enum": ["studio_play", "debug_session"]},
+                    "expected_tick": {"type": "string"},
+                    "dry_run": {"type": "boolean"},
+                    "id": {"type": "string"},
+                    "note": {"type": "string", "maxLength": 4096},
                     "category": categories,
-                    "entity": decimal,
+                    "entity": {"type": "string"},
                     "position": vec2,
                     "ignore_scene_fingerprint": {"type": "boolean"}
                 },
@@ -991,6 +995,7 @@ struct ActiveDebugSession {
 impl ActiveDebugSession {
     fn start(
         project_root: &Path,
+        data_root: &Path,
         doc: &SceneDocument,
         prefabs: &PrefabRegistry,
         sim: IsolatedSim,
@@ -1002,7 +1007,7 @@ impl ActiveDebugSession {
             .unwrap_or_default();
         let prefix = studio_project_prefix(project_root);
         let session_id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
-        let session_dir = resolve_data_root().join("debug-sessions").join(&session_id);
+        let session_dir = data_root.join("debug-sessions").join(&session_id);
         let header = SessionHeader {
             schema_version: 1,
             fixed_hz: hz,
@@ -1169,6 +1174,11 @@ pub struct DebugContext<'a> {
     pub prefabs: &'a PrefabRegistry,
     pub scene_revision: u64,
     pub writable: bool,
+    /// Whether Studio (or `patina-mcp --host`) hosts this session's map.
+    pub hosted: bool,
+    /// Where pins and debugger journals are kept: the host's pin store, else
+    /// `PATINA_DEBUG_DATA_ROOT` or the platform data folder.
+    pub data_root: &'a Path,
 }
 
 pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value) -> ToolResult {
@@ -1200,6 +1210,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                     .and_then(|sim| {
                         ActiveDebugSession::start(
                             project_root,
+                            ctx.data_root,
                             doc,
                             prefabs,
                             sim,
@@ -1703,16 +1714,165 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
     }
 }
 
+/// Which paused moment a `debug_pins` create pins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PinSource {
+    /// The paused Studio Play tick the person sees, through Studio's own pin function.
+    StudioPlay,
+    /// This session's isolated debugger (`debug_session`), or the map at tick 0 without one.
+    DebugSession,
+}
+
+/// `debug_pins` arguments, checked before anything is read or written ([`Self::parse`]).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PinArgs {
-    op: String,
+pub(crate) struct PinArgs {
+    pub(crate) op: String,
+    pub(crate) source: Option<PinSource>,
     id: Option<String>,
     note: Option<String>,
     category: Option<PinCategory>,
     entity: Option<String>,
     position: Option<[f32; 2]>,
+    expected_tick: Option<String>,
+    dry_run: Option<bool>,
     ignore_scene_fingerprint: Option<bool>,
+}
+
+fn pin_invalid(path: &str, message: &str, hint: &str) -> Value {
+    debug_err("invalid_arguments", message, path, hint)
+}
+
+/// A write refused to a session without the write grant.
+pub(crate) fn pin_permission_denied() -> Value {
+    debug_err(
+        "permission_denied",
+        "Creating or editing a world-comment pin requires --write",
+        "op",
+        "Start patina-mcp with --write to create or edit pins; a dry run needs only read.",
+    )
+}
+
+/// The paused tick an agent read, as `display.studio.play.recording.tick` gives it.
+fn expected_tick(tick: &str) -> Result<u64, Value> {
+    decimal(tick, "expected_tick").map_err(|_| {
+        let mut e = pin_invalid(
+            "expected_tick",
+            "expected_tick must be a canonical unsigned decimal string",
+            "Send display.studio.play.recording.tick from viewport as read.",
+        );
+        e["expected"] = json!("a decimal u64 such as \"61\"");
+        e["got"] = json!(tick);
+        e
+    })
+}
+
+/// The trimmed note of a create or edit: 1 to [`MAX_NOTE_BYTES`] bytes, on every door.
+fn pin_note(note: &str) -> Result<&str, Value> {
+    let note = note.trim();
+    if note.is_empty() || note.len() > MAX_NOTE_BYTES {
+        let mut e = pin_invalid(
+            "note",
+            "A pin note must be 1 to 4096 bytes after trimming",
+            "Describe the observed issue in at most 4096 bytes.",
+        );
+        e["expected"] = json!("1..=4096 bytes after trimming");
+        e["got"] = json!(format!("{} bytes", note.len()));
+        return Err(e);
+    }
+    Ok(note)
+}
+
+impl PinArgs {
+    /// Parse and check `args`: each argument is refused, with its path, where its op or source
+    /// does not take it.
+    pub(crate) fn parse(args: Value) -> Result<Self, Value> {
+        let a: Self = arguments(args)?;
+        let create = a.op == "create";
+        if a.source.is_some() && !create {
+            return Err(pin_invalid(
+                "source",
+                "source applies to create only",
+                "Drop source, or use op create.",
+            ));
+        }
+        if a.dry_run == Some(true) && !matches!(a.op.as_str(), "create" | "edit") {
+            return Err(pin_invalid(
+                "dry_run",
+                "dry_run applies to create and edit",
+                "Drop dry_run; this op changes nothing.",
+            ));
+        }
+        let live = a.source == Some(PinSource::StudioPlay);
+        if a.expected_tick.is_some() && !live {
+            return Err(pin_invalid(
+                "expected_tick",
+                "expected_tick applies to a studio_play create",
+                "Send source studio_play with expected_tick, or drop expected_tick.",
+            ));
+        }
+        if let Some(tick) = &a.expected_tick {
+            expected_tick(tick)?;
+        }
+        if let Some(entity) = &a.entity {
+            decimal(entity, "entity")?;
+        }
+        if live {
+            for (given, path) in [
+                (a.position.is_some(), "position"),
+                (a.id.is_some(), "id"),
+                (
+                    a.ignore_scene_fingerprint.is_some(),
+                    "ignore_scene_fingerprint",
+                ),
+            ] {
+                if given {
+                    return Err(pin_invalid(
+                        path,
+                        &format!("{path} does not apply to a studio_play pin"),
+                        "Pin a scene object by entity, or the Preview player with no entity.",
+                    ));
+                }
+            }
+        }
+        if create || a.note.is_some() {
+            pin_note(a.note.as_deref().unwrap_or(""))?;
+        }
+        Ok(a)
+    }
+
+    /// Whether the op creates or edits a pin.
+    pub(crate) fn writes(&self) -> bool {
+        matches!(self.op.as_str(), "create" | "edit")
+    }
+
+    pub(crate) fn dry_run(&self) -> bool {
+        self.dry_run == Some(true)
+    }
+
+    /// The Studio Play pin this asks for, without its actor; `None` for any other call.
+    pub(crate) fn live(&self) -> Result<Option<crate::embed::LivePinCall<'_>>, Value> {
+        if self.op != "create" || self.source != Some(PinSource::StudioPlay) {
+            return Ok(None);
+        }
+        Ok(Some(crate::embed::LivePinCall {
+            entity: self
+                .entity
+                .as_deref()
+                .map(|s| decimal(s, "entity"))
+                .transpose()?,
+            note: pin_note(self.note.as_deref().unwrap_or(""))?,
+            category: self.category.unwrap_or_default(),
+            expected_tick: self
+                .expected_tick
+                .as_deref()
+                .map(expected_tick)
+                .transpose()?,
+            dry_run: self.dry_run(),
+            actor: "",
+        }))
+    }
 }
 
 fn pin_summary(stored: &StoredPin) -> Value {
@@ -1730,7 +1890,11 @@ fn pin_summary(stored: &StoredPin) -> Value {
     })
 }
 
-pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value) -> ToolResult {
+pub(crate) fn call_pins(
+    state: &mut DebuggerState,
+    ctx: &DebugContext<'_>,
+    a: PinArgs,
+) -> ToolResult {
     let DebugContext {
         project_root,
         scene_relative,
@@ -1738,13 +1902,14 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
         registry,
         prefabs,
         writable,
+        hosted,
+        data_root,
         ..
     } = *ctx;
-    let a: PinArgs = arguments(args)?;
-    let data_root = resolve_data_root();
+    let dry_run = a.dry_run();
     match a.op.as_str() {
         "list" => {
-            let pins = list_project_pins(&data_root, project_root).map_err(|e| {
+            let pins = list_project_pins(data_root, project_root).map_err(|e| {
                 debug_err("debug_pin_error", e, "debug_pins", "Check local data root.")
             })?;
             Ok(json!({
@@ -1760,7 +1925,7 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                     "Supply a DBG-* pin ID.",
                 )
             })?;
-            let stored = find_project_pin(&data_root, project_root, id).map_err(|e| {
+            let stored = find_project_pin(data_root, project_root, id).map_err(|e| {
                 debug_err(
                     "pin_not_found",
                     e,
@@ -1776,23 +1941,29 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
             }))
         }
         "create" => {
-            if !writable {
-                return Err(debug_err(
-                    "permission_denied",
-                    "Creating a world-comment pin requires --write",
-                    "op",
-                    "Start patina-mcp with --write to create or edit pins.",
-                ));
+            match a.source {
+                // Answered between lends by the program that plays the map, when there is one.
+                Some(PinSource::StudioPlay) => {
+                    return Err(crate::embed::studio_play_unavailable(if hosted {
+                        "host without Play pins"
+                    } else {
+                        "standalone"
+                    }));
+                }
+                None if hosted => {
+                    return Err(json!({
+                        "code":"source_required", "path":"source", "mutated":false,
+                        "message":"Studio shares this map: choose which paused moment to pin.",
+                        "expected":"studio_play or debug_session", "got":"omitted",
+                        "hint":"Send source studio_play to pin the paused Studio Play tick the person sees, or debug_session for this session's isolated debugger."
+                    }));
+                }
+                _ => {}
             }
-            let note = a.note.as_deref().map(str::trim).unwrap_or("");
-            if note.is_empty() {
-                return Err(debug_err(
-                    "invalid_arguments",
-                    "create requires a non-empty note",
-                    "note",
-                    "Describe the observed issue.",
-                ));
+            if !writable && !dry_run {
+                return Err(pin_permission_denied());
             }
+            let note = pin_note(a.note.as_deref().unwrap_or(""))?;
             let entity_id = a
                 .entity
                 .as_deref()
@@ -1855,6 +2026,24 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                         Some("Pinned without an active recorded debug session.".to_owned()),
                     )
                 };
+            let ts = doc.tile_size.max(1) as f32;
+            let tile_coord = (xy / ts).floor().as_ivec2().to_array();
+            if dry_run {
+                return Ok(json!({
+                    "mutated": false,
+                    "dry_run": true,
+                    "source": "debug_session",
+                    "id": null,
+                    "session_id": state.active.as_ref().map(|_| &session_id),
+                    "tick": tick,
+                    "category": category.label(),
+                    "note": note,
+                    "plane_xy": xy.to_array(),
+                    "tile_coord": tile_coord,
+                    "has_replay": replay_unavailable.is_none(),
+                    "replay_unavailable": replay_unavailable,
+                }));
+            }
             let clean = render_debug_preview(doc, state.active.as_ref().map(|s| &s.sim), xy);
             let size = UVec2::new(clean.width, clean.height);
             let mut res = engine_core::Resources::new();
@@ -1871,11 +2060,10 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                 Vec2::new(PREVIEW_W as f32 * 0.5, PREVIEW_H as f32 * 0.5),
                 None,
             );
-            let ts = doc.tile_size.max(1) as f32;
             resolved.plane_xy = Some(xy.to_array());
             resolved.foot_contact_xy = Some(xy.to_array());
             resolved.world_xyh = Some(xy.extend(0.0).to_array());
-            resolved.tile_coord = Some((xy / ts).floor().as_ivec2().to_array());
+            resolved.tile_coord = Some(tile_coord);
             let saved = write_studio_pin_bundle(
                 WritePinBundleArgs {
                     session_dir: &session_dir,
@@ -1931,13 +2119,8 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
             }))
         }
         "edit" => {
-            if !writable {
-                return Err(debug_err(
-                    "permission_denied",
-                    "Editing a world-comment pin requires --write",
-                    "op",
-                    "Start patina-mcp with --write to edit pins.",
-                ));
+            if !writable && !dry_run {
+                return Err(pin_permission_denied());
             }
             let id = a.id.as_deref().ok_or_else(|| {
                 debug_err(
@@ -1947,17 +2130,26 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                     "Supply a DBG-* pin ID.",
                 )
             })?;
-            let updated =
-                edit_project_pin(&data_root, project_root, id, a.note.as_deref(), a.category)
-                    .map_err(|e| {
-                        debug_err(
-                            "debug_pin_error",
-                            e,
-                            "edit",
-                            "Provide a valid ID and non-empty note or category.",
-                        )
-                    })?;
-            Ok(pin_summary(&updated))
+            let edit = if dry_run {
+                preview_edit_project_pin
+            } else {
+                edit_project_pin
+            };
+            let updated = edit(data_root, project_root, id, a.note.as_deref(), a.category)
+                .map_err(|e| {
+                    debug_err(
+                        "debug_pin_error",
+                        e,
+                        "edit",
+                        "Provide a valid ID and non-empty note or category.",
+                    )
+                })?;
+            let mut summary = pin_summary(&updated);
+            if dry_run {
+                summary["mutated"] = json!(false);
+                summary["dry_run"] = json!(true);
+            }
+            Ok(summary)
         }
         "export_zip" => {
             if !writable {
@@ -1976,7 +2168,7 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                     "Supply a DBG-* pin ID.",
                 )
             })?;
-            let receipt = export_project_pin_zip(&data_root, project_root, id).map_err(|e| {
+            let receipt = export_project_pin_zip(data_root, project_root, id).map_err(|e| {
                 debug_err(
                     "debug_export_error",
                     e,
@@ -2001,7 +2193,7 @@ pub fn call_pins(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Value)
                     "Supply a DBG-* pin ID.",
                 )
             })?;
-            let stored = find_project_pin(&data_root, project_root, id).map_err(|e| {
+            let stored = find_project_pin(data_root, project_root, id).map_err(|e| {
                 debug_err(
                     "pin_not_found",
                     e,

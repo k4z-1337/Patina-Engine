@@ -42,6 +42,34 @@ All notable changes to the engine repository are documented in this file.
   `LentMap` gains `locked_layers` and `LentView` gains `layers`
   (`engine_mcp::embed::LentLayers`); `SceneSdkError` gains `LayerLocked`;
   `StudioControls` and `StudioPatch` gain `hidden_layers` and `locked_layers`.
+- An agent can pin the paused Studio Play tick the person sees, as F9 and the
+  Comments dock's Save do: MCP `debug_pins` `create` with `source:
+  "studio_play"` (optional `entity`, `expected_tick`, `dry_run`) uses Studio's
+  own pin, with the same tick, Play journal, camera and game frame, so
+  `verify_replay` replays it like the person's pin. Comments lists an agent's
+  pin without Refresh. Pins still cannot be deleted or undone from either
+  side.
+  - Wire: `debug_pins` gains `source` (`studio_play` or `debug_session`),
+    `expected_tick` (decimal string) and `dry_run` for `create` and `edit`
+    (a dry run needs only read access and writes nothing). A Studio-hosted
+    `create` without `source` is now refused `source_required`; standalone it
+    still pins the isolated debugger. Notes are trimmed and capped at 4,096
+    bytes on both sides, including the dock; an empty or oversized `edit`
+    note is now `invalid_arguments` at `note`. New refusals include
+    `studio_play_unavailable`, `play_not_paused`, `recording_not_started`,
+    `pin_tick_conflict`, `pin_target_absent` and `pin_target_outside_frame`.
+    The input schema no longer carries the `id` and `entity` patterns or the
+    note's minimum length; the server still checks them. Result `tick`
+    stays a JSON number. `viewport` `display.studio.play` gains `recording`
+    and `pins_revision` (decimal string). `debug_pins` `list`, `read`,
+    `export_zip` and `verify_replay` are audited as `read`, not `write`.
+  - API: `engine_mcp::embed::Lender` gains `live_pin`, `pin_data_root` and
+    `pins_changed` (with defaults), and `engine_mcp::embed` adds `LivePinCall` and
+    `studio_play_unavailable`. `StudioState` gains
+    `pump_shared_session_with_frames` for hosts that render the game frame
+    themselves. `engine_debug::debug_pins::store` gains
+    `preview_edit_project_pin`. No saved format changed: `comment.json` and
+    the Play journal keep version 1.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;

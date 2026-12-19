@@ -28,6 +28,7 @@ use engine_debug::{
 use engine_render::ViewportLayout;
 use engine_scene::{LdtkEntityMeta, SceneEntityId};
 use glam::{UVec2, Vec2};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -90,6 +91,7 @@ pub(crate) struct LivePinRequest {
 /// A checked pin, ready to write: everything but the frame.
 #[derive(Debug, Clone)]
 pub(crate) struct LivePinPlan {
+    pub(crate) target: PinTarget,
     pub(crate) tick: u64,
     pub(crate) session_id: String,
     pub(crate) session_dir: PathBuf,
@@ -142,6 +144,52 @@ impl PinError {
     pub(crate) fn banner(&self) -> String {
         format!("{} {}", self.message, self.hint)
     }
+
+    /// The refusal as an agent reads it: nothing was changed.
+    pub(crate) fn wire(&self) -> Value {
+        json!({
+            "code": self.code, "path": self.path, "mutated": false, "message": self.message,
+            "expected": self.expected, "got": self.got, "hint": self.hint,
+        })
+    }
+}
+
+impl LivePinPlan {
+    /// The pin as `debug_pins` reports it, planned (`receipt` `None`) or written. Ticks keep the
+    /// JSON number every `debug_pins` result gives them; the pin counter is a decimal string.
+    pub(crate) fn wire(
+        &self,
+        receipt: Option<&LivePinReceipt>,
+        pins_revision: u64,
+        actor: &str,
+    ) -> Value {
+        let target = match self.target {
+            PinTarget::Player => json!("player"),
+            PinTarget::Entity(id) => json!({"entity": id.0.to_string()}),
+        };
+        let pin = receipt.map(|r| &r.pin);
+        json!({
+            "mutated": receipt.is_some(),
+            "dry_run": receipt.is_none(),
+            "source": "studio_play",
+            "id": pin.map(|p| &p.comment.comment_id),
+            "session_id": self.session_id,
+            "tick": self.tick,
+            "category": self.category.label(),
+            "note": self.note,
+            "map": self.scene.map,
+            "target": target,
+            "window_px": self.resolved.window_physical_px,
+            "plane_xy": self.resolved.plane_xy,
+            "tile_coord": self.resolved.tile_coord,
+            "has_replay": pin.map_or(self.scene.replay_unavailable.is_none(), StoredPin::has_replay),
+            "replay_unavailable": self.scene.replay_unavailable,
+            "artifacts": pin.map(|p| &p.comment.artifacts),
+            "actor": actor,
+            "pins_revision": pins_revision.to_string(),
+            "tier": "write",
+        })
+    }
 }
 
 impl StudioState {
@@ -156,6 +204,42 @@ impl StudioState {
     /// Counts pins written in this Studio, so a view of them knows to read them again.
     pub fn pins_revision(&self) -> u64 {
         self.pins_revision
+    }
+
+    /// An agent wrote a pin outside [`Self::commit_live_pin`]: views of the store read it again.
+    pub(crate) fn note_pins_changed(&mut self) {
+        // At u64::MAX the pin views keep their list until Refresh pins.
+        self.pins_revision = self.pins_revision.saturating_add(1);
+    }
+
+    /// Why a pin made now would keep a screenshot only, or `None` when it would carry Play's
+    /// journal: what the dock shows, `display.studio.play.recording` reports and a pin records.
+    pub(crate) fn replay_unavailable(&self, recorder: &PlayRecorder) -> Option<String> {
+        if recorder.journaling() && self.preview_changed(recorder) {
+            Some(PREVIEW_CHANGED.to_owned())
+        } else {
+            recorder.recording_error.clone()
+        }
+    }
+
+    /// Recorded Play as agents read it in `display.studio.play.recording`: the live tick (a
+    /// decimal string), the session, and whether a pin now would replay; null outside Play or
+    /// before its first Studio frame.
+    pub(crate) fn play_recording_wire(&self) -> Value {
+        let Some((pie, recorder)) = self
+            .pie
+            .as_ref()
+            .and_then(|pie| Some((pie, pie.recorder.as_ref()?)))
+        else {
+            return Value::Null;
+        };
+        let unavailable = self.replay_unavailable(recorder);
+        json!({
+            "tick": pie.world_tick.to_string(),
+            "session_id": recorder.id,
+            "replay": unavailable.is_none(),
+            "replay_unavailable": unavailable,
+        })
     }
 
     pub(crate) fn pin_project_root(&self) -> PathBuf {
@@ -430,11 +514,7 @@ impl StudioState {
                 "Describe what you see.",
             ));
         }
-        let replay_unavailable = if recorder.journaling() && self.preview_changed(recorder) {
-            Some(PREVIEW_CHANGED.to_owned())
-        } else {
-            recorder.recording_error.clone()
-        };
+        let replay_unavailable = self.replay_unavailable(recorder);
         let xy = self.live_pin_point(req.target)?;
         let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
         let size = UVec2::new(width, height);
@@ -487,6 +567,7 @@ impl StudioState {
             effective_zoom_steps: 0,
         };
         Ok(LivePinPlan {
+            target: req.target,
             tick,
             session_id: recorder.id.clone(),
             session_dir: recorder.dir.clone(),

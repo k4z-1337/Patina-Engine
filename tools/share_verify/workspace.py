@@ -468,6 +468,35 @@ def play_frame(p, viewer, prior, target):
     raise Failure("Insufficient Play clock or presentation evidence")
 
 
+def pin_paused_play(viewer, player, paused):
+    """The player pins the tick the person sees paused, through Studio's own pin, and it replays."""
+    play = paused["display"]["studio"]["play"]
+    recording = play["recording"]
+    check(recording is not None and recording["tick"] == play["tick"] and recording["replay"] is True
+          and recording["replay_unavailable"] is None, "Studio Play is not being recorded")
+    at, before = int(recording["tick"]), int(play["pins_revision"])
+    args = {"op": "create", "source": "studio_play", "note": "Agent pin at the paused tick",
+            "expected_tick": recording["tick"]}
+    plan = player.call("debug_pins", {**args, "dry_run": True})
+    check(plan["mutated"] is False and plan["id"] is None and plan["tick"] == at
+          and plan["session_id"] == recording["session_id"], "Unexpected Studio Play pin plan")
+    player.call("debug_pins", {**args, "expected_tick": str(at + 1)}, refused="pin_tick_conflict")
+    pin = player.call("debug_pins", args)
+    check(pin["mutated"] is True and pin["tick"] == at and pin["has_replay"] is True
+          and pin["session_id"] == recording["session_id"] and pin["actor"] == PLAY_ACTORS[2]
+          and pin["pins_revision"] == str(before + 1), "The agent did not pin the paused tick")
+    check(any(row["id"] == pin["id"] for row in viewer.call("debug_pins", {"op": "list"})["pins"]),
+          "Another client cannot list the agent's pin")
+    verified = viewer.call("debug_pins", {"op": "verify_replay", "id": pin["id"]})
+    check(verified["verified"] is True and verified["simulated_ticks"] == at,
+          "The agent's Studio Play pin does not replay")
+    view = viewer.call()
+    check(state(view) == state(paused) and tick(view) == at
+          and view["display"]["studio"]["play"]["pins_revision"] == str(before + 1),
+          "Pinning changed the paused workspace")
+    return view
+
+
 def exercise_play(p, viewer, writer, player):
     info = viewer.call("session_info")
     session = info["session"]
@@ -573,10 +602,15 @@ def exercise_play(p, viewer, writer, player):
             check(row["entry"] not in entries.values(), "New action reused a history entry")
             entries[index] = row["entry"]
         prior = view
+        if index == 7:
+            prior = pin_paused_play(viewer, player, prior)
 
     history = viewer.call("history_list")
     actions = history["actions"][len(initial):]
-    check(history["actions"][:len(initial)] == initial and len(actions) == len(commands) + 2
+    pins = [(a["actor"], a["tier"]) for a in actions if a["tool"] == "debug_pins"]
+    check(pins == [(PLAY_ACTORS[2], "write"), (ACTORS[0], "read"), (ACTORS[0], "read")],
+          "Unexpected or missing pin audit")
+    check(history["actions"][:len(initial)] == initial and len(actions) == len(commands) + 2 + len(pins)
           and all(a["revision"] == first["revision"] for a in actions)
           and [a["label"] for a in actions if a["tool"] == "session_lease"] == ["acquire", "release"]
           and [(a["actor"], a["tier"], a["view_revision"]) for a in actions
@@ -648,7 +682,7 @@ if __name__ == "__main__":
         backend = "gl" if "--gl" in sys.argv[2:] else "vulkan"
         with tempfile.TemporaryDirectory(dir=TARGET) as tmp:
             prove(Path(sys.argv[1]).resolve(strict=True), Path(tmp), backend)
-        print(f"PASS  Studio {backend} grants, diagnostics, X11 paste, Play, F9, Stop and cross-client history.")
+        print(f"PASS  Studio {backend} grants, diagnostics, X11 paste, Play, F9, an agent's Play pin, Stop and cross-client history.")
     except Failure as error:
         sys.exit(f"FAIL  {error}")
     except Exception as error:

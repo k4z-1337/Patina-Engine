@@ -1,0 +1,471 @@
+//! An agent pins the paused Studio Play moment over the shared session, through the same plan
+//! and commit as the person's Comments dock, and is refused with a code and a path when it
+//! cannot. Every pin lands under an injected data root, never the developer's own.
+use super::{Client, FIRST, MAIN, OTHER, StudioState, Value, hosted, json, publish};
+use crate::play_pins::{LivePinRequest, PinTarget};
+use engine_debug::{MemoryClipboard, PinCategory, RgbaImage, debug_pins::store::StoredPin};
+use engine_scene::viewport::{ViewportOp, studio::StudioPatch};
+use glam::Vec2;
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Every file under `data`, so a refusal can be shown to write nothing.
+fn listing(data: &Path) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    let mut stack = vec![data.to_owned()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                stack.push(path.clone());
+            }
+            all.push(path);
+        }
+    }
+    all.sort();
+    all
+}
+
+/// `debug_pins` with `args`, answered by pumps that render a fixed 640x360 frame (counted in
+/// `renders`), or by pumps with no renderer.
+fn pins(
+    client: &mut Client,
+    studio: &mut StudioState,
+    args: Value,
+    renders: Option<&Cell<u32>>,
+) -> (Value, bool) {
+    client.id += 1;
+    client.send(json!({"jsonrpc":"2.0","id":client.id,"method":"tools/call",
+        "params":{"name":"debug_pins","arguments":args}}));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reply = loop {
+        match client.replies.try_recv() {
+            Ok(value) => break value,
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => panic!("stdio bridge closed"),
+        }
+        assert!(
+            Instant::now() < deadline,
+            "shared session stopped answering"
+        );
+        let report = match renders {
+            Some(count) => studio.pump_with_capture(Some(&mut |_: &StudioState| {
+                count.set(count.get() + 1);
+                Ok(RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+            })),
+            None => studio.pump_with_capture(None),
+        };
+        assert!(!report.unwrap().closed);
+        thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(reply["id"], client.id, "{reply}");
+    let result = &reply["result"];
+    (
+        result["structuredContent"].clone(),
+        result["isError"].as_bool().unwrap(),
+    )
+}
+
+fn pause(studio: &mut StudioState, paused: bool) {
+    studio.set_workspace(StudioPatch {
+        comment_paused: Some(paused),
+        ..Default::default()
+    });
+    assert_eq!(studio.comment_paused(), paused);
+}
+
+/// Play recorded for `ticks` Studio frames, then paused with the guide framed and selected.
+fn paused_play(studio: &mut StudioState, data: &Path, ticks: u32) {
+    studio.pin_store_root = Some(data.to_owned());
+    studio.start_play().unwrap();
+    for _ in 0..ticks {
+        studio.advance_play(0.05, Vec2::X, false);
+    }
+    pause(studio, true);
+    let guide = studio.selected_entity.unwrap_or_else(|| {
+        let pie = studio.pie.as_ref().unwrap();
+        *studio
+            .doc
+            .entities
+            .keys()
+            .find(|id| pie.session.map.scene_to_ecs.contains_key(id))
+            .unwrap()
+    });
+    studio.select_entity(Some(guide), false);
+    let xy = studio.live_pin_point(PinTarget::Entity(guide)).unwrap();
+    studio.set_camera_center(xy).unwrap();
+}
+
+/// What two pins of one moment share: all but what names the pin, when, and its note.
+fn same(pin: &StoredPin) -> Value {
+    let mut v = serde_json::to_value(&pin.comment).unwrap();
+    let fields = v.as_object_mut().unwrap();
+    for key in ["comment_id", "created_at_utc", "save_latency_ms", "note"] {
+        fields.remove(key).unwrap();
+    }
+    // The annotated frame's badge names the pin.
+    fields["artifacts"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|a| a["filename"] != "frame_annotated.png");
+    v
+}
+
+#[test]
+fn an_agent_pins_the_paused_play_moment_the_person_pins() {
+    hosted(false, |studio, sessions| {
+        let data = tempfile::tempdir().unwrap();
+        let mut artist = Client::connect(studio, sessions, "artist", true);
+        paused_play(studio, data.path(), 61);
+        let guide = studio.selected_entity.unwrap();
+        publish(studio, FIRST);
+        let recording = studio
+            .pie
+            .as_ref()
+            .unwrap()
+            .recorder
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let view = artist.read(studio);
+        let play = &view["display"]["studio"]["play"];
+        assert_eq!(play["tick"], "61", "{play}");
+        assert_eq!(
+            play["recording"],
+            json!({"tick":"61","session_id":recording,"replay":true,"replay_unavailable":null})
+        );
+        assert_eq!(play["pins_revision"], "0");
+        let controls = studio.controls();
+        let renders = Cell::new(0);
+        let create = json!({"op":"create","source":"studio_play","note":"Guide clips the door",
+            "category":"collision","entity":guide.0.to_string(),"expected_tick":"61"});
+
+        // A dry run plans the same pin and writes, renders and counts nothing.
+        let before = listing(data.path());
+        let mut preview = create.clone();
+        preview["dry_run"] = json!(true);
+        let (planned, failed) = pins(&mut artist, studio, preview, Some(&renders));
+        assert!(!failed, "{planned}");
+        assert_eq!(planned["mutated"], false);
+        assert_eq!(planned["dry_run"], true);
+        assert_eq!(planned["id"], Value::Null);
+        assert_eq!(planned["tick"], 61);
+        assert_eq!(planned["session_id"], recording.as_str());
+        assert_eq!(planned["has_replay"], true);
+        assert_eq!(planned["target"], json!({"entity":guide.0.to_string()}));
+        assert_eq!(planned["window_px"].as_array().map(Vec::len), Some(2));
+        assert_eq!((renders.get(), studio.pins_revision()), (0, 0));
+        assert_eq!(listing(data.path()), before);
+
+        // The person's door: the dock's Save is this plan and commit, as `studio`.
+        let plan = studio
+            .plan_live_pin(&LivePinRequest {
+                target: PinTarget::Entity(guide),
+                note: "Seen by the person".into(),
+                category: PinCategory::Collision,
+                expected_tick: None,
+            })
+            .unwrap();
+        let frame = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
+        let person = studio
+            .commit_live_pin(plan, &frame, &MemoryClipboard::new(), "studio")
+            .unwrap();
+
+        // A pin never touches the map document, so another agent's lease does not block it.
+        let mut keeper = Client::connect(studio, sessions, "keeper", true);
+        let lease = keeper.rpc(
+            studio,
+            "tools/call",
+            json!({"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}),
+        );
+        assert_eq!(lease["isError"], false, "{lease}");
+        let (pin, failed) = pins(&mut artist, studio, create, Some(&renders));
+        assert!(!failed, "{pin}");
+        assert_eq!(renders.get(), 1, "one frame, the paused one");
+        assert_eq!(pin["mutated"], true);
+        assert_eq!(pin["source"], "studio_play");
+        assert_eq!(pin["tick"], 61);
+        assert_eq!(pin["has_replay"], true);
+        assert_eq!(pin["replay_unavailable"], Value::Null);
+        assert_eq!(pin["session_id"], recording.as_str());
+        assert_eq!(pin["map"], MAIN);
+        assert_eq!(pin["actor"], "stdio:artist");
+        assert_eq!(pin["pins_revision"], "2");
+        assert_eq!(pin["tier"], "write");
+        for key in [
+            "category",
+            "note",
+            "map",
+            "target",
+            "window_px",
+            "plane_xy",
+            "tile_coord",
+        ] {
+            assert_eq!(pin[key], planned[key], "{key}");
+        }
+        let id = pin["id"].as_str().unwrap().to_owned();
+        let agent = engine_debug::debug_pins::store::find_project_pin(
+            data.path(),
+            &studio.pin_project_root(),
+            &id,
+        )
+        .unwrap();
+        assert_eq!(same(&person.pin), same(&agent));
+        let root = studio.files.project_root.clone().unwrap();
+        for pin in [&person.pin, &agent] {
+            let report = crate::replay::verify_studio_pin(
+                &pin.comment_dir,
+                Some(&root),
+                Some(&root.join(MAIN)),
+            )
+            .unwrap();
+            assert_eq!(report.simulated_ticks, 61);
+        }
+        let line = format!("stdio:artist pinned {id} at tick 61");
+        assert!(studio.console.iter().any(|e| e.text == line), "{line}");
+
+        // The person's view of Play is as they left it.
+        assert_eq!(studio.controls(), controls);
+        assert_eq!(studio.selected_entity, Some(guide));
+        assert!(studio.comment_paused());
+
+        // Each door lists the other's pin, with no Refresh.
+        let mut dock = crate::comments::StudioComments::default();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| dock.draw(ui, studio))
+            .textures_delta
+            .clear();
+        let shown = dock.listed();
+        assert!(shown.contains(&id), "{shown:?}");
+        assert!(shown.contains(&person.pin.comment.comment_id), "{shown:?}");
+        let (listed, failed) = pins(&mut artist, studio, json!({"op":"list"}), None);
+        assert!(!failed, "{listed}");
+        let ids: Vec<_> = listed["pins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(ids.contains(&person.pin.comment.comment_id), "{ids:?}");
+        assert!(ids.contains(&id), "{ids:?}");
+        let view = artist.read(studio);
+        assert_eq!(view["display"]["studio"]["play"]["pins_revision"], "2");
+
+        // The audit names the agent and the write, and each read as a read.
+        let result = artist.rpc(
+            studio,
+            "tools/call",
+            json!({"name":"history_list","arguments":{}}),
+        );
+        let audited: Vec<_> = result["structuredContent"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["tool"] == "debug_pins")
+            .map(|a| (a["actor"].clone(), a["tier"].clone()))
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                (json!("stdio:artist"), json!("write")),
+                (json!("stdio:artist"), json!("read"))
+            ]
+        );
+        artist.close(studio);
+        keeper.close(studio);
+    });
+}
+
+#[test]
+fn hosted_play_pins_are_refused_with_code_and_path_and_write_nothing() {
+    hosted(false, |studio, sessions| {
+        let data = tempfile::tempdir().unwrap();
+        studio.pin_store_root = Some(data.path().to_owned());
+        let mut artist = Client::connect(studio, sessions, "artist", true);
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+        let renders = Cell::new(0);
+        let create = |extra: Value| {
+            let mut args = json!({"op":"create","source":"studio_play","note":"Door"});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            args
+        };
+        let refused =
+            |client: &mut Client, studio: &mut StudioState, args: Value, code: &str, path: &str| {
+                let before = listing(data.path());
+                let (error, failed) = pins(client, studio, args.clone(), Some(&renders));
+                assert!(failed, "{args}: {error}");
+                assert_eq!(error["code"], code, "{args}: {error}");
+                assert_eq!(error["path"], path, "{args}: {error}");
+                assert_eq!(error["mutated"], false, "{error}");
+                for key in ["message", "hint"] {
+                    assert!(error[key].is_string(), "{key}: {error}");
+                }
+                // Argument refusals carry the schema MCP publishes as expected.
+                for key in ["expected", "got"] {
+                    assert!(!error[key].is_null(), "{key}: {error}");
+                }
+                assert_eq!(listing(data.path()), before, "{args}");
+                error
+            };
+
+        refused(
+            &mut artist,
+            studio,
+            create(json!({})),
+            "studio_not_playing",
+            "source",
+        );
+        studio.start_play().unwrap();
+        refused(
+            &mut artist,
+            studio,
+            create(json!({})),
+            "play_not_paused",
+            "source",
+        );
+        pause(studio, true);
+        refused(
+            &mut artist,
+            studio,
+            create(json!({})),
+            "recording_not_started",
+            "source",
+        );
+        pause(studio, false);
+        for _ in 0..3 {
+            studio.advance_play(0.05, Vec2::ZERO, false);
+        }
+        pause(studio, true);
+        let conflict = refused(
+            &mut artist,
+            studio,
+            create(json!({"expected_tick":"2"})),
+            "pin_tick_conflict",
+            "expected_tick",
+        );
+        assert_eq!(
+            (&conflict["expected"], &conflict["got"]),
+            (&json!("2"), &json!("3"))
+        );
+        refused(
+            &mut artist,
+            studio,
+            create(json!({"entity":"999999"})),
+            "pin_target_absent",
+            "entity",
+        );
+        let player = studio.live_pin_point(PinTarget::Player).unwrap();
+        studio
+            .set_camera_center(player + Vec2::new(5000., 0.))
+            .unwrap();
+        refused(
+            &mut artist,
+            studio,
+            create(json!({})),
+            "pin_target_outside_frame",
+            "entity",
+        );
+        studio.set_camera_center(player).unwrap();
+        for (extra, path) in [
+            (json!({"note":" \n "}), "note"),
+            (json!({"note":"x".repeat(4097)}), "note"),
+            (json!({"position":[1.0, 2.0]}), "position"),
+            (json!({"expected_tick":"three"}), "expected_tick"),
+            (
+                json!({"ignore_scene_fingerprint":true}),
+                "ignore_scene_fingerprint",
+            ),
+        ] {
+            refused(
+                &mut artist,
+                studio,
+                create(extra),
+                "invalid_arguments",
+                path,
+            );
+        }
+        refused(
+            &mut artist,
+            studio,
+            create(json!({"entity":"x"})),
+            "invalid_id",
+            "entity",
+        );
+        refused(
+            &mut artist,
+            studio,
+            json!({"op":"create","note":"Door"}),
+            "source_required",
+            "source",
+        );
+        refused(
+            &mut viewer,
+            studio,
+            create(json!({})),
+            "permission_denied",
+            "op",
+        );
+        // A reader may plan a pin, as it may preview any change.
+        let (planned, failed) = pins(&mut viewer, studio, create(json!({"dry_run":true})), None);
+        assert!(!failed, "{planned}");
+        assert_eq!(planned["tick"], 3);
+        assert_eq!(renders.get(), 0);
+
+        // A pump without a renderer cannot capture the frame the pin keeps.
+        let before = listing(data.path());
+        let (error, failed) = pins(&mut artist, studio, create(json!({})), None);
+        assert!(failed);
+        assert_eq!(error["code"], "game_frame_unavailable", "{error}");
+        assert_eq!(listing(data.path()), before);
+
+        // Stop, then Undo Stop: a fresh Play that no Studio frame has recorded yet.
+        let stop = ViewportOp::Studio {
+            controls: StudioPatch {
+                playing: Some(false),
+                ..Default::default()
+            },
+        };
+        studio
+            .apply_viewport(&[stop], studio.view_revision(), false)
+            .unwrap();
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+            .unwrap();
+        assert!(studio.comment_paused());
+        refused(
+            &mut artist,
+            studio,
+            create(json!({})),
+            "recording_not_started",
+            "source",
+        );
+        assert_eq!(studio.pins_revision(), 0);
+
+        // The shared map in a background tab is not the Play the person sees.
+        studio.stop_play();
+        studio.open_project_file(OTHER);
+        assert_ne!(studio.current_map_path(), MAIN);
+        let error = refused(
+            &mut artist,
+            studio,
+            create(json!({})),
+            "studio_play_unavailable",
+            "source",
+        );
+        assert_eq!(error["got"], "shared map is parked");
+        assert_eq!(renders.get(), 0, "no refusal renders");
+        artist.close(studio);
+        viewer.close(studio);
+    });
+}

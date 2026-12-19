@@ -495,3 +495,144 @@ fn studio_play_f9_pin_is_discoverable_replay_verified_editable_and_exportable_ov
     let shared = list_project_pins(data_root.path(), root.path()).unwrap();
     assert_eq!(shared[0].comment.note, "Triaged by MCP agent");
 }
+
+/// Without Studio there is no Play to pin: a standalone agent is told so, its old create still
+/// pins the isolated debugger, a dry run writes nothing, and reads are audited as reads.
+#[test]
+fn standalone_pins_name_their_source_and_preview_without_writing() {
+    let root = tempfile::tempdir().unwrap();
+    let data_root = tempfile::tempdir().unwrap();
+    debugger_scene()
+        .save_to_path(&root.path().join("map.scene.json"))
+        .unwrap();
+    let mut cmd = command(root.path(), "map.scene.json", true);
+    cmd.env("PATINA_DEBUG_DATA_ROOT", data_root.path());
+    let mut c = Client::launch(cmd);
+    let listing = |data: &Path| {
+        let mut all = Vec::new();
+        let mut stack = vec![data.to_owned()];
+        while let Some(dir) = stack.pop() {
+            for e in fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path.clone());
+                }
+                all.push(path);
+            }
+        }
+        all.sort();
+        all
+    };
+
+    let found = c.call("tool_search", json!({"name": "debug_pins"}), true);
+    let properties = &found["matches"][0]["inputSchema"]["properties"];
+    assert_eq!(
+        properties["source"]["enum"],
+        json!(["studio_play", "debug_session"])
+    );
+    assert_eq!(properties["dry_run"]["type"], "boolean");
+    assert_eq!(properties["expected_tick"]["type"], "string");
+    let docs = c.call(
+        "docs_search",
+        json!({"query": "pin paused studio play"}),
+        true,
+    );
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "debug_pins"),
+        "{docs}"
+    );
+
+    let refused = c.call(
+        "debug_pins",
+        json!({"op": "create", "note": "door", "source": "studio_play"}),
+        false,
+    );
+    assert_eq!(refused["code"], "studio_play_unavailable", "{refused}");
+    assert_eq!(refused["path"], "source");
+    assert_eq!(refused["got"], "standalone");
+    assert_eq!(refused["mutated"], false);
+    for (args, path) in [
+        (
+            json!({"op":"create","note":"door","source":"studio_play","position":[1.0,2.0]}),
+            "position",
+        ),
+        (
+            json!({"op":"create","note":"door","source":"studio_play","expected_tick":"6x"}),
+            "expected_tick",
+        ),
+        (
+            json!({"op":"create","note":"door","expected_tick":"6"}),
+            "expected_tick",
+        ),
+        (json!({"op":"list","source":"debug_session"}), "source"),
+        (json!({"op":"list","dry_run":true}), "dry_run"),
+        (json!({"op":"create","note":" \n "}), "note"),
+        (json!({"op":"create","note":"x".repeat(4097)}), "note"),
+        (
+            json!({"op":"create","source":"studio_play","note":"x".repeat(4097)}),
+            "note",
+        ),
+    ] {
+        let refused = c.call("debug_pins", args.clone(), false);
+        assert_eq!(refused["code"], "invalid_arguments", "{args}: {refused}");
+        assert_eq!(refused["path"], path, "{args}: {refused}");
+    }
+
+    let refused = c.call(
+        "debug_pins",
+        json!({"op":"create","note":"door","source":"studio_play","entity":"x"}),
+        false,
+    );
+    assert_eq!(
+        (&refused["code"], &refused["path"]),
+        (&json!("invalid_id"), &json!("entity"))
+    );
+
+    // A dry run checks and reports the pin, and writes nothing.
+    let before = listing(data_root.path());
+    let preview = c.call(
+        "debug_pins",
+        json!({"op":"create","note":"  door  ","entity":"1","dry_run":true}),
+        true,
+    );
+    assert_eq!(preview["mutated"], false, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["source"], "debug_session");
+    assert_eq!(preview["id"], Value::Null);
+    assert_eq!(preview["note"], "door");
+    assert_eq!(preview["tick"], 0);
+    assert_eq!(preview["plane_xy"], json!([16.0, 16.0]));
+    assert_eq!(listing(data_root.path()), before);
+
+    // An agent from before `source` existed pins the isolated debugger, as it always did.
+    let created = c.call(
+        "debug_pins",
+        json!({"op":"create","note":"door","entity":"1"}),
+        true,
+    );
+    assert_eq!(created["tick"], 0);
+    assert_eq!(created["has_replay"], false);
+    let id = created["id"].as_str().unwrap().to_owned();
+    let edit = json!({"op":"edit","id":id,"note":"  gate ","dry_run":true});
+    let previewed = c.call("debug_pins", edit, true);
+    assert_eq!(previewed["mutated"], false, "{previewed}");
+    assert_eq!(previewed["note"], "gate");
+    let shared = list_project_pins(data_root.path(), root.path()).unwrap();
+    assert_eq!(shared[0].comment.note, "door");
+
+    c.call("debug_pins", json!({"op":"list"}), true);
+    c.call("debug_pins", json!({"op":"read","id":id}), true);
+    let history = c.call("history_list", json!({}), true);
+    let tiers: Vec<_> = history["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["tool"] == "debug_pins")
+        .map(|a| a["tier"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(tiers, ["write", "read", "read"], "{history}");
+}

@@ -154,6 +154,33 @@ pub fn game_frame_unavailable(got: &str) -> Value {
     })
 }
 
+/// A Studio Play pin is refused when no shared, active Play map can take it. `got` names why:
+/// `standalone`, `no shared display`, `shared map is parked` or `host without Play pins`.
+pub fn studio_play_unavailable(got: &str) -> Value {
+    json!({
+        "code":"studio_play_unavailable", "path":"source", "mutated":false,
+        "message":"This session cannot pin Studio Play.",
+        "expected":"a session attached to the map Studio is playing, in its active tab", "got":got,
+        "hint":"Attach to the map Studio is playing and keep it the active tab, or use source debug_session."
+    })
+}
+
+/// An agent's checked request to pin the paused Studio Play moment ([`Lender::live_pin`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LivePinCall<'a> {
+    /// The scene entity to pin; `None` pins the Preview player, Studio's no-selection default.
+    pub entity: Option<u64>,
+    /// Trimmed, 1 to 4,096 bytes.
+    pub note: &'a str,
+    pub category: engine_debug::PinCategory,
+    /// The paused tick the agent read; a different live tick refuses the pin.
+    pub expected_tick: Option<u64>,
+    /// Plan only: no file, render, clipboard or counter change.
+    pub dry_run: bool,
+    /// Who pins, as the audit and Studio's log name them.
+    pub actor: &'a str,
+}
+
 /// A validated, saved map. Compare these bytes with held baselines before
 /// committing. Keep any existing live document and its history.
 pub struct MapTarget<'a> {
@@ -340,6 +367,24 @@ pub trait Lender: LentFiles {
     fn unsaved_animators(&self) -> Vec<engine_scene::drafts::UnsavedDraft> {
         Vec::new()
     }
+
+    /// Pin the paused Play moment the person sees, between lends, as the program's own pin
+    /// door does: the receipt (or, for a dry run, the plan) as `debug_pins` returns it, or a
+    /// structured refusal. A host without Play refuses `studio_play_unavailable`.
+    fn live_pin(&mut self, _call: LivePinCall<'_>) -> Result<Value, Value> {
+        Err(studio_play_unavailable("host without Play pins"))
+    }
+
+    /// The local debugger data root the program keeps its pins under, so an agent's
+    /// `debug_pins` reads and writes the same store; `None` uses `PATINA_DEBUG_DATA_ROOT` or
+    /// the platform data folder.
+    fn pin_data_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// An agent wrote a pin through `debug_pins` outside [`Self::live_pin`] (an isolated
+    /// debugger pin or an edit): the program's pin views read the store again.
+    fn pins_changed(&mut self) {}
 }
 
 /// One change an agent made to the lent map during a pump.
@@ -626,8 +671,23 @@ impl EmbeddedHost {
                         report.moved_to = Some(moved);
                     }
                 }
-                LenderCall::Viewport | LenderCall::GameFrame => {
+                LenderCall::Viewport | LenderCall::GameFrame | LenderCall::Pins { live: true } => {
                     self.hub.handle_with(event, &mut self.host, Some(lender));
+                }
+                LenderCall::Pins { live: false } => {
+                    // Every other pin call reads the lent map (an isolated debugger pin, a
+                    // replay check) and the program's own pin store.
+                    let root = lender.pin_data_root();
+                    let wrote = with_lent(&mut self.host, &mut lender.lend(), |host| {
+                        if let Some(session) = host.session_mut() {
+                            session.lent_pin_root = root;
+                        }
+                        self.hub.handle(event, host);
+                        host.session_mut().is_some_and(Session::take_pins_written)
+                    });
+                    if wrote {
+                        lender.pins_changed();
+                    }
                 }
                 LenderCall::Loop { path, reload } => {
                     // Only Studio knows about hidden as well as visible sound tabs.
@@ -800,11 +860,20 @@ fn with_lent<R>(host: &mut Host, lent: &mut LentMap<'_>, f: impl FnOnce(&mut Hos
 }
 
 enum LenderCall {
-    FileEdit { opening: bool },
-    Loop { path: String, reload: bool },
+    FileEdit {
+        opening: bool,
+    },
+    Loop {
+        path: String,
+        reload: bool,
+    },
     SessionInfo,
     Viewport,
     GameFrame,
+    /// `debug_pins`; `live` when it pins the paused Studio Play moment.
+    Pins {
+        live: bool,
+    },
     UnsavedDrafts,
 }
 
@@ -836,6 +905,9 @@ fn lender_call(event: &Event) -> Option<LenderCall> {
         "session_info" => Some(LenderCall::SessionInfo),
         "viewport" => Some(LenderCall::Viewport),
         "game_frame" => Some(LenderCall::GameFrame),
+        "debug_pins" => Some(LenderCall::Pins {
+            live: args["source"] == "studio_play",
+        }),
         "unsaved_drafts" => Some(LenderCall::UnsavedDrafts),
         "playtest_bot_run"
             if ["journey", "replay", "bisect"]

@@ -128,6 +128,29 @@ pub fn edit_project_pin(
     note: Option<&str>,
     category: Option<PinCategory>,
 ) -> Result<StoredPin, String> {
+    let stored = preview_edit_project_pin(data_root, project_root, comment_id, note, category)?;
+    let bytes = serde_json::to_vec_pretty(&stored.comment)
+        .map_err(|e| format!("failed serializing comment.json: {e}"))?;
+    let target = stored.comment_dir.join("comment.json");
+    let tmp = stored
+        .comment_dir
+        .join(format!(".comment.json.tmp-{}", std::process::id()));
+    fs::write(&tmp, &bytes).map_err(|e| format!("failed writing temp comment.json: {e}"))?;
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("failed replacing comment.json: {e}")
+    })?;
+    Ok(stored)
+}
+
+/// The pin [`edit_project_pin`] would leave, checked the same way, with nothing written.
+pub fn preview_edit_project_pin(
+    data_root: &Path,
+    project_root: &Path,
+    comment_id: &str,
+    note: Option<&str>,
+    category: Option<PinCategory>,
+) -> Result<StoredPin, String> {
     let mut stored = find_project_pin(data_root, project_root, comment_id)?;
     if note.is_none() && category.is_none() {
         return Err("provide a new note or category to edit a pin".into());
@@ -145,17 +168,6 @@ pub fn edit_project_pin(
     if let Some(cat) = category {
         stored.comment.category = cat;
     }
-    let bytes = serde_json::to_vec_pretty(&stored.comment)
-        .map_err(|e| format!("failed serializing comment.json: {e}"))?;
-    let target = stored.comment_dir.join("comment.json");
-    let tmp = stored
-        .comment_dir
-        .join(format!(".comment.json.tmp-{}", std::process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| format!("failed writing temp comment.json: {e}"))?;
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("failed replacing comment.json: {e}")
-    })?;
     Ok(stored)
 }
 
