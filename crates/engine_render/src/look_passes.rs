@@ -43,6 +43,9 @@ pub(crate) struct LookFrame<'a> {
     pub source_sprites: &'a [ExtractedSprite],
     pub assets: &'a AssetServer,
     pub world2d: bool,
+    /// Route B grades the combined frame and samples bloom at output resolution.
+    #[cfg(feature = "mesh3d")]
+    pub native_3d: bool,
     pub period: i64,
     pub oblique: Option<&'a crate::oblique::ExtractedObliqueMeshes>,
     pub rig: Option<&'a ExtractedLighting>,
@@ -200,9 +203,16 @@ impl LookPasses {
         self.lit_ready = receivers_prepared && f.active.lighting == LightingTier::Lit;
         self.oblique_receivers_ready = receivers_prepared && f.oblique.is_some();
         self.grade_ready = false;
-        if f.active.grade
-            && let Some(look) = f.look
-        {
+        // The native post target is validated after grade preparation. Never
+        // allocate its scratch copy for an unsupported surface.
+        #[cfg(feature = "mesh3d")]
+        let grade = f.active.grade
+            && (!f.native_3d
+                || (f.plan.layout.surface_size.min_element() > 0
+                    && f.plan.layout.surface_size.max_element() <= gpu.max_texture_dimension()));
+        #[cfg(not(feature = "mesh3d"))]
+        let grade = f.active.grade;
+        if grade && let Some(look) = f.look {
             let pass = self.grade.get_or_insert_with(|| GradePass::new(gpu));
             let has_emission = f.lighting.point_lights > 0
                 || f.lighting.spot_lights > 0
@@ -211,6 +221,12 @@ impl LookPasses {
                 look.settings.lighting.light_grade_bypass
             } else {
                 0.0
+            };
+            #[cfg(feature = "mesh3d")]
+            let scene = if f.native_3d {
+                f.plan.layout.surface_size
+            } else {
+                scene.size()
             };
             self.grade_ready =
                 pass.prepare(gpu, scene, f.slot, &look.settings.grade, f.assets, bypass);
@@ -223,8 +239,10 @@ impl LookPasses {
         }
         self.glows.clear();
         let mut post_active = f.active;
-        let post_lights = if f.world2d && f.active.lighting == LightingTier::Lit && f.active.lights
-        {
+        let explicit_glows = f.world2d && f.active.lighting == LightingTier::Lit;
+        #[cfg(feature = "mesh3d")]
+        let explicit_glows = explicit_glows || (f.native_3d && !f.sprites.is_empty());
+        let post_lights = if explicit_glows && f.active.lights {
             if let Some(rig) = f.rig {
                 let points = rig
                     .point_lights
@@ -262,6 +280,8 @@ impl LookPasses {
                 gpu,
                 &PostFrame {
                     world2d: f.world2d,
+                    #[cfg(feature = "mesh3d")]
+                    native_3d: f.native_3d,
                     layout: &f.plan.layout,
                     zoom: f.zoom,
                     slot: f.slot,
@@ -302,6 +322,17 @@ impl LookPasses {
     ) -> u32 {
         match (&self.grade, self.grade_ready) {
             (Some(grade), true) => grade.encode(encoder, scene),
+            _ => 0,
+        }
+    }
+
+    /// The native LUT runs once, after any sprite overlay and before PostLights.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn encode_native_grade(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
+        match (&self.grade, self.post.target()) {
+            (Some(grade), Some(target)) if self.grade_ready && self.post.frame().in_use => {
+                grade.encode_native(encoder, target, self.post.frame().scissor)
+            }
             _ => 0,
         }
     }

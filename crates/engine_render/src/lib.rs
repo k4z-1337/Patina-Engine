@@ -161,6 +161,8 @@ pub use extract::{
 };
 pub use fog::{fog_density_cpu, fog_noise_value};
 pub use gpu::{GpuContext, RenderInitError, RenderSettings, SurfaceState, choose_surface_format};
+#[cfg(feature = "mesh3d")]
+pub use gpu::{Msaa4Support, msaa4_support};
 #[cfg(feature = "profiling")]
 pub use gpu_timing::{GPU_PHASES, GpuFrameSample, GpuReadbackLosses};
 pub use grade::{

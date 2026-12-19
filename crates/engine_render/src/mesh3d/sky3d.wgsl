@@ -117,9 +117,9 @@ fn evaluate_starfield(ray_dir: vec3<f32>, phase_rad: f32) -> vec3<f32> {
     let h1 = pcg_hash_u32(h0 ^ 0x9e3779b9u);
     let h2 = pcg_hash_u32(h1 ^ 0x85ebca6bu);
     let jitter = vec3<f32>(
-        0.22 + 0.56 * (f32(h0 >> 8u & 255u) / 255.0),
+        0.22 + 0.56 * (f32((h0 >> 8u) & 255u) / 255.0),
         0.22 + 0.56 * (f32(h1 & 255u) / 255.0),
-        0.22 + 0.56 * (f32(h1 >> 8u & 255u) / 255.0),
+        0.22 + 0.56 * (f32((h1 >> 8u) & 255u) / 255.0),
     );
     let dist = length(local - jitter);
     let spot = smoothstep(0.42, 0.06, dist);
