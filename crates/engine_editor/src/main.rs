@@ -10,8 +10,13 @@ fn main() -> std::process::ExitCode {
     let mut verify_pin = None;
     let mut verify_json = false;
     let mut verify_ignore_project_digest = false;
-    let mut opts = engine_editor::runner::StudioLaunchOptions::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    // A desktop launch should offer the installed projects. An explicit
+    // scene, project or scripted run keeps its original startup behavior.
+    let mut opts = engine_editor::runner::StudioLaunchOptions {
+        show_start_screen: args.peek().is_none(),
+        ..Default::default()
+    };
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -127,7 +132,7 @@ fn main() -> std::process::ExitCode {
                        --scene <path.scene.json>   Open a scene file on startup\n  \
                        --project <dir>             Bootstrap or open a project directory on startup\n  \
                        --share                     Share the opened map with agents (patina-mcp --stdio joins Studio)\n  \
-                       --start-screen              Open Welcome / Start Screen modal\n  \
+                       --start-screen              Show Welcome (default with no arguments)\n  \
                        --simple | --advanced       Choose Simple (default) or Advanced Dock layout\n  \
                        --tab <tiles|place|inspector> Initial contextual tab in Simple Mode\n  \
                        --theme <dark|light>        Initial Patina Dark or Light theme\n  \

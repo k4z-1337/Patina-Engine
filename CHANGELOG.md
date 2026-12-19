@@ -7,7 +7,10 @@ All notable changes to the engine repository are documented in this file.
 - On the Studio workspace branch, the project chooser, scene list, inspector,
   script tabs and custom title bar share a new desktop layout. Open Stats for
   frame measurements and a text export. The MCP menu shows live sharing
-  activity and read-only setup instructions.
+  activity and read-only setup instructions. Launch without arguments to
+  choose a project. The chooser and Stats panel adapt to high zoom. Closing
+  a window now accounts for text pasted in the same frame. The file list
+  stays in place when painting or undoing a tile.
 - `viewport` reports the last displayed Studio frame and accepts reversible
   workspace changes. `session_info.host_activity` remains available when the
   shared map is in the background. Rust clients matching `ViewportOp` should

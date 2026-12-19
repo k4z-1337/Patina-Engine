@@ -63,8 +63,12 @@ fn open_example(studio: &mut StudioState, folder: &str) {
     let root = std::env::current_exe()
         .ok()
         .and_then(|exe| example_path(&exe, folder));
+    open_example_project(studio, folder, root.as_deref());
+}
+
+fn open_example_project(studio: &mut StudioState, folder: &str, root: Option<&Path>) {
     if let Some(root) = root {
-        match studio.open_project_directory(&root) {
+        match studio.open_project_directory(root) {
             Ok(()) if matches!(studio.modal, Some(StudioModal::StartScreen)) => {
                 studio.cancel_modal()
             }
@@ -73,7 +77,8 @@ fn open_example(studio: &mut StudioState, folder: &str) {
                 studio.last_error_banner = Some(format!("Cannot open {}. {error}", root.display()))
             }
         }
-    } else if folder == "Meadowbrook" {
+    } else if folder == "Meadowbrook" && studio.files.project_root.is_none() {
+        // A starter map would target the held project's scenes folder on Save.
         studio.request_open_sample();
     } else {
         studio.last_error_banner = Some(format!(
@@ -148,6 +153,12 @@ pub(super) fn draw(
         .frame(Frame::NONE.fill(background))
         .show(root_ui, |ui| {
             let available = ui.max_rect();
+            // Zoom can leave less height than the header and footer together.
+            // Let the whole surface scroll, including both sets of actions.
+            if available.width() < 720. || available.height() < 360. {
+                stacked(ui, studio, ui_state, atlas_tex_id, &mut action);
+                return;
+            }
             let short = available.height() < 620.0;
             let pad = if short { 16.0 } else { 36.0 };
             let width =
@@ -188,13 +199,13 @@ pub(super) fn draw(
                 brand(ui, ui_state, theme, short, &mut action);
             });
             ui.scope_builder(column(left), |ui| {
-                recents(ui, studio, ui_state.icon_tex_id, &mut action);
+                recents(ui, studio, ui_state.icon_tex_id, false, &mut action);
             });
             ui.scope_builder(column(right), |ui| {
-                examples(ui, studio, atlas_tex_id, short, &mut action);
+                examples(ui, studio, atlas_tex_id, short, false, &mut action);
             });
             ui.scope_builder(row(footer), |ui| {
-                footer_actions(ui, studio, &mut action);
+                footer_actions(ui, studio, false, &mut action);
             });
         });
     if !ui_state.new_project.is_open() && !studio.command_palette_open {
@@ -204,6 +215,82 @@ pub(super) fn draw(
         if let Some(action) = action {
             action.run(studio, ui_state);
         }
+    }
+}
+
+fn stacked(
+    ui: &mut Ui,
+    studio: &mut StudioState,
+    state: &StudioUiInteraction,
+    atlas: TextureId,
+    action: &mut Option<Action>,
+) {
+    let opening = studio.start_screen_just_opened;
+    let mut scroll = ScrollArea::vertical()
+        .id_salt("start_stacked")
+        .min_scrolled_height(1.)
+        .auto_shrink([false, false]);
+    if opening {
+        scroll = scroll.vertical_scroll_offset(0.);
+    }
+    scroll.show(ui, |ui| {
+        Frame::NONE
+            .inner_margin(Margin {
+                left: 10,
+                right: 16,
+                top: 6,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(6., 6.);
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                    let p = palette_for(studio.theme);
+                    let open = ui.add_sized(
+                        [width, 36.],
+                        Button::new(semibold("Open project", 13.).color(p.text_primary))
+                            .stroke(Stroke::new(1., p.border_control)),
+                    );
+                    open.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "Open project directory")
+                    });
+                    if opening {
+                        open.request_focus();
+                    }
+                    if activated(ui, &open, studio.theme) {
+                        *action = Some(Action::Open);
+                    }
+                    let create = ui.add_sized(
+                        [width, 36.],
+                        Button::new(semibold("New project", 13.).color(p.text_on_copper))
+                            .fill(p.copper)
+                            .stroke(Stroke::NONE),
+                    );
+                    create.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, "New empty project…")
+                    });
+                    if activated(ui, &create, studio.theme) {
+                        *action = Some(Action::Create);
+                    }
+                });
+                recents(ui, studio, state.icon_tex_id, true, action);
+                ui.separator();
+                examples(ui, studio, atlas, true, true, action);
+                ui.separator();
+                footer_actions(ui, studio, true, action);
+            });
+    });
+}
+
+// No nested wheel or focus targets in the scrolling single column.
+fn list(ui: &mut Ui, id: &'static str, stacked: bool, contents: impl FnOnce(&mut Ui)) {
+    if stacked {
+        ui.push_id(id, contents);
+    } else {
+        ScrollArea::vertical()
+            .id_salt(id)
+            .auto_shrink([false, false])
+            .show(ui, contents);
     }
 }
 
@@ -252,7 +339,7 @@ fn activated(ui: &Ui, response: &Response, theme: StudioTheme) -> bool {
     response.clicked()
 }
 
-fn footer_actions(ui: &mut Ui, studio: &StudioState, action: &mut Option<Action>) {
+fn footer_actions(ui: &mut Ui, studio: &StudioState, stacked: bool, action: &mut Option<Action>) {
     let theme = studio.theme;
     let p = palette_for(theme);
     let back = ui.add(
@@ -268,196 +355,234 @@ fn footer_actions(ui: &mut Ui, studio: &StudioState, action: &mut Option<Action>
     if activated(ui, &back, theme) {
         *action = Some(Action::Back);
     }
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let options = |ui: &mut Ui| {
         let help = ui.add(Button::new("Controls  ·  F1").frame(false));
         help.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Controls & Quick Tour (F1)"));
         if activated(ui, &help, theme) {
             *action = Some(Action::Help);
         }
+        if !stacked {
+            ui.separator();
+        }
         let label = match theme {
-            StudioTheme::PatinaDark => "Light",
-            StudioTheme::PatinaLight => "Dark",
+            StudioTheme::PatinaDark => "Light theme",
+            StudioTheme::PatinaLight => "Dark theme",
         };
         let toggle = ui.add(Button::new(label).frame(false));
         if activated(ui, &toggle, theme) {
             *action = Some(Action::Theme);
         }
         toggle.on_hover_text("Switch theme");
-        ui.separator();
+        if !stacked {
+            ui.separator();
+        }
         for (mode, label) in [(UiMode::Advanced, "Advanced"), (UiMode::Simple, "Simple")] {
             let control = ui.selectable_label(mode == studio.ui_mode, label);
             if activated(ui, &control, theme) && studio.ui_mode != mode {
                 *action = Some(Action::Mode);
             }
         }
-    });
+    };
+    if stacked {
+        ui.horizontal_wrapped(options);
+    } else {
+        ui.with_layout(Layout::right_to_left(Align::Center), options);
+    }
+}
+
+// Use the same lexical path as recovery. Resolving the path here would
+// perform extra disk reads and could change which sidecar a link names.
+fn recovery_source(scene: &Path) -> (String, String) {
+    let copy = engine_scene::document::autosave_path_for(scene);
+    let path = copy.display();
+    if copy.is_relative() {
+        let source = format!("Launch folder · {path}");
+        (source.clone(), source)
+    } else {
+        let name = copy.file_name().unwrap_or_default().to_string_lossy();
+        (name.into_owned(), path.to_string())
+    }
 }
 
 fn recents(
     ui: &mut Ui,
     studio: &mut StudioState,
     icons: Option<TextureId>,
+    stacked: bool,
     action: &mut Option<Action>,
 ) {
     let theme = studio.theme;
     let p = palette_for(theme);
-    ui.horizontal(|ui| {
-        ui.label(semibold("Recent projects", 19.0).color(p.text_primary));
-    });
-    ui.add_space(8.0);
-    ScrollArea::vertical()
-        .id_salt("start_recent_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            if let Some(message) = &studio.last_error_banner {
-                ui.colored_label(p.error, message);
-            }
-            if let Some(recovery) = studio.autosave_recovery() {
-                match recovery {
-                    Ok(()) => {
-                        let button =
-                            ui.button(RichText::new("Recovery copy available").color(p.info));
-                        if activated(ui, &button, theme) {
-                            *action = Some(Action::Recover);
-                        }
+    if !stacked || !studio.recent_projects.is_empty() {
+        ui.horizontal(|ui| {
+            ui.label(semibold("Recent projects", 19.0).color(p.text_primary));
+        });
+        ui.add_space(8.0);
+    }
+    list(ui, "start_recent_scroll", stacked, |ui| {
+        if let Some(message) = &studio.last_error_banner {
+            ui.colored_label(p.error, message);
+        }
+        if let Some(recovery) = studio.autosave_recovery() {
+            match recovery {
+                Ok(()) => {
+                    let (label, source) = recovery_source(&studio.scene_path);
+                    let button = ui.button(RichText::new("Recovery copy available").color(p.info));
+                    button.widget_info(|| {
+                        WidgetInfo::labeled(Role::Button, true, format!("Recover {source}"))
+                    });
+                    if activated(ui, &button, theme) {
+                        *action = Some(Action::Recover);
                     }
-                    Err(reason) => {
-                        ui.colored_label(p.warning, reason);
-                    }
+                    button.on_hover_text(&source);
+                    ui.add(
+                        egui::Label::new(RichText::new(label).size(13.).color(p.text_secondary))
+                            .truncate(),
+                    )
+                    .on_hover_text(source);
+                }
+                Err(reason) => {
+                    ui.colored_label(p.warning, reason);
                 }
             }
-            if studio.recent_projects.is_empty() {
+        }
+        if studio.recent_projects.is_empty() {
+            if stacked {
+                ui.label(RichText::new("No recent projects yet").color(p.text_secondary));
+            } else {
                 empty_recents(ui, theme);
             }
-            let locating = &mut studio.locating_recent_index;
-            for (index, entry) in studio.recent_projects.iter().enumerate() {
-                let sense = if entry.is_missing {
-                    Sense::hover()
-                } else {
-                    Sense::click()
-                };
-                let (slot, row) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), sense);
-                let hot = row.hovered() || row.has_focus();
-                if hot && !entry.is_missing {
-                    ui.painter().rect_filled(slot, 6, p.bg_hover);
-                }
-                let tint = if entry.is_missing {
+        }
+        let locating = &mut studio.locating_recent_index;
+        for (index, entry) in studio.recent_projects.iter().enumerate() {
+            let sense = if entry.is_missing {
+                Sense::hover()
+            } else {
+                Sense::click()
+            };
+            let (slot, row) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), sense);
+            let hot = row.hovered() || row.has_focus();
+            if hot && !entry.is_missing {
+                ui.painter().rect_filled(slot, 6, p.bg_hover);
+            }
+            let tint = if entry.is_missing {
+                p.warning
+            } else {
+                p.accent_text
+            };
+            let icon = if entry.is_missing {
+                StudioIcon::Warning
+            } else {
+                StudioIcon::Folder
+            };
+            let start = if icons.is_some() { 42.0 } else { 8.0 };
+            paint_studio_icon_in(
+                ui,
+                icons,
+                Rect::from_center_size(slot.left_center() + vec2(18.0, 0.0), vec2(22.0, 22.0)),
+                icon,
+                22.0,
+                tint,
+            );
+            let text = Rect::from_min_max(slot.min + vec2(start, 0.0), slot.max - vec2(10.0, 0.0));
+            line(
+                ui,
+                text,
+                -10.0,
+                &entry.name,
+                bold(15.0),
+                if entry.is_missing {
                     p.warning
                 } else {
-                    p.accent_text
-                };
-                let icon = if entry.is_missing {
-                    StudioIcon::Warning
-                } else {
-                    StudioIcon::Folder
-                };
-                let start = if icons.is_some() { 42.0 } else { 8.0 };
-                paint_studio_icon_in(
-                    ui,
-                    icons,
-                    Rect::from_center_size(slot.left_center() + vec2(18.0, 0.0), vec2(22.0, 22.0)),
-                    icon,
-                    22.0,
-                    tint,
-                );
-                let text =
-                    Rect::from_min_max(slot.min + vec2(start, 0.0), slot.max - vec2(10.0, 0.0));
-                line(
-                    ui,
-                    text,
-                    -10.0,
-                    &entry.name,
-                    bold(15.0),
-                    if entry.is_missing {
-                        p.warning
-                    } else {
-                        p.text_primary
-                    },
-                );
-                line(
-                    ui,
-                    text,
-                    11.0,
-                    &entry.path,
-                    FontId::proportional(13.0),
-                    p.text_secondary,
-                );
-                if entry.is_missing {
-                    row.widget_info(|| {
-                        WidgetInfo::labeled(
-                            Role::Label,
-                            true,
-                            format!("Missing project {} ({})", entry.name, entry.path),
-                        )
-                    });
-                    row.on_hover_text(&entry.path);
-                    if let Some((selected, path)) = locating
-                        && *selected == index
-                    {
-                        let editor = ui.add(
-                            egui::TextEdit::singleline(path)
-                                .id(Id::unique("locate_recent_input"))
-                                .desired_width(f32::INFINITY)
-                                .hint_text("New path on disk…"),
-                        );
-                        let submit = editor.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        paint_focus_ring(ui, &editor, theme);
-                        ui.horizontal(|ui| {
-                            let open = ui.button("Open located");
-                            if activated(ui, &open, theme) || submit {
-                                *action = Some(Action::Locate);
-                            }
-                            if ui.button("Cancel").clicked() {
-                                *locating = None;
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.add_space(start - ui.spacing().item_spacing.x);
-                            let locate = ui.button("Locate…");
-                            locate.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    Role::Button,
-                                    true,
-                                    format!("Locate {}", entry.name),
-                                )
-                            });
-                            if activated(ui, &locate, theme) {
-                                *locating = Some((index, entry.path.clone()));
-                                ui.ctx().memory_mut(|m| {
-                                    m.request_focus(Id::unique("locate_recent_input"))
-                                });
-                            }
-                            let remove = ui.add(Button::new("Remove").frame(false));
-                            remove.widget_info(|| {
-                                WidgetInfo::labeled(
-                                    Role::Button,
-                                    true,
-                                    format!("Remove {} from recent", entry.name),
-                                )
-                            });
-                            if activated(ui, &remove, theme) {
-                                *action = Some(Action::Remove(index));
-                            }
-                        });
+                    p.text_primary
+                },
+            );
+            line(
+                ui,
+                text,
+                11.0,
+                &entry.path,
+                FontId::proportional(13.0),
+                p.text_secondary,
+            );
+            if entry.is_missing {
+                row.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Label,
+                        true,
+                        format!("Missing project {} ({})", entry.name, entry.path),
+                    )
+                });
+                row.on_hover_text(&entry.path);
+                if let Some((selected, path)) = locating
+                    && *selected == index
+                {
+                    let editor = ui.add(
+                        egui::TextEdit::singleline(path)
+                            .id(Id::unique("locate_recent_input"))
+                            .desired_width(f32::INFINITY)
+                            .hint_text("New path on disk…"),
+                    );
+                    let submit = editor.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if stacked && editor.gained_focus() {
+                        editor.scroll_to_me(None);
                     }
-                } else {
-                    row.widget_info(|| {
-                        WidgetInfo::labeled(
-                            Role::Button,
-                            true,
-                            format!("Open recent project {} ({})", entry.name, entry.path),
-                        )
+                    paint_focus_ring(ui, &editor, theme);
+                    ui.horizontal(|ui| {
+                        let open = ui.button("Open located");
+                        if activated(ui, &open, theme) || submit {
+                            *action = Some(Action::Locate);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            *locating = None;
+                        }
                     });
-                    if activated(ui, &row, theme) {
-                        *action = Some(Action::Recent(index));
-                    }
-                    row.on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("{}\n{}", entry.path, entry.opened_label));
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add_space(start - ui.spacing().item_spacing.x);
+                        let locate = ui.button("Locate…");
+                        locate.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Locate {}", entry.name),
+                            )
+                        });
+                        if activated(ui, &locate, theme) {
+                            *locating = Some((index, entry.path.clone()));
+                            ui.ctx()
+                                .memory_mut(|m| m.request_focus(Id::unique("locate_recent_input")));
+                        }
+                        let remove = ui.add(Button::new("Remove").frame(false));
+                        remove.widget_info(|| {
+                            WidgetInfo::labeled(
+                                Role::Button,
+                                true,
+                                format!("Remove {} from recent", entry.name),
+                            )
+                        });
+                        if activated(ui, &remove, theme) {
+                            *action = Some(Action::Remove(index));
+                        }
+                    });
                 }
-                ui.separator();
+            } else {
+                row.widget_info(|| {
+                    WidgetInfo::labeled(
+                        Role::Button,
+                        true,
+                        format!("Open recent project {} ({})", entry.name, entry.path),
+                    )
+                });
+                if activated(ui, &row, theme) {
+                    *action = Some(Action::Recent(index));
+                }
+                row.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}\n{}", entry.path, entry.opened_label));
             }
-        });
+            ui.separator();
+        }
+    });
 }
 
 // Folded map on an empty desk. Drawn in viewport points for both color schemes.
@@ -635,26 +760,38 @@ fn examples(
     studio: &mut StudioState,
     atlas: TextureId,
     short: bool,
+    stacked: bool,
     action: &mut Option<Action>,
 ) {
     let theme = studio.theme;
     let p = palette_for(theme);
     let mut reset_scroll = false;
-    ui.horizontal(|ui| {
-        ui.label(semibold("Examples", 19.0).color(p.text_primary));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for filter in ["Tutorials", "Maps", "All"] {
-                let selected = studio.start_category_filter == filter
-                    || (filter == "All" && studio.start_category_filter.is_empty());
-                let tab = ui.selectable_label(selected, filter);
-                if activated(ui, &tab, theme) && !selected {
-                    filter.clone_into(&mut studio.start_category_filter);
-                    reset_scroll = true;
-                }
+    let filters = |ui: &mut Ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let tabs = if stacked {
+            ["All", "Maps", "Tutorials"]
+        } else {
+            ["Tutorials", "Maps", "All"]
+        };
+        for filter in tabs {
+            let selected = studio.start_category_filter == filter
+                || (filter == "All" && studio.start_category_filter.is_empty());
+            let tab = ui.selectable_label(selected, filter);
+            if activated(ui, &tab, theme) && !selected {
+                filter.clone_into(&mut studio.start_category_filter);
+                reset_scroll = true;
             }
+        }
+    };
+    if stacked {
+        ui.label(semibold("Examples", 19.0).color(p.text_primary));
+        ui.horizontal_wrapped(filters);
+    } else {
+        ui.horizontal(|ui| {
+            ui.label(semibold("Examples", 19.0).color(p.text_primary));
+            ui.with_layout(Layout::right_to_left(Align::Center), filters);
         });
-    });
+    }
     ui.add_space(3.0);
     let search = ui.add(
         egui::TextEdit::singleline(&mut studio.start_search_query)
@@ -665,58 +802,58 @@ fn examples(
     );
     search
         .widget_info(|| WidgetInfo::labeled(Role::Search, true, "Search templates and tutorials"));
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+    let find = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F));
+    if find {
         search.request_focus();
+    }
+    if stacked && (find || search.gained_focus()) {
+        search.scroll_to_me(Some(Align::Min));
     }
     paint_focus_ring(ui, &search, theme);
     reset_scroll |= search.changed();
     ui.add_space(4.0);
     let query = studio.start_search_query.trim().to_lowercase();
-    let just_opened = std::mem::take(&mut studio.start_screen_just_opened);
+    let just_opened = std::mem::take(&mut studio.start_screen_just_opened) && !stacked;
     let mut first = true;
-    ScrollArea::vertical()
-        .id_salt("start_examples")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(6.0);
-            for (category, entries) in [("Maps", MAPS), ("Tutorials", TUTORIALS)] {
-                let filter = studio.start_category_filter.as_str();
-                if !matches!(filter, "" | "All") && filter != category {
+    list(ui, "start_examples", stacked, |ui| {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.add_space(6.0);
+        for (category, entries) in [("Maps", MAPS), ("Tutorials", TUTORIALS)] {
+            let filter = studio.start_category_filter.as_str();
+            if !matches!(filter, "" | "All") && filter != category {
+                continue;
+            }
+            let mut heading = category == "Tutorials" && filter != category;
+            for &entry in entries {
+                let (title, detail, _, _) = entry;
+                if !query.is_empty() && !format!("{title} {detail}").to_lowercase().contains(&query)
+                {
                     continue;
                 }
-                let mut heading = category == "Tutorials" && filter != category;
-                for &entry in entries {
-                    let (title, detail, _, _) = entry;
-                    if !query.is_empty()
-                        && !format!("{title} {detail}").to_lowercase().contains(&query)
-                    {
-                        continue;
-                    }
-                    if heading {
-                        ui.add_space(10.0);
-                        ui.label(semibold("Tutorials", 16.0).color(p.accent_text));
-                        heading = false;
-                    }
-                    if first && (reset_scroll || just_opened) {
-                        ui.scroll_to_cursor(Some(Align::Min));
-                    }
-                    example(ui, entry, theme, atlas, short, just_opened && first, action);
-                    first = false;
+                if heading {
+                    ui.add_space(10.0);
+                    ui.label(semibold("Tutorials", 16.0).color(p.accent_text));
+                    heading = false;
                 }
+                if !stacked && first && (reset_scroll || just_opened) {
+                    ui.scroll_to_cursor(Some(Align::Min));
+                }
+                example(ui, entry, theme, atlas, short, just_opened && first, action);
+                first = false;
             }
-            if first {
-                if just_opened {
-                    search.request_focus();
-                }
-                ui.label(RichText::new("No matching examples").color(p.text_secondary));
-                if ui.button("Clear filters").clicked() {
-                    studio.start_search_query.clear();
-                    studio.start_category_filter.clear();
-                    search.request_focus();
-                }
+        }
+        if first {
+            if just_opened {
+                search.request_focus();
             }
-        });
+            ui.label(RichText::new("No matching examples").color(p.text_secondary));
+            if ui.button("Clear filters").clicked() {
+                studio.start_search_query.clear();
+                studio.start_category_filter.clear();
+                search.request_focus();
+            }
+        }
+    });
 }
 
 fn example(
@@ -764,10 +901,14 @@ fn example(
             },
         );
     }
-    let thumb = Rect::from_center_size(hit.left_center() + vec2(34., 0.), vec2(60., 42.));
-    paint_start_template_icon_2x(ui, thumb, atlas, art);
     let mut labels = hit;
-    labels.min.x += 72.;
+    if hit.width() >= 215. {
+        let thumb = Rect::from_center_size(hit.left_center() + vec2(34., 0.), vec2(60., 42.));
+        paint_start_template_icon_2x(ui, thumb, atlas, art);
+        labels.min.x += 72.;
+    } else {
+        labels.min.x += 6.;
+    }
     labels.max.x -= 20.;
     line(ui, labels, -10.0, title, bold(15.0), p.text_primary);
     line(
@@ -827,6 +968,202 @@ fn example(
         if activated(ui, &tour, theme) {
             *action = Some(Action::Tour);
         }
-        tour.on_hover_cursor(egui::CursorIcon::PointingHand);
+        tour.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Create a Meadowbrook starter map and open Quick Tour. If a project is open, the map belongs to that project.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::place_browser_tests::Window;
+    use egui::{Event, Modifiers};
+
+    fn welcome(size: egui::Vec2) -> (Window, StudioState, Rect) {
+        let mut studio = StudioState::new_with_sample();
+        studio.open_modal(StudioModal::StartScreen);
+        let mut window = Window::new(
+            |ui, ctx, studio, state| {
+                if matches!(studio.modal, Some(StudioModal::StartScreen)) {
+                    draw_studio_ui(
+                        ui,
+                        studio,
+                        state,
+                        TextureId::default(),
+                        TextureId::default(),
+                        0.,
+                    );
+                } else {
+                    state.new_project.show(ctx, studio);
+                }
+            },
+            size,
+        );
+        window.wait(&mut studio, 3);
+        // The stacked title and menu take 72 points, the MCP status bar takes 40.
+        let body = Rect::from_min_max(egui::pos2(0., 72.), egui::pos2(size.x, size.y - 40.));
+        (window, studio, body)
+    }
+
+    fn button(window: &Window, name: &str) -> Rect {
+        window.rect_where(name, |label, _, _| label == name)
+    }
+
+    #[test]
+    fn welcome_opens_an_installed_project_and_never_substitutes_a_map_in_a_held_one() {
+        let install = tempfile::tempdir().unwrap();
+        let exe = install.path().join("patina-studio");
+        let mut studio = StudioState::new_with_sample();
+        studio.new_blank_scene("Before sample", 32);
+        studio.undo.mark_saved();
+        studio.open_modal(StudioModal::StartScreen);
+        open_example_project(&mut studio, "Meadowbrook", None);
+        assert!(studio.modal.is_none() && studio.files.project_root.is_none());
+        assert_eq!(studio.doc.name, "Meadowbrook Sample");
+
+        let mut studio = StudioState::new_with_sample();
+        let project = install.path().join("templates/Meadowbrook");
+        StudioState::new_with_sample()
+            .bootstrap_and_open_sample_project(&project)
+            .unwrap();
+        studio.open_modal(StudioModal::StartScreen);
+        let root = example_path(&exe, "Meadowbrook");
+        open_example_project(&mut studio, "Meadowbrook", root.as_deref());
+        assert!(studio.modal.is_none());
+        assert_eq!(
+            studio.files.project_root.as_deref(),
+            Some(project.as_path())
+        );
+        let original = project.join("scenes/meadowbrook.scene.json");
+        assert_eq!(studio.scene_path, original);
+
+        for dirty in [false, true] {
+            if dirty {
+                let at = glam::IVec2::ZERO;
+                let old = studio.doc.layer("Ground").unwrap().get_tile(at);
+                studio
+                    .paint_specific_tile_at("Ground", at, if old == 3 { 1 } else { 3 }, None)
+                    .unwrap();
+            }
+            assert_eq!(studio.has_any_unsaved_changes(), dirty);
+            let revision = studio.undo.revision();
+            studio.open_modal(StudioModal::StartScreen);
+            for folder in ["Meadowbrook", "FireflyCrossing"] {
+                open_example_project(&mut studio, folder, None);
+                assert!(matches!(studio.modal, Some(StudioModal::StartScreen)));
+                assert!(
+                    studio
+                        .last_error_banner
+                        .as_deref()
+                        .unwrap()
+                        .contains(&format!("templates/{folder}"))
+                );
+                assert_eq!(studio.scene_path, original);
+                assert_eq!(studio.undo.revision(), revision);
+                assert_eq!(studio.has_any_unsaved_changes(), dirty);
+            }
+        }
+    }
+
+    #[test]
+    fn welcome_identifies_the_recovery_source_before_opening_it() {
+        let (mut window, mut studio, body) = welcome(vec2(400., 270.));
+        let (caption, source) = recovery_source(&studio.scene_path);
+        assert_eq!(
+            caption,
+            "Launch folder · scenes/meadowbrook_sample.scene.json.autosave.json"
+        );
+        assert_eq!(source, caption);
+
+        let project = tempfile::tempdir().unwrap();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let copy = studio.doc.write_autosave(&studio.scene_path).unwrap();
+        studio.open_modal(StudioModal::StartScreen);
+        window.wait(&mut studio, 3);
+        let recover = format!("Recover {}", copy.display());
+        let choice = button(&window, &recover);
+        let file = "meadowbrook.scene.json.autosave.json";
+        let caption = window.rect_where(file, |name, value, _| name == file || value == Some(file));
+        assert!(body.contains_rect(choice) && body.contains_rect(caption));
+        assert!(choice.bottom() <= caption.top());
+        assert!(!studio.undo.is_dirty());
+        window.click(&mut studio, &recover);
+        assert!(studio.modal.is_none() && studio.undo.is_dirty());
+    }
+
+    #[test]
+    fn wide_welcome_separates_theme_from_controls() {
+        for size in [vec2(800., 540.), vec2(1440., 900.)] {
+            let (mut window, mut studio, _) = welcome(size);
+            let theme = button(&window, "Light theme");
+            let help = button(&window, "Controls & Quick Tour (F1)");
+            assert!(theme.right() < help.left() && help.right() <= size.x);
+            window.click(&mut studio, "Light theme");
+            assert_eq!(studio.theme, StudioTheme::PatinaLight);
+            assert!(button(&window, "Dark theme").right() < help.left());
+        }
+    }
+
+    #[test]
+    fn magnified_welcome_keeps_both_project_actions_visible_and_clickable() {
+        for size in [vec2(400., 270.), vec2(267., 180.)] {
+            for (label, dialog) in [
+                ("Open project directory", "Open project"),
+                ("New empty project…", "New empty project"),
+            ] {
+                let (mut window, mut studio, body) = welcome(size);
+                let open = button(&window, "Open project directory");
+                let new = button(&window, "New empty project…");
+                assert!(
+                    body.contains_rect(open) && body.contains_rect(new),
+                    "{body:?} {open:?} {new:?}"
+                );
+                assert!(open.right() < new.left() && open.height() >= 30. && new.height() >= 30.);
+                window.click(&mut studio, label);
+                window.wait(&mut studio, 2);
+                assert!(studio.modal.is_none());
+                window.rect_where(dialog, |l, value, _| l == dialog || value == Some(dialog));
+            }
+        }
+    }
+
+    #[test]
+    fn magnified_welcome_scrolls_to_recent_relocation_and_filtered_examples() {
+        for size in [vec2(400., 270.), vec2(267., 180.)] {
+            let (mut window, mut studio, body) = welcome(size);
+            let locate = "Locate Old Crossing";
+            let delta = body.center().y - button(&window, locate).center().y;
+            window.frame(
+                &mut studio,
+                vec![
+                    Event::PointerMoved(body.center()),
+                    Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        source: egui::MouseWheelSource::Unknown,
+                        phase: egui::TouchPhase::Move,
+                        delta: vec2(0., delta),
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            window.wait(&mut studio, 6);
+            assert!(body.contains(button(&window, locate).center()));
+            window.click(&mut studio, locate);
+            window.wait(&mut studio, 4);
+            assert!(window.focused("locate_recent_input"));
+            assert!(studio.locating_recent_index.is_some());
+            window.key(&mut studio, Key::F, Modifiers::COMMAND);
+            window.wait(&mut studio, 4);
+            assert!(window.focused("patina_start_search_input"));
+            window.frame(&mut studio, vec![Event::Text("LDtk".into())]);
+            window.key(&mut studio, Key::Tab, Modifiers::NONE);
+            window.wait(&mut studio, 5);
+            let import = "Import LDtk level — Import .ldtk layers & entities";
+            assert!(body.contains(button(&window, import).center()));
+            window.click(&mut studio, import);
+            assert!(matches!(studio.modal, Some(StudioModal::ImportLdtk { .. })));
+        }
     }
 }

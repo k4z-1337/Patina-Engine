@@ -341,16 +341,22 @@ pub(super) fn start_bar(root: &mut Ui, s: &mut StudioState, state: &mut StudioUi
         )
         .show(root, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(
-                    RichText::new("Patina Studio")
-                        .color(p.text_secondary)
-                        .size(13.),
-                );
-                ui.label(
-                    RichText::new(env!("CARGO_PKG_VERSION"))
-                        .color(p.text_tertiary)
-                        .size(13.),
-                );
+                // Keep the live MCP status in reach even when the desktop
+                // is magnified and only one line of branding fits.
+                if ui.available_width() >= 225. {
+                    ui.label(
+                        RichText::new("Patina Studio")
+                            .color(p.text_secondary)
+                            .size(13.),
+                    );
+                }
+                if ui.available_width() >= 190. {
+                    ui.label(
+                        RichText::new(env!("CARGO_PKG_VERSION"))
+                            .color(p.text_tertiary)
+                            .size(13.),
+                    );
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     mcp::draw(ui, s, state)
                 });
