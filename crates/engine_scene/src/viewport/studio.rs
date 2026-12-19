@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
+use super::layers::LayerSet;
 use crate::ComponentRegistry;
 
 // Deserializing through String also rejects {"brush":null}, which serde's
@@ -127,6 +128,8 @@ controls! {
     zoom: Zoom => Zoom::schema(),
     playing: bool => flag(),
     comment_paused: bool => flag(),
+    hidden_layers: LayerSet => LayerSet::schema(),
+    locked_layers: LayerSet => LayerSet::schema(),
 }
 
 impl StudioPatch {
@@ -138,6 +141,17 @@ impl StudioPatch {
         self.comment_paused.is_some()
             && Self {
                 comment_paused: None,
+                ..*self
+            }
+            .is_empty()
+    }
+
+    /// Changes only layer eyes or locks.
+    pub fn layers_only(&self) -> bool {
+        (self.hidden_layers.is_some() || self.locked_layers.is_some())
+            && Self {
+                hidden_layers: None,
+                locked_layers: None,
                 ..*self
             }
             .is_empty()
@@ -169,12 +183,36 @@ mod tests {
         assert!(serde_json::from_value::<StudioControls>(json!({"theme":"light"})).is_err());
         let fields = schema["properties"].as_object().unwrap();
         assert_eq!(fields.len(), values.as_object().unwrap().len());
+        for field in ["hidden_layers", "locked_layers"] {
+            assert_eq!(fields[field]["type"], "array", "{field}");
+        }
         for (field, spec) in fields {
             assert!(serde_json::from_value::<StudioPatch>(json!({(field): null})).is_err());
-            let choices = spec["enum"]
-                .as_array()
-                .cloned()
-                .unwrap_or_else(|| vec![json!(true), json!(false)]);
+            let choices = if spec["type"] == "array" {
+                for bad in [
+                    json!(null),
+                    json!([256]),
+                    json!([4_294_967_295_u32]),
+                    json!([-1]),
+                    json!([1, 1]),
+                    json!(["0"]),
+                    json!([1.5]),
+                    json!({}),
+                    json!(true),
+                ] {
+                    let wire = json!({(field): bad});
+                    assert!(
+                        serde_json::from_value::<StudioPatch>(wire.clone()).is_err(),
+                        "{wire}"
+                    );
+                }
+                vec![json!([]), json!([0]), json!([0, 255])]
+            } else {
+                spec["enum"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| vec![json!(true), json!(false)])
+            };
             for choice in choices {
                 let wire = json!({(field): choice});
                 let mut edit: StudioPatch = serde_json::from_value(wire.clone()).unwrap();

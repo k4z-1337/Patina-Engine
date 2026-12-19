@@ -2,7 +2,11 @@
 //! shared viewport command. A popup can show connection instructions. Nothing
 //! here grants access to a project or adds an agent to a session.
 use super::{BottomTab, SimpleTab, StudioState, StudioTheme, StudioTool, UiMode};
-use engine_scene::viewport::{ViewError, ViewportOp, studio::*};
+use engine_scene::viewport::{
+    LayerSet, MAX_VIEW_LAYERS, ViewError, ViewportOp,
+    layers::{COLLISION_LAYER, layer_index, layer_names},
+    studio::*,
+};
 
 #[derive(Default)]
 pub(crate) struct Workspace {
@@ -109,7 +113,22 @@ impl StudioState {
             zoom: zoom_at(camera.zoom_index),
             playing: self.pie.is_some(),
             comment_paused: self.comment_paused(),
+            hidden_layers: self.layer_set(|s, name| {
+                name != COLLISION_LAYER && s.layer_visibility.get(name) == Some(&false)
+            }),
+            locked_layers: self.layer_set(|s, name| s.layer_locked.get(name) == Some(&true)),
         }
+    }
+
+    /// The addressable layers, by scene index, for which `on` holds. A duplicate name counts
+    /// once, at its first layer, as every tile edit resolves it.
+    fn layer_set(&self, on: impl Fn(&Self, &str) -> bool) -> LayerSet {
+        (0..MAX_VIEW_LAYERS)
+            .zip(layer_names(&self.doc))
+            .filter(|&(i, name)| layer_index(&self.doc, name) == Some(i) && on(self, name))
+            .fold(LayerSet::default(), |set, (i, _)| {
+                set.with(i, true).unwrap_or(set)
+            })
     }
 
     pub(crate) fn set_workspace(&mut self, controls: StudioPatch) {
@@ -237,6 +256,22 @@ impl StudioState {
                 Zoom::Quad => 4,
             };
             self.pending_fit_to_map = false;
+        }
+        // The Collision layer's eye is `collision` above, never a hidden bit.
+        if old.hidden_layers != next.hidden_layers || old.locked_layers != next.locked_layers {
+            for (i, name) in (0..MAX_VIEW_LAYERS).zip(layer_names(&self.doc)) {
+                if layer_index(&self.doc, name) != Some(i) {
+                    continue;
+                }
+                if old.hidden_layers != next.hidden_layers && name != COLLISION_LAYER {
+                    self.layer_visibility
+                        .insert(name.to_owned(), !next.hidden_layers.contains(i));
+                }
+                if old.locked_layers != next.locked_layers {
+                    self.layer_locked
+                        .insert(name.to_owned(), next.locked_layers.contains(i));
+                }
+            }
         }
     }
 }

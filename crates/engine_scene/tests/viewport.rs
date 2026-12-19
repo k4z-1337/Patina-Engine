@@ -7,7 +7,8 @@ use engine_scene::{
         GridProjection::{Isometric2to1, Orthogonal},
         ViewError, ViewRequest, ViewStatus, Viewport,
         ViewportOp::{self, Redo, SetDiagnostics, SetProjection, Undo},
-        studio::StudioPatch,
+        layers::LayerSet,
+        studio::{StudioControls, StudioPatch},
     },
 };
 use glam::{IVec2, Vec2};
@@ -41,6 +42,162 @@ fn run(
         &ComponentRegistry::new(),
         &PrefabRegistry::new(),
     )
+}
+
+fn hosted(
+    view: &mut Viewport,
+    ops: &[ViewportOp],
+    current: StudioControls,
+    revision: u64,
+    dry_run: bool,
+) -> Result<ViewStatus, ViewError> {
+    view.execute_hosted(
+        ViewRequest {
+            ops,
+            logical_center: Vec2::ZERO,
+            expected_revision: revision,
+            actor: "stdio:agent",
+            dry_run,
+        },
+        &ComponentRegistry::new(),
+        &PrefabRegistry::new(),
+        current,
+        false,
+    )
+}
+
+fn layers(indices: &[u32]) -> LayerSet {
+    indices.iter().fold(LayerSet::default(), |set, &i| {
+        set.with(i, true).expect("index below the cap")
+    })
+}
+
+#[test]
+fn a_layer_toggle_previews_commits_and_undoes_only_its_field() {
+    use engine_scene::tier::Tier;
+    let hide = ViewportOp::Studio {
+        controls: StudioPatch {
+            hidden_layers: Some(layers(&[1])),
+            ..Default::default()
+        },
+    };
+    assert_eq!(hide.tier(), Tier::Write);
+    assert_eq!(
+        serde_json::to_string(&hide).unwrap(),
+        r#"{"op":"viewport.studio","controls":{"hidden_layers":[1]}}"#
+    );
+    let mut view = Viewport::default();
+    // Layer eyes and locks belong to a Studio desktop, never a standalone view.
+    assert_eq!(
+        run(&mut view, &[hide], Vec2::ZERO, 0, "agent", false)
+            .unwrap_err()
+            .code,
+        "studio_unavailable"
+    );
+    let host = StudioControls::default();
+    let preview = hosted(&mut view, &[hide], host, 0, true).unwrap();
+    assert_eq!(preview.revision, 0);
+    assert_eq!(
+        preview.studio_controls,
+        Some(StudioControls {
+            hidden_layers: layers(&[1]),
+            ..host
+        })
+    );
+    assert_eq!(view.revision(), 0);
+    assert_eq!(view.audit().len(), 0);
+    assert_eq!(view.undo_label(), None);
+    let committed = hosted(&mut view, &[hide], host, 0, false).unwrap();
+    assert_eq!(
+        committed,
+        ViewStatus {
+            revision: 1,
+            ..preview
+        }
+    );
+    assert_eq!(view.last_tier(), Tier::Write);
+    assert_eq!(view.undo_label(), Some("Change Studio layers"));
+    // The host changes the grid outside this history. Undo restores only the mask.
+    let hidden = committed.studio_controls.unwrap();
+    let later = StudioControls {
+        grid: !hidden.grid,
+        ..hidden
+    };
+    let undone = hosted(&mut view, &[Undo {}], later, 1, false).unwrap();
+    assert_eq!(undone.revision, 2);
+    assert_eq!(
+        undone.studio_controls,
+        Some(StudioControls {
+            hidden_layers: LayerSet::default(),
+            ..later
+        })
+    );
+    // A lock beside another control is a workspace change, still one entry.
+    let lock_and_grid = ViewportOp::Studio {
+        controls: StudioPatch {
+            locked_layers: Some(layers(&[0, 2])),
+            grid: Some(hidden.grid),
+            ..Default::default()
+        },
+    };
+    let both = hosted(&mut view, &[lock_and_grid], later, 2, false).unwrap();
+    let both = both.studio_controls.unwrap();
+    assert_eq!(both.locked_layers.indices().collect::<Vec<_>>(), [0, 2]);
+    assert_eq!(both.grid, hidden.grid);
+    assert_eq!(view.undo_label(), Some("Change Studio workspace"));
+    let lock = ViewportOp::Studio {
+        controls: StudioPatch {
+            locked_layers: Some(layers(&[0])),
+            ..Default::default()
+        },
+    };
+    hosted(&mut view, &[lock], both, 3, false).unwrap();
+    assert_eq!(view.undo_label(), Some("Change Studio layers"));
+}
+
+#[test]
+fn restart_history_keeps_settings_and_never_reuses_a_revision() {
+    let mut view = Viewport::default();
+    let c = Vec2::new(5., -3.);
+    run(&mut view, &[ISO, PANEL], c, 0, "studio", false).unwrap();
+    run(&mut view, &[SUMMARY], c, 1, "studio", false).unwrap();
+    run(&mut view, &[Undo {}], c, 2, "studio", false).unwrap();
+    let before = view.status(c).unwrap();
+    assert!(before.can_undo && before.can_redo);
+    let old_entries = view.audit().map(|e| e.entry).collect::<Vec<_>>();
+    view.restart_history();
+    let after = view.status(c).unwrap();
+    assert_eq!(after.projection, Isometric2to1);
+    assert_eq!(after.diagnostics_mode, Panel);
+    assert!(!view.follows_game_projection(), "the pin is kept");
+    assert!(!after.can_undo && !after.can_redo);
+    assert_eq!(view.audit().len(), 0);
+    assert!(after.revision > before.revision);
+    // A client that read the old history can never commit against the new one.
+    for dry_run in [true, false] {
+        assert_eq!(
+            run(&mut view, &[FLAT], c, before.revision, "agent", dry_run)
+                .unwrap_err()
+                .code,
+            "view_revision_conflict"
+        );
+        assert_eq!(
+            run(&mut view, &[Undo {}], c, after.revision, "agent", dry_run)
+                .unwrap_err()
+                .code,
+            "view_history_empty"
+        );
+    }
+    let next = run(&mut view, &[FLAT], c, after.revision, "agent", false).unwrap();
+    assert!(next.revision > after.revision);
+    let entry = view.audit().last().unwrap().entry;
+    assert!(old_entries.iter().all(|&old| old < entry));
+    assert_eq!(
+        run(&mut view, &[Undo {}], c, next.revision, "agent", false)
+            .unwrap()
+            .projection,
+        Isometric2to1
+    );
 }
 
 #[test]

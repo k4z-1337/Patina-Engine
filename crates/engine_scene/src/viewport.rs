@@ -39,7 +39,9 @@ macro_rules! named_object {
     };
 }
 
+pub mod layers;
 pub mod studio;
+pub use layers::{LayerSet, MAX_VIEW_LAYERS};
 use studio::{StudioControls, StudioPatch};
 
 use crate::{
@@ -191,6 +193,9 @@ impl EditorCommand<Settings> for ViewEdit {
         if self.studio.comment_paused.is_some() {
             return "Change Studio comment pause";
         }
+        if self.studio.layers_only() {
+            return "Change Studio layers";
+        }
         if !self.studio.is_empty() {
             return "Change Studio workspace";
         }
@@ -274,6 +279,19 @@ impl Viewport {
     /// Entry numbers are local to this view, independent of document entry IDs.
     pub fn audit(&self) -> impl ExactSizeIterator<Item = &Change> {
         self.history.log()
+    }
+
+    /// The label of the change Undo would revert next, for menus and history reads.
+    pub fn undo_label(&self) -> Option<&str> {
+        self.history.entries().next_back().map(|entry| entry.label)
+    }
+
+    /// Starts an empty history over the current settings, for when the map's layer list
+    /// changed under stored layer inverses. Projection, its pin and diagnostics are kept. The
+    /// revision moves past every one the old history issued, so a read of the old history can
+    /// never commit against the new one and no entry ID is reused. The audit restarts empty.
+    pub fn restart_history(&mut self) {
+        self.history = UndoStack::local_after(self.revision());
     }
 
     /// Tier of the last committed action, including history navigation.

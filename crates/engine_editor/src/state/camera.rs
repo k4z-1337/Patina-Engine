@@ -177,6 +177,8 @@ impl StudioState {
             allow_execution,
         )?;
         let next = proposed.studio_controls.unwrap_or(current);
+        // Eyes and locks index this map's tile layers, for every door and stored inverse.
+        engine_scene::viewport::layers::check_controls(&self.doc, &current, &next)?;
         let focus_files = current.files_focus != next.files_focus
             || request.ops.iter().any(|op| matches!(op, ViewportOp::Studio { controls } if controls.files_focus.is_some()));
         if focus_files && current.playing {

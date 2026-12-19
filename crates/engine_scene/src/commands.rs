@@ -1218,6 +1218,19 @@ impl<D> UndoStack<D> {
         }
     }
 
+    /// A private view history ([`Self::local`]) that replaces one which reached `revision`.
+    /// It starts one past it, so an `expected_revision` read from the old history never
+    /// matches and no local entry ID (a revision) is reused. Past `u64::MAX` the start stays
+    /// there, and the next edit is refused as exhausted.
+    pub(crate) fn local_after(revision: u64) -> Self {
+        let start = revision.saturating_add(1);
+        Self {
+            revision: start,
+            origin: start,
+            ..Self::local()
+        }
+    }
+
     /// This history, starting above every revision any history in this process has reached:
     /// for a history that replaces another one of the same map, so an `expected_revision` read
     /// from the old one can never match a state of the new one.
