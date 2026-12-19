@@ -24,8 +24,10 @@ history.replaceState({}, "", "/?smoke_clock=9.5");
 init().catch(e => { if (!String(e).includes("Using exceptions for control flow")) throw e; });
 </script>`;
 
-let game;
-const evidence = {backend, frames: []};
+const fullSize = {width:640, height:360};
+const oddSize = {width:773, height:437};
+let game, apertures;
+const evidence = {backend, frames: [], apertureDeltas: []};
 async function untilLog(pattern, after = 0) {
     const deadline = Date.now() + 60000;
     for (;;) {
@@ -36,7 +38,7 @@ async function untilLog(pattern, after = 0) {
         await game.page.waitForTimeout(75);
     }
 }
-async function sample(label, mode, requested, action, {scale=1, overlay=0, grade=false}={}) {
+async function sample(label, mode, requested, action, {scale=1, overlay=0, grade=false, size=fullSize}={}) {
     const {page, canvas, logs, errors, selected} = game;
     const offset = action ? logs.length : 0;
     if (action) await action();
@@ -44,16 +46,26 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
     const fields = Object.fromEntries([...line.matchAll(/(\w+)=([^\s]+)/g)].map(m => [m[1], m[2]]));
     console.log(label, line);
     assert.equal(fields.mode, mode);
-    assert.equal(Number(fields.requested), requested);
+    assert.equal(fields.requested, String(requested));
+    assert.equal(fields.scale, mode === 'pixel' ? '0' : String(scale));
+    assert.equal(fields.output, size.width + 'x' + size.height);
     assert.equal(fields.backend, 'Some(' + selected.backend + ')');
     assert.equal(fields.sky, 'true');
     assert.equal(Number(fields.shadows), 2);
     assert.ok(Number(fields.bloom) > 0);
-    const fallback = requested !== 4 ? 'none' : fields.color4 !== 'true'
-        ? 'msaa4_color_unsupported' : fields.depth4 !== 'true' ? 'msaa4_depth_unsupported' : 'none';
+    for (const key of ['color4', 'depth4']) {
+        assert.ok(['true', 'false'].includes(fields[key]), label + ' missing or invalid ' + key);
+    }
+    if (mode === 'native') {
+        const support = {color4:fields.color4, depth4:fields.depth4};
+        evidence.nativeSupport ??= support;
+        assert.deepEqual(support, evidence.nativeSupport, 'MSAA capabilities changed between frames');
+    }
+    const fallback = requested !== 4 ? 'none' : fields.color4 === 'false'
+        ? 'msaa4_color_unsupported' : fields.depth4 === 'false' ? 'msaa4_depth_unsupported' : 'none';
     assert.equal(fields.fallback, fallback);
-    assert.equal(Number(fields.samples), fallback === 'none' ? requested : 1);
-    const dimensions = fields.output.split('x').map(Number);
+    assert.equal(fields.samples, fallback === 'none' ? String(requested) : '1');
+    const dimensions = [size.width, size.height];
     const pixels = dimensions.map(n => Math.max(1, Math.round(n * scale))).join('x');
     assert.equal(fields.pixels, mode === 'pixel' ? '320x180' : pixels);
     assert.equal(fields.overlay, String(overlay));
@@ -61,12 +73,14 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
     if (backend === 'webgpu') await watchDevice(canvas);
     // Wait for presentation, then inspect the screenshot, not the GPU buffer.
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+    assert.deepEqual(await canvas.evaluate(c => [c.width, c.height]), dimensions);
     const png = await canvas.screenshot({timeout: 60000});
-    const facts = await page.evaluate(async encoded => {
+    const facts = await apertures.evaluate(async (frames, {label, encoded}) => {
         const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,' + encoded)).blob());
         const {width, height} = bitmap;
         const ctx = new OffscreenCanvas(width, height).getContext('2d');
         ctx.drawImage(bitmap, 0, 0);
+        bitmap.close();
         const pixels = ctx.getImageData(0, 0, width, height).data;
         const colors = new Set();
         let variation = 0;
@@ -88,11 +102,22 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
             }
         }
         const barPixels = width * height - step * step * 320 * 180;
-        return {width, height, colors: colors.size, variation, bars, barPixels};
-    }, png.toString('base64'));
+        const aperture = [left, top, step*320, step*180];
+        const image = ctx.getImageData(...aperture);
+        frames.set(label, image);
+        const center = (40 * image.width + 40) * 4;
+        const badgeCenter = Array.from(image.data.subarray(center, center+3));
+        return {width, height, colors: colors.size, variation, bars, barPixels, aperture, badgeCenter};
+    }, {label, encoded:png.toString('base64')});
     await writeFile(join(dir, label + '.png'), png);
     assert.deepEqual(facts.bars, [], 'A world or grade pass leaked into the letterbox');
-    assert.equal(facts.width + 'x' + facts.height, fields.output);
+    assert.deepEqual([facts.width, facts.height], dimensions);
+    assert.deepEqual(facts.aperture, size === oddSize ? [66, 38, 640, 360] : [0, 0, 640, 360]);
+    assert.equal(facts.barPixels, size.width * size.height - 640 * 360);
+    if (overlay) {
+        const [r,g,b] = facts.badgeCenter;
+        assert.ok(r >= 230 && g >= 220 && b >= 150, label + ' missing bright sun ' + facts.badgeCenter);
+    }
     assert.ok(facts.colors > 256 && facts.variation > facts.width * 2, JSON.stringify(facts));
     const sha256 = createHash('sha256').update(png).digest('hex');
     evidence.frames.push({label, fields, ...facts, sha256});
@@ -100,11 +125,39 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
     return sha256;
 }
 
+// Count visible changes in the decoded, aligned 640×360 aperture. An eight-level
+// channel delta ignores rounding noise. The sun is a 21×21 sprite at (10,10)
+// on the 320×180 grid, so its footprint at 2× is [20,62) in each direction.
+async function checkChange(from, to, effect) {
+    const delta = await apertures.evaluate((frames, [from, to]) => {
+        const a = frames.get(from).data;
+        const b = frames.get(to).data;
+        let badge = 0, world = 0;
+        for (let i = 0; i < a.length; i += 4) {
+            if (Math.max(Math.abs(a[i]-b[i]), Math.abs(a[i+1]-b[i+1]), Math.abs(a[i+2]-b[i+2])) < 8) continue;
+            const x = (i/4) % 640, y = Math.floor(i/(4*640));
+            if (x >= 20 && x < 62 && y >= 20 && y < 62) badge++;
+            else world++;
+        }
+        return {from, to, minChannelDelta:8, badge, world};
+    }, [from, to]);
+    evidence.apertureDeltas.push(delta);
+    const detail = JSON.stringify(delta);
+    if (effect === 'overlay') {
+        assert.ok(delta.badge >= 512 && delta.world < 128, 'Expected a localized sun ' + detail);
+    } else if (effect === 'grade') {
+        assert.ok(delta.badge >= 64 && delta.world >= 10000, 'Expected grading over sun and scene ' + detail);
+    } else {
+        assert.ok(delta.world >= 256, 'Expected a visible change in the scene ' + detail);
+    }
+}
+
 try {
     await writeFile(join(web, 'index.html'), html);
     for (const ext of ['.js', '_bg.wasm']) await copyFile(join(bundle, name + ext), join(web, name + ext));
     game = await openGame(name, [320, 180], web, backend);
     const {page, canvas, browser, errors, selected} = game;
+    apertures = await page.evaluateHandle(() => new Map());
     evidence.adapter = await game.adapter();
     evidence.wgpu = selected;
     evidence.browser = browser.version();
@@ -118,7 +171,13 @@ try {
     const native = await sample('native', 'native', 1, cycle);
     const four = await sample('native4', 'native', 4, cycle);
     assert.notEqual(pixel, native, 'Native route still shows pixel image');
-    if (evidence.frames.at(-1).fields.samples === '4') assert.notEqual(native, four, 'No visible MSAA change');
+    await checkChange('pixel', 'native');
+    if (evidence.frames.at(-1).fields.samples === '4') {
+        assert.notEqual(native, four, 'No visible MSAA change');
+        await checkChange('native', 'native4');
+    } else {
+        assert.equal(native, four, 'MSAA fallback changed the frozen single-sample frame');
+    }
     const scale = () => page.keyboard.press('t');
     const badge = () => page.keyboard.press('o');
     const grade = () => page.keyboard.press('g');
@@ -126,16 +185,30 @@ try {
     const large = await sample('supersampled', 'native', 4, scale, {scale:1.5});
     assert.notEqual(half, four);
     assert.notEqual(large, four);
+    await checkChange('native4', 'half');
+    await checkChange('native4', 'supersampled');
+    await checkChange('half', 'supersampled');
     assert.equal(await sample('full', 'native', 4, scale), four);
     const overlay = await sample('overlay', 'native', 4, badge, {overlay:1});
     assert.notEqual(overlay, four);
     const both = {overlay:1, grade:true};
     const graded = await sample('graded', 'native', 4, grade, both);
     assert.notEqual(graded, overlay);
-    await sample('resized-graded', 'native', 4, () => page.setViewportSize({width: 773, height: 437}), both);
-    await sample('resized-overlay', 'native', 4, grade, {overlay:1});
-    await sample('resized', 'native', 4, badge);
-    const restored = await sample('restored', 'native', 4, () => page.setViewportSize({width: 640, height: 360}));
+    await checkChange('full', 'overlay', 'overlay');
+    await checkChange('overlay', 'graded', 'grade');
+    await sample('resized-graded', 'native', 4, () => page.setViewportSize(oddSize), {...both, size:oddSize});
+    await sample('resized-overlay', 'native', 4, grade, {overlay:1, size:oddSize});
+    const resized = await sample('resized', 'native', 4, badge, {size:oddSize});
+    await checkChange('resized-graded', 'resized-overlay', 'grade');
+    await checkChange('resized-overlay', 'resized', 'overlay');
+    await sample('resized-half', 'native', 4, scale, {scale:0.5, size:oddSize});
+    await sample('resized-supersampled', 'native', 4, scale, {scale:1.5, size:oddSize});
+    await checkChange('resized', 'resized-half');
+    await checkChange('resized', 'resized-supersampled');
+    await checkChange('resized-half', 'resized-supersampled');
+    assert.equal(await sample('resized-full', 'native', 4, scale, {size:oddSize}), resized,
+        'Scale round trip changed the frozen letterboxed image');
+    const restored = await sample('restored', 'native', 4, () => page.setViewportSize(fullSize));
     assert.equal(restored, four, 'Resize changed the frozen native frame');
     assert.equal(await sample('pixel-again', 'pixel', 1, cycle), pixel, 'Round trip changed the pixel route');
     assert.deepEqual(errors, []);
