@@ -83,6 +83,7 @@ pub struct Resolution {
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Cpu {
     pub frame_ms: Option<f64>,
+    /// Studio update through UI tessellation, including any Play steps and autosave.
     pub ui_ms: Option<f64>,
     pub acquire_ms: Option<f64>,
     pub encode_submit_ms: Option<f64>,
@@ -90,9 +91,11 @@ pub struct Cpu {
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Gpu {
+    /// Source of the measured passes. Absent when neither pass was measurable.
     #[serde(serialize_with = "decimal_opt")]
     pub frame_id: Option<u64>,
     pub viewport_ms: Option<f64>,
+    /// Timestamp interval of the primary window's interface render pass.
     pub ui_ms: Option<f64>,
 }
 
@@ -227,7 +230,7 @@ impl Snapshot {
 
         let mut cpu = Vec::new();
         measurement(&mut cpu, "Redraw to present ms", self.cpu.frame_ms);
-        measurement(&mut cpu, "Interface ms", self.cpu.ui_ms);
+        measurement(&mut cpu, "Update and UI ms", self.cpu.ui_ms);
         measurement(&mut cpu, "Acquire ms", self.cpu.acquire_ms);
         measurement(&mut cpu, "Encode and submit ms", self.cpu.encode_submit_ms);
         let mut gpu = Vec::new();
@@ -399,7 +402,10 @@ mod tests {
                 resident_bytes: Some(1_u64 << 34),
             },
             gpu: Gpu::default(),
-            cpu: Cpu::default(),
+            cpu: Cpu {
+                ui_ms: Some(2.25),
+                ..Default::default()
+            },
             render: Render::default(),
             world: World::default(),
             network: Network::default(),
@@ -408,7 +414,11 @@ mod tests {
         assert_eq!(m["frame_id"], u64::MAX.to_string());
         assert_eq!(m["memory"]["resident_bytes"], "17179869184");
         assert_eq!(m["frame"]["fps"], 125.);
-        assert!(m["gpu"]["viewport_ms"].is_null());
+        assert_eq!(m["cpu"]["ui_ms"], 2.25);
+        assert_eq!(
+            m["gpu"],
+            serde_json::json!({"frame_id":null,"viewport_ms":null,"ui_ms":null})
+        );
         let text = snapshot.log_text();
         assert_eq!(m["log_text"], text);
         for part in [
@@ -423,5 +433,25 @@ mod tests {
         }
         assert!(!text.contains("[GPU timestamps]"));
         assert!(!text.contains("\n[forged]"));
+
+        let partial = Snapshot {
+            gpu: Gpu {
+                frame_id: Some(u64::MAX - 1),
+                viewport_ms: None,
+                ui_ms: Some(0.125),
+            },
+            ..snapshot
+        };
+        let wire = partial.wire().unwrap();
+        assert_eq!(
+            wire["gpu"],
+            serde_json::json!({"frame_id":"18446744073709551614","viewport_ms":null,"ui_ms":0.125})
+        );
+        let text = partial.log_text();
+        assert_eq!(wire["log_text"], text);
+        assert!(text.contains(concat!(
+            "\n[CPU elapsed]\nUpdate and UI ms = 2.250\n",
+            "\n[GPU timestamps]\nSource frame = 18446744073709551614\nInterface ms = 0.125\n\n"
+        )));
     }
 }

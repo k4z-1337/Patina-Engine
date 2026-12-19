@@ -10,6 +10,7 @@ This standalone check leaves no screenshots, protocol logs or clipboard data.
 import contextlib
 import ctypes as c
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -240,7 +241,46 @@ def paste(p, project, binary):
             screen.bind(x, "XFree", i, c.c_void_p)(data)
 
 
+def measured_rows(sample):
+    """Verify the values behind the panel before comparing the local export."""
+    def elapsed(value):
+        check(type(value) in (int, float) and math.isfinite(value) and value >= 0,
+              "Expected a finite elapsed time")
+        return "<0.001" if 0 < value < 0.001 else f"{value:.3f}"
+
+    rows = sample["log_text"].splitlines()
+    cpu = sample["cpu"]
+    for label, key in [("Redraw to present", "frame_ms"), ("Update and UI", "ui_ms"),
+                       ("Acquire", "acquire_ms"), ("Encode and submit", "encode_submit_ms")]:
+        check(f"{label} ms = {elapsed(cpu[key])}" in rows, "CPU measurement differs from log")
+    check(cpu["frame_ms"] > 0 and cpu["ui_ms"] > 0 and cpu["frame_ms"] >= cpu["ui_ms"],
+          "CPU frame does not contain the update")
+    memory = sample["memory"]["resident_bytes"]
+    check(isinstance(memory, str) and memory.isdecimal() and int(memory) > 0
+          and f"Resident bytes = {memory}" in rows, "Missing process measurement")
+    for label, key in [("Draw calls", "viewport_draw_calls"), ("Instances", "viewport_instances")]:
+        count = sample["render"][key]
+        check(type(count) is int and count > 0 and f"{label} = {count}" in rows,
+              "Viewport count differs from log")
+
+    gpu = sample["gpu"]
+    source = gpu["frame_id"]
+    if source is None:
+        check(gpu["viewport_ms"] is None and gpu["ui_ms"] is None and "[GPU timestamps]" not in rows,
+              "Unavailable GPU time looked measured")
+    else:
+        check(isinstance(source, str) and source.isdecimal() and int(source) < int(sample["frame_id"])
+              and f"Source frame = {source}" in rows and "[GPU timestamps]" in rows,
+              "Incorrect GPU source frame")
+        check(any(gpu[key] is not None for key in ("viewport_ms", "ui_ms")), "Empty GPU sample")
+        for label, key in [("Viewport", "viewport_ms"), ("Interface", "ui_ms")]:
+            if gpu[key] is not None:
+                check(gpu[key] > 0 and f"{label} ms = {elapsed(gpu[key])}" in rows,
+                      "GPU measurement differs from log")
+
+
 def diagnostics(p, viewer, sample, env, backend):
+    measured_rows(sample)
     gpu = viewer.info["host_gpu"]
     check(gpu["backend"] == sample["adapter"]["backend"] == backend
           and gpu["adapter"] == sample["adapter"]["name"] and "llvmpipe" in gpu["adapter"].lower(),
@@ -263,6 +303,7 @@ def diagnostics(p, viewer, sample, env, backend):
     click(p, wait(lambda: button(p), "Export log"))
     path = wait(lambda: next(logs.glob("studio-*.txt"), None), "the exported file")
     latest = frame(viewer, int(sample["frame_id"]), panel=True)["display"]["stats"]
+    measured_rows(latest)
     check(list(logs.glob("*.txt")) == [path] and not path.is_symlink(), "Expected one local log")
     match = re.fullmatch(r"studio-(\d+)-(\d+)-.+\.txt", path.name)
     check(match, "Unrecognized diagnostics filename")

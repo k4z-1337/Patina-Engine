@@ -1,5 +1,6 @@
 //! Primary desktop presents only. Never advance the simulation, block on GPU
 //! timestamps or reuse a previous scene's measurements to fill in missing data.
+use super::gpu_timing::Sample;
 use crate::{ProjectItemKind, StudioState, ui::StudioUiInteraction};
 use engine_debug::studio_stats::{
     Adapter, Cadence, Cpu, Gpu, Memory, Render, Resolution, Snapshot, World, unix_ms,
@@ -11,7 +12,7 @@ pub(super) struct Present {
     pub frame_id: u64,
     pub window_px: [u32; 2],
     pub cpu: Cpu,
-    pub gpu: Option<(u64, Option<f64>, Option<f64>)>,
+    pub gpu: Option<Sample>,
     pub counts: Option<(u32, u32)>,
 }
 
@@ -150,4 +151,51 @@ fn resident_bytes() -> Option<u64> {
 #[test]
 fn resident_measurement_has_real_nonzero_bytes_when_supported() {
     assert!(resident_bytes().is_some_and(|b| b > 0));
+}
+
+#[test]
+fn partial_gpu_samples_belong_to_the_current_map_and_never_carry_forward() {
+    let mut recorder = Recorder {
+        adapter: Adapter {
+            name: "Test".into(),
+            driver: None,
+            driver_info: None,
+            backend: "Test".into(),
+        },
+        sequence: 0,
+        cadence: Cadence::default(),
+        scope: None,
+    };
+    let ui = StudioUiInteraction::default();
+    let mut present = |studio: &mut StudioState, gpu| {
+        let frame_id = recorder.next_frame();
+        recorder.record(
+            studio,
+            &ui,
+            Present {
+                time: Instant::now(),
+                frame_id,
+                window_px: [800, 540],
+                cpu: Cpu::default(),
+                gpu,
+                counts: None,
+            },
+        );
+        let gpu = studio.current_stats().unwrap().gpu;
+        (gpu.frame_id, gpu.viewport_ms, gpu.ui_ms)
+    };
+    let mut studio = StudioState::new_with_sample();
+    let unavailable = (None, None, None);
+    assert_eq!(present(&mut studio, None), unavailable);
+    assert_eq!(
+        present(&mut studio, Some((1, None, Some(0.5)))),
+        (Some(1), None, Some(0.5))
+    );
+    assert_eq!(present(&mut studio, None), unavailable);
+    let mut other = StudioState::new_with_sample();
+    assert_eq!(present(&mut other, Some((3, Some(1.), None))), unavailable);
+    assert_eq!(
+        present(&mut other, Some((4, Some(1.), None))),
+        (Some(4), Some(1.), None)
+    );
 }

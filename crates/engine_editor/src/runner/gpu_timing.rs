@@ -15,7 +15,7 @@ const ALL_QUERIES: u32 = 6;
 const PENDING: u8 = 0;
 const READY: u8 = 1;
 const FAILED: u8 = 2;
-type Sample = (u64, Option<f64>, Option<f64>);
+pub(super) type Sample = (u64, Option<f64>, Option<f64>);
 
 /// Only resolve slots written this frame. When the project launcher or script
 /// workspace replaces the scene we still time the interface on its own.
@@ -149,8 +149,8 @@ impl GpuTiming {
         }
     }
 
-    /// Poll once before encoding the primary viewport. Report the source
-    /// frame even when a readback fails, never the current frame's ID.
+    /// Poll once before encoding the primary viewport. Only report a source
+    /// frame when at least one of its passes has a measurable duration.
     pub(super) fn poll(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Sample> {
         let (_, _, first) = self.pending.front()?;
         // A previous submission may already have delivered the map callback.
@@ -162,7 +162,7 @@ impl GpuTiming {
             return None;
         }
         let (frame, passes, slot) = self.pending.pop_front()?;
-        let (viewport, ui) = if status == READY {
+        let result = completed_sample(frame, status, || {
             let sample = slot
                 .readback
                 .get_mapped_range(..passes.bytes())
@@ -171,11 +171,9 @@ impl GpuTiming {
                 });
             slot.readback.unmap();
             sample
-        } else {
-            (None, None)
-        };
+        });
         self.free.push(slot);
-        Some((frame, viewport, ui))
+        result
     }
 
     pub(super) fn markers(&self) -> Option<&Markers> {
@@ -221,6 +219,18 @@ impl GpuTiming {
     }
 }
 
+fn completed_sample(
+    frame: u64,
+    status: u8,
+    read: impl FnOnce() -> (Option<f64>, Option<f64>),
+) -> Option<Sample> {
+    if status != READY {
+        return None;
+    }
+    let (viewport, ui) = read();
+    (viewport.is_some() || ui.is_some()).then_some((frame, viewport, ui))
+}
+
 fn delta(pair: &[u8; 16]) -> Option<u64> {
     let (begin, end) = pair.split_at(8);
     let begin = u64::from_ne_bytes(begin.try_into().ok()?);
@@ -262,6 +272,21 @@ mod tests {
 
     fn bytes(ticks: &[u64]) -> Vec<u8> {
         ticks.iter().flat_map(|t| t.to_ne_bytes()).collect()
+    }
+
+    #[test]
+    fn only_measured_passes_identify_a_source_frame() {
+        let frame = 1_u64 << 32;
+        assert_eq!(
+            completed_sample(frame, FAILED, || panic!("unmapped buffer")),
+            None
+        );
+        let sample = |ticks: &[u64]| {
+            completed_sample(frame, READY, || decode(&bytes(ticks), Passes::Scene, 1.))
+        };
+        assert_eq!(sample(&[7, 7, 2, 1]), None);
+        assert_eq!(sample(&[7, 7, 0, 1_000_000]), Some((frame, None, Some(1.))));
+        assert_eq!(sample(&[0, 1_000_000, 2, 1]), Some((frame, Some(1.), None)));
     }
 
     #[test]
