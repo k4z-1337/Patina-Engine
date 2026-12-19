@@ -1093,11 +1093,22 @@ impl AsepriteSheetMeta {
 
 fn parse_frame_item(item: &Value) -> Option<AsepriteFrameSpec> {
     let fr = item.get("frame")?;
-    let x = fr.get("x")?.as_u64()? as u32;
-    let y = fr.get("y")?.as_u64()? as u32;
-    let w = fr.get("w")?.as_u64()? as u32;
-    let h = fr.get("h")?.as_u64()? as u32;
-    let duration_ms = item.get("duration").and_then(Value::as_u64).unwrap_or(150) as u32;
+    // Sheet numbers are untrusted: one past `u32`, or a frame whose far edge is (`x + w`,
+    // `y + h` are added later), makes the frame unreadable; nothing wraps.
+    let field = |v: &Value, key: &str| v.get(key)?.as_u64().and_then(|n| u32::try_from(n).ok());
+    let (x, y, w, h) = (
+        field(fr, "x")?,
+        field(fr, "y")?,
+        field(fr, "w")?,
+        field(fr, "h")?,
+    );
+    x.checked_add(w)?;
+    y.checked_add(h)?;
+    // A missing or non-whole duration keeps the 150 ms default; one past `u32` is refused.
+    let duration_ms = item
+        .get("duration")
+        .and_then(Value::as_u64)
+        .map_or(Some(150), |n| u32::try_from(n).ok())?;
     Some(AsepriteFrameSpec {
         x,
         y,
@@ -1812,8 +1823,16 @@ impl WgpuViewportRenderer {
                 let (w, h, rgba) = decode_rgba_png(&png_path, max_side)?;
                 let visible_foot_pivot = compute_region_foot_pivot(&rgba, w, h, 0, 0, w, h);
                 let json_path = png_path.with_extension("json");
-                let aseprite = std::fs::read_to_string(&json_path)
-                    .ok()
+                // The PNG is inside the project; its sheet must be too, through any link.
+                #[cfg(not(target_family = "wasm"))]
+                let sheet_inside = root_opt.as_ref().is_some_and(|root| {
+                    engine_scene::project_path::is_inside_project(root, &json_path)
+                });
+                #[cfg(target_family = "wasm")]
+                let sheet_inside = false;
+                let aseprite = sheet_inside
+                    .then(|| std::fs::read_to_string(&json_path).ok())
+                    .flatten()
                     .and_then(|raw| AsepriteSheetMeta::parse(&raw, &rgba, w, h));
 
                 let mut uploaded = self.upload_external(
@@ -4500,6 +4519,93 @@ mod external_png_tests {
         renderer.ensure_external_texture(device, queue, &studio, "../art/hero.png");
         assert!(!renderer.external_textures.contains_key(&key));
         assert!(!renderer.external_probes.contains_key(&key));
+    }
+
+    /// The Aseprite sheet beside a project PNG is read only from inside the project: a
+    /// `hero.json` that links out is not read, so nothing outside the project shapes what Studio
+    /// draws. A real sheet, or a link to one inside the project, is still read.
+    #[cfg(unix)]
+    #[test]
+    fn a_sheet_beside_a_project_png_is_never_read_from_outside_the_project() {
+        let Some((_guard, gpu)) = test_gpu() else {
+            return;
+        };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut renderer = WgpuViewportRenderer::new(device, queue, &StudioAtlasData::build());
+        let outside = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scenes")).unwrap();
+        std::fs::create_dir_all(dir.path().join("art")).unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.files.project_root = Some(dir.path().to_path_buf());
+        studio.scene_path = dir.path().join("scenes/a.scene.json");
+        write_png(&dir.path().join("art/hero.png"), 4, 4, png::BitDepth::Eight);
+        let sheet = serde_json::json!({"frames": [
+            {"frame": {"x": 0, "y": 0, "w": 2, "h": 4}, "duration": 100},
+            {"frame": {"x": 2, "y": 0, "w": 2, "h": 4}, "duration": 100},
+        ]})
+        .to_string();
+        let mut sheet_read = |link: Option<&Path>| {
+            let json = dir.path().join("art/hero.json");
+            let _ = std::fs::remove_file(&json);
+            match link {
+                Some(target) => std::os::unix::fs::symlink(target, &json).unwrap(),
+                None => std::fs::write(&json, &sheet).unwrap(),
+            }
+            renderer.external_textures.clear();
+            renderer.external_probes.clear();
+            let key = renderer
+                .ensure_external_texture(device, queue, &studio, "../art/hero.png")
+                .expect("the PNG itself is inside the project");
+            renderer.external_textures[&key]
+                .as_ref()
+                .unwrap()
+                .aseprite
+                .is_some()
+        };
+        std::fs::write(outside.path().join("sheet.json"), &sheet).unwrap();
+        assert!(
+            !sheet_read(Some(&outside.path().join("sheet.json"))),
+            "a link out"
+        );
+        assert!(sheet_read(None), "the project's own sheet");
+        std::fs::write(dir.path().join("art/real.json"), &sheet).unwrap();
+        assert!(
+            sheet_read(Some(&dir.path().join("art/real.json"))),
+            "a link inside"
+        );
+        assert!(
+            sheet_read(Some(Path::new("real.json"))),
+            "a relative link inside"
+        );
+        // A link to a sheet through the project's own link to a folder outside.
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("shared")).unwrap();
+        assert!(
+            !sheet_read(Some(Path::new("../shared/sheet.json"))),
+            "a link through a folder link out"
+        );
+    }
+
+    /// A sheet frame whose numbers do not fit `u32` is unreadable, never wrapped onto another
+    /// part of the image (pointer-width rule 5).
+    #[test]
+    fn a_sheet_frame_past_u32_is_refused_not_wrapped() {
+        let frame = |x: u64, duration: serde_json::Value| {
+            parse_frame_item(&serde_json::json!({
+                "frame": {"x": x, "y": 0, "w": 2, "h": 4}, "duration": duration
+            }))
+        };
+        let ok = frame(2, serde_json::json!(100)).expect("an ordinary frame");
+        assert_eq!((ok.x, ok.w, ok.duration_ms), (2, 2, 100));
+        assert!(frame(1 << 32, serde_json::json!(100)).is_none());
+        // Each number fits, but the far edge does not.
+        assert!(frame(u64::from(u32::MAX), serde_json::json!(100)).is_none());
+        assert!(frame(u64::from(u32::MAX - 2), serde_json::json!(100)).is_some());
+        assert!(frame(2, serde_json::json!(1_u64 << 32)).is_none());
+        assert_eq!(
+            frame(2, serde_json::json!("slow")).unwrap().duration_ms,
+            150
+        );
     }
 
     /// Draws Studio's Play frame submits for a brick wall drawn from its own art, standing,

@@ -121,6 +121,17 @@ pub fn confined_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(full)
 }
 
+/// Whether `path`, followed through every link, is inside `root`. A root the file system cannot
+/// resolve has nothing to follow, as for [`confined_join`]: only the caller's lexical checks
+/// apply then, and this is `true`. A path that cannot be resolved is not inside.
+#[cfg(not(target_family = "wasm"))]
+pub fn is_inside_project(root: &Path, path: &Path) -> bool {
+    root.canonicalize().map_or(true, |real_root| {
+        path.canonicalize()
+            .is_ok_and(|real| real.starts_with(real_root))
+    })
+}
+
 #[cfg(not(target_family = "wasm"))]
 /// Resolves a project PNG asset (`"stone_house"`, `"player"`, or `"../assets/tiles/town_tiles.png"`),
 /// preferring `1×` non-`/hd/` textures unless `wants_hd` is true. Only files inside `root` are
@@ -137,15 +148,7 @@ pub fn find_project_png(root: &Path, stem_or_rel: &str, wants_hd: bool) -> Optio
         format!("{trimmed}.png")
     };
 
-    // A root the file system cannot resolve has nothing to follow, as for `confined_join`:
-    // only the lexical checks apply then.
-    let real_root = root.canonicalize().ok();
-    let inside = |path: &Path| {
-        real_root.as_ref().is_none_or(|real_root| {
-            path.canonicalize()
-                .is_ok_and(|real| real.starts_with(real_root))
-        })
-    };
+    let inside = |path: &Path| is_inside_project(root, path);
     let norm = rel_with_ext.replace('\\', "/");
     // `..` may move within the project (`a/../b.png`) but not out of it.
     if let Ok(rel) = resolve_rel("", &norm)
