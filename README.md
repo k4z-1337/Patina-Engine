@@ -77,7 +77,7 @@ cargo run --locked -p engine --example overworld
 cargo run --locked -p engine_editor --bin patina-studio
 ```
 
-**Recent projects** uses the usual Open Scene workflow for maps Studio still has open, even if the file is missing. For other missing files or folders, Studio leaves unsaved edits untouched and shows the path on the Start screen so you can choose **Locate…** or **Remove**.
+**Recent projects** uses the usual Open Scene workflow for maps Studio still has open, even if the file is missing. For other missing files or folders, Studio leaves unsaved edits untouched and shows the path on the Welcome screen so you can choose **Locate…** or **Remove**.
 
 To play the example in a browser, start the local web server and open the address it prints.
 
