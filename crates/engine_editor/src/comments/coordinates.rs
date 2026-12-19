@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 // Meadowbrook's guide starts at (-160, 32). Its feet are half a tile right
 // and one tile down. Only the editor viewport projects that point.
@@ -9,11 +10,9 @@ fn paused(data: &Path) -> (StudioState, StudioComments) {
     let mut studio = StudioState::new_with_sample();
     studio.execute_command_action(crate::CommandAction::ToggleProjection);
     studio.start_play().unwrap();
-    let mut dock = StudioComments {
-        data: Some(data.to_owned()),
-        ..Default::default()
-    };
-    dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+    studio.pin_store_root = Some(data.to_owned());
+    let mut dock = StudioComments::default();
+    studio.advance_play(0.05, Vec2::ZERO, false);
     dock.toggle(&mut studio);
     assert_eq!(
         studio.camera().projection,
@@ -32,7 +31,7 @@ fn isometric_play_pin_keeps_the_flat_frame_and_jumps_to_the_projected_foot() {
     studio.set_camera_center(Vec2::new(-192., 96.)).unwrap();
     assert_eq!(studio.camera().center_world, Vec2::new(-144., -24.));
     dock.note = "Guide at the crossing".into();
-    dock.save(&studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+    dock.save(&mut studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
         .unwrap();
     dock.load_entries(&studio).unwrap();
     let comment = &dock.entries[0].comment;
@@ -109,7 +108,7 @@ fn shake_is_a_pixel_offset_in_the_flat_game_frame() {
     studio.set_camera_center(FOOT).unwrap();
     assert_eq!(studio.camera().center_world, DIAMOND_FOOT + shake);
     dock.note = "During a shake".into();
-    dock.save(&studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+    dock.save(&mut studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
         .unwrap();
     let pin = &dock.entries[0].comment;
     assert_eq!(pin.camera.position, (FOOT + shake).to_array());
@@ -133,7 +132,7 @@ fn toggling_projection_mid_shake_preserves_the_clean_frame_and_pin() {
         );
         assert_eq!(studio.camera().center_world, expected + shake);
         dock.note = "Projection during shake".into();
-        dock.save(&studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+        dock.save(&mut studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
             .unwrap();
         let pin = &dock.entries[0].comment;
         assert_eq!(pin.camera.position, (FOOT + shake).to_array());
@@ -155,11 +154,9 @@ fn saved_diamond_game_pins_stay_logical_while_a_flat_view_is_overridden() {
         .set_projection(crate::GridProjection::Orthogonal)
         .unwrap();
     studio.start_play().unwrap();
-    let mut dock = StudioComments {
-        data: Some(data.path().to_owned()),
-        ..Default::default()
-    };
-    dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+    studio.pin_store_root = Some(data.path().to_owned());
+    let mut dock = StudioComments::default();
+    studio.advance_play(0.05, Vec2::ZERO, false);
     dock.toggle(&mut studio);
     let foot = Vec2::new(-144., 48.);
     assert_eq!(StudioComments::point(&studio).unwrap(), foot);
@@ -167,7 +164,7 @@ fn saved_diamond_game_pins_stay_logical_while_a_flat_view_is_overridden() {
     studio.pie.as_mut().unwrap().camera_shake = shake;
     studio.set_camera_center(Vec2::new(-192., 96.)).unwrap();
     dock.note = "Guide on a diamond map".into();
-    dock.save(&studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
+    dock.save(&mut studio, &RgbaImage::solid(640, 360, [30, 80, 50, 255]))
         .unwrap();
     let comment = &dock.entries[0].comment;
     // Feet project to (-96,-24). The game camera projects to (-144,-24)

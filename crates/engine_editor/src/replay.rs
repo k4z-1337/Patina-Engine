@@ -350,7 +350,7 @@ pub fn verify_studio_pin_with_options(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use engine_debug::BuildProvenanceV1;
     use std::{
@@ -359,7 +359,7 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     /// The sample project with a brick wall standing at (160, 120).
-    fn walled() -> (StudioState, SceneEntityId) {
+    pub(crate) fn walled() -> (StudioState, SceneEntityId) {
         let mut studio = StudioState::new_with_sample();
         let id = studio.doc.allocate_entity_id();
         let mut components = BTreeMap::new();
@@ -379,6 +379,16 @@ mod tests {
             },
         );
         (studio, id)
+    }
+
+    /// Verify a live session's pin recorded on [`walled`].
+    pub(crate) fn verify_walled_pin(pin: &Path) -> ReplayReport {
+        let session = pin.parent().and_then(Path::parent);
+        replay::verify_pin(pin, session, |header, save| {
+            restore(walled().0, header, save, false)
+        })
+        .unwrap()
+        .1
     }
 
     #[test]

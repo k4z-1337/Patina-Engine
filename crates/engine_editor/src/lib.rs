@@ -39,6 +39,8 @@ pub mod observation;
 #[cfg(not(target_family = "wasm"))]
 mod physics_gizmos;
 #[cfg(not(target_family = "wasm"))]
+mod play_pins;
+#[cfg(not(target_family = "wasm"))]
 pub mod project_upgrade;
 #[cfg(not(target_family = "wasm"))]
 pub mod replay;

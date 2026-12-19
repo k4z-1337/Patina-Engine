@@ -1,0 +1,882 @@
+//! Studio Play's 20 Hz journal recorder, and the one function that pins a paused Play moment.
+//!
+//! The recorder lives in the running preview ([`crate::state::LivePieRuntime`]), so it starts
+//! and ends with Play and travels with it, and Play's own `world_tick` is the only tick the
+//! journal, the dock and a pin read. The pin is planned without touching disk or rendering
+//! ([`StudioState::plan_live_pin`]) and then written ([`StudioState::commit_live_pin`]); the
+//! person's Comments dock pins through the same two calls an agent will.
+//!
+//! Native only, like the Comments dock: Studio on the web records no Play, so the identical
+//! journal bytes on `wasm32` that the engine's own replay goldens prove cannot be shown for
+//! Studio Play journals.
+use crate::{
+    StudioState,
+    replay::{self, StudioIntent},
+    state::LogLevel,
+};
+use engine_core::{Transform, ViewportConfig};
+use engine_debug::{
+    BuildProvenanceV1, CameraSnapshotV1, ClipboardProvider, HAssumptionSource, PinCategory,
+    PinKind, PinSpace, ResolvedPin2d, RgbaImage,
+    debug_pins::{
+        WritePinBundleArgs,
+        bundle::{StudioSceneRef, write_studio_pin_bundle},
+        store::{MAX_NOTE_BYTES, StoredPin, resolve_data_root, studio_project_prefix},
+    },
+    replay::{JournalWriter, SessionHeader},
+};
+use engine_render::ViewportLayout;
+use engine_scene::{LdtkEntityMeta, SceneEntityId};
+use glam::{UVec2, Vec2};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Why a recording keeps only screenshots after a temporary edit or a hot reload.
+const PREVIEW_CHANGED: &str = "The preview changed through a temporary property edit or a \
+     hot-reloaded script. This pin contains a screenshot only.";
+
+/// The journal of one Play session, kept by that Play ([`crate::state::LivePieRuntime`]).
+pub(crate) struct PlayRecorder {
+    /// The session folder's name, `studio-<project prefix><nanos>-<pid>`.
+    pub(crate) id: String,
+    pub(crate) dir: PathBuf,
+    writer: Option<JournalWriter<File>>,
+    /// Why this session no longer journals, once it does not.
+    pub(crate) recording_error: Option<String>,
+    script_revisions: BTreeMap<String, u64>,
+    /// Seconds toward the next 20 Hz step.
+    pub(crate) accumulator: f64,
+    /// Interact presses waiting for the next step.
+    pub(crate) interactions: u64,
+}
+
+impl PlayRecorder {
+    /// Whether a pin made now would carry the journal.
+    pub(crate) fn journaling(&self) -> bool {
+        self.writer.is_some()
+    }
+}
+
+/// What a pin points at: Studio's no-selection default is the Preview player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinTarget {
+    Player,
+    Entity(SceneEntityId),
+}
+
+impl PinTarget {
+    fn scene_entity(self) -> Option<SceneEntityId> {
+        match self {
+            Self::Player => None,
+            Self::Entity(id) => Some(id),
+        }
+    }
+}
+
+/// A request to pin the paused Play moment, from either door.
+#[derive(Debug, Clone)]
+pub(crate) struct LivePinRequest {
+    pub(crate) target: PinTarget,
+    pub(crate) note: String,
+    pub(crate) category: PinCategory,
+    /// The paused tick the caller saw; a different live tick refuses the pin.
+    pub(crate) expected_tick: Option<u64>,
+}
+
+/// A checked pin, ready to write: everything but the frame.
+#[derive(Debug, Clone)]
+pub(crate) struct LivePinPlan {
+    pub(crate) tick: u64,
+    pub(crate) session_id: String,
+    pub(crate) session_dir: PathBuf,
+    pub(crate) note: String,
+    pub(crate) category: PinCategory,
+    pub(crate) resolved: ResolvedPin2d,
+    pub(crate) camera: CameraSnapshotV1,
+    pub(crate) scene: StudioSceneRef,
+}
+
+/// A written pin.
+#[derive(Debug, Clone)]
+pub(crate) struct LivePinReceipt {
+    pub(crate) pin: StoredPin,
+    /// [`StudioState::pins_revision`] after this pin.
+    pub(crate) pins_revision: u64,
+}
+
+/// A refused pin, with what an agent or the dock's banner needs to fix it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinError {
+    pub(crate) code: &'static str,
+    pub(crate) path: &'static str,
+    pub(crate) message: String,
+    pub(crate) expected: String,
+    pub(crate) got: String,
+    pub(crate) hint: &'static str,
+}
+
+impl PinError {
+    fn new(
+        code: &'static str,
+        path: &'static str,
+        message: impl Into<String>,
+        expected: impl Into<String>,
+        got: impl Into<String>,
+        hint: &'static str,
+    ) -> Self {
+        Self {
+            code,
+            path,
+            message: message.into(),
+            expected: expected.into(),
+            got: got.into(),
+            hint,
+        }
+    }
+
+    /// What the dock's banner shows.
+    pub(crate) fn banner(&self) -> String {
+        format!("{} {}", self.message, self.hint)
+    }
+}
+
+impl StudioState {
+    /// The local debugger data root pins and Play journals are kept under: the injected
+    /// [`Self::pin_store_root`], else `PATINA_DEBUG_DATA_ROOT` or the platform data folder.
+    pub fn pin_data_root(&self) -> PathBuf {
+        self.pin_store_root
+            .clone()
+            .unwrap_or_else(resolve_data_root)
+    }
+
+    /// Counts pins written in this Studio, so a view of them knows to read them again.
+    pub fn pins_revision(&self) -> u64 {
+        self.pins_revision
+    }
+
+    pub(crate) fn pin_project_root(&self) -> PathBuf {
+        self.files.project_root.clone().unwrap_or_else(|| {
+            crate::ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
+        })
+    }
+
+    /// The live Play tick the recorder journals and a pin records, while Play runs.
+    pub fn play_recording_tick(&self) -> Option<u64> {
+        let pie = self.pie.as_ref()?;
+        pie.recorder.as_ref().map(|_| pie.world_tick)
+    }
+
+    /// Advance recorded Play by one UI frame of `dt` seconds, at 20 Hz fixed steps, and journal
+    /// each step with its movement and the interactions and hits it landed.
+    ///
+    /// Recording starts here, on Play's first frame, and only at world tick 0: verification,
+    /// journeys and tests start Play without recording it.
+    pub fn advance_play(&mut self, dt: f32, movement: Vec2, interact: bool) {
+        let Some(pie) = self.pie.as_ref() else {
+            return;
+        };
+        if pie.recorder.is_none() {
+            let Some(recorder) = self.start_recorder() else {
+                return;
+            };
+            if let Some(pie) = self.pie.as_mut() {
+                pie.recorder = Some(recorder);
+            }
+        }
+        let Some(mut recorder) = self.pie.as_mut().and_then(|pie| pie.recorder.take()) else {
+            return;
+        };
+        self.advance_recorder(&mut recorder, dt, movement, interact);
+        // A recording ends with its Play: a step that stopped Play drops it.
+        if let Some(pie) = self.pie.as_mut()
+            && !pie.session.cancel_token.is_cancelled()
+        {
+            pie.recorder = Some(recorder);
+        }
+    }
+
+    fn start_recorder(&mut self) -> Option<PlayRecorder> {
+        let pie = self.pie.as_ref()?;
+        let script_revisions = pie.running_script_revs.clone();
+        let world_tick = pie.world_tick;
+        let prefix = studio_project_prefix(&self.pin_project_root());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
+        let dir = self.pin_data_root().join("debug-sessions").join(&id);
+        let Ok(starting_unix_secs) = i64::try_from(now.as_secs()) else {
+            self.last_error_banner = Some("System clock out of range for recording.".into());
+            return None;
+        };
+        let (writer, recording_error) = if world_tick != 0 {
+            // The journal replays from Play's start; one begun later would replay wrongly.
+            (
+                None,
+                Some(format!(
+                    "Play reached tick {world_tick} before recording began. This pin contains a \
+                     screenshot only."
+                )),
+            )
+        } else {
+            let header = SessionHeader {
+                schema_version: 1,
+                fixed_hz: 20,
+                session_seed: 0,
+                encounter_seed: 0,
+                starting_area: self.doc.name.clone(),
+                starting_unix_secs,
+                build: Default::default(),
+            };
+            match replay::start_recording(&dir, self, header) {
+                Ok(w) => (Some(w), None),
+                Err(e) => (None, Some(format!("Journal unavailable: {e}"))),
+            }
+        };
+        Some(PlayRecorder {
+            id,
+            dir,
+            writer,
+            recording_error,
+            script_revisions,
+            accumulator: 0.,
+            interactions: 0,
+        })
+    }
+
+    /// Whether Play has changed since `recorder` began in a way its journal cannot replay.
+    fn preview_changed(&self, recorder: &PlayRecorder) -> bool {
+        self.pie.as_ref().is_some_and(|pie| {
+            pie.temp_tweak_count > 0 || pie.running_script_revs != recorder.script_revisions
+        })
+    }
+
+    fn stop_journal_if_preview_changed(&self, recorder: &mut PlayRecorder) {
+        if recorder.writer.is_some() && self.preview_changed(recorder) {
+            recorder.writer = None;
+            recorder.recording_error = Some(PREVIEW_CHANGED.to_owned());
+        }
+    }
+
+    fn advance_recorder(
+        &mut self,
+        play: &mut PlayRecorder,
+        dt: f32,
+        movement: Vec2,
+        interact: bool,
+    ) {
+        self.stop_journal_if_preview_changed(play);
+        // The menu's audio decoder needs frames even while the game is paused.
+        self.pump_menu_audio();
+        // Under the scene's game menu, Play stands still: no fixed or script tick runs.
+        if self.comment_paused() || self.game_menu_open() || !dt.is_finite() {
+            return;
+        }
+        let Some(pending) = play.interactions.checked_add(u64::from(interact)) else {
+            self.last_error_banner =
+                Some("Too many pending interactions. Start a new preview.".into());
+            return;
+        };
+        play.interactions = pending;
+        play.accumulator += f64::from(dt.clamp(0., 0.1));
+        while play.accumulator >= 0.05 {
+            let Some(before) = self.pie.as_ref().map(|pie| pie.world_tick) else {
+                return;
+            };
+            play.accumulator -= 0.05;
+            self.step_play(0.05, movement);
+            let Some(tick) = self.pie.as_ref().map(|pie| pie.world_tick) else {
+                return;
+            };
+            if before.checked_add(1) != Some(tick) && play.writer.is_some() {
+                // Something else stepped or rewound Play: the journal no longer matches it.
+                play.writer = None;
+                play.recording_error = Some(format!(
+                    "Play tick moved outside the recorder (from {before} to {tick}). This pin \
+                     contains a screenshot only."
+                ));
+            }
+            let mut intents = Vec::new();
+            for _ in 0..std::mem::take(&mut play.interactions) {
+                if let Some(target) = self.nearest_play_target() {
+                    self.interact_with_entity_in_play(target);
+                    intents.push(StudioIntent::Interact { target });
+                }
+            }
+            for hit in self.take_play_hits() {
+                // Queued hits were checked; one that no longer lands is not journaled.
+                if self.hit_in_play(&hit).is_ok() {
+                    intents.push(hit.intent());
+                }
+            }
+            if let Some(w) = &mut play.writer
+                && let Err(e) = replay::record_tick(w, self, tick, movement, &intents)
+            {
+                play.recording_error = Some(format!("Journal stopped: {e}"));
+                play.writer = None;
+            }
+        }
+    }
+
+    /// The world point a pin on `target` marks: an object's feet, as the game draws them.
+    pub(crate) fn live_pin_point(&self, target: PinTarget) -> Result<Vec2, PinError> {
+        let pie = self.pie.as_ref().ok_or_else(not_playing)?;
+        let e = match target {
+            PinTarget::Entity(id) => *pie.session.map.scene_to_ecs.get(&id).ok_or_else(|| {
+                PinError::new(
+                    "pin_target_absent",
+                    "entity",
+                    "Selected entity is absent from preview.",
+                    "an entity in the running preview",
+                    id.0.to_string(),
+                    "Pick an object Play has, or the Preview player.",
+                )
+            })?,
+            PinTarget::Player => pie.player_entity,
+        };
+        let world = pie.session.world();
+        let xy = world
+            .get::<&Transform>(e)
+            .map_err(|error| {
+                PinError::new(
+                    "pin_target_absent",
+                    "entity",
+                    "The pin target has no position in the preview.",
+                    "an entity with a transform",
+                    error.to_string(),
+                    "Pick another object, or the Preview player.",
+                )
+            })?
+            .xy();
+        let ts = self.doc.tile_size.max(1) as f32;
+        let projection = self.game_projection();
+        let imported = projection == engine_core::GridProjection::Isometric2to1
+            && pie
+                .session
+                .map
+                .ecs_to_scene
+                .get(&e)
+                .and_then(|id| self.resolve_effective_components(*id).ok())
+                .is_some_and(|v| {
+                    v.contains_key("engine.sprite_source")
+                        || v.contains_key("engine.aseprite_tilemap")
+                });
+        Ok(if imported || world.get::<&LdtkEntityMeta>(e).is_ok() {
+            xy
+        } else {
+            xy + engine_scene::starter::game_foot_offset(projection, ts)
+        })
+    }
+
+    /// Check a pin of the paused Play moment and work out everything it records but the frame.
+    /// Reads only: no file, render or clipboard.
+    pub(crate) fn plan_live_pin(&self, req: &LivePinRequest) -> Result<LivePinPlan, PinError> {
+        let pie = self.pie.as_ref().ok_or_else(not_playing)?;
+        if !self.comment_paused() {
+            return Err(PinError::new(
+                "play_not_paused",
+                "source",
+                "Pause a recorded Play session before saving a pin.",
+                "paused Play",
+                "running",
+                "Press F9, or send viewport studio {comment_paused:true} with execute.",
+            ));
+        }
+        let recorder = pie.recorder.as_ref().ok_or_else(|| {
+            PinError::new(
+                "recording_not_started",
+                "source",
+                "No recorded Play session yet.",
+                "a recorded Play session",
+                "Play without a Studio frame since it started",
+                "Wait for the next Studio frame.",
+            )
+        })?;
+        if pie.session.cancel_token.is_cancelled() {
+            return Err(PinError::new(
+                "recording_ended",
+                "source",
+                "Recording ended.",
+                "a running Play session",
+                "stopped",
+                "Wait for a fresh Play frame before saving a pin.",
+            ));
+        }
+        let tick = pie.world_tick;
+        if let Some(expected) = req.expected_tick
+            && expected != tick
+        {
+            return Err(PinError::new(
+                "pin_tick_conflict",
+                "expected_tick",
+                "Play is paused at a different tick.",
+                expected.to_string(),
+                tick.to_string(),
+                "Read the paused tick again and retry.",
+            ));
+        }
+        let note = req.note.trim();
+        if note.is_empty() || note.len() > MAX_NOTE_BYTES {
+            return Err(PinError::new(
+                "invalid_arguments",
+                "note",
+                "A pin needs a comment of 1 to 4096 bytes.",
+                "1..=4096 bytes after trimming",
+                format!("{} bytes", note.len()),
+                "Describe what you see.",
+            ));
+        }
+        let replay_unavailable = if recorder.journaling() && self.preview_changed(recorder) {
+            Some(PREVIEW_CHANGED.to_owned())
+        } else {
+            recorder.recording_error.clone()
+        };
+        let xy = self.live_pin_point(req.target)?;
+        let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
+        let size = UVec2::new(width, height);
+        let center = crate::viewport_gpu::game_frame_center(self);
+        // The clean frame shows the game's view upscaled by a whole number, as the player does.
+        let scale = crate::viewport_gpu::game_frame_zoom(size);
+        let logical = size / scale;
+        // At most a frame dimension over 180, so far inside `u16`.
+        let zoom = f32::from(u16::try_from(scale).unwrap_or(u16::MAX));
+        let point = self.game_projection().to_view(xy);
+        let px = ((point - center) * zoom + size.as_vec2() * 0.5).round();
+        if px.min_element() < 0. || px.cmpge(size.as_vec2()).any() {
+            return Err(PinError::new(
+                "pin_target_outside_frame",
+                "entity",
+                "The selected object is outside the captured game frame.",
+                format!("pixel inside {width}x{height}"),
+                format!("[{}, {}]", px.x, px.y),
+                "Frame the object and retry.",
+            ));
+        }
+        let pos = px.to_array();
+        let tile = (xy / (self.doc.tile_size.max(1) as f32))
+            .floor()
+            .as_ivec2()
+            .to_array();
+        let layout = ViewportLayout::compute(
+            &ViewportConfig {
+                internal_size: logical,
+                ..Default::default()
+            },
+            size,
+        );
+        let resolved = ResolvedPin2d {
+            kind: PinKind::Point,
+            pin_space: PinSpace::World2d,
+            window_physical_px: pos,
+            window_logical_px: pos,
+            region_box_physical_px: None,
+            scene_texel: None,
+            plane_xy: Some(xy.to_array()),
+            foot_contact_xy: Some(xy.to_array()),
+            h_assumption: 0.,
+            h_assumption_source: HAssumptionSource::GroundZero,
+            world_xyh: Some(xy.extend(0.).to_array()),
+            tile_coord: Some(tile),
+            sprite_hit: None,
+            describer: None,
+            drawn_layout: layout,
+            effective_zoom_steps: 0,
+        };
+        Ok(LivePinPlan {
+            tick,
+            session_id: recorder.id.clone(),
+            session_dir: recorder.dir.clone(),
+            note: note.to_owned(),
+            category: req.category,
+            resolved,
+            camera: CameraSnapshotV1 {
+                position: center.to_array(),
+                zoom: 1,
+                zoom_steps: 0,
+                viewport_logical_size: logical.to_array(),
+                viewport_surface_size: size.to_array(),
+                viewport_scale: scale,
+                scene_density: 1,
+                rig_look_at_xyh: None,
+            },
+            scene: StudioSceneRef {
+                map: self.current_map_path(),
+                scene_entity_id: req.target.scene_entity().map(|id| id.0),
+                replay_unavailable,
+            },
+        })
+    }
+
+    /// Write `plan` with `frame`, the clean game frame of the same paused moment, for `actor`.
+    pub(crate) fn commit_live_pin(
+        &mut self,
+        plan: LivePinPlan,
+        frame: &RgbaImage,
+        clipboard: &dyn ClipboardProvider,
+        actor: &str,
+    ) -> Result<LivePinReceipt, PinError> {
+        let [width, height] = engine_mcp::embed::GAME_FRAME_SIZE;
+        if (frame.width, frame.height) != (width, height) {
+            return Err(PinError::new(
+                "game_frame_failed",
+                "game_frame",
+                "The captured game frame has the wrong size.",
+                format!("{width}x{height}"),
+                format!("{}x{}", frame.width, frame.height),
+                "Capture the game frame again.",
+            ));
+        }
+        let pie = self.pie.as_ref().ok_or_else(not_playing)?;
+        let live = pie
+            .recorder
+            .as_ref()
+            .is_some_and(|r| r.id == plan.session_id);
+        if !live || pie.world_tick != plan.tick {
+            return Err(PinError::new(
+                "pin_tick_conflict",
+                "expected_tick",
+                "Play moved on since this pin was planned.",
+                plan.tick.to_string(),
+                pie.world_tick.to_string(),
+                "Pause Play and pin again.",
+            ));
+        }
+        let Some(pins_revision) = self.pins_revision.checked_add(1) else {
+            return Err(PinError::new(
+                "debug_pin_error",
+                "create",
+                "Studio's pin counter is exhausted.",
+                "a pin counter below u64::MAX",
+                u64::MAX.to_string(),
+                "Restart Studio.",
+            ));
+        };
+        // A journal the plan found unreplayable stops now, as the next frame would stop it.
+        if let Some(mut recorder) = self.pie.as_mut().and_then(|pie| pie.recorder.take()) {
+            self.stop_journal_if_preview_changed(&mut recorder);
+            if let Some(pie) = self.pie.as_mut() {
+                pie.recorder = Some(recorder);
+            }
+        }
+        let saved = write_studio_pin_bundle(
+            WritePinBundleArgs {
+                session_dir: &plan.session_dir,
+                session_id: &plan.session_id,
+                build: BuildProvenanceV1::default(),
+                paused_at_frame: plan.tick,
+                paused_at_fixed_tick: plan.tick,
+                resolved_pin: &plan.resolved,
+                camera: plan.camera,
+                category: plan.category,
+                note: &plan.note,
+                clean_frame: frame,
+                clipboard,
+            },
+            plan.scene,
+        )
+        .map_err(|e| {
+            PinError::new(
+                "debug_pin_error",
+                "create",
+                "The pin could not be saved.",
+                "a writable local data folder",
+                e,
+                "Check local data permissions.",
+            )
+        })?;
+        self.pins_revision = pins_revision;
+        self.log(
+            LogLevel::Info,
+            format!("{actor} pinned {} at tick {}", saved.comment_id, plan.tick),
+        );
+        Ok(LivePinReceipt {
+            pin: StoredPin {
+                comment_dir: saved.comment_dir,
+                session_dir: saved.session_dir,
+                comment: saved.comment,
+            },
+            pins_revision,
+        })
+    }
+}
+
+fn not_playing() -> PinError {
+    PinError::new(
+        "studio_not_playing",
+        "source",
+        "Start Play to pin the preview.",
+        "Studio Play running",
+        "stopped",
+        "Press F5, or send viewport studio {playing:true} with execute.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_debug::MemoryClipboard;
+    use engine_scene::viewport::studio::StudioPatch;
+
+    fn pause(studio: &mut StudioState, paused: bool) {
+        studio.set_workspace(StudioPatch {
+            comment_paused: Some(paused),
+            ..Default::default()
+        });
+        assert_eq!(studio.comment_paused(), paused);
+    }
+
+    /// Pin the Preview player at the paused moment, framed first.
+    fn pin_player(studio: &mut StudioState) -> LivePinReceipt {
+        let xy = studio.live_pin_point(PinTarget::Player).unwrap();
+        studio.set_camera_center(xy).unwrap();
+        let plan = studio
+            .plan_live_pin(&LivePinRequest {
+                target: PinTarget::Player,
+                note: "Here".into(),
+                category: PinCategory::default(),
+                expected_tick: None,
+            })
+            .unwrap();
+        let frame = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
+        studio
+            .commit_live_pin(plan, &frame, &MemoryClipboard::new(), "test")
+            .unwrap()
+    }
+
+    /// Play's own tick is the tick the journal records, the dock shows and a pin keeps, through
+    /// pauses, an interact and a hit: the pin's journal replays to exactly that tick.
+    #[test]
+    fn the_journal_dock_and_pin_share_plays_own_tick() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut studio, wall) = crate::replay::tests::walled();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        for frame in 0..200_u32 {
+            match frame {
+                50 => pause(&mut studio, true),
+                60 => pause(&mut studio, false),
+                80 => studio
+                    .queue_hit_in_play(crate::replay::PlayHit {
+                        target: wall,
+                        kind: engine_destruction::journal::DamageKind::Melee,
+                        amount: 400.0,
+                        position: [160.0, 88.0],
+                    })
+                    .unwrap(),
+                _ => {}
+            }
+            let movement = if frame < 100 { Vec2::X } else { Vec2::NEG_Y };
+            studio.advance_play(0.05, movement, frame == 120);
+            assert_eq!(
+                studio.play_recording_tick(),
+                studio.pie.as_ref().map(|pie| pie.world_tick)
+            );
+        }
+        assert_eq!(studio.play_recording_tick(), Some(190));
+        pause(&mut studio, true);
+        let pin = pin_player(&mut studio);
+        assert!(pin.pin.has_replay());
+        assert_eq!(pin.pin.comment.paused_at_fixed_tick, 190);
+        let report = crate::replay::tests::verify_walled_pin(&pin.pin.comment_dir);
+        assert_eq!(report.simulated_ticks, 190);
+        assert_eq!(report.verified_checkpoints, 3);
+    }
+
+    /// A journal replays from Play's start, so a recorder that would begin later records
+    /// nothing and says why.
+    #[test]
+    fn a_recorder_starts_only_at_world_tick_zero() {
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        studio.step_play(0.05, Vec2::ZERO);
+        studio.advance_play(0.05, Vec2::ZERO, false);
+        let recorder = studio.pie.as_ref().unwrap().recorder.as_ref().unwrap();
+        assert!(!recorder.journaling());
+        let error = recorder.recording_error.clone().unwrap();
+        assert!(error.contains("tick 1 before recording began"), "{error}");
+        assert!(!recorder.dir.exists(), "no journal is started");
+        pause(&mut studio, true);
+        let pin = pin_player(&mut studio);
+        assert!(!pin.pin.has_replay());
+        let scene = pin.pin.comment.studio_scene.unwrap();
+        assert_eq!(scene.replay_unavailable, Some(error));
+        assert_eq!(pin.pin.comment.paused_at_fixed_tick, 2);
+    }
+
+    /// Play stepped by anything but the recorder no longer matches its journal: the next pin
+    /// keeps a screenshot only.
+    #[test]
+    fn a_tick_moved_outside_the_recorder_leaves_the_next_pin_without_replay() {
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        for _ in 0..3 {
+            studio.advance_play(0.05, Vec2::ZERO, false);
+        }
+        assert!(
+            studio
+                .pie
+                .as_ref()
+                .unwrap()
+                .recorder
+                .as_ref()
+                .unwrap()
+                .journaling()
+        );
+        studio.step_play(0.05, Vec2::ZERO);
+        studio.advance_play(0.05, Vec2::ZERO, false);
+        let recorder = studio.pie.as_ref().unwrap().recorder.as_ref().unwrap();
+        assert!(!recorder.journaling());
+        assert!(recorder.recording_error.is_some());
+        pause(&mut studio, true);
+        let pin = pin_player(&mut studio);
+        assert_eq!(pin.pin.comment.paused_at_fixed_tick, 5);
+        assert!(!pin.pin.has_replay());
+        assert!(
+            pin.pin
+                .comment
+                .studio_scene
+                .unwrap()
+                .replay_unavailable
+                .is_some()
+        );
+    }
+
+    /// A temporary edit while paused makes the very next pin screenshot-only, before any
+    /// Studio frame runs, and planning one writes and counts nothing.
+    #[test]
+    fn a_paused_temporary_edit_reaches_the_next_pin_and_planning_writes_nothing() {
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        studio.advance_play(0.05, Vec2::ZERO, false);
+        pause(&mut studio, true);
+        let id = studio.selected_entity.unwrap();
+        studio
+            .set_entity_property(
+                id,
+                "engine.transform",
+                "xy",
+                serde_json::json!([64, 64]),
+                None,
+            )
+            .unwrap();
+        assert!(studio.pie.as_ref().unwrap().temp_tweak_count > 0);
+        let listing = |data: &std::path::Path| {
+            let mut all = Vec::new();
+            let mut stack = vec![data.to_owned()];
+            while let Some(dir) = stack.pop() {
+                for e in std::fs::read_dir(dir).unwrap() {
+                    let path = e.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path.clone());
+                    }
+                    all.push(path);
+                }
+            }
+            all.sort();
+            all
+        };
+        let before = listing(data.path());
+        let request = LivePinRequest {
+            target: PinTarget::Player,
+            note: "Moved".into(),
+            category: PinCategory::default(),
+            expected_tick: Some(1),
+        };
+        let plan = studio.plan_live_pin(&request).unwrap();
+        assert_eq!(
+            plan.scene.replay_unavailable.as_deref(),
+            Some(PREVIEW_CHANGED)
+        );
+        assert_eq!(listing(data.path()), before);
+        assert_eq!(studio.pins_revision(), 0);
+        assert!(
+            studio
+                .pie
+                .as_ref()
+                .unwrap()
+                .recorder
+                .as_ref()
+                .unwrap()
+                .journaling()
+        );
+        let pin = pin_player(&mut studio);
+        assert!(!pin.pin.has_replay());
+        assert!(
+            !studio
+                .pie
+                .as_ref()
+                .unwrap()
+                .recorder
+                .as_ref()
+                .unwrap()
+                .journaling()
+        );
+        assert_eq!(studio.pins_revision(), 1);
+    }
+
+    /// Each refusal names its code and path, so either door can say what to fix.
+    #[test]
+    fn pins_outside_paused_recorded_play_are_refused_with_their_reason() {
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        let request = |target| LivePinRequest {
+            target,
+            note: "Why".into(),
+            category: PinCategory::default(),
+            expected_tick: None,
+        };
+        let code = |studio: &StudioState, target| {
+            let e = studio.plan_live_pin(&request(target)).unwrap_err();
+            (e.code, e.path)
+        };
+        assert_eq!(
+            code(&studio, PinTarget::Player),
+            ("studio_not_playing", "source")
+        );
+        studio.start_play().unwrap();
+        assert_eq!(
+            code(&studio, PinTarget::Player),
+            ("play_not_paused", "source")
+        );
+        pause(&mut studio, true);
+        assert_eq!(
+            code(&studio, PinTarget::Player),
+            ("recording_not_started", "source")
+        );
+        studio.advance_play(0.05, Vec2::ZERO, false);
+        let absent = PinTarget::Entity(SceneEntityId(u64::MAX));
+        assert_eq!(code(&studio, absent), ("pin_target_absent", "entity"));
+        let far = studio.live_pin_point(PinTarget::Player).unwrap() + Vec2::new(5000., 0.);
+        studio.set_camera_center(far).unwrap();
+        assert_eq!(
+            code(&studio, PinTarget::Player),
+            ("pin_target_outside_frame", "entity")
+        );
+        let plan = {
+            studio
+                .set_camera_center(studio.live_pin_point(PinTarget::Player).unwrap())
+                .unwrap();
+            studio.plan_live_pin(&request(PinTarget::Player)).unwrap()
+        };
+        let small = RgbaImage::solid(320, 180, [0, 0, 0, 255]);
+        let refused = studio
+            .commit_live_pin(plan, &small, &MemoryClipboard::new(), "test")
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, &*refused.got),
+            ("game_frame_failed", "320x180")
+        );
+        assert_eq!(studio.pins_revision(), 0);
+    }
+}

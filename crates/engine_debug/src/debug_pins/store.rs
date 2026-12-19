@@ -11,7 +11,8 @@ use super::bundle::{
 };
 use super::zip_export::{ZipExportReceipt, export_bundle_zip};
 
-const MAX_NOTE_BYTES: usize = 4096;
+/// The longest pin note, in bytes after trimming, that the store keeps.
+pub const MAX_NOTE_BYTES: usize = 4096;
 
 /// One validated local world-comment pin stored under `<data_root>/debug-sessions/<session>/comments/<id>`.
 #[derive(Debug, Clone)]

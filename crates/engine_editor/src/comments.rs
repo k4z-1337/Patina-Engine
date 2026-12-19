@@ -1,49 +1,27 @@
-//! Studio's 20 Hz local play adapter and stable scene-object comment dock.
+//! Studio's stable scene-object comment dock. It pins the paused Play moment through
+//! [`StudioState::plan_live_pin`] and [`StudioState::commit_live_pin`], the calls every door
+//! shares; Play's journal is kept by Play itself ([`crate::play_pins`]).
 use crate::{
     StudioState,
-    replay::{self, StudioIntent},
+    play_pins::{LivePinReceipt, LivePinRequest, PinError, PinTarget},
 };
-use engine_core::{Transform, ViewportConfig, jobs::JobCancelToken};
 use engine_debug::{
-    BuildProvenanceV1, CameraSnapshotV1, CommentJsonV1, HAssumptionSource, PinCategory, PinKind,
-    PinSpace, ResolvedPin2d, RgbaImage,
-    debug_pins::{
-        WritePinBundleArgs,
-        bundle::{StudioSceneRef, write_studio_pin_bundle},
-        store::{edit_project_pin, list_project_pins, resolve_data_root, studio_project_prefix},
+    CommentJsonV1, PinCategory, RgbaImage,
+    debug_pins::store::{
+        StoredPin, edit_project_pin, export_project_pin_zip, list_project_pins,
+        studio_project_prefix,
     },
-    replay::{JournalWriter, SessionHeader},
 };
-use engine_render::ViewportLayout;
-use engine_scene::{LdtkEntityMeta, SceneEntityId};
-use glam::{UVec2, Vec2};
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use engine_scene::SceneEntityId;
+use glam::Vec2;
 
-struct PlayLog {
-    id: String,
-    dir: PathBuf,
-    writer: Option<JournalWriter<File>>,
-    recording_error: Option<String>,
-    script_revisions: std::collections::BTreeMap<String, u64>,
-    cancel: JobCancelToken,
-    tick: u64,
-    accumulator: f64,
-    interactions: u64,
-}
-struct Entry {
-    path: PathBuf,
-    comment: CommentJsonV1,
-}
 #[derive(Default)]
 pub(crate) struct StudioComments {
-    data: Option<PathBuf>,
     prefix: String,
-    entries: Vec<Entry>,
-    play: Option<PlayLog>,
+    /// [`StudioState::pins_revision`] when `entries` were read: a pin from any door reads them
+    /// again.
+    seen_revision: u64,
+    entries: Vec<StoredPin>,
     request: bool,
     note: String,
     category: PinCategory,
@@ -73,81 +51,18 @@ pub(crate) fn open_dock(studio: &mut StudioState) -> bool {
 }
 
 impl StudioComments {
-    fn data_root(&self) -> PathBuf {
-        self.data.clone().unwrap_or_else(resolve_data_root)
-    }
-    fn root(&self) -> PathBuf {
-        self.data_root().join("debug-sessions")
-    }
-    fn project_root(studio: &StudioState) -> PathBuf {
-        studio.files.project_root.clone().unwrap_or_else(|| {
-            crate::ScriptWorkspaceState::project_root_for_scene(&studio.scene_path)
-        })
-    }
     fn project_prefix(studio: &StudioState) -> String {
-        studio_project_prefix(&Self::project_root(studio))
+        studio_project_prefix(&studio.pin_project_root())
     }
     fn load_entries(&mut self, studio: &StudioState) -> Result<(), String> {
-        let project = Self::project_root(studio);
+        let project = studio.pin_project_root();
         self.prefix = studio_project_prefix(&project);
-        self.entries = list_project_pins(&self.data_root(), &project)?
-            .into_iter()
-            .map(|p| Entry {
-                path: p.comment_dir,
-                comment: p.comment,
-            })
-            .collect();
+        self.seen_revision = studio.pins_revision();
+        self.entries = list_project_pins(&studio.pin_data_root(), &project)?;
         Ok(())
     }
-    fn start(&mut self, studio: &mut StudioState) {
-        // Recording follows a running preview; without one there is nothing to record.
-        let Some(pie) = studio.pie.as_ref() else {
-            return;
-        };
-        let script_revisions = pie.running_script_revs.clone();
-        let cancel = pie.session.cancel_token.clone();
-        let prefix = Self::project_prefix(studio);
-        if self.prefix != prefix
-            && let Err(e) = self.load_entries(studio)
-        {
-            studio.last_error_banner = Some(e);
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let id = format!("{prefix}{}-{}", now.as_nanos(), std::process::id());
-        let dir = self.root().join(&id);
-        let Ok(starting_unix_secs) = i64::try_from(now.as_secs()) else {
-            studio.last_error_banner = Some("System clock out of range for recording.".into());
-            return;
-        };
-        let header = SessionHeader {
-            schema_version: 1,
-            fixed_hz: 20,
-            session_seed: 0,
-            encounter_seed: 0,
-            starting_area: studio.doc.name.clone(),
-            starting_unix_secs,
-            build: Default::default(),
-        };
-        let (writer, recording_error) = match replay::start_recording(&dir, studio, header) {
-            Ok(w) => (Some(w), None),
-            Err(e) => (None, Some(format!("Journal unavailable: {e}"))),
-        };
-        self.play = Some(PlayLog {
-            id,
-            dir,
-            writer,
-            recording_error,
-            script_revisions,
-            cancel,
-            tick: 0,
-            accumulator: 0.,
-            interactions: 0,
-        });
-    }
+    /// Outside Play no pin can be saved, so a pending Save is dropped.
     pub fn stop(&mut self) {
-        self.play = None;
         self.request = false;
     }
     pub fn toggle(&mut self, studio: &mut StudioState) {
@@ -158,193 +73,47 @@ impl StudioComments {
             });
         }
     }
-    pub fn advance(&mut self, studio: &mut StudioState, dt: f32, movement: Vec2, interact: bool) {
-        if self.play.as_ref().is_some_and(|s| s.cancel.is_cancelled()) {
-            self.stop();
-        }
-        if self.play.is_none() {
-            self.start(studio);
-        }
-        let Some(play) = self.play.as_mut() else {
-            return;
-        };
-        if let Some(pie) = &studio.pie
-            && play.writer.is_some()
-            && (pie.temp_tweak_count > 0 || pie.running_script_revs != play.script_revisions)
-        {
-            play.writer = None;
-            play.recording_error=Some("The preview changed through a temporary property edit or a hot-reloaded script. This pin contains a screenshot only.".to_owned());
-        }
-        // The menu's audio decoder needs frames even while the game is paused.
-        studio.pump_menu_audio();
-        // Under the scene's game menu, Play stands still: no fixed or script tick runs.
-        if studio.comment_paused() || studio.game_menu_open() || !dt.is_finite() {
-            return;
-        }
-        let Some(pending) = play.interactions.checked_add(u64::from(interact)) else {
-            studio.last_error_banner =
-                Some("Too many pending interactions. Start a new preview.".into());
-            return;
-        };
-        play.interactions = pending;
-        play.accumulator += f64::from(dt.clamp(0., 0.1));
-        while play.accumulator >= 0.05 {
-            let Some(next_tick) = play.tick.checked_add(1) else {
-                studio.last_error_banner =
-                    Some("Recording tick limit reached. Start a new preview.".into());
-                return;
-            };
-            play.accumulator -= 0.05;
-            play.tick = next_tick;
-            studio.step_play(0.05, movement);
-            let mut intents = Vec::new();
-            for _ in 0..std::mem::take(&mut play.interactions) {
-                if let Some(target) = studio.nearest_play_target() {
-                    studio.interact_with_entity_in_play(target);
-                    intents.push(StudioIntent::Interact { target });
-                }
-            }
-            for hit in studio.take_play_hits() {
-                // Queued hits were checked; one that no longer lands is not journaled.
-                if studio.hit_in_play(&hit).is_ok() {
-                    intents.push(hit.intent());
-                }
-            }
-            if let Some(w) = &mut play.writer
-                && let Err(e) = replay::record_tick(w, studio, play.tick, movement, &intents)
-            {
-                play.recording_error = Some(format!("Journal stopped: {e}"));
-                play.writer = None;
-            }
-        }
-    }
     pub fn capture_requested(&mut self) -> bool {
         std::mem::take(&mut self.request)
     }
-    fn point(studio: &StudioState) -> Result<Vec2, String> {
-        let pie = studio.pie.as_ref().ok_or("Start Play to pin the preview")?;
-        let e = match studio.selected_entity {
-            Some(id) => *pie
-                .session
-                .map
-                .scene_to_ecs
-                .get(&id)
-                .ok_or("Selected entity is absent from preview")?,
-            None => pie.player_entity,
-        };
-        let world = pie.session.world();
-        let xy = world.get::<&Transform>(e).map_err(|e| e.to_string())?.xy();
-        let ts = studio.doc.tile_size.max(1) as f32;
-        let projection = studio.game_projection();
-        let imported = projection == engine_core::GridProjection::Isometric2to1
-            && pie
-                .session
-                .map
-                .ecs_to_scene
-                .get(&e)
-                .and_then(|id| studio.resolve_effective_components(*id).ok())
-                .is_some_and(|v| {
-                    v.contains_key("engine.sprite_source")
-                        || v.contains_key("engine.aseprite_tilemap")
-                });
-        Ok(if imported || world.get::<&LdtkEntityMeta>(e).is_ok() {
-            xy
-        } else {
-            xy + engine_scene::starter::game_foot_offset(projection, ts)
-        })
+    /// The dock pins the selected object, or the Preview player when nothing is selected.
+    fn target(studio: &StudioState) -> PinTarget {
+        studio
+            .selected_entity
+            .map_or(PinTarget::Player, PinTarget::Entity)
     }
-    pub fn save(&mut self, studio: &StudioState, frame: &RgbaImage) -> Result<(), String> {
-        let play = self.play.as_ref().ok_or("No recorded Play session")?;
-        if play.cancel.is_cancelled() {
-            return Err("Recording ended. Wait for a fresh Play frame before saving a pin.".into());
+    fn point(studio: &StudioState) -> Result<Vec2, String> {
+        studio
+            .live_pin_point(Self::target(studio))
+            .map_err(|e| e.banner())
+    }
+    fn pin_request(&self, studio: &StudioState) -> LivePinRequest {
+        LivePinRequest {
+            target: Self::target(studio),
+            note: self.note.clone(),
+            category: self.category,
+            expected_tick: None,
         }
-        if !studio.comment_paused() {
-            return Err("Pause a recorded Play session before saving a pin".into());
+    }
+    /// Pin the paused moment `frame` shows, as the person.
+    pub fn save(
+        &mut self,
+        studio: &mut StudioState,
+        frame: &RgbaImage,
+    ) -> Result<LivePinReceipt, PinError> {
+        let plan = studio.plan_live_pin(&self.pin_request(studio))?;
+        #[cfg(not(test))]
+        let clipboard = engine_debug::SystemClipboard;
+        #[cfg(test)]
+        let clipboard = engine_debug::MemoryClipboard::new();
+        let receipt = studio.commit_live_pin(plan, frame, &clipboard, "studio")?;
+        self.entries.insert(0, receipt.pin.clone());
+        // Only this pin is new: another door's pin in between reads the list again.
+        if self.seen_revision.checked_add(1) == Some(receipt.pins_revision) {
+            self.seen_revision = receipt.pins_revision;
         }
-        let xy = Self::point(studio)?;
-        let size = UVec2::new(frame.width, frame.height);
-        let center = crate::viewport_gpu::game_frame_center(studio);
-        // The clean frame shows the game's view upscaled by a whole number, as the player does.
-        let scale = crate::viewport_gpu::game_frame_zoom(size);
-        let logical = size / scale;
-        // At most a frame dimension over 180, so far inside `u16`.
-        let zoom = f32::from(u16::try_from(scale).unwrap_or(u16::MAX));
-        let point = studio.game_projection().to_view(xy);
-        let px = ((point - center) * zoom + size.as_vec2() * 0.5).round();
-        if px.min_element() < 0. || px.cmpge(size.as_vec2()).any() {
-            return Err("The selected object is outside the captured game frame. Frame the object and retry.".into());
-        }
-        let pos = px.to_array();
-        let tile = (xy / (studio.doc.tile_size.max(1) as f32))
-            .floor()
-            .as_ivec2()
-            .to_array();
-        let layout = ViewportLayout::compute(
-            &ViewportConfig {
-                internal_size: logical,
-                ..Default::default()
-            },
-            size,
-        );
-        let resolved = ResolvedPin2d {
-            kind: PinKind::Point,
-            pin_space: PinSpace::World2d,
-            window_physical_px: pos,
-            window_logical_px: pos,
-            region_box_physical_px: None,
-            scene_texel: None,
-            plane_xy: Some(xy.to_array()),
-            foot_contact_xy: Some(xy.to_array()),
-            h_assumption: 0.,
-            h_assumption_source: HAssumptionSource::GroundZero,
-            world_xyh: Some(xy.extend(0.).to_array()),
-            tile_coord: Some(tile),
-            sprite_hit: None,
-            describer: None,
-            drawn_layout: layout,
-            effective_zoom_steps: 0,
-        };
-        let saved = write_studio_pin_bundle(
-            WritePinBundleArgs {
-                session_dir: &play.dir,
-                session_id: &play.id,
-                build: BuildProvenanceV1::default(),
-                paused_at_frame: play.tick,
-                paused_at_fixed_tick: play.tick,
-                resolved_pin: &resolved,
-                camera: CameraSnapshotV1 {
-                    position: center.to_array(),
-                    zoom: 1,
-                    zoom_steps: 0,
-                    viewport_logical_size: logical.to_array(),
-                    viewport_surface_size: size.to_array(),
-                    viewport_scale: scale,
-                    scene_density: 1,
-                    rig_look_at_xyh: None,
-                },
-                category: self.category,
-                note: &self.note,
-                clean_frame: frame,
-                #[cfg(not(test))]
-                clipboard: &engine_debug::SystemClipboard,
-                #[cfg(test)]
-                clipboard: &engine_debug::MemoryClipboard::new(),
-            },
-            StudioSceneRef {
-                map: studio.current_map_path(),
-                scene_entity_id: studio.selected_entity.map(|i| i.0),
-                replay_unavailable: play.recording_error.clone(),
-            },
-        )?;
-        self.entries.insert(
-            0,
-            Entry {
-                path: saved.comment_dir,
-                comment: saved.comment,
-            },
-        );
         self.note.clear();
-        Ok(())
+        Ok(receipt)
     }
     fn jump(studio: &mut StudioState, comment: &CommentJsonV1) -> Result<(), String> {
         let scene = comment
@@ -375,7 +144,8 @@ impl StudioComments {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) {
-        if self.prefix != Self::project_prefix(studio)
+        if (self.prefix != Self::project_prefix(studio)
+            || self.seen_revision != studio.pins_revision())
             && let Err(e) = self.load_entries(studio)
         {
             studio.last_error_banner = Some(e);
@@ -395,9 +165,11 @@ impl StudioComments {
             if ui.button("Refresh pins").clicked() {
                 studio.last_error_banner = self.load_entries(studio).err();
             }
-            if let Some(s) = &self.play {
-                ui.label(format!("Tick {} · 20 Hz", s.tick));
-                if let Some(e) = &s.recording_error {
+            if let Some(pie) = &studio.pie
+                && let Some(recorder) = &pie.recorder
+            {
+                ui.label(format!("Tick {} · 20 Hz", pie.world_tick));
+                if let Some(e) = &recorder.recording_error {
                     ui.label(e);
                 }
             }
@@ -452,14 +224,18 @@ impl StudioComments {
                         .desired_rows(1)
                         .desired_width(410.),
                 );
+                // The same check the pin runs, without a file or a render.
+                let plan = studio.plan_live_pin(&self.pin_request(studio));
                 if ui
-                    .add_enabled(
-                        !self.note.trim().is_empty(),
-                        egui::Button::new("Save comment"),
-                    )
+                    .add_enabled(plan.is_ok(), egui::Button::new("Save comment"))
                     .clicked()
                 {
                     self.request = true;
+                }
+                if let Err(e) = plan
+                    && !self.note.trim().is_empty()
+                {
+                    ui.label(e.banner());
                 }
             });
         }
@@ -477,7 +253,7 @@ impl StudioComments {
                     entry.comment.paused_at_fixed_tick
                 ));
                 if ui.small_button("Export ZIP").clicked() {
-                    studio.last_error_banner = export(entry).err();
+                    studio.last_error_banner = export(studio, &entry.comment.comment_id).err();
                 }
                 let is_editing = self
                     .editing_id
@@ -527,8 +303,14 @@ impl StudioComments {
             self.edit_note.clear();
         }
         if let Some((id, note, cat)) = pending_edit {
-            let project = Self::project_root(studio);
-            match edit_project_pin(&self.data_root(), &project, &id, Some(&note), Some(cat)) {
+            let project = studio.pin_project_root();
+            match edit_project_pin(
+                &studio.pin_data_root(),
+                &project,
+                &id,
+                Some(&note),
+                Some(cat),
+            ) {
                 Ok(updated) => {
                     if let Some(slot) = self
                         .entries
@@ -545,17 +327,9 @@ impl StudioComments {
         }
     }
 }
-fn export(entry: &Entry) -> Result<(), String> {
-    let session = entry
-        .path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("Invalid local session directory")?;
-    let out = session
-        .join("exports")
-        .join(format!("{}.zip", entry.comment.comment_id));
-    engine_debug::export_bundle_zip(&entry.path, Some(session), &out)?;
-    Ok(())
+/// Write the pin's allow-listed ZIP to its session's `exports` folder.
+fn export(studio: &StudioState, id: &str) -> Result<(), String> {
+    export_project_pin_zip(&studio.pin_data_root(), &studio.pin_project_root(), id).map(|_| ())
 }
 
 #[cfg(test)]
@@ -564,6 +338,207 @@ mod coordinates;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{play_pins::PlayRecorder, replay};
+    use engine_debug::BuildProvenanceV1;
+    use std::path::Path;
+
+    fn recorder(studio: &StudioState) -> &PlayRecorder {
+        studio.pie.as_ref().unwrap().recorder.as_ref().unwrap()
+    }
+
+    /// The journal is read back from `data`'s only session with its wall-clock start set to 0.
+    fn recorded_session(data: &Path) -> (String, String) {
+        let sessions: Vec<_> = std::fs::read_dir(data.join("debug-sessions"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        let journal = std::fs::read_to_string(sessions[0].join("session_journal.jsonl")).unwrap();
+        let (header, rest) = journal.split_once('\n').unwrap();
+        let key = "\"starting_unix_secs\":";
+        let at = header.find(key).unwrap() + key.len();
+        let digits = header[at..].find(|c: char| !c.is_ascii_digit()).unwrap();
+        let header = format!("{}0{}", &header[..at], &header[at + digits..]);
+        let save =
+            std::fs::read_to_string(sessions[0].join("starting_save_redacted.json")).unwrap();
+        (format!("{header}\n{rest}"), save)
+    }
+
+    /// The sample with a brick wall to hit and a greeting on the signpost to interact with.
+    fn golden_fixture() -> (StudioState, SceneEntityId) {
+        let (mut studio, wall) = crate::replay::tests::walled();
+        let path = "behaviors/guide.pscript".to_owned();
+        let sign = studio
+            .doc
+            .entities
+            .values_mut()
+            .find(|e| e.prefab.as_deref() == Some("prop.signpost"))
+            .unwrap();
+        sign.components
+            .insert("patina.behavior".into(), serde_json::json!({"asset": path}));
+        let doc = crate::script_workspace::ScriptDocument::new(
+            path.clone(),
+            include_str!(
+                "../../../tools/distribution/templates/Meadowbrook/behaviors/guide.pscript"
+            )
+            .to_owned(),
+            true,
+            &studio.scripts.drafts.behavior_registry,
+        );
+        assert!(
+            doc.compile.artifact.is_some(),
+            "{:?}",
+            doc.compile.diagnostics
+        );
+        studio.scripts.drafts.documents.insert(path, doc);
+        studio.scripts.recompile_all_package();
+        (studio, wall)
+    }
+
+    /// Recorded by the recorder before it moved into Play (`crate::play_pins`): a scripted
+    /// 61-tick run with two movement changes, an interact and a queued hit. Moving the
+    /// recorder must leave every byte of the journal and the starting save as they were.
+    #[test]
+    fn studio_play_journal_and_starting_save_bytes_are_golden() {
+        let data = tempfile::tempdir().unwrap();
+        let (mut studio, wall) = golden_fixture();
+        studio.start_play().unwrap();
+        studio.pin_store_root = Some(data.path().to_owned());
+        for frame in 1..=61_u32 {
+            let movement = match frame {
+                ..10 => Vec2::X,
+                10..40 => Vec2::new(-1.0, -0.25),
+                _ => Vec2::ZERO,
+            };
+            if frame == 30 {
+                studio
+                    .queue_hit_in_play(crate::replay::PlayHit {
+                        target: wall,
+                        kind: engine_destruction::journal::DamageKind::Melee,
+                        amount: 400.0,
+                        position: [160.0, 88.0],
+                    })
+                    .unwrap();
+            }
+            studio.advance_play(0.05, movement, frame == 45);
+        }
+        assert_eq!(studio.pie.as_ref().unwrap().world_tick, 61);
+        assert_eq!(studio.play_recording_tick(), Some(61));
+        studio.stop_play();
+        let (journal, save) = recorded_session(data.path());
+        let profile = BuildProvenanceV1::default().build_profile;
+        let golden = GOLDEN_JOURNAL.replace(
+            "\"build_profile\":\"debug\"",
+            &format!("\"build_profile\":\"{profile}\""),
+        );
+        assert_eq!(journal, golden);
+        assert_eq!(save, GOLDEN_SAVE);
+    }
+    /// The header is normalised to `starting_unix_secs` 0 and a `debug` build profile.
+    const GOLDEN_JOURNAL: &str = r#"{"kind":"header","schema_version":1,"fixed_hz":20,"session_seed":0,"encounter_seed":0,"starting_unix_secs":0,"starting_area":"Meadowbrook Sample","build":{"engine_git_sha":"unknown","game_git_sha":"unknown","git_dirty":false,"build_profile":"debug"}}
+{"kind":"tick","tick":1,"input":{"movement":[1.0,0.0]}}
+{"kind":"tick","tick":10,"input":{"movement":[-1.0,-0.25]}}
+{"kind":"tick","tick":30,"intents":[{"action":"hit","amount":400.0,"kind":"melee","position":[160.0,88.0],"target":12}]}
+{"kind":"tick","tick":40,"input":{"movement":[0.0,0.0]}}
+{"kind":"tick","tick":45,"intents":[{"action":"interact","target":4}]}
+{"kind":"tick","tick":60,"digest":"cf26d0eccb919685413a1a1b628fbdf456c336bbc814e924742f1e8d2670b401"}
+"#;
+    const GOLDEN_SAVE: &str = r#"{"studio_project_digest":"b3f4ec443c04562d666ea84370d64ca9778b493bc1d6221db888ef68ef72e2a7"}"#;
+
+    /// The dock's Save and a direct call with another actor pin the same paused moment through
+    /// one function: the same tick, point, camera, scene and journal, differing only in what
+    /// names the pin and when. The dock shows the other door's pin on its next draw.
+    #[test]
+    fn the_dock_and_a_direct_call_pin_one_paused_moment_alike() {
+        use crate::play_pins::{LivePinRequest, PinTarget};
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        for _ in 0..61 {
+            studio.advance_play(0.05, Vec2::X, false);
+        }
+        let mut dock = StudioComments::default();
+        dock.toggle(&mut studio);
+        let guide = studio.selected_entity.unwrap();
+        studio
+            .set_camera_center(StudioComments::point(&studio).unwrap())
+            .unwrap();
+        let frame = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
+
+        // The person's door trims the note and caps it as an agent's is.
+        for (note, got) in [(" \n ", "0 bytes"), (&*"x".repeat(4097), "4097 bytes")] {
+            dock.note = note.to_owned();
+            let refused = dock.save(&mut studio, &frame).unwrap_err();
+            assert_eq!((refused.code, refused.path), ("invalid_arguments", "note"));
+            assert_eq!(refused.got, got);
+        }
+        assert_eq!(studio.pins_revision(), 0);
+        assert!(
+            !data
+                .path()
+                .join("debug-sessions")
+                .read_dir()
+                .unwrap()
+                .any(|session| { session.unwrap().path().join("comments").exists() })
+        );
+        dock.note = "  Guide by the path \n".into();
+        let person = dock.save(&mut studio, &frame).unwrap();
+        assert_eq!(person.pin.comment.note, "Guide by the path");
+        assert!(dock.note.is_empty());
+
+        let mut request = LivePinRequest {
+            target: PinTarget::Entity(guide),
+            note: "Seen by an agent".into(),
+            category: PinCategory::default(),
+            expected_tick: Some(60),
+        };
+        let stale = studio.plan_live_pin(&request).unwrap_err();
+        assert_eq!(
+            (stale.code, stale.path, &*stale.expected, &*stale.got),
+            ("pin_tick_conflict", "expected_tick", "60", "61")
+        );
+        request.expected_tick = Some(61);
+        let plan = studio.plan_live_pin(&request).unwrap();
+        let clipboard = engine_debug::MemoryClipboard::new();
+        let agent = studio
+            .commit_live_pin(plan, &frame, &clipboard, "agent")
+            .unwrap();
+        assert_eq!((person.pins_revision, agent.pins_revision), (1, 2));
+        for (actor, pin) in [("studio", &person.pin), ("agent", &agent.pin)] {
+            assert!(pin.has_replay());
+            assert_eq!(pin.comment.paused_at_fixed_tick, 61);
+            assert_eq!(pin.comment.session_id, recorder(&studio).id);
+            let line = format!("{actor} pinned {} at tick 61", pin.comment.comment_id);
+            assert!(studio.console.iter().any(|e| e.text == line), "{line}");
+            let report = replay::verify_studio_pin(&pin.comment_dir, None, None).unwrap();
+            assert_eq!(report.simulated_ticks, 61);
+        }
+        let same = |pin: &StoredPin| {
+            let mut v = serde_json::to_value(&pin.comment).unwrap();
+            let fields = v.as_object_mut().unwrap();
+            for key in ["comment_id", "created_at_utc", "save_latency_ms", "note"] {
+                fields.remove(key).unwrap();
+            }
+            // The annotated frame's badge names the pin.
+            fields["artifacts"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|a| a["filename"] != "frame_annotated.png");
+            v
+        };
+        assert_eq!(same(&person.pin), same(&agent.pin));
+
+        // No Refresh: the dock reads the store again because the pins revision moved.
+        assert_eq!(dock.entries.len(), 1);
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| dock.draw(ui, &mut studio))
+            .textures_delta
+            .clear();
+        let shown: Vec<_> = dock.entries.iter().map(|e| &e.comment.comment_id).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(shown.contains(&&agent.pin.comment.comment_id));
+    }
 
     #[test]
     fn f9_refusal_preserves_the_recording_and_pending_input_until_the_dock_can_open() {
@@ -579,8 +554,8 @@ mod tests {
             ..Default::default()
         });
         let mut state = StudioUiInteraction::new();
-        state.comments.data = Some(data.path().to_owned());
-        state.comments.advance(&mut studio, 0., Vec2::ZERO, true);
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.advance_play(0., Vec2::ZERO, true);
         let ctx = Context::default();
         let frame = |studio: &mut StudioState, state: &mut StudioUiInteraction, pressed| {
             let input = RawInput {
@@ -617,14 +592,14 @@ mod tests {
         assert_eq!(studio.view_revision(), revision);
         assert!(!state.visible_panels.contains(&"comments"));
         assert!(!studio.comment_paused());
-        assert_eq!(state.comments.play.as_ref().unwrap().interactions, 1);
+        assert_eq!(recorder(&studio).interactions, 1);
 
         studio.undo.end_gesture(gesture);
         frame(&mut studio, &mut state, false);
         frame(&mut studio, &mut state, true);
         assert!(state.visible_panels.contains(&"comments"));
         assert!(studio.comment_paused());
-        assert_eq!(state.comments.play.as_ref().unwrap().interactions, 1);
+        assert_eq!(recorder(&studio).interactions, 1);
         let opened = studio.view_revision();
         assert_eq!(opened, revision.checked_add(1).unwrap());
         frame(&mut studio, &mut state, false);
@@ -641,7 +616,7 @@ mod tests {
             .unwrap();
         assert!(controls.focus);
         assert_eq!(studio.controls(), controls);
-        assert_eq!(state.comments.play.as_ref().unwrap().interactions, 1);
+        assert_eq!(recorder(&studio).interactions, 1);
     }
 
     #[test]
@@ -651,42 +626,44 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut studio = StudioState::new_with_sample();
         studio.start_play().unwrap();
-        let mut dock = StudioComments {
-            data: Some(data.path().to_owned()),
-            ..Default::default()
+        studio.pin_store_root = Some(data.path().to_owned());
+        let mut dock = StudioComments::default();
+        studio.advance_play(0.02, Vec2::ZERO, true);
+        let pending = |studio: &StudioState| {
+            let log = recorder(studio);
+            (
+                studio.pie.as_ref().unwrap().world_tick,
+                log.accumulator.to_bits(),
+                log.interactions,
+            )
         };
-        dock.advance(&mut studio, 0.02, Vec2::ZERO, true);
-        let pending = |dock: &StudioComments| {
-            let log = dock.play.as_ref().unwrap();
-            (log.tick, log.accumulator.to_bits(), log.interactions)
-        };
-        let before = pending(&dock);
+        let before = pending(&studio);
         assert_eq!(before, (0, f64::from(0.02_f32).to_bits(), 1));
         dock.toggle(&mut studio);
-        dock.advance(&mut studio, 0.1, Vec2::X, true);
+        studio.advance_play(0.1, Vec2::X, true);
         studio.step_play(0.1, Vec2::X);
         assert_eq!(
             studio.pie.as_ref().unwrap().elapsed_secs.to_bits(),
             0_f32.to_bits()
         );
-        assert_eq!(pending(&dock), before);
+        assert_eq!(pending(&studio), before);
 
         let undo = ViewportOp::Undo {};
         studio
             .apply_viewport(&[undo], studio.view_revision(), false)
             .unwrap();
         assert!(!studio.comment_paused());
-        dock.advance(&mut studio, 0.04, Vec2::ZERO, false);
-        assert_eq!(pending(&dock).0, 1);
-        assert_eq!(pending(&dock).2, 0);
-        dock.advance(&mut studio, 0., Vec2::ZERO, true);
+        studio.advance_play(0.04, Vec2::ZERO, false);
+        assert_eq!(pending(&studio).0, 1);
+        assert_eq!(pending(&studio).2, 0);
+        studio.advance_play(0., Vec2::ZERO, true);
         studio
             .apply_viewport(&[ViewportOp::Redo {}], studio.view_revision(), false)
             .unwrap();
         assert!(studio.comment_paused());
 
         let live = studio.controls();
-        let before = pending(&dock);
+        let before = pending(&studio);
         assert_eq!(before.2, 1);
         let token = studio.pie.as_ref().unwrap().session.cancel_token.clone();
         let stop = ViewportOp::Studio {
@@ -709,7 +686,7 @@ mod tests {
         assert_eq!(studio.controls(), live);
         assert_eq!(studio.view_revision(), revision);
         assert!(!token.is_cancelled());
-        assert_eq!(pending(&dock), before);
+        assert_eq!(pending(&studio), before);
 
         studio.apply_viewport(&[stop], revision, false).unwrap();
         assert!(token.is_cancelled());
@@ -719,11 +696,16 @@ mod tests {
             .apply_viewport(&[undo], studio.view_revision(), false)
             .unwrap();
         assert_eq!(studio.controls(), live);
-        let stale = dock.save(&studio, &RgbaImage::solid(640, 360, [0, 0, 0, 255]));
-        assert!(stale.unwrap_err().contains("Recording ended"));
-        dock.advance(&mut studio, 0.1, Vec2::ZERO, true);
-        assert_eq!(pending(&dock), (0, 0_f64.to_bits(), 0));
-        assert!(!dock.play.as_ref().unwrap().cancel.is_cancelled());
+        // Undo Stop starts a fresh Play, which records from its first frame.
+        assert!(studio.pie.as_ref().unwrap().recorder.is_none());
+        dock.note = "Before the first frame".into();
+        let stale = dock.save(&mut studio, &RgbaImage::solid(640, 360, [0, 0, 0, 255]));
+        assert_eq!(stale.unwrap_err().code, "recording_not_started");
+        studio.advance_play(0.1, Vec2::ZERO, true);
+        assert_eq!(pending(&studio), (0, 0_f64.to_bits(), 0));
+        let pie = studio.pie.as_ref().unwrap();
+        assert!(!pie.session.cancel_token.is_cancelled());
+        assert!(recorder(&studio).journaling());
     }
 
     /// Without a running preview, advancing the recorder does nothing.
@@ -734,12 +716,10 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(format!("studio-comments-nopie-{}", std::process::id()));
-        let mut dock = StudioComments {
-            data: Some(root.clone()),
-            ..Default::default()
-        };
-        dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
-        assert!(dock.play.is_none());
+        studio.pin_store_root = Some(root.clone());
+        studio.advance_play(0.05, Vec2::ZERO, false);
+        assert!(studio.pie.is_none());
+        assert!(!root.exists());
         let _ = std::fs::remove_dir_all(root);
     }
     /// F1 opens the scene's game menu over Play, which then stands still however long frames
@@ -758,31 +738,28 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(format!("studio-comments-menu-{}", std::process::id()));
-        let mut dock = StudioComments {
-            data: Some(root.clone()),
-            ..Default::default()
-        };
-        let ticks = |dock: &StudioComments, studio: &StudioState| {
+        studio.pin_store_root = Some(root.clone());
+        let ticks = |studio: &StudioState| {
             (
-                dock.play.as_ref().unwrap().tick,
+                studio.play_recording_tick().unwrap(),
                 studio.pie.as_ref().unwrap().script_tick,
             )
         };
-        let run = |dock: &mut StudioComments, studio: &mut StudioState| {
+        let run = |studio: &mut StudioState| {
             for _ in 0..4 {
-                dock.advance(studio, 0.1, Vec2::X, false);
+                studio.advance_play(0.1, Vec2::X, false);
             }
         };
-        run(&mut dock, &mut studio);
-        let before = ticks(&dock, &studio);
+        run(&mut studio);
+        let before = ticks(&studio);
         assert_eq!(before.0, 8);
         assert!(!studio.game_menu_open());
         assert_eq!(studio.game_menu_key(), Some(MenuChange::Opened));
         assert!(studio.game_menu_open());
         for _ in 0..20 {
-            dock.advance(&mut studio, 0.1, Vec2::X, true);
+            studio.advance_play(0.1, Vec2::X, true);
         }
-        assert_eq!(ticks(&dock, &studio), before, "no tick runs under the menu");
+        assert_eq!(ticks(&studio), before, "no tick runs under the menu");
         assert_eq!(
             studio.game_menu_act("speak", Input::Activate),
             Ok(Some(MenuChange::Page))
@@ -797,8 +774,8 @@ mod tests {
         assert_eq!(studio.game_menu_key(), Some(MenuChange::Page), "F1 is Back");
         assert_eq!(studio.game_menu_back(), Some(MenuChange::Closed));
         assert!(!studio.game_menu_open());
-        run(&mut dock, &mut studio);
-        assert_eq!(ticks(&dock, &studio).0, 16, "Play runs on once it closes");
+        run(&mut studio);
+        assert_eq!(ticks(&studio).0, 16, "Play runs on once it closes");
         studio.stop_play();
         assert_eq!(studio.game_menu_key(), None, "no menu outside Play");
         let _ = std::fs::remove_dir_all(root);
@@ -869,14 +846,11 @@ mod tests {
         );
 
         // The asynchronous decoder must finish even while the simulation stands still.
-        let mut dock = StudioComments {
-            data: Some(project.path().join("comments")),
-            ..Default::default()
-        };
+        studio.pin_store_root = Some(project.path().join("comments"));
         let tick = studio.pie.as_ref().unwrap().script_tick;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            dock.advance(&mut studio, 0.1, Vec2::ZERO, false);
+            studio.advance_play(0.1, Vec2::ZERO, false);
             let pie = studio.pie.as_ref().unwrap();
             assert_eq!(pie.script_tick, tick);
             let audio = pie.session.app.resources.get::<Audio>().unwrap();
@@ -886,10 +860,10 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{:?}", studio.console);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        dock.advance(&mut studio, 0.1, Vec2::ZERO, false);
+        studio.advance_play(0.1, Vec2::ZERO, false);
         assert_eq!(studio.game_menu_back(), Some(MenuChange::Page));
         assert_eq!(studio.game_menu_back(), Some(MenuChange::Closed));
-        dock.advance(&mut studio, 0.1, Vec2::ZERO, false);
+        studio.advance_play(0.1, Vec2::ZERO, false);
         let warnings: Vec<_> = studio
             .console
             .iter()
@@ -909,29 +883,26 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(format!("studio-comments-{}", std::process::id()));
-        let mut dock = StudioComments {
-            data: Some(root.clone()),
-            ..Default::default()
-        };
+        studio.pin_store_root = Some(root.clone());
+        let mut dock = StudioComments::default();
         for i in 0..120 {
-            dock.advance(
-                &mut studio,
+            studio.advance_play(
                 if i % 2 == 0 { 0.015 } else { 0.036 },
                 if i < 60 { Vec2::X } else { Vec2::ZERO },
                 i == 65,
             );
         }
-        assert_eq!(dock.play.as_ref().unwrap().tick, 61);
+        assert_eq!(studio.play_recording_tick(), Some(61));
         dock.toggle(&mut studio);
-        dock.advance(&mut studio, 1., Vec2::Y, true);
-        assert_eq!(dock.play.as_ref().unwrap().tick, 61);
+        studio.advance_play(1., Vec2::Y, true);
+        assert_eq!(studio.play_recording_tick(), Some(61));
         let id = studio.selected_entity.unwrap();
         studio
             .set_camera_center(StudioComments::point(&studio).unwrap())
             .unwrap();
         dock.note = "Crossing the east threshold".into();
         let clean = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
-        dock.save(&studio, &clean).unwrap();
+        dock.save(&mut studio, &clean).unwrap();
         let entry = &dock.entries[0];
         assert_eq!(entry.comment.paused_at_fixed_tick, 61);
         assert_eq!(
@@ -940,23 +911,20 @@ mod tests {
         );
         assert_eq!(entry.comment.pin.window_physical_px, [320., 180.]);
         assert_eq!(
-            replay::verify_studio_pin(&entry.path, None, None)
+            replay::verify_studio_pin(&entry.comment_dir, None, None)
                 .unwrap()
                 .verified_checkpoints,
             1
         );
-        export(entry).unwrap();
+        export(&studio, &entry.comment.comment_id).unwrap();
         studio.stop_play();
         studio.select_entity(None, false);
-        let mut reopened = StudioComments {
-            data: Some(root.clone()),
-            ..Default::default()
-        };
+        let mut reopened = StudioComments::default();
         reopened.load_entries(&studio).unwrap();
         assert_eq!(reopened.entries.len(), 1);
         let edited_pin = edit_project_pin(
             &root,
-            &StudioComments::project_root(&studio),
+            &studio.pin_project_root(),
             &reopened.entries[0].comment.comment_id,
             Some("Updated note from shared store"),
             Some(PinCategory::Gameplay),
@@ -967,7 +935,7 @@ mod tests {
         StudioComments::jump(&mut studio, &reopened.entries[0].comment).unwrap();
         assert_eq!(studio.selected_entity, Some(id));
         studio.start_play().unwrap();
-        dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+        studio.advance_play(0.05, Vec2::ZERO, false);
         studio
             .set_entity_property(
                 id,
@@ -977,13 +945,13 @@ mod tests {
                 None,
             )
             .unwrap();
-        dock.advance(&mut studio, 0.05, Vec2::ZERO, false);
+        studio.advance_play(0.05, Vec2::ZERO, false);
         dock.toggle(&mut studio);
         studio
             .set_camera_center(StudioComments::point(&studio).unwrap())
             .unwrap();
         dock.note = "After a temporary preview edit".into();
-        dock.save(&studio, &clean).unwrap();
+        dock.save(&mut studio, &clean).unwrap();
         let edited = &dock.entries[0];
         assert!(
             edited
@@ -1003,8 +971,8 @@ mod tests {
         );
         let out = root.join("edited.zip");
         let zip = engine_debug::export_bundle_zip(
-            &edited.path,
-            edited.path.parent().and_then(Path::parent),
+            &edited.comment_dir,
+            edited.comment_dir.parent().and_then(Path::parent),
             &out,
         )
         .unwrap();

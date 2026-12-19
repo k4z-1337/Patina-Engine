@@ -504,6 +504,10 @@ pub struct LivePieRuntime {
     pub temp_tweak_count: usize,
     /// The map as Play started on it, which Play keeps (ADR-0014 (i)).
     map: PlayMap,
+    /// This Play's journal, begun on its first Studio frame ([`StudioState::advance_play`]).
+    /// It ends with Play, and Undo Stop starts a fresh one.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) recorder: Option<crate::play_pins::PlayRecorder>,
 }
 
 /// What of the map Play reads each step, taken when Play starts: an agent's edit during Play
@@ -1265,6 +1269,13 @@ pub struct StudioState {
     pub(crate) play_reduced_motion: Option<bool>,
     /// Active Play-In-Editor session (`Some` while playing, `None` while editing).
     pub pie: Option<LivePieRuntime>,
+    /// Where pins and Play journals are kept, in place of the user's debugger data folder
+    /// ([`Self::pin_data_root`]). Tests and hosts set it; `None` is the user's own.
+    #[cfg(not(target_family = "wasm"))]
+    pub pin_store_root: Option<PathBuf>,
+    /// Pins written in this Studio, from either door ([`Self::pins_revision`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) pins_revision: u64,
     /// Monotonic counter generating unique drag/stroke coalescing IDs (`merge_with`).
     next_interaction_group: u64,
     /// Rolling Console entries.
@@ -1473,6 +1484,10 @@ impl StudioState {
             command_palette_query: String::new(),
             play_reduced_motion: None,
             pie: None,
+            #[cfg(not(target_family = "wasm"))]
+            pin_store_root: None,
+            #[cfg(not(target_family = "wasm"))]
+            pins_revision: 0,
             next_interaction_group: 1,
             console: Vec::new(),
             last_error_banner: None,
@@ -5460,6 +5475,8 @@ impl StudioState {
             loopback_frames_exchanged: 0,
             temp_overrides: BTreeMap::new(),
             temp_tweak_count: 0,
+            #[cfg(not(target_family = "wasm"))]
+            recorder: None,
             map: PlayMap {
                 projection,
                 fixed_controller,

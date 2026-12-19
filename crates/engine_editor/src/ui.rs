@@ -404,9 +404,7 @@ fn draw_studio_ui_frame(
                 i.key_pressed(Key::Space)
                     || (i.key_pressed(Key::E) && !(i.modifiers.command && i.modifiers.shift))
             });
-        ui_state
-            .comments
-            .advance(studio, dt_secs, movement, interact);
+        studio.advance_play(dt_secs, movement, interact);
         ctx.request_repaint();
     } else {
         ui_state.comments.stop();

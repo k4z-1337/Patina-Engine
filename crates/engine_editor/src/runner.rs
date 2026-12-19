@@ -1721,8 +1721,12 @@ fn finish_comment_capture(
     if !ui.comments.capture_requested() {
         return;
     }
-    let result = read_game_frame(studio, renderer, device, queue)
-        .and_then(|frame| ui.comments.save(studio, &frame));
+    let result = read_game_frame(studio, renderer, device, queue).and_then(|frame| {
+        ui.comments
+            .save(studio, &frame)
+            .map(|_| ())
+            .map_err(|e| e.banner())
+    });
     if let Err(e) = result {
         studio.last_error_banner = Some(e);
     }
