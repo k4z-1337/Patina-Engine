@@ -88,8 +88,9 @@ fn confined(root: &Path, rel: &str) -> Result<std::path::PathBuf, SceneSdkError>
     })
 }
 
-/// A `.json` beside a PNG larger than this, in bytes, is taken for its sheet without being
-/// read, as every such sibling was before sheets were told apart. A policy limit.
+/// A `.json` beside a PNG larger than this, in bytes, is taken for its sheet without its
+/// contents being checked, as every such sibling was before sheets were told apart; a rename
+/// that changes the PNG's name still reads it to rewrite `meta.image`. A policy limit.
 const MAX_SHEET_PROBE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Whether `json`, beside the PNG named `png_name`, is that PNG's sheet: JSON with a `frames`
@@ -292,7 +293,9 @@ pub fn relocate(
             } else {
                 // The PNG would take another sprite's sheet as its own, and an Undo would then
                 // carry that sheet back with it.
-                if !case_only && is_sheet(&to, dst.file_name())? {
+                // An extension-case rename (`hero.png` to `hero.PNG`) keeps its own sheet.
+                if !case_only && to != src.with_extension("json") && is_sheet(&to, dst.file_name())?
+                {
                     return Err(SceneSdkError::Io(format!(
                         "`{}` is another sprite's sheet; the renamed PNG would take it as its \
                          own. Rename or move that sheet first.",
@@ -310,8 +313,17 @@ pub fn relocate(
     {
         check_destination(&to, case_only)?;
         if from.try_exists().map_err(io_error)? {
-            let replacement = if kind == ProjectItemKind::Sprite {
-                renamed_atlas(fs::read_to_string(&from).map_err(io_error)?, &src, &dst)?
+            // Only a new file name changes `meta.image`; a move keeps it.
+            let replacement = if kind == ProjectItemKind::Sprite
+                && src.file_name() != dst.file_name()
+            {
+                let text = fs::read_to_string(&from).map_err(|e| unreadable_sibling(&from, &e))?;
+                renamed_atlas(text, &src, &dst).map_err(|e| {
+                    SceneSdkError::Io(format!(
+                        "Cannot rename the image inside the sheet `{}`: {e}",
+                        from.display()
+                    ))
+                })?
             } else {
                 None
             };
@@ -417,7 +429,7 @@ mod tests {
             } else {
                 assert_eq!(fs::read(root.join("sprites/hero.json")).unwrap(), sibling);
             }
-            // Renaming back, as Undo does, moves exactly what moved.
+            // Renaming back, as Undo does, moves exactly what moved and restores its bytes.
             relocate(
                 root,
                 "sprites/knight.png",
@@ -425,11 +437,12 @@ mod tests {
                 ProjectItemKind::Sprite,
             )
             .unwrap();
-            assert!(root.join("sprites/hero.json").is_file(), "{what}");
             assert!(!root.join("sprites/knight.json").exists(), "{what}");
-            if !travels {
-                assert_eq!(fs::read(root.join("sprites/hero.json")).unwrap(), sibling);
-            }
+            assert_eq!(
+                fs::read(root.join("sprites/hero.json")).unwrap(),
+                sibling,
+                "{what}"
+            );
             relocate(
                 root,
                 "sprites/hero.png",
@@ -494,16 +507,77 @@ mod tests {
             r#"{"notes":1}"#
         );
 
-        fs::create_dir(root.join("sprites/knight.json.d")).unwrap();
         fs::remove_file(root.join("sprites/knight.json")).unwrap();
-        fs::rename(
-            root.join("sprites/knight.json.d"),
-            root.join("sprites/knight.json"),
-        )
-        .unwrap();
+        fs::create_dir(root.join("sprites/knight.json")).unwrap();
+        for (from, to) in [("knight", "hero"), ("hero", "knight")] {
+            let (from, to) = (format!("sprites/{from}.png"), format!("sprites/{to}.png"));
+            assert!(relocate(root, &from, &to, ProjectItemKind::Sprite).unwrap());
+            assert!(root.join("sprites/knight.json").is_dir());
+        }
         let trashed = move_to_trash(root, "sprites/knight.png", ProjectItemKind::Sprite).unwrap();
         assert_eq!(trashed.len(), 1);
         assert!(root.join("sprites/knight.json").is_dir());
+    }
+
+    /// A rename that changes only the extension's case keeps the sprite's own sheet, and
+    /// renaming back is not refused as if that sheet were another sprite's.
+    #[test]
+    fn an_extension_case_rename_keeps_its_own_sheet_both_ways() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join("sprites")).unwrap();
+        fs::write(root.join("sprites/hero.png"), b"png").unwrap();
+        let sheet = r#"{"meta":{"image":"hero.png"}}"#;
+        fs::write(root.join("sprites/hero.json"), sheet).unwrap();
+        if cfg!(windows) {
+            return;
+        }
+        let ext = |from: &str, to: &str| {
+            relocate(root, from, to, ProjectItemKind::Sprite).unwrap();
+        };
+        ext("sprites/hero.png", "sprites/hero.PNG");
+        ext("sprites/hero.PNG", "sprites/hero.png");
+        assert!(root.join("sprites/hero.png").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("sprites/hero.json")).unwrap(),
+            sheet
+        );
+    }
+
+    /// A sibling too large to check is taken for the sheet, as every sibling was before, and
+    /// travels to Trash without being read; one that cannot be read is refused by name.
+    #[test]
+    fn a_large_sibling_travels_unread_and_an_unreadable_one_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join("sprites")).unwrap();
+        fs::write(root.join("sprites/big.png"), b"png").unwrap();
+        // Sparse: no space is used.
+        fs::File::create(root.join("sprites/big.json"))
+            .unwrap()
+            .set_len(MAX_SHEET_PROBE_BYTES + 1)
+            .unwrap();
+        let trashed = move_to_trash(root, "sprites/big.png", ProjectItemKind::Sprite).unwrap();
+        assert_eq!(trashed.len(), 2);
+        assert!(!root.join("sprites/big.json").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(root.join("sprites/shut.png"), b"png").unwrap();
+            let shut = root.join("sprites/shut.json");
+            fs::write(&shut, r#"{"frames":[]}"#).unwrap();
+            fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+            // A superuser reads it anyway; only the refusal needs the permission to bite.
+            if fs::read(&shut).is_err() {
+                let refused = move_to_trash(root, "sprites/shut.png", ProjectItemKind::Sprite)
+                    .unwrap_err()
+                    .to_string();
+                assert!(refused.contains("shut.json"), "{refused}");
+                assert!(root.join("sprites/shut.png").is_file());
+            }
+            fs::set_permissions(&shut, fs::Permissions::from_mode(0o644)).unwrap();
+        }
     }
 
     #[test]

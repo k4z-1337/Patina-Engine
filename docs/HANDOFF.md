@@ -127,10 +127,13 @@
     - A rename that would give the PNG another sprite's sheet is refused, as before. Undo would otherwise carry that sheet back.
     - Unrelated JSON at the destination no longer refuses the rename.
     - An unreadable sibling is refused with its path.
-  - **Size cap.** A sibling over 64 MiB is taken for the sheet unread, as every sibling was before.
+  - **Size cap.** A sibling over 64 MiB is taken for the sheet without its contents being checked, as every sibling was before. A rename that changes the file name still reads it to rewrite `meta.image`, and names it if that fails. A move keeps the name and reads nothing.
+  - **Extension case.** A rename that changes only the extension's case (`hero.png` to `hero.PNG`) keeps the sprite's own sheet both ways.
   - **Checks.**
     - `only_a_sheet_travels_with_its_png` (engine_scene, `project-files`) covers rename, rename back and Trash for three sheets and six non-sheets.
-    - `a_rename_never_adopts_another_sprites_sheet` covers that refusal, unrelated JSON at the destination and a folder of the sheet's name.
+    - `a_rename_never_adopts_another_sprites_sheet` covers that refusal, unrelated JSON at the destination, and a folder of the sheet's name through two renames and Trash.
+    - `an_extension_case_rename_keeps_its_own_sheet_both_ways` covers the extension-case rename.
+    - `a_large_sibling_travels_unread_and_an_unreadable_one_is_named` covers a sparse file over the cap and a mode-000 sibling. The mode-000 part is skipped when running as a superuser.
     - Studio's `a_sprites_unrelated_json_neighbour_stays_through_rename_trash_and_undo` covers Files rename, Trash and two Undo File Actions.
     - Each failed before. `trash_takes_a_sprite_atlas_with_its_png_and_undo_brings_both_back` now uses a sheet; its old `{"meta":{}}` stub is no longer one.
   - MCP goes through the same `file_ops` functions.
