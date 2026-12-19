@@ -1,4 +1,5 @@
-//! Authored local lights carry zero radial bands through the real 3D pass.
+//! GPU checks for the authored sky and local lights in the real 3D pass.
+//! Local lights carry zero radial bands.
 //! Compare with directional lights at known linear intensities so both sides
 //! undergo the same BRDF, tone mapping, sRGB conversion and quantization.
 #![cfg(all(not(target_family = "wasm"), feature = "mesh3d"))]
@@ -9,8 +10,8 @@ use engine_core::{
     world_space::PixelsPerMeter,
 };
 use engine_mesh::{
-    AuthoredLight3d, AuthoredRenderResources3d, Camera3d, Light3d, LightKind3d, Mesh3d,
-    Projection3d, SkyMode3d, StandardMaterial3d, plane,
+    AuthoredCamera3d, AuthoredLight3d, AuthoredProjection3d, AuthoredRenderResources3d, Camera3d,
+    Light3d, LightKind3d, Mesh3d, Projection3d, SkyMode3d, StandardMaterial3d, plane,
 };
 use engine_render::{
     DirectionalLight, ExternalTarget, PointLight2d, RenderTarget, Renderer, SkyLight, SpotLight,
@@ -125,20 +126,19 @@ impl Lamp {
     }
 }
 
-#[test]
-fn gpu_authored_local_lights_use_linear_falloff_and_legacy_lights_keep_bands() {
+fn square_target() -> (ViewportConfig, Renderer, wgpu::Texture, RenderTarget) {
     let viewport = ViewportConfig {
         internal_size: UVec2::splat(SIDE),
         scene_density: 1,
         clear_color: Color::BLACK,
         ..Default::default()
     };
-    let mut renderer = Renderer::new(common::gpu(), None, &viewport);
+    let renderer = Renderer::new(common::gpu(), None, &viewport);
     let texture = renderer
         .gpu()
         .device
         .create_texture(&wgpu::TextureDescriptor {
-            label: Some("authored 3D radial probes"),
+            label: Some("authored 3D lighting probes"),
             size: wgpu::Extent3d {
                 width: SIDE,
                 height: SIDE,
@@ -156,6 +156,88 @@ fn gpu_authored_local_lights_use_linear_falloff_and_legacy_lights_keep_bands() {
         size: viewport.internal_size,
         format: OUTPUT,
     });
+    (viewport, renderer, texture, target)
+}
+
+fn extract(world: &World, res: &Resources) -> Resources {
+    let mut rw = Resources::new();
+    extract_look(world, res, &mut rw);
+    extract_lighting(world, res, &mut rw);
+    extract_sprites(world, res, &mut rw);
+    extract_view_zoom(world, res, &mut rw);
+    extract_mesh3d(world, res, &mut rw);
+    rw
+}
+
+fn centre_pixel(renderer: &Renderer, texture: &wgpu::Texture) -> [u8; 4] {
+    let rgba = read_texture_rgba8(renderer.gpu(), texture).unwrap();
+    assert_eq!(
+        u64::try_from(rgba.len()).unwrap(),
+        u64::from(SIDE * SIDE) * 4
+    );
+    let centre = usize::try_from(SIDE * SIDE / 2).unwrap();
+    let pixel = rgba.as_chunks::<4>().0[centre];
+    assert_eq!(pixel[3], 255);
+    pixel
+}
+
+#[test]
+fn gpu_authored_wide_orthographic_sky_preserves_zenith_and_nadir() {
+    let (viewport, mut renderer, texture, target) = square_target();
+    let mut res = Resources::new();
+    res.insert(viewport);
+    res.insert(AssetServer::new(""));
+    apply_authored_render_resources_3d(
+        &mut res,
+        &AuthoredRenderResources3d::v1(SkyMode3d::ProceduralAtmosphere),
+    );
+
+    // These exact rotations point camera -Z along +Y and -Y. All orthographic
+    // rays are parallel, so changing the aperture cannot change either colour.
+    let mut poles = |vertical_size| {
+        let camera = AuthoredCamera3d {
+            projection: AuthoredProjection3d::Orthographic,
+            vertical_size,
+            near: 0.1,
+            far: 20_000.,
+            ..Default::default()
+        }
+        .derive_camera()
+        .unwrap();
+        [
+            Quat::from_xyzw(0.5, 0.5, -0.5, 0.5),
+            Quat::from_xyzw(-0.5, 0.5, 0.5, 0.5),
+        ]
+        .map(|rotation| {
+            let pose = Transform {
+                rotation,
+                ..Transform::IDENTITY
+            };
+            let mut world = World::new();
+            world.spawn((RenderOrderKey3d::root(1), pose, camera.clone()));
+            let rw = extract(&world, &res);
+            renderer.render_frame(&rw, &res, &target);
+            let stats = renderer.mesh3d_stats();
+            assert!(stats.active && stats.sky_drawn);
+            centre_pixel(&renderer, &texture)
+        })
+    };
+    let reference = poles(2.);
+    // At 20 km the view-projection determinant is about 5e-13. Substituting
+    // the identity inverse here would turn both directions into the horizon.
+    let wide = poles(20_000.);
+    for [up, down] in [reference, wide] {
+        assert!(
+            up[2] > down[2].saturating_add(16),
+            "zenith {up:?}, nadir {down:?}"
+        );
+    }
+    assert_eq!(wide, reference);
+}
+
+#[test]
+fn gpu_authored_local_lights_use_linear_falloff_and_legacy_lights_keep_bands() {
+    let (viewport, mut renderer, texture, target) = square_target();
     // Odd aperture and an exact unit quaternion permuting the axes put the
     // centre sample at (0,0,0) on the +Y plane. The shader's coincident-light
     // fallback is also +Y. Moving only the lamp keeps N·L and spot cone at 1.
@@ -197,12 +279,7 @@ fn gpu_authored_local_lights_use_linear_falloff_and_legacy_lights_keep_bands() {
             world.spawn((RenderOrderKey3d::root(1), pose, camera.clone()));
             world.spawn((RenderOrderKey3d::root(2), Transform::IDENTITY, mesh.clone()));
             lamp.spawn(&mut world, height, expected);
-            let mut rw = Resources::new();
-            extract_look(&world, &res, &mut rw);
-            extract_lighting(&world, &res, &mut rw);
-            extract_sprites(&world, &res, &mut rw);
-            extract_view_zoom(&world, &res, &mut rw);
-            extract_mesh3d(&world, &res, &mut rw);
+            let rw = extract(&world, &res);
             let scene = rw.get::<ExtractedScene3d>().unwrap();
             lamp.check_extraction(scene, height);
             renderer.render_frame(&rw, &res, &target);
@@ -218,15 +295,7 @@ fn gpu_authored_local_lights_use_linear_falloff_and_legacy_lights_keep_bands() {
                 stats.directional_lights,
                 u32::try_from(scene.lights.directionals.len()).unwrap()
             );
-            let rgba = read_texture_rgba8(renderer.gpu(), &texture).unwrap();
-            assert_eq!(
-                u64::try_from(rgba.len()).unwrap(),
-                u64::from(SIDE * SIDE) * 4
-            );
-            let centre = usize::try_from(SIDE * SIDE / 2).unwrap();
-            let pixel = rgba.as_chunks::<4>().0[centre];
-            assert_eq!(pixel[3], 255);
-            pixel
+            centre_pixel(&renderer, &texture)
         };
 
         let [dark, quarter, half, five_eighths, three_quarters, full] =

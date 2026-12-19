@@ -31,6 +31,26 @@ use crate::scene_target::SceneTarget;
 pub use limits::Mesh3dLimitError;
 pub use native::NativeTargetError;
 
+// Orthographic volume determines the magnitude of the determinant. Even
+// a well-conditioned 20 km view can be below 1e-12. Retain the usual f32
+// path for ordinary lenses and handle small or overflowing products in f64.
+fn inverse_view_projection(matrix: Mat4) -> Option<Mat4> {
+    let det = matrix.determinant();
+    if det.is_finite() && det.abs() > 1e-12 {
+        let inverse = matrix.inverse();
+        if inverse.is_finite() {
+            return Some(inverse);
+        }
+    }
+    let wide = matrix.as_dmat4();
+    let det = wide.determinant();
+    if det == 0.0 || !det.is_finite() {
+        return None;
+    }
+    let inverse = wide.inverse().as_mat4();
+    inverse.is_finite().then_some(inverse)
+}
+
 /// Uniform layouts are fixed Pod records, all below the WebGL2 uniform limit.
 /// The alignment and exact byte sizes are asserted by the shader ABI tests.
 fn uniform_bytes<T: Pod>() -> u64 {
@@ -1237,10 +1257,18 @@ impl Mesh3dState {
         let view = Camera3d::view_matrix(cam_tr);
         let proj = cam.projection_matrix(aspect);
         let view_proj = proj * view;
-        let inv_view_proj = if view_proj.determinant().abs() > 1e-12 {
-            view_proj.inverse()
-        } else {
-            Mat4::IDENTITY
+        let inv_view_proj = match inverse_view_projection(view_proj) {
+            Some(inverse) => inverse,
+            None if extracted.report.authored => {
+                return Err(order::Mesh3dInputError {
+                    key: RenderOrderKey3d::root(extracted.camera.entity_bits),
+                    code: "invalid_view_projection",
+                    expected: "a finite, invertible camera projection at the output aspect",
+                    fix: "Reduce the clip range, vertical size or camera offset and retry.",
+                }
+                .into());
+            }
+            None => Mat4::IDENTITY,
         };
         let (near, far) = cam.projection.near_far();
 
