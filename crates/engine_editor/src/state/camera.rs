@@ -42,6 +42,8 @@ impl MapView {
         Ok(())
     }
 
+    // Only the desktop's view commands (line ~248) apply a request.
+    #[cfg(not(target_family = "wasm"))]
     fn apply(
         &mut self,
         request: ViewRequest<'_>,

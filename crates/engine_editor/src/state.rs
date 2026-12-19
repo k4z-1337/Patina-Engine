@@ -4987,6 +4987,8 @@ impl StudioState {
         }
 
         *feedback = Some(PlayFeedback::Ready);
+        // Only the desktop installs particles and diamond sprites into it.
+        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
         let fixed_controller = projection == GridProjection::Isometric2to1
             || session
