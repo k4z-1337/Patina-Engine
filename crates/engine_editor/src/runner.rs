@@ -1835,17 +1835,41 @@ fn save_wgpu_texture_png(
     path: &Path,
 ) -> Result<(), String> {
     let rgba = read_wgpu_rgba(device, queue, texture, width, height, format)?;
+    write_rgba_png(path, width, height, &rgba)
+}
+
+/// Writes `rgba` to `path` as a PNG. The image is encoded whole first, then put in place of
+/// any earlier file in one step, so a failed capture keeps the previous one and a full disk is
+/// an error, not a torn file reported as written. A device or pipe at `path` (`/dev/stdout`,
+/// a FIFO) is written into, as before, never replaced by a file.
+fn write_rgba_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let mut png_bytes = Vec::new();
+    let mut png_encoder = png::Encoder::new(&mut png_bytes, width, height);
+    png_encoder.set_color(png::ColorType::Rgba);
+    png_encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = png_encoder.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(rgba).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut png_encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
-    png_encoder.set_color(png::ColorType::Rgba);
-    png_encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = png_encoder.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(&rgba).map_err(|e| e.to_string())
+    let cannot = |e: std::io::Error| format!("Cannot write `{}`: {e}", path.display());
+    // Through links: `/dev/stdout` is a link to the stream it names.
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        let mut stream = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(cannot)?;
+        return std::io::Write::write_all(&mut stream, &png_bytes)
+            .and_then(|()| std::io::Write::flush(&mut stream))
+            .map_err(cannot);
+    }
+    engine_scene::document::write_replacement(path, |file| {
+        std::io::Write::write_all(file, &png_bytes)
+    })
+    .map_err(cannot)
 }
 
 pub(crate) fn offscreen_device() -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
@@ -2376,6 +2400,42 @@ mod control_flow_tests {
 mod size_tests {
     use super::*;
     use winit::dpi::PhysicalSize;
+
+    /// A capture that cannot be encoded keeps the previous file at its path. A device written
+    /// to is written into and stays a device; when it is full the capture is an error, not
+    /// reported as written.
+    #[test]
+    fn a_failed_capture_keeps_the_previous_file_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shots/frame.png");
+        let red = [255, 0, 0, 255].repeat(4);
+        write_rgba_png(&path, 2, 2, &red).unwrap();
+        let first = std::fs::read(&path).unwrap();
+        let mut reader = png::Decoder::new(std::io::Cursor::new(&first))
+            .read_info()
+            .unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (2, 2));
+        let mut pixels = vec![0; 16];
+        reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(pixels, red);
+        // One pixel short of a 2x2 image.
+        assert!(write_rgba_png(&path, 2, 2, &red[..12]).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            first,
+            "the previous capture is kept"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            let device = |p: &str| std::fs::metadata(p).unwrap().file_type().is_char_device();
+            let full = write_rgba_png(Path::new("/dev/full"), 2, 2, &red).unwrap_err();
+            assert!(full.contains("/dev/full"), "{full}");
+            write_rgba_png(Path::new("/dev/null"), 2, 2, &red).unwrap();
+            assert!(device("/dev/full") && device("/dev/null"));
+        }
+    }
 
     #[test]
     fn readback_checks_the_padded_buffer_against_the_device_limit() {
