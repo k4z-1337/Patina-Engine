@@ -13,6 +13,7 @@ pub mod audio_emitter;
 #[cfg(feature = "ai")]
 pub mod brain;
 pub mod camera_shakes;
+pub mod clock3d;
 mod collider;
 pub mod command_bus;
 pub mod commands;
@@ -77,8 +78,17 @@ pub mod timeline;
 pub mod tween;
 pub mod upgrade;
 pub mod viewport;
+mod world_digest_3d;
 pub use proxy::SceneProxySource;
+pub use world_digest_3d::{
+    DigestEntity3d, MAX_WORLD_DIGEST_BYTES, WORLD_DIGEST_3D, WorldDigestError3d, world_bytes_3d,
+    world_digest_3d,
+};
 
+pub use clock3d::{
+    LinearMotion3d, PaceReport3d, SCENE_HZ_3D, SceneClock, ScenePacer3d, freeze_scene_3d,
+    step_scene_3d,
+};
 pub use commands::{
     Change, ChangeKind, ConflictPath, DeleteEntityCommand, EditorCommand, EntryRef,
     FLOOD_FILL_AHEAD, FLOOD_FILL_BEHIND, FloodFillCommand, HistoryEntry, HistoryRefusal,
