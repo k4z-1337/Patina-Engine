@@ -3053,7 +3053,12 @@ fn draw_central_workspace(
             // from another document. A fresh pointer movement or click takes over immediately.
             if let Some(world) = hovered
                 && ctx.input(|i| {
-                    i.pointer.delta() != egui::Vec2::ZERO
+                    // The first pointer position after entering a window has
+                    // zero delta. Use the move event so the brush preview and
+                    // cursor still agree, without taking over on idle frames.
+                    i.events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::PointerMoved(_)))
                         || i.pointer.any_down()
                         || i.pointer.any_click()
                 })

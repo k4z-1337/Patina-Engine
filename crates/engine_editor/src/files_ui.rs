@@ -495,26 +495,39 @@ fn file_toolbar(ui: &mut Ui, studio: &StudioState, action: &mut Option<FileInten
                 *action = Some(FileIntent::CreateScript);
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let title = if studio.files.project_root.is_some() {
+                // Keep this count in the fixed-height heading. Inserting a
+                // row on the first edit moves every file and can start a
+                // scrollbar animation on every paint and undo.
+                let unsaved = studio
+                    .files
+                    .entries
+                    .keys()
+                    .filter(|path| studio.is_project_path_dirty(path))
+                    .count();
+                let title = if unsaved > 0 {
+                    format!("Unsaved {unsaved}")
+                } else if studio.files.project_root.is_some() {
                     format!("Files   {}", studio.files.entries.len())
                 } else {
                     "Sample files".to_owned()
                 };
                 let label = ui.add_sized(
                     vec2(ui.available_width(), 27.),
-                    egui::Label::new(
-                        RichText::new(title)
-                            .size(15.)
-                            .strong()
-                            .color(p.text_primary),
-                    )
+                    egui::Label::new(RichText::new(title).size(15.).strong().color(
+                        if unsaved > 0 {
+                            p.copper_text
+                        } else {
+                            p.text_primary
+                        },
+                    ))
                     .halign(Align::Min)
                     .truncate(),
                 );
                 if let Some(root) = &studio.files.project_root {
                     label.on_hover_text(format!(
-                        "{}\n{}",
+                        "{} · {} files\n{}",
                         studio.files.project_name,
+                        studio.files.entries.len(),
                         root.display()
                     ));
                 } else {
@@ -541,12 +554,6 @@ fn file_summary(ui: &mut Ui, studio: &StudioState, rows: &[VisibleTreeRow]) {
     }
     // Project totals must stay true with folders folded. Only the folder
     // rows include their children's diagnostic counts in both states.
-    let unsaved = studio
-        .files
-        .entries
-        .keys()
-        .filter(|path| studio.is_project_path_dirty(path))
-        .count();
     let problems: usize = rows
         .iter()
         .filter(|r| r.folder_expanded.is_some())
@@ -558,11 +565,10 @@ fn file_summary(ui: &mut Ui, studio: &StudioState, rows: &[VisibleTreeRow]) {
         .values()
         .filter(|e| e.is_missing)
         .count();
-    if unsaved != 0 || problems != 0 || missing != 0 {
+    if problems != 0 || missing != 0 {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 16.;
             for (name, count, color) in [
-                ("Unsaved", unsaved, p.copper_text),
                 ("Problems", problems, p.warning),
                 ("Missing", missing, p.error),
             ] {

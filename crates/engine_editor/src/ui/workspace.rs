@@ -10,6 +10,8 @@ use engine_scene::viewport::{
 };
 mod inspect;
 mod navigation;
+#[cfg(test)]
+mod stability_tests;
 mod surfaces;
 #[cfg(test)]
 mod tests;
