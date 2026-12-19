@@ -378,6 +378,36 @@ fn diagnostics_follow_scene_edits_and_undo_without_moving_the_camera() {
     assert_eq!(studio.camera().projection, diamond);
 }
 
+#[test]
+fn a_long_session_keeps_every_view_control_past_the_history_limit() {
+    use engine_scene::viewport::studio::StudioPatch;
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Long session", 32);
+    let start = studio.view_revision();
+    for change in 0..4100_u64 {
+        let grid = !studio.camera().show_grid;
+        studio.set_workspace(StudioPatch {
+            grid: Some(grid),
+            ..Default::default()
+        });
+        assert_eq!(studio.last_error_banner, None, "change {change}");
+        assert_eq!(studio.camera().show_grid, grid, "change {change}");
+    }
+    let zoom = studio.camera().zoom_index;
+    studio.set_workspace(StudioPatch {
+        zoom: Some(engine_scene::viewport::studio::Zoom::Quad),
+        ..Default::default()
+    });
+    assert_eq!(studio.last_error_banner, None);
+    assert_ne!(studio.camera().zoom_index, zoom);
+    assert_eq!(studio.view_revision(), start + 4101);
+    let undone = studio
+        .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+        .unwrap();
+    assert!(undone.can_undo && undone.can_redo);
+    assert_eq!(studio.camera().zoom_index, zoom);
+}
+
 #[cfg(not(target_family = "wasm"))]
 #[test]
 fn play_preview_and_redo_check_the_runtime_world_without_consuming_history() {

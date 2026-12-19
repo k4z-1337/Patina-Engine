@@ -530,7 +530,7 @@ fn a_batch_commits_once_or_changes_nothing_and_a_new_edit_cuts_redo() {
 }
 
 #[test]
-fn a_full_view_history_still_allows_no_ops_undo_and_redo() {
+fn a_full_view_history_drops_its_oldest_entry_instead_of_refusing() {
     let mut view = Viewport::default();
     let c = Vec2::ZERO;
     for revision in 0..4096 {
@@ -539,32 +539,47 @@ fn a_full_view_history_still_allows_no_ops_undo_and_redo() {
     }
     let before = view.status(c).unwrap();
     assert_eq!(before.revision, 4096);
+    assert_eq!(before.projection, Orthogonal);
     assert_eq!(view.audit().len(), engine_scene::commands::LOG_LIMIT);
+    // A no-op still consumes nothing, previewed or committed.
     for preview in [true, false] {
         assert_eq!(
             run(&mut view, &[FLAT], c, 4096, "studio", preview).unwrap(),
             before
         );
-        assert_eq!(
-            run(&mut view, &[ISO], c, 4096, "studio", preview)
-                .unwrap_err()
-                .code,
-            "view_history_full"
-        );
-        assert_eq!(view.status(c).unwrap(), before);
     }
-    let undo = run(&mut view, &[Undo {}], c, 4096, "studio", false).unwrap();
-    assert!(undo.can_undo && undo.can_redo);
-    let preview = run(&mut view, &[Redo {}], c, 4097, "agent", true).unwrap();
-    assert_eq!(view.status(c).unwrap(), undo);
-    let after = run(&mut view, &[Redo {}], c, 4097, "agent", false).unwrap();
+    let preview = run(&mut view, &[ISO], c, 4096, "studio", true).unwrap();
+    assert_eq!(view.status(c).unwrap(), before);
+    let next = run(&mut view, &[ISO], c, 4096, "agent", false).unwrap();
     assert_eq!(
-        after,
+        next,
         ViewStatus {
-            revision: 4098,
+            revision: 4097,
             ..preview
         }
     );
-    assert_eq!(after.projection, before.projection);
-    assert_eq!(view.audit().last().unwrap().entry, 4096);
+    assert!(next.can_undo && !next.can_redo);
+    assert_eq!(view.audit().last().unwrap().entry, 4097);
+    // Only the first edit was dropped: 4,096 undos end on the view it made.
+    let mut revision = 4097;
+    for _ in 0..4096 {
+        run(&mut view, &[Undo {}], c, revision, "studio", false).unwrap();
+        revision += 1;
+    }
+    let oldest = view.status(c).unwrap();
+    assert_eq!(oldest.projection, Isometric2to1);
+    assert!(!oldest.can_undo && oldest.can_redo);
+    assert_eq!(
+        run(&mut view, &[Undo {}], c, revision, "studio", false)
+            .unwrap_err()
+            .code,
+        "view_history_empty"
+    );
+    for _ in 0..4096 {
+        run(&mut view, &[Redo {}], c, revision, "studio", false).unwrap();
+        revision += 1;
+    }
+    let back = view.status(c).unwrap();
+    assert_eq!(back.projection, next.projection);
+    assert!(back.can_undo && !back.can_redo);
 }

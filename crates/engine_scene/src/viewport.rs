@@ -50,6 +50,7 @@ use glam::Vec2;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
+/// Live view changes kept for undo; older ones become permanent.
 const HISTORY_LIMIT: usize = 4096;
 /// Maximum operations in a viewport edit, also published by the registry.
 pub const MAX_OPS: u32 = 16;
@@ -493,15 +494,6 @@ impl Viewport {
             if edit == ViewEdit::default() {
                 return Ok(result);
             }
-            if self.history.undo_len() >= HISTORY_LIMIT {
-                return Err(ViewError {
-                    code: "view_history_full",
-                    path: "ops",
-                    expected: "room for a viewport change".into(),
-                    got: "4096 live edits".into(),
-                    hint: "Undo a viewport change first.",
-                });
-            }
             result.can_undo = true;
             result.can_redo = false;
         }
@@ -533,6 +525,11 @@ impl Viewport {
                 .map(|_| ()),
         }
         .map_err(history_error)?;
+        // Zoom, tools, panels and Play all land here in a long session. Past the limit the
+        // oldest change becomes permanent instead of refusing the next one (#4819).
+        while self.history.undo_len() > HISTORY_LIMIT {
+            self.history.forget_oldest();
+        }
         self.last_tier = tier;
         let mut status = self.status(logical_center)?;
         status.studio_controls = current.map(|_| self.settings.studio);

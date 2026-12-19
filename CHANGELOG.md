@@ -23,6 +23,9 @@ All notable changes to the engine repository are documented in this file.
   decimal string and the Stats export text as `log_text`.
 - On macOS, renaming a project file by letter case only (`hero.png` to
   `hero.PNG`) in Studio or over MCP is no longer refused as an existing file.
+- A map's view history keeps its newest 4,096 changes and makes older ones
+  permanent, instead of refusing further zoom, tool, panel or Play changes with
+  `view_history_full`.
 - An agent's lease on Studio's shared map no longer blocks the person's own
   zoom, tool, theme, panels, Play or Stop. The lease still reserves the map.
 

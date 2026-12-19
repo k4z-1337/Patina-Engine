@@ -1803,6 +1803,26 @@ impl<D> UndoStack<D> {
         })
     }
 
+    /// Makes the oldest live entry permanent: it can no longer be undone, and its effect stays.
+    /// For private view histories only, which keep a bounded number of entries
+    /// (`viewport::HISTORY_LIMIT`). A saved state that held it live keeps it as a base; one
+    /// that came before it can no longer be reached.
+    pub(crate) fn forget_oldest(&mut self) {
+        debug_assert!(self.local, "only a private view history forgets entries");
+        if self.done.is_empty() {
+            return;
+        }
+        let id = self.done.remove(0).id;
+        if let Some(saved) = &mut self.saved {
+            match saved.binary_search(&id) {
+                Ok(at) => {
+                    saved.remove(at);
+                }
+                Err(_) => self.saved = None,
+            }
+        }
+    }
+
     /// Number of commands available to undo.
     pub fn undo_len(&self) -> usize {
         self.done.len()
