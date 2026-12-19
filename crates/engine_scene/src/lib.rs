@@ -59,6 +59,10 @@ pub mod project_path;
 mod project_prefabs;
 mod proxy;
 pub mod registry;
+#[cfg(feature = "mesh3d")]
+mod render3d;
+#[cfg(feature = "mesh3d")]
+pub use render3d::{authored_3d_render_resources, editor_camera_3d};
 pub mod review;
 pub mod rig2d;
 pub mod rotation;

@@ -10,6 +10,7 @@ description = "Engine-agnostic E1 scene document (*.scene.json), prefabs, compon
 workspace = true
 
 [features]
+mesh3d = ["dep:engine_mesh"]
 animator = ["engine_core/animator"]
 dynamic-physics = ["dep:engine_physics_rapier2d"]
 sprite-source = []
@@ -44,6 +45,7 @@ engine_save = { workspace = true, optional = true }
 engine_destruction = { workspace = true, optional = true }
 engine_camera.workspace = true
 engine_core.workspace = true
+engine_mesh = { workspace = true, optional = true }
 engine_upgrade.workspace = true
 png = { workspace = true, optional = true }
 engine_ecs.workspace = true
