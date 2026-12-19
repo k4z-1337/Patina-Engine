@@ -30,6 +30,15 @@ The new network soak has not started. Peter reviewed the plan on the readiness b
 
 **Game examples on main.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps), [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch) and [Firefly Crossing at Dusk](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) cover platforming, top-down combat and an isometric quest. All six games have automated checks from empty project through restart. Matthew's playthroughs remain open. Preview 2 predates the three new examples.
 
+### Renderer comparison on `codex-lean-3d-gate`
+
+The [3D comparison plan](lean-3d-gate.md) starts from `492b50c2`. It covers
+the integrated Route A2 renderer and the standalone GPU crates before further
+3D work. Native-resolution requests still fall back to the scene target.
+The two example programs draw different scenes. Neither their frame times
+nor the earlier 2D results settle this comparison. No 3D measurements, ports
+or removals have been made on this branch. M7 remains parked.
+
 ## Earlier 2D work (from 2026-12-11)
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
