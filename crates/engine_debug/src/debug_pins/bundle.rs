@@ -232,6 +232,12 @@ pub struct CommentJsonV1 {
     pub studio_scene: Option<StudioSceneRef>,
 }
 
+/// The exact `comment.json` bytes the store writes for `comment`: every door that writes the
+/// file (a new bundle, an edit, an undone edit) writes these, so one digest names one state.
+pub fn comment_json_bytes(comment: &CommentJsonV1) -> Result<Vec<u8>, String> {
+    serde_json::to_vec_pretty(comment).map_err(|e| format!("failed serializing comment.json: {e}"))
+}
+
 /// Abstraction over system clipboard copy so tests remain hermetic and CI-safe.
 pub trait ClipboardProvider: Send + Sync + 'static {
     /// Copies `text` to the clipboard.
@@ -649,8 +655,7 @@ fn write_bundle(
             studio_scene,
         };
 
-        let json_bytes = serde_json::to_vec_pretty(&comment)
-            .map_err(|e| format!("failed serializing comment.json: {e}"))?;
+        let json_bytes = comment_json_bytes(&comment)?;
         std::fs::write(tmp_dir.join("comment.json"), &json_bytes)
             .map_err(|e| format!("failed writing comment.json: {e}"))?;
         std::fs::rename(&tmp_dir, &final_dir).map_err(|e| {

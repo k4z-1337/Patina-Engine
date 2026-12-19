@@ -551,6 +551,9 @@ pub struct Session {
     play_cost: Option<Value>,
     ai: crate::ai::Captures,
     debugger: crate::debugger::DebuggerState,
+    /// This session's pin history; while Studio lends the map it holds Studio's own
+    /// ([`crate::embed::LentMap::pins`]), so both doors record into one.
+    pin_history: engine_debug::debug_pins::history::PinHistory,
     play_pair: engine_scene::net::pair::PlayPair,
     materials: crate::material::Materials,
     /// Script drafts `script_read` opened and `script_edit` changes.
@@ -582,8 +585,6 @@ pub struct Session {
     /// The lending program's pin store for one `debug_pins` or `debug_session` request
     /// ([`crate::embed::Lender::pin_data_root`]); `None` otherwise.
     pub(crate) lent_pin_root: Option<PathBuf>,
-    /// A `debug_pins` call wrote a pin since the last ask ([`Self::take_pins_written`]).
-    pins_written: bool,
     pub(crate) opened_target: Option<(String, u64)>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
@@ -824,6 +825,7 @@ impl Session {
             play_cost: None,
             ai: Default::default(),
             debugger: Default::default(),
+            pin_history: Default::default(),
             play_pair: Default::default(),
             materials: Default::default(),
             scripts,
@@ -846,7 +848,6 @@ impl Session {
             lent_activity: None,
             lent_loop_tab: None,
             lent_pin_root: None,
-            pins_written: false,
             host_gpu: None,
             locked_layers: Default::default(),
         }
@@ -880,6 +881,7 @@ impl Session {
         std::mem::swap(self.scripts.drafts_mut(), map.scripts);
         std::mem::swap(&mut self.prefab_drafts, map.prefab_drafts);
         std::mem::swap(&mut self.loop_drafts, map.loop_drafts);
+        std::mem::swap(&mut self.pin_history, map.pins);
         std::mem::swap(&mut self.play_pair, map.play_pair);
         std::mem::swap(&mut self.locked_layers, &mut map.locked_layers);
         *lent = !*lent;
@@ -934,11 +936,6 @@ impl Session {
     /// Whether another program holds this session's map ([`Self::lent`]).
     pub(crate) fn is_lent(&self) -> bool {
         matches!(self.disk, Disk::Lent { .. })
-    }
-
-    /// Whether a `debug_pins` call wrote a pin since the last ask.
-    pub(crate) fn take_pins_written(&mut self) -> bool {
-        std::mem::take(&mut self.pins_written)
     }
 
     /// Whether a save landed since the last ask, in a lent session.
@@ -1388,11 +1385,16 @@ impl Session {
                 data_root: &data_root,
             };
             let (op, writes, dry_run) = (pin.op.clone(), pin.writes(), pin.dry_run());
-            let result = crate::debugger::call_pins(&mut self.debugger, &ctx, pin)?;
+            let result = crate::debugger::call_pins(
+                &mut self.debugger,
+                &ctx,
+                &mut self.pin_history,
+                &self.actor,
+                pin,
+            )?;
             // A preview changes nothing, so it leaves no audit row; a read is audited as one.
             if !dry_run {
                 let (label, tier) = if writes {
-                    self.pins_written = true;
                     ("Wrote a local debugger pin", Tier::Write)
                 } else {
                     ("Read local debugger pins", Tier::Read)

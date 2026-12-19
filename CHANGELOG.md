@@ -63,13 +63,30 @@ All notable changes to the engine repository are documented in this file.
     stays a JSON number. `viewport` `display.studio.play` gains `recording`
     and `pins_revision` (decimal string). `debug_pins` `list`, `read`,
     `export_zip` and `verify_replay` are audited as `read`, not `write`.
-  - API: `engine_mcp::embed::Lender` gains `live_pin`, `pin_data_root` and
-    `pins_changed` (with defaults), and `engine_mcp::embed` adds `LivePinCall` and
+  - API: `engine_mcp::embed::Lender` gains `live_pin` and `pin_data_root`
+    (with defaults), and `engine_mcp::embed` adds `LivePinCall` and
     `studio_play_unavailable`. `StudioState` gains
     `pump_shared_session_with_frames` for hosts that render the game frame
     themselves. `engine_debug::debug_pins::store` gains
     `preview_edit_project_pin`. No saved format changed: `comment.json` and
     the Play journal keep version 1.
+- Every pin made or edited, by the Comments dock or an agent's `debug_pins`,
+  is now one step of a pin history that Studio shares with the agents it
+  hosts. A standalone `patina-mcp` keeps a history of its own. The history
+  lives in memory only. `pins_revision` is the history's revision, and it
+  moves once per change. A hosted agent's edit used to move it twice. This
+  prepares trash, restore and undo of pins, which neither side offers yet.
+  - Wire: a `debug_pins` `edit` refusal is now structured: `invalid_arguments`
+    at `id` or `note`, `pin_not_found` or `pin_trashed` at `id`. It used to be
+    `debug_pin_error`.
+  - API: `engine_debug::debug_pins` gains `history` (`PinHistory`,
+    `PinCommand`, `PinRefusal` and related types). `store` gains
+    `list_trashed_pins`, `find_trashed_pin`, `locate_project_pin`,
+    `comment_digest`, `comment_json_bytes` and the preview, trash and restore
+    functions for a per-session `comments-trash` folder.
+    `edit_project_pin` and `preview_edit_project_pin` also return the replaced
+    note and category (`PinText`). `engine_mcp::embed::LentMap` gains `pins`.
+    The unreleased `Lender::pins_changed` is removed. No saved format changed.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;

@@ -1158,10 +1158,6 @@ impl Lender for SharedMap<'_, '_> {
         Some(self.studio.pin_data_root())
     }
 
-    fn pins_changed(&mut self) {
-        self.studio.note_pins_changed();
-    }
-
     fn lend(&mut self) -> LentMap<'_> {
         let s = &mut *self.studio;
         // A backstop, as on tab activation: the locks lent index the lent map's own layers.
@@ -1190,6 +1186,7 @@ impl Lender for SharedMap<'_, '_> {
                 scripts: &mut s.scripts.drafts,
                 prefab_drafts: &mut s.prefab_drafts,
                 loop_drafts: &mut s.loop_drafts,
+                pins: &mut s.pin_history,
                 scene_path: &tab.scene_path,
                 locked_layers,
             };
@@ -1207,6 +1204,7 @@ impl Lender for SharedMap<'_, '_> {
             scripts: &mut s.scripts.drafts,
             prefab_drafts: &mut s.prefab_drafts,
             loop_drafts: &mut s.loop_drafts,
+            pins: &mut s.pin_history,
             scene_path: &s.scene_path,
             locked_layers: active_locks,
         }

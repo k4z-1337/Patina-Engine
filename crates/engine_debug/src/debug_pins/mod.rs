@@ -13,6 +13,8 @@
 
 pub mod annotate;
 pub mod bundle;
+#[cfg(not(target_family = "wasm"))]
+pub mod history;
 #[cfg(all(feature = "egui_overlay", not(target_family = "wasm")))]
 pub mod overlay;
 #[cfg(not(target_family = "wasm"))]

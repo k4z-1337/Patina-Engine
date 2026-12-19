@@ -18,9 +18,10 @@ use engine_debug::{
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, sha256_hex, write_studio_pin_bundle},
+        history::{PinCall, PinCommand, PinHistory},
         store::{
-            MAX_NOTE_BYTES, StoredPin, edit_project_pin, export_project_pin_zip, find_project_pin,
-            list_project_pins, preview_edit_project_pin, studio_project_prefix,
+            MAX_NOTE_BYTES, StoredPin, export_project_pin_zip, find_project_pin, list_project_pins,
+            studio_project_prefix,
         },
         unproject::unproject_2d_pin,
     },
@@ -1890,9 +1891,13 @@ fn pin_summary(stored: &StoredPin) -> Value {
     })
 }
 
+/// Answers a `debug_pins` call. Every pin it writes is recorded in `pins`, the history this
+/// session shares: Studio's own when Studio lends it the map, else this session's.
 pub(crate) fn call_pins(
     state: &mut DebuggerState,
     ctx: &DebugContext<'_>,
+    pins: &mut PinHistory,
+    actor: &str,
     a: PinArgs,
 ) -> ToolResult {
     let DebugContext {
@@ -2044,6 +2049,8 @@ pub(crate) fn call_pins(
                     "replay_unavailable": replay_unavailable,
                 }));
             }
+            // A full pin counter refuses before anything is rendered or written.
+            pins.next_revision().map_err(Value::from)?;
             let clean = render_debug_preview(doc, state.active.as_ref().map(|s| &s.sim), xy);
             let size = UVec2::new(clean.width, clean.height);
             let mut res = engine_core::Resources::new();
@@ -2106,6 +2113,8 @@ pub(crate) fn call_pins(
                 session_dir: saved.session_dir,
                 comment: saved.comment,
             };
+            pins.record_create(actor, PinCommand::Create, &stored)
+                .map_err(Value::from)?;
             Ok(json!({
                 "id": stored.comment.comment_id,
                 "session_id": stored.comment.session_id,
@@ -2130,21 +2139,17 @@ pub(crate) fn call_pins(
                     "Supply a DBG-* pin ID.",
                 )
             })?;
-            let edit = if dry_run {
-                preview_edit_project_pin
-            } else {
-                edit_project_pin
+            let call = PinCall {
+                data_root,
+                project_root,
+                actor,
+                expected_revision: None,
+                dry_run,
             };
-            let updated = edit(data_root, project_root, id, a.note.as_deref(), a.category)
-                .map_err(|e| {
-                    debug_err(
-                        "debug_pin_error",
-                        e,
-                        "edit",
-                        "Provide a valid ID and non-empty note or category.",
-                    )
-                })?;
-            let mut summary = pin_summary(&updated);
+            let updated = pins
+                .edit(&call, id, a.note.as_deref(), a.category)
+                .map_err(Value::from)?;
+            let mut summary = pin_summary(&updated.pin);
             if dry_run {
                 summary["mutated"] = json!(false);
                 summary["dry_run"] = json!(true);

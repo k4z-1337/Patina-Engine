@@ -8,12 +8,14 @@ use crate::{
 use engine_debug::{
     CommentJsonV1, PinCategory, RgbaImage,
     debug_pins::store::{
-        StoredPin, edit_project_pin, export_project_pin_zip, list_project_pins,
-        studio_project_prefix,
+        StoredPin, export_project_pin_zip, list_project_pins, studio_project_prefix,
     },
 };
 use engine_scene::SceneEntityId;
 use glam::Vec2;
+
+/// The actor the person's pin changes are recorded and logged as.
+const STUDIO_ACTOR: &str = engine_scene::actor::STUDIO;
 
 #[derive(Default)]
 pub(crate) struct StudioComments {
@@ -114,7 +116,7 @@ impl StudioComments {
         let clipboard = engine_debug::SystemClipboard;
         #[cfg(test)]
         let clipboard = engine_debug::MemoryClipboard::new();
-        let receipt = studio.commit_live_pin(plan, frame, &clipboard, "studio")?;
+        let receipt = studio.commit_live_pin(plan, frame, &clipboard, STUDIO_ACTOR)?;
         self.entries.insert(0, receipt.pin.clone());
         // Only this pin is new: another door's pin in between reads the list again.
         if self.seen_revision.checked_add(1) == Some(receipt.pins_revision) {
@@ -325,26 +327,22 @@ impl StudioComments {
         note: &str,
         category: PinCategory,
     ) -> Result<(), String> {
-        let project = studio.pin_project_root();
-        let updated = edit_project_pin(
-            &studio.pin_data_root(),
-            &project,
-            id,
-            Some(note),
-            Some(category),
-        )?;
-        // An edit is a pin written, as an agent's edit counts: views of the store read it again.
+        // An edit is one step of the pin history both doors share, so it moves the pins
+        // revision as an agent's edit does.
         let before = studio.pins_revision();
-        studio.note_pins_changed();
+        let updated = studio
+            .edit_pin(id, Some(note), Some(category), STUDIO_ACTOR, false)
+            .map_err(|e| e.banner())?;
+        // Only this edit is new: another door's change in between reads the list again.
         if self.seen_revision == before {
-            self.seen_revision = studio.pins_revision();
+            self.seen_revision = updated.revision;
         }
         if let Some(slot) = self
             .entries
             .iter_mut()
-            .find(|e| e.comment.comment_id == updated.comment.comment_id)
+            .find(|e| e.comment.comment_id == updated.pin.comment.comment_id)
         {
-            slot.comment = updated.comment;
+            slot.comment = updated.pin.comment;
         }
         self.editing_id = None;
         self.edit_note.clear();
@@ -964,7 +962,7 @@ mod tests {
         let mut reopened = StudioComments::default();
         reopened.load_entries(&studio).unwrap();
         assert_eq!(reopened.entries.len(), 1);
-        let edited_pin = edit_project_pin(
+        let (edited_pin, _) = engine_debug::debug_pins::store::edit_project_pin(
             &root,
             &studio.pin_project_root(),
             &reopened.entries[0].comment.comment_id,

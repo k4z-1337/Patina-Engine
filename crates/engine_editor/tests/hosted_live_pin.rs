@@ -309,6 +309,17 @@ fn an_agent_pins_the_paused_studio_play_tick_the_person_recorded() {
             .any(|p| p["id"] == isolated.as_str()),
         "{listed}"
     );
+    // An agent's edit is one step of Studio's own pin history: the revision moves once, and a
+    // dry run moves nothing.
+    for (dry_run, moved) in [(true, 1), (false, 2)] {
+        let (edited, failed) = player.call(
+            &mut studio,
+            "debug_pins",
+            json!({"op":"edit","id":isolated,"note":"edited by the agent","dry_run":dry_run}),
+        );
+        assert!(!failed, "{edited}");
+        assert_eq!(studio.pins_revision(), revision + moved, "{edited}");
+    }
     let (stopped, failed) = player.call(&mut studio, "debug_session", json!({"op":"stop"}));
     assert!(!failed, "{stopped}");
 

@@ -1273,9 +1273,11 @@ pub struct StudioState {
     /// ([`Self::pin_data_root`]). Tests and hosts set it; `None` is the user's own.
     #[cfg(not(target_family = "wasm"))]
     pub pin_store_root: Option<PathBuf>,
-    /// Pins written in this Studio, from either door ([`Self::pins_revision`]).
+    /// Pin changes made in this Studio, from either door: agents' hosted `debug_pins` calls
+    /// record here too ([`engine_mcp::embed::LentMap::pins`]). Its revision is
+    /// [`Self::pins_revision`]. In memory only.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) pins_revision: u64,
+    pub(crate) pin_history: engine_debug::debug_pins::history::PinHistory,
     /// Monotonic counter generating unique drag/stroke coalescing IDs (`merge_with`).
     next_interaction_group: u64,
     /// Rolling Console entries.
@@ -1487,7 +1489,7 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             pin_store_root: None,
             #[cfg(not(target_family = "wasm"))]
-            pins_revision: 0,
+            pin_history: Default::default(),
             next_interaction_group: 1,
             console: Vec::new(),
             last_error_banner: None,
@@ -7926,6 +7928,9 @@ end
         self.prefab_drafts.clear();
         #[cfg(not(target_family = "wasm"))]
         self.loop_drafts.clear();
+        // Pin steps name the old project's pins; never undo them in a new one.
+        #[cfg(not(target_family = "wasm"))]
+        self.pin_history.forget();
         self.parked_maps.clear();
         self.scripts.drafts.documents.clear();
         self.scripts.active_script = None;

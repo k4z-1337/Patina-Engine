@@ -57,6 +57,9 @@ pub struct LentMap<'a> {
     pub prefab_drafts: &'a mut engine_scene::drafts::PrefabDrafts,
     /// The host's loop tabs. Hosted sound_loop edits stay here until an explicit save.
     pub loop_drafts: &'a mut engine_sprite::project::sound_loop::LoopDrafts,
+    /// The program's pin history: an agent's `debug_pins` writes record into it, as the
+    /// program's own pin changes do, and its revision is the pins revision both doors read.
+    pub pins: &'a mut engine_debug::debug_pins::history::PinHistory,
     /// This map's two-player preview, including its separate, transient undo history.
     pub play_pair: &'a mut engine_scene::net::pair::PlayPair,
     /// The file the program holds `doc` as now. A pump lends nothing when it is not the map
@@ -381,10 +384,6 @@ pub trait Lender: LentFiles {
     fn pin_data_root(&self) -> Option<std::path::PathBuf> {
         None
     }
-
-    /// An agent wrote a pin through `debug_pins` outside [`Self::live_pin`] (an isolated
-    /// debugger pin or an edit): the program's pin views read the store again.
-    fn pins_changed(&mut self) {}
 }
 
 /// One change an agent made to the lent map during a pump.
@@ -677,17 +676,14 @@ impl EmbeddedHost {
                 LenderCall::Pins { live: false } => {
                     // Every other pin call, and an isolated debugger session whose journal its
                     // pins join, reads the lent map and the program's own pin store.
+                    // A write records into the lent pin history, which moves its revision.
                     let root = lender.pin_data_root();
-                    let wrote = with_lent(&mut self.host, &mut lender.lend(), |host| {
+                    with_lent(&mut self.host, &mut lender.lend(), |host| {
                         if let Some(session) = host.session_mut() {
                             session.lent_pin_root = root;
                         }
                         self.hub.handle(event, host);
-                        host.session_mut().is_some_and(Session::take_pins_written)
                     });
-                    if wrote {
-                        lender.pins_changed();
-                    }
                 }
                 LenderCall::Loop { path, reload } => {
                     // Only Studio knows about hidden as well as visible sound tabs.
@@ -1266,6 +1262,7 @@ mod tests {
             ),
             prefab_drafts: &mut Default::default(),
             loop_drafts: &mut Default::default(),
+            pins: &mut Default::default(),
             play_pair: &mut Default::default(),
             scene_path: &path,
             locked_layers: LayerSet::default(),

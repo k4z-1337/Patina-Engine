@@ -21,6 +21,7 @@ use engine_debug::{
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, write_studio_pin_bundle},
+        history::{PinCommand, PinRefusal},
         store::{MAX_NOTE_BYTES, StoredPin, resolve_data_root, studio_project_prefix},
     },
     replay::{JournalWriter, SessionHeader},
@@ -157,6 +158,13 @@ impl PinError {
     }
 }
 
+impl From<PinRefusal> for PinError {
+    fn from(e: PinRefusal) -> Self {
+        let e = e.into_detail();
+        Self::new(e.code, e.path, e.message, e.expected, e.got, e.hint)
+    }
+}
+
 impl LivePinPlan {
     /// The pin as `debug_pins` reports it, planned (`receipt` `None`) or written. Ticks keep the
     /// JSON number every `debug_pins` result gives them; the pin counter is a decimal string.
@@ -204,15 +212,10 @@ impl StudioState {
             .unwrap_or_else(resolve_data_root)
     }
 
-    /// Counts pins written in this Studio, so a view of them knows to read them again.
+    /// The pin history's revision: it moves once for every pin change from either door, so a
+    /// view of the pins knows to read them again.
     pub fn pins_revision(&self) -> u64 {
-        self.pins_revision
-    }
-
-    /// An agent wrote a pin outside [`Self::commit_live_pin`]: views of the store read it again.
-    pub(crate) fn note_pins_changed(&mut self) {
-        // At u64::MAX the pin views keep their list until Refresh pins.
-        self.pins_revision = self.pins_revision.saturating_add(1);
+        self.pin_history.revision()
     }
 
     /// Why a pin made now would keep a screenshot only, or `None` when it would carry Play's
@@ -636,16 +639,8 @@ impl StudioState {
                 "Pause Play and pin again.",
             ));
         }
-        let Some(pins_revision) = self.pins_revision.checked_add(1) else {
-            return Err(PinError::new(
-                "debug_pin_error",
-                "create",
-                "Studio's pin counter is exhausted.",
-                "a pin counter below u64::MAX",
-                u64::MAX.to_string(),
-                "Restart Studio.",
-            ));
-        };
+        // A full pin counter refuses before anything is written.
+        self.pin_history.next_revision()?;
         // A journal the plan found unreplayable stops now, as the next frame would stop it.
         if let Some(mut recorder) = self.pie.as_mut().and_then(|pie| pie.recorder.take()) {
             self.stop_journal_if_preview_changed(&mut recorder);
@@ -679,19 +674,22 @@ impl StudioState {
                 "Check local data permissions.",
             )
         })?;
-        self.pins_revision = pins_revision;
+        let pin = StoredPin {
+            comment_dir: saved.comment_dir,
+            session_dir: saved.session_dir,
+            comment: saved.comment,
+        };
+        let (pins_revision, _) =
+            self.pin_history
+                .record_create(actor, PinCommand::CreateLive, &pin)?;
         self.log(
             LogLevel::Info,
-            format!("{actor} pinned {} at tick {}", saved.comment_id, plan.tick),
+            format!(
+                "{actor} pinned {} at tick {}",
+                pin.comment.comment_id, plan.tick
+            ),
         );
-        Ok(LivePinReceipt {
-            pin: StoredPin {
-                comment_dir: saved.comment_dir,
-                session_dir: saved.session_dir,
-                comment: saved.comment,
-            },
-            pins_revision,
-        })
+        Ok(LivePinReceipt { pin, pins_revision })
     }
 }
 
