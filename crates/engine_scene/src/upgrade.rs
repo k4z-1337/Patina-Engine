@@ -5,12 +5,13 @@
 //! implementing [`engine_upgrade::Format`] in that crate and being registered beside these;
 //! nothing in this module or in `engine_upgrade` changes for it.
 
+use crate::document::space::Owner;
 use crate::document::{PREFAB_SCHEMA_VERSION, PrefabDocument, SCENE_SCHEMA_VERSION, SceneDocument};
 use crate::metadata::{GAME_PROJECTION, read_game_projection};
 use crate::{ComponentRegistry, PrefabRegistry, SceneSdkError};
 use engine_upgrade::{
-    Format, FormatInfo, Registry, RegistryError, Step, StepContext, StepNotes, pretty_json,
-    version_field,
+    Comparison, Format, FormatInfo, Issue, Registry, RegistryError, Step, StepContext, StepNotes,
+    pretty_json, version_field,
 };
 use serde_json::{Value, json};
 
@@ -188,6 +189,40 @@ fn manifest_v0_to_v1(doc: &mut Value, ctx: &StepContext<'_>) -> Result<StepNotes
     Ok(notes)
 }
 
+/// Check conflicts on the original source, before an older step could change another
+/// component. Preserve the specific refusal in the report. Invalid and future versions
+/// are still classified by the orchestrator, just like the other project formats.
+fn decode_document(owner: Owner, bytes: &[u8]) -> Result<Value, Issue> {
+    let invalid = |message| {
+        Issue::new(
+            "upgrade.not_json",
+            format!("The file is not valid JSON: {message}."),
+            "Fix the file (or restore it from a backup), then inspect again.",
+        )
+    };
+    let text = std::str::from_utf8(bytes).map_err(|e| invalid(e.to_string()))?;
+    let mut doc = owner.raw(text).map_err(|e| invalid(e.to_string()))?;
+    if let Ok(version) = owner.version(&doc)
+        && version <= owner.current()
+        && let Err(error) = owner.check_source(version, &mut doc, text)
+    {
+        return Err(match error {
+            SceneSdkError::Space(detail) => Issue {
+                code: detail.code,
+                message: detail.to_string(),
+                hint: detail.hint.into(),
+                path: Some(detail.path),
+                comparison: Some(Box::new(Comparison {
+                    expected: detail.expected.into(),
+                    got: detail.got.to_string(),
+                })),
+            },
+            other => invalid(other.to_string()),
+        });
+    }
+    Ok(doc)
+}
+
 /// `*.scene.json` maps, judged against the components `components` builds.
 pub struct SceneFormat {
     components: fn() -> ComponentRegistry,
@@ -205,15 +240,18 @@ impl Format for SceneFormat {
     fn owns(&self, path: &str) -> bool {
         path.to_ascii_lowercase().ends_with(".scene.json")
     }
+    fn decode(&self, _: &str, bytes: &[u8]) -> Result<Value, Issue> {
+        decode_document(Owner::Scene, bytes)
+    }
     /// A map without `schema_version` reads as version 1, as the map reader has always read it.
     fn version_of(&self, doc: &Value) -> Result<u32, String> {
-        if !doc.is_object() {
-            return Err("The map is not a JSON object.".into());
-        }
-        let version = version_field(doc, "schema_version", 1)?;
+        let version = Owner::Scene.version(doc)?;
         // The orchestrator does not call finish on current files. Check the projection
         // here too so a malformed value blocks the plan before any file is rewritten.
         if version == SCENE_SCHEMA_VERSION {
+            Owner::Scene
+                .check_raw(version, doc)
+                .map_err(|e| e.to_string())?;
             check_projection(doc, version)?;
         }
         Ok(version)
@@ -239,6 +277,11 @@ impl Format for SceneFormat {
                 from: 2,
                 summary: "Keep the orthogonal game projection and every map coordinate.",
                 apply: scene_v2_to_v3,
+            },
+            Step {
+                from: 3,
+                summary: "Keep the scene in 2D, including its projection and prefab links.",
+                apply: scene_v3_to_v4,
             },
         ]
     }
@@ -361,6 +404,19 @@ fn scene_v2_to_v3(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, Str
     ))
 }
 
+fn scene_v3_to_v4(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
+    Owner::Scene.check_raw(3, doc).map_err(|e| e.to_string())?;
+    check_projection(doc, 3)?;
+    Ok(StepNotes::change(
+        "Kept 2D space without adding any fields.",
+    ))
+}
+
+fn prefab_v2_to_v3(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
+    Owner::Prefab.check_raw(2, doc).map_err(|e| e.to_string())?;
+    Ok(StepNotes::change("Kept 2D space and all prefab defaults."))
+}
+
 fn prefab_v1_to_v2(doc: &mut Value, _: &StepContext<'_>) -> Result<StepNotes, String> {
     let filter = doc
         .get_mut("components")
@@ -391,14 +447,17 @@ impl Format for PrefabFormat {
                 && path.to_ascii_lowercase().ends_with(".prefab.json")
         })
     }
+    fn decode(&self, _: &str, bytes: &[u8]) -> Result<Value, Issue> {
+        decode_document(Owner::Prefab, bytes)
+    }
     fn version_of(&self, doc: &Value) -> Result<u32, String> {
-        if !doc.is_object() {
-            return Err("The prefab is not a JSON object.".into());
+        let version = Owner::Prefab.version(doc)?;
+        if version == PREFAB_SCHEMA_VERSION {
+            Owner::Prefab
+                .check_raw(version, doc)
+                .map_err(|e| e.to_string())?;
         }
-        if doc.get("schema_version").is_none() {
-            return Err("The prefab has no `schema_version`.".into());
-        }
-        version_field(doc, "schema_version", 0)
+        Ok(version)
     }
     fn set_version(&self, doc: &mut Value, version: u32) {
         if let Some(obj) = doc.as_object_mut() {
@@ -416,6 +475,11 @@ impl Format for PrefabFormat {
                 from: 1,
                 summary: "Keep a prefab's tile surface filter bound to its own entity.",
                 apply: prefab_v1_to_v2,
+            },
+            Step {
+                from: 2,
+                summary: "Keep the prefab in 2D, including sparse component defaults.",
+                apply: prefab_v2_to_v3,
             },
         ]
     }

@@ -21,12 +21,12 @@ mod numbers;
 mod save;
 pub(crate) mod space;
 
-pub use space::Space;
+pub use space::{Space, SpaceRefusal, read_prefab_space, read_scene_space};
 
-/// Current `*.scene.json` schema version. Version 3 adds the optional game projection.
-pub const SCENE_SCHEMA_VERSION: u32 = 3;
-/// Current `*.prefab.json` schema version. Prefabs do not own a game's projection.
-pub const PREFAB_SCHEMA_VERSION: u32 = 2;
+/// Current scene schema. Version 4 reserves the authored space and 3D components.
+pub const SCENE_SCHEMA_VERSION: u32 = 4;
+/// Current prefab schema. Version 3 reserves the authored space and 3D components.
+pub const PREFAB_SCHEMA_VERSION: u32 = 3;
 
 /// Fixed tile width/height of one sparse `TileLayerDoc` chunk (`16×16` tiles).
 pub const TILE_CHUNK_SIDE: i32 = 16;
@@ -35,6 +35,22 @@ pub const TILE_CHUNK_SIDE: i32 = 16;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SceneEntityId(pub u64);
+
+// A flattened map can supply an omitted field, or duplicate a present one.
+// Destructure every field so adding a document field also updates this check.
+// The flattened records below use their Rust field names as their wire keys.
+macro_rules! check_extra {
+    ($record:expr, $owner:expr, $kind:ident { $($key:ident),+ $(,)? }) => {{
+        let $kind { extra, $($key: _,)+ } = $record;
+        if let Some(key) = extra.keys().find(|k| matches!(k.as_str(), $(stringify!($key))|+)) {
+            return Err(SceneSdkError::ValidationFailed {
+                component: $owner.to_string(),
+                field: key.clone(),
+                reason: "An extension shadows a document field. Rename the extension or use the typed field.".into(),
+            });
+        }
+    }};
+}
 
 /// Reusable entity template (`*.prefab.json`) storing default component maps (`S3`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,9 +67,8 @@ pub struct PrefabDocument {
     pub thumbnail: Option<String>,
     /// Default component map (`stable_component_id -> JSON object`).
     pub components: BTreeMap<String, Value>,
-    /// Keys this Patina does not know, kept as they were loaded so that saving never drops
-    /// them. Known fields are always written from the typed fields, so a kept key can never
-    /// stand in for an edited one.
+    /// The optional root `space` marker (see [`Self::space`]) and other extension keys.
+    /// Keep absent keys absent so opening a 2D prefab never adds defaults to its source.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -79,22 +94,30 @@ impl PrefabDocument {
     /// A complete current snapshot. Known fields come first in their declared order, then the
     /// kept keys (`extra`). Use [`Self::to_json_for_save`] to replace an older prefab.
     pub fn to_json_pretty(&self) -> Result<String, SceneSdkError> {
+        self.space()?;
+        check_extra!(
+            self,
+            "prefab",
+            PrefabDocument {
+                schema_version,
+                prefab_id,
+                display_name,
+                category,
+                thumbnail,
+                components,
+            }
+        );
         Ok(serde_json::to_string_pretty(self)?)
     }
 
     /// Parses a prefab document and rejects schema versions this engine cannot instantiate.
     pub fn from_json(text: &str) -> Result<Self, SceneSdkError> {
-        let mut prefab: Self = serde_json::from_str(text)?;
-        if prefab.schema_version > PREFAB_SCHEMA_VERSION {
-            return Err(SceneSdkError::UnsupportedSchemaVersion {
-                found: prefab.schema_version,
-                max_supported: PREFAB_SCHEMA_VERSION,
-            });
-        }
-        if prefab.schema_version < 2 {
+        let (version, raw) = space::Owner::Prefab.parse(text)?;
+        let mut prefab: Self = serde_json::from_value(raw)?;
+        if version < 2 {
             add_tile_target(prefab.components.get_mut(TILE_FILTER), "The prefab")?;
-            prefab.schema_version = 2;
         }
+        prefab.schema_version = PREFAB_SCHEMA_VERSION;
         Ok(prefab)
     }
 
@@ -629,7 +652,53 @@ impl SceneDocument {
 
     /// Serializes this `SceneDocument` to deterministic pretty-printed JSON (`*.scene.json`).
     pub fn to_json_pretty(&self) -> Result<String, SceneSdkError> {
+        self.space()?;
         self.game_projection()?;
+        check_extra!(
+            self,
+            "scene",
+            SceneDocument {
+                schema_version,
+                name,
+                tile_size,
+                next_entity_id,
+                origin_px,
+                size_px,
+                properties,
+                tile_layers,
+                entities,
+            }
+        );
+        for (id, record) in &self.entities {
+            check_extra!(
+                record,
+                format_args!("entities/{}", id.0),
+                EntityRecord {
+                    id,
+                    prefab,
+                    components,
+                }
+            );
+        }
+        for (index, layer) in (0u64..).zip(&self.tile_layers) {
+            check_extra!(
+                layer,
+                format_args!("tile_layers/{index}"),
+                TileLayerDoc {
+                    name,
+                    elevation,
+                    kind,
+                    int_grid_size,
+                    origin_tile,
+                    size_cells,
+                    px_offset,
+                    tileset_rel_path,
+                    int_grid_legend,
+                    visible,
+                    chunks,
+                }
+            );
+        }
         Ok(serde_json::to_string_pretty(self)?)
     }
 
@@ -641,22 +710,8 @@ impl SceneDocument {
     /// Keep the source version for a disk baseline. A project upgrade in another host
     /// changes a file even if both copies resolve to identical components.
     fn read_versioned(json_str: &str) -> Result<(u32, Self), SceneSdkError> {
-        let mut raw: Value = serde_json::from_str(json_str)?;
-        // A version beyond `u32` is from no Patina this build knows: unsupported, never wrapped
-        // into a small one.
-        let version = raw
-            .get("schema_version")
-            .and_then(Value::as_u64)
-            .map_or(1, |v| u32::try_from(v).unwrap_or(u32::MAX));
-        if version > SCENE_SCHEMA_VERSION {
-            return Err(SceneSdkError::UnsupportedSchemaVersion {
-                found: version,
-                max_supported: SCENE_SCHEMA_VERSION,
-            });
-        }
-        numbers::restore_floats(&mut raw, json_str)?;
-        // The upgrade registry treats an absent version as 1. Keep invalid fields for the
-        // typed reader to reject rather than substituting a version for them.
+        let (version, mut raw) = space::Owner::Scene.parse(json_str)?;
+        // Only unversioned maps use the historical v1 layout.
         if let Some(obj) = raw.as_object_mut() {
             obj.entry("schema_version").or_insert(Value::from(1u32));
         }
@@ -697,7 +752,7 @@ impl SceneDocument {
     #[cfg(not(target_family = "wasm"))]
     pub fn write_autosave(&self, target_scene_path: &Path) -> Result<PathBuf, SceneSdkError> {
         let autosave = autosave_path_for(target_scene_path);
-        write_document_text(&autosave, &self.to_json_pretty()?)?;
+        write_document_text(&autosave, &self.current_for_save()?.to_json_pretty()?)?;
         Ok(autosave)
     }
 

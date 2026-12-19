@@ -1,11 +1,12 @@
 //! Projection is a map property. The player's coordinates, prefabs and the transient editor
-//! viewport keep their existing meanings when the map changes from schema 2 to 3.
+//! viewport keep their existing meanings through the projection and space upgrades.
 
 use engine_core::digest::sha256_hex;
 use engine_scene::{
     ComponentRegistry, FieldKind, PREFAB_SCHEMA_VERSION, PrefabDocument, PrefabRegistry,
     SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError, UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
+    document::Space,
     metadata::{FIELDS, GAME_PROJECTION},
     upgrade::project_registry,
     viewport::GridProjection::{Isometric2to1, Orthogonal},
@@ -52,8 +53,9 @@ fn reflected_projection_is_an_atomic_undoable_scene_edit_with_stable_bytes() {
         FieldKind::Enum(&["orthogonal", "isometric_2_to_1"])
     );
     assert_eq!((spec.default_value)(), json!(Orthogonal));
-    assert_eq!((SCENE_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION), (3, 2));
+    assert_eq!((SCENE_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION), (4, 3));
 
+    let v4 = V3.replacen("\"schema_version\": 3", "\"schema_version\": 4", 1);
     let mut original = value(V3);
     original.as_object_mut().unwrap().remove("properties");
     let original = SceneDocument::from_json(&original.to_string()).unwrap();
@@ -105,12 +107,17 @@ fn reflected_projection_is_an_atomic_undoable_scene_edit_with_stable_bytes() {
         .run(&mut doc, &mut history, &registry, &prefabs, false)
         .unwrap();
     assert_eq!(doc.game_projection().unwrap(), Isometric2to1);
-    assert_eq!(doc.to_json_pretty().unwrap(), V3);
+    assert_eq!(doc.to_json_for_save(V3).unwrap(), V3);
+    assert_eq!(doc.to_json_pretty().unwrap(), v4);
     assert_eq!(SceneDocument::from_json(V3).unwrap(), doc);
+    assert_eq!(SceneDocument::from_json(&v4).unwrap(), doc);
+    assert_eq!(doc.space().unwrap(), Space::TwoD);
+    assert_eq!(plan(V3).writes()[MAP].text, v4);
     history.undo(&mut doc, &registry, &prefabs).unwrap();
     assert_eq!(doc, original);
     history.redo(&mut doc, &registry, &prefabs).unwrap();
-    assert_eq!(doc.to_json_pretty().unwrap(), V3);
+    assert_eq!(doc.to_json_for_save(V3).unwrap(), V3);
+    assert_eq!(doc.to_json_pretty().unwrap(), v4);
 
     SceneTransaction {
         label: "Restore the default",
@@ -132,7 +139,7 @@ fn every_older_schema_upgrades_by_adjacent_steps_and_remains_orthogonal() {
         sha256_hex(MAP_V2.as_bytes()),
         "7818a57edaff8a3aa70e5e172a1e623f6578b24e90a9df264ee1b47540e4b7fc"
     );
-    for version in [None, Some(0_u32), Some(1), Some(2)] {
+    for version in [None, Some(0_u32), Some(1), Some(2), Some(3)] {
         let mut map = value(MAP_V2);
         if let Some(v) = version {
             map["schema_version"] = json!(v);
@@ -150,16 +157,28 @@ fn every_older_schema_upgrades_by_adjacent_steps_and_remains_orthogonal() {
         }
         let mut loaded = SceneDocument::from_json(&source).unwrap();
         assert_eq!(loaded.game_projection().unwrap(), Orthogonal);
+        assert_eq!(loaded.space().unwrap(), Space::TwoD);
         assert!(loaded.properties.is_empty());
         let dry = plan(&source);
         assert_eq!(dry.status, PlanStatus::Ready, "{}", dry.to_text());
         let file = dry.files.iter().find(|f| f.path == MAP).unwrap();
         assert_eq!(file.status, FileStatus::Upgrade);
-        assert_eq!((file.found, file.current), (Some(found), 3));
+        assert_eq!(
+            (file.found, file.current),
+            (Some(found), SCENE_SCHEMA_VERSION)
+        );
         let steps: Vec<_> = file.steps.iter().map(|step| (step.from, step.to)).collect();
-        assert_eq!(steps, (found..3).map(|n| (n, n + 1)).collect::<Vec<_>>());
-        assert!(dry.to_text().contains("orthogonal"));
-        map["schema_version"] = json!(3);
+        assert_eq!(
+            steps,
+            (found..SCENE_SCHEMA_VERSION)
+                .map(|n| (n, n + 1))
+                .collect::<Vec<_>>()
+        );
+        if found < 3 {
+            assert!(dry.to_text().contains("orthogonal"));
+        }
+        assert!(dry.to_text().contains("2D"));
+        map["schema_version"] = json!(SCENE_SCHEMA_VERSION);
         let upgraded = &dry.writes()[MAP].text;
         assert_eq!(value(upgraded), map);
         assert_eq!(upgraded, &loaded.to_json_pretty().unwrap());
@@ -169,11 +188,17 @@ fn every_older_schema_upgrades_by_adjacent_steps_and_remains_orthogonal() {
         assert_eq!(value(&loaded.to_json_for_save(&source).unwrap()), map);
         for projection in [Orthogonal, Isometric2to1] {
             loaded.properties.insert(FIELD.into(), json!(projection));
-            assert!(matches!(
-                loaded.to_json_for_save(&source),
-                Err(SceneSdkError::UpgradeRequired {path, found: disk, required:3})
-                if disk == found && path == "/properties/game_projection"
-            ));
+            if found < 3 {
+                assert!(matches!(
+                    loaded.to_json_for_save(&source),
+                    Err(SceneSdkError::UpgradeRequired {path, found: disk, required:3})
+                    if disk == found && path == "/properties/game_projection"
+                ));
+            } else {
+                let saved = loaded.to_json_for_save(&source).unwrap();
+                assert_eq!(value(&saved)["schema_version"], found);
+                assert_eq!(SceneDocument::from_json(&saved).unwrap(), loaded);
+            }
             assert_eq!(loaded.game_projection().unwrap(), projection);
             let written = loaded.to_json_for_save(upgraded).unwrap();
             assert_eq!(SceneDocument::from_json(&written).unwrap(), loaded);
@@ -197,7 +222,7 @@ fn old_saves_and_the_v2_step_preserve_painted_and_sparse_filters_and_extensions(
     assert_eq!(doc.game_projection().unwrap(), Orthogonal);
     assert_eq!(value(&doc.to_json_for_save(&source).unwrap()), original);
     let dry = plan(&source);
-    original["schema_version"] = json!(3);
+    original["schema_version"] = json!(SCENE_SCHEMA_VERSION);
     assert_eq!(value(&dry.writes()[MAP].text), original);
     doc.properties.insert(FIELD.into(), json!(Isometric2to1));
     assert!(matches!(
@@ -209,14 +234,14 @@ fn old_saves_and_the_v2_step_preserve_painted_and_sparse_filters_and_extensions(
 #[test]
 fn invalid_and_conflicting_values_are_refused_at_each_boundary() {
     let current = SceneDocument::from_json(V3).unwrap();
-    for version in [0, 1, 2, 3] {
+    for version in 0..=SCENE_SCHEMA_VERSION {
         for projection in [
             json!("diamond"),
             json!(null),
             json!({"orthogonal":null}),
             json!(Isometric2to1),
         ] {
-            if version == 3 && projection == "isometric_2_to_1" {
+            if version >= 3 && projection == "isometric_2_to_1" {
                 continue;
             }
             let mut map = value(V3);
@@ -247,29 +272,31 @@ fn invalid_and_conflicting_values_are_refused_at_each_boundary() {
         }
     }
     let mut map = value(V3);
-    map["schema_version"] = json!(4);
+    const FUTURE_SCENE: u32 = SCENE_SCHEMA_VERSION + 1;
+    const FUTURE_PREFAB: u32 = PREFAB_SCHEMA_VERSION + 1;
+    map["schema_version"] = json!(FUTURE_SCENE);
     let future: SceneDocument = serde_json::from_value(map.clone()).unwrap();
     assert!(matches!(
         future.game_projection(),
         Err(SceneSdkError::UnsupportedSchemaVersion {
-            found: 4,
-            max_supported: 3
+            found: FUTURE_SCENE,
+            max_supported: SCENE_SCHEMA_VERSION
         })
     ));
     assert!(matches!(
         current.to_json_for_save(&map.to_string()),
         Err(SceneSdkError::UnsupportedSchemaVersion {
-            found: 4,
-            max_supported: 3
+            found: FUTURE_SCENE,
+            max_supported: SCENE_SCHEMA_VERSION
         })
     ));
     let prefab = PrefabDocument::new("bridge", "Bridge", "Props");
-    assert_eq!(prefab.schema_version, 2);
+    assert_eq!(prefab.schema_version, PREFAB_SCHEMA_VERSION);
     assert!(matches!(
-        prefab.to_json_for_save(r#"{"schema_version":3}"#),
+        prefab.to_json_for_save(&json!({"schema_version":FUTURE_PREFAB}).to_string()),
         Err(SceneSdkError::UnsupportedSchemaVersion {
-            found: 3,
-            max_supported: 2
+            found: FUTURE_PREFAB,
+            max_supported: PREFAB_SCHEMA_VERSION
         })
     ));
 }

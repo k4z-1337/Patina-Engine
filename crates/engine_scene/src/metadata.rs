@@ -118,6 +118,19 @@ impl SceneDocument {
         field: &str,
         value: Option<&Value>,
     ) -> Result<(), SceneSdkError> {
+        // Even no-op set/remove requests are invalid. A missing marker is a
+        // deliberate representation for existing 2D documents.
+        if field == "space" {
+            return Err(SceneSdkError::Space(Box::new(
+                crate::document::SpaceRefusal {
+                    code: "scene_space_immutable",
+                    path: "/properties/space".into(),
+                    expected: "no space edit on an existing scene",
+                    got: value.cloned().unwrap_or(Value::Null),
+                    hint: "Choose the coordinate space when creating a new scene.",
+                },
+            )));
+        }
         #[cfg(feature = "nav")]
         if field == crate::navigation::PROPERTY.name
             && let Some(value) = value
