@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Measuring harness for the engine_render 2D renderer on generated scenes and the real Meadowbrook template. A tool only; never linked into a game or the Wasm build."
+description = "Isolated rendering benchmark clients for Patina. Never linked into a game."
 
 [lints]
 workspace = true
@@ -22,6 +22,14 @@ timestamps = ["current", "engine_render/profiling"]
 meadowbrook = ["current", "dep:engine", "dep:engine_scene"]
 # Wasm sizes measured as `cargo xtask size-report` does (wasm-bindgen, then Brotli).
 size = ["dep:wasm-bindgen-cli-support", "dep:brotli"]
+# The 3D comparison clients use the same neutral inputs and run separately.
+gate-input = ["dep:engine_core", "dep:engine_mesh", "dep:glam", "dep:log", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys", "dep:web-time", "dep:console_error_panic_hook"]
+gate-lean = ["gate-input", "dep:engine_gpu", "dep:engine_gpu_3d"]
+
+[[bin]]
+name = "render-bench-3d-b"
+path = "src/three_d/b.rs"
+required-features = ["gate-lean"]
 
 [[bin]]
 name = "render-bench-current"
@@ -61,6 +69,10 @@ crc32fast = "1.5"
 flate2 = "1.1"
 engine_render = { workspace = true, optional = true }
 engine_core = { workspace = true, optional = true }
+engine_mesh = { workspace = true, optional = true }
+engine_gpu_3d = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+web-time = { workspace = true, optional = true }
 engine_assets = { workspace = true, optional = true }
 glam = { workspace = true, optional = true }
 engine = { path = "../../crates/engine", optional = true, default-features = false, features = ["scene", "script", "sprites", "tilemap"] }
@@ -73,3 +85,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 wasm-bindgen-futures.workspace = true
+engine_gpu = { workspace = true, optional = true }
+wasm-bindgen = { workspace = true, optional = true }
+web-sys = { workspace = true, optional = true }
+js-sys = { workspace = true, optional = true }
+console_error_panic_hook = { workspace = true, optional = true }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+# Native comparison exception only, for queue completion and timer brackets.
+engine_gpu = { workspace = true, optional = true, features = ["raw-wgpu"] }

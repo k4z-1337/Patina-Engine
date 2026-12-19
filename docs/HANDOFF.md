@@ -30,6 +30,26 @@ The new network soak has not started. Peter reviewed the plan on the readiness b
 
 **Game examples on main.** [Beacon Steps](authoring-checks.md#jump-between-piers-in-beacon-steps), [River Watch](authoring-checks.md#counter-the-sentry-in-river-watch) and [Firefly Crossing at Dusk](authoring-checks.md#choose-a-lamp-in-firefly-crossing-at-dusk) cover platforming, top-down combat and an isometric quest. All six games have automated checks from empty project through restart. Matthew's playthroughs remain open. Preview 2 predates the three new examples.
 
+### Renderer comparison on `codex-lean-3d-gate`
+
+[Software measurements and recommendation](lean-3d-results.md) cover
+standalone client B on `37fe5d84` from the [plan](lean-3d-gate.md).
+The 96 scheduled entries yielded 93 offscreen images. All four APIs
+lost box 65 and missed the expected red tie light. WebGL2 simulated
+recovery could not reacquire an adapter. Two sustained WebGPU grid
+attempts lost the device. The remaining trace had a transparent canvas.
+Do not infer hardware speed from Mesa or SwiftShader. No product code,
+shaders, ports, cuts or M7 changes. The optional native raw device and
+queue exception covers benchmark waits and timestamps only.
+
+Use the [client contract](../tools/render_bench/three_d/README.md).
+The local Linux and Windows bundles include B only. Windows execution
+and integrated GPU and RTX 5080 measurements await device access.
+The integrated owner supplies and reviews A after the current landings.
+Rebuild A and B together on a common reviewed tree, alternate them
+and compare images before any speed decision. Keep the integrated
+renderer and preserve the standalone SDK and tests pending review.
+
 ## Earlier 2D work (from 2026-12-11)
 
 Matthew's order (hub #2339): finish the multi-browser and real-internet playtest verification that Homebase can actually run. Record physical-device and public-endpoint blockers plainly. 3D and the lean Rust graphics layer are approved for later. Do not start detailed 3D work until Peter's 3D research plan lands. If that point is reached first, post to the hub and continue verification or cleanup only.
