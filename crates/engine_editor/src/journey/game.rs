@@ -233,7 +233,9 @@ impl StudioState {
         // Starter actors store a logical top-left. The nearest spawn cell is the
         // one containing the actor's centre, independent of camera and projection.
         let grid = self.grid_for("Ground");
-        Ok(grid.cell(pos + Vec2::splat(grid.size() * 0.5)).to_array())
+        grid.cell(pos + Vec2::splat(grid.size() * 0.5))
+            .map(|cell| cell.to_array())
+            .ok_or_else(|| unavailable("player position is beyond the map's cells"))
     }
 
     pub(super) fn journey_field(&self, check: &ScriptCheck) -> Result<Value, Value> {

@@ -112,9 +112,9 @@ fn distant_pointer_round_trip_paints_and_hits_an_upright_actor_above_the_cell() 
     let logical = pos + Vec2::splat(16.);
     let px = studio.camera().world_to_screen(logical, size, 32.);
     let at = studio.camera().screen_to_world(px, size, 32.);
-    assert_eq!(studio.world_to_tile(at), cell);
+    assert_eq!(studio.world_to_tile(at), Some(cell));
     studio
-        .paint_tile_at(studio.world_to_tile(at), None)
+        .paint_tile_at(studio.world_to_tile(at).unwrap(), None)
         .unwrap();
     assert_eq!(
         studio.doc.layer("Ground").unwrap().get_tile(cell),
@@ -122,7 +122,7 @@ fn distant_pointer_round_trip_paints_and_hits_an_upright_actor_above_the_cell() 
     );
     let high = px - Vec2::Y * (24. * studio.camera().effective_px_scale());
     let hit = studio.camera().screen_to_world(high, size, 32.);
-    assert_ne!(studio.world_to_tile(hit), cell);
+    assert_ne!(studio.world_to_tile(hit), Some(cell));
     assert_eq!(studio.pick_entity_at(hit), Some(actor));
 }
 
@@ -147,7 +147,7 @@ fn keyboard_paint_and_snap_share_the_imported_grid_across_view_changes() {
         let center = min + Vec2::splat(16.);
         assert_eq!(studio.camera_center(), min);
         assert_eq!(studio.snap_world_pos(center), min);
-        assert_eq!(studio.world_to_tile(center), studio.cursor_tile);
+        assert_eq!(studio.world_to_tile(center), Some(studio.cursor_tile));
         studio.apply_keyboard_map_action().unwrap();
         assert_eq!(
             studio
@@ -219,7 +219,7 @@ fn painted_fine_collision_cells_stop_the_player_at_their_logical_edge() {
     studio.snap_to_grid = true;
     for row in -6_i16..=0 {
         let probe = Vec2::new(45., f32::from(row) * 16. + 15.);
-        let cell = studio.world_to_tile(probe);
+        let cell = studio.world_to_tile(probe).unwrap();
         assert_eq!(cell, IVec2::new(2, i32::from(row)));
         assert_eq!(studio.snap_world_pos(probe), probe - Vec2::splat(8.));
         studio.paint_tile_at(cell, None).unwrap();

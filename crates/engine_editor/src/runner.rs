@@ -1339,7 +1339,9 @@ fn verify_keyboard_acceptance(before: &SceneDocument, studio: &StudioState) -> R
     let components = entity
         .resolve_components(&studio.registry, &studio.prefabs)
         .map_err(|err| err.to_string())?;
-    let cell = studio.world_to_tile(crate::state::extract_xy(&components));
+    let cell = studio
+        .world_to_tile(crate::state::extract_xy(&components))
+        .ok_or("Keyboard acceptance failed: the villager is beyond the map's cells")?;
     if cell != KEYBOARD_PLACE_CELL
         || studio.cursor_tile != IVec2::new(-2, 2)
         || studio.active_tool != StudioTool::Brush

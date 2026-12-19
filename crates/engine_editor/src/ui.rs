@@ -3071,9 +3071,13 @@ fn draw_central_workspace(
                 let local = Vec2::new((hp.x - rect.min.x) * ppp, (hp.y - rect.min.y) * ppp);
                 studio.camera().screen_to_world(local, vp_px_vec, ts)
             });
+            // A view can be centred past the last cell; a point there has no cell to point
+            // at or edit, and is never clamped to the grid's edge.
+            let beyond_cells = hovered.is_some_and(|world| studio.world_to_tile(world).is_none());
             // A parked pointer must not move a keyboard cursor, including when returning
             // from another document. A fresh pointer movement or click takes over immediately.
             if let Some(world) = hovered
+                && let Some(cell) = studio.world_to_tile(world)
                 && ctx.input(|i| {
                     // The first pointer position after entering a window has
                     // zero delta. Use the move event so the brush preview and
@@ -3085,10 +3089,10 @@ fn draw_central_workspace(
                         || i.pointer.any_click()
                 })
             {
-                studio.cursor_tile = studio.world_to_tile(world);
+                studio.cursor_tile = cell;
             }
-            let pointer_at_cursor =
-                hovered.is_some_and(|world| studio.world_to_tile(world) == studio.cursor_tile);
+            let pointer_at_cursor = hovered
+                .is_some_and(|world| studio.world_to_tile(world) == Some(studio.cursor_tile));
             ui_state.hovered_world_pos = if map_has_focus || response.has_focus() {
                 hovered
                     .filter(|_| pointer_at_cursor)
@@ -3132,7 +3136,22 @@ fn draw_central_workspace(
                 && response.hovered()
                 && let Some(world_pos) = ui_state.hovered_world_pos
             {
-                handle_viewport_authoring_pointer(ctx, &response, studio, ui_state, world_pos);
+                if beyond_cells
+                    && matches!(
+                        studio.active_tool,
+                        StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill
+                    )
+                {
+                    // Not the keyboard cursor's cell either: the pointer is elsewhere.
+                    if response.clicked_by(egui::PointerButton::Primary)
+                        || response.clicked_by(egui::PointerButton::Secondary)
+                        || response.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        studio.last_error_banner = Some(crate::state::BEYOND_CELLS.into());
+                    }
+                } else {
+                    handle_viewport_authoring_pointer(ctx, &response, studio, ui_state, world_pos);
+                }
             }
 
             let map_focused_now = map_has_focus || response.has_focus();
@@ -3238,8 +3257,18 @@ fn handle_viewport_authoring_pointer(
     world_pos: Vec2,
 ) {
     let shift_held = ctx.input(|i| i.modifiers.shift);
+    // The cell to edit, or why there is none.
+    let cell_at = |studio: &mut StudioState| {
+        let cell = studio.world_to_tile(world_pos);
+        if cell.is_none() {
+            studio.last_error_banner = Some(crate::state::BEYOND_CELLS.into());
+        }
+        cell
+    };
     if studio.active_tool == StudioTool::Brush && ctx.input(|i| i.modifiers.command) {
-        let tile = studio.world_to_tile(world_pos);
+        let Some(tile) = cell_at(studio) else {
+            return;
+        };
         if ctx.input(|i| i.pointer.primary_pressed()) {
             studio.stamp_corner = Some(tile);
         }
@@ -3262,10 +3291,10 @@ fn handle_viewport_authoring_pointer(
 
     match studio.active_tool {
         StudioTool::Brush => {
-            if response.clicked_by(egui::PointerButton::Primary)
-                || response.dragged_by(egui::PointerButton::Primary)
+            if (response.clicked_by(egui::PointerButton::Primary)
+                || response.dragged_by(egui::PointerButton::Primary))
+                && let Some(tc) = cell_at(studio)
             {
-                let tc = studio.world_to_tile(world_pos);
                 if ui_state.last_painted_tile != Some((tc.x, tc.y)) {
                     let grp = Some(
                         *ui_state
@@ -3275,31 +3304,32 @@ fn handle_viewport_authoring_pointer(
                     let _ = studio.paint_tile_at(tc, grp);
                     ui_state.last_painted_tile = Some((tc.x, tc.y));
                 }
-            } else if response.clicked_by(egui::PointerButton::Secondary) {
-                let tc = studio.world_to_tile(world_pos);
+            } else if response.clicked_by(egui::PointerButton::Secondary)
+                && let Some(tc) = cell_at(studio)
+            {
                 let grp = Some(studio.allocate_interaction_group());
                 let _ = studio.erase_tile_at(tc, grp);
             }
         }
         StudioTool::Eraser => {
-            if response.clicked_by(egui::PointerButton::Primary)
-                || response.dragged_by(egui::PointerButton::Primary)
+            if (response.clicked_by(egui::PointerButton::Primary)
+                || response.dragged_by(egui::PointerButton::Primary))
+                && let Some(tc) = cell_at(studio)
+                && ui_state.last_painted_tile != Some((tc.x, tc.y))
             {
-                let tc = studio.world_to_tile(world_pos);
-                if ui_state.last_painted_tile != Some((tc.x, tc.y)) {
-                    let grp = Some(
-                        *ui_state
-                            .active_pointer_group
-                            .get_or_insert_with(|| studio.start_gesture()),
-                    );
-                    let _ = studio.erase_tile_at(tc, grp);
-                    ui_state.last_painted_tile = Some((tc.x, tc.y));
-                }
+                let grp = Some(
+                    *ui_state
+                        .active_pointer_group
+                        .get_or_insert_with(|| studio.start_gesture()),
+                );
+                let _ = studio.erase_tile_at(tc, grp);
+                ui_state.last_painted_tile = Some((tc.x, tc.y));
             }
         }
         StudioTool::Fill => {
-            if response.clicked_by(egui::PointerButton::Primary) {
-                let tc = studio.world_to_tile(world_pos);
+            if response.clicked_by(egui::PointerButton::Primary)
+                && let Some(tc) = cell_at(studio)
+            {
                 let _ = studio.flood_fill_at(tc);
             }
         }

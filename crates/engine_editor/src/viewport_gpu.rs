@@ -2618,11 +2618,12 @@ impl WgpuViewportRenderer {
                 && (paint.cell_px != grid || paint.origin != IVec2::ZERO)
                 && let Some((min, max)) =
                     engine_scene::starter::game_bounds_px(&studio.doc, game_projection)
+                && let Some(first) = paint.cell(min)
             {
                 let end = ((max - paint.origin.as_vec2()) / paint_size)
                     .ceil()
                     .as_ivec2();
-                (paint.cell(min), end.saturating_sub(IVec2::ONE))
+                (first, end.saturating_sub(IVec2::ONE))
             } else {
                 (map_min, map_max)
             };
@@ -3720,8 +3721,8 @@ impl WgpuViewportRenderer {
         if !hide_editor_chrome
             && studio.pie.is_none()
             && let Some(hw) = hovered_world
+            && let Some(tc) = studio.world_to_tile(hw)
         {
-            let tc = studio.world_to_tile(hw);
             let fp = i32::from(studio.brush_footprint.clamp(1, 3));
             let half = fp / 2;
             match studio.active_tool {

@@ -141,6 +141,16 @@
   - **Mode.** `publish_new_file` staged with tempfile's owner-only `0600`, so new scripts and new project manifests were unreadable to a group sharing the project. The staging file is now made `0666` less the umask, the mode `fs::write` gives. Check: `a_published_file_gets_a_new_files_ordinary_mode` (engine_upgrade, unix). It failed at 0600 before.
   - **Folder sync failure.** When the script was written but its folder could not be synced, the script is read back. If it holds exactly what was written, it is registered with its Undo record. Otherwise the error names the path. This path has no fault-injection test: engine_upgrade's `Fault` hook is private to that crate.
 - **A Studio screenshot that fails keeps the previous one and says so (Studio P2-2d).** The window and game-frame captures (`--screenshot`, `--screenshot-game-frame`, windowed and headless) truncated the file before encoding. The PNG writer and its buffer were dropped unfinished, so their flush errors were lost. A capture that failed to encode left a PNG with no image data where the last good one was, and a full disk was reported as "Saved". `write_rgba_png` now encodes the whole image and calls `finish()`, then puts it in place with `document::write_replacement`. Check: `a_failed_capture_keeps_the_previous_file_and_is_reported` (engine_editor). A device or pipe given as the path (`/dev/null`, `/dev/stdout`, a FIFO) is written into, as before, and never replaced by a file. With the old writer the check failed twice: the previous file was not kept, and `/dev/full` returned Ok. It also checks that `/dev/full` and `/dev/null` are still devices afterwards.
+- **A map point past the last cell is refused, not clamped (Studio P2-4b).** `LayerGrid::cell`, behind `world_to_tile`, converted with a saturating `as`. Any finite view centre is valid, from a pan or MCP's view commands, so a view centred at 1e30 sent the pointer to cell (2147483647, 2147483647). The cursor moved there and Brush, Eraser and Fill edited that far cell. A NaN point became cell (0, 0).
+  - **The fix.** `cell` now returns `None` for a non-finite point, or one outside the `i32` cell range. The arithmetic inside the range is unchanged.
+  - **In the map viewport,** a point like that:
+    - leaves the cursor where it is;
+    - draws no brush footprint;
+    - edits nothing, and a click or drag there shows "beyond the map's cells". It does not fall back to the keyboard cursor's cell.
+  - **Status bar.** It reads "beyond the grid".
+  - **Checks.**
+    - `a_click_beyond_the_cell_grid_edits_nothing_and_says_why` (egui, Brush, Eraser and Fill) failed before: the cursor went to i32::MAX.
+    - `a_point_past_the_cell_range_has_no_cell` covers the exact edges, non-finite points and a zero-sized cell.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 

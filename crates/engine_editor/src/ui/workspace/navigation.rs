@@ -254,12 +254,16 @@ impl StatusBar {
             && s.pie.is_none()
             && s.scripts.surface == WorkspaceSurface::Map
         {
-            let cell = state
-                .hovered_world_pos
-                .map(|pos| s.world_to_tile(pos))
-                .unwrap_or(s.cursor_tile);
+            let cell = match state.hovered_world_pos {
+                Some(pos) => s.world_to_tile(pos),
+                None => Some(s.cursor_tile),
+            };
+            let at = cell.map_or_else(
+                || "beyond the grid".to_owned(),
+                |cell| format!("x {}   y {}", cell.x, cell.y),
+            );
             ui.label(
-                RichText::new(format!("x {}   y {}", cell.x, cell.y))
+                RichText::new(at)
                     .monospace()
                     .size(12.)
                     .color(p.text_secondary),

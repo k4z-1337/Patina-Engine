@@ -44,7 +44,7 @@ fn paint_and_undo_keep_files_still_and_restore_the_brush_on_first_motion() {
                 let size = Vec2::new(rect.width().round(), rect.height().round());
                 let px = s.camera().world_to_screen(world, size, 32.);
                 assert!((rect.min + vec2(px.x, px.y)).distance(BRUSH) < 0.01);
-                assert_eq!(s.world_to_tile(world), CELL);
+                assert_eq!(s.world_to_tile(world), Some(CELL));
             }
         },
         vec2(1280., 800.),

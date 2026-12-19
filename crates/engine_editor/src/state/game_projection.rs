@@ -22,10 +22,13 @@ impl LayerGrid {
         (cell.as_i64vec2() * i64::from(self.cell_px) + self.origin.as_i64vec2()).as_vec2()
     }
 
-    pub(crate) fn cell(self, position: Vec2) -> IVec2 {
-        ((position - self.origin.as_vec2()) / self.size())
-            .floor()
-            .as_ivec2()
+    /// The cell holding `position`, or `None` when it has none: a non-finite position, or one
+    /// past the `i32` cell range, is never clamped to the grid's last cell.
+    pub(crate) fn cell(self, position: Vec2) -> Option<IVec2> {
+        let cell = ((position - self.origin.as_vec2()) / self.size()).floor();
+        // -2^31 and 2^31 are exact in f32; a whole f32 inside [-2^31, 2^31) converts exactly.
+        let fits = |v: f32| (-2_147_483_648.0..2_147_483_648.0).contains(&v);
+        (fits(cell.x) && fits(cell.y)).then(|| cell.as_ivec2())
     }
 }
 
@@ -248,5 +251,47 @@ impl StudioState {
             tab.view.camera.projection,
             view_px,
         ))
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::LayerGrid;
+    use glam::{IVec2, Vec2};
+
+    /// Every point inside the `i32` cell range keeps its cell; any other point has none, and
+    /// is never clamped to the edge (AGENTS.md MCP rule 9: no silent clamping).
+    #[test]
+    fn a_point_past_the_cell_range_has_no_cell() {
+        let grid = LayerGrid {
+            origin: IVec2::new(16, -16),
+            cell_px: 32,
+        };
+        assert_eq!(grid.cell(Vec2::new(16.0, -16.0)), Some(IVec2::ZERO));
+        assert_eq!(grid.cell(Vec2::new(15.5, 15.9)), Some(IVec2::new(-1, 0)));
+        // 2^31 cells of 32 px are 2^36 px, exact in f32.
+        let edge = 68_719_476_736.0_f32;
+        assert_eq!(
+            grid.cell(Vec2::new(-edge, 0.0)).map(|c| c.x),
+            Some(i32::MIN)
+        );
+        assert_eq!(grid.cell(Vec2::new(edge, 0.0)), None);
+        assert_eq!(grid.cell(Vec2::new(0.0, -edge * 2.0)), None);
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+        ] {
+            assert_eq!(grid.cell(Vec2::new(bad, 0.0)), None, "{bad}");
+            assert_eq!(grid.cell(Vec2::new(0.0, bad)), None, "{bad}");
+        }
+        let unsized_grid = LayerGrid {
+            origin: IVec2::ZERO,
+            cell_px: 0,
+        };
+        assert_eq!(unsized_grid.cell(Vec2::new(1.0, 1.0)), None);
+        assert_eq!(unsized_grid.cell(Vec2::ZERO), None);
     }
 }

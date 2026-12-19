@@ -3210,8 +3210,9 @@ impl StudioState {
         Ok(())
     }
 
-    /// Converts world-space coordinates to tile grid coordinates `(tx, ty)`.
-    pub fn world_to_tile(&self, world_pos: Vec2) -> IVec2 {
+    /// Converts world-space coordinates to tile grid coordinates `(tx, ty)`, or `None` for a
+    /// point with no cell: non-finite, or past the `i32` cell range.
+    pub fn world_to_tile(&self, world_pos: Vec2) -> Option<IVec2> {
         self.grid_for(&self.active_layer).cell(world_pos)
     }
 
@@ -8318,6 +8319,10 @@ pub fn extract_xy(resolved: &BTreeMap<String, Value>) -> Vec2 {
         })
         .unwrap_or(Vec2::ZERO)
 }
+
+/// Why a map point has no cell to edit. Shown by the desktop map viewport.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const BEYOND_CELLS: &str = "This point is beyond the map's cells: they end at 2,147,483,647 cells from the origin each way. Pan or fit the view back to the map to edit it.";
 
 /// Whether folders `a` and `b` are the same folder, however each is spelled (relative, through
 /// `..` or through a symlink): compared as resolved when both resolve, and as written when

@@ -282,7 +282,7 @@ fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
             } else {
                 1
             };
-            assert_eq!(studio.world_to_tile(center), cell);
+            assert_eq!(studio.world_to_tile(center), Some(cell));
             studio
                 .paint_specific_tile_at("Ground", cell, tile, None)
                 .unwrap();
@@ -667,7 +667,7 @@ fn shifted_fine_collision_grid_matches_painted_pixels_in_both_views() {
         *studio.camera_show_grid_mut() = false;
         let game = shot(&gpu, &mut renderer, &studio);
         let empty = grid_tests::shot(&gpu, &mut renderer, &studio);
-        studio.cursor_tile = studio.world_to_tile(center);
+        studio.cursor_tile = studio.world_to_tile(center).unwrap();
         assert_eq!(studio.cursor_tile, cell);
         assert_eq!(studio.cursor_cell_center(), center);
         studio.apply_keyboard_map_action().unwrap();
