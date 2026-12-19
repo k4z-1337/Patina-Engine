@@ -35,9 +35,16 @@ The new network soak has not started. Peter reviewed the plan on the readiness b
 The [3D comparison plan](lean-3d-gate.md) starts from `492b50c2`. It covers
 the integrated Route A2 renderer and the standalone GPU crates before further
 3D work. Native-resolution requests still fall back to the scene target.
-The two example programs draw different scenes. Neither their frame times
-nor the earlier 2D results settle this comparison. No 3D measurements, ports
-or removals have been made on this branch. M7 remains parked.
+The [benchmark interface](../tools/render_bench/three_d/README.md), shared
+inputs, standalone client B and offline comparison are on this branch.
+Mesa Vulkan, GL and Chromium SwiftShader smoke checks cover software only.
+The Windows cross-build has yet to run on Windows. The integrated renderer
+owner supplies A after the current landings. Next, run the controls and
+publish the table, keeping missing pairs open. The native standalone client may use the existing
+`raw-wgpu` option only for queue completion and timing brackets. This
+exception applies to the benchmark alone. Homebase software checks cannot
+settle physical GPU performance. Integrated GPU and RTX 5080 measurements
+await device runs. No renderer changes, ports or removals. M7 remains parked.
 
 ## Earlier 2D work (from 2026-12-11)
 
