@@ -105,6 +105,7 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
             EmptyProject {
                 name: "Paper town".into(),
                 tile_size: 12,
+                start: Default::default(),
             },
             false,
             "rust",
@@ -140,6 +141,157 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     assert!(!studio.doc.entities.is_empty());
 }
 
+/// The guided first game: an agent's playable start over MCP and a person's in Studio share
+/// one reviewed command, write the same files and open a map that Play accepts.
+#[test]
+fn a_playable_start_is_the_same_first_game_over_mcp_and_in_studio() {
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("First game");
+    let project = json!({"name":"First game","tile_size":32,"start":"playable"});
+    let args =
+        |rev: &str, dry_run| json!({"expected_revision":rev,"project":project,"dry_run":dry_run});
+    let mut c = cold(&root, true);
+    let found = c.call("docs_search", json!({"query":"playable"}), true);
+    assert!(
+        found["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h.to_string().contains("project_create"))
+    );
+    // Validation: an unknown start and tiles too small for the starter art change nothing.
+    let mut unknown = args("0", false);
+    unknown["project"]["start"] = json!("platformer");
+    c.call("project_create", unknown, false);
+    let mut small = args("0", false);
+    small["project"]["tile_size"] = json!(8);
+    let refused = c.call("project_create", small, false);
+    assert!(refused.to_string().contains("16 to 256"), "{refused}");
+    // Dry run, then stage, undo and redo, all in memory.
+    let preview = c.call("project_create", args("0", true), true);
+    assert_eq!(
+        (&preview["dry_run"], &preview["project"]["start"]),
+        (&json!(true), &json!("playable"))
+    );
+    assert_eq!(
+        c.call("project_info", json!({}), true)["project"],
+        Value::Null
+    );
+    c.call("project_create", args("0", false), true);
+    let undone = c.call(
+        "project_history",
+        json!({"expected_revision":"1","operation":"undo"}),
+        true,
+    );
+    assert_eq!(undone["project"], Value::Null);
+    let redone = c.call(
+        "project_history",
+        json!({"expected_revision":"2","operation":"redo"}),
+        true,
+    );
+    assert_eq!(redone["project"]["start"], "playable");
+    assert!(!root.exists());
+    c.call(
+        "project_history",
+        json!({"expected_revision":"3","operation":"persist"}),
+        true,
+    );
+    let mut change = String::new();
+    c.output.read_line(&mut change).unwrap();
+    let files: Vec<Vec<u8>> = ["patina.project.json", "scenes/main.scene.json"]
+        .iter()
+        .map(|path| std::fs::read(root.join(path)).unwrap())
+        .collect();
+
+    // The opened map has one authored player and no problems, so Play can start.
+    assert_eq!(c.call("scene_summary", json!({}), true)["entity_count"], 1);
+    let journey = json!({"seed":"0","steps":[{"op":"check","name":"spawn","cell":[0,0]},
+        {"op":"advance","ticks":4,"movement":[1,0]}]});
+    let check = c.call("scene_validate", json!({"journey":journey}), true);
+    assert_eq!(check["errors"], 0, "{check}");
+    assert!(check["journey"]["player"].is_string(), "{check}");
+    // Both doors give the same next step before anything is painted.
+    const PAINT: &str = "No terrain tiles painted yet — select Brush (B) and paint on Ground.";
+    let hints: Vec<_> = check["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["message"].clone())
+        .collect();
+    assert_eq!(hints, [json!(PAINT)], "{check}");
+    // The starter tiles are offered, previewed, applied and undone like any edit.
+    let paint = |dry_run| {
+        json!({"expected_revision":"0","dry_run":dry_run,"label":"Paint a path",
+        "edits":[{"op":"tile.paint","layer":"Ground","cell":[0,0],"tile":1},
+                 {"op":"tile.paint","layer":"Ground","cell":[1,0],"tile":1}]})
+    };
+    assert_eq!(
+        c.call("transaction_apply", paint(true), true)["revision"],
+        "0"
+    );
+    assert_eq!(
+        c.call("tile_get", json!({"layer":"Ground","cell":[1,0]}), true)["tile"],
+        0
+    );
+    assert_eq!(
+        c.call("transaction_apply", paint(false), true)["revision"],
+        "1"
+    );
+    assert_eq!(
+        c.call("tile_get", json!({"layer":"Ground","cell":[1,0]}), true)["tile"],
+        1
+    );
+    c.call("undo", json!({"expected_revision":"1"}), true);
+    assert_eq!(
+        c.call("tile_get", json!({"layer":"Ground","cell":[1,0]}), true)["tile"],
+        0
+    );
+    drop(c);
+
+    // Studio's Save and open publishes the same command's documents byte for byte.
+    let studio_root = parent.path().join("Studio first game");
+    let mut draft = ProjectDraft::default();
+    draft
+        .create(
+            0,
+            serde_json::from_value(project.clone()).unwrap(),
+            false,
+            "rust",
+        )
+        .unwrap();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_staged_project(&studio_root, &draft).unwrap();
+    for (path, agent) in ["patina.project.json", "scenes/main.scene.json"]
+        .iter()
+        .zip(&files)
+    {
+        assert_eq!(
+            &std::fs::read(studio_root.join(path)).unwrap(),
+            agent,
+            "{path}"
+        );
+    }
+    assert!(studio.place_offers_starter);
+    studio.place_category_filter = "All".into();
+    assert!(!studio.place_listed_prefabs().is_empty());
+    let hints: Vec<_> = studio.problems.iter().map(|p| p.message.as_str()).collect();
+    assert_eq!(hints, [PAINT]);
+    studio.start_play().unwrap();
+    let player = |s: &engine_editor::StudioState| {
+        let pie = s.pie.as_ref().unwrap();
+        pie.session
+            .world()
+            .get::<&engine_core::Transform>(pie.player_entity)
+            .unwrap()
+            .position
+    };
+    let start = player(&studio);
+    for _ in 0..10 {
+        studio.step_play(0.05, glam::Vec2::X);
+    }
+    assert!(player(&studio).x > start.x);
+}
+
 #[test]
 fn competing_creators_never_mix_project_documents_or_overwrite_originals() {
     let parent = tempfile::tempdir().unwrap();
@@ -157,6 +309,7 @@ fn competing_creators_never_mix_project_documents_or_overwrite_originals() {
                             EmptyProject {
                                 name: n.to_string(),
                                 tile_size: n,
+                                start: Default::default(),
                             },
                             false,
                             "test",

@@ -326,6 +326,7 @@ fn fresh_project_draft() -> ProjectDraft {
             EmptyProject {
                 name: "Fresh".into(),
                 tile_size: 16,
+                start: Default::default(),
             },
             false,
             "test",

@@ -676,7 +676,7 @@ pub(crate) fn cold_tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_create",
-            description: "Preview or stage a new empty 2D project in the owner-selected directory.",
+            description: "Preview or stage a new 2D project in the owner-selected directory. start playable gives a first game: the starter player spawn and Studio's starter tiles and characters. The default, empty, has neither.",
             access: Access::PreviewOrWrite,
             input: object(
                 json!({"expected_revision":rev,"project":EmptyProject::schema(),"dry_run":{"type":"boolean"}}),

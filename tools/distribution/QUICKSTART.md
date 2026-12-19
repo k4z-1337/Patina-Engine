@@ -20,7 +20,7 @@ Select **Play** in Studio to explore the map. Stop play mode to edit the map and
 
 ## Export your own sprite scene
 
-You can export Meadowbrook directly with its painted map and guide script. Stop Play and save your edits, including any script drafts. To start your own scene instead, choose **File → New empty project**, drop a PNG, native Aseprite, or layered PSD file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**.
+You can export Meadowbrook directly with its painted map and guide script. Stop Play and save your edits, including any script drafts. To start your own game instead, choose **File → New project**. Keep **Playable map** to begin with a player spawn and the starter tiles and characters, then press **Play**. Or choose **Empty map**, drop a PNG, native Aseprite, or layered PSD file onto the Studio map, then choose **Save and place sprite on canvas**. Save the map with **Ctrl+S**.
 
 Choose **File → Export game…** to pick **Web**, **Windows**, **macOS**, or **Linux**. Web builds from any OS (serve the displayed folder over HTTP to play). Native desktop builds produce a standalone executable/app bundle plus packaged `assets/` on their matching host OS; other desktop targets appear disabled with a plain host-OS message. Both paths use the included players and work without installing Rust. Use the arrow keys or WASD to move. In Meadowbrook, walk up to the guide and press **E** or **Space** to talk. In a sprite scene, Tab selects the next actor. The SDK guide covers tilemaps, clip editing, hitboxes, source reimport and command-line export. [Sprite import and export](sdk/docs/sprite-import.md)
 

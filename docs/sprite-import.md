@@ -165,7 +165,9 @@ node tools/browser_verify/meadowbrook.mjs "$WEB_EXPORT" webgl2
 
 ## Start with an empty project
 
-In Studio, choose **File → New empty project**, enter a name and tile size, and choose a new or empty directory. **Stage empty project** lets you inspect or undo the draft. **Save and open project** publishes `patina.project.json` and `scenes/main.scene.json`. The map starts with empty Ground, Decor and Collision layers. Drop your PNG onto the canvas to start placing art.
+In Studio, choose **File → New project**, enter a name and tile size, and choose a new or empty directory. Under **Start with**, choose **Empty map**. **Stage project** lets you inspect or undo the draft. **Save and open project** publishes `patina.project.json` and `scenes/main.scene.json`. The map starts with empty Ground, Decor and Collision layers. Drop your PNG onto the canvas to start placing art.
+
+For a first game, keep **Playable map** instead. The map then starts with the starter player spawn, and Place and Tiles offer the built-in starter characters and tiles. Press **Play** at once, then paint Ground as Problems suggests. An agent creates the same project with MCP `project_create` and `"start": "playable"` (the default is `"empty"`), then `project_history` with `persist`. Both write identical files and support dry run, undo and redo before saving.
 
 For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or select `--batch` for a JSON command array. The parent directory must exist. Before a scene exists, `tools/list` exposes `project_info`, `project_create` and `project_history`. A read-only session can preview creation. A writable client can send this batch to create the project and continue editing in the same session.
 

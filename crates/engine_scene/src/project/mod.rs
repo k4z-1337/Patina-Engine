@@ -10,19 +10,49 @@ use std::{
 pub const MANIFEST: &str = "patina.project.json";
 pub const FIRST_SCENE: &str = "scenes/main.scene.json";
 
+/// What a new project's first map starts with. Studio's New project panel and MCP's
+/// `project_create` choose from the same values.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectStart {
+    /// An empty map. Place and Tiles list only the project's own imported assets.
+    #[default]
+    Empty,
+    /// A first game: Studio's blank map with the starter player spawn, ready for Play, with
+    /// the built-in starter tiles and characters in Place and Tiles.
+    Playable,
+}
+
 /// Project paths stay in the host's capability grant. The portable command contains only data.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmptyProject {
     pub name: String,
     pub tile_size: u32,
+    /// Omitted by older clients, which always made an empty project.
+    #[serde(default)]
+    pub start: ProjectStart,
 }
 
 impl EmptyProject {
     pub fn schema() -> Value {
         json!({"type":"object","properties":{"name":{"type":"string","minLength":1,"maxLength":128},
-            "tile_size":{"type":"integer","minimum":1,"maximum":256}},
+            "tile_size":{"type":"integer","minimum":1,"maximum":256},
+            "start":{"enum":["empty","playable"],"default":"empty"}},
             "required":["name","tile_size"],"additionalProperties":false})
+    }
+
+    /// The first map this project gets when it is saved.
+    fn first_map(&self) -> SceneDocument {
+        match self.start {
+            ProjectStart::Empty => SceneDocument::new_template("Main", self.tile_size),
+            ProjectStart::Playable => {
+                let mut registry = crate::ComponentRegistry::with_engine_defaults();
+                let mut prefabs = crate::PrefabRegistry::new();
+                crate::starter::register_starter_pack(&mut registry, &mut prefabs);
+                crate::starter::maps::blank("Main", self.tile_size, &registry, &prefabs)
+            }
+        }
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -34,6 +64,14 @@ impl EmptyProject {
         }
         if !(1..=256).contains(&self.tile_size) {
             return Err("Tile size must be 1 to 256 pixels.".into());
+        }
+        let starter = crate::starter::maps::BLANK_TILE_SIZES;
+        if self.start == ProjectStart::Playable && !starter.contains(&self.tile_size) {
+            return Err(format!(
+                "A playable start needs a tile size of {} to {} pixels. Choose a larger tile size or an empty project.",
+                starter.start(),
+                starter.end()
+            ));
         }
         Ok(())
     }
@@ -153,12 +191,14 @@ impl ProjectDraft {
             .active
             .as_ref()
             .ok_or_else(|| io::Error::other("Stage a project first."))?;
-        let scene = SceneDocument::new_template("Main", project.tile_size)
+        let scene = project
+            .first_map()
             .to_json_pretty()
             .map_err(io::Error::other)?;
+        let samples = project.start == ProjectStart::Playable;
         let manifest = serde_json::to_string_pretty(
             &json!({"name":project.name, "format_version":crate::upgrade::MANIFEST_FORMAT_VERSION,
-                "default_scene":FIRST_SCENE, "include_sample_assets":false}),
+                "default_scene":FIRST_SCENE, "include_sample_assets":samples}),
         )
         .map_err(io::Error::other)?;
         storage::publish(root, &manifest, &scene)
@@ -371,6 +411,62 @@ mod tests {
         ] {
             assert_eq!(default_scene_in(dir.path(), rel), None, "{rel}");
         }
+    }
+
+    /// A playable start is the same reviewed command as an empty one: previewed, validated,
+    /// undone and redone in memory, and published only on persist with the starter catalog.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_playable_start_previews_validates_undoes_and_publishes_a_spawn_with_samples() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("First game");
+        let project = |tile_size: u32| -> EmptyProject {
+            serde_json::from_value(
+                json!({"name": "First game", "tile_size": tile_size, "start": "playable"}),
+            )
+            .unwrap()
+        };
+        let mut draft = ProjectDraft::default();
+        // Unknown starts and starter-incompatible tiles are refused before anything changes.
+        assert!(
+            serde_json::from_value::<EmptyProject>(
+                json!({"name": "x", "tile_size": 16, "start": "platformer"})
+            )
+            .is_err()
+        );
+        let small = draft.create(0, project(8), false, "test").unwrap_err();
+        assert!(small.contains("16 to 256"), "{small}");
+        let preview = draft.create(0, project(32), true, "test").unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["project"]["start"], "playable");
+        assert_eq!(
+            (draft.revision(), draft.inspect()["project"].is_null()),
+            (0, true)
+        );
+        draft.create(0, project(32), false, "test").unwrap();
+        draft.history(1, ProjectHistory::Undo, "test").unwrap();
+        assert!(draft.persist(2, &root).is_err());
+        let redone = draft.history(2, ProjectHistory::Redo, "test").unwrap();
+        assert_eq!(redone["project"]["start"], "playable");
+        assert!(!root.exists());
+        draft.persist(3, &root).unwrap();
+        assert!(include_sample_assets(&root));
+        let doc = crate::SceneDocument::from_json(
+            &std::fs::read_to_string(root.join(FIRST_SCENE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((doc.name.as_str(), doc.tile_size), ("Main", 32));
+        let spawns: Vec<_> = doc
+            .entities
+            .values()
+            .filter(|e| e.prefab.as_deref() == Some("player.spawn"))
+            .collect();
+        assert_eq!(spawns.len(), 1);
+        // An older client's empty project is unchanged.
+        let empty: EmptyProject =
+            serde_json::from_value(json!({"name": "Empty", "tile_size": 8})).unwrap();
+        assert_eq!(empty.start, ProjectStart::Empty);
+        assert!(empty.first_map().entities.is_empty());
     }
 
     /// The creation draft's revision counter refuses its last step rather than wrap, and

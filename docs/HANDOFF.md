@@ -39,6 +39,23 @@
   - The live-session MCP read.
   - `tools/share_verify/workspace.py`, now matching the pacing rows between MCP and the exported file, on Vulkan and `--gl`.
 
+**Guided first-game start, on `claude-studio-gaps` (#4788).** This is the first piece of Matthew's two-doors rule (2026-12-18).
+- **The gap.** A new project started with an empty map, with no player and no starter art, and Place offered no starter prefabs. A person could not reach Play by hand, but an agent could still spawn `player.spawn` over MCP.
+- **The shared choice.** `EmptyProject` gains an additive `start` of `empty` or `playable`, carried by the same `ProjectDraft` both doors already share. Omitting it still means `empty` for older MCP clients. `playable` writes Studio's blank map with the starter player spawn and `include_sample_assets: true`. It refuses tiles outside `starter::maps::BLANK_TILE_SIZES` (16 to 256) instead of clamping them.
+- **No format change.** The manifest field and the scene shape already existed, so there is no migration.
+- **The two doors.**
+  - In Studio, **New project** has a **Start with** choice of **Playable map** (the default for people) or **Empty map**. Undo restores the editable choice and Redo restores the staged one. The menu and Welcome labels now read **New project…**.
+  - Over MCP, `project_create` takes `"start": "playable"`.
+- **Checks.**
+  - `a_playable_start_previews_validates_undoes_and_publishes_a_spawn_with_samples` (engine_scene).
+  - `a_person_stages_undoes_and_saves_the_same_playable_start_an_agent_sends` clicks through the panel and matches the bytes written from the MCP wire arguments.
+  - `a_playable_start_is_the_same_first_game_over_mcp_and_in_studio` drives the stdio binary through these steps:
+    - validation refusals, dry-run, stage, undo, redo and persist;
+    - `scene_validate` with a journey;
+    - a previewed, applied and undone Ground paint;
+    - Studio's identical files, the same "paint Ground" hint, and Play walking the player.
+- **Remaining.** The 7-step E1 checklist (`E1OnboardingProgress`) is still neither drawn in Studio nor readable over MCP, and it counts only Studio's own entry points. Templates on Welcome still open in place, not as the person's own copy as the start-screen design shows.
+
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both installed examples open in place. Copy a sample folder and choose **Open project** on the copy to keep the bundled files untouched. A missing Meadowbrook template cannot create a map in the held project. The Welcome page identifies the source of a recovery copy before opening it.
 
 **Windows tryout.** The unsigned build from `5a9c8c7c` predates both the Firefly Crossing caption and small canvas fixes. Avoid high zoom in a small window with unsaved work in that build. The editor and its matching MCP client link for x86-64 Windows GNU. The editor uses a safe native process counter on Windows and macOS. Keep the paired binaries next to `templates/`. Run `python3 -B crates/engine_editor/assets/verify_windows_icon.py PATH/TO/patina-studio.exe` to compare the executable’s ten icon resources with the source. A cross-build proves neither launch nor appearance. Check window controls, folder chooser, Explorer and taskbar icons, local clipboard and timing on a Windows desktop. Report local and remote sessions separately. Check the Wayland and macOS clipboards on their own platforms.

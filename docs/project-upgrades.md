@@ -55,7 +55,7 @@ For a Preview 1 project without `patina.project.json`, upgrading creates the man
 
 An existing unversioned manifest keeps its keys, including `name` and script `triggers`. The upgrade fills in missing settings. With a valid `default_scene`, the MCP server opens the project without `--scene`. If the scan finds no map, the report warns that you still need `--scene`. The [Preview 1 fixtures](../testdata/upgrade/preview1/README.md) come from real projects.
 
-New projects start current. New empty projects, Studio's sample project and the distribution's Meadowbrook template all carry `format_version: 1`. A project whose manifest has a newer `format_version` (or one that is not a whole number) is refused when it is opened, by both Studio and the MCP server, with or without `--scene`. Nothing in it is read or written.
+New projects start current. New projects, empty or playable, Studio's sample project and the distribution's Meadowbrook template all carry `format_version: 1`. A project whose manifest has a newer `format_version` (or one that is not a whole number) is refused when it is opened, by both Studio and the MCP server, with or without `--scene`. Nothing in it is read or written.
 
 ### Other project data
 

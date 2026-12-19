@@ -10,7 +10,8 @@ use egui::{
 use engine_scene::{
     actor::STUDIO,
     project::{
-        EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, check_destination,
+        EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, ProjectStart,
+        check_destination,
     },
 };
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -27,6 +28,7 @@ pub(super) struct Panel {
     directory: String,
     name: String,
     tile_size: u32,
+    start: ProjectStart,
     draft: ProjectDraft,
     error: Option<String>,
     // A manual edit made while the native chooser is open takes precedence.
@@ -88,6 +90,8 @@ impl Panel {
             focus_directory: true,
             name: "Untitled Project".into(),
             tile_size: 16,
+            // A person's first project should already play. MCP's default stays empty.
+            start: ProjectStart::Playable,
             ..Self::default()
         };
     }
@@ -140,7 +144,7 @@ impl Panel {
                 // Modal's default centre area can clip the action row before
                 // ScrollArea observes the actual content extent. Reserve the body.
                 let height = if self.create {
-                    476.0
+                    560.0
                 } else {
                     (screen.y * 0.70).clamp(420., 670.)
                 };
@@ -172,15 +176,15 @@ impl Panel {
             )
         } else if staged {
             (
-                "New empty project",
-                "Review the staged project. Undo creation to edit the name or tile size.",
+                "New project",
+                "Review the staged project. Undo creation to change its name, tile size or start.",
                 "Save and open project",
             )
         } else {
             (
-                "New empty project",
+                "New project",
                 "Choose an empty folder or type a new folder name inside an existing directory.",
-                "Stage empty project",
+                "Stage project",
             )
         };
 
@@ -343,6 +347,34 @@ impl Panel {
                     }
                 });
             });
+            ui.add_space(7.0);
+            ui.label(semibold("Start with", 15.0).color(p.text_primary));
+            ui.horizontal_wrapped(|ui| {
+                for (start, text, hint) in [
+                    (
+                        ProjectStart::Playable,
+                        "Playable map",
+                        "A player spawn, starter tiles and characters. Press Play right away.",
+                    ),
+                    (
+                        ProjectStart::Empty,
+                        "Empty map",
+                        "No player and no starter art. Import your own sprites and tiles.",
+                    ),
+                ] {
+                    let choice = ui
+                        .add(
+                            Button::selectable(self.start == start, text)
+                                .min_size(vec2(150.0, 36.0)),
+                        )
+                        .on_hover_text(hint);
+                    paint_focus_ring(ui, &choice, theme);
+                    if choice.clicked() {
+                        self.start = start;
+                        self.error = None;
+                    }
+                }
+            });
         });
         ui.add_space(10.0);
         Frame::NONE
@@ -352,9 +384,13 @@ impl Panel {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                let contents = match self.start {
+                    ProjectStart::Playable => "player spawn and starter art",
+                    ProjectStart::Empty => "0 entities",
+                };
                 ui.label(
                     semibold(
-                        format!("Main · {} px tiles · 0 entities", self.tile_size),
+                        format!("Main · {} px tiles · {contents}", self.tile_size),
                         16.0,
                     )
                     .color(p.accent_text),
@@ -442,6 +478,7 @@ impl Panel {
                 EmptyProject {
                     name: self.name.clone(),
                     tile_size: self.tile_size,
+                    start: self.start,
                 },
                 false,
                 STUDIO,
@@ -459,6 +496,7 @@ impl Panel {
                 serde_json::from_value(receipt["project"].clone()).map_err(|e| e.to_string())?;
             self.name = project.name;
             self.tile_size = project.tile_size;
+            self.start = project.start;
         }
         Ok(())
     }
@@ -781,6 +819,7 @@ mod tests {
                     EmptyProject {
                         name: "Copper Coast".into(),
                         tile_size: 32,
+                        start: Default::default(),
                     },
                     false,
                     STUDIO,
@@ -891,6 +930,65 @@ mod tests {
             input && value == Some(missing.as_str())
         });
         assert!(studio.upgrade_recovery_root.is_none());
+    }
+
+    /// By hand, the New project panel stages the same command an agent sends over MCP and
+    /// writes the same files: a person's first project opens on a map Play accepts.
+    #[test]
+    fn a_person_stages_undoes_and_saves_the_same_playable_start_an_agent_sends() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("First game");
+        let mut studio = StudioState::new_with_sample();
+        let mut window = Window::new(picker::<true>, vec2(1024.0, 640.0));
+        window.wait(&mut studio, 3);
+        window.frame(
+            &mut studio,
+            vec![egui::Event::Text(root.display().to_string())],
+        );
+        // The guided default is the playable start. Choosing Empty and back is reversible.
+        window.rect_where("player spawn", |_, v, _| {
+            v.is_some_and(|v| v.ends_with("player spawn and starter art"))
+        });
+        window.click(&mut studio, "Empty map");
+        window.rect_where("0 entities", |_, v, _| {
+            v.is_some_and(|v| v.ends_with("0 entities"))
+        });
+        window.click(&mut studio, "Playable map");
+        window.click(&mut studio, "Stage project");
+        assert!(!root.exists());
+        window.click(&mut studio, "Undo creation");
+        window.click(&mut studio, "Empty map");
+        window.click(&mut studio, "Redo creation");
+        // Redo restores the staged start along with the name and tile size.
+        window.rect_where("player spawn", |_, v, _| {
+            v.is_some_and(|v| v.ends_with("player spawn and starter art"))
+        });
+        window.click(&mut studio, "Save and open project");
+
+        let agent = temp.path().join("Agent");
+        let mut draft = ProjectDraft::default();
+        let wire = serde_json::json!({"name":"Untitled Project","tile_size":16,"start":"playable"});
+        draft
+            .create(
+                0,
+                serde_json::from_value(wire).unwrap(),
+                false,
+                "stdio:agent",
+            )
+            .unwrap();
+        draft.persist(1, &agent).unwrap();
+        for path in [MANIFEST, FIRST_SCENE] {
+            assert_eq!(
+                std::fs::read(root.join(path)).unwrap(),
+                std::fs::read(agent.join(path)).unwrap(),
+                "{path}"
+            );
+        }
+        assert_eq!(studio.files.project_root.as_deref(), Some(root.as_path()));
+        assert!(studio.place_offers_starter);
+        assert_eq!(studio.doc.entities.len(), 1);
+        studio.start_play().unwrap();
+        assert!(studio.pie.is_some());
     }
 
     #[test]

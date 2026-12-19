@@ -733,7 +733,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
     let p = palette_for(studio.theme);
     MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
-            if ui.button("New empty project…").clicked() {
+            if ui.button("New project…").clicked() {
                 ui_state.new_project.begin(true);
                 ui.close();
             }

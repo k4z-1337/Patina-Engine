@@ -28,6 +28,9 @@ pub fn new_scene_target(name: &str) -> String {
     format!("scenes/{}.scene.json", map_slug(scene_name(name)))
 }
 
+/// Grid sizes the blank map accepts. The starter art is drawn for these.
+pub const BLANK_TILE_SIZES: std::ops::RangeInclusive<u32> = 16..=256;
+
 /// Build Studio's blank, playable map with a 16–256 px grid and the starter player spawn.
 /// Supply the engine defaults and [`super::register_starter_pack`].
 pub fn blank(
@@ -36,7 +39,11 @@ pub fn blank(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> SceneDocument {
-    let mut doc = SceneDocument::new_template(scene_name(name), tile_size.clamp(16, 256));
+    let sizes = BLANK_TILE_SIZES;
+    let mut doc = SceneDocument::new_template(
+        scene_name(name),
+        tile_size.clamp(*sizes.start(), *sizes.end()),
+    );
     let mut spawn = PlaceEntityCommand::from_prefab("player.spawn", [0.0, 0.0]);
     let _ = spawn.apply(&mut doc, registry, prefabs);
     doc

@@ -266,9 +266,7 @@ fn stacked(
                             .fill(p.copper)
                             .stroke(Stroke::NONE),
                     );
-                    create.widget_info(|| {
-                        WidgetInfo::labeled(Role::Button, true, "New empty project…")
-                    });
+                    create.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New project…"));
                     if activated(ui, &create, studio.theme) {
                         *action = Some(Action::Create);
                     }
@@ -315,7 +313,7 @@ fn brand(
                 .stroke(Stroke::NONE)
                 .min_size(vec2(154.0, 42.0)),
         );
-        create.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New empty project…"));
+        create.widget_info(|| WidgetInfo::labeled(Role::Button, true, "New project…"));
         if activated(ui, &create, theme) {
             *action = Some(Action::Create);
         }
@@ -1111,11 +1109,11 @@ mod tests {
         for size in [vec2(400., 270.), vec2(267., 180.)] {
             for (label, dialog) in [
                 ("Open project directory", "Open project"),
-                ("New empty project…", "New empty project"),
+                ("New project…", "New project"),
             ] {
                 let (mut window, mut studio, body) = welcome(size);
                 let open = button(&window, "Open project directory");
-                let new = button(&window, "New empty project…");
+                let new = button(&window, "New project…");
                 assert!(
                     body.contains_rect(open) && body.contains_rect(new),
                     "{body:?} {open:?} {new:?}"
