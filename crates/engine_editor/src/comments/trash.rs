@@ -5,17 +5,17 @@ use engine_debug::debug_pins::store::{find_project_pin, find_trashed_pin};
 use std::path::Path;
 
 /// Draws the dock headless and clicks controls by their accessible names.
-struct Dock {
+pub(super) struct Dock {
     ctx: egui::Context,
-    dock: StudioComments,
+    pub(super) dock: StudioComments,
     time: f64,
     /// Each drawn node's accessible name and value, its description (hover text) and where it
     /// is.
-    nodes: Vec<(String, String, egui::Rect)>,
+    pub(super) nodes: Vec<(String, String, egui::Rect)>,
 }
 
 impl Dock {
-    fn new(dock: StudioComments) -> Self {
+    pub(super) fn new(dock: StudioComments) -> Self {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         Self {
@@ -26,7 +26,7 @@ impl Dock {
         }
     }
 
-    fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
+    pub(super) fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
         self.time += 0.1;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -70,18 +70,18 @@ impl Dock {
             .unwrap_or_default();
     }
 
-    fn node(&self, label: &str) -> &(String, String, egui::Rect) {
+    pub(super) fn node(&self, label: &str) -> &(String, String, egui::Rect) {
         self.nodes
             .iter()
             .find(|(l, ..)| l == label)
             .unwrap_or_else(|| panic!("no {label}: {:?}", self.nodes))
     }
 
-    fn shows(&self, label: &str) -> bool {
+    pub(super) fn shows(&self, label: &str) -> bool {
         self.nodes.iter().any(|(l, ..)| l == label)
     }
 
-    fn click(&mut self, studio: &mut StudioState, label: &str) {
+    pub(super) fn click(&mut self, studio: &mut StudioState, label: &str) {
         let pos = self.node(label).2.center();
         let press = |pressed| egui::Event::PointerButton {
             pos,
@@ -101,7 +101,7 @@ impl Dock {
 }
 
 /// The person's pin of the paused Play moment, saved through the dock.
-fn pinned(data: &Path) -> (StudioState, StudioComments, String) {
+pub(super) fn pinned(data: &Path) -> (StudioState, StudioComments, String) {
     let mut studio = StudioState::new_with_sample();
     studio.pin_store_root = Some(data.to_owned());
     studio.start_play().unwrap();

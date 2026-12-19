@@ -4,7 +4,11 @@
 use crate::{
     StudioState,
     play_pins::{LivePinReceipt, LivePinRequest, PinError, PinTarget},
+    replay::{self as studio_replay, REPLAY_CANCELLED},
+    state::LogLevel,
 };
+use engine_core::jobs::JobCancelToken;
+use engine_debug::replay::ReplayReport;
 use engine_debug::{
     CommentJsonV1, PinCategory, RgbaImage,
     debug_pins::{
@@ -17,9 +21,34 @@ use engine_debug::{
 };
 use engine_scene::SceneEntityId;
 use glam::Vec2;
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, TryRecvError},
+    time::Duration,
+};
 
 /// The actor the person's pin changes are recorded and logged as.
 const STUDIO_ACTOR: &str = engine_scene::actor::STUDIO;
+
+/// What a Verify replay reports: the replayed final state's digest and what it checked, or why
+/// it stopped.
+type VerifyOutcome = Result<(String, ReplayReport), String>;
+
+/// The dock's one running Verify replay. It replays on its own thread, so Studio's UI and Play
+/// keep moving. Cancel cancels it, and so does dropping the job (another project's pins,
+/// Studio quitting).
+struct VerifyJob {
+    /// The pin being verified.
+    id: String,
+    rx: mpsc::Receiver<VerifyOutcome>,
+    cancel: JobCancelToken,
+}
+
+impl Drop for VerifyJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct StudioComments {
@@ -36,6 +65,13 @@ pub(crate) struct StudioComments {
     editing_id: Option<String>,
     edit_note: String,
     edit_category: PinCategory,
+    /// The running Verify replay, at most one at a time.
+    verify: Option<VerifyJob>,
+    /// The last Verify replay's pin and outcome.
+    verified: Option<(String, VerifyOutcome)>,
+    /// A test holds the next Verify replay's thread until it sends on this.
+    #[cfg(test)]
+    hold_verify: Option<mpsc::Receiver<()>>,
 }
 
 /// Opening the drawer must leave the current document and any drafts in place.
@@ -177,6 +213,12 @@ impl StudioComments {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) {
+        if self.prefix != Self::project_prefix(studio) {
+            // Another project's pins: a verify of this one's stops (dropping it cancels).
+            self.verify = None;
+            self.verified = None;
+        }
+        self.poll_verify(ui.ctx(), studio);
         if (self.prefix != Self::project_prefix(studio)
             || self.seen_revision != studio.pins_revision())
             && let Err(e) = self.load_entries(studio)
@@ -227,6 +269,7 @@ impl StudioComments {
                 }
             }
         });
+        self.draw_verify(ui);
         if studio.comment_paused() {
             let selected = studio
                 .selected_entity
@@ -297,6 +340,7 @@ impl StudioComments {
         let mut begin_edit: Option<(String, String, PinCategory)> = None;
         let mut move_to_trash: Option<String> = None;
         let mut restore: Option<String> = None;
+        let mut verify: Option<StoredPin> = None;
         let destructive = format!(
             "Destructive: {}",
             engine_scene::tier::description(PinCommand::Trash.id()).unwrap_or_default()
@@ -313,6 +357,17 @@ impl StudioComments {
                 ));
                 if ui.small_button("Export ZIP").clicked() {
                     studio.last_error_banner = export(studio, &entry.comment.comment_id).err();
+                }
+                if entry.has_replay()
+                    && ui
+                        .add_enabled(self.verify.is_none(), egui::Button::new("Verify replay"))
+                        .on_hover_text(
+                            "Replay this pin's journal against the saved project and check \
+                             every state digest. Studio keeps running while it replays.",
+                        )
+                        .clicked()
+                {
+                    verify = Some(entry.clone());
                 }
                 if ui
                     .small_button("Move to Trash")
@@ -379,6 +434,9 @@ impl StudioComments {
                     }
                 });
         }
+        if let Some(pin) = verify {
+            studio.last_error_banner = self.start_verify(studio, &pin).err();
+        }
         if let Some(id) = move_to_trash {
             let moved = studio.trash_pin(&id, STUDIO_ACTOR, false).map(|_| ());
             self.finish(studio, moved);
@@ -401,6 +459,98 @@ impl StudioComments {
         {
             studio.last_error_banner = Some(e);
         }
+    }
+    /// Start verifying `pin`'s replay on its own thread, as `patina-studio --verify-replay`
+    /// does: a fresh Studio opens the saved project and the pin's own map (the sample when no
+    /// project is open) and replays the journal, checking every state digest.
+    fn start_verify(&mut self, studio: &StudioState, pin: &StoredPin) -> Result<(), String> {
+        if let Some(job) = &self.verify {
+            return Err(format!(
+                "Verify replay of {} is still running; wait for it or Cancel it",
+                job.id
+            ));
+        }
+        let id = pin.comment.comment_id.clone();
+        let comment_dir = pin.comment_dir.clone();
+        let project = studio.files.project_root.clone();
+        let scene: Option<PathBuf> = project
+            .as_ref()
+            .zip(pin.comment.studio_scene.as_ref())
+            .map(|(root, scene)| root.join(&scene.map));
+        let cancel = JobCancelToken::new();
+        let token = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        #[cfg(test)]
+        let hold = self.hold_verify.take();
+        std::thread::Builder::new()
+            .name("patina-verify-replay".into())
+            .spawn(move || {
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    // A test's gate: a dropped sender releases it too, and a verify run on
+                    // the UI thread by mistake is released by the timeout, failing the test.
+                    let _ = hold.recv_timeout(Duration::from_secs(20));
+                }
+                let out = studio_replay::verify_studio_pin_cancellable(
+                    &comment_dir,
+                    project.as_deref(),
+                    scene.as_deref(),
+                    false,
+                    &token,
+                );
+                // The dock may have gone or moved on; then nobody waits for the outcome.
+                let _ = tx.send(out);
+            })
+            .map_err(|e| format!("Could not start Verify replay of {id}: {e}"))?;
+        self.verify = Some(VerifyJob { id, rx, cancel });
+        self.verified = None;
+        Ok(())
+    }
+    /// Take the running Verify replay's outcome when it has one, and log it.
+    fn poll_verify(&mut self, ctx: &egui::Context, studio: &mut StudioState) {
+        let Some(job) = &self.verify else {
+            return;
+        };
+        let out = match job.rx.try_recv() {
+            Ok(out) => out,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => Err("Verify replay stopped without a result".into()),
+        };
+        let id = job.id.clone();
+        self.verify = None;
+        let (level, line) = verify_line(&id, &out);
+        studio.log(level, format!("{STUDIO_ACTOR} {line}"));
+        self.verified = Some((id, out));
+    }
+    /// The running Verify replay with its Cancel, or the last one's outcome.
+    fn draw_verify(&mut self, ui: &mut egui::Ui) {
+        if let Some(job) = &self.verify {
+            let cancelling = job.cancel.is_cancelled();
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(if cancelling {
+                    format!("Cancelling Verify replay of {}…", job.id)
+                } else {
+                    format!("Verifying replay of {}…", job.id)
+                });
+                if ui
+                    .add_enabled(!cancelling, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    job.cancel.cancel();
+                }
+            });
+        } else if let Some((id, out)) = &self.verified {
+            ui.label(verify_line(id, out).1);
+        }
+    }
+    /// The last Verify replay's pin and outcome.
+    #[cfg(test)]
+    pub(crate) fn verified(&self) -> Option<&(String, VerifyOutcome)> {
+        self.verified.as_ref()
     }
     /// After the person's trash, restore, undo or redo: the list read again, or the refusal in
     /// the banner.
@@ -444,6 +594,24 @@ impl StudioComments {
         Ok(())
     }
 }
+/// How the dock and the console report a Verify replay's outcome.
+fn verify_line(id: &str, out: &VerifyOutcome) -> (LogLevel, String) {
+    match out {
+        Ok((digest, report)) => (
+            LogLevel::Info,
+            format!(
+                "verified {id}: {} checkpoints across {} fixed ticks, final state {}",
+                report.verified_checkpoints,
+                report.simulated_ticks,
+                digest.get(..16).unwrap_or(digest)
+            ),
+        ),
+        Err(e) if e == REPLAY_CANCELLED => {
+            (LogLevel::Info, format!("cancelled Verify replay of {id}"))
+        }
+        Err(e) => (LogLevel::Warn, format!("could not verify {id}: {e}")),
+    }
+}
 /// What an Undo or Redo pin change button would take back or do again, naming its actor:
 /// "Undo stdio:artist's Move to Trash of DBG-… (step 3)".
 fn step_text(way: &str, e: &PinEntry) -> String {
@@ -470,6 +638,9 @@ mod coordinates;
 
 #[cfg(test)]
 mod trash;
+
+#[cfg(test)]
+mod verify;
 
 #[cfg(test)]
 mod tests {

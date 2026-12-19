@@ -1,7 +1,7 @@
 //! Headless replay of Studio's 20 Hz play session. The caller supplies the original
 //! authored scene/project. A content fingerprint detects edits before starting replay.
 use crate::StudioState;
-use engine_core::Transform;
+use engine_core::{Transform, jobs::JobCancelToken};
 use engine_debug::replay::{
     self, JournalWriter, ReplayGame, ReplayReport, SessionHeader, canonical_digest,
 };
@@ -320,14 +320,44 @@ pub fn verify_studio_pin(
     verify_studio_pin_with_options(pin, project, scene, false).map(|(_, report)| report)
 }
 
-/// Verifies a Studio Play pin and returns `(final_state_digest, report)`.
-/// Set `ignore_project_digest` to `true` after applying a fix to locate the first divergent tick.
-pub fn verify_studio_pin_with_options(
+/// What a cancelled [`verify_studio_pin_cancellable`] returns.
+pub const REPLAY_CANCELLED: &str = "Replay cancelled";
+
+/// A restored Studio Play that stops at its next tick once `cancel` is cancelled.
+struct Cancellable<'a> {
+    studio: StudioState,
+    cancel: &'a JobCancelToken,
+}
+
+impl ReplayGame for Cancellable<'_> {
+    fn step(&mut self, tick: u64, input: &Value, intents: &[Value]) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err(REPLAY_CANCELLED.into());
+        }
+        self.studio.step(tick, input, intents)
+    }
+    fn canonical_state(&self) -> Result<Value, String> {
+        self.studio.canonical_state()
+    }
+}
+
+/// [`verify_studio_pin_with_options`] that stops with [`REPLAY_CANCELLED`] at the next tick
+/// once `cancel` is cancelled: the dock's Verify replay runs it off the UI thread.
+pub fn verify_studio_pin_cancellable(
     pin: &Path,
     project: Option<&Path>,
     scene: Option<&Path>,
     ignore_project_digest: bool,
+    cancel: &JobCancelToken,
 ) -> Result<(String, ReplayReport), String> {
+    let cancelled = || {
+        if cancel.is_cancelled() {
+            Err(REPLAY_CANCELLED.to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    cancelled()?;
     let mut studio = StudioState::new_with_sample();
     if let Some(dir) = project
         && let Err(err) = studio.open_project_directory(dir)
@@ -343,10 +373,31 @@ pub fn verify_studio_pin_with_options(
         .filter(|p| p.file_name().is_some_and(|s| s == "comments"))
         .and_then(Path::parent);
     let (restored, report) = replay::verify_pin(pin, session, |header, save| {
-        restore(studio, header, save, ignore_project_digest)
+        cancelled()?;
+        Ok(Cancellable {
+            studio: restore(studio, header, save, ignore_project_digest)?,
+            cancel,
+        })
     })?;
     let digest = canonical_digest(restored.canonical_state()?)?;
     Ok((digest, report))
+}
+
+/// Verifies a Studio Play pin and returns `(final_state_digest, report)`.
+/// Set `ignore_project_digest` to `true` after applying a fix to locate the first divergent tick.
+pub fn verify_studio_pin_with_options(
+    pin: &Path,
+    project: Option<&Path>,
+    scene: Option<&Path>,
+    ignore_project_digest: bool,
+) -> Result<(String, ReplayReport), String> {
+    verify_studio_pin_cancellable(
+        pin,
+        project,
+        scene,
+        ignore_project_digest,
+        &JobCancelToken::new(),
+    )
 }
 
 #[cfg(test)]
@@ -875,5 +926,76 @@ pub(crate) mod tests {
                 verified_checkpoints: 1,
             }
         );
+    }
+
+    /// A Studio Play pin of the sample, paused after `frames` frames of walking right.
+    pub(crate) fn sample_pin(data: &Path, frames: u32) -> std::path::PathBuf {
+        use crate::play_pins::{LivePinRequest, PinTarget};
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.to_owned());
+        studio.start_play().unwrap();
+        for _ in 0..frames {
+            studio.advance_play(0.05, Vec2::X, false);
+        }
+        studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            comment_paused: Some(true),
+            ..Default::default()
+        });
+        let xy = studio.live_pin_point(PinTarget::Player).unwrap();
+        studio.set_camera_center(xy).unwrap();
+        let plan = studio
+            .plan_live_pin(&LivePinRequest {
+                target: PinTarget::Player,
+                note: "Verify me".into(),
+                category: Default::default(),
+                expected_tick: None,
+            })
+            .unwrap();
+        studio
+            .commit_live_pin(
+                plan,
+                &engine_debug::RgbaImage::solid(640, 360, [30, 80, 50, 255]),
+                &engine_debug::MemoryClipboard::new(),
+                "test",
+            )
+            .unwrap()
+            .pin
+            .comment_dir
+    }
+
+    /// The cancellable verify the dock runs: uncancelled it reports exactly what the blocking
+    /// verify does; cancelled, before it starts or between two ticks, it stops with
+    /// [`REPLAY_CANCELLED`].
+    #[test]
+    fn a_cancelled_verify_stops_with_replay_cancelled() {
+        let data = tempfile::tempdir().unwrap();
+        let pin = sample_pin(data.path(), 130);
+        let whole = verify_studio_pin_with_options(&pin, None, None, false).unwrap();
+        assert!(whole.1.verified_checkpoints >= 2, "{whole:?}");
+        let cancel = JobCancelToken::new();
+        assert_eq!(
+            verify_studio_pin_cancellable(&pin, None, None, false, &cancel),
+            Ok(whole)
+        );
+
+        cancel.cancel();
+        assert_eq!(
+            verify_studio_pin_cancellable(&pin, None, None, false, &cancel),
+            Err(REPLAY_CANCELLED.to_owned())
+        );
+
+        // Between two ticks: the next tick does not run, so the state stays at the last one.
+        let cancel = JobCancelToken::new();
+        let mut game = Cancellable {
+            studio: StudioState::new_with_sample(),
+            cancel: &cancel,
+        };
+        game.studio.start_play().unwrap();
+        let input = json!({"movement": [1.0, 0.0]});
+        game.step(1, &input, &[]).unwrap();
+        let after_one = game.canonical_state().unwrap();
+        cancel.cancel();
+        assert_eq!(game.step(2, &input, &[]), Err(REPLAY_CANCELLED.to_owned()));
+        assert_eq!(game.canonical_state().unwrap(), after_one);
     }
 }

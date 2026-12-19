@@ -115,6 +115,17 @@ All notable changes to the engine repository are documented in this file.
     `engine_debug::debug_pins::store::in_trash` is public. No saved format
     changed: `comments-trash` is local debugger data beside `comments`, which
     older Patina never reads.
+- The Comments dock can verify a pin's replay: Verify replay on a pin with a
+  journal replays it on its own thread, against the saved project and the
+  pin's map, and checks every state digest, as `patina-studio
+  --verify-replay` does. Studio keeps running meanwhile; Cancel stops it at
+  the next tick, and so do opening another project and quitting Studio. The
+  outcome shows in the dock and Studio's console. An agent's `debug_pins`
+  `verify_replay` from a Studio-hosted session still blocks Studio until it
+  ends.
+  - API: `engine_editor::replay` gains `verify_studio_pin_cancellable` and
+    `REPLAY_CANCELLED`; `verify_studio_pin_with_options` calls it with a
+    fresh token and reports as before.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;
