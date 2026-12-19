@@ -1191,6 +1191,11 @@ fn discover_project_follower_stems(root: &Path) -> Vec<String> {
         };
         for entry in rd.flatten() {
             let p = entry.path();
+            // A folder link may lead out of the project (or to `/`): never walk one, as the
+            // PNG lookup's own search does not. File links stay: the lookup checks each.
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) && p.is_dir() {
+                continue;
+            }
             if p.is_file() {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
                     let lower = name.to_ascii_lowercase();
@@ -4583,6 +4588,25 @@ mod external_png_tests {
         assert!(
             !sheet_read(Some(Path::new("../shared/sheet.json"))),
             "a link through a folder link out"
+        );
+    }
+
+    /// The follower search, run while drawing each FollowerSpawn, lists only the project: a
+    /// folder link is not walked, so no folder outside is read. A link to `/` made each walk
+    /// take about 10 s here.
+    #[cfg(unix)]
+    #[test]
+    fn the_follower_search_never_walks_a_folder_link() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("follower_ghost.png"), b"png").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("creatures")).unwrap();
+        std::fs::write(dir.path().join("creatures/follower_fox.png"), b"png").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("creatures/linked")).unwrap();
+        std::os::unix::fs::symlink("/", dir.path().join("everything")).unwrap();
+        assert_eq!(
+            discover_project_follower_stems(dir.path()),
+            ["follower_fox"]
         );
     }
 
