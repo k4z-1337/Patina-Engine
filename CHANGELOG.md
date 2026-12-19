@@ -21,6 +21,8 @@ All notable changes to the engine repository are documented in this file.
   (`search`, `tree` or `none`), `comment_paused` and `playing`; Play and
   pause need the execute grant. `display.stats` carries the frame ID as a
   decimal string and the Stats export text as `log_text`.
+- On macOS, renaming a project file by letter case only (`hero.png` to
+  `hero.PNG`) in Studio or over MCP is no longer refused as an existing file.
 - An agent's lease on Studio's shared map no longer blocks the person's own
   zoom, tool, theme, panels, Play or Stop. The lease still reserves the map.
 

@@ -64,6 +64,30 @@ fn io_error(e: io::Error) -> SceneSdkError {
     SceneSdkError::Io(e.to_string())
 }
 
+/// Whether `dst`, a spelling of `src` that differs only in letter case, names `src` itself
+/// because the volume ignores case (default macOS; Windows is always taken as such). A folder
+/// that lists `dst` under its own exact name holds a second file, as a Linux hard link does.
+fn names_own_file_by_case(src: &Path, dst: &Path) -> Result<bool, SceneSdkError> {
+    if cfg!(windows) {
+        return Ok(true);
+    }
+    let (Ok(a), Ok(b)) = (fs::symlink_metadata(src), fs::symlink_metadata(dst)) else {
+        return Ok(false);
+    };
+    if !crate::document::same_file(&a, &b) {
+        return Ok(false);
+    }
+    let (Some(dir), Some(name)) = (dst.parent(), dst.file_name()) else {
+        return Ok(false);
+    };
+    for entry in fs::read_dir(dir).map_err(io_error)? {
+        if entry.map_err(io_error)?.file_name() == name {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn check_destination(dst: &Path, case_only: bool) -> Result<(), SceneSdkError> {
     if !case_only && dst.try_exists().map_err(io_error)? {
         return Err(SceneSdkError::Io(format!(
@@ -272,7 +296,8 @@ pub fn relocate(
     };
     let src = confined(old)?;
     let dst = confined(new)?;
-    let case_only = cfg!(windows) && old.eq_ignore_ascii_case(new);
+    let case_only = old.eq_ignore_ascii_case(new)
+        && (cfg!(windows) || (old != new && names_own_file_by_case(&src, &dst)?));
     check_destination(&dst, case_only)?;
     if !src.try_exists().map_err(io_error)? {
         return Ok(false);
@@ -542,6 +567,36 @@ mod tests {
             fs::read_to_string(root.join("sprites/hero.json")).unwrap(),
             sheet
         );
+    }
+
+    /// On a case-sensitive volume a name that differs only in case is another file, even a
+    /// hard link to the same one, and a rename onto it is still refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_case_twin_on_a_case_sensitive_volume_is_another_file() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join("sprites")).unwrap();
+        fs::write(root.join("sprites/hero.png"), b"png").unwrap();
+        if root.join("sprites/HERO.png").exists() {
+            return; // A case-insensitive volume: covered by the extension-case test.
+        }
+        fs::hard_link(root.join("sprites/hero.png"), root.join("sprites/HERO.png")).unwrap();
+        let src = root.join("sprites/hero.png");
+        assert!(!names_own_file_by_case(&src, &root.join("sprites/HERO.png")).unwrap());
+        assert!(!names_own_file_by_case(&src, &root.join("sprites/Hero.png")).unwrap());
+        let refused = relocate(
+            root,
+            "sprites/hero.png",
+            "sprites/HERO.png",
+            ProjectItemKind::Sprite,
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("Destination already exists"),
+            "{refused}"
+        );
+        assert!(root.join("sprites/hero.png").is_file());
     }
 
     /// A sibling too large to check is taken for the sheet, as every sibling was before, and
