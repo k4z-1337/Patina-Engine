@@ -66,6 +66,8 @@ pub struct StudioUiInteraction {
     pub(crate) window: WindowStatus,
     /// Both the OS and title button can ask to close before a focused editor sees input.
     pub(crate) close_requested: bool,
+    /// A close waiting one frame for a focused field to blur and save first.
+    blur_before_close: bool,
     pub(crate) visible_panels: Vec<&'static str>,
     pub(crate) drawn_surface: Option<&'static str>,
     pub(crate) compact: bool,
@@ -284,6 +286,11 @@ pub fn draw_studio_ui(
             pending: PendingDestructiveAction::CloseWindow,
         })
     );
+    // Blur before any widget runs, so a field that saves on blur sees it lose focus this frame.
+    let blurred = std::mem::take(&mut ui_state.blur_before_close);
+    if blurred && let Some(id) = root_ui.ctx().memory(|m| m.focused()) {
+        root_ui.ctx().memory_mut(|m| m.surrender_focus(id));
+    }
     draw_studio_ui_frame(
         root_ui,
         studio,
@@ -292,6 +299,20 @@ pub fn draw_studio_ui(
         atlas_tex_id,
         dt_secs,
     );
+    // An operating-system close (Alt+F4, the taskbar) arrives without the click that would
+    // blur a field that saves on blur, so its typed text is not yet unsaved. Blur it at the
+    // start of the next frame and decide then, once.
+    if ui_state.close_requested
+        && !confirming_close
+        && !studio.should_exit_app
+        && !blurred
+        && root_ui.ctx().memory(|m| m.focused()).is_some()
+        && !studio.has_any_unsaved_changes()
+    {
+        ui_state.blur_before_close = true;
+        root_ui.ctx().request_repaint();
+        return;
+    }
     // All editors have now processed this frame's input. A duplicate close
     // request during confirmation must respect the user's answer, including Cancel.
     if std::mem::take(&mut ui_state.close_requested)
@@ -8721,6 +8742,61 @@ pub(crate) mod place_browser_tests {
             w.click(&mut studio, "Discard Unsaved Changes");
             assert!(studio.should_exit_app && studio.modal.is_none());
             assert_eq!(std::fs::read(&path).unwrap(), disk);
+        }
+    }
+
+    /// An operating-system close (Alt+F4, the taskbar) comes without the click that would
+    /// blur a field that saves on blur. Its typed text is kept and the close asks first; a
+    /// clean close still exits.
+    #[test]
+    fn an_os_close_keeps_text_typed_in_a_field_that_saves_on_blur() {
+        for typed in [true, false] {
+            let mut studio = StudioState::new_with_sample();
+            studio.selected_entity = None;
+            studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+                context: Some(engine_scene::viewport::studio::Context::Inspector),
+                properties: Some(true),
+                ..Default::default()
+            });
+            let mut w = studio_window();
+            w.wait(&mut studio, 3);
+            let label = w.rect_where("scene id label", |_, v, _| v == Some("Persistent scene ID"));
+            let field = w
+                .rects_where(|_, _, input| input)
+                .into_iter()
+                .filter(|r| r.top() >= label.top() - 2.0)
+                .min_by(|a, b| a.top().total_cmp(&b.top()))
+                .expect("scene id field");
+            w.click_at(&mut studio, field.center(), egui::PointerButton::Primary);
+            if typed {
+                w.type_text(&mut studio, "probe_scene");
+            }
+            assert!(!studio.has_any_unsaved_changes());
+            w.ui_state.close_requested = true;
+            for _ in 0..3 {
+                w.frame(&mut studio, Vec::new());
+            }
+            let id = studio
+                .doc
+                .properties
+                .get("scene_id")
+                .and_then(|v| v.as_str());
+            if typed {
+                assert!(
+                    !studio.should_exit_app,
+                    "Studio exited and dropped the typed scene ID"
+                );
+                assert_eq!(id, Some("probe_scene"));
+                assert!(matches!(
+                    studio.modal,
+                    Some(StudioModal::UnsavedChangesPrompt {
+                        pending: PendingDestructiveAction::CloseWindow,
+                    })
+                ));
+            } else {
+                assert!(studio.should_exit_app && studio.modal.is_none());
+                assert_eq!(id, None);
+            }
         }
     }
 
