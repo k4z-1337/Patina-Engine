@@ -265,6 +265,12 @@ impl NativeState {
     ) -> Mesh3dFrameStats {
         let key = plan.target;
         let rebuilt = self.targets.as_ref().is_none_or(|t| t.key != key);
+        if rebuilt {
+            // Drop our references to the previous colour/depth set before
+            // allocating its replacement. In-flight frames can still hold
+            // resources until the backend completes their work.
+            self.release_targets();
+        }
         let resample = if key.scaled {
             let pass = self
                 .resample
