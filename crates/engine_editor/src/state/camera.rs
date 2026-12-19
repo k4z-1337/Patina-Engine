@@ -1,24 +1,64 @@
 //! One viewport history and one unshaken logical center travel with each map.
 //! A snapshot is refreshed on a successful change. It never feeds the next projection.
 use super::{GridProjection, StudioState, ViewportCamera};
+use engine_scene::SceneDocument;
 use engine_scene::viewport::{
-    DiagnosticsMode, ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp,
+    DiagnosticsMode, LayerSet, ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp,
+    layers::layer_names,
 };
 use glam::Vec2;
+
+/// A map's layer eyes and locks, by tile-layer index in scene order. The Collision layer's
+/// eye is `camera.show_collision`, never a bit of `hidden`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LayerFlags {
+    pub(crate) hidden: LayerSet,
+    pub(crate) locked: LayerSet,
+}
 
 #[derive(Default)]
 pub(super) struct MapView {
     pub(super) camera: ViewportCamera,
     pub(super) logical: Vec2,
     history: Viewport,
+    /// Eyes and locks, next to the history whose inverses refer to them. INVARIANT: they
+    /// change only through that history (`apply_controls`) or with a restart of it
+    /// ([`Self::reset`], [`Self::sync_layers`]), never by an outside reset, so swapping a
+    /// whole set back on undo is exact.
+    pub(super) layers: LayerFlags,
+    /// The layer names, in scene order, that `layers` indexes.
+    basis: Vec<Box<str>>,
 }
 
 impl MapView {
-    pub(super) fn reset(&mut self, projection: GridProjection) {
+    /// A fresh view of `doc`, whose layer list is the one its eyes and locks index.
+    pub(super) fn of(doc: &SceneDocument) -> Self {
+        Self {
+            basis: layer_names(doc).map(Box::from).collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn reset(&mut self, projection: GridProjection, doc: &SceneDocument) {
         self.history = Viewport::new(projection);
         self.logical = Vec2::ZERO;
         self.camera.projection = projection;
         self.camera.center_world = Vec2::ZERO;
+        self.layers = LayerFlags::default();
+        self.basis = layer_names(doc).map(Box::from).collect();
+    }
+
+    /// Keeps eyes, locks and view history when `doc` has the layer list they index. Otherwise
+    /// the indices would name other layers: clears both, restarts the view history (its
+    /// revision only moves forward) and returns true so the caller can say so.
+    pub(super) fn sync_layers(&mut self, doc: &SceneDocument) -> bool {
+        if layer_names(doc).eq(self.basis.iter().map(AsRef::as_ref)) {
+            return false;
+        }
+        self.layers = LayerFlags::default();
+        self.history.restart_history();
+        self.basis = layer_names(doc).map(Box::from).collect();
+        true
     }
 
     /// An explicit projection change pins this tab's view. Until then it tracks
@@ -57,6 +97,11 @@ impl MapView {
             self.display(status, shake);
         }
         Ok(status)
+    }
+
+    #[cfg(test)]
+    pub(super) fn history(&self) -> &Viewport {
+        &self.history
     }
 
     fn display(&mut self, status: ViewStatus, shake: Vec2) {
@@ -253,6 +298,8 @@ impl StudioState {
         edit: Option<engine_mcp::embed::ViewEdit<'_>>,
     ) -> Result<engine_mcp::embed::LentView<'_>, ViewError> {
         if self.undo.origin() == origin {
+            // A backstop, as on tab activation: eyes and locks index this list's layers.
+            self.sync_layers();
             self.follow_game_projection();
             let status = if let Some(edit) = edit {
                 let allow_execution = edit.allow_execution;
@@ -272,6 +319,15 @@ impl StudioState {
                 scale: self.view.camera.effective_px_scale(),
                 playing: self.pie.is_some(),
             });
+        }
+        // Eyes and locks of a parked map index its own layer list too.
+        if self
+            .parked_maps
+            .values_mut()
+            .find(|tab| tab.undo.origin() == origin)
+            .is_some_and(|tab| tab.view.sync_layers(&tab.doc))
+        {
+            self.log(super::LogLevel::Info, super::LAYERS_RESTARTED);
         }
         let (view, document, game_projection, playing, shake) = {
             let tab = self

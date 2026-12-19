@@ -184,17 +184,33 @@ fn layer_eyes_change_edit_but_not_clean_game_or_play() {
     let has_red = |frame: &[u8]| frame.as_chunks::<4>().0.contains(&quadrant(0, 0));
     for projection in [GridProjection::Orthogonal, ISO] {
         let mut studio = painted_checker(dir.path(), projection);
+        let ground = engine_scene::viewport::layers::layer_index(&studio.doc, "Ground").unwrap();
+        let hide = |studio: &mut StudioState, hidden: bool| {
+            let set = engine_scene::viewport::LayerSet::default().with(ground, hidden);
+            studio
+                .apply_viewport(
+                    &[engine_scene::viewport::ViewportOp::Studio {
+                        controls: engine_scene::viewport::studio::StudioPatch {
+                            hidden_layers: set,
+                            ..Default::default()
+                        },
+                    }],
+                    studio.view_revision(),
+                    false,
+                )
+                .unwrap();
+        };
         let game = shot(&gpu, &mut renderer, &studio);
         assert!(has_red(&game));
         assert!(has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));
-        studio.layer_visibility.insert("Ground".into(), false);
+        hide(&mut studio, true);
         assert!(!has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));
         assert!(
             game == shot(&gpu, &mut renderer, &studio),
             "{projection:?} clean Game"
         );
         studio.start_play().unwrap();
-        assert_eq!(studio.layer_visibility.get("Ground"), Some(&false));
+        assert!(studio.controls().hidden_layers.contains(ground));
         assert!(
             has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)),
             "{projection:?} Play"
@@ -204,7 +220,7 @@ fn layer_eyes_change_edit_but_not_clean_game_or_play() {
 
         // An authored hidden layer stays out of the game even with the Edit eye on.
         studio.doc.layer_mut("Ground").unwrap().visible = false;
-        studio.layer_visibility.insert("Ground".into(), true);
+        hide(&mut studio, false);
         assert!(!has_red(&shot(&gpu, &mut renderer, &studio)));
         studio.start_play().unwrap();
         assert!(!has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));

@@ -120,6 +120,16 @@ pub enum SceneSdkError {
     /// A command that would change nothing refused, saying why; nothing was changed.
     #[error("{0}")]
     NothingToChange(String),
+    /// A tile edit would write a layer the person locked in this map's Studio view
+    /// ([`crate::viewport::layers::refuse_locked`]); nothing was changed. Its stable code is
+    /// [`Self::LAYER_LOCKED`].
+    #[error("Layer '{layer}' is locked — unlock it in the Layers panel before painting.")]
+    LayerLocked {
+        /// The locked layer's name.
+        layer: String,
+        /// Its index in scene order.
+        index: u32,
+    },
     /// Studio's gesture (a drag, a stroke, typing in a field) reached what another actor
     /// changed after it began: this edit and the rest of the gesture were refused, and the
     /// other change stays (ADR-0014 (d)).
@@ -184,6 +194,8 @@ impl SceneSdkError {
     pub const MAP_TARGET_EXISTS: &'static str = "scene_target_exists";
     /// Stable code of [`Self::LdtkOutOfRange`].
     pub const LDTK_OUT_OF_RANGE: &'static str = "ldtk_out_of_range";
+    /// Stable code of [`Self::LayerLocked`].
+    pub const LAYER_LOCKED: &'static str = "layer_locked";
 
     /// The component, field and axis a field refusal names: [`Self::FieldInvalid`], or the
     /// legacy [`Self::ValidationFailed`] (no axis). `None` for any other error.

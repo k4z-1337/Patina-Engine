@@ -408,8 +408,9 @@ fn studios_view_follows_what_agents_change() {
     assert_eq!(studio.selected_entity, None);
 
     // The agent paints; Studio recovers its crash copy on top, which builds on that paint;
-    // the person hides Ground. The agent's cascaded undo takes both back: Studio adopts the
-    // replaced map, every layer shown again as on opening.
+    // the person hides Ground through the view. The agent's cascaded undo takes both back:
+    // Studio adopts the replaced map, whose layer list is the same, so Ground stays hidden
+    // until the person's own Undo view change shows it again.
     let (c, _) = agent(&mut studio, c, |c| {
         let expected = revision(c);
         paint(c, [-11, -11], 4, &expected, true)
@@ -421,7 +422,30 @@ fn studios_view_follows_what_agents_change() {
     )
     .unwrap();
     studio.recover_autosave().unwrap();
-    studio.layer_visibility.insert("Ground".into(), false);
+    let ground = engine_scene::viewport::layers::layer_index(&studio.doc, "Ground").unwrap();
+    let hidden = engine_scene::viewport::LayerSet::default()
+        .with(ground, true)
+        .unwrap();
+    let hidden_layers = |studio: &StudioState| {
+        studio
+            .view_status()
+            .unwrap()
+            .studio_controls
+            .unwrap()
+            .hidden_layers
+    };
+    studio
+        .apply_viewport(
+            &[engine_scene::viewport::ViewportOp::Studio {
+                controls: engine_scene::viewport::studio::StudioPatch {
+                    hidden_layers: Some(hidden),
+                    ..Default::default()
+                },
+            }],
+            studio.view_revision(),
+            false,
+        )
+        .unwrap();
     let (c, undone) = agent(&mut studio, c, |c| {
         let expected = revision(c);
         c.call(
@@ -435,7 +459,15 @@ fn studios_view_follows_what_agents_change() {
         Some(1),
         "{undone}"
     );
-    assert_eq!(studio.layer_visibility.get("Ground"), Some(&true));
+    assert_eq!(hidden_layers(&studio), hidden);
+    studio
+        .apply_viewport(
+            &[engine_scene::viewport::ViewportOp::Undo {}],
+            studio.view_revision(),
+            false,
+        )
+        .unwrap();
+    assert!(hidden_layers(&studio).is_empty());
 
     // Reloaded from disk, the map has a new history at the same path: agents were editing the
     // old one, so sharing ends.

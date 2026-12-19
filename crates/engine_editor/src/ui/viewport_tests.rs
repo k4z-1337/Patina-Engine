@@ -201,7 +201,6 @@ fn view_menu_and_collision_eye_refuse_a_live_gesture_without_changing_visibility
     menu.wait(&mut studio, 2);
     layers.wait(&mut studio, 2);
     let before = studio.view_status().unwrap();
-    let visibility = studio.layer_visibility.clone();
     let gesture = studio.start_gesture();
     menu.click(&mut studio, "View");
     menu.click(&mut studio, "Tile Grid  (H)");
@@ -222,7 +221,6 @@ fn view_menu_and_collision_eye_refuse_a_live_gesture_without_changing_visibility
             .contains("view_gesture_active")
     );
     assert_eq!(studio.view_status().unwrap(), before);
-    assert_eq!(studio.layer_visibility, visibility);
     studio.undo.end_gesture(gesture);
 
     layers.click(&mut studio, "Show Collision layer");
@@ -231,7 +229,81 @@ fn view_menu_and_collision_eye_refuse_a_live_gesture_without_changing_visibility
     studio.execute_command_action(CommandAction::ToggleCollisionOverlay);
     assert!(!studio.camera().show_collision);
     assert_eq!(studio.view_revision(), 2);
-    assert_eq!(studio.layer_visibility, visibility);
+    // The Collision layer's eye is `collision`, never a bit of `hidden_layers`.
+    assert!(studio.controls().hidden_layers.is_empty());
+}
+
+/// The Layers panel's lock and eye are view commands. Each click is one entry in this map's
+/// view history, which Map > Undo view change walks back a press at a time.
+#[test]
+fn layers_panel_eye_and_lock_go_through_view_history() {
+    let mut studio = StudioState::new_with_sample();
+    let mut menu = Window::new(
+        |ui, _, studio, state| draw_title_menu_bar(ui, studio, state),
+        vec2(1600., 900.),
+    );
+    let mut layers = Window::new(
+        |ui, _, studio, _| draw_contextual_layers_panel(ui, studio),
+        vec2(420., 640.),
+    );
+    menu.wait(&mut studio, 2);
+    layers.wait(&mut studio, 2);
+    let at = |name| engine_scene::viewport::layers::layer_index(&studio.doc, name).unwrap();
+    let (ground, decor) = (at("Ground"), at("Decor"));
+    let none = engine_scene::viewport::LayerSet::default();
+    let locked = none.with(ground, true).unwrap();
+    let hidden = none.with(decor, true).unwrap();
+    let flags = |studio: &StudioState| {
+        let controls = studio.view_status().unwrap().studio_controls.unwrap();
+        (controls.hidden_layers, controls.locked_layers)
+    };
+    let scene = studio.undo.revision();
+
+    layers.click(&mut studio, "Lock Ground layer");
+    assert_eq!(studio.view_revision(), 1, "the lock is a view command");
+    assert_eq!(flags(&studio), (none, locked));
+    layers.click(&mut studio, "Show Decor layer");
+    assert_eq!(studio.view_revision(), 2, "the eye is a view command");
+    assert_eq!(flags(&studio), (hidden, locked));
+    assert!(
+        studio
+            .paint_specific_tile_at("Ground", IVec2::ZERO, 6, None)
+            .is_err()
+    );
+    // Checked after each press, not only at the end.
+    for (label, expected, revision) in [
+        ("Undo view change", (none, locked), 3),
+        ("Undo view change", (none, none), 4),
+        ("Redo view change", (none, locked), 5),
+        ("Redo view change", (hidden, locked), 6),
+        ("Undo view change", (none, locked), 7),
+    ] {
+        menu.click(&mut studio, "Map");
+        menu.click(&mut studio, label);
+        assert_eq!(flags(&studio), expected, "{label} to revision {revision}");
+        assert_eq!(studio.view_revision(), revision, "{label}");
+        assert_eq!(studio.undo.revision(), scene, "{label}");
+    }
+    layers.wait(&mut studio, 1);
+    layers.click(&mut studio, "Lock Ground layer");
+    assert_eq!(flags(&studio), (none, none), "a second click unlocks");
+
+    // A live gesture refuses both, and nothing changes.
+    let before = studio.view_status().unwrap();
+    let gesture = studio.start_gesture();
+    for label in ["Lock Ground layer", "Show Decor layer"] {
+        layers.click(&mut studio, label);
+        assert!(
+            studio
+                .last_error_banner
+                .take()
+                .unwrap()
+                .contains("view_gesture_active"),
+            "{label}"
+        );
+        assert_eq!(studio.view_status().unwrap(), before, "{label}");
+    }
+    studio.undo.end_gesture(gesture);
 }
 
 #[test]

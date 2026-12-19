@@ -1364,24 +1364,21 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
         ];
     }
 
+    let flags = studio.layer_flags();
     for layer_name_str in &ordered_layers {
         let layer_name = layer_name_str.as_str();
+        // The index every tile edit on this name resolves to; `None` past the cap, where the
+        // row has no eye or lock.
+        let index = engine_scene::viewport::layers::layer_index(&studio.doc, layer_name)
+            .filter(|&i| i < engine_scene::viewport::MAX_VIEW_LAYERS);
         let is_editing = studio.active_layer == layer_name;
-        let is_collision = layer_name == "Collision";
+        let is_collision = layer_name == engine_scene::viewport::layers::COLLISION_LAYER;
         let is_visible = if is_collision {
             studio.camera().show_collision
         } else {
-            studio
-                .layer_visibility
-                .get(layer_name)
-                .copied()
-                .unwrap_or(true)
+            !index.is_some_and(|i| flags.hidden.contains(i))
         };
-        let is_locked = studio
-            .layer_locked
-            .get(layer_name)
-            .copied()
-            .unwrap_or(false);
+        let is_locked = index.is_some_and(|i| flags.locked.contains(i));
 
         let row_fill = if is_editing {
             p.bg_selected
@@ -1455,12 +1452,16 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                         let lk_resp = ui.interact(
                             lk_rect,
                             Id::unique(("layer_lock_btn", layer_name)),
-                            Sense::click(),
+                            if index.is_some() {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
                         );
                         lk_resp.widget_info(|| {
                             WidgetInfo::selected(
                                 Role::CheckBox,
-                                true,
+                                index.is_some(),
                                 is_locked,
                                 format!("Lock {layer_name} layer"),
                             )
@@ -1476,30 +1477,38 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                             },
                         );
                         paint_focus_ring(ui, &lk_resp, studio.theme);
-                        if lk_resp
-                            .on_hover_text(if is_locked {
-                                format!("Unlock {layer_name} layer")
-                            } else {
-                                format!("Lock {layer_name} layer against edits")
-                            })
-                            .clicked()
-                        {
-                            studio
-                                .layer_locked
-                                .insert(layer_name.to_owned(), !is_locked);
+                        if let Some(i) = index {
+                            if lk_resp
+                                .on_hover_text(if is_locked {
+                                    format!("Unlock {layer_name} layer")
+                                } else {
+                                    format!("Lock {layer_name} layer against edits")
+                                })
+                                .clicked()
+                            {
+                                studio.set_layer_locked(i, !is_locked);
+                            }
+                        } else {
+                            lk_resp.on_hover_text(crate::state::LAYERS_PAST_CAP);
                         }
 
                         // Eye / Eye-Off visibility icon button
                         let (ey_rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                        // The Collision overlay's eye is `collision`, at any index.
+                        let has_eye = is_collision || index.is_some();
                         let ey_resp = ui.interact(
                             ey_rect,
                             Id::unique(("layer_vis_btn", layer_name)),
-                            Sense::click(),
+                            if has_eye {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
                         );
                         ey_resp.widget_info(|| {
                             WidgetInfo::selected(
                                 Role::CheckBox,
-                                true,
+                                has_eye,
                                 is_visible,
                                 format!("Show {layer_name} layer"),
                             )
@@ -1515,7 +1524,9 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                             },
                         );
                         paint_focus_ring(ui, &ey_resp, studio.theme);
-                        if ey_resp
+                        if !has_eye {
+                            ey_resp.on_hover_text(crate::state::LAYERS_PAST_CAP);
+                        } else if ey_resp
                             .on_hover_text(if is_visible {
                                 format!("Hide {layer_name} layer")
                             } else {
@@ -1526,10 +1537,9 @@ fn draw_contextual_layers_panel(ui: &mut Ui, studio: &mut StudioState) {
                             if is_collision {
                                 studio
                                     .execute_command_action(CommandAction::ToggleCollisionOverlay);
-                            } else {
-                                studio
-                                    .layer_visibility
-                                    .insert(layer_name.to_owned(), !is_visible);
+                            } else if let Some(i) = index {
+                                // Shown means not hidden.
+                                studio.set_layer_hidden(i, is_visible);
                             }
                         }
                     });

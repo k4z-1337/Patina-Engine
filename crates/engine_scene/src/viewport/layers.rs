@@ -202,6 +202,15 @@ impl std::fmt::Display for LayerLocked {
     }
 }
 
+impl From<LayerLocked> for crate::SceneSdkError {
+    fn from(locked: LayerLocked) -> Self {
+        Self::LayerLocked {
+            layer: locked.layer,
+            index: locked.index,
+        }
+    }
+}
+
 /// Refuses the first edit that writes a tile layer in `locked`: a paint, fill or tileset change
 /// on it, or a terrain paint on it or on its display layer. Entity, component, scene property
 /// and asset path edits never write tiles and pass. Layer names resolve as

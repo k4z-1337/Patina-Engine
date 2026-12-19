@@ -228,10 +228,18 @@ mod camera;
 #[cfg(not(target_family = "wasm"))]
 mod diamond_sprites;
 pub(crate) mod game_projection;
+#[cfg(test)]
+mod layer_tests;
 #[cfg(not(target_family = "wasm"))]
 mod particles;
 mod workspace;
 use camera::MapView;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use workspace::LAYERS_PAST_CAP;
+
+/// Logged when a whole replaced map brought another layer list ([`StudioState::sync_layers`]).
+const LAYERS_RESTARTED: &str =
+    "Layer list changed; view history restarted, every layer shown and unlocked.";
 
 /// Seconds of unsaved edits before Studio writes a crash-recovery copy.
 #[cfg(not(target_family = "wasm"))]
@@ -1042,8 +1050,6 @@ pub(crate) struct MapTabState {
     secondary_selection: BTreeSet<SceneEntityId>,
     cursor_tile: IVec2,
     active_layer: String,
-    layer_visibility: BTreeMap<String, bool>,
-    layer_locked: BTreeMap<String, bool>,
     pending_fit_to_map: bool,
     autosave_timer_secs: f32,
     problems: Vec<ValidationProblem>,
@@ -1062,7 +1068,7 @@ impl MapTabState {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn new(doc: SceneDocument, scene_path: PathBuf) -> Self {
         let mut view = MapView::default();
-        view.reset(doc.game_projection().unwrap_or_default());
+        view.reset(doc.game_projection().unwrap_or_default(), &doc);
         Self {
             scene_path,
             selected_entity: doc.entities.keys().next().copied(),
@@ -1071,16 +1077,6 @@ impl MapTabState {
                 .tile_layers
                 .first()
                 .map_or_else(|| "Ground".to_owned(), |l| l.name.clone()),
-            layer_visibility: doc
-                .tile_layers
-                .iter()
-                .map(|l| (l.name.clone(), l.name != "Collision"))
-                .collect(),
-            layer_locked: doc
-                .tile_layers
-                .iter()
-                .map(|l| (l.name.clone(), false))
-                .collect(),
             doc,
             undo: studio_history(true),
             play_pair: Default::default(),
@@ -1112,8 +1108,6 @@ impl MapTabState {
         active.stamp_corner = None;
         swap(&mut self.cursor_tile, &mut active.cursor_tile);
         swap(&mut self.active_layer, &mut active.active_layer);
-        swap(&mut self.layer_visibility, &mut active.layer_visibility);
-        swap(&mut self.layer_locked, &mut active.layer_locked);
         swap(&mut self.pending_fit_to_map, &mut active.pending_fit_to_map);
         swap(
             &mut self.autosave_timer_secs,
@@ -1193,10 +1187,6 @@ pub struct StudioState {
     pub active_tool: StudioTool,
     /// Active tile layer name (`"Ground"`, `"Decor"`, `"Collision"`).
     pub active_layer: String,
-    /// Per-layer visibility toggles in the Viewport.
-    pub layer_visibility: BTreeMap<String, bool>,
-    /// Per-layer write-lock toggles preventing accidental edits (`studio-map-editor.md`).
-    pub layer_locked: BTreeMap<String, bool>,
     /// Brush square cell footprint (`1`, `2`, or `3` for `1×1`, `2×2`, `3×3`).
     pub brush_footprint: u8,
     /// Selected tile ID (`1..=8`) in the Tile Palette.
@@ -1381,7 +1371,7 @@ impl StudioState {
     fn reset_map_history(&mut self, saved: bool) {
         self.reset_document_history(saved);
         self.view
-            .reset(self.doc.game_projection().unwrap_or_default());
+            .reset(self.doc.game_projection().unwrap_or_default(), &self.doc);
     }
 
     fn reset_document_history(&mut self, saved: bool) {
@@ -1422,12 +1412,7 @@ impl StudioState {
         let mut scripts = ScriptWorkspaceState::new_with_sample();
         scripts.owner_entity = first_npc;
 
-        let mut layer_visibility = BTreeMap::new();
-        let mut layer_locked = BTreeMap::new();
-        for l in &doc.tile_layers {
-            layer_visibility.insert(l.name.clone(), l.name != "Collision");
-            layer_locked.insert(l.name.clone(), false);
-        }
+        let view = MapView::of(&doc);
 
         let mut studio = Self {
             doc,
@@ -1444,8 +1429,6 @@ impl StudioState {
             stamp_corner: None,
             active_tool: StudioTool::Brush,
             active_layer: "Ground".to_owned(),
-            layer_visibility,
-            layer_locked,
             brush_footprint: 1,
             selected_tile_id: 3, // Dirt Path ready to paint out of the box
             selected_prefab_id: FRESH_PLACE_PREFAB.to_owned(),
@@ -1457,7 +1440,7 @@ impl StudioState {
             simple_tab: SimpleTab::Tiles,
             bottom_tab: BottomTab::TilePalette,
             theme: StudioTheme::PatinaDark,
-            view: MapView::default(),
+            view,
             pending_fit_to_map: true,
             restore_focus_after_stop: false,
             #[cfg(not(target_family = "wasm"))]
@@ -1922,7 +1905,6 @@ impl StudioState {
         }
         let title = imported.name.clone();
         self.doc = imported;
-        self.sync_layer_visibility();
         self.active_layer = self
             .doc
             .tile_layers
@@ -1967,7 +1949,6 @@ impl StudioState {
         }
         let title = imported.name.clone();
         self.doc = imported;
-        self.sync_layer_visibility();
         self.active_layer = self
             .doc
             .tile_layers
@@ -2396,7 +2377,6 @@ impl StudioState {
             self.stop_play();
         }
         self.doc = build_meadowbrook_sample_scene(&self.registry, &self.prefabs);
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2452,7 +2432,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(steward_id);
         self.scripts.active_script = Some(steward_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2522,7 +2501,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(anchor_id);
         self.scripts.active_script = Some(anchor_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2592,7 +2570,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(clerk_id);
         self.scripts.active_script = Some(clerk_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2662,7 +2639,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(gate_id);
         self.scripts.active_script = Some(gate_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2732,7 +2708,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(board_id);
         self.scripts.active_script = Some(digest_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2811,7 +2786,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(board_id);
         self.scripts.active_script = Some(errand_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2881,7 +2855,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(ring_id);
         self.scripts.active_script = Some(trial_script);
         self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -2931,7 +2904,6 @@ impl StudioState {
             self.stop_play();
         }
         self.doc = maps::blank(&name, tile_size, &self.registry, &self.prefabs);
-        self.sync_layer_visibility();
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -3040,13 +3012,11 @@ impl StudioState {
         Err(err)
     }
 
-    fn sync_layer_visibility(&mut self) {
-        self.layer_visibility.clear();
-        self.layer_locked.clear();
-        for l in &self.doc.tile_layers {
-            self.layer_visibility
-                .insert(l.name.clone(), l.name != "Collision");
-            self.layer_locked.insert(l.name.clone(), false);
+    /// Keeps the open map's eyes, locks and view history when its layer list is the one they
+    /// index, and restarts them, saying so, when a whole replaced map brought another list.
+    pub(crate) fn sync_layers(&mut self) {
+        if self.view.sync_layers(&self.doc) {
+            self.log(LogLevel::Info, LAYERS_RESTARTED);
         }
     }
 
@@ -3177,14 +3147,22 @@ impl StudioState {
         self.pending_fit_to_map = false;
     }
 
-    pub(crate) fn guard_layer_writable(&mut self, layer_name: &str) -> Result<(), SceneSdkError> {
-        if self.layer_locked.get(layer_name).copied().unwrap_or(false) {
-            let msg = format!(
-                "Layer '{layer_name}' is locked — unlock it in the Layers panel before painting."
-            );
+    /// Refuses `edits` when one writes a layer locked in this map's view, a terrain paint's
+    /// display layer included. The check is the shared one
+    /// ([`engine_scene::viewport::layers::refuse_locked`]) that agents' tile edits are to get
+    /// too. Undo and redo never come here.
+    pub(crate) fn guard_layers_writable(
+        &mut self,
+        edits: &[SceneEdit],
+    ) -> Result<(), SceneSdkError> {
+        if let Err(locked) =
+            engine_scene::viewport::layers::refuse_locked(&self.doc, self.view.layers.locked, edits)
+        {
+            let error = SceneSdkError::from(locked);
+            let msg = error.to_string();
             self.last_error_banner = Some(msg.clone());
-            self.log(LogLevel::Warn, msg.clone());
-            return Err(SceneSdkError::Io(msg));
+            self.log(LogLevel::Warn, msg);
+            return Err(error);
         }
         Ok(())
     }
@@ -3239,10 +3217,13 @@ impl StudioState {
     pub fn set_layer_tileset(&mut self, path: &str) -> Result<(), SceneSdkError> {
         self.guard_map_edit("Set tileset")?;
         let name = self.active_layer.clone();
-        self.guard_layer_writable(&name)?;
         // What a person types is tidied first; the spelling itself is the shared check MCP's
         // `layer.tileset.set` makes too.
         let path = path.trim().replace('\\', "/");
+        self.guard_layers_writable(&[SceneEdit::SetTileset {
+            layer: name.clone(),
+            path: (!path.is_empty()).then(|| path.clone()),
+        }])?;
         if !path.is_empty()
             && let Err(reason) = engine_scene::check_tileset_path(&path)
         {
@@ -3305,7 +3286,12 @@ impl StudioState {
             );
         }
         self.guard_map_edit("Paint Tile")?;
-        self.guard_layer_writable(&layer_name)?;
+        // Every cell of the footprint is a `tile.paint` on this layer, as at its anchor.
+        self.guard_layers_writable(&[SceneEdit::Paint {
+            layer: layer_name.clone(),
+            cell: coord.into(),
+            tile: self.selected_tile_id,
+        }])?;
         let Some(layer) = self.doc.layer(&layer_name) else {
             return Err(SceneSdkError::UnknownLayer(layer_name));
         };
@@ -3361,15 +3347,6 @@ impl StudioState {
         stroke_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
         self.guard_map_edit("Paint Tile")?;
-        self.guard_layer_writable(layer_name)?;
-        let existing = self
-            .doc
-            .layer(layer_name)
-            .map(|l| l.get_tile(coord))
-            .unwrap_or(0);
-        if existing == tile_id {
-            return Ok(());
-        }
         let edit = if engine_scene::terrain::is_source(&self.doc, layer_name) {
             SceneEdit::Terrain {
                 layer: layer_name.to_owned(),
@@ -3384,6 +3361,16 @@ impl StudioState {
                 tile: tile_id,
             }
         };
+        // A terrain paint writes its display layer too, so a lock there refuses it.
+        self.guard_layers_writable(std::slice::from_ref(&edit))?;
+        let existing = self
+            .doc
+            .layer(layer_name)
+            .map(|l| l.get_tile(coord))
+            .unwrap_or(0);
+        if existing == tile_id {
+            return Ok(());
+        }
         edit.execute(
             &mut self.undo,
             &mut self.doc,
@@ -3410,7 +3397,13 @@ impl StudioState {
     pub fn flood_fill_at(&mut self, start_coord: IVec2) -> Result<usize, SceneSdkError> {
         self.guard_map_edit("Flood Fill")?;
         let layer_name = self.active_layer.clone();
-        self.guard_layer_writable(&layer_name)?;
+        // The serializable edit MCP's `transaction_apply` runs as `tile.fill`.
+        let fill = SceneEdit::Fill {
+            layer: layer_name.clone(),
+            cell: start_coord.into(),
+            tile: self.selected_tile_id,
+        };
+        self.guard_layers_writable(std::slice::from_ref(&fill))?;
         let Some(layer) = self.doc.layer(&layer_name) else {
             return Err(SceneSdkError::UnknownLayer(layer_name));
         };
@@ -3419,13 +3412,7 @@ impl StudioState {
         if count == 0 {
             return Ok(0);
         }
-        // The serializable edit MCP's `transaction_apply` runs as `tile.fill`.
-        SceneEdit::Fill {
-            layer: layer_name.clone(),
-            cell: start_coord.into(),
-            tile: self.selected_tile_id,
-        }
-        .execute(
+        fill.execute(
             &mut self.undo,
             &mut self.doc,
             &self.registry,
@@ -4561,7 +4548,6 @@ impl StudioState {
         }
         self.scripts.active_script = referenced_scripts.first().cloned();
         self.scripts.owner_entity = None;
-        self.sync_layer_visibility();
         self.scene_path = path.to_path_buf();
         self.play_pair = Default::default();
         self.reset_map_history(true);
@@ -4677,9 +4663,10 @@ impl StudioState {
 
     #[cfg(not(target_family = "wasm"))]
     /// Fits Studio's view state to a map replaced whole (recovered, or its recovery undone or
-    /// redone): every layer shown and unlocked as on opening, and a selection that exists.
+    /// redone): eyes, locks and view history kept for the same layer list and restarted for
+    /// another ([`Self::sync_layers`]), and a selection that exists.
     pub(crate) fn adopt_replaced_map(&mut self) {
-        self.sync_layer_visibility();
+        self.sync_layers();
         self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
@@ -7081,6 +7068,9 @@ end
         // A queued keyboard handoff belongs to the frame of the map that requested it.
         self.clear_file_focus_request();
         next.swap_with_active(self);
+        // A backstop: no edit changes a layer list, but a parked map's eyes and locks must
+        // never index another list's layers.
+        self.sync_layers();
         // An agent sharing the map may have changed it while it waited in its tab: nothing it
         // deleted stays selected or owns the script pane.
         let exists = |id: &SceneEntityId| self.doc.entities.contains_key(id);
@@ -7627,7 +7617,7 @@ end
         self.selected_entity = self
             .selected_entity
             .filter(|id| self.doc.entities.contains_key(id));
-        self.sync_layer_visibility();
+        self.sync_layers();
         self.refresh_validation();
         self.autosave_timer_secs = 0.0;
         Ok(())

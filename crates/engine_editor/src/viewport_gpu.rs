@@ -2394,23 +2394,22 @@ impl WgpuViewportRenderer {
                 last.min(map_max.saturating_sub(IVec2::ONE).max(map_min)),
             )
         };
-        let visible = |layer: &engine_scene::TileLayerDoc| {
+        let hidden = studio.layer_flags().hidden;
+        // `index` is the layer's place in scene order, `None` past the eye's cap.
+        let visible = |layer: &engine_scene::TileLayerDoc, index: Option<u32>| {
             // Match the game's starter and own-tileset passes. Collision is
             // drawn separately below. Layer eyes belong to the Edit viewport.
             let art = layer.visible && layer.kind != engine_scene::SceneLayerKind::IntGrid;
             if hide_editor_chrome || studio.pie.is_some() {
                 return art;
             }
-            let eye = studio
-                .layer_visibility
-                .get(&layer.name)
-                .copied()
-                .unwrap_or(layer.visible);
+            let eye = !index.is_some_and(|i| hidden.contains(i));
             // Orthogonal editing can show imported logic as schematic tiles.
             eye && (!diamond_map || art)
         };
+        let index_of = |name| engine_scene::viewport::layers::layer_index(&studio.doc, name);
         if let Some(ground) = studio.doc.layer("Ground")
-            && visible(ground)
+            && visible(ground, index_of("Ground"))
             && !draw_own_tileset(self, ground)
         {
             let layout = studio.grid_for(&ground.name);
@@ -2463,7 +2462,7 @@ impl WgpuViewportRenderer {
         }
 
         if let Some(decor) = studio.doc.layer("Decor")
-            && visible(decor)
+            && visible(decor, index_of("Decor"))
             && !draw_own_tileset(self, decor)
         {
             let layout = studio.grid_for(&decor.name);
@@ -2513,11 +2512,12 @@ impl WgpuViewportRenderer {
         }
 
         // Render any additional imported tile layers (`Terrain`, `Tufts`, `Flowers`, etc.) when visible.
-        for extra_layer in &studio.doc.tile_layers {
+        for (at, extra_layer) in studio.doc.tile_layers.iter().enumerate() {
             if matches!(extra_layer.name.as_str(), "Ground" | "Decor" | "Collision") {
                 continue;
             }
-            if !visible(extra_layer) || draw_own_tileset(self, extra_layer) {
+            if !visible(extra_layer, u32::try_from(at).ok()) || draw_own_tileset(self, extra_layer)
+            {
                 continue;
             }
             let layout = studio.grid_for(&extra_layer.name);

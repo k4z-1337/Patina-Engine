@@ -978,16 +978,31 @@ mod tests {
         studio.fit_camera_to_map(Vec2::new(720.0, 460.0));
         assert_eq!(studio.camera().scale(), 1.0);
 
-        // Locking Ground prevents painting without mutating scene or undo stack.
+        // Locking Ground (a view command) prevents painting without mutating scene or undo stack.
         let before_lock = studio.doc.clone();
-        studio.layer_locked.insert("Ground".to_owned(), true);
+        let ground = engine_scene::viewport::layers::layer_index(&studio.doc, "Ground").unwrap();
+        studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            locked_layers: engine_scene::viewport::LayerSet::default().with(ground, true),
+            ..Default::default()
+        });
+        assert_eq!(studio.view_revision(), 1);
         studio.selected_tile_id = 7;
-        assert!(studio.paint_tile_at(IVec2::ZERO, None).is_err());
+        assert!(matches!(
+            studio.paint_tile_at(IVec2::ZERO, None),
+            Err(engine_scene::SceneSdkError::LayerLocked { index, .. }) if index == ground
+        ));
         assert_eq!(studio.doc, before_lock);
         assert_eq!(studio.undo.undo_len(), 0);
 
-        // Unlocking Ground + 2x2 footprint commits 4 cells as a single undoable command.
-        studio.layer_locked.insert("Ground".to_owned(), false);
+        // Undo view change unlocks Ground; a 2x2 footprint commits 4 cells as a single
+        // undoable command.
+        studio
+            .apply_viewport(
+                &[engine_scene::viewport::ViewportOp::Undo {}],
+                studio.view_revision(),
+                false,
+            )
+            .unwrap();
         studio.brush_footprint = 2;
         studio.paint_tile_at(IVec2::new(0, 0), None).unwrap();
         assert_eq!(studio.undo.undo_len(), 1);

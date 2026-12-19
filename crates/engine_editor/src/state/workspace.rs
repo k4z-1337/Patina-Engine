@@ -2,11 +2,7 @@
 //! shared viewport command. A popup can show connection instructions. Nothing
 //! here grants access to a project or adds an agent to a session.
 use super::{BottomTab, SimpleTab, StudioState, StudioTheme, StudioTool, UiMode};
-use engine_scene::viewport::{
-    LayerSet, MAX_VIEW_LAYERS, ViewError, ViewportOp,
-    layers::{COLLISION_LAYER, layer_index, layer_names},
-    studio::*,
-};
+use engine_scene::viewport::{ViewError, ViewportOp, studio::*};
 
 #[derive(Default)]
 pub(crate) struct Workspace {
@@ -113,22 +109,9 @@ impl StudioState {
             zoom: zoom_at(camera.zoom_index),
             playing: self.pie.is_some(),
             comment_paused: self.comment_paused(),
-            hidden_layers: self.layer_set(|s, name| {
-                name != COLLISION_LAYER && s.layer_visibility.get(name) == Some(&false)
-            }),
-            locked_layers: self.layer_set(|s, name| s.layer_locked.get(name) == Some(&true)),
+            hidden_layers: self.view.layers.hidden,
+            locked_layers: self.view.layers.locked,
         }
-    }
-
-    /// The addressable layers, by scene index, for which `on` holds. A duplicate name counts
-    /// once, at its first layer, as every tile edit resolves it.
-    fn layer_set(&self, on: impl Fn(&Self, &str) -> bool) -> LayerSet {
-        (0..MAX_VIEW_LAYERS)
-            .zip(layer_names(&self.doc))
-            .filter(|&(i, name)| layer_index(&self.doc, name) == Some(i) && on(self, name))
-            .fold(LayerSet::default(), |set, (i, _)| {
-                set.with(i, true).unwrap_or(set)
-            })
     }
 
     pub(crate) fn set_workspace(&mut self, controls: StudioPatch) {
@@ -257,21 +240,56 @@ impl StudioState {
             };
             self.pending_fit_to_map = false;
         }
-        // The Collision layer's eye is `collision` above, never a hidden bit.
-        if old.hidden_layers != next.hidden_layers || old.locked_layers != next.locked_layers {
-            for (i, name) in (0..MAX_VIEW_LAYERS).zip(layer_names(&self.doc)) {
-                if layer_index(&self.doc, name) != Some(i) {
-                    continue;
-                }
-                if old.hidden_layers != next.hidden_layers && name != COLLISION_LAYER {
-                    self.layer_visibility
-                        .insert(name.to_owned(), !next.hidden_layers.contains(i));
-                }
-                if old.locked_layers != next.locked_layers {
-                    self.layer_locked
-                        .insert(name.to_owned(), next.locked_layers.contains(i));
-                }
-            }
+        // Checked against this map's layers before the history took them (`apply_desktop`).
+        self.view.layers.hidden = next.hidden_layers;
+        self.view.layers.locked = next.locked_layers;
+    }
+}
+
+/// Why a row past [`engine_scene::viewport::MAX_VIEW_LAYERS`] has no eye or lock.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const LAYERS_PAST_CAP: &str = "Eye and lock cover the first 256 layers";
+const _: () = assert!(engine_scene::viewport::MAX_VIEW_LAYERS == 256);
+
+// The Layers panel and the Edit viewport are desktop Studio.
+#[cfg(not(target_family = "wasm"))]
+impl StudioState {
+    /// Tile layer `index`'s eye (`hidden`) and lock in this map's view: what the Layers panel
+    /// draws and the Edit viewport shows.
+    pub(crate) fn layer_flags(&self) -> super::camera::LayerFlags {
+        self.view.layers
+    }
+
+    /// The Layers panel's eye of tile layer `index`: hides or shows it through this map's view
+    /// history, as `viewport.studio` `hidden_layers` does. A refusal (a live gesture, the
+    /// Collision layer, whose eye is `collision`) goes to the banner.
+    pub(crate) fn set_layer_hidden(&mut self, index: u32, hidden: bool) {
+        let set = self.view.layers.hidden.with(index, hidden);
+        self.set_layer_patch(set, |set| StudioPatch {
+            hidden_layers: Some(set),
+            ..Default::default()
+        });
+    }
+
+    /// The Layers panel's lock of tile layer `index`, through this map's view history as
+    /// `viewport.studio` `locked_layers` does.
+    pub(crate) fn set_layer_locked(&mut self, index: u32, locked: bool) {
+        let set = self.view.layers.locked.with(index, locked);
+        self.set_layer_patch(set, |set| StudioPatch {
+            locked_layers: Some(set),
+            ..Default::default()
+        });
+    }
+
+    fn set_layer_patch(
+        &mut self,
+        set: Option<engine_scene::viewport::LayerSet>,
+        patch: impl FnOnce(engine_scene::viewport::LayerSet) -> StudioPatch,
+    ) {
+        match set {
+            Some(set) => self.set_workspace(patch(set)),
+            // The panel disables rows past the cap; nothing else asks for them.
+            None => self.last_error_banner = Some(LAYERS_PAST_CAP.to_owned()),
         }
     }
 }

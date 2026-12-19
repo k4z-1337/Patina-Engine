@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use engine_editor::StudioState;
 use engine_scene::SceneDocument;
+use engine_scene::viewport::{LayerSet, ViewportOp, layers::layer_index, studio::StudioPatch};
 use glam::{IVec2, Vec2};
 
 const A: &str = "scenes/meadowbrook.scene.json";
@@ -49,6 +50,15 @@ impl Drop for Project {
     }
 }
 
+fn locked_layers(studio: &StudioState) -> LayerSet {
+    studio
+        .view_status()
+        .unwrap()
+        .studio_controls
+        .unwrap()
+        .locked_layers
+}
+
 fn tab(studio: &StudioState, path: &str) -> usize {
     studio
         .files
@@ -76,8 +86,29 @@ fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
     studio.active_layer = "Decor".into();
     studio.pending_fit_to_map = false;
     studio.autosave_timer_secs = 42.0;
-    studio.layer_locked.insert("Collision".into(), true);
+    let collision = layer_index(&studio.doc, "Collision").unwrap();
+    let locked = LayerSet::default().with(collision, true).unwrap();
+    studio
+        .apply_viewport(
+            &[ViewportOp::Studio {
+                controls: StudioPatch {
+                    locked_layers: Some(locked),
+                    ..Default::default()
+                },
+            }],
+            studio.view_revision(),
+            false,
+        )
+        .unwrap();
     studio.open_project_file(B);
+    // B has its own eyes, locks and view history: nothing there undoes A's lock.
+    assert_eq!(locked_layers(&studio), LayerSet::default());
+    assert!(!studio.view_status().unwrap().can_undo);
+    assert!(
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+            .is_err()
+    );
     assert_eq!(studio.scene_path, project.0.join(B));
     assert_eq!(studio.doc.name, "Cabin");
     assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(tile), 0);
@@ -97,7 +128,8 @@ fn files_and_tabs_restore_each_maps_draft_history_camera_and_cursor() {
     assert_eq!(studio.cursor_tile, IVec2::new(-2, 11));
     assert_eq!(studio.camera().center_world, Vec2::new(81.0, 43.0));
     assert_eq!(studio.active_layer, "Decor");
-    assert!(studio.layer_locked["Collision"]);
+    assert_eq!(locked_layers(&studio), locked);
+    assert!(studio.view_status().unwrap().can_undo);
     assert_eq!(studio.autosave_timer_secs, 42.0);
     assert!(!studio.pending_fit_to_map);
     studio.undo().unwrap();

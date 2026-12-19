@@ -120,7 +120,12 @@ impl StudioState {
     ) -> Result<(), SceneSdkError> {
         self.guard_map_edit("Paste tile stamp")?;
         let name = self.active_layer.clone();
-        self.guard_layer_writable(&name)?;
+        // Every stamp cell is a `tile.paint` on this layer, as at its anchor.
+        self.guard_layers_writable(&[SceneEdit::Paint {
+            layer: name.clone(),
+            cell: anchor.into(),
+            tile: 0,
+        }])?;
         let stamp = self
             .tile_stamp
             .as_ref()
@@ -241,8 +246,15 @@ mod tests {
         }
         s.undo().unwrap();
         assert_eq!(s.doc, original);
-        s.layer_locked.insert("Ground".into(), true);
-        assert!(s.paste_tile_stamp(IVec2::ZERO, None).is_err());
+        let ground = engine_scene::viewport::layers::layer_index(&s.doc, "Ground").unwrap();
+        s.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            locked_layers: engine_scene::viewport::LayerSet::default().with(ground, true),
+            ..Default::default()
+        });
+        assert!(matches!(
+            s.paste_tile_stamp(IVec2::ZERO, None),
+            Err(SceneSdkError::LayerLocked { index, .. }) if index == ground
+        ));
         assert_eq!(s.doc, original);
         assert!(s.copy_tile_stamp(IVec2::MIN, IVec2::MAX).is_err());
     }
