@@ -145,7 +145,7 @@ impl CueLimiterState {
                     .filter(|&&t| t.saturating_add(limit.window_ticks) > tick)
                     .count()
             });
-            if in_window >= limit.per_window as usize {
+            if count_u64(in_window) >= u64::from(limit.per_window) {
                 return Err(CameraCueDropReason::RecipientWindow);
             }
             self.recent.entry(to).or_default().push(tick);
@@ -1444,6 +1444,7 @@ where
         commands: Vec::new(),
         camera: Vec::new(),
         timers: Vec::new(),
+        pending_timers,
         instructions: 0,
         call_depth: 0,
         nesting: 0,
@@ -1454,6 +1455,7 @@ where
 
     let _ = vm.exec_block(&handler.body, &mut locals)?;
 
+    // Each `after` checks the timer cap as it runs, with its own span; this is the backstop.
     // The timer cap is checked here, before anything is staged, so a refused invocation never
     // becomes state a later invocation in the same tick builds on. `pending_timers` is what the
     // instance has queued after every earlier commit in canonical order, on either path.
@@ -1579,6 +1581,8 @@ struct InvocationVm<'a> {
     commands: Vec<(String, BTreeMap<String, ScriptValue>)>,
     camera: Vec<(u64, ScriptCameraKind)>,
     timers: Vec<(u64, String, BTreeMap<String, ScriptValue>)>,
+    /// Timers the instance already has queued, which [`Self::timers`] adds to.
+    pending_timers: u64,
     instructions: u32,
     call_depth: u32,
     /// Blocks and expressions being evaluated, nested; see [`MAX_VM_NESTING`].
@@ -1781,7 +1785,18 @@ impl<'a> InvocationVm<'a> {
                         format!("`after {d} ticks` is invalid; delay must be at least 1."),
                     ));
                 }
-                let Some(due) = self.tick.checked_add(d as u64) else {
+                // Stop at the `after` that goes over the cap, before it allocates anything.
+                if self
+                    .pending_timers
+                    .saturating_add(count_u64(self.timers.len()))
+                    >= u64::from(self.limits.max_timers_per_instance)
+                {
+                    let mut refused = timer_cap_diagnostic(self.self_id, self.limits);
+                    refused.span = *span;
+                    return Err(Box::new(refused));
+                }
+                // `d >= 1`, so its magnitude is the value itself.
+                let Some(due) = self.tick.checked_add(d.unsigned_abs()) else {
                     return Err(self.rt_err(
                         *span,
                         "Timer due tick overflow",

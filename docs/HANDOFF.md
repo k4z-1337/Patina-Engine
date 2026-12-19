@@ -156,6 +156,9 @@
     - A Ctrl+Brush stamp released past the cells now says why it was dropped.
     - The grid-line range keeps its old saturating bounds: it draws lines and edits nothing.
     - The egui check covers the focused map too. That half failed without the pass-through.
+- **A script stops at the `after` that goes over its timer cap (scripting P1-5a).** `after N ticks emit …` checked `max_timers_per_instance` only once the whole handler had run, with an empty span. `repeat 1000` scheduling a timer each time allocated every timer, or spent the instruction budget first and was refused for that instead. Each `after` now checks the cap, timers already queued included, before it allocates anything. It is refused with PS0201 "Timer queue limit exceeded" at its own line, and the end-of-handler check stays as a backstop. The camera-cue window and the due tick now compare as fixed-width `u64`, no longer through `as` (pointer-width rule 5). Checks in `engine_script/tests/timer_cap.rs` both failed before:
+  - `a_handler_stops_at_the_timer_that_goes_over_the_cap`;
+  - `timers_already_queued_count_toward_the_cap`.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 
