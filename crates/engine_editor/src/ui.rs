@@ -3540,14 +3540,19 @@ fn draw_viewport_overlays(
         let (lo, hi) = (bmin.as_i64vec2(), bmax.as_i64vec2());
         let w_tiles = (hi.x - lo.x + 1).max(1);
         let h_tiles = (hi.y - lo.y + 1).max(1);
-        let bl_px = studio.camera().world_to_screen(
-            glam::I64Vec2::new(lo.x, hi.y + 1).as_vec2() * ts,
-            vp_px_vec,
-            ts,
-        );
+        // On a diamond the lower-left world corner is the left tip.
+        // The lower-right corner gives the bottom edge in both projections.
+        let far = hi + glam::I64Vec2::ONE;
+        let project = |corner: glam::I64Vec2| {
+            studio
+                .camera()
+                .world_to_screen(corner.as_vec2() * ts, vp_px_vec, ts)
+        };
+        let left = project(glam::I64Vec2::new(lo.x, far.y));
+        let bottom = project(far);
         let cap_pos = Pos2::new(
-            rect.min.x + bl_px.x / ppp,
-            rect.min.y + bl_px.y / ppp + 10.0,
+            rect.min.x + left.x / ppp,
+            rect.min.y + bottom.y / ppp + 10.0,
         );
         if rect.shrink(8.0).contains(cap_pos) {
             ui.painter().text(
