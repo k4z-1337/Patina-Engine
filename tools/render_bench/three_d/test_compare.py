@@ -48,7 +48,18 @@ class CompareTests(unittest.TestCase):
         path.write_text(json.dumps(body), encoding="utf-8")
         path.with_suffix(".rgba").write_bytes(rgba)
         path.with_suffix(".png").write_bytes(compare.png(width, height, rgba))
+        if body["backend"] in ("webgpu", "webgl2"):
+            path.with_suffix(".canvas.png").write_bytes(compare.png(width, height, rgba))
         return path
+
+    def test_missing_and_transparent_presentation_leave_offscreen_data_unranked(self):
+        self.save("first").with_suffix(".canvas.png").unlink()
+        self.save("second", run=2).with_suffix(".canvas.png").write_bytes(
+            compare.png(320, 180, b"\x00" * (320 * 180 * 4)))
+        row = scene_row(self.run_cli(0), device_class="software", backend="webgpu", scene="flat", mode="control")
+        self.assertIn("B1 missing surface evidence", row["issues"])
+        self.assertIn("B2 presentation failed, 57600 nonopaque surface pixels", row["issues"])
+        self.assertEqual(row["B"]["metrics"]["cpu_ns"]["samples"], 240)
 
     def run_cli(self, expected):
         with redirect_stderr(io.StringIO()) as errors:
@@ -108,6 +119,49 @@ class CompareTests(unittest.TestCase):
         self.assertFalse(any(probe["B"]["metrics"].values()))
         self.assertNotIn("B input or image varied across repeats", control["issues"])
         self.assertEqual(control["B"]["metrics"]["cpu_ns"]["samples"], 120)
+
+    def test_callback_cpu_and_idle_have_independent_counts_and_exclude_cold_frames(self):
+        frames = samples(3, 10_000_000)
+        for sample in frames:
+            sample["idle_ns"] = 50_000_000
+        self.save("smoke", mode="smoke", samples=frames, environment={"callback_ns": [1, 16_666_666, 16_666_667]},
+                  proof_including_readback_ns=500_000_000, first_warm_frame_ns=40_000_000,
+                  counters={"draws_estimate": 25})
+        row = scene_row(self.run_cli(0), device_class="software", backend="webgpu", scene="flat", mode="smoke")
+        group = row["B"]
+        self.assertEqual(group["proof_including_readback_ns"]["median"], 500_000_000)
+        self.assertEqual(group["first_warm_frame_ns"]["median"], 40_000_000)
+        self.assertEqual(group["counters"]["counters.draws_estimate"]["max"], 25)
+        self.assertIsNone(group["metrics"]["interval_ns"])
+        for metric, expected in [("callback_ns", 1), ("cpu_ns", 2), ("idle_ns", 3)]:
+            self.assertEqual(group["metrics"][metric]["over_60hz"], expected)
+
+    def test_pass_tags_and_whole_frame_brackets_are_independent(self):
+        def frame(i, source, ns):
+            query = dict(pass_name="draw", source=source, gpu_ns=ns)
+            return [i, dict(source=source, passes=[query])]
+
+        tags = [frame(2, "CpuOnly", None), frame(0, "GpuTimestamp", 105),
+                frame(1, "GpuTimestamp", 0), frame(3, "GpuTimestamp", None)]
+        gpu = dict(requested=True, passes=tags, dropped=[4], spans_ns=[0, None, 400])
+        body = {"mode": "timed", "gpu": gpu}
+        q = compare.query_coverage(body, [])
+        self.assertEqual(q["missing_ids"], list(range(5, 300)))
+        self.assertEqual((q["dropped"], q["cpu_only"], q["completed"]), ([4], 1, 4))
+        stats = q["passes"]["draw"]
+        self.assertEqual([stats[k] for k in ("valid", "zero", "cpu_only", "missing")], [1, 1, 1, 1])
+        self.assertEqual(stats["ns"]["max"], 105)
+        self.assertEqual((q["span_ns"]["max"], q["span_missing"], q["span_zero"]), (400, 298, 1))
+        gpu.update(dropped=[0, 300])
+        broken = compare.query_coverage(body, [])
+        self.assertEqual(broken["invalid_ids"], [0, 300])
+        self.assertIsNone(broken["passes"]["draw"]["ns"])
+        gpu.update(passes=[tags[1]], dropped=[], spans_ns=None)
+        self.save("pass", mode="diagnostic", samples=[], gpu=gpu)
+        self.run_cli(0)
+        text = (self.output / "summary.md").read_text(encoding="utf-8")
+        self.assertIn("| draw | 1 | 0 | 0 | 0 | 105 |", text)
+        self.assertIn("| Whole-frame bracket | 0 | 0 | 0 | 1 | — |", text)
 
     def test_bad_match_and_incomplete_frames_are_visible(self):
         partial = samples(3)

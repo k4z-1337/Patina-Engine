@@ -72,3 +72,26 @@ flags remain open until a reviewer checks the images and adapter identities.
   preserve all attempts. A captured image, a visible surface, allocated
   bytes, resident bytes, an indirect command and a visible object each
   answer different questions.
+
+## Collecting a series
+
+[Local instructions](RUN.md) cover devices, preflight, extraction and
+retained results. Use a clean source revision and embed its full ID at
+build time. With the paths above, prepare a Linux x64 package as follows.
+Use the matching native release directory and add `--windows` for a
+Windows x64 package. Add `--with-a` only when both clients are present.
+
+```sh
+python3 -B tools/render_bench/three_d/pack.py "$PATINA_GATE_REVISION" target/release target/lean-3d/site target/lean-3d/linux.zip
+python3 -B -m unittest discover -s tools/render_bench/three_d -p 'test_*.py'
+```
+
+`run.py` alternates AB and BA if both clients are present. The software
+series includes three control runs per scene and a separate single-frame
+pass probe. Each device session logs host pressure, exact requests, order,
+exit status and hashes. A failed canvas retains its offscreen evidence.
+`compare.py` validates PNG bytes against the raw image, keeps missing
+runs open and checks both RGB and alpha in browser screenshots. Use its
+JSON for per-run distributions and the Markdown for the image index.
+The [first comparison](../../../docs/lean-3d-results.md) distinguishes
+the B observations from the outstanding paired work.

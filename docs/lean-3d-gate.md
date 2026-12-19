@@ -1,6 +1,8 @@
 # Comparing Patina’s two 3D rendering paths
 
-**Plan for review, 19 December 2026.** The decision is which ideas, if any,
+[Read the software results and open comparisons](lean-3d-results.md).
+
+**Reviewed plan, 19 December 2026.** The decision is which ideas, if any,
 justify a separate port into the integrated renderer. Patina will keep one
 renderer for games. This comparison comes before the authoring work in the
 [3D sequence](build-plan.md#conditional-3d-sequence). There are no measurements
@@ -16,7 +18,7 @@ and reviews the comparison after the current landings. Pin one reviewed
 source tree for both builds. If main advances, record the change and verify
 the inputs and both adapters together before collecting data.
 
-These limits apply to the proposed run after plan review.
+These limits apply to the reviewed run.
 
 - One branch, one neutral fixture generator, two small benchmark clients and
   one offline report. Use existing public paths. No new engine APIs, renderer
@@ -160,9 +162,9 @@ in the browser. Require a newly decoded image for the requested tick.
 
 B’s [`try_submit`](../crates/engine_gpu/src/device.rs) reports enqueue
 success. It provides no completion fence. The existing `raw-wgpu` option is
-reserved for viewport interop. Request permission to use its queue and
-device in the benchmark client alone for matched completion waits. Without
-that permission, leave unsupported timings open. A readback with an extra
+reserved for viewport interop. The review allowed the queue and device
+only in the native benchmark for completion waits and timing brackets.
+Leave unsupported timings open. A readback with an extra
 copy cannot substitute for a fence.
 
 Follow the [2D protocol](renderer-head-to-head.md#run-it-on-a-real-gpu-hub-2979).
@@ -232,7 +234,7 @@ Show both values and the spread for every available metric.
 
 | Scene and device | A / B work and image verdict | Worst frame and p95 | CPU and GPU passes | Draws and residency | Evidence, limits and decision |
 |---|---|---|---|---|---|
-| Pending | Pending | Pending | Pending | Pending | No runs yet |
+| [Software controls](lean-3d-results.md) | B only | Serialized or callback | Separate pass probes | Handle estimates | Physical pairs pending |
 
 Recommend a specific port only for a repeatable benefit on equivalent work
 without lost capabilities, worse pictures or hidden costs. Identify the

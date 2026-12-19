@@ -32,19 +32,23 @@ The new network soak has not started. Peter reviewed the plan on the readiness b
 
 ### Renderer comparison on `codex-lean-3d-gate`
 
-The [3D comparison plan](lean-3d-gate.md) starts from `492b50c2`. It covers
-the integrated Route A2 renderer and the standalone GPU crates before further
-3D work. Native-resolution requests still fall back to the scene target.
-The [benchmark interface](../tools/render_bench/three_d/README.md), shared
-inputs, standalone client B and offline comparison are on this branch.
-Mesa Vulkan, GL and Chromium SwiftShader smoke checks cover software only.
-The Windows cross-build has yet to run on Windows. The integrated renderer
-owner supplies A after the current landings. Next, run the controls and
-publish the table, keeping missing pairs open. The native standalone client may use the existing
-`raw-wgpu` option only for queue completion and timing brackets. This
-exception applies to the benchmark alone. Homebase software checks cannot
-settle physical GPU performance. Integrated GPU and RTX 5080 measurements
-await device runs. No renderer changes, ports or removals. M7 remains parked.
+[Software measurements and recommendation](lean-3d-results.md) cover
+standalone client B on `37fe5d84` from the [plan](lean-3d-gate.md).
+The 96 scheduled entries yielded 93 offscreen images. All four APIs
+lost box 65 and missed the expected red tie light. WebGL2 simulated
+recovery could not reacquire an adapter. Two sustained WebGPU grid
+attempts lost the device. The remaining trace had a transparent canvas.
+Do not infer hardware speed from Mesa or SwiftShader. No product code,
+shaders, ports, cuts or M7 changes. The optional native raw device and
+queue exception covers benchmark waits and timestamps only.
+
+Use the [client contract](../tools/render_bench/three_d/README.md).
+The local Linux and Windows bundles include B only. Windows execution
+and integrated GPU and RTX 5080 measurements await device access.
+The integrated owner supplies and reviews A after the current landings.
+Rebuild A and B together on a common reviewed tree, alternate them
+and compare images before any speed decision. Keep the integrated
+renderer and preserve the standalone SDK and tests pending review.
 
 ## Earlier 2D work (from 2026-12-11)
 

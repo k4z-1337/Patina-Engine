@@ -175,7 +175,7 @@ cargo run --locked -p engine_gpu --example lean_proof
 cargo run --locked -p engine_gpu_3d --example forward_plus_3d
 ```
 
-The `codex-lean-3d-gate` branch adds an [optional 3D benchmark](tools/render_bench/three_d/README.md) for the standalone renderer. It uses [shared comparison scenes](docs/lean-3d-gate.md). The benchmark is separate from the Preview 2 SDK. Physical GPU results are pending.
+The `codex-lean-3d-gate` branch adds an [optional 3D benchmark](tools/render_bench/three_d/README.md) for the standalone renderer. The [software checks](docs/lean-3d-results.md) found missing objects and lighting at capacity, plus browser recovery and presentation limits. The integrated comparison and physical GPU results are pending. The benchmark is separate from the Preview 2 SDK.
 
 `engine_render` stays Patina's 2D renderer. A duplicate lean 2D renderer, `engine_gpu_2d`, was removed after the [renderer comparison](docs/renderer-head-to-head.md) found it behind `engine_render` on correctness and capability, with speed inconclusive. Its two good ideas, many-texture batching and device-loss recovery, were ported first. The comparison is kept as a historical record. The 2D suite in `tools/render_bench` benchmarks `engine_render` alone, and CI builds its package for Windows and Linux. In an earlier Windows 11 build, DX12 and Vulkan on an RTX 5080 produced matching offscreen captures for ten scenes. In the 100,000-sprite scene, p95 frame intervals exceeded 16.67 ms on both backends. See the [offscreen measurements](STATUS.md#windows-2d-renderer-measurements) for the hardware, scene sizes and timing method.
 
