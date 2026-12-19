@@ -4,7 +4,11 @@ Patina is a general-purpose Rust game engine for Windows, macOS, Linux and the w
 
 Patina is built for people and AI agents to work on the same project. You work in Studio, and an agent works through Patina's local MCP server. Map painting, Inspector edits and sprite placement go through the same validated, undoable scene commands in both. Material edits and export share their checks and code too, and an agent can dry-run scene, sprite, material and export changes before applying them. Several agents can share one live session, with one document and one undo history, through `patina-mcp --host` (below). Studio can also share its open map with agents on the same computer (below). An agent's edit then appears in Studio at once, under the agent's name, in Studio's own Undo History. Ctrl+Z takes back Studio's own edits, and the Undo History panel can undo any entry by its ID, as an agent can. Otherwise, neither Studio nor an agent saves over a map or script the other saved after it was opened; the save is refused and the unsaved edits are kept.
 
-**Studio workspace in development on this branch.** Launch Studio with no arguments to choose a project or try Meadowbrook and Firefly Crossing. Open a project to see its scenes above the file browser. Press `Ctrl+Shift+F` to find a file or `Ctrl+Shift+E` to focus the file tree. Choose **Stats** to inspect [a running scene](docs/screenshots/studio-performance.png) and export the measurements as a text log. Open **MCP** to see sharing activity and copy a read-only command or server JSON for a local agent. Sharing starts only when you choose to start it. A connected agent can read the latest completed measurements and log through `viewport {}`. Use `display.stats.frame_id` to match a saved log. Agents can preview workspace changes and undo them in the shared view history. The **View** menu and agents share the grid, collision, entity bounds and gizmo switches. Press `F9` during Play to pause and open Comments, then press it again to resume. Agents need write and execute access to play, pause, resume or stop. The desktop captures below use Linux software rendering. The [Preview 2 workspace](docs/screenshots/patina-studio-files-map.png) still ships in the downloads.
+**Studio workspace in development on this branch.** Launch Studio without arguments to [choose a project](docs/screenshots/studio-welcome.png) or try Meadowbrook and Firefly Crossing. Scenes appear above the file browser. Use `Ctrl+Shift+F` to find a file and `Ctrl+Shift+E` to focus the tree. During Play, press `F9` to pause and open Comments, then press it again to resume.
+
+Choose **Stats** for [frame timing and performance measurements](docs/screenshots/studio-performance.png). **Export log** saves a text report. Use **MCP** to start or stop sharing, see activity and copy a read-only command or server JSON. A connected agent can read the latest completed sample and log through `viewport {}` and match an export by `display.stats.frame_id`. Agents can preview and undo workspace changes, including grid, collision, entity bounds and gizmo visibility. Agents need both write and execute access to play, pause, resume or stop.
+
+These desktop captures use Linux software rendering. The downloads still include the [Preview 2 workspace](docs/screenshots/patina-studio-files-map.png).
 
 ![Meadowbrook in the development workspace with the scene list at left and the tile palette and layers at right](docs/screenshots/studio-workspace.png)
 
@@ -66,7 +70,7 @@ Install Rust 1.95 or later. Building native Studio, `patina-mcp` or the desktop 
 sudo apt-get install build-essential pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
 ```
 
-Run the overworld example, or open Studio on its Meadowbrook sample.
+Run the overworld example, or start Studio and choose **Meadowbrook** on the Welcome screen.
 
 ```sh
 cargo run --locked -p engine --example overworld

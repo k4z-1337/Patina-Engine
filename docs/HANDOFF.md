@@ -28,7 +28,25 @@ For local desktop timing, use `tools/measure_studio.py --paired-baseline <older-
 
 **Unsaved work.** Studio processes the last input before acting on a close request from the title bar or the operating system. The regression pastes text and closes in a single frame. Cancel keeps the draft, and only an explicit Discard drops it. Reopening the held project from Welcome keeps the edits and dismisses the chooser.
 
-**Verification after rebasing.** Native editor, MCP, scene, script and debug tests passed, including 604 stdio tests. All eight grant and archive variants fit one 32 KiB tool list. The editor viewport tests passed on software Vulkan and GL, including checks for hidden layers and collision feedback. Both GL fallback tests and the three-client desktop check passed. Finish the paired desktop measurement, refreshed pictures and Windows tryout before making performance or hardware claims. The existing 256-edit MCP transaction and 65,536-cell local stamp limits remain distinct.
+**Verification on this branch.** The native suite for the editor, MCP, scene, script and debug packages passed 1,554 tests, including 604 stdio tests. Of five opt-in tests, both GL fallbacks passed separately. The installed-player export, rolling video capture and transaction benchmark were outside this run. All 43 GL viewport tests passed. On both software Vulkan and GL, three clients exercised shared changes, clipboard setup, Play and history. The check compares live measurements with the exported text. The eight grant and archive variants still fit one 32 KiB tool list. The existing 256-edit MCP transaction and 65,536-cell local stamp limits remain distinct.
+
+**Pictures.** On Linux, automated desktop input opened both installed projects from Welcome. At 1440×900 the README shows the unmodified Welcome, Meadowbrook Edit and Play with Stats captures. The 1024×640 and 3840×2160 checks used 100% and 200% UI zoom respectively. At 800×540 and 300% zoom the Project panel can fill the work area. Use its top-left toggle to reveal the map. Stats and Welcome scroll at this size. After settling, Edit with and without Stats showed no full or partial XDamage notifications or measurable process CPU time during 1.5-second idle samples at 100%, 200% and 300% zoom. A Windows desktop still needs the checks above.
+
+**Local timing at `a60f08a4`.** The table compares an older optimized build with Files and Tiles (SHA-256 prefix `f1d658060598`) with the optimized workspace build (`bd23f4aa839b`). Both used an AMD Ryzen 7 9700X, Xvfb at 1280×800 and Mesa Vulkan llvmpipe (LLVM 22.1.2). Each column shows median / p95 in milliseconds. The probe alternated builds over five launches with fresh Mesa caches and ten warm launches per build. Five warm launches each exercised five repetitions. The brush touched Ground (−10, −6) in both windows. Both projects stayed byte-identical.
+
+| Observation | Older build | Studio branch |
+| --- | ---: | ---: |
+| First usable view, fresh cache | 191.07 / 199.33 | 197.09 / 205.98 |
+| First usable view, warm cache | 59.92 / 68.97 | 61.31 / 66.14 |
+| Files settled, warm cache | 69.21 / 84.42 | 70.63 / 76.11 |
+| Brush preview | 5.01 / 5.30 | 6.11 / 7.40 |
+| First visible dirt pixel | 4.93 / 5.24 | 6.16 / 7.90 |
+| Dirt and unsaved marker visible | 9.44 / 10.91 | 6.17 / 7.92 |
+| Toolbar Undo | 9.53 / 10.05 | 6.19 / 6.97 |
+| Enter Play | 5.70 / 7.71 | 5.54 / 8.12 |
+| Stop | 7.59 / 8.84 | 9.48 / 11.33 |
+
+An earlier pair saw warm launch p95 reach 140.67 and 188.06 ms during other host activity. Its brush medians were 4.86 and 6.14 ms. Both completed runs saw one full-window XDamage notification per brush preview. At `d06c083b` each of the 20 repeat hovers saw two, and the median across all 25 was 7.96 ms. Adding a row for unsaved files triggered scrollbar animation. Keeping the count in the heading held the selected row at y = 416–442 in the hover, painted and undone captures. The first dirt pixel, hover and Stop still took longer than in the older build. Notifications track visible changes on this virtual display. Measure local hardware and remote sessions separately.
 
 **Linux merge checks.** Run `python3 -B tools/verify_local.py` from a staged or clean checkout. The command checks the local tree, runs the Linux workflow, verifies the authored game and a development bundle, and measures the five frame-budget scenes. Each timed step writes under `target/local-gate/`. A daily merge requires a complete local pass. Track all four hosted workflows after the push and fix a failure first. A release still requires all four to pass on its exact revision.
 
