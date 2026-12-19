@@ -548,3 +548,40 @@ fn reported_canvas_bounds_follow_the_displayed_rect_instead_of_the_render_cap() 
     state.viewport_rect = Some(egui::Rect::NOTHING);
     assert!(state.viewport_bounds(&studio).is_none());
 }
+
+/// A map left with unsaved edits is autosaved a minute of wall time later, though the idle
+/// window drew only two frames in that minute and each frame's step is a fraction of a second.
+#[test]
+fn an_idle_window_autosaves_after_a_minute_of_wall_time() {
+    let project = tempfile::tempdir().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio
+        .bootstrap_and_open_sample_project(project.path())
+        .unwrap();
+    studio
+        .paint_specific_tile_at("Ground", IVec2::new(400, 300), 1, None)
+        .unwrap();
+    assert!(studio.undo.is_dirty());
+    let copy = engine_scene::document::autosave_path_for(&studio.scene_path);
+    let mut window = Window::new(
+        |ui, _, s, state| {
+            draw_studio_ui(
+                ui,
+                s,
+                state,
+                egui::TextureId::default(),
+                egui::TextureId::default(),
+                0.1,
+            );
+        },
+        vec2(1280., 720.),
+    );
+    window.wait(&mut studio, 1);
+    assert!(!copy.exists());
+    studio.backdate_autosave_clock(std::time::Duration::from_secs(61));
+    window.wait(&mut studio, 1);
+    assert_eq!(
+        engine_scene::document::recover_map(&studio.scene_path).unwrap(),
+        studio.doc
+    );
+}

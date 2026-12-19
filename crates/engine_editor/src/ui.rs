@@ -389,7 +389,7 @@ fn draw_studio_ui_frame(
         ctx.request_repaint();
     } else {
         ui_state.comments.stop();
-        studio.tick_autosave(dt_secs);
+        studio.tick_autosave_at(web_time::Instant::now());
     }
     // During Play too: editors such as materials stay editable while the game runs.
     #[cfg(not(target_family = "wasm"))]

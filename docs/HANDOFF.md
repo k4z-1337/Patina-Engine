@@ -109,6 +109,17 @@
     - `a_scaled_viewport_texture_shows_the_panels_whole_world` renders at 320 × 180 with scale 0.5 and matches the 640 × 360 render: 57,600 of 57,600 pixels, against 9,829 without the zoom factor.
     - engine_mcp's `studio_play_draws_a_wall_whose_art_is_wider_than_the_gpu_allows` plays a wall with 2100-pixel art and renders two Play frames on that device. It panicked in wgpu without the check.
   - **Limits.** No physical GLES device was available, so the limit is simulated on lavapipe. No test tells the skipped pieces apart from pieces drawn from the wrong texture, since neither shows the art.
+- **An idle Studio autosaves on the wall clock (Studio P1-3, P1-7e).** Since the idle-loop fix, Studio draws no frames while nothing happens, but autosave still counted drawn frames, each clamped to 0.1 s. A map, parked map or draft left with unsaved edits while the person was away was not autosaved, perhaps for hours, so a crash then lost it. HANDOFF had not recorded this regression.
+  - Autosave now advances by wall time between ticks (`StudioState::tick_autosave_at`). Clean time is never counted: the minute starts at the first tick that finds an edit, normally the frame right after it.
+  - The window wakes when the earliest unsaved clock reaches its minute (`next_autosave_at`). Studio writes the copy from the event loop (`runner::autosave_turn`), so a hidden window writes it too, then draws once to show the log line.
+  - `start_play` and `stop_play` rest the clock. Play's time is not counted, as before, including for Play started or stopped over MCP.
+  - An agent's edit in a shared Studio dirties the same map, so it is autosaved the same way.
+  - **Checks.**
+    - `autosave_falls_due_on_the_wall_clock_however_few_frames_are_drawn` covers due times, writing, Play, and an edit after ten clean minutes.
+    - `an_idle_window_wakes_to_write_a_due_autosave_without_drawing` covers the event loop step.
+    - `an_idle_window_autosaves_after_a_minute_of_wall_time` draws two real Studio frames a minute apart, each with a 0.1 s step.
+    - Each failed with its part of the fix undone: the frame-step call, the event loop step, the clean-time rule and the Play rest.
+    - A scratch run under Xvfb launched the windowed Studio with sharing and had an agent paint one tile, then sent no input. The recovery copy was written after 60.0 s idle. With the old wiring, nothing was written in 75 s. The run is not part of the gates, because it takes over a minute.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 

@@ -1091,19 +1091,32 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
         let pair_tick = self
             .pair
             .sync(event_loop, &self.proxy, &mut self.studio, gpu, now);
+        let (autosave_due, next_autosave) = autosave_turn(&mut self.studio, now);
         let wake = self
             .repaint_at
             .into_iter()
             .chain(pair_tick)
             .chain(self.studio.next_lease_heartbeat())
+            .chain(next_autosave)
             .min();
         let flow = studio_control_flow(continuous, now, wake);
         event_loop.set_control_flow(flow);
-        if continuous || self.repaint_at.is_some_and(|at| at <= now) {
+        if continuous || autosave_due || self.repaint_at.is_some_and(|at| at <= now) {
             self.repaint_at = None;
             gpu.window.request_redraw();
         }
     }
+}
+
+/// An autosave falls due on the wall clock, not on frames: this writes one that is due at
+/// `now`, so it is written even while the window is hidden and draws nothing, and returns
+/// whether it did (draw once to show its log line) and when the next falls due (wake then).
+fn autosave_turn(studio: &mut StudioState, now: Instant) -> (bool, Option<Instant>) {
+    let due = studio.next_autosave_at().is_some_and(|at| at <= now);
+    if due {
+        studio.tick_autosave_at(now);
+    }
+    (due, studio.next_autosave_at())
 }
 
 /// How the event loop waits after a turn: `Poll` while drawing continuously, until egui's next
@@ -2300,6 +2313,42 @@ mod backend_tests {
 mod control_flow_tests {
     use super::*;
     use std::time::Duration;
+
+    /// An idle window with unsaved edits wakes a minute after its last tick and writes the
+    /// recovery copy without drawing a frame; with nothing unsaved it sleeps.
+    #[test]
+    fn an_idle_window_wakes_to_write_a_due_autosave_without_drawing() {
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let now = Instant::now();
+        let start = now - Duration::from_secs(61);
+        studio.tick_autosave_at(start);
+        assert_eq!(
+            autosave_turn(&mut studio, now),
+            (false, None),
+            "nothing unsaved"
+        );
+        studio
+            .paint_specific_tile_at("Ground", glam::IVec2::new(400, 300), 1, None)
+            .unwrap();
+        let copy = engine_scene::document::autosave_path_for(&studio.scene_path);
+        // The first tick that finds the edit starts its minute.
+        studio.tick_autosave_at(start);
+        let (due, wake) = autosave_turn(&mut studio, now);
+        assert!(due);
+        assert_eq!(
+            engine_scene::document::recover_map(&studio.scene_path).unwrap(),
+            studio.doc
+        );
+        let wake = wake.unwrap();
+        assert!(wake > now + Duration::from_secs(59) && wake <= now + Duration::from_secs(61));
+        std::fs::remove_file(&copy).unwrap();
+        assert!(!autosave_turn(&mut studio, now).0, "not due again yet");
+        assert!(!copy.exists());
+    }
 
     #[test]
     fn studio_sleeps_unless_it_has_something_to_draw() {

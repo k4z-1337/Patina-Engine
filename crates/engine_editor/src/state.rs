@@ -232,6 +232,15 @@ pub(crate) mod game_projection;
 mod particles;
 mod workspace;
 use camera::MapView;
+
+/// Seconds of unsaved edits before Studio writes a crash-recovery copy.
+#[cfg(not(target_family = "wasm"))]
+const AUTOSAVE_SECS: f32 = 60.0;
+
+/// An autosave timer whose document was clean at the last tick. Its first dirty tick starts
+/// the minute from zero instead of adding the time since that clean tick.
+#[cfg(not(target_family = "wasm"))]
+const CLEAN_AT_LAST_TICK: f32 = -1.0;
 pub use engine_scene::viewport::GridProjection;
 
 /// Viewport 2D camera with integer zoom steps, HiDPI whole-pixel scaling, projection mode, and overlay toggles.
@@ -1222,6 +1231,10 @@ pub struct StudioState {
     pub scene_path: PathBuf,
     /// Accumulated dirty seconds toward the 60s crash-recovery autosave.
     pub autosave_timer_secs: f32,
+    /// When the autosave clocks last advanced on the wall clock ([`Self::tick_autosave_at`]).
+    /// `None` before the first tick and while Play runs.
+    #[cfg(not(target_family = "wasm"))]
+    autosave_clock: Option<web_time::Instant>,
     /// Seconds since unsaved script, prefab and loop drafts were last written to their
     /// recovery files.
     #[cfg(not(target_family = "wasm"))]
@@ -1450,6 +1463,8 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
+            #[cfg(not(target_family = "wasm"))]
+            autosave_clock: None,
             #[cfg(not(target_family = "wasm"))]
             draft_autosave_timer_secs: 0.0,
             #[cfg(not(target_family = "wasm"))]
@@ -4704,6 +4719,74 @@ impl StudioState {
         });
     }
 
+    /// Advances the autosave clocks by the wall time since the previous call, however few
+    /// frames came between: Studio draws nothing while idle, so a map left with unsaved edits
+    /// is still written about a minute later. The first call, and the first after
+    /// [`Self::rest_autosave_clock`], only starts the clock.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn tick_autosave_at(&mut self, now: web_time::Instant) {
+        let dt = self.autosave_clock.replace(now).map_or(0.0, |last| {
+            now.saturating_duration_since(last).as_secs_f32()
+        });
+        self.tick_autosave(dt);
+    }
+
+    /// Moves the autosave clock's last tick `by` earlier, as if that much wall time had passed.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn backdate_autosave_clock(&mut self, by: std::time::Duration) {
+        self.autosave_clock = self.autosave_clock.map(|at| at - by);
+    }
+
+    /// Stops the wall clock, as Play does from start to Stop: autosave waits, and resumes
+    /// where it was.
+    #[cfg(not(target_family = "wasm"))]
+    fn rest_autosave_clock(&mut self) {
+        self.autosave_clock = None;
+    }
+
+    /// When an autosave next falls due on the wall clock, for the window to wake then; `None`
+    /// when nothing unsaved is waiting, autosave is paused, or the clock has not started.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn next_autosave_at(&self) -> Option<web_time::Instant> {
+        let last = self.autosave_clock?;
+        if self.autosave_paused() {
+            return None;
+        }
+        let drafts = self.files.project_root.is_some() && self.has_dirty_drafts();
+        let longest = [
+            (self.undo.is_dirty(), self.autosave_timer_secs),
+            (drafts, self.draft_autosave_timer_secs),
+        ]
+        .into_iter()
+        .chain(
+            self.parked_maps
+                .values()
+                .map(|map| (map.undo.is_dirty(), map.autosave_timer_secs)),
+        )
+        .filter(|(dirty, _)| *dirty)
+        .map(|(_, secs)| secs.max(0.0))
+        .reduce(f32::max)?;
+        // A millisecond late, so the wake's tick reaches the minute despite rounding.
+        let wait = (AUTOSAVE_SECS - longest).max(0.0) + 0.001;
+        Some(last + std::time::Duration::from_secs_f32(wait))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn autosave_paused(&self) -> bool {
+        self.pie.is_some()
+            || matches!(
+                self.modal,
+                Some(StudioModal::UnsavedChangesPrompt {
+                    pending: PendingDestructiveAction::RecoverAutosave
+                })
+            )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn has_dirty_drafts(&self) -> bool {
+        self.scripts.has_dirty_scripts() || self.prefab_drafts.any_dirty() || self.has_dirty_loops()
+    }
+
     /// Advances the 60-second background autosave timer while unsaved edits exist.
     #[cfg(not(target_family = "wasm"))]
     pub fn tick_autosave(&mut self, dt_secs: f32) {
@@ -4727,22 +4810,26 @@ impl StudioState {
                 ),
             );
         }
-        let paused = self.pie.is_some()
-            || matches!(
-                self.modal,
-                Some(StudioModal::UnsavedChangesPrompt {
-                    pending: PendingDestructiveAction::RecoverAutosave
-                })
-            );
+        let paused = self.autosave_paused();
         // Keep the active map, each parked map, and the draft batch on independent
         // clocks. Check the folder once when a write is due, never on every frame.
         let due = |timer: &mut f32, dirty: bool| {
-            if paused || !dirty {
+            if paused {
+                *timer = 0.0;
+                return false;
+            }
+            if !dirty {
+                *timer = CLEAN_AT_LAST_TICK;
+                return false;
+            }
+            // Edited since a tick that found it clean: the minute starts now, not counting
+            // the clean time before it however long that was.
+            if *timer == CLEAN_AT_LAST_TICK {
                 *timer = 0.0;
                 return false;
             }
             *timer += dt_secs.max(0.0);
-            if *timer < 60.0 {
+            if *timer < AUTOSAVE_SECS {
                 return false;
             }
             *timer = 0.0;
@@ -4754,9 +4841,7 @@ impl StudioState {
                 parked.push(key.clone());
             }
         }
-        let dirty_drafts = self.scripts.has_dirty_scripts()
-            || self.prefab_drafts.any_dirty()
-            || self.has_dirty_loops();
+        let dirty_drafts = self.has_dirty_drafts();
         let drafts = due(&mut self.draft_autosave_timer_secs, dirty_drafts)
             && self.files.project_root.is_some();
         let active = due(&mut self.autosave_timer_secs, self.undo.is_dirty());
@@ -5313,6 +5398,9 @@ impl StudioState {
         let _ = server_transport.poll_events();
 
         self.clear_file_focus_request();
+        // Play's time is not unsaved time: the autosave clock rests until Stop.
+        #[cfg(not(target_family = "wasm"))]
+        self.rest_autosave_clock();
         self.pie = Some(LivePieRuntime {
             comment_paused: false,
             session,
@@ -6484,6 +6572,10 @@ end
     /// `self.simple_tab`, and keyboard focus intact (`T-28`).
     pub fn stop_play(&mut self) {
         if let Some(pie) = self.pie.take() {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.autosave_clock = Some(web_time::Instant::now());
+            }
             pie.server_transport.close("stop_play");
             pie.client_transport.close("stop_play");
             self.follow_game_projection();
@@ -9377,6 +9469,70 @@ pub(crate) mod studio_history_tests {
             assert!(held.project_upgrade_offer().is_none());
             assert!(held.project_generation_guard().unwrap().is_some());
         }
+    }
+
+    /// Autosave runs on the wall clock: ticks a minute apart write the recovery copy however
+    /// few frames came between, and `next_autosave_at` names that minute for the window to
+    /// wake at. Play rests the clock instead of counting its time.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn autosave_falls_due_on_the_wall_clock_however_few_frames_are_drawn() {
+        use std::time::Duration;
+        let project = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let copy = engine_scene::document::autosave_path_for(&studio.scene_path);
+        let minute = Duration::from_secs(60);
+        let close = |at: web_time::Instant, want: web_time::Instant| {
+            at >= want && at <= want + Duration::from_millis(5)
+        };
+        let t0 = web_time::Instant::now();
+        assert_eq!(studio.next_autosave_at(), None, "the clock has not started");
+        studio.tick_autosave_at(t0);
+        assert_eq!(studio.next_autosave_at(), None, "nothing unsaved");
+        edit(&mut studio);
+        // The frame after the edit finds it and starts its minute.
+        let t1 = t0 + Duration::from_secs(1);
+        studio.tick_autosave_at(t1);
+        assert!(close(studio.next_autosave_at().unwrap(), t1 + minute));
+        studio.tick_autosave_at(t1 + Duration::from_secs(30));
+        assert!(!copy.exists());
+        let due = studio.next_autosave_at().unwrap();
+        assert!(close(due, t1 + minute));
+        studio.tick_autosave_at(due);
+        assert_eq!(
+            engine_scene::document::recover_map(&studio.scene_path).unwrap(),
+            studio.doc
+        );
+        assert!(close(studio.next_autosave_at().unwrap(), due + minute));
+
+        std::fs::remove_file(&copy).unwrap();
+        studio.start_play().unwrap();
+        assert_eq!(studio.next_autosave_at(), None, "Play pauses autosave");
+        studio.stop_play();
+        let stopped = web_time::Instant::now();
+        studio.tick_autosave_at(stopped + Duration::from_secs(1));
+        assert!(!copy.exists(), "Play's time is not counted");
+        let due = studio.next_autosave_at().unwrap();
+        assert!(due >= stopped + Duration::from_secs(59));
+        assert!(due <= stopped + minute + Duration::from_millis(5));
+
+        // Clean time before an edit is not unsaved time: an edit after ten clean minutes is
+        // copied a minute after the tick that first finds it, not at once.
+        studio.save_scene().unwrap();
+        let clean = due + minute;
+        studio.tick_autosave_at(clean);
+        assert_eq!(studio.next_autosave_at(), None);
+        edit(&mut studio);
+        let found = clean + Duration::from_secs(600);
+        assert!(close(studio.next_autosave_at().unwrap(), clean + minute));
+        studio.tick_autosave_at(found);
+        assert!(!copy.exists(), "the ten clean minutes are not counted");
+        assert!(close(studio.next_autosave_at().unwrap(), found + minute));
+        studio.tick_autosave_at(found + minute);
+        assert!(copy.exists());
     }
 
     #[cfg(not(target_family = "wasm"))]
