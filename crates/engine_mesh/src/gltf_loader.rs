@@ -43,6 +43,13 @@ use super::vertex::{
     is_mirrored_winding,
 };
 
+mod authored;
+
+pub use authored::{
+    AuthoredGlb, GltfDiagnostic, GltfRefusal, MAX_GLB_FILE_BYTES, check_glb_file_bytes,
+    decode_authored_glb,
+};
+
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
@@ -159,6 +166,12 @@ pub enum GltfError {
     /// Asset exceeds a safety / memory / hierarchy-depth cap (`MAX_GLTF_*`).
     #[error("glTF resource limit exceeded: {0}")]
     LimitExceeded(String),
+    /// A source uses content outside the supported static scene subset.
+    #[error(transparent)]
+    Authored(Box<GltfRefusal>),
+    /// A material selects texture coordinates other than the supported TEXCOORD_0.
+    #[error(transparent)]
+    UnsupportedTexCoord(Box<GltfRefusal>),
 }
 
 /// Backwards-compatible alias for [`GltfError`].
@@ -1471,7 +1484,20 @@ pub fn decode_glb_bytes(bytes: &[u8]) -> Result<DecodedGltfDocument, GltfError> 
 pub fn decode_glb_bytes_with_stats(
     bytes: &[u8],
 ) -> Result<(DecodedGltfDocument, GltfDecodeStats), GltfError> {
-    if bytes.len() < 20 {
+    decode_glb(bytes, None)
+}
+
+fn decode_glb(
+    bytes: &[u8],
+    diagnostics: Option<&mut Vec<GltfDiagnostic>>,
+) -> Result<(DecodedGltfDocument, GltfDecodeStats), GltfError> {
+    let authored = diagnostics.is_some();
+    if authored {
+        authored::check_received(bytes)?;
+    }
+    // A complete 12-byte header is enough to reject an oversized authored
+    // source, even when no chunk bytes have arrived.
+    if bytes.len() < 12 || (!authored && bytes.len() < 20) {
         return Err(GltfError::InvalidGlbHeader(format!(
             "file too short ({} bytes, minimum 20)",
             bytes.len()
@@ -1490,9 +1516,13 @@ pub fn decode_glb_bytes_with_stats(
         )));
     }
     let declared_len_u32 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if authored {
+        check_glb_file_bytes(u64::from(declared_len_u32))?;
+    }
     let declared_len = usize::try_from(declared_len_u32)
         .map_err(|_| GltfError::InvalidGlbHeader("GLB declared length overflows usize".into()))?;
-    if declared_len > bytes.len() || declared_len < 20 {
+    if declared_len > bytes.len() || declared_len < 20 || (authored && declared_len != bytes.len())
+    {
         return Err(GltfError::InvalidGlbHeader(format!(
             "declared length {declared_len} invalid for {} available bytes",
             bytes.len()
@@ -1518,6 +1548,16 @@ pub fn decode_glb_bytes_with_stats(
             bytes[cursor + 6],
             bytes[cursor + 7],
         ]);
+        if authored
+            && (!chunk_len.is_multiple_of(4)
+                || (json_chunk.is_none() && chunk_type != GLB_CHUNK_JSON)
+                || (json_chunk.is_some() && chunk_type == GLB_CHUNK_JSON)
+                || (bin_chunk.is_some() && chunk_type == GLB_CHUNK_BIN))
+        {
+            return Err(GltfError::InvalidGlbHeader(
+                "expected aligned chunks, one initial JSON chunk and at most one BIN chunk".into(),
+            ));
+        }
         cursor += 8;
         let end = cursor
             .checked_add(chunk_len)
@@ -1535,6 +1575,9 @@ pub fn decode_glb_bytes_with_stats(
         cursor = end;
     }
 
+    if authored && cursor != declared_len {
+        return Err(GltfError::InvalidGlbHeader("truncated chunk header".into()));
+    }
     let json_bytes = json_chunk
         .ok_or_else(|| GltfError::InvalidGlbHeader("missing required JSON chunk".into()))?;
     if json_bytes.len() > MAX_GLTF_JSON_BYTES {
@@ -1559,7 +1602,10 @@ pub fn decode_glb_bytes_with_stats(
         .deserialize(&mut deserializer)
         .map_err(map_serde_gltf_error)?;
     deserializer.end().map_err(map_serde_gltf_error)?;
-    parse_gltf_document(raw, bin_chunk)
+    if let Some(diagnostics) = diagnostics {
+        authored::preflight(&raw, json_bytes, diagnostics)?;
+    }
+    parse_gltf_document(raw, bin_chunk, authored)
 }
 
 /// Decodes a `.glb` byte slice and registers all images, materials, and meshes in `assets`.
@@ -1634,9 +1680,20 @@ fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+// glTF 2.0 uses the same PBR defaults for an empty material and for a
+// primitive that omits its material reference.
+fn gltf_default_material() -> StandardMaterial3d {
+    StandardMaterial3d {
+        metallic: 1.0,
+        roughness: 1.0,
+        ..StandardMaterial3d::default()
+    }
+}
+
 fn parse_gltf_document<'a>(
     raw: RawGltfRoot,
     glb_bin: Option<&'a [u8]>,
+    authored: bool,
 ) -> Result<(DecodedGltfDocument, GltfDecodeStats), GltfError> {
     // =========================================================================
     // STAGE 1: Single Hoisted Count-Only Document Validation & Budget Pre-Pass
@@ -1923,7 +1980,7 @@ fn parse_gltf_document<'a>(
             label: m.name,
             double_sided: m.double_sided,
             alpha_mode,
-            ..StandardMaterial3d::default()
+            ..gltf_default_material()
         };
 
         let mut base_color_image = None;
@@ -1937,17 +1994,14 @@ fn parse_gltf_document<'a>(
                     la,
                 );
             }
-            mat.metallic = pbr.metallic_factor.unwrap_or(1.0);
-            mat.roughness = pbr.roughness_factor.unwrap_or(1.0);
+            mat.metallic = pbr.metallic_factor.unwrap_or(mat.metallic);
+            mat.roughness = pbr.roughness_factor.unwrap_or(mat.roughness);
             base_color_image = resolve_tex(pbr.base_color_texture.as_ref().and_then(|t| t.index))?;
             metallic_roughness_image = resolve_tex(
                 pbr.metallic_roughness_texture
                     .as_ref()
                     .and_then(|t| t.index),
             )?;
-        } else {
-            mat.metallic = 1.0;
-            mat.roughness = 1.0;
         }
 
         let normal_image = resolve_tex(m.normal_texture.as_ref().and_then(|t| t.index))?;
@@ -1991,8 +2045,12 @@ fn parse_gltf_document<'a>(
     //    `MAX_GLTF_SCENE_INSTANCED_VERTICES`, `MAX_GLTF_SCENE_INSTANCED_INDICES`, duplicate
     //    children, `NodeCycle` vs `MultipleParents`, `MAX_GLTF_HIERARCHY_DEPTH`, `scene` range,
     //    and `scene.nodes` true-root & duplicate validation — moving child vectors in place!).
+    let active_scene = raw.scenes.as_ref().map(|_| raw.scene.unwrap_or(0));
     let (nodes, scene_roots, scene_instanced_vertices, scene_instanced_indices) =
         validate_and_propagate_nodes_and_scenes(raw.nodes, raw.scenes, raw.scene, &mesh_plans)?;
+    if authored {
+        authored::check_geometry(&nodes, &scene_roots, active_scene)?;
+    }
 
     // =========================================================================
     // STAGE 2: Materialization (Runs ONLY after 100% of Stage 1 succeeded!)
@@ -2135,7 +2193,12 @@ fn parse_gltf_document<'a>(
                 None => *fallback_mat_idx.get_or_insert_with(|| {
                     let idx = materials.len();
                     materials.push(DecodedGltfMaterial {
-                        material: StandardMaterial3d::default(),
+                        // Preserve the generic loader's historical fallback.
+                        material: if authored {
+                            gltf_default_material()
+                        } else {
+                            StandardMaterial3d::default()
+                        },
                         base_color_image: None,
                         metallic_roughness_image: None,
                         normal_image: None,
