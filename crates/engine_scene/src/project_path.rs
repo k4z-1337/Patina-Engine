@@ -123,7 +123,9 @@ pub fn confined_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
 
 #[cfg(not(target_family = "wasm"))]
 /// Resolves a project PNG asset (`"stone_house"`, `"player"`, or `"../assets/tiles/town_tiles.png"`),
-/// preferring `1×` non-`/hd/` textures unless `wants_hd` is true.
+/// preferring `1×` non-`/hd/` textures unless `wants_hd` is true. Only files inside `root` are
+/// found: a path that leaves it (`..`, absolute, a drive) is looked up by its file name inside
+/// the project, and no folder link is followed and no file link out of it is accepted.
 pub fn find_project_png(root: &Path, stem_or_rel: &str, wants_hd: bool) -> Option<PathBuf> {
     let trimmed = stem_or_rel.trim();
     if trimmed.is_empty() {
@@ -135,17 +137,33 @@ pub fn find_project_png(root: &Path, stem_or_rel: &str, wants_hd: bool) -> Optio
         format!("{trimmed}.png")
     };
 
-    let direct = root.join(&rel_with_ext);
-    if direct.is_file() {
+    // A root the file system cannot resolve has nothing to follow, as for `confined_join`:
+    // only the lexical checks apply then.
+    let real_root = root.canonicalize().ok();
+    let inside = |path: &Path| {
+        real_root.as_ref().is_none_or(|real_root| {
+            path.canonicalize()
+                .is_ok_and(|real| real.starts_with(real_root))
+        })
+    };
+    let norm = rel_with_ext.replace('\\', "/");
+    // `..` may move within the project (`a/../b.png`) but not out of it.
+    if let Ok(rel) = resolve_rel("", &norm)
+        && let Ok(direct) = confined_join(root, &rel)
+        && direct.is_file()
+        && inside(&direct)
+    {
         return Some(direct);
     }
 
-    let base = Path::new(&rel_with_ext).file_name()?.to_str()?;
+    let base = Path::new(&norm).file_name()?.to_str()?;
     let mut candidates = Vec::new();
     collect_files_by_name_recursive(root, base, 6, &mut candidates);
+    candidates.retain(|c| inside(c));
     if candidates.is_empty() && !trimmed.contains('/') && !trimmed.contains('\\') {
         let alt = format!("npc_{base}");
         collect_files_by_name_recursive(root, &alt, 6, &mut candidates);
+        candidates.retain(|c| inside(c));
     }
     if candidates.is_empty() {
         return None;
@@ -210,6 +228,10 @@ fn collect_files_by_name_recursive(
     };
     for entry in rd.flatten() {
         let p = entry.path();
+        // A folder link is never followed: it can lead out of the project or loop.
+        if entry.file_type().is_ok_and(|t| t.is_symlink()) && p.is_dir() {
+            continue;
+        }
         if p.is_file() {
             if p.file_name()
                 .and_then(|n| n.to_str())
@@ -324,5 +346,67 @@ mod tests {
         assert!(confined_join(&root, "s.txt").is_err());
         // A project that does not exist yet has nothing to follow.
         assert!(confined_join(&outer.path().join("none"), "a/b.png").is_ok());
+    }
+
+    /// A scene's tileset or sprite path is looked up inside the project only: a `..` or
+    /// absolute path, or a folder link that leads out, never reaches a PNG outside it, while
+    /// a path written from the scenes folder still finds the project's own file by name.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_project_png_is_never_found_outside_the_project() {
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("proj");
+        std::fs::create_dir_all(root.join("assets/tiles")).unwrap();
+        std::fs::write(outer.path().join("outside.png"), b"png").unwrap();
+        std::fs::write(root.join("assets/tiles/town.png"), b"png").unwrap();
+        let outside = outer.path().join("outside.png");
+        for path in ["../outside.png", "../outside", outside.to_str().unwrap()] {
+            assert_eq!(find_project_png(&root, path, false), None, "{path}");
+        }
+        assert_eq!(
+            find_project_png(&root, "../assets/tiles/town.png", false),
+            Some(root.join("assets/tiles/town.png")),
+            "a scene-relative path finds the project's file by name"
+        );
+        assert_eq!(
+            find_project_png(&root, "assets/tiles/town", false),
+            Some(root.join("assets/tiles/town.png"))
+        );
+        // A `..` that stays inside the project names its exact file, not another of that name.
+        std::fs::create_dir_all(root.join("assets/props")).unwrap();
+        std::fs::write(root.join("assets/props/town.png"), b"png").unwrap();
+        assert_eq!(
+            find_project_png(&root, "assets/props/../tiles/town.png", false),
+            Some(root.join("assets/tiles/town.png"))
+        );
+        #[cfg(unix)]
+        {
+            let other = outer.path().join("other");
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("secret.png"), b"png").unwrap();
+            std::os::unix::fs::symlink(&other, root.join("assets/linked")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("assets/leak.png")).unwrap();
+            for path in [
+                "secret",
+                "assets/linked/secret.png",
+                "leak",
+                "assets/leak.png",
+            ] {
+                assert_eq!(find_project_png(&root, path, false), None, "{path}");
+            }
+            // A file link out does not hide the project's own `npc_` file of that name.
+            std::fs::write(root.join("assets/npc_leak.png"), b"png").unwrap();
+            assert_eq!(
+                find_project_png(&root, "leak", false),
+                Some(root.join("assets/npc_leak.png"))
+            );
+            // A link to a file inside the project is still the project's file.
+            std::os::unix::fs::symlink(root.join("assets/tiles/town.png"), root.join("alias.png"))
+                .unwrap();
+            assert_eq!(
+                find_project_png(&root, "alias", false),
+                Some(root.join("alias.png"))
+            );
+        }
     }
 }
