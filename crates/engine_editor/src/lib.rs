@@ -92,10 +92,85 @@ mod tests {
     use glam::{IVec2, Vec2};
     use serde_json::json;
 
+    /// The checklist counts a history before Studio drops it, such as a save made from a tab's
+    /// close prompt, and counts edits made to a map in a background tab.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn first_steps_count_a_prompt_save_before_its_map_is_replaced_and_a_parked_maps_edits() {
+        use engine_scene::command_bus::SceneEdit;
+        use engine_scene::first_steps::Step;
+        let project = tempfile::tempdir().unwrap();
+        let mut seed = StudioState::new_with_sample();
+        seed.bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        drop(seed);
+        let scenes = project.path().join("scenes");
+        std::fs::copy(
+            scenes.join("meadowbrook.scene.json"),
+            scenes.join("other.scene.json"),
+        )
+        .unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        assert!(studio.first_steps().done(Step::Open), "opening a project");
+        assert_eq!(studio.first_steps().completed(), 1);
+
+        // A background tab's edits count: Main is parked while Other is open.
+        studio.open_project_file("scenes/other.scene.json");
+        assert!(studio.scene_path.ends_with("other.scene.json"));
+        let main = studio
+            .parked_maps
+            .get_mut("scenes/meadowbrook.scene.json")
+            .expect("Main stays open in a background tab");
+        let ground = main.doc.layer("Ground").unwrap();
+        let tile = (1..64)
+            .find(|&t| (0..5).all(|x| ground.get_tile(IVec2::new(x, 9)) != t))
+            .unwrap();
+        let edits: Vec<_> = (0..5)
+            .map(|x| SceneEdit::Paint {
+                layer: "Ground".into(),
+                cell: [x, 9],
+                tile,
+            })
+            .collect();
+        SceneEdit::execute_all(
+            &edits,
+            "Paint parked",
+            &mut main.undo,
+            &mut main.doc,
+            &studio.registry,
+            &studio.prefabs,
+            None,
+        )
+        .unwrap();
+        assert!(studio.first_steps().done(Step::Paint));
+
+        // Save from a dirty tab's close prompt, which then drops that map's history in the
+        // same call: nothing reads in between.
+        studio.selected_tile_id = tile;
+        studio.paint_tile_at(IVec2::new(0, 10), None).unwrap();
+        assert!(studio.undo.is_dirty());
+        assert!(!studio.first_steps.done(Step::Save));
+        let other = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == "scenes/other.scene.json")
+            .unwrap();
+        studio.request_close_tab(other);
+        assert_eq!(studio.files.pending_close_dirty_tab, Some(other));
+        studio.confirm_save_and_close_tab(other).unwrap();
+        assert!(studio.scene_path.ends_with("meadowbrook.scene.json"));
+        assert!(studio.first_steps().done(Step::Save));
+    }
+
     #[test]
     fn e1_studio_complete_creator_flow_paint_place_move_inspect_undo_redo_save_cancel_and_pie() {
+        use engine_scene::first_steps::Step;
         let mut studio = StudioState::new_with_sample();
-        assert!(studio.e1_progress.opened_sample);
+        assert_eq!(studio.first_steps().completed(), 0, "nothing is opened yet");
+        studio.open_sample_scene();
+        assert!(studio.first_steps().done(Step::Open));
         assert!(!studio.undo.is_dirty());
 
         // 1. Paint 5 tiles in a single mouse stroke -> coalesced into ONE UndoStack entry!
@@ -106,7 +181,8 @@ mod tests {
                 .paint_tile_at(IVec2::new(x, 2), Some(stroke))
                 .unwrap();
         }
-        assert_eq!(studio.e1_progress.tiles_painted, 5);
+        assert_eq!(studio.first_steps().tiles_painted(), 5);
+        assert!(studio.first_steps().done(Step::Paint));
         assert_eq!(studio.undo.undo_len(), 1);
         assert!(studio.undo.is_dirty());
 
@@ -221,7 +297,7 @@ mod tests {
             let scene_file = tmp_dir.join("e1_roundtrip.scene.json");
             studio.save_scene_to(&scene_file).unwrap();
             assert!(!studio.undo.is_dirty());
-            assert!(studio.e1_progress.saved_scene);
+            assert!(studio.first_steps().done(Step::Save));
 
             let mut reopened = StudioState::new_with_sample();
             reopened.open_scene_from(&scene_file).unwrap();
@@ -256,11 +332,11 @@ mod tests {
         assert_eq!(studio.doc, authoring_snapshot);
         // Step 8 saves only off wasm, so only there are all 7 E1 steps done.
         #[cfg(not(target_family = "wasm"))]
-        assert_eq!(studio.e1_progress.completed_steps(), 7);
+        assert_eq!(studio.first_steps().completed(), 7);
         #[cfg(target_family = "wasm")]
         {
-            assert!(!studio.e1_progress.saved_scene);
-            assert_eq!(studio.e1_progress.completed_steps(), 6);
+            assert!(!studio.first_steps().done(Step::Save));
+            assert_eq!(studio.first_steps().completed(), 6);
         }
     }
 
@@ -915,7 +991,7 @@ mod tests {
         studio.brush_footprint = 2;
         studio.paint_tile_at(IVec2::new(0, 0), None).unwrap();
         assert_eq!(studio.undo.undo_len(), 1);
-        assert_eq!(studio.e1_progress.tiles_painted, 4);
+        assert_eq!(studio.first_steps().tiles_painted(), 4);
 
         // Play -> Stop restores active_tool, simple_tab, camera, selection, and focus request!
         studio.simple_tab = SimpleTab::Inspector;

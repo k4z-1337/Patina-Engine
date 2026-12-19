@@ -12,6 +12,8 @@ pub(crate) struct Workspace {
     pub compact_inspector: bool,
     pub hierarchy: bool,
     pub mcp: bool,
+    /// The first-steps checklist card is open.
+    pub first_steps: bool,
     // Lighting starts off. The other three overlays start on.
     lighting_gizmos: bool,
     hide_physics_gizmos: bool,
@@ -92,6 +94,7 @@ impl StudioState {
             hierarchy: w.hierarchy,
             focus: self.focus_map_view,
             mcp: w.mcp,
+            first_steps: w.first_steps,
             command_palette: self.command_palette_open,
             window: w.pending_window.unwrap_or(w.window),
             lighting_gizmos: w.lighting_gizmos,
@@ -204,6 +207,7 @@ impl StudioState {
         self.workspace.compact_inspector = next.compact_properties;
         self.workspace.hierarchy = next.hierarchy;
         self.workspace.mcp = next.mcp;
+        self.workspace.first_steps = next.first_steps;
         self.workspace.lighting_gizmos = next.lighting_gizmos;
         self.workspace.hide_physics_gizmos = !next.physics_gizmos;
         self.workspace.hide_rig_gizmos = !next.rig_gizmos;

@@ -112,6 +112,7 @@ controls! {
     hierarchy: bool => flag(),
     focus: bool => flag(),
     mcp: bool => flag(),
+    first_steps: bool => flag(),
     command_palette: bool => flag(),
     window: Window => Window::schema(),
     lighting_gizmos: bool => flag(),

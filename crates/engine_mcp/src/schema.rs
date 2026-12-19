@@ -171,6 +171,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "Read session_info with no arguments for a snapshot and starting cursor. Poll with epoch=events.epoch and since=events.cursor (decimal) together. Up to 16 committed edit, undo, redo and document.open entries follow in cursor order. Polling never consumes them. If gap is truncated, epoch_changed or ahead, refresh map state and use the new snapshot cursor. Events live only in memory for this session.",
     ),
     (
+        "viewport",
+        "display.studio.first_steps",
+        "The First steps checklist (first-steps, E1) Studio shows the person, as they see it: version 1, completed of total 7, tiles_painted of paint_goal 5, and steps in order, each with id (open, paint, place, edit, undo, save or play), label (Studio's text), done and mcp (how to take the step over MCP). One checklist counts both doors: it reads the shared map histories, so your transaction_apply paints, spawns, moves and component.set edits, undo, redo, scene_save and a Play stop advance the same steps as the person's own. A cell counts when an edit leaves it holding a tile, not erased. Steps stay done. Set the first_steps control true to open the checklist card for the person, false to close it.",
+    ),
+    (
         "session_info",
         "hosted_by",
         "\"studio\" when Studio hosts the map and lends it to agents between frames; null otherwise.",

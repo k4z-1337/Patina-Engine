@@ -123,6 +123,8 @@ impl Presented {
             "window":{"title":title, "size_px":self.stats.resolution.window_px,
                 "maximized":self.window.maximized, "minimized":self.window.minimized, "focused":self.window.focused},
             "mcp":mcp,
+            // Counted before this read ([`SharedMap::viewport`]): the checklist Studio draws.
+            "first_steps":s.first_steps.wire(),
         })
     }
 }

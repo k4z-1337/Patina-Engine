@@ -433,7 +433,8 @@ fn an_agent_finds_how_to_monitor_studio_stats() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|m| m["tool"] == "viewport")
+            // The tool's details, not one of its output fields (`display.studio.first_steps`).
+            .find(|m| m["tool"] == "viewport" && m.get("output").is_none())
             .unwrap_or_else(|| panic!("docs_search({query}) finds viewport: {found}"));
         let details = hit["details"].as_str().unwrap();
         assert!(details.contains("display.stats"), "{details}");

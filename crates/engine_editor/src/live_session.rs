@@ -1034,6 +1034,9 @@ impl LentFiles for SharedMap<'_, '_> {
         &mut self,
         edit: Option<engine_mcp::embed::ViewEdit<'_>>,
     ) -> Result<engine_mcp::embed::LentView<'_>, engine_scene::viewport::ViewError> {
+        // Count every map's edits first, so `display.studio.first_steps` includes the agent
+        // calls this pump answered before this read.
+        self.studio.first_steps();
         self.studio.lend_view(self.origin, edit)
     }
 

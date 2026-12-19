@@ -13,6 +13,7 @@ use engine_core::{Entity, Transform};
 use engine_ecs::Name;
 use engine_net::{LoopbackTransport, NetEvent, Transport};
 use engine_scene::command_bus::SceneEdit;
+use engine_scene::first_steps::FirstSteps;
 use engine_scene::starter::maps;
 #[cfg(not(target_family = "wasm"))]
 use engine_scene::starter::maps::{Sample, map_slug, new_scene_target};
@@ -336,38 +337,6 @@ pub trait EditorPlugin {
 /// Built-in Studio validator checking spawn presence, map bounds, and NPC patrol sanity (`S9`).
 /// It lives with the starter pack so MCP's `scene_validate` runs the same checks.
 pub use engine_scene::starter::StarterSceneValidator as StudioSceneValidator;
-
-/// Interactive onboarding checklist tracking the E1 5-minute creator flow.
-#[derive(Debug, Clone, Default)]
-pub struct E1OnboardingProgress {
-    /// Opened the sample scene.
-    pub opened_sample: bool,
-    /// Cumulative tiles painted in this session (`>= 5` completes step).
-    pub tiles_painted: usize,
-    /// Placed or moved an NPC/prefab.
-    pub placed_or_moved_entity: bool,
-    /// Edited a component field in the Inspector.
-    pub edited_inspector: bool,
-    /// Triggered Undo or Redo (`Ctrl+Z` / `Ctrl+Y`).
-    pub used_undo_redo: bool,
-    /// Saved the scene (`Ctrl+S`).
-    pub saved_scene: bool,
-    /// Ran Play-In-Editor (`F5`) and returned with Stop (`Esc`).
-    pub played_and_stopped: bool,
-}
-
-impl E1OnboardingProgress {
-    /// Count of completed E1 milestones out of `7`.
-    pub fn completed_steps(&self) -> usize {
-        usize::from(self.opened_sample)
-            + usize::from(self.tiles_painted >= 5)
-            + usize::from(self.placed_or_moved_entity)
-            + usize::from(self.edited_inspector)
-            + usize::from(self.used_undo_redo)
-            + usize::from(self.saved_scene)
-            + usize::from(self.played_and_stopped)
-    }
-}
 
 /// Console log severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1293,8 +1262,8 @@ pub struct StudioState {
     pub console: Vec<ConsoleEntry>,
     /// Latest validation/command error surfaced visibly in the Inspector & status bar.
     pub last_error_banner: Option<String>,
-    /// Live E1 onboarding progress tracker.
-    pub e1_progress: E1OnboardingProgress,
+    /// The first-five-minutes checklist (E1), read through [`Self::first_steps`].
+    pub(crate) first_steps: FirstSteps,
     /// Keyboard-navigable map cell cursor (`Arrow` keys + `Enter` to paint/place).
     pub cursor_tile: IVec2,
     /// Full-viewport Focus View toggle (`F11`) hiding side/bottom docks temporarily.
@@ -1403,6 +1372,9 @@ impl StudioState {
     }
 
     fn reset_document_history(&mut self, saved: bool) {
+        // Count what the outgoing history recorded (a save just made from a prompt, say)
+        // before it is gone.
+        self.first_steps();
         self.undo = studio_history(saved);
         #[cfg(not(target_family = "wasm"))]
         {
@@ -1500,10 +1472,7 @@ impl StudioState {
             next_interaction_group: 1,
             console: Vec::new(),
             last_error_banner: None,
-            e1_progress: E1OnboardingProgress {
-                opened_sample: true,
-                ..E1OnboardingProgress::default()
-            },
+            first_steps: FirstSteps::default(),
             cursor_tile: IVec2::ZERO,
             focus_map_view: false,
             workspace: Default::default(),
@@ -1997,6 +1966,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.record_recent_project(title.clone(), self.scene_path.display().to_string());
         self.log(
@@ -2201,7 +2171,6 @@ impl StudioState {
                 self.log(LogLevel::Error, msg);
                 return Err(err);
             }
-            self.e1_progress.saved_scene = true;
             // The working map is what is on disk now, so undoing the recovery leaves it clean.
             self.undo.mark_saved();
             return self.install_recovery(recovered);
@@ -2422,7 +2391,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(LogLevel::Info, "Loaded 'Meadowbrook Sample' starter scene.");
     }
@@ -2478,7 +2447,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2548,7 +2517,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2618,7 +2587,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2688,7 +2657,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2758,7 +2727,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2837,7 +2806,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2907,7 +2876,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.opened_sample = true;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -2956,6 +2925,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.modal = None;
         self.last_error_banner = None;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -3342,7 +3312,6 @@ impl StudioState {
         if edits.is_empty() {
             return Ok(());
         }
-        let n = edits.len();
         // The `tile.paint` edits MCP's `transaction_apply` runs, as one stroke entry.
         let label = format!("Paint Tiles ({layer_name})");
         let edits: Vec<_> = edits
@@ -3362,9 +3331,6 @@ impl StudioState {
             &self.prefabs,
             stroke_group,
         )?;
-        if self.selected_tile_id != 0 {
-            self.e1_progress.tiles_painted += n;
-        }
         self.last_error_banner = None;
         self.refresh_validation();
         Ok(())
@@ -3409,9 +3375,6 @@ impl StudioState {
             &self.prefabs,
             stroke_group,
         )?;
-        if tile_id != 0 {
-            self.e1_progress.tiles_painted += 1;
-        }
         self.last_error_banner = None;
         self.refresh_validation();
         Ok(())
@@ -3453,7 +3416,6 @@ impl StudioState {
             &self.prefabs,
             None,
         )?;
-        self.e1_progress.tiles_painted += count;
         self.last_error_banner = None;
         self.refresh_validation();
         self.log(
@@ -3511,7 +3473,6 @@ impl StudioState {
         self.secondary_selection.clear();
 
         self.selected_entity = Some(id);
-        self.e1_progress.placed_or_moved_entity = true;
         self.last_error_banner = None;
         self.refresh_validation();
         self.log(
@@ -3551,7 +3512,6 @@ impl StudioState {
             &self.prefabs,
             drag_group,
         )?;
-        self.e1_progress.placed_or_moved_entity = true;
         self.last_error_banner = None;
         self.refresh_validation();
         Ok(())
@@ -3695,7 +3655,6 @@ impl StudioState {
             drag_group,
         ) {
             Ok(()) => {
-                self.e1_progress.edited_inspector = true;
                 self.last_error_banner = None;
                 self.refresh_validation();
                 Ok(())
@@ -3881,6 +3840,17 @@ impl StudioState {
             return None;
         }
         Some(doc)
+    }
+
+    /// The first-five-minutes checklist, after counting what each open map's history recorded
+    /// since it was last read: a person's edits in Studio and an agent's over MCP are entries
+    /// in the same histories, so both count the same way ([`engine_scene::first_steps`]).
+    pub fn first_steps(&mut self) -> &FirstSteps {
+        self.first_steps.observe(&self.undo, &self.doc);
+        for map in self.parked_maps.values() {
+            self.first_steps.observe(&map.undo, &map.doc);
+        }
+        &self.first_steps
     }
 
     /// Whether the active document is the map, whose history the Undo History panel lists
@@ -4128,7 +4098,6 @@ impl StudioState {
             self.secondary_selection.clear();
             self.selected_entity = None;
         }
-        self.e1_progress.used_undo_redo = true;
         self.last_error_banner = None;
         self.refresh_validation();
         for label in labels {
@@ -4248,7 +4217,6 @@ impl StudioState {
         }
         self.modal = None;
         self.last_error_banner = None;
-        self.e1_progress.saved_scene = true;
         self.log(
             LogLevel::Info,
             format!("Saved scene to `{}`.", path.display()),
@@ -4591,6 +4559,7 @@ impl StudioState {
             LogLevel::Info,
             format!("Opened scene `{}`.", path.display()),
         );
+        self.first_steps.note_opened();
     }
 
     /// Whether the open map's crash-recovery `.autosave.json` is offered: there is one, and
@@ -6187,7 +6156,6 @@ impl StudioState {
         self.scripts.owner_entity = Some(entity_id);
         self.scripts.active_script = Some(path.clone());
         self.files.register_script_entry(&path, false);
-        self.e1_progress.edited_inspector = true;
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -6210,7 +6178,6 @@ impl StudioState {
         self.set_behavior(entity_id, Some(asset_path))?;
         self.scripts.owner_entity = Some(entity_id);
         self.scripts.active_script = Some(asset_path.to_owned());
-        self.e1_progress.edited_inspector = true;
         self.refresh_validation();
         Ok(())
     }
@@ -6529,7 +6496,7 @@ end
             self.scripts.surface = pie.saved_surface;
             self.restore_focus_after_stop = true;
             pie.session.stop();
-            self.e1_progress.played_and_stopped = true;
+            self.first_steps.note_played();
             self.log(
                 LogLevel::Info,
                 "Stopped Play-In-Editor — authoring scene, tool, camera, selection, and focus restored.",
@@ -6878,6 +6845,7 @@ end
             return;
         }
         self.files.register_map_entry(&next);
+        self.first_steps();
         self.parked_maps.remove(&next);
         let old_index = self.files.open_tabs.iter().position(
             |tab| matches!(tab, OpenTabKind::MapScene {rel_path} if rel_path == old_path),
@@ -6969,6 +6937,8 @@ end
                 .unwrap_or_else(|| self.scene_read_root(Path::new(rel)));
             self.checked_project_read(&root)?
         };
+        // The outgoing map is dropped below unless a tab still holds it: count it first.
+        self.first_steps();
         let mut next = if let Some(map) = self.parked_maps.remove(rel) {
             map
         } else {
@@ -7529,7 +7499,6 @@ end
             })?;
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
-        self.e1_progress.saved_scene = true;
         Ok(())
     }
 
@@ -7762,6 +7731,8 @@ end
         #[cfg(not(target_family = "wasm"))]
         self.loop_drafts.remove(removed.canonical_path());
         if let OpenTabKind::MapScene { rel_path } = removed {
+            // A save made from the close prompt is in the history about to be dropped.
+            self.first_steps();
             self.parked_maps.remove(&rel_path);
             // With a script selected, its beside-map viewport must still point to an open map.
             if rel_path == self.current_map_path()
@@ -8027,6 +7998,7 @@ end
         );
         self.upgrade_recovery_root = None;
         self.refresh_project_upgrade_offer();
+        self.first_steps.note_opened();
         Ok(())
     }
 

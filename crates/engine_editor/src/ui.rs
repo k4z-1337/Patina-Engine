@@ -1,6 +1,7 @@
 //! Studio's native shell delegates placement to the workspace composer.
 //! Document changes use the same controllers as the agent and command palette.
 pub(crate) mod diagnostics;
+mod first_steps;
 pub(crate) mod icons;
 mod launch;
 mod mcp;
@@ -47,8 +48,8 @@ use crate::state::{
     SimpleTab, StudioModal, StudioState, StudioTheme, StudioTool, UiMode, extract_xy,
 };
 use crate::theme::{
-    ALERT_CORAL, PATINA_BRONZE, PATINA_TEAL, PLAY_EMERALD, StudioIcon, WARN_AMBER,
-    apply_studio_theme, paint_focus_ring, paint_studio_icon_in, palette_for, semibold,
+    ALERT_CORAL, PATINA_TEAL, PLAY_EMERALD, StudioIcon, WARN_AMBER, apply_studio_theme,
+    paint_focus_ring, paint_studio_icon_in, palette_for, semibold,
 };
 use crate::viewport_gpu::{AtlasUv, atlas_uvs};
 
@@ -322,6 +323,8 @@ fn draw_studio_ui_frame(
     ui_state.compact = compact_width;
     ui_state.visible_panels.clear();
     ui_state.drawn_surface = None;
+    // Count both doors' edits every frame, whether or not the checklist is on screen.
+    studio.first_steps();
     if studio.digest_banner_preview {
         ui_state.viewport_rect = None;
         ui_state.drawn_surface = Some("digest");
@@ -417,6 +420,8 @@ fn draw_studio_ui_frame(
         .sprite_import
         .show(&ctx, studio, dt_secs, drop_world);
 
+    // Over the map's top-right corner, where it was drawn last frame, clear of every panel.
+    first_steps::card(&ctx, studio, ui_state);
     ui_state.viewport_rect = None;
     ui_state.net_panel.update(&ctx, studio);
     ui_state.new_project.show(&ctx, studio);
@@ -972,6 +977,21 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             if ui.button("Controls & Quick Tour  (F1)").clicked() {
                 ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
                 studio.open_modal(StudioModal::ControlsHelp);
+                ui.close();
+            }
+            let open = studio.workspace.first_steps;
+            if ui
+                .button(if open {
+                    "Close first steps checklist"
+                } else {
+                    "First steps checklist"
+                })
+                .clicked()
+            {
+                studio.set_workspace(engine_scene::viewport::studio::StudioPatch {
+                    first_steps: Some(!open),
+                    ..Default::default()
+                });
                 ui.close();
             }
             if ui.button("Welcome / Start Screen").clicked() {
@@ -4183,30 +4203,12 @@ fn draw_active_modal(
                         });
 
                     ui.add_space(8.0);
-                    egui::CollapsingHeader::new(format!(
-                        "Quick Tour Progress ({}/7)",
-                        studio.e1_progress.completed_steps()
-                    ))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        let pr = &studio.e1_progress;
-                        for (done, txt) in [
-                            (pr.opened_sample, "1. Open Meadowbrook Sample"),
-                            (pr.tiles_painted >= 5, "2. Paint 5 tiles with Brush [B]"),
-                            (pr.placed_or_moved_entity, "3. Place or move a prefab"),
-                            (pr.edited_inspector, "4. Edit a field in the Inspector"),
-                            (pr.used_undo_redo, "5. Undo [Ctrl+Z] and Redo [Ctrl+Y]"),
-                            (pr.saved_scene, "6. Save Scene [Ctrl+S]"),
-                            (pr.played_and_stopped, "7. Play [F5], walk, Stop [Esc]"),
-                        ] {
-                            let mark = if done { "[x]" } else { "[ ]" };
-                            ui.label(
-                                RichText::new(format!("{mark} {txt}"))
-                                    .small()
-                                    .color(if done { PLAY_EMERALD } else { PATINA_BRONZE }),
-                            );
-                        }
-                    });
+                    let steps = studio.first_steps().clone();
+                    egui::CollapsingHeader::new(format!("First steps ({}/7)", steps.completed()))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            first_steps::list(ui, &steps, studio.theme);
+                        });
 
                     ui.add_space(10.0);
                     let cl_r = ui.button("Close (Esc)");
@@ -4434,7 +4436,7 @@ mod reflected_json_tests;
 mod viewport_tests;
 
 #[cfg(test)]
-mod place_browser_tests {
+pub(crate) mod place_browser_tests {
     use super::*;
 
     /// A copy of the bundled Meadowbrook template.
@@ -4751,12 +4753,13 @@ mod place_browser_tests {
     }
 
     /// Draws one Studio panel into a window.
-    type DrawPanel = fn(&mut egui::Ui, &egui::Context, &mut StudioState, &mut StudioUiInteraction);
+    pub(crate) type DrawPanel =
+        fn(&mut egui::Ui, &egui::Context, &mut StudioState, &mut StudioUiInteraction);
 
     /// Drives one Studio panel headless, frame by frame, with pointer and key events and a
     /// clock, and reads what it shows by accessible names. Only that panel is drawn (not
     /// Studio's global shortcuts); menus, boxes, typing and Ctrl+Z go through egui's own input.
-    pub(super) struct Window {
+    pub(crate) struct Window {
         ctx: egui::Context,
         ui_state: StudioUiInteraction,
         draw: DrawPanel,
@@ -4766,16 +4769,21 @@ mod place_browser_tests {
     }
 
     impl Window {
-        pub(super) fn shows(&self, panel: &str) -> bool {
+        /// What the last frame drew, for publishing it as a present would.
+        pub(crate) fn ui_state(&self) -> &StudioUiInteraction {
+            &self.ui_state
+        }
+
+        pub(crate) fn shows(&self, panel: &str) -> bool {
             self.ui_state.visible_panels.contains(&panel)
         }
 
-        pub(super) fn focused(&self, id: &'static str) -> bool {
+        pub(crate) fn focused(&self, id: &'static str) -> bool {
             self.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(id))
         }
 
         /// A fresh window (no egui memory, as a fresh session's) drawing `draw`.
-        pub(super) fn new(draw: DrawPanel, size: egui::Vec2) -> Self {
+        pub(crate) fn new(draw: DrawPanel, size: egui::Vec2) -> Self {
             let ctx = egui::Context::default();
             crate::theme::install_studio_fonts(&ctx);
             ctx.enable_accesskit();
@@ -4801,7 +4809,7 @@ mod place_browser_tests {
         }
 
         /// Draws one frame 0.1 s after the last with these events.
-        pub(super) fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
+        pub(crate) fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
             self.nodes = self
                 .accesskit_frame(studio, events)
                 .map(|update| {
@@ -4852,13 +4860,13 @@ mod place_browser_tests {
         }
 
         /// Lets `frames` frames (0.1 s each) pass with no input.
-        pub(super) fn wait(&mut self, studio: &mut StudioState, frames: u32) {
+        pub(crate) fn wait(&mut self, studio: &mut StudioState, frames: u32) {
             for _ in 0..frames {
                 self.frame(studio, Vec::new());
             }
         }
 
-        pub(super) fn rect_where(
+        pub(crate) fn rect_where(
             &self,
             what: &str,
             pick: impl Fn(&str, Option<&str>, bool) -> bool,
@@ -4871,7 +4879,7 @@ mod place_browser_tests {
         }
 
         /// Every drawn node matching `pick`, in AccessKit order.
-        pub(super) fn rects_where(
+        pub(crate) fn rects_where(
             &self,
             pick: impl Fn(&str, Option<&str>, bool) -> bool,
         ) -> Vec<egui::Rect> {
@@ -4900,7 +4908,7 @@ mod place_browser_tests {
         }
 
         /// Clicks the control labelled `label`.
-        pub(super) fn click(&mut self, studio: &mut StudioState, label: &str) {
+        pub(crate) fn click(&mut self, studio: &mut StudioState, label: &str) {
             let at = self.rect_where(label, |l, _, _| l == label).center();
             self.click_at(studio, at, egui::PointerButton::Primary);
         }
@@ -4930,7 +4938,7 @@ mod place_browser_tests {
             self.click_at(studio, at, egui::PointerButton::Primary);
         }
 
-        pub(super) fn key(
+        pub(crate) fn key(
             &mut self,
             studio: &mut StudioState,
             key: egui::Key,

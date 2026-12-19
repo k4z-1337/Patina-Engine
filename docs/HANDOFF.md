@@ -31,7 +31,7 @@
   - At 165 Hz the sprite held still in 21 of 164 frames while the background scrolled about 1.6 px.
   - At 144 Hz it moved exactly 2 px every frame.
   - At 60 Hz its steps alternated between 6 and 4 px.
-  This is a proven mechanism, not yet confirmed as what Matthew sees. A fix changes the pixel-snapping policy shared with the exported game, so it needs a decision first.
+  This is a proven mechanism, not yet confirmed as what Matthew sees. **Blocked by decision (Peter, #4796):** the pixel-snapping policy is shared with the exported game. Leave it unchanged until Peter and Matthew decide. Matthew's Stats export from a Play walk and an Edit pan is the evidence that would separate snapping from pacing.
 - **Edit is paced by input.** Panning moves by pointer delta and redraws only on events, so 106 FPS can come from the input rate, not the renderer. The first update after an idle gap advances the 100 ms clamp, and `update_dt_ms` shows it.
 - **Next local check.** On the 165 Hz display, export Stats during a steady Play walk and an Edit pan. Steady intervals (few long intervals, p99 near the median) with motion still uneven point to snapping. Runs of long intervals point to pacing.
 - **Checks.**
@@ -54,7 +54,37 @@
     - `scene_validate` with a journey;
     - a previewed, applied and undone Ground paint;
     - Studio's identical files, the same "paint Ground" hint, and Play walking the player.
-- **Remaining.** The 7-step E1 checklist (`E1OnboardingProgress`) is still neither drawn in Studio nor readable over MCP, and it counts only Studio's own entry points. Templates on Welcome still open in place, not as the person's own copy as the start-screen design shows.
+- **Remaining.** Templates on Welcome still open in place, not as the person's own copy as the start-screen design shows.
+
+**First-steps checklist on both doors, on `claude-studio-gaps` (#4796).** The seven E1 steps were drawn only inside the F1 window, and nothing reported them over MCP. They counted Studio's own entry points only, so an agent's paint, edit, undo or save never counted.
+- **One count for both doors.** `engine_scene::first_steps::FirstSteps` reads the map histories both doors write: each entry's touched paths, undo and redo changes, and the new `UndoStack::save_count`.
+  - A cell counts when an edit leaves it holding a tile, so erasing and repainting a cell with the same tile count nothing.
+  - A spawn that stays, or an `engine.transform` change, counts as a placement or move.
+  - A change to any other component field, or to a map property, counts as an Inspector edit.
+  - Play and Stop, and opening a map, are credited where both doors already meet: `stop_play`, and the open and new-map paths.
+  - Studio's separate counters and `E1OnboardingProgress` are gone, and steps stay done. Opening is no longer assumed at launch.
+- **What a person sees.**
+  - A **First steps n/7** button sits left of Play wherever the toolbar has room. **Help → First steps checklist** works at any width.
+  - Either opens a card over the map's top-right corner. The card hides during Play, dialogs and the command palette, and on a canvas too small to hold it.
+  - The F1 window lists the same steps.
+- **What an agent sees and does.** `viewport {}` reports `display.studio.first_steps` with the same labels, done flags and counts, plus an `mcp` hint for each step. The new `first_steps` workspace control opens or closes the card, and it previews and undoes like any other control. `docs_search first_steps` finds the field.
+- **Checks.**
+  - Four `engine_scene` unit tests: painting, erasing and stroke merges; entity edits, undo and save from any actor; deletes and whole-map edits; and the bounded read list.
+  - `a_person_and_an_agent_advance_one_checklist_and_each_reads_the_other`:
+    - The person paints with the Brush, and each click counts only if it changed its cell. The person then presses Ctrl+Z in the drawn Studio.
+    - The agent places, renames, saves, plays and stops over a real bridge, and opens and undoes the card.
+    - Each side checks the other's progress: the person through the card's accessible names, the agent through `display.studio.first_steps`.
+  - `an_agents_paint_and_undo_and_a_persons_place_edit_save_and_play_share_the_checklist` reverses the roles:
+    - The agent erases a painted cell and paints five, and reads each count with no Studio frame in between.
+    - The person places from the Place browser, types in the Inspector, then presses Ctrl+S, F5 and Esc.
+  - `first_steps_count_a_prompt_save_before_its_map_is_replaced_and_a_parked_maps_edits` covers a save from a tab's close prompt that drops the map's history in the same call, and edits to a background tab. It fails without the counts taken before a history is dropped.
+  - A four-angle review with 24 checked findings preceded these. It led to the change from a lazy count to counting every frame and before any history is dropped, to counting Open on every scene load, and to the card rules above.
+- **Limits.**
+  - Progress lasts for one Studio session.
+  - A standalone `patina-mcp` session has no Studio and so no checklist.
+  - Studio counts every frame, before any history is dropped, and before each `viewport` answer. An edit and its undo that both land between two counts leave no trace, or count a deleted entity's undo as a placement. Only an agent's batch of calls in one pump can do that.
+  - A paint too large to list its cells (over 4,096) counts as soon as its layer holds any tile.
+  - Moving an entity, including through the Inspector's Position field, counts as Place, not as an Inspector edit.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both installed examples open in place. Copy a sample folder and choose **Open project** on the copy to keep the bundled files untouched. A missing Meadowbrook template cannot create a map in the held project. The Welcome page identifies the source of a recovery copy before opening it.
 

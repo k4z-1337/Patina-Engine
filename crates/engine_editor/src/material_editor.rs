@@ -87,7 +87,6 @@ fn assign_material_to_entity(
         false,
     )
     .map_err(|e| e.to_string())?;
-    studio.e1_progress.edited_inspector = true;
     studio.last_error_banner = None;
     studio.refresh_validation();
     Ok(format!("Assigned {material_path} to entity {}.", id.0))

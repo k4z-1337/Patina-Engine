@@ -26,6 +26,7 @@ pub mod dynamics;
 pub mod file_ops;
 #[cfg(all(feature = "project-files", not(target_family = "wasm")))]
 pub mod file_relocation;
+pub mod first_steps;
 pub mod group;
 pub mod history_path;
 pub mod ldtk;

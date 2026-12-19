@@ -1091,6 +1091,8 @@ pub struct UndoStack<D = SceneDocument> {
     actor: Option<Arc<str>>,
     log: std::collections::VecDeque<Change>,
     log_dropped: u64,
+    /// How many times [`Self::mark_saved`] ran ([`Self::save_count`]).
+    saves: u64,
     /// The person's gestures in progress that Studio watches, by gesture ID.
     gestures: BTreeMap<u64, GestureGuard>,
     // Present only while the embedded host has handed a leased map back to Studio.
@@ -1200,6 +1202,7 @@ impl<D> UndoStack<D> {
             actor: None,
             log: std::collections::VecDeque::new(),
             log_dropped: 0,
+            saves: 0,
             gestures: BTreeMap::new(),
             #[cfg(not(target_family = "wasm"))]
             lease_guard: None,
@@ -1778,6 +1781,15 @@ impl<D> UndoStack<D> {
         let mut ids: Vec<u64> = self.done.iter().map(|e| e.id).collect();
         ids.sort_unstable();
         self.saved = Some(ids);
+        self.saves = self.saves.saturating_add(1);
+    }
+
+    /// How many saves this history has recorded, by any actor: saves leave no change in
+    /// [`Self::log`], so a reader that tracks what happened (the first-steps checklist) counts
+    /// these instead.
+    #[must_use]
+    pub fn save_count(&self) -> u64 {
+        self.saves
     }
 
     /// Returns `true` when the live entries are not those of the last `mark_saved()` call.

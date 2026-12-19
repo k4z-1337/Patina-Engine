@@ -391,6 +391,12 @@ pub(super) fn strip(
                             start_play_saving_focus(ui.ctx(), s, state);
                         }
                     }
+                    // Left of Play, in the gap the tools leave, so no other control moves.
+                    // Where it does not fit, Help opens the checklist.
+                    if ui.available_width() >= crate::ui::first_steps::CHIP_WIDTH + 12. {
+                        ui.add_space(6.);
+                        crate::ui::first_steps::chip(ui, s);
+                    }
                 });
             });
         });
