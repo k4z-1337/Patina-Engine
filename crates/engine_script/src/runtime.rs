@@ -1662,17 +1662,33 @@ impl<'a> InvocationVm<'a> {
         stmts: &[IrStmt],
         locals: &mut BTreeMap<String, ScriptValue>,
     ) -> VmResult<Option<ScriptValue>> {
-        let saved = locals.clone();
-        let mut ret = None;
-        for s in stmts {
-            self.charge(stmt_span(s))?;
-            if let Some(rv) = self.exec_stmt(s, locals)? {
-                ret = Some(rv);
-                break;
+        // A block's `let`s end with it. Only a `let` binds a local, so put back just what this
+        // block's own `let`s bound (and any value one replaced), not a copy of every local
+        // taken on each entry: that copy cost `O(locals)` per `repeat` iteration.
+        let mut bound: Vec<(&str, Option<ScriptValue>)> = Vec::new();
+        let result = (|| {
+            for s in stmts {
+                self.charge(stmt_span(s))?;
+                if let IrStmt::Let { name, value, .. } = s {
+                    let v = self.eval_expr(value, locals)?;
+                    bound.push((name, locals.insert(name.clone(), v)));
+                } else if let Some(rv) = self.exec_stmt(s, locals)? {
+                    return Ok(Some(rv));
+                }
+            }
+            Ok(None)
+        })();
+        for (name, replaced) in bound.into_iter().rev() {
+            match replaced {
+                Some(value) => {
+                    locals.insert(name.to_owned(), value);
+                }
+                None => {
+                    locals.remove(name);
+                }
             }
         }
-        *locals = saved;
-        Ok(ret)
+        result
     }
 
     fn exec_stmt(
