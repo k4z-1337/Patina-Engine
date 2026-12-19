@@ -18,10 +18,11 @@ use engine_debug::{
     debug_pins::{
         WritePinBundleArgs,
         bundle::{StudioSceneRef, sha256_hex, write_studio_pin_bundle},
-        history::{PinCall, PinCommand, PinHistory},
+        history::{PinCall, PinCommand, PinEntry, PinHistory, PinOutcome, PinTarget},
         store::{
-            MAX_NOTE_BYTES, StoredPin, export_project_pin_zip, find_project_pin, list_project_pins,
-            studio_project_prefix,
+            self as pin_store, MAX_NOTE_BYTES, PinPlace, StoredPin, export_project_pin_zip,
+            find_project_pin, find_trashed_pin, list_project_pins, list_trashed_pins,
+            locate_project_pin, studio_project_prefix,
         },
         unproject::unproject_2d_pin,
     },
@@ -1739,7 +1740,19 @@ pub(crate) struct PinArgs {
     expected_tick: Option<String>,
     dry_run: Option<bool>,
     ignore_scene_fingerprint: Option<bool>,
+    /// The `pins_revision` the caller read: required by trash, restore, undo and redo.
+    expected_pins_revision: Option<String>,
+    /// The history entry an undo or redo takes.
+    entry: Option<String>,
+    /// Whether list also lists the pins in Trash.
+    include_trashed: Option<bool>,
 }
+
+/// The ops that change pins already made, through the pin history.
+const HISTORY_OPS: [&str; 4] = ["trash", "restore", "undo", "redo"];
+
+/// The most undo and redo steps a list names, newest first.
+const LISTED_STEPS: usize = 16;
 
 fn pin_invalid(path: &str, message: &str, hint: &str) -> Value {
     debug_err("invalid_arguments", message, path, hint)
@@ -1749,9 +1762,9 @@ fn pin_invalid(path: &str, message: &str, hint: &str) -> Value {
 pub(crate) fn pin_permission_denied() -> Value {
     debug_err(
         "permission_denied",
-        "Creating or editing a world-comment pin requires --write",
+        "Changing a world-comment pin requires --write",
         "op",
-        "Start patina-mcp with --write to create or edit pins; a dry run needs only read.",
+        "Start patina-mcp with --write to create, edit, trash, restore, undo or redo pins; a dry run needs only read.",
     )
 }
 
@@ -1765,6 +1778,20 @@ fn expected_tick(tick: &str) -> Result<u64, Value> {
         );
         e["expected"] = json!("a decimal u64 such as \"61\"");
         e["got"] = json!(tick);
+        e
+    })
+}
+
+/// The `pins_revision` an agent read, as `debug_pins` list gives it.
+fn expected_pins_revision(revision: &str) -> Result<u64, Value> {
+    decimal(revision, "expected_pins_revision").map_err(|_| {
+        let mut e = pin_invalid(
+            "expected_pins_revision",
+            "expected_pins_revision must be a canonical unsigned decimal string",
+            "Send pins_revision from debug_pins list as read.",
+        );
+        e["expected"] = json!("a decimal u64 such as \"3\"");
+        e["got"] = json!(revision);
         e
     })
 }
@@ -1798,12 +1825,88 @@ impl PinArgs {
                 "Drop source, or use op create.",
             ));
         }
-        if a.dry_run == Some(true) && !matches!(a.op.as_str(), "create" | "edit") {
+        let history = HISTORY_OPS.contains(&a.op.as_str());
+        let step = matches!(a.op.as_str(), "undo" | "redo");
+        if a.dry_run == Some(true) && !a.writes() {
             return Err(pin_invalid(
                 "dry_run",
-                "dry_run applies to create and edit",
+                "dry_run applies to create, edit, trash, restore, undo and redo",
                 "Drop dry_run; this op changes nothing.",
             ));
+        }
+        match (&a.expected_pins_revision, history || a.op == "edit") {
+            (Some(_), false) => {
+                return Err(pin_invalid(
+                    "expected_pins_revision",
+                    "expected_pins_revision applies to edit, trash, restore, undo and redo",
+                    "Drop expected_pins_revision; this op changes no pin.",
+                ));
+            }
+            (Some(revision), true) => {
+                expected_pins_revision(revision)?;
+            }
+            (None, true) if history => {
+                let mut e = pin_invalid(
+                    "expected_pins_revision",
+                    &format!("{} requires expected_pins_revision", a.op),
+                    "Read debug_pins list and send its pins_revision.",
+                );
+                e["expected"] = json!("decimal pins_revision from list");
+                e["got"] = json!("omitted");
+                return Err(e);
+            }
+            _ => {}
+        }
+        if let Some(entry) = &a.entry {
+            if !step {
+                return Err(pin_invalid(
+                    "entry",
+                    "entry applies to undo and redo",
+                    "Drop entry, or use op undo or redo.",
+                ));
+            }
+            decimal(entry, "entry")?;
+        }
+        if a.include_trashed.is_some() && a.op != "list" {
+            return Err(pin_invalid(
+                "include_trashed",
+                "include_trashed applies to list",
+                "Drop include_trashed, or use op list.",
+            ));
+        }
+        if step && a.id.is_some() {
+            return Err(pin_invalid(
+                "id",
+                &format!("{} takes a history step, not a pin ID", a.op),
+                "Drop id; name the step with entry, from debug_pins list's undo or redo.",
+            ));
+        }
+        if history {
+            if !step && a.id.is_none() {
+                return Err(pin_invalid(
+                    "id",
+                    &format!("{} requires id", a.op),
+                    "Supply a DBG-* pin ID from debug_pins list.",
+                ));
+            }
+            for (given, path) in [
+                (a.note.is_some(), "note"),
+                (a.category.is_some(), "category"),
+                (a.entity.is_some(), "entity"),
+                (a.position.is_some(), "position"),
+                (
+                    a.ignore_scene_fingerprint.is_some(),
+                    "ignore_scene_fingerprint",
+                ),
+            ] {
+                if given {
+                    return Err(pin_invalid(
+                        path,
+                        &format!("{path} does not apply to {}", a.op),
+                        "Drop it: trash and restore take id, undo and redo an optional entry, each with expected_pins_revision; edit changes a note or category.",
+                    ));
+                }
+            }
         }
         let live = a.source == Some(PinSource::StudioPlay);
         if a.expected_tick.is_some() && !live {
@@ -1843,9 +1946,17 @@ impl PinArgs {
         Ok(a)
     }
 
-    /// Whether the op creates or edits a pin.
+    /// Whether the op changes a pin: create, edit, trash, restore, undo or redo.
     pub(crate) fn writes(&self) -> bool {
-        matches!(self.op.as_str(), "create" | "edit")
+        matches!(self.op.as_str(), "create" | "edit") || HISTORY_OPS.contains(&self.op.as_str())
+    }
+
+    /// The checked `expected_pins_revision`, when sent.
+    fn expected_revision(&self) -> Result<Option<u64>, Value> {
+        self.expected_pins_revision
+            .as_deref()
+            .map(expected_pins_revision)
+            .transpose()
     }
 
     pub(crate) fn dry_run(&self) -> bool {
@@ -1876,7 +1987,70 @@ impl PinArgs {
     }
 }
 
-fn pin_summary(stored: &StoredPin) -> Value {
+/// `debug_pins`' current-catalogue schema: the legacy one, which the single-page `tools/list`
+/// keeps byte for byte, plus the history ops and their fields. The server checks arguments
+/// itself ([`PinArgs::parse`]), so a client of either schema can send every op.
+pub(crate) fn extend_pins_schema(input: &mut Value) {
+    let properties = &mut input["properties"];
+    properties["op"]["enum"] = json!([
+        "list",
+        "read",
+        "create",
+        "edit",
+        "export_zip",
+        "verify_replay",
+        "trash",
+        "restore",
+        "undo",
+        "redo"
+    ]);
+    properties["expected_pins_revision"] = crate::schema::decimal();
+    properties["entry"] = crate::schema::decimal();
+    properties["include_trashed"] = json!({"type": "boolean"});
+}
+
+/// A pin in Trash refuses `pin_trashed` here: export and replay take live pins only.
+fn refuse_trashed(data_root: &Path, project_root: &Path, id: &str) -> Result<(), Value> {
+    match locate_project_pin(data_root, project_root, id) {
+        Ok(PinPlace::Trashed(_)) => Err(pin_store::in_trash(id).wire()),
+        _ => Ok(()),
+    }
+}
+
+/// Up to [`LISTED_STEPS`] of `stack`, newest first, as an agent names them.
+fn listed_steps(stack: &[PinEntry]) -> Vec<Value> {
+    stack
+        .iter()
+        .rev()
+        .take(LISTED_STEPS)
+        .map(|e| e.reference().wire())
+        .collect()
+}
+
+/// The answer to a pin change: the pin as the change leaves it, and what the change was.
+fn pin_change(op: &str, actor: &str, outcome: PinOutcome) -> Value {
+    let command = outcome.command.id();
+    let mut out = pin_summary(&outcome.pin, outcome.trashed);
+    out["mutated"] = json!(!outcome.dry_run);
+    out["dry_run"] = json!(outcome.dry_run);
+    out["op"] = json!(op);
+    out["command"] = json!(command);
+    out["tier"] = json!(engine_scene::tier::of_change(command).as_str());
+    out["entry"] = json!(outcome.entry.map(|e| e.to_string()));
+    out["actor"] = json!(actor);
+    out["pins_revision"] = json!(outcome.revision.to_string());
+    out["label"] = json!(outcome.label);
+    if let Some(before) = &outcome.before {
+        out["before"] = json!({"note": before.note, "category": before.category.label()});
+    }
+    if let Some(step) = &outcome.step {
+        let key = if op == "undo" { "undone" } else { "redone" };
+        out[key] = step.wire();
+    }
+    out
+}
+
+fn pin_summary(stored: &StoredPin, trashed: bool) -> Value {
     json!({
         "id": stored.comment.comment_id,
         "session_id": stored.comment.session_id,
@@ -1888,6 +2062,7 @@ fn pin_summary(stored: &StoredPin) -> Value {
         "tile_coord": stored.comment.pin.tile_coord,
         "studio_scene": stored.comment.studio_scene,
         "has_replay": stored.has_replay(),
+        "trashed": trashed,
     })
 }
 
@@ -1914,12 +2089,20 @@ pub(crate) fn call_pins(
     let dry_run = a.dry_run();
     match a.op.as_str() {
         "list" => {
-            let pins = list_project_pins(data_root, project_root).map_err(|e| {
-                debug_err("debug_pin_error", e, "debug_pins", "Check local data root.")
-            })?;
-            Ok(json!({
-                "pins": pins.iter().map(pin_summary).collect::<Vec<_>>(),
-            }))
+            let unreadable =
+                |e| debug_err("debug_pin_error", e, "debug_pins", "Check local data root.");
+            let live = list_project_pins(data_root, project_root).map_err(unreadable)?;
+            let mut out = json!({
+                "pins": live.iter().map(|p| pin_summary(p, false)).collect::<Vec<_>>(),
+                "pins_revision": pins.revision().to_string(),
+                "undo": listed_steps(pins.undo_entries()),
+                "redo": listed_steps(pins.redo_entries()),
+            });
+            if a.include_trashed == Some(true) {
+                let trashed = list_trashed_pins(data_root, project_root).map_err(unreadable)?;
+                out["trashed"] = trashed.iter().map(|p| pin_summary(p, true)).collect();
+            }
+            Ok(out)
         }
         "read" => {
             let id = a.id.as_deref().ok_or_else(|| {
@@ -1930,18 +2113,26 @@ pub(crate) fn call_pins(
                     "Supply a DBG-* pin ID.",
                 )
             })?;
-            let stored = find_project_pin(data_root, project_root, id).map_err(|e| {
-                debug_err(
-                    "pin_not_found",
-                    e,
-                    "id",
-                    "Call debug_pins(op=\"list\") first.",
-                )
-            })?;
+            let (stored, trashed) = find_project_pin(data_root, project_root, id)
+                .map(|p| (p, false))
+                .or_else(|e| {
+                    find_trashed_pin(data_root, project_root, id)
+                        .map(|p| (p, true))
+                        .map_err(|_| e)
+                })
+                .map_err(|e| {
+                    debug_err(
+                        "pin_not_found",
+                        e,
+                        "id",
+                        "Call debug_pins(op=\"list\") first.",
+                    )
+                })?;
             Ok(json!({
                 "id": stored.comment.comment_id,
                 "comment_dir": stored.comment_dir.display().to_string(),
                 "has_replay": stored.has_replay(),
+                "trashed": trashed,
                 "comment": stored.comment,
             }))
         }
@@ -2038,6 +2229,10 @@ pub(crate) fn call_pins(
                     "mutated": false,
                     "dry_run": true,
                     "source": "debug_session",
+                    "command": PinCommand::Create.id(),
+                    "tier": "write",
+                    "actor": actor,
+                    "pins_revision": pins.revision().to_string(),
                     "id": null,
                     "session_id": state.active.as_ref().map(|_| &session_id),
                     "tick": tick,
@@ -2113,9 +2308,23 @@ pub(crate) fn call_pins(
                 session_dir: saved.session_dir,
                 comment: saved.comment,
             };
-            pins.record_create(actor, PinCommand::Create, &stored)
+            let (revision, entry) = pins
+                .record_create(actor, PinCommand::Create, &stored)
                 .map_err(Value::from)?;
             Ok(json!({
+                "mutated": true,
+                "dry_run": false,
+                "source": "debug_session",
+                "command": PinCommand::Create.id(),
+                "tier": "write",
+                "entry": entry.to_string(),
+                "actor": actor,
+                "pins_revision": revision.to_string(),
+                "trashed": false,
+                "label": format!(
+                    "pinned {} at tick {}",
+                    stored.comment.comment_id, stored.comment.paused_at_fixed_tick
+                ),
                 "id": stored.comment.comment_id,
                 "session_id": stored.comment.session_id,
                 "tick": stored.comment.paused_at_fixed_tick,
@@ -2143,18 +2352,39 @@ pub(crate) fn call_pins(
                 data_root,
                 project_root,
                 actor,
-                expected_revision: None,
+                expected_revision: a.expected_revision()?,
                 dry_run,
             };
             let updated = pins
                 .edit(&call, id, a.note.as_deref(), a.category)
                 .map_err(Value::from)?;
-            let mut summary = pin_summary(&updated.pin);
-            if dry_run {
-                summary["mutated"] = json!(false);
-                summary["dry_run"] = json!(true);
+            Ok(pin_change("edit", actor, updated))
+        }
+        op @ ("trash" | "restore" | "undo" | "redo") => {
+            if !writable && !dry_run {
+                return Err(pin_permission_denied());
             }
-            Ok(summary)
+            let call = PinCall {
+                data_root,
+                project_root,
+                actor,
+                expected_revision: a.expected_revision()?,
+                dry_run,
+            };
+            let target = match a.entry.as_deref() {
+                Some(entry) => PinTarget::Entry(decimal(entry, "entry")?),
+                None => PinTarget::NewestBy(actor),
+            };
+            // `parse` requires id for trash and restore.
+            let id = a.id.as_deref().unwrap_or_default();
+            let outcome = match op {
+                "trash" => pins.trash(&call, id),
+                "restore" => pins.restore(&call, id),
+                "undo" => pins.undo(&call, target),
+                _ => pins.redo(&call, target),
+            }
+            .map_err(Value::from)?;
+            Ok(pin_change(op, actor, outcome))
         }
         "export_zip" => {
             if !writable {
@@ -2173,6 +2403,7 @@ pub(crate) fn call_pins(
                     "Supply a DBG-* pin ID.",
                 )
             })?;
+            refuse_trashed(data_root, project_root, id)?;
             let receipt = export_project_pin_zip(data_root, project_root, id).map_err(|e| {
                 debug_err(
                     "debug_export_error",
@@ -2198,6 +2429,7 @@ pub(crate) fn call_pins(
                     "Supply a DBG-* pin ID.",
                 )
             })?;
+            refuse_trashed(data_root, project_root, id)?;
             let stored = find_project_pin(data_root, project_root, id).map_err(|e| {
                 debug_err(
                     "pin_not_found",
@@ -2349,7 +2581,7 @@ pub(crate) fn call_pins(
             "invalid_arguments",
             format!("unknown debug_pins op `{other}`"),
             "op",
-            "Use list, read, create, edit, export_zip, or verify_replay.",
+            "Use list, read, create, edit, export_zip, verify_replay, trash, restore, undo or redo.",
         )),
     }
 }

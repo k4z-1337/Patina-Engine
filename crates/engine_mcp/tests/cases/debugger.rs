@@ -532,6 +532,25 @@ fn standalone_pins_name_their_source_and_preview_without_writing() {
     );
     assert_eq!(properties["dry_run"]["type"], "boolean");
     assert_eq!(properties["expected_tick"]["type"], "string");
+    assert_eq!(
+        properties["op"]["enum"],
+        json!([
+            "list",
+            "read",
+            "create",
+            "edit",
+            "export_zip",
+            "verify_replay",
+            "trash",
+            "restore",
+            "undo",
+            "redo"
+        ])
+    );
+    assert_eq!(properties["include_trashed"]["type"], "boolean");
+    for decimal in ["expected_pins_revision", "entry"] {
+        assert_eq!(properties[decimal]["type"], "string", "{decimal}");
+    }
     let docs = c.call(
         "docs_search",
         json!({"query": "pin paused studio play"}),
@@ -635,4 +654,374 @@ fn standalone_pins_name_their_source_and_preview_without_writing() {
         .map(|a| a["tier"].as_str().unwrap().to_owned())
         .collect();
     assert_eq!(tiers, ["write", "read", "read"], "{history}");
+}
+
+/// `debug_pins` `op` with `args` at `revision`, as one JSON object.
+fn pin_op(op: &str, revision: &str, extra: Value) -> Value {
+    let mut args = json!({"op": op, "expected_pins_revision": revision});
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    args
+}
+
+/// A standalone writer and reader sharing one pin store, and the writer's first pin.
+fn pin_pair(root: &Path, data: &Path) -> (Client, Client, String) {
+    debugger_scene()
+        .save_to_path(&root.join("map.scene.json"))
+        .unwrap();
+    let mut cmd = command(root, "map.scene.json", true);
+    cmd.env("PATINA_DEBUG_DATA_ROOT", data);
+    let mut c = Client::launch(cmd);
+    let mut cmd = command(root, "map.scene.json", false);
+    cmd.env("PATINA_DEBUG_DATA_ROOT", data);
+    let reader = Client::launch(cmd);
+    let created = c.call(
+        "debug_pins",
+        json!({"op":"create","note":"Gate","category":"gameplay","entity":"1"}),
+        true,
+    );
+    let id = created["id"].as_str().unwrap().to_owned();
+    (c, reader, id)
+}
+
+/// Trash, restore, undo and redo over stdio: one history with its revision, steps named by
+/// entry, the same-pin rules, a Trash every read but `read` skips, and every refusal with its
+/// code and path.
+#[test]
+fn standalone_pins_trash_restore_undo_and_redo_through_one_history() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut c, mut reader, id) = pin_pair(root.path(), data.path());
+    let listed = c.call("debug_pins", json!({"op":"list"}), true);
+    assert_eq!(listed["pins_revision"], "1", "{listed}");
+    assert_eq!(listed["redo"], json!([]));
+    let actor = listed["undo"][0]["actor"].as_str().unwrap().to_owned();
+    assert_eq!(
+        listed["undo"],
+        json!([{"entry":"1","actor":actor,"command":"debug_pin.create","id":id,
+            "label":"pinned ".to_owned() + &id + " at tick 0"}])
+    );
+    assert_eq!(listed["pins"][0]["trashed"], false);
+    assert!(listed.get("trashed").is_none(), "{listed}");
+
+    // An edit is a step that remembers the text it replaced, and a stale revision refuses.
+    let edited = c.call(
+        "debug_pins",
+        pin_op("edit", "1", json!({"id":id,"note":"Gate shut"})),
+        true,
+    );
+    assert_eq!(
+        edited["before"],
+        json!({"note":"Gate","category":"gameplay"})
+    );
+    assert_eq!(
+        (
+            &edited["entry"],
+            &edited["pins_revision"],
+            &edited["command"]
+        ),
+        (&json!("2"), &json!("2"), &json!("debug_pin.edit"))
+    );
+    let stale = c.call(
+        "debug_pins",
+        pin_op("edit", "1", json!({"id":id,"note":"Late"})),
+        false,
+    );
+    assert_eq!(
+        (
+            &stale["code"],
+            &stale["path"],
+            &stale["expected"],
+            &stale["got"]
+        ),
+        (
+            &json!("revision_conflict"),
+            &json!("expected_pins_revision"),
+            &json!("1"),
+            &json!("2")
+        ),
+        "{stale}"
+    );
+    assert_eq!(stale["mutated"], false);
+    let undone = c.call("debug_pins", pin_op("undo", "2", json!({})), true);
+    assert_eq!(undone["note"], "Gate", "{undone}");
+    assert_eq!(undone["undone"]["entry"], "2");
+    assert_eq!(undone["tier"], "write");
+    let redone = c.call("debug_pins", pin_op("redo", "3", json!({})), true);
+    assert_eq!(redone["note"], "Gate shut", "{redone}");
+    assert_eq!(redone["redone"]["command"], "debug_pin.edit");
+
+    // A reader previews a trash; only a writer moves it. The reader is another process, with
+    // a history of its own.
+    let preview = reader.call(
+        "debug_pins",
+        pin_op("trash", "0", json!({"id":id,"dry_run":true})),
+        true,
+    );
+    assert_eq!(
+        (&preview["mutated"], &preview["trashed"], &preview["entry"]),
+        (&json!(false), &json!(true), &Value::Null),
+        "{preview}"
+    );
+    assert_eq!(preview["tier"], "destructive");
+    assert_eq!(
+        list_project_pins(data.path(), root.path()).unwrap().len(),
+        1
+    );
+    let denied = reader.call("debug_pins", pin_op("trash", "0", json!({"id":id})), false);
+    assert_eq!(
+        (&denied["code"], &denied["path"]),
+        (&json!("permission_denied"), &json!("op"))
+    );
+    let trashed = c.call("debug_pins", pin_op("trash", "4", json!({"id":id})), true);
+    assert_eq!(
+        (
+            &trashed["trashed"],
+            &trashed["entry"],
+            &trashed["pins_revision"]
+        ),
+        (&json!(true), &json!("3"), &json!("5")),
+        "{trashed}"
+    );
+    let listed = c.call(
+        "debug_pins",
+        json!({"op":"list","include_trashed":true}),
+        true,
+    );
+    assert_eq!(listed["pins"], json!([]));
+    assert_eq!(listed["trashed"][0]["id"], id.as_str());
+    assert_eq!(listed["trashed"][0]["trashed"], true);
+    let read = reader.call("debug_pins", json!({"op":"read","id":id}), true);
+    assert_eq!(read["trashed"], true, "{read}");
+    for args in [
+        pin_op("edit", "5", json!({"id":id,"note":"No"})),
+        pin_op("trash", "5", json!({"id":id})),
+        json!({"op":"export_zip","id":id}),
+        json!({"op":"verify_replay","id":id}),
+    ] {
+        let refused = c.call("debug_pins", args.clone(), false);
+        assert_eq!(
+            (&refused["code"], &refused["path"], &refused["mutated"]),
+            (&json!("pin_trashed"), &json!("id"), &json!(false)),
+            "{args}: {refused}"
+        );
+    }
+
+    // Undo the trash; a restore of a live pin refuses; steps on one pin undo newest first.
+    let back = c.call("debug_pins", pin_op("undo", "5", json!({})), true);
+    assert_eq!(back["trashed"], false, "{back}");
+    let exists = c.call(
+        "debug_pins",
+        pin_op("restore", "6", json!({"id":id})),
+        false,
+    );
+    assert_eq!(
+        (&exists["code"], &exists["path"]),
+        (&json!("pin_exists"), &json!("id"))
+    );
+    let conflict = c.call(
+        "debug_pins",
+        pin_op("undo", "6", json!({"entry":"1"})),
+        false,
+    );
+    assert_eq!(
+        (&conflict["code"], &conflict["path"], &conflict["entry"]),
+        (&json!("undo_conflict"), &json!("entry"), &json!("1")),
+        "{conflict}"
+    );
+    assert_eq!(conflict["dependents"][0]["entry"], "2");
+    c.call(
+        "debug_pins",
+        pin_op("undo", "6", json!({"entry":"2"})),
+        true,
+    );
+    // Undo of a create moves the pin to Trash, with its ID.
+    let uncreated = c.call(
+        "debug_pins",
+        pin_op("undo", "7", json!({"entry":"1"})),
+        true,
+    );
+    assert_eq!(
+        (&uncreated["trashed"], &uncreated["id"]),
+        (&json!(true), &json!(id)),
+        "{uncreated}"
+    );
+    let listed = c.call("debug_pins", json!({"op":"list"}), true);
+    let redo: Vec<_> = listed["redo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["entry"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(redo, ["1", "2", "3"], "newest first: {listed}");
+    let needs = c.call(
+        "debug_pins",
+        pin_op("redo", "8", json!({"entry":"3"})),
+        false,
+    );
+    assert_eq!(
+        (&needs["code"], &needs["path"]),
+        (&json!("redo_conflict"), &json!("entry")),
+        "{needs}"
+    );
+    assert_eq!(needs["needs"].as_array().unwrap().len(), 2);
+    let recreated = c.call("debug_pins", pin_op("redo", "8", json!({})), true);
+    assert_eq!(recreated["trashed"], false, "{recreated}");
+    assert_eq!(recreated["note"], "Gate");
+    let unknown = c.call(
+        "debug_pins",
+        pin_op("undo", "9", json!({"entry":"99"})),
+        false,
+    );
+    assert_eq!(
+        (&unknown["code"], &unknown["path"]),
+        (&json!("unknown_entry"), &json!("entry"))
+    );
+    // The reader's own history is empty; a dry run needs only read.
+    let empty = reader.call(
+        "debug_pins",
+        pin_op("undo", "0", json!({"dry_run":true})),
+        false,
+    );
+    assert_eq!(
+        (&empty["code"], &empty["path"]),
+        (&json!("empty_history"), &json!("op")),
+        "{empty}"
+    );
+
+    // Every misplaced or malformed argument refuses with its path, and nothing moves.
+    let missing = c.call("debug_pins", json!({"op":"trash","id":id}), false);
+    assert_eq!(
+        (&missing["path"], &missing["expected"], &missing["got"]),
+        (
+            &json!("expected_pins_revision"),
+            &json!("decimal pins_revision from list"),
+            &json!("omitted")
+        ),
+        "{missing}"
+    );
+    for (args, path) in [
+        (
+            pin_op("trash", "01", json!({"id":id})),
+            "expected_pins_revision",
+        ),
+        (
+            pin_op("trash", "x", json!({"id":id})),
+            "expected_pins_revision",
+        ),
+        (pin_op("restore", "9", json!({})), "id"),
+        (pin_op("undo", "9", json!({"id":id})), "id"),
+        (pin_op("trash", "9", json!({"id":id,"note":"n"})), "note"),
+        (
+            pin_op("trash", "9", json!({"id":id,"category":"ui"})),
+            "category",
+        ),
+        (pin_op("undo", "9", json!({"entity":"1"})), "entity"),
+        (
+            pin_op("redo", "9", json!({"position":[1.0,2.0]})),
+            "position",
+        ),
+        (json!({"op":"list","entry":"1"}), "entry"),
+        (json!({"op":"edit","id":id,"note":"n","entry":"1"}), "entry"),
+        (
+            json!({"op":"read","id":id,"include_trashed":true}),
+            "include_trashed",
+        ),
+        (
+            json!({"op":"list","expected_pins_revision":"9"}),
+            "expected_pins_revision",
+        ),
+        (json!({"op":"list","dry_run":true}), "dry_run"),
+        (pin_op("trash", "9", json!({"id":"DBG-nope"})), "id"),
+    ] {
+        let refused = c.call("debug_pins", args.clone(), false);
+        assert_eq!(refused["code"], "invalid_arguments", "{args}: {refused}");
+        assert_eq!(refused["path"], path, "{args}: {refused}");
+        assert_eq!(refused["mutated"], false, "{args}: {refused}");
+    }
+    // An entry is a decimal ID, refused as `entity` is.
+    let bad = c.call(
+        "debug_pins",
+        pin_op("undo", "9", json!({"entry":"x"})),
+        false,
+    );
+    assert_eq!(
+        (&bad["code"], &bad["path"]),
+        (&json!("invalid_id"), &json!("entry"))
+    );
+    let absent = c.call(
+        "debug_pins",
+        pin_op("trash", "9", json!({"id":"DBG-20261219-7K3M9Q"})),
+        false,
+    );
+    assert_eq!(
+        (&absent["code"], &absent["path"]),
+        (&json!("pin_not_found"), &json!("id"))
+    );
+    let listed = c.call("debug_pins", json!({"op":"list"}), true);
+    assert_eq!(
+        listed["pins_revision"], "9",
+        "refusals move nothing: {listed}"
+    );
+}
+
+/// Another program sharing the data root changes a pin (two writable `patina-mcp` cannot hold
+/// one project, so here it is this test process, through the shared store): this session's
+/// undo of its step is refused with the pin's location and digest, nothing moves and the step
+/// stays; once the pin is byte for byte as the step left it again, the step undoes.
+#[test]
+fn a_pin_changed_by_another_program_refuses_undo() {
+    use engine_debug::debug_pins::store::edit_project_pin;
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (mut c, mut reader, id) = pin_pair(root.path(), data.path());
+    let comment = list_project_pins(data.path(), root.path()).unwrap()[0]
+        .comment_dir
+        .join("comment.json");
+    let original = fs::read(&comment).unwrap();
+    edit_project_pin(
+        data.path(),
+        root.path(),
+        &id,
+        Some("Changed elsewhere"),
+        None,
+    )
+    .unwrap();
+
+    // The reader is another process, with a history of its own.
+    let empty = reader.call(
+        "debug_pins",
+        pin_op("undo", "0", json!({"dry_run":true})),
+        false,
+    );
+    assert_eq!(empty["code"], "empty_history", "{empty}");
+    for args in [
+        pin_op("undo", "1", json!({"dry_run":true})),
+        pin_op("undo", "1", json!({})),
+    ] {
+        let refused = c.call("debug_pins", args.clone(), false);
+        assert_eq!(
+            (&refused["code"], &refused["path"], &refused["entry"]),
+            (&json!("pin_changed_elsewhere"), &json!("id"), &json!("1")),
+            "{args}: {refused}"
+        );
+        assert_eq!(refused["mutated"], false);
+        let (expected, got) = (
+            refused["expected"].as_str().unwrap(),
+            refused["got"].as_str().unwrap(),
+        );
+        assert!(expected.starts_with("live with sha256 "), "{expected}");
+        assert!(got.starts_with("live with sha256 "), "{got}");
+        assert_ne!(expected, got);
+    }
+    let listed = c.call("debug_pins", json!({"op":"list"}), true);
+    assert_eq!(listed["pins_revision"], "1", "{listed}");
+    assert_eq!(listed["undo"][0]["entry"], "1", "the step stays: {listed}");
+    assert_eq!(listed["pins"][0]["note"], "Changed elsewhere");
+
+    // The other program puts back the bytes it found.
+    fs::write(&comment, &original).unwrap();
+    let undone = c.call("debug_pins", pin_op("undo", "1", json!({})), true);
+    assert_eq!(undone["trashed"], true, "{undone}");
 }

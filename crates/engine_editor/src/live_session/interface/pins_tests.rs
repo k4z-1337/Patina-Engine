@@ -478,3 +478,361 @@ fn hosted_play_pins_are_refused_with_code_and_path_and_write_nothing() {
         viewer.close(studio);
     });
 }
+
+/// `debug_pins` `op` at `revision`, with `extra` arguments.
+fn pin_op(op: &str, revision: &str, extra: Value) -> Value {
+    let mut args = json!({"op": op, "expected_pins_revision": revision});
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    args
+}
+
+/// The person's pin of the paused Play moment, as the dock's Save makes it.
+fn person_pins(studio: &mut StudioState) -> String {
+    let guide = studio.selected_entity.unwrap();
+    let plan = studio
+        .plan_live_pin(&LivePinRequest {
+            target: PinTarget::Entity(guide),
+            note: "Seen by the person".into(),
+            category: PinCategory::Collision,
+            expected_tick: None,
+        })
+        .unwrap();
+    let frame = RgbaImage::solid(640, 360, [30, 80, 50, 255]);
+    studio
+        .commit_live_pin(plan, &frame, &MemoryClipboard::new(), "studio")
+        .unwrap()
+        .pin
+        .comment
+        .comment_id
+}
+
+/// Where pin `id` is: "live", "trash", or a panic.
+fn place(studio: &StudioState, data: &Path, id: &str) -> &'static str {
+    use engine_debug::debug_pins::store::{PinPlace, locate_project_pin};
+    match locate_project_pin(data, &studio.pin_project_root(), id).unwrap() {
+        PinPlace::Live(_) => "live",
+        PinPlace::Trashed(_) => "trash",
+        PinPlace::Both => panic!("{id} in both"),
+        PinPlace::Absent => panic!("{id} absent"),
+    }
+}
+
+/// The dock drawn once, as the person sees it after a pump.
+fn dock_after(studio: &mut StudioState, dock: &mut crate::comments::StudioComments) {
+    let ctx = egui::Context::default();
+    ctx.run_ui(egui::RawInput::default(), |ui| dock.draw(ui, studio))
+        .textures_delta
+        .clear();
+}
+
+/// One pin history across both doors: an agent's trash is the person's to undo, an agent
+/// undoes and redoes its own steps and names the person's by entry, and each is listed,
+/// logged and audited with its actor and tier. No lease is consulted.
+#[test]
+fn the_person_and_an_agent_share_one_pin_history() {
+    hosted(false, |studio, sessions| {
+        let data = tempfile::tempdir().unwrap();
+        let mut artist = Client::connect(studio, sessions, "artist", true);
+        paused_play(studio, data.path(), 5);
+        publish(studio, FIRST);
+        let id = person_pins(studio);
+        let mut dock = crate::comments::StudioComments::default();
+        dock_after(studio, &mut dock);
+        assert_eq!(dock.listed(), std::slice::from_ref(&id));
+
+        // Another agent's lease blocks none of this: pins never touch the map document.
+        let mut keeper = Client::connect(studio, sessions, "keeper", true);
+        let lease = keeper.rpc(
+            studio,
+            "tools/call",
+            json!({"name":"session_lease","arguments":{"op":"acquire","dry_run":false}}),
+        );
+        assert_eq!(lease["isError"], false, "{lease}");
+
+        let (listed, failed) = pins(&mut artist, studio, json!({"op":"list"}), None);
+        assert!(!failed, "{listed}");
+        assert_eq!(listed["pins_revision"], "1");
+        assert_eq!(
+            listed["undo"],
+            json!([{"entry":"1","actor":"studio","command":"debug_pin.create_live","id":id,
+                "label":format!("pinned {id} at tick 5")}])
+        );
+
+        // The agent's dry run reports the destructive tier and moves nothing.
+        let before = listing(data.path());
+        let trash = pin_op("trash", "1", json!({"id":id}));
+        let mut preview = trash.clone();
+        preview["dry_run"] = json!(true);
+        let (planned, failed) = pins(&mut artist, studio, preview, None);
+        assert!(!failed, "{planned}");
+        assert_eq!(
+            (&planned["tier"], &planned["mutated"], &planned["trashed"]),
+            (&json!("destructive"), &json!(false), &json!(true))
+        );
+        assert_eq!(listing(data.path()), before);
+        assert_eq!(studio.pins_revision(), 1);
+
+        let (trashed, failed) = pins(&mut artist, studio, trash, None);
+        assert!(!failed, "{trashed}");
+        assert_eq!(
+            (
+                &trashed["tier"],
+                &trashed["actor"],
+                &trashed["pins_revision"]
+            ),
+            (&json!("destructive"), &json!("stdio:artist"), &json!("2"))
+        );
+        assert_eq!(place(studio, data.path(), &id), "trash");
+        let line = format!("stdio:artist moved {id} to Trash");
+        assert!(studio.console.iter().any(|e| e.text == line), "{line}");
+        // The dock lists it under Trash with no Refresh.
+        dock_after(studio, &mut dock);
+        assert_eq!(dock.listed(), Vec::<String>::new());
+        assert_eq!(dock.listed_trash(), std::slice::from_ref(&id));
+
+        // The person's Undo pin change takes the newest step, the agent's.
+        let next = studio.pin_history.next_undo().unwrap();
+        assert_eq!(next.actor, "stdio:artist");
+        studio.undo_pin_change("studio").unwrap();
+        assert_eq!(place(studio, data.path(), &id), "live");
+        // The agent's own newest step is now undone, so its undo has nothing; its redo
+        // takes its trash again.
+        let (empty, failed) = pins(&mut artist, studio, pin_op("undo", "3", json!({})), None);
+        assert!(failed);
+        assert_eq!(
+            (&empty["code"], &empty["path"]),
+            (&json!("empty_history"), &json!("op"))
+        );
+        let (redone, failed) = pins(&mut artist, studio, pin_op("redo", "3", json!({})), None);
+        assert!(!failed, "{redone}");
+        assert_eq!(redone["redone"]["actor"], "stdio:artist");
+        assert_eq!(place(studio, data.path(), &id), "trash");
+
+        // The person's create is under the agent's trash; undone in order, by entry.
+        let (conflict, failed) = pins(
+            &mut artist,
+            studio,
+            pin_op("undo", "4", json!({"entry":"1"})),
+            None,
+        );
+        assert!(failed);
+        assert_eq!(conflict["code"], "undo_conflict", "{conflict}");
+        assert_eq!(conflict["dependents"][0]["entry"], "2");
+        let (back, failed) = pins(&mut artist, studio, pin_op("undo", "4", json!({})), None);
+        assert!(!failed, "{back}");
+        let (uncreated, failed) = pins(
+            &mut artist,
+            studio,
+            pin_op("undo", "5", json!({"entry":"1"})),
+            None,
+        );
+        assert!(!failed, "{uncreated}");
+        assert_eq!(uncreated["undone"]["actor"], "studio");
+        assert_eq!(uncreated["trashed"], true);
+        assert_eq!(place(studio, data.path(), &id), "trash");
+
+        let (listed, _) = pins(&mut artist, studio, json!({"op":"list"}), None);
+        let view = artist.read(studio);
+        assert_eq!(
+            view["display"]["studio"]["play"]["pins_revision"],
+            listed["pins_revision"]
+        );
+        assert_eq!(listed["pins_revision"], "6");
+        let line = format!("stdio:artist undid pinned {id} at tick 5");
+        assert!(studio.console.iter().any(|e| e.text == line), "{line}");
+
+        let result = artist.rpc(
+            studio,
+            "tools/call",
+            json!({"name":"history_list","arguments":{}}),
+        );
+        let audited: Vec<_> = result["structuredContent"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["tool"] == "debug_pins" && a["tier"] != "read")
+            .map(|a| {
+                assert_eq!(a["actor"], "stdio:artist", "{a}");
+                assert_eq!(a["id"], id.as_str(), "{a}");
+                (a["tier"].clone(), a["command"].clone())
+            })
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                (json!("destructive"), json!("debug_pin.trash")),
+                (json!("write"), json!("debug_pin.redo")),
+                (json!("write"), json!("debug_pin.undo")),
+                (json!("write"), json!("debug_pin.undo")),
+            ]
+        );
+        artist.close(studio);
+        keeper.close(studio);
+    });
+}
+
+/// Every hosted refusal names its code and path and moves nothing, a pin changed on disk
+/// between pumps among them.
+#[test]
+fn hosted_pin_history_refusals_carry_code_and_path() {
+    hosted(false, |studio, sessions| {
+        let data = tempfile::tempdir().unwrap();
+        let mut artist = Client::connect(studio, sessions, "artist", true);
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+        paused_play(studio, data.path(), 3);
+        publish(studio, FIRST);
+        let id = person_pins(studio);
+        let refused =
+            |client: &mut Client, studio: &mut StudioState, args: Value, code: &str, path: &str| {
+                let before = (listing(data.path()), studio.pins_revision());
+                let (error, failed) = pins(client, studio, args.clone(), None);
+                assert!(failed, "{args}: {error}");
+                assert_eq!(error["code"], code, "{args}: {error}");
+                assert_eq!(error["path"], path, "{args}: {error}");
+                assert_eq!(error["mutated"], false, "{error}");
+                for key in ["message", "hint"] {
+                    assert!(error[key].is_string(), "{key}: {error}");
+                }
+                assert_eq!((listing(data.path()), studio.pins_revision()), before);
+                error
+            };
+        let stale = refused(
+            &mut artist,
+            studio,
+            pin_op("trash", "0", json!({"id":id})),
+            "revision_conflict",
+            "expected_pins_revision",
+        );
+        assert_eq!(
+            (&stale["expected"], &stale["got"]),
+            (&json!("0"), &json!("1"))
+        );
+        refused(
+            &mut artist,
+            studio,
+            json!({"op":"trash","id":id}),
+            "invalid_arguments",
+            "expected_pins_revision",
+        );
+        refused(
+            &mut artist,
+            studio,
+            pin_op("trash", "1", json!({"id":"DBG-20261219-7K3M9Q"})),
+            "pin_not_found",
+            "id",
+        );
+        refused(
+            &mut artist,
+            studio,
+            pin_op("restore", "1", json!({"id":id})),
+            "pin_exists",
+            "id",
+        );
+        refused(
+            &mut artist,
+            studio,
+            pin_op("undo", "1", json!({"id":id})),
+            "invalid_arguments",
+            "id",
+        );
+        refused(
+            &mut artist,
+            studio,
+            pin_op("undo", "1", json!({"entry":"7"})),
+            "unknown_entry",
+            "entry",
+        );
+        refused(
+            &mut viewer,
+            studio,
+            pin_op("trash", "1", json!({"id":id})),
+            "permission_denied",
+            "op",
+        );
+        refused(
+            &mut artist,
+            studio,
+            pin_op("redo", "1", json!({})),
+            "empty_history",
+            "op",
+        );
+
+        // Another program rewrites the pin between pumps: undoing the person's create is
+        // refused, and the step stays for a later try.
+        let dir = engine_debug::debug_pins::store::find_project_pin(
+            data.path(),
+            &studio.pin_project_root(),
+            &id,
+        )
+        .unwrap()
+        .comment_dir;
+        let original = std::fs::read(dir.join("comment.json")).unwrap();
+        let mut changed = original.clone();
+        changed.extend_from_slice(b"\n");
+        std::fs::write(dir.join("comment.json"), &changed).unwrap();
+        let drift = refused(
+            &mut artist,
+            studio,
+            pin_op("undo", "1", json!({"entry":"1"})),
+            "pin_changed_elsewhere",
+            "id",
+        );
+        assert_ne!(drift["expected"], drift["got"], "{drift}");
+        assert!(studio.pin_history.next_undo().is_some_and(|e| e.entry == 1));
+        assert!(studio.undo_pin_change("studio").is_err());
+        assert_eq!(studio.pins_revision(), 1);
+        std::fs::write(dir.join("comment.json"), &original).unwrap();
+        let (undone, failed) = pins(
+            &mut artist,
+            studio,
+            pin_op("undo", "1", json!({"entry":"1"})),
+            None,
+        );
+        assert!(!failed, "{undone}");
+        artist.close(studio);
+        viewer.close(studio);
+    });
+}
+
+/// An agent's hosted debug_session pin is one step of Studio's history: the dock lists it
+/// with no Refresh, names the agent on Undo pin change, and its undo moves the pin to Trash.
+#[test]
+fn a_hosted_debug_session_pin_is_undone_from_the_dock() {
+    hosted(false, |studio, sessions| {
+        let data = tempfile::tempdir().unwrap();
+        studio.pin_store_root = Some(data.path().to_owned());
+        let mut artist = Client::connect(studio, sessions, "artist", true);
+        let (pin, failed) = pins(
+            &mut artist,
+            studio,
+            json!({"op":"create","source":"debug_session","note":"Isolated gate"}),
+            None,
+        );
+        assert!(!failed, "{pin}");
+        assert_eq!(
+            (&pin["command"], &pin["entry"], &pin["pins_revision"]),
+            (&json!("debug_pin.create"), &json!("1"), &json!("1"))
+        );
+        let id = pin["id"].as_str().unwrap().to_owned();
+        let line = format!("stdio:artist pinned {id} at tick 0");
+        assert!(studio.console.iter().any(|e| e.text == line), "{line}");
+        let mut dock = crate::comments::StudioComments::default();
+        dock_after(studio, &mut dock);
+        assert_eq!(dock.listed(), std::slice::from_ref(&id));
+        let next = studio.pin_history.next_undo().unwrap();
+        assert_eq!(
+            (next.actor.as_str(), next.pin_id.as_str()),
+            ("stdio:artist", id.as_str())
+        );
+        studio.undo_pin_change("studio").unwrap();
+        assert_eq!(place(studio, data.path(), &id), "trash");
+        dock_after(studio, &mut dock);
+        assert_eq!(dock.listed_trash(), std::slice::from_ref(&id));
+        let (listed, _) = pins(&mut artist, studio, json!({"op":"list"}), None);
+        assert_eq!(listed["redo"][0]["id"], id.as_str(), "{listed}");
+        assert_eq!(listed["pins_revision"], "2");
+        artist.close(studio);
+    });
+}

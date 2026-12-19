@@ -44,6 +44,11 @@ impl Session {
                 receipt["id"].as_str().unwrap_or("unnamed")
             );
             self.record_at(host.history().revision(), "debug_pins", &label, Tier::Write);
+            if let Some(entry) = self.audit.back_mut() {
+                entry["command"] = serde_json::json!("debug_pin.create_live");
+                entry["id"] = receipt["id"].clone();
+                entry["pins_revision"] = receipt["pins_revision"].clone();
+            }
         }
         Ok(receipt)
     }

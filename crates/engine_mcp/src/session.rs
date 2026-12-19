@@ -1392,14 +1392,33 @@ impl Session {
                 &self.actor,
                 pin,
             )?;
-            // A preview changes nothing, so it leaves no audit row; a read is audited as one.
+            // A preview changes nothing, so it leaves no audit row; a read is audited as one. A
+            // change is audited at the tier its result reports (a trash is destructive) and names
+            // its command, pin and pins revision.
             if !dry_run {
-                let (label, tier) = if writes {
-                    ("Wrote a local debugger pin", Tier::Write)
+                if writes {
+                    let tier = if result["tier"] == "destructive" {
+                        Tier::Destructive
+                    } else {
+                        Tier::Write
+                    };
+                    let label = result["label"].as_str().map_or_else(
+                        || format!("Changed a local debugger pin ({op})"),
+                        str::to_owned,
+                    );
+                    self.record("debug_pins", &label, tier);
+                    if let Some(entry) = self.audit.back_mut() {
+                        entry["command"] = result["command"].clone();
+                        entry["id"] = result["id"].clone();
+                        entry["pins_revision"] = result["pins_revision"].clone();
+                    }
                 } else {
-                    ("Read local debugger pins", Tier::Read)
-                };
-                self.record("debug_pins", &format!("{label} ({op})"), tier);
+                    self.record(
+                        "debug_pins",
+                        &format!("Read local debugger pins ({op})"),
+                        Tier::Read,
+                    );
+                }
             }
             return Ok(result);
         }

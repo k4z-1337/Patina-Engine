@@ -1278,6 +1278,10 @@ pub struct StudioState {
     /// [`Self::pins_revision`]. In memory only.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) pin_history: engine_debug::debug_pins::history::PinHistory,
+    /// The pin history revision Studio's console has logged up to
+    /// ([`Self::log_pin_changes`]).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) pins_logged: u64,
     /// Monotonic counter generating unique drag/stroke coalescing IDs (`merge_with`).
     next_interaction_group: u64,
     /// Rolling Console entries.
@@ -1490,6 +1494,8 @@ impl StudioState {
             pin_store_root: None,
             #[cfg(not(target_family = "wasm"))]
             pin_history: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            pins_logged: 0,
             next_interaction_group: 1,
             console: Vec::new(),
             last_error_banner: None,

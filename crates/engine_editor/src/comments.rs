@@ -7,8 +7,12 @@ use crate::{
 };
 use engine_debug::{
     CommentJsonV1, PinCategory, RgbaImage,
-    debug_pins::store::{
-        StoredPin, export_project_pin_zip, list_project_pins, studio_project_prefix,
+    debug_pins::{
+        history::{PinCommand, PinEntry},
+        store::{
+            StoredPin, export_project_pin_zip, list_project_pins, list_trashed_pins,
+            studio_project_prefix,
+        },
     },
 };
 use engine_scene::SceneEntityId;
@@ -24,6 +28,8 @@ pub(crate) struct StudioComments {
     /// again.
     seen_revision: u64,
     entries: Vec<StoredPin>,
+    /// The project's pins in Trash, as last read with `entries`.
+    trashed: Vec<StoredPin>,
     request: bool,
     note: String,
     category: PinCategory,
@@ -60,8 +66,25 @@ impl StudioComments {
         let project = studio.pin_project_root();
         self.prefix = studio_project_prefix(&project);
         self.seen_revision = studio.pins_revision();
-        self.entries = list_project_pins(&studio.pin_data_root(), &project)?;
+        let data = studio.pin_data_root();
+        self.entries = list_project_pins(&data, &project)?;
+        self.trashed = list_trashed_pins(&data, &project)?;
+        // A pin moved to Trash or changed elsewhere is no longer edited here.
+        if let Some(id) = &self.editing_id
+            && !self.entries.iter().any(|e| &e.comment.comment_id == id)
+        {
+            self.editing_id = None;
+            self.edit_note.clear();
+        }
         Ok(())
+    }
+    /// The pins the dock lists under Trash, by ID, as it last read them.
+    #[cfg(test)]
+    pub(crate) fn listed_trash(&self) -> Vec<String> {
+        self.trashed
+            .iter()
+            .map(|e| e.comment.comment_id.clone())
+            .collect()
     }
     /// The pins the dock lists, by ID, as it last read them.
     #[cfg(test)]
@@ -175,6 +198,25 @@ impl StudioComments {
             if ui.button("Refresh pins").clicked() {
                 studio.last_error_banner = self.load_entries(studio).err();
             }
+            // The pin history both doors share; Ctrl+Z stays with the map's history.
+            let undo = studio.pin_history.next_undo().map(|e| step_text("Undo", e));
+            if ui
+                .add_enabled(undo.is_some(), egui::Button::new("Undo pin change"))
+                .on_hover_text(undo.unwrap_or_else(|| "No pin change to undo".into()))
+                .clicked()
+            {
+                let done = studio.undo_pin_change(STUDIO_ACTOR).map(|_| ());
+                self.finish(studio, done);
+            }
+            let redo = studio.pin_history.next_redo().map(|e| step_text("Redo", e));
+            if ui
+                .add_enabled(redo.is_some(), egui::Button::new("Redo pin change"))
+                .on_hover_text(redo.unwrap_or_else(|| "No pin change to redo".into()))
+                .clicked()
+            {
+                let done = studio.redo_pin_change(STUDIO_ACTOR).map(|_| ());
+                self.finish(studio, done);
+            }
             if let Some(pie) = &studio.pie
                 && let Some(recorder) = &pie.recorder
             {
@@ -253,6 +295,12 @@ impl StudioComments {
         let mut pending_edit: Option<(String, String, PinCategory)> = None;
         let mut cancel_edit = false;
         let mut begin_edit: Option<(String, String, PinCategory)> = None;
+        let mut move_to_trash: Option<String> = None;
+        let mut restore: Option<String> = None;
+        let destructive = format!(
+            "Destructive: {}",
+            engine_scene::tier::description(PinCommand::Trash.id()).unwrap_or_default()
+        );
         for entry in &self.entries {
             ui.horizontal_wrapped(|ui| {
                 if ui.button(&entry.comment.comment_id).clicked() {
@@ -265,6 +313,13 @@ impl StudioComments {
                 ));
                 if ui.small_button("Export ZIP").clicked() {
                     studio.last_error_banner = export(studio, &entry.comment.comment_id).err();
+                }
+                if ui
+                    .small_button("Move to Trash")
+                    .on_hover_text(&destructive)
+                    .clicked()
+                {
+                    move_to_trash = Some(entry.comment.comment_id.clone());
                 }
                 let is_editing = self
                     .editing_id
@@ -304,6 +359,34 @@ impl StudioComments {
                 }
             });
         }
+        if !self.trashed.is_empty() {
+            egui::CollapsingHeader::new(format!("Trash ({})", self.trashed.len()))
+                .id_salt("pin_trash")
+                .show(ui, |ui| {
+                    for pin in &self.trashed {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(&pin.comment.comment_id);
+                            ui.label(format!(
+                                "{} · tick {}",
+                                pin.comment.category.label(),
+                                pin.comment.paused_at_fixed_tick
+                            ));
+                            if ui.small_button("Restore").clicked() {
+                                restore = Some(pin.comment.comment_id.clone());
+                            }
+                            ui.label(&pin.comment.note);
+                        });
+                    }
+                });
+        }
+        if let Some(id) = move_to_trash {
+            let moved = studio.trash_pin(&id, STUDIO_ACTOR, false).map(|_| ());
+            self.finish(studio, moved);
+        }
+        if let Some(id) = restore {
+            let restored = studio.restore_pin(&id, STUDIO_ACTOR, false).map(|_| ());
+            self.finish(studio, restored);
+        }
         if let Some((id, note, cat)) = begin_edit {
             self.editing_id = Some(id);
             self.edit_note = note;
@@ -318,6 +401,18 @@ impl StudioComments {
         {
             studio.last_error_banner = Some(e);
         }
+    }
+    /// After the person's trash, restore, undo or redo: the list read again, or the refusal in
+    /// the banner.
+    fn finish(
+        &mut self,
+        studio: &mut StudioState,
+        done: Result<(), engine_debug::debug_pins::history::PinRefusal>,
+    ) {
+        studio.last_error_banner = match done {
+            Ok(()) => self.load_entries(studio).err(),
+            Err(e) => Some(e.banner()),
+        };
     }
     /// The person's Save of an edited pin note and category.
     fn edit(
@@ -349,6 +444,22 @@ impl StudioComments {
         Ok(())
     }
 }
+/// What an Undo or Redo pin change button would take back or do again, naming its actor:
+/// "Undo stdio:artist's Move to Trash of DBG-… (step 3)".
+fn step_text(way: &str, e: &PinEntry) -> String {
+    let what = match e.command {
+        PinCommand::CreateLive | PinCommand::Create => "pin",
+        PinCommand::Edit => "edit",
+        PinCommand::Trash => "Move to Trash",
+        PinCommand::Restore => "Restore",
+        PinCommand::Undo => "undo",
+        PinCommand::Redo => "redo",
+    };
+    format!(
+        "{way} {}'s {what} of {} (step {})",
+        e.actor, e.pin_id, e.entry
+    )
+}
 /// Write the pin's allow-listed ZIP to its session's `exports` folder.
 fn export(studio: &StudioState, id: &str) -> Result<(), String> {
     export_project_pin_zip(&studio.pin_data_root(), &studio.pin_project_root(), id).map(|_| ())
@@ -356,6 +467,9 @@ fn export(studio: &StudioState, id: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod coordinates;
+
+#[cfg(test)]
+mod trash;
 
 #[cfg(test)]
 mod tests {
@@ -962,16 +1076,38 @@ mod tests {
         let mut reopened = StudioComments::default();
         reopened.load_entries(&studio).unwrap();
         assert_eq!(reopened.entries.len(), 1);
-        let (edited_pin, _) = engine_debug::debug_pins::store::edit_project_pin(
-            &root,
-            &studio.pin_project_root(),
-            &reopened.entries[0].comment.comment_id,
-            Some("Updated note from shared store"),
-            Some(PinCategory::Gameplay),
-        )
-        .unwrap();
+        let pin_id = reopened.entries[0].comment.comment_id.clone();
+        let edited_pin = studio
+            .edit_pin(
+                &pin_id,
+                Some("Updated note from shared store"),
+                Some(PinCategory::Gameplay),
+                STUDIO_ACTOR,
+                false,
+            )
+            .unwrap()
+            .pin;
         assert_eq!(edited_pin.comment.note, "Updated note from shared store");
         assert_eq!(edited_pin.comment.category, PinCategory::Gameplay);
+        // The edit is one step of the shared pin history: it undoes and redoes.
+        let note = |studio: &StudioState| {
+            engine_debug::debug_pins::store::find_project_pin(
+                &root,
+                &studio.pin_project_root(),
+                &pin_id,
+            )
+            .unwrap()
+            .comment
+        };
+        let undone = studio.undo_pin_change(STUDIO_ACTOR).unwrap();
+        assert_eq!(undone.pin.comment.note, "Crossing the east threshold");
+        let restored = note(&studio);
+        assert_eq!(
+            (restored.note.as_str(), restored.category),
+            ("Crossing the east threshold", PinCategory::default())
+        );
+        studio.redo_pin_change(STUDIO_ACTOR).unwrap();
+        assert_eq!(note(&studio).note, "Updated note from shared store");
         StudioComments::jump(&mut studio, &reopened.entries[0].comment).unwrap();
         assert_eq!(studio.selected_entity, Some(id));
         studio.start_play().unwrap();

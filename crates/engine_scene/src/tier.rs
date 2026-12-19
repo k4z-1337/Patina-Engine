@@ -43,7 +43,13 @@ pub struct DestructiveCommand {
 /// upgrade added by his ruling in hub #2999). Restoring an upgrade is the ADR's "overwriting a
 /// file": it writes the backed-up originals over the project's files. No save is: every save
 /// writes only its own document and refuses a file changed on disk since it was read.
+/// `debug_pin.trash` added by Peter's ruling in hub #4836: destructive on both doors equally,
+/// as information and audit, under the same write grant.
 pub const DESTRUCTIVE_COMMANDS: &[DestructiveCommand] = &[
+    DestructiveCommand {
+        id: "debug_pin.trash",
+        description: "Moves a local DBG-* debug pin to its session's Trash (the Comments dock's Move to Trash). Restore or Undo brings it back.",
+    },
     DestructiveCommand {
         id: "entity.delete",
         description: "Deletes an entity from the open map (a scene edit; Studio's Delete). entities.delete, which deletes a list at once, carries this tier.",
@@ -87,5 +93,32 @@ pub fn of_change(id: &str) -> Tier {
         Tier::Destructive
     } else {
         Tier::Write
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Moving a debug pin to Trash is destructive on every door (Peter, hub #4836), and its
+    /// way back is not.
+    #[test]
+    fn debug_pin_trash_is_destructive() {
+        assert_eq!(of_change("debug_pin.trash"), Tier::Destructive);
+        assert!(description("debug_pin.trash").is_some_and(|d| d.contains("Trash")));
+        for id in [
+            "debug_pin.create",
+            "debug_pin.create_live",
+            "debug_pin.edit",
+            "debug_pin.restore",
+            "debug_pin.undo",
+            "debug_pin.redo",
+        ] {
+            assert_eq!(of_change(id), Tier::Write, "{id}");
+        }
+        let ids: Vec<_> = DESTRUCTIVE_COMMANDS.iter().map(|c| c.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "the list stays alphabetical");
     }
 }

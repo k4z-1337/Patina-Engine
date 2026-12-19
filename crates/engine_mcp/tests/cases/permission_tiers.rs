@@ -67,6 +67,7 @@ fn destructive_tools_are_advertised_only_to_a_writer() {
     assert_eq!(
         sorted,
         [
+            "debug_pins",
             "project_file_edit",
             "project_upgrade",
             "session_lease",
@@ -186,6 +187,7 @@ fn docs_search_lists_the_destructive_commands() {
     assert_eq!(
         commands,
         [
+            ("debug_pin.trash", "debug_pins"),
             ("entity.delete", "transaction_apply"),
             ("file.trash", "project_file_edit"),
             ("project.upgrade.apply", "project_upgrade"),
@@ -202,4 +204,78 @@ fn docs_search_lists_the_destructive_commands() {
             .iter()
             .any(|h| h["command"] == "file.trash")
     );
+}
+
+/// Moving a pin to Trash is destructive in its dry run, its result and the audit, under the
+/// same --write grant (Peter, hub #4836); restore, undo and redo are writes.
+#[test]
+fn pin_trash_is_destructive_and_restore_undo_redo_are_writes() {
+    let project = meadowbrook_copy();
+    let data = tempfile::tempdir().unwrap();
+    let mut cmd = command(project.path(), MAP, true);
+    cmd.env("PATINA_DEBUG_DATA_ROOT", data.path());
+    let mut c = Client::launch(cmd);
+    let created = c.call(
+        "debug_pins",
+        json!({"op":"create","note":"Fence gap"}),
+        true,
+    );
+    assert_eq!(created["tier"], "write", "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let actor = created["actor"].as_str().unwrap().to_owned();
+    let change = |c: &mut Client, op: &str, revision: &str, dry_run: bool| {
+        let mut args = json!({"op":op,"expected_pins_revision":revision,"dry_run":dry_run});
+        if matches!(op, "trash" | "restore") {
+            args["id"] = json!(id);
+        }
+        c.call("debug_pins", args, true)
+    };
+    let preview = change(&mut c, "trash", "1", true);
+    assert_eq!(
+        (&preview["tier"], &preview["mutated"], &preview["command"]),
+        (
+            &json!("destructive"),
+            &json!(false),
+            &json!("debug_pin.trash")
+        ),
+        "{preview}"
+    );
+    let trashed = change(&mut c, "trash", "1", false);
+    assert_eq!(trashed["tier"], "destructive", "{trashed}");
+    assert_eq!(trashed["trashed"], true);
+    for (op, revision) in [("restore", "2"), ("undo", "3"), ("redo", "4")] {
+        let preview = change(&mut c, op, revision, true);
+        assert_eq!(preview["tier"], "write", "{op} preview: {preview}");
+        let done = change(&mut c, op, revision, false);
+        assert_eq!(done["tier"], "write", "{op}: {done}");
+        assert_eq!(done["pins_revision"].as_str().unwrap(), {
+            let next: u64 = revision.parse().unwrap();
+            (next + 1).to_string()
+        });
+    }
+    let history = c.call("history_list", json!({}), true);
+    let audit: Vec<_> = history["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["tool"] == "debug_pins")
+        .map(|a| {
+            assert_eq!(a["actor"], actor.as_str(), "{a}");
+            assert_eq!(a["id"], id.as_str(), "{a}");
+            (
+                a["tier"].as_str().unwrap().to_owned(),
+                a["command"].as_str().unwrap().to_owned(),
+                a["pins_revision"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let expected = [
+        ("write", "debug_pin.create", "1"),
+        ("destructive", "debug_pin.trash", "2"),
+        ("write", "debug_pin.restore", "3"),
+        ("write", "debug_pin.undo", "4"),
+        ("write", "debug_pin.redo", "5"),
+    ]
+    .map(|(t, c, r)| (t.to_owned(), c.to_owned(), r.to_owned()));
+    assert_eq!(audit, expected, "{history}");
 }

@@ -12,7 +12,6 @@
 use crate::{
     StudioState,
     replay::{self, StudioIntent},
-    state::LogLevel,
 };
 use engine_core::{Transform, ViewportConfig};
 use engine_debug::{
@@ -112,6 +111,9 @@ pub(crate) struct LivePinReceipt {
     pub(crate) pin: StoredPin,
     /// [`StudioState::pins_revision`] after this pin.
     pub(crate) pins_revision: u64,
+    /// The pin history entry that records it: the step Undo pin change or an agent's `undo`
+    /// takes back.
+    pub(crate) entry: u64,
 }
 
 /// A refused pin, with what an agent or the dock's banner needs to fix it.
@@ -198,6 +200,8 @@ impl LivePinPlan {
             "artifacts": pin.map(|p| &p.comment.artifacts),
             "actor": actor,
             "pins_revision": pins_revision.to_string(),
+            "command": PinCommand::CreateLive.id(),
+            "entry": receipt.map(|r| r.entry.to_string()),
             "tier": "write",
         })
     }
@@ -679,17 +683,16 @@ impl StudioState {
             session_dir: saved.session_dir,
             comment: saved.comment,
         };
-        let (pins_revision, _) =
+        let (pins_revision, entry) =
             self.pin_history
                 .record_create(actor, PinCommand::CreateLive, &pin)?;
-        self.log(
-            LogLevel::Info,
-            format!(
-                "{actor} pinned {} at tick {}",
-                pin.comment.comment_id, plan.tick
-            ),
-        );
-        Ok(LivePinReceipt { pin, pins_revision })
+        // "{actor} pinned {id} at tick {tick}", through the one feed every pin change takes.
+        self.log_pin_changes();
+        Ok(LivePinReceipt {
+            pin,
+            pins_revision,
+            entry,
+        })
     }
 }
 
@@ -1006,5 +1009,64 @@ mod tests {
             ("game_frame_failed", "320x180")
         );
         assert_eq!(studio.pins_revision(), 0);
+    }
+
+    /// A Studio Play pin is one step of the shared history: Undo pin change moves it to Trash,
+    /// Redo pin change restores it with the same ID and bytes, and the console names each.
+    #[test]
+    fn a_live_pin_is_one_step_undone_by_trash_and_redone_by_restore() {
+        use engine_debug::debug_pins::store::{find_project_pin, find_trashed_pin};
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.pin_store_root = Some(data.path().to_owned());
+        studio.start_play().unwrap();
+        studio.advance_play(0.05, Vec2::ZERO, false);
+        pause(&mut studio, true);
+        let receipt = pin_player(&mut studio);
+        assert_eq!((receipt.entry, receipt.pins_revision), (1, 1));
+        let id = receipt.pin.comment.comment_id.clone();
+        let bytes = std::fs::read(receipt.pin.comment_dir.join("comment.json")).unwrap();
+        let project = studio.pin_project_root();
+        let step = studio.pin_history.next_undo().unwrap();
+        assert_eq!(
+            (step.entry, step.command, step.actor.as_str()),
+            (1, PinCommand::CreateLive, "test")
+        );
+
+        let undone = studio.undo_pin_change("studio").unwrap();
+        assert!(undone.trashed);
+        assert_eq!(studio.pins_revision(), 2);
+        let trashed = find_trashed_pin(data.path(), &project, &id).unwrap();
+        assert_eq!(
+            std::fs::read(trashed.comment_dir.join("comment.json")).unwrap(),
+            bytes
+        );
+        assert!(find_project_pin(data.path(), &project, &id).is_err());
+        assert!(studio.pin_history.next_undo().is_none());
+
+        let redone = studio.redo_pin_change("studio").unwrap();
+        assert!(!redone.trashed);
+        assert_eq!(studio.pins_revision(), 3);
+        let live = find_project_pin(data.path(), &project, &id).unwrap();
+        assert_eq!(live.comment_dir, receipt.pin.comment_dir);
+        assert_eq!(
+            std::fs::read(live.comment_dir.join("comment.json")).unwrap(),
+            bytes
+        );
+        let lines: Vec<_> = studio
+            .console
+            .iter()
+            .map(|e| e.text.as_str())
+            .filter(|t| t.contains(&id))
+            .collect();
+        let tick = receipt.pin.comment.paused_at_fixed_tick;
+        assert_eq!(
+            lines,
+            [
+                format!("test pinned {id} at tick {tick}"),
+                format!("studio undid pinned {id} at tick {tick}"),
+                format!("studio redid pinned {id} at tick {tick}"),
+            ]
+        );
     }
 }

@@ -520,6 +520,8 @@ impl StudioState {
             PUMP_BUDGET,
             PUMP_MAX,
         );
+        // An agent's hosted pin change shows in Studio's console with its actor.
+        self.log_pin_changes();
         if let Some(moved) = &report.moved_to {
             // An agent renamed or moved the shared map: Studio's tab and the session moved with it.
             sharing.relative = moved.clone();

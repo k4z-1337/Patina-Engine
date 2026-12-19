@@ -86,12 +86,17 @@ impl PinText {
 pub enum PinStep {
     /// Live after. Undo moves it to Trash; redo restores it.
     Created { digest: String },
-    /// Live after, with `after`'s text. Undo writes `before`; redo writes `after`.
+    /// Live after, with `after`'s text. Undo writes back the exact `comment.json` bytes the
+    /// edit replaced, and redo the exact bytes it wrote, so a value a parse and rewrite would
+    /// not keep byte for byte (a float off by one ULP) never makes an earlier step look
+    /// changed elsewhere. Each is at most [`store::MAX_COMMENT_JSON_BYTES`].
     Edited {
         before: PinText,
         after: PinText,
         before_digest: String,
         after_digest: String,
+        before_bytes: Vec<u8>,
+        after_bytes: Vec<u8>,
     },
     /// In Trash after. Undo restores it; redo moves it to Trash again.
     Trashed { digest: String },
@@ -552,7 +557,7 @@ impl PinHistory {
         if let Some(category) = category {
             after.category = category;
         }
-        let before_digest = Self::digest(&pin)?;
+        let before_bytes = store::comment_bytes(&pin.comment_dir).map_err(store::store_failed)?;
         after.apply(&mut pin.comment);
         let label = format!("edited {id}");
         let mut outcome = PinOutcome {
@@ -581,8 +586,10 @@ impl PinHistory {
                 step: PinStep::Edited {
                     before,
                     after,
-                    before_digest,
+                    before_digest: sha256_hex(&before_bytes),
                     after_digest: sha256_hex(&bytes),
+                    before_bytes,
+                    after_bytes: bytes,
                 },
                 label,
             },
@@ -790,9 +797,22 @@ impl PinHistory {
             return Err(changed_elsewhere(entry, expected, got));
         }
         let reference = entry.reference();
+        // An edit's undo or redo writes back exact bytes, with the text they hold.
         let text = match (&entry.step, way) {
-            (PinStep::Edited { before, .. }, Way::Undo) => Some(before.clone()),
-            (PinStep::Edited { after, .. }, Way::Redo) => Some(after.clone()),
+            (
+                PinStep::Edited {
+                    before,
+                    before_bytes,
+                    ..
+                },
+                Way::Undo,
+            ) => Some((before.clone(), before_bytes.clone())),
+            (
+                PinStep::Edited {
+                    after, after_bytes, ..
+                },
+                Way::Redo,
+            ) => Some((after.clone(), after_bytes.clone())),
             _ => None,
         };
         let label = match way {
@@ -800,7 +820,7 @@ impl PinHistory {
             Way::Redo => format!("redid {}", entry.label),
         };
         let mut planned = at(&pin, to_spot);
-        if let Some(text) = &text {
+        if let Some((text, _)) = &text {
             text.apply(&mut planned.comment);
         }
         let command = match way {
@@ -822,39 +842,27 @@ impl PinHistory {
             return Ok(outcome);
         }
         let id = &reference.pin_id;
-        let written = match (from_spot, to_spot) {
-            (Spot::Live, Spot::Trash) => {
+        match (from_spot, to_spot, text) {
+            (Spot::Live, Spot::Trash, _) => {
                 outcome.pin = store::trash_project_pin(c.data_root, c.project_root, id)?;
-                None
             }
-            (Spot::Trash, Spot::Live) => {
+            (Spot::Trash, Spot::Live, _) => {
                 outcome.pin = store::restore_project_pin(c.data_root, c.project_root, id)?;
-                None
             }
-            _ => Some(sha256_hex(
-                &store::replace_comment_json(&outcome.pin.comment_dir, &outcome.pin.comment)
-                    .map_err(store::store_failed)?,
-            )),
-        };
-        let mut moved = match way {
+            (_, _, Some((_, bytes))) => {
+                store::replace_comment_bytes(&outcome.pin.comment_dir, &bytes)
+                    .map_err(store::store_failed)?;
+                if let Ok(comment) = serde_json::from_slice(&bytes) {
+                    outcome.pin.comment = comment;
+                }
+            }
+            // No step leaves a pin where it found it without new text.
+            (_, _, None) => {}
+        }
+        let moved = match way {
             Way::Undo => self.undo.remove(i),
             Way::Redo => self.redo.remove(i),
         };
-        // An edit's undo or redo writes the file again: the entry names the bytes now there.
-        if let (
-            Some(written),
-            PinStep::Edited {
-                before_digest,
-                after_digest,
-                ..
-            },
-        ) = (written, &mut moved.step)
-        {
-            *match way {
-                Way::Undo => before_digest,
-                Way::Redo => after_digest,
-            } = written;
-        }
         self.note_change(revision, c.actor, &label);
         match way {
             Way::Undo => self.redo.push(moved),
@@ -1333,5 +1341,43 @@ mod tests {
         let mut fresh = PinHistory::default();
         fresh.forget();
         assert_eq!(fresh.revision(), 0);
+    }
+
+    /// A `comment.json` whose float does not survive a parse and rewrite byte for byte (serde
+    /// JSON's default float parse can move `save_latency_ms` by one ULP): undoing an edit puts
+    /// back the exact bytes the edit replaced, so the create before it still undoes.
+    #[test]
+    fn an_edit_undo_restores_the_exact_bytes_so_earlier_steps_still_undo() {
+        let r = Roots::new("exact_bytes");
+        let mut h = PinHistory::default();
+        let c = call(&r, "studio");
+        let mut pin = r.pin("First");
+        pin.comment.save_latency_ms = 0.974_248_999_999_999_9;
+        let original = comment_json_bytes(&pin.comment).unwrap();
+        fs::write(pin.comment_dir.join("comment.json"), &original).unwrap();
+        let reparsed: CommentJsonV1 = serde_json::from_slice(&original).unwrap();
+        assert_ne!(
+            comment_json_bytes(&reparsed).unwrap(),
+            original,
+            "the fixture's float must not round-trip"
+        );
+        h.record_create("studio", PinCommand::CreateLive, &pin)
+            .unwrap();
+        let id = pin.comment.comment_id.clone();
+        h.edit(&c, &id, Some("Second"), None).unwrap();
+        let edited = fs::read(pin.comment_dir.join("comment.json")).unwrap();
+        h.undo(&c, PinTarget::Newest).unwrap();
+        assert_eq!(
+            fs::read(pin.comment_dir.join("comment.json")).unwrap(),
+            original
+        );
+        h.redo(&c, PinTarget::Newest).unwrap();
+        assert_eq!(
+            fs::read(pin.comment_dir.join("comment.json")).unwrap(),
+            edited
+        );
+        h.undo(&c, PinTarget::Newest).unwrap();
+        h.undo(&c, PinTarget::Newest).unwrap();
+        assert_eq!(live(&r, &id), Some(false), "the create undid to Trash");
     }
 }

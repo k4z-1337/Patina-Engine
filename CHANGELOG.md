@@ -47,8 +47,7 @@ All notable changes to the engine repository are documented in this file.
   "studio_play"` (optional `entity`, `expected_tick`, `dry_run`) uses Studio's
   own pin, with the same tick, Play journal, camera and game frame, so
   `verify_replay` replays it like the person's pin. Comments lists an agent's
-  pin without Refresh. Pins still cannot be deleted or undone from either
-  side.
+  pin without Refresh.
   - Wire: `debug_pins` gains `source` (`studio_play` or `debug_session`),
     `expected_tick` (decimal string) and `dry_run` for `create` and `edit`
     (a dry run needs only read access and writes nothing). A Studio-hosted
@@ -74,8 +73,7 @@ All notable changes to the engine repository are documented in this file.
   is now one step of a pin history that Studio shares with the agents it
   hosts. A standalone `patina-mcp` keeps a history of its own. The history
   lives in memory only. `pins_revision` is the history's revision, and it
-  moves once per change. A hosted agent's edit used to move it twice. This
-  prepares trash, restore and undo of pins, which neither side offers yet.
+  moves once per change. A hosted agent's edit used to move it twice.
   - Wire: a `debug_pins` `edit` refusal is now structured: `invalid_arguments`
     at `id` or `note`, `pin_not_found` or `pin_trashed` at `id`. It used to be
     `debug_pin_error`.
@@ -87,6 +85,36 @@ All notable changes to the engine repository are documented in this file.
     `edit_project_pin` and `preview_edit_project_pin` also return the replaced
     note and category (`PinText`). `engine_mcp::embed::LentMap` gains `pins`.
     The unreleased `Lender::pins_changed` is removed. No saved format changed.
+- Pins can be moved to Trash, restored, and their changes undone and redone,
+  from the Comments dock and over MCP alike, through the one pin history.
+  The dock gains Move to Trash on each pin (its hover says it is
+  destructive), a Trash (n) list with Restore, and Undo pin change and Redo
+  pin change, whose hover names the step's actor; Ctrl+Z stays with the map.
+  Studio's console names the actor of every pin change, an agent's included.
+  Undo of a pin's creation moves it to Trash and redo restores it; IDs and
+  bytes never change and nothing is deleted. Undoing an edit puts back the
+  exact `comment.json` bytes it replaced. A pin changed outside the history
+  is refused `pin_changed_elsewhere`, and the step stays.
+  - Wire: `debug_pins` gains `trash`, `restore`, `undo` and `redo`. All four
+    require `expected_pins_revision` (a stale one is `revision_conflict`);
+    `trash` and `restore` take `id`, `undo` and `redo` an optional `entry`
+    (default: your own newest step). `list` adds `pins_revision`, `undo`,
+    `redo` and, with `include_trashed`, `trashed`; `read` finds a pin in
+    Trash. New refusals: `undo_conflict`, `redo_conflict`, `unknown_entry`,
+    `empty_history`, `pin_exists` and `pin_changed_elsewhere`. `edit`,
+    `export_zip` and `verify_replay` refuse a pin in Trash with `pin_trashed`.
+    `debug_pin.trash` is destructive (Peter, hub #4836): `debug_pins` now
+    has `destructiveHint` for a writer, and the trash's dry run, result and
+    audit entry say `destructive`; it still runs under `--write`. Restore,
+    undo and redo are `write`. Each change result and audit entry names its
+    `command`, `id` and `pins_revision`; `edit` results now also carry
+    `mutated`, `dry_run`, `tier` and `before`. The single-page `tools/list`
+    keeps the old `debug_pins` schema; the full catalogue, `tool_search`
+    and `docs_search` show the new ops and fields.
+  - API: `engine_scene::tier::DESTRUCTIVE_COMMANDS` gains `debug_pin.trash`.
+    `engine_debug::debug_pins::store::in_trash` is public. No saved format
+    changed: `comments-trash` is local debugger data beside `comments`, which
+    older Patina never reads.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;

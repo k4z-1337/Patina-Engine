@@ -108,6 +108,7 @@ pub struct Tool {
 #[must_use]
 pub fn destructive_commands(name: &str) -> &'static [&'static str] {
     match name {
+        "debug_pins" => &["debug_pin.trash"],
         "transaction_apply" => &["entity.delete"],
         "project_file_edit" => &["file.trash"],
         "project_upgrade" => &["project.upgrade.apply", "project.upgrade.restore"],
@@ -176,9 +177,19 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "The First steps checklist (first-steps, E1) Studio shows the person, as they see it: version 1, completed of total 7, tiles_painted of paint_goal 5, and steps in order, each with id (open, paint, place, edit, undo, save or play), label (Studio's text), done and mcp (how to take the step over MCP). One checklist counts both doors: it reads the shared map histories, so your transaction_apply paints, spawns, moves and component.set edits, undo, redo, scene_save and a Play stop advance the same steps as the person's own. A cell counts when an edit leaves it holding a tile, not erased. Steps stay done. Set the first_steps control true to open the checklist card for the person, false to close it.",
     ),
     (
+        "debug_pins",
+        "pins_revision",
+        "The revision (decimal string) of the pin history this session shares: Studio's own when Studio hosts it, else this session's. It moves once for every pin change by either door: create, edit, trash, restore, undo, redo. Send it as expected_pins_revision; a stale one refuses revision_conflict. It equals display.studio.play.pins_revision.",
+    ),
+    (
+        "debug_pins",
+        "trashed",
+        "Whether the pin is in its session's Trash (comments-trash) rather than live. list's trashed (with include_trashed) lists pins in Trash; restore or undo brings one back with the same ID and bytes.",
+    ),
+    (
         "viewport",
         "display.studio.play.recording",
-        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame. display.studio.play.pins_revision (decimal string) is the revision of the one pin history Studio shares with the agents it hosts; it moves once for every pin made or edited by either door.",
+        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame. display.studio.play.pins_revision (decimal string) is the revision of the one pin history Studio shares with the agents it hosts; it moves on every pin change by either door: create, edit, trash, restore, undo, redo.",
     ),
     (
         "viewport",
@@ -286,7 +297,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "debug_pins",
-        "Local DBG-* world-comment pins shared with Studio. List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio. Pin IDs look like DBG-20261219-7K3M9Q; entity and expected_tick are canonical decimal strings. Pin paused Studio Play: create with source studio_play pins the tick the person paused at (F9, or viewport studio {comment_paused:true} with execute) through Studio's own pin, with the same journal, camera and 640x360 game frame as the person's pin, so verify_replay replays it alike. It needs a session attached to the map Studio is playing, in its active tab. Read display.studio.play.recording (tick, session_id, replay, replay_unavailable) and send its tick as expected_tick (decimal). entity (decimal) pins a scene object; without it the Preview player. position, id and ignore_scene_fingerprint are refused with studio_play. Studio's selection, note draft, pause and clipboard are untouched, and no lease is needed. source debug_session pins this session's isolated debugger and is the standalone default; Studio-hosted, a create without source is refused source_required. create and edit accept dry_run, which needs only read and writes, renders and copies nothing. Notes are trimmed to 1 to 4096 bytes. Refusals: studio_play_unavailable (got standalone, no shared display, shared map is parked or host without Play pins), studio_not_playing, play_not_paused, recording_not_started (Play has had no Studio frame yet), recording_ended, pin_tick_conflict (expected_tick), pin_target_absent and pin_target_outside_frame (entity), game_frame_unavailable and game_frame_failed. Results give tick as a JSON number; a studio_play result adds source, map, target, window_px, replay_unavailable, actor, tier and pins_revision (decimal). edit refuses pin_not_found or pin_trashed (id) for a pin that is not live. list, read, export_zip and verify_replay are audited as read, create and edit as write. Pins cannot be deleted or undone yet, from Studio or MCP.",
+        "Local DBG-* world-comment pins shared with Studio. List, read, create, edit, export ZIP bundles of, or verify replays of local DBG-* world-comment pins shared with Studio. Pin IDs look like DBG-20261219-7K3M9Q; entity and expected_tick are canonical decimal strings. Pin paused Studio Play: create with source studio_play pins the tick the person paused at (F9, or viewport studio {comment_paused:true} with execute) through Studio's own pin, with the same journal, camera and 640x360 game frame as the person's pin, so verify_replay replays it alike. It needs a session attached to the map Studio is playing, in its active tab. Read display.studio.play.recording (tick, session_id, replay, replay_unavailable) and send its tick as expected_tick (decimal). entity (decimal) pins a scene object; without it the Preview player. position, id and ignore_scene_fingerprint are refused with studio_play. Studio's selection, note draft, pause and clipboard are untouched, and no lease is needed. source debug_session pins this session's isolated debugger and is the standalone default; Studio-hosted, a create without source is refused source_required. create and edit accept dry_run, which needs only read and writes, renders and copies nothing. Notes are trimmed to 1 to 4096 bytes. Refusals: studio_play_unavailable (got standalone, no shared display, shared map is parked or host without Play pins), studio_not_playing, play_not_paused, recording_not_started (Play has had no Studio frame yet), recording_ended, pin_tick_conflict (expected_tick), pin_target_absent and pin_target_outside_frame (entity), game_frame_unavailable and game_frame_failed. Results give tick as a JSON number; a studio_play result adds source, map, target, window_px, replay_unavailable, actor, tier and pins_revision (decimal). edit refuses pin_not_found or pin_trashed (id) for a pin that is not live. Trash, restore, undo and redo: trash moves a live pin to its session's Trash and restore moves it back (both need id); undo and redo take a step of the one pin history Studio shares with the agents it hosts (a standalone session keeps its own), so the person's Undo pin change and an agent's undo work on the same entries. All four require expected_pins_revision (decimal, list's pins_revision; edit takes it optionally); another refuses revision_conflict. undo without entry takes your own newest step, redo your own newest undone step; entry (decimal, from list's undo or redo) names any actor's. A step whose pin has a later step refuses undo_conflict (dependents) and one that needs undone steps first refuses redo_conflict (needs); unknown_entry and empty_history name a missing step. A pin changed outside the history (another process or a hand edit) refuses pin_changed_elsewhere with its location and sha256, and the step stays: read the pin and edit, trash or restore it directly. Undo of a create moves the pin to Trash and redo restores it; IDs and bytes never change, and there is no permanent delete. list adds pins_revision, undo and redo (newest first, at most 16, each entry, actor, command, id and label), and trashed with include_trashed. read finds a pin in Trash too (trashed true); edit, export_zip, verify_replay and trash refuse pin_trashed for it, restore refuses pin_exists for a live one. Each change result gives the pin with mutated, dry_run, op, command, tier, entry, actor, pins_revision, trashed and label; edit adds before, undo and redo add undone or redone. Tiers: trash (debug_pin.trash) is destructive, in its dry run, its result and the audit, under the same --write grant; create, edit, restore, undo and redo are write. Every change accepts dry_run, which needs only read and writes nothing. No lease is consulted. list, read, export_zip and verify_replay are audited as read; each change is audited with its command, id and pins_revision. The history lives in memory only: it is lost when Studio restarts, patina-mcp exits or another project opens.",
     ),
     (
         "material_edit",
@@ -624,6 +635,7 @@ pub fn tools() -> Vec<Tool> {
                 t.input["properties"]["format"]["enum"] = json!(["native", "png", "manifest"]);
             }
             "scene_validate" => t.input = crate::validate::input_schema(),
+            "debug_pins" => crate::debugger::extend_pins_schema(&mut t.input),
             "playtest_bot_run" => {
                 let scenario = t.input.take();
                 t.input = json!({"type":"object","oneOf":[scenario,engine_playtest::journey::request_schema()]});
@@ -1074,6 +1086,53 @@ mod tier_tests {
             assert!(names.remove(tool.name), "missing help for {}", tool.name);
         }
         assert!(names.is_empty(), "help without a tool: {names:?}");
+    }
+
+    /// The single-page `tools/list` keeps `debug_pins`' original signature, byte for byte, so it
+    /// stays within its budget; the current catalogue adds trash, restore, undo and redo and
+    /// their fields to it and changes nothing else.
+    #[test]
+    fn legacy_debug_pins_schema_is_unchanged_and_the_current_one_extends_it() {
+        let pins = |tools: Vec<super::Tool>| {
+            tools
+                .into_iter()
+                .find(|t| t.name == "debug_pins")
+                .unwrap()
+                .input
+        };
+        let legacy = pins(super::legacy_tools());
+        assert_eq!(
+            legacy.to_string(),
+            r#"{"additionalProperties":false,"properties":{"category":{"enum":["visual","camera","collision","animation","ui","gameplay","perf"]},"dry_run":{"type":"boolean"},"entity":{"type":"string"},"expected_tick":{"type":"string"},"id":{"type":"string"},"ignore_scene_fingerprint":{"type":"boolean"},"note":{"maxLength":4096,"type":"string"},"op":{"enum":["list","read","create","edit","export_zip","verify_replay"]},"position":{"items":{"type":"number"},"maxItems":2,"minItems":2,"type":"array"},"source":{"enum":["studio_play","debug_session"]}},"required":["op"],"type":"object"}"#
+        );
+        let mut current = pins(super::tools());
+        assert_eq!(
+            current["properties"]["op"]["enum"],
+            serde_json::json!([
+                "list",
+                "read",
+                "create",
+                "edit",
+                "export_zip",
+                "verify_replay",
+                "trash",
+                "restore",
+                "undo",
+                "redo"
+            ])
+        );
+        let added = current["properties"].as_object_mut().unwrap();
+        assert_eq!(
+            added.remove("expected_pins_revision"),
+            Some(super::decimal())
+        );
+        assert_eq!(added.remove("entry"), Some(super::decimal()));
+        assert_eq!(
+            added.remove("include_trashed"),
+            Some(serde_json::json!({"type":"boolean"}))
+        );
+        current["properties"]["op"] = legacy["properties"]["op"].clone();
+        assert_eq!(current, legacy);
     }
 
     /// Every destructive command is reachable through exactly one MCP tool, and every tool's

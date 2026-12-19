@@ -202,6 +202,12 @@ pub fn locate_project_pin(
 /// The SHA-256 of the pin's `comment.json` as it is on disk, refused past
 /// [`MAX_COMMENT_JSON_BYTES`] before more than that is read.
 pub fn comment_digest(comment_dir: &Path) -> Result<String, String> {
+    comment_bytes(comment_dir).map(|bytes| sha256_hex(&bytes))
+}
+
+/// The pin's `comment.json` bytes as they are on disk, refused past [`MAX_COMMENT_JSON_BYTES`]
+/// before more than that is read.
+pub(super) fn comment_bytes(comment_dir: &Path) -> Result<Vec<u8>, String> {
     let path = comment_dir.join("comment.json");
     let len = fs::metadata(&path)
         .map_err(|e| format!("failed reading {}: {e}", path.display()))?
@@ -223,7 +229,7 @@ pub fn comment_digest(comment_dir: &Path) -> Result<String, String> {
             "comment.json grew past the {MAX_COMMENT_JSON_BYTES}-byte cap while it was read"
         ));
     }
-    Ok(sha256_hex(&bytes))
+    Ok(bytes)
 }
 
 /// Replaces the `comment.json` in `comment_dir` with `comment`'s bytes atomically (a temporary
@@ -233,14 +239,20 @@ pub(super) fn replace_comment_json(
     comment: &CommentJsonV1,
 ) -> Result<Vec<u8>, String> {
     let bytes = comment_json_bytes(comment)?;
+    replace_comment_bytes(comment_dir, &bytes)?;
+    Ok(bytes)
+}
+
+/// Replaces the `comment.json` in `comment_dir` with exactly `bytes`, atomically (a temporary
+/// file, then a rename).
+pub(super) fn replace_comment_bytes(comment_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     let target = comment_dir.join("comment.json");
     let tmp = comment_dir.join(format!(".comment.json.tmp-{}", std::process::id()));
-    fs::write(&tmp, &bytes).map_err(|e| format!("failed writing temp comment.json: {e}"))?;
+    fs::write(&tmp, bytes).map_err(|e| format!("failed writing temp comment.json: {e}"))?;
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("failed replacing comment.json: {e}")
-    })?;
-    Ok(bytes)
+    })
 }
 
 /// Updates `note` and/or `category` on an existing local pin atomically, preserving its ID,
@@ -359,7 +371,8 @@ pub(super) fn not_found(id: &str) -> PinRefusal {
     )
 }
 
-pub(super) fn in_trash(id: &str) -> PinRefusal {
+/// `pin_trashed`: pin `id` is in Trash, where only restore, undo and redo reach it.
+pub fn in_trash(id: &str) -> PinRefusal {
     PinRefusal::new(
         "pin_trashed",
         "id",
