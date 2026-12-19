@@ -163,7 +163,11 @@ fn trash_takes_a_sprite_atlas_with_its_png_and_undo_brings_both_back() {
     let (_, proj) = open_sample(outer.path());
     fs::create_dir_all(proj.join("sprites")).unwrap();
     fs::write(proj.join("sprites/hero.png"), b"png").unwrap();
-    fs::write(proj.join("sprites/hero.json"), b"{\"meta\":{}}").unwrap();
+    fs::write(
+        proj.join("sprites/hero.json"),
+        br#"{"frames":[],"meta":{"image":"hero.png"}}"#,
+    )
+    .unwrap();
     let mut studio = StudioState::new_with_sample();
     studio.open_project_directory(&proj).unwrap();
     assert!(studio.files.entries.contains_key("sprites/hero.png"));
@@ -176,6 +180,33 @@ fn trash_takes_a_sprite_atlas_with_its_png_and_undo_brings_both_back() {
     studio.undo_file_operation().unwrap();
     assert!(proj.join("sprites/hero.png").is_file());
     assert!(proj.join("sprites/hero.json").is_file());
+}
+
+/// Files renames and trashes a sprite whose `.json` neighbour is some other file without
+/// touching that file, and Undo File Action puts back exactly what moved.
+#[test]
+fn a_sprites_unrelated_json_neighbour_stays_through_rename_trash_and_undo() {
+    let outer = tempfile::tempdir().unwrap();
+    let (_, proj) = open_sample(outer.path());
+    fs::create_dir_all(proj.join("sprites")).unwrap();
+    fs::write(proj.join("sprites/hero.png"), b"png").unwrap();
+    let notes = br#"{"notes":"palette ideas"}"#;
+    fs::write(proj.join("sprites/hero.json"), notes).unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&proj).unwrap();
+    let renamed = studio
+        .rename_project_file("sprites/hero.png", "knight.png")
+        .unwrap();
+    assert_eq!(renamed, "sprites/knight.png");
+    assert!(proj.join("sprites/knight.png").is_file());
+    assert!(!proj.join("sprites/knight.json").exists());
+    studio.trash_project_file("sprites/knight.png").unwrap();
+    assert!(!proj.join("sprites/knight.png").exists());
+    studio.undo_file_operation().unwrap();
+    studio.undo_file_operation().unwrap();
+    assert!(proj.join("sprites/hero.png").is_file());
+    assert!(!proj.join("sprites/knight.png").exists());
+    assert_eq!(fs::read(proj.join("sprites/hero.json")).unwrap(), notes);
 }
 
 #[test]

@@ -120,6 +120,20 @@
     - `an_idle_window_autosaves_after_a_minute_of_wall_time` draws two real Studio frames a minute apart, each with a 0.1 s step.
     - Each failed with its part of the fix undone: the frame-step call, the event loop step, the clean-time rule and the Play rest.
     - A scratch run under Xvfb launched the windowed Studio with sharing and had an agent paint one tile, then sent no input. The recovery copy was written after 60.0 s idle. With the old wiring, nothing was written in 75 s. The run is not part of the gates, because it takes over a minute.
+- **Only a sprite's own sheet travels with its PNG (Studio P2-1b).** Renaming, moving or trashing `x.png` from Files or over MCP's `project_file_edit` took any `x.json` beside it, even unrelated JSON. A sibling that was not JSON, or not UTF-8, refused the rename outright.
+  - **The rule.** The sibling now travels only when it is the PNG's sheet: JSON with a `frames` list or map, the shape the viewport reads as a sheet, or whose `meta.image` names the PNG. Anything else stays where it is and blocks nothing: other JSON, a file that is not JSON, a folder of that name.
+  - **Undo.** It moves back exactly what moved.
+  - **Refusals.**
+    - A rename that would give the PNG another sprite's sheet is refused, as before. Undo would otherwise carry that sheet back.
+    - Unrelated JSON at the destination no longer refuses the rename.
+    - An unreadable sibling is refused with its path.
+  - **Size cap.** A sibling over 64 MiB is taken for the sheet unread, as every sibling was before.
+  - **Checks.**
+    - `only_a_sheet_travels_with_its_png` (engine_scene, `project-files`) covers rename, rename back and Trash for three sheets and six non-sheets.
+    - `a_rename_never_adopts_another_sprites_sheet` covers that refusal, unrelated JSON at the destination and a folder of the sheet's name.
+    - Studio's `a_sprites_unrelated_json_neighbour_stays_through_rename_trash_and_undo` covers Files rename, Trash and two Undo File Actions.
+    - Each failed before. `trash_takes_a_sprite_atlas_with_its_png_and_undo_brings_both_back` now uses a sheet; its old `{"meta":{}}` stub is no longer one.
+  - MCP goes through the same `file_ops` functions.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 

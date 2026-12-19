@@ -88,21 +88,72 @@ fn confined(root: &Path, rel: &str) -> Result<std::path::PathBuf, SceneSdkError>
     })
 }
 
+/// A `.json` beside a PNG larger than this, in bytes, is taken for its sheet without being
+/// read, as every such sibling was before sheets were told apart. A policy limit.
+const MAX_SHEET_PROBE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether `json`, beside the PNG named `png_name`, is that PNG's sheet: JSON with a `frames`
+/// list or map (the shape Studio's viewport reads as a sheet), or whose `meta.image` names the
+/// PNG. Anything else of that name is some other file and stays where it is: other JSON, a
+/// file that is not JSON, a folder. A file that cannot be read is an error naming it.
+fn is_sheet(json: &Path, png_name: Option<&std::ffi::OsStr>) -> Result<bool, SceneSdkError> {
+    let meta = match fs::metadata(json) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(unreadable_sibling(json, &e)),
+    };
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    if meta.len() > MAX_SHEET_PROBE_BYTES {
+        return Ok(true);
+    }
+    let bytes = fs::read(json).map_err(|e| unreadable_sibling(json, &e))?;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(false);
+    };
+    let frames = value
+        .get("frames")
+        .is_some_and(|f| f.is_array() || f.is_object());
+    let image = value
+        .get("meta")
+        .and_then(|m| m.get("image"))
+        .and_then(serde_json::Value::as_str);
+    Ok(frames || image.is_some_and(|i| png_name.is_some_and(|n| n == i)))
+}
+
+fn unreadable_sibling(json: &Path, e: &io::Error) -> SceneSdkError {
+    SceneSdkError::Io(format!(
+        "Cannot read `{}` to tell whether it is the sheet of the PNG beside it: {e}. Fix its \
+         permissions or move it aside, then try again.",
+        json.display()
+    ))
+}
+
 /// The project-relative companions that travel with `rel`: a sound's `.meta.json`, a PNG
-/// sprite's Aseprite `.json`.
-fn companion_rels(rel: &str, kind: ProjectItemKind) -> Vec<String> {
-    match kind {
+/// sprite's sheet ([`is_sheet`]).
+fn companion_rels(
+    root: &Path,
+    rel: &str,
+    kind: ProjectItemKind,
+) -> Result<Vec<String>, SceneSdkError> {
+    Ok(match kind {
         ProjectItemKind::Sound => vec![format!("{rel}.meta.json")],
         ProjectItemKind::Sprite if rel.to_ascii_lowercase().ends_with(".png") => {
-            vec![format!("{}.json", &rel[..rel.len() - ".png".len()])]
+            let sheet = format!("{}.json", &rel[..rel.len() - ".png".len()]);
+            if is_sheet(&confined(root, &sheet)?, Path::new(rel).file_name())? {
+                vec![sheet]
+            } else {
+                Vec::new()
+            }
         }
         _ => Vec::new(),
-    }
+    })
 }
 
 /// Move `rel` and its companions into a new numbered slot of the project's [`TRASH_DIR`],
-/// returning where each went. Nothing is read into memory and nothing is deleted, so the
-/// files survive Studio closing or crashing. On a failure, whatever moved is moved back.
+/// returning where each went. Only a PNG's `.json` sibling is read, to tell whether it is the
+/// sheet, and nothing is deleted, so the files survive Studio closing or crashing. On a failure, whatever moved is moved back.
 pub fn move_to_trash(
     root: &Path,
     rel: &str,
@@ -112,7 +163,7 @@ pub fn move_to_trash(
         return Ok(Vec::new());
     }
     let mut rels = vec![rel.to_owned()];
-    for companion in companion_rels(rel, kind) {
+    for companion in companion_rels(root, rel, kind)? {
         if confined(root, &companion)?.try_exists().map_err(io_error)? {
             rels.push(companion);
         }
@@ -235,7 +286,21 @@ pub fn relocate(
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("png")) =>
         {
-            Some((src.with_extension("json"), dst.with_extension("json")))
+            let to = dst.with_extension("json");
+            if is_sheet(&src.with_extension("json"), src.file_name())? {
+                Some((src.with_extension("json"), to))
+            } else {
+                // The PNG would take another sprite's sheet as its own, and an Undo would then
+                // carry that sheet back with it.
+                if !case_only && is_sheet(&to, dst.file_name())? {
+                    return Err(SceneSdkError::Io(format!(
+                        "`{}` is another sprite's sheet; the renamed PNG would take it as its \
+                         own. Rename or move that sheet first.",
+                        to.display()
+                    )));
+                }
+                None
+            }
         }
         _ => None,
     };
@@ -307,6 +372,138 @@ mod tests {
             renamed_atlas(other.to_owned(), Path::new("hero.png"), Path::new("k.png")).unwrap(),
             None
         );
+    }
+
+    /// A PNG's `.json` sibling travels with it only when it is the PNG's sheet: it lists
+    /// frames, as the viewport reads one, or its `meta.image` names the PNG. Other JSON, or a
+    /// file that is not JSON at all, stays where it is and never blocks the rename or Trash,
+    /// and renaming back moves exactly what moved.
+    #[test]
+    fn only_a_sheet_travels_with_its_png() {
+        let sheet = r#"{"frames":{"hero 0":{"frame":{"x":0,"y":0,"w":1,"h":1}}},"meta":{"image":"hero.png"}}"#;
+        for (sibling, travels) in [
+            (sheet.as_bytes(), true),
+            (br#"{"frames":[]}"#.as_slice(), true),
+            (br#"{"meta":{"image":"hero.png"}}"#.as_slice(), true),
+            (br#"{"meta":{"image":"other.png"}}"#.as_slice(), false),
+            (br#"{"meta":{}}"#.as_slice(), false),
+            (br#"{"notes":"unrelated"}"#.as_slice(), false),
+            (br#"{"frames":"no"}"#.as_slice(), false),
+            (b"not json".as_slice(), false),
+            (b"\xff\xfe".as_slice(), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            fs::create_dir(root.join("sprites")).unwrap();
+            fs::write(root.join("sprites/hero.png"), b"png").unwrap();
+            fs::write(root.join("sprites/hero.json"), sibling).unwrap();
+            let what = String::from_utf8_lossy(sibling).into_owned();
+            assert!(
+                relocate(
+                    root,
+                    "sprites/hero.png",
+                    "sprites/knight.png",
+                    ProjectItemKind::Sprite
+                )
+                .unwrap(),
+                "{what}"
+            );
+            assert!(root.join("sprites/knight.png").is_file());
+            assert_eq!(root.join("sprites/knight.json").exists(), travels, "{what}");
+            assert_eq!(root.join("sprites/hero.json").exists(), !travels, "{what}");
+            if travels {
+                let moved = fs::read_to_string(root.join("sprites/knight.json")).unwrap();
+                assert!(!moved.contains("\"hero.png\""), "{moved}");
+            } else {
+                assert_eq!(fs::read(root.join("sprites/hero.json")).unwrap(), sibling);
+            }
+            // Renaming back, as Undo does, moves exactly what moved.
+            relocate(
+                root,
+                "sprites/knight.png",
+                "sprites/hero.png",
+                ProjectItemKind::Sprite,
+            )
+            .unwrap();
+            assert!(root.join("sprites/hero.json").is_file(), "{what}");
+            assert!(!root.join("sprites/knight.json").exists(), "{what}");
+            if !travels {
+                assert_eq!(fs::read(root.join("sprites/hero.json")).unwrap(), sibling);
+            }
+            relocate(
+                root,
+                "sprites/hero.png",
+                "sprites/knight.png",
+                ProjectItemKind::Sprite,
+            )
+            .unwrap();
+
+            let trashed =
+                move_to_trash(root, "sprites/knight.png", ProjectItemKind::Sprite).unwrap();
+            let rels: Vec<_> = trashed.iter().map(|(rel, _)| rel.as_str()).collect();
+            if travels {
+                assert_eq!(
+                    rels,
+                    ["sprites/knight.png", "sprites/knight.json"],
+                    "{what}"
+                );
+            } else {
+                assert_eq!(rels, ["sprites/knight.png"], "{what}");
+                assert!(root.join("sprites/hero.json").is_file());
+            }
+        }
+    }
+
+    /// A PNG never takes another sprite's sheet as its own by a rename, while other JSON at
+    /// the destination, or a folder of the sheet's name beside the PNG, blocks nothing.
+    #[test]
+    fn a_rename_never_adopts_another_sprites_sheet() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        fs::create_dir(root.join("sprites")).unwrap();
+        fs::write(root.join("sprites/hero.png"), b"png").unwrap();
+        for orphan in [r#"{"frames":[]}"#, r#"{"meta":{"image":"knight.png"}}"#] {
+            fs::write(root.join("sprites/knight.json"), orphan).unwrap();
+            let refused = relocate(
+                root,
+                "sprites/hero.png",
+                "sprites/knight.png",
+                ProjectItemKind::Sprite,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(refused.contains("another sprite's sheet"), "{refused}");
+            assert!(root.join("sprites/hero.png").is_file());
+            assert_eq!(
+                fs::read_to_string(root.join("sprites/knight.json")).unwrap(),
+                orphan
+            );
+        }
+        fs::write(root.join("sprites/knight.json"), r#"{"notes":1}"#).unwrap();
+        assert!(
+            relocate(
+                root,
+                "sprites/hero.png",
+                "sprites/knight.png",
+                ProjectItemKind::Sprite
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("sprites/knight.json")).unwrap(),
+            r#"{"notes":1}"#
+        );
+
+        fs::create_dir(root.join("sprites/knight.json.d")).unwrap();
+        fs::remove_file(root.join("sprites/knight.json")).unwrap();
+        fs::rename(
+            root.join("sprites/knight.json.d"),
+            root.join("sprites/knight.json"),
+        )
+        .unwrap();
+        let trashed = move_to_trash(root, "sprites/knight.png", ProjectItemKind::Sprite).unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert!(root.join("sprites/knight.json").is_dir());
     }
 
     #[test]
