@@ -31,7 +31,10 @@ pub(super) fn project(
         }
     });
     ui.separator();
-    scenes::draw(ui, s, state, state.compact);
+    // Keep the switcher, file actions, filter, summary and a tree row in reach
+    // when the drawer grows. Both views keep the same switcher position.
+    const BROWSER_HEIGHT: f32 = 200.;
+    scenes::draw(ui, s, state, state.compact, BROWSER_HEIGHT);
     ui.add_space(4.);
     ui.separator();
     let ctx = ui.ctx().clone();
@@ -230,5 +233,73 @@ impl StatusBar {
                 .truncate(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::place_browser_tests::Window;
+
+    #[test]
+    fn many_scenes_leave_files_and_objects_reachable_above_the_drawer() {
+        let project = tempfile::tempdir().unwrap();
+        let mut s = StudioState::new_with_sample();
+        s.bootstrap_and_open_sample_project(project.path()).unwrap();
+        for chapter in 1..=16 {
+            s.save_scene_to(
+                &project
+                    .path()
+                    .join(format!("scenes/chapter-{chapter:02}.scene.json")),
+            )
+            .unwrap();
+        }
+        assert!(
+            s.files
+                .entries
+                .values()
+                .filter(|e| e.kind == crate::ProjectItemKind::MapScene)
+                .count()
+                >= 17
+        );
+        s.set_workspace(StudioPatch {
+            project: Some(true),
+            compact_properties: Some(false),
+            hierarchy: Some(false),
+            drawer: Some(Drawer::Console),
+            ..Default::default()
+        });
+        let mut w = Window::new(
+            |ui, _, s, state| {
+                crate::ui::draw_studio_ui(
+                    ui,
+                    s,
+                    state,
+                    egui::TextureId::default(),
+                    egui::TextureId::default(),
+                    0.,
+                );
+            },
+            vec2(800., 640.),
+        );
+        w.wait(&mut s, 5);
+        assert!(w.shows("drawer") && w.shows("scenes") && w.shows("files"));
+        let drawer = w.rect_where("drawer", |name, _, _| name == "Close bottom panel (F4)");
+        let filter = w.rect_where("search", |name, _, _| name == "Filter project files");
+        let active = w.rect_where("current map", |name, _, _| {
+            name.starts_with("Open scene ") && name.contains(", active")
+        });
+        let switcher = w.rect_where("objects", |name, _, _| name == "Scene hierarchy");
+        assert!(active.bottom() <= switcher.top(), "{active:?} {switcher:?}");
+        assert!(
+            filter.bottom() + 28. <= drawer.top(),
+            "{filter:?} {drawer:?}"
+        );
+        w.click(&mut s, "Scene hierarchy");
+        assert!(w.shows("hierarchy"));
+        w.click(&mut s, "Project files");
+        assert!(w.shows("files"));
+        w.click(&mut s, "Filter project files");
+        assert!(w.focused("patina_files_filter_input"));
     }
 }

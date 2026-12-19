@@ -330,6 +330,7 @@ fn open(
             .with_inner_size(LogicalSize::new(w, 380.0))
             .with_min_inner_size(LogicalSize::new(320.0, 250.0))
             .with_visible(false);
+        let attrs = crate::studio_icon::apply(attrs);
         let window = Arc::new(event_loop.create_window(attrs).map_err(|e| e.to_string())?);
         let surface = root
             .instance

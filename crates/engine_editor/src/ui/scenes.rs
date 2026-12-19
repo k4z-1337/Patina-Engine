@@ -107,6 +107,7 @@ pub(super) fn draw(
     studio: &mut StudioState,
     state: &mut StudioUiInteraction,
     compact: bool,
+    space_below: f32,
 ) {
     let current = studio.current_map_path();
     let rows = inventory(studio, &current);
@@ -171,7 +172,7 @@ pub(super) fn draw(
         });
         let row_height = if compact { 38.0 } else { 40.0 };
         let reserve = if offer_project { 34.0 } else { 0.0 };
-        let limit = (ui.available_height() - reserve).clamp(row_height, 310.0);
+        let limit = (ui.available_height() - space_below - reserve).clamp(row_height, 310.0);
         let key = ui.make_persistent_id(("scenes-active", &studio.files.project_root));
         let reveal = ui.ctx().data_mut(|data| {
             let changed = data.get_temp::<String>(key).as_ref() != Some(&current);
@@ -182,6 +183,7 @@ pub(super) fn draw(
         });
         egui::ScrollArea::vertical()
             .id_salt(("studio-scenes", &studio.files.project_root))
+            .min_scrolled_height(row_height)
             .max_height(limit)
             .auto_shrink([false, true])
             .show(ui, |ui| {
@@ -322,7 +324,7 @@ mod tests {
         Window::new(
             |ui, _, studio, state| {
                 let compact = ui.available_width() < 240.0;
-                draw(ui, studio, state, compact);
+                draw(ui, studio, state, compact, 0.0);
             },
             vec2(width, height),
         )

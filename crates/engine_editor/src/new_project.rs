@@ -400,21 +400,35 @@ impl Panel {
             })
             .inner;
         if let Some((index, path)) = recent {
-            self.error = studio
-                .open_recent_project_entry(path, Some(index))
-                .err()
-                .map(|e| e.to_string());
-            self.open = self.error.is_some();
+            self.error = self.open_existing(studio, Some((index, path))).err();
         }
     }
 
+    fn open_existing(
+        &mut self,
+        studio: &mut StudioState,
+        recent: Option<(usize, String)>,
+    ) -> Result<(), String> {
+        let recovering = |s: &StudioState| s.upgrade_prompt && s.upgrade_recovery_root.is_some();
+        let pending = recovering(studio);
+        let result = match recent {
+            Some((index, path)) => studio.open_recent_project_entry(path, Some(index)),
+            None => studio.open_project_directory(Path::new(self.directory.trim())),
+        };
+        // An interrupted upgrade opens a separate recovery window. Release
+        // the modal so Restore and Not now can receive keyboard and mouse input.
+        if result.is_ok() || (!pending && recovering(studio)) {
+            self.open = false;
+        }
+        result.map_err(|e| e.to_string())
+    }
+
     fn submit(&mut self, studio: &mut StudioState, staged: bool) -> Result<(), String> {
-        let root = Path::new(self.directory.trim());
         if !self.create {
-            studio
-                .open_project_directory(root)
-                .map_err(|e| e.to_string())?;
-        } else if staged {
+            return self.open_existing(studio, None);
+        }
+        let root = Path::new(self.directory.trim());
+        if staged {
             studio.open_staged_project(root, &self.draft)?;
         } else {
             check_destination(root).map_err(|e| e.to_string())?;
@@ -793,6 +807,85 @@ mod tests {
                 root.path().canonicalize().unwrap()
             );
         }
+    }
+
+    #[test]
+    fn open_and_recent_hand_interrupted_projects_to_recovery_only() {
+        use engine_upgrade::fs;
+        let interrupted = tempfile::tempdir().unwrap();
+        let root = interrupted.path();
+        let scene = "scenes/meadowbrook.scene.json";
+        std::fs::create_dir(root.join("scenes")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/upgrade/preview1/meadowbrook")
+                .join(scene),
+            root.join(scene),
+        )
+        .unwrap();
+        let registry = engine_sprite::upgrade::project_registry().unwrap();
+        let plan = fs::inspect(root, &registry).unwrap().plan;
+        fs::apply_with_fault(
+            root,
+            &registry,
+            &plan.plan_id,
+            STUDIO,
+            fs::Fault::StopAfterRenames(1),
+        )
+        .unwrap();
+        let current = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(current.path())
+            .unwrap();
+        let prior = studio.scene_path.clone();
+        for recent in [false, true] {
+            studio.record_recent_project("Interrupted", root.display().to_string());
+            let path = studio.recent_projects[0].path.clone();
+            let mut window = Window::new(
+                |ui, ctx, studio, state| {
+                    picker::<false>(ui, ctx, studio, state);
+                    if studio.upgrade_recovery_root.is_some() {
+                        assert!(!state.new_project.is_open());
+                    }
+                    state.project_upgrade.show(ctx, studio);
+                },
+                vec2(1024., 640.),
+            );
+            window.wait(&mut studio, 3);
+            if recent {
+                window.click(
+                    &mut studio,
+                    &format!("Open recent project Interrupted ({path})"),
+                );
+            } else {
+                window.frame(&mut studio, vec![egui::Event::Text(path)]);
+                window.key(&mut studio, Key::Enter, egui::Modifiers::NONE);
+            }
+            window.wait(&mut studio, 2);
+            assert_eq!(studio.upgrade_recovery_root.as_deref(), Some(root));
+            assert_eq!(studio.scene_path, prior);
+            window.rect_where("Restore", |label, _, _| label == "Restore upgrade 1");
+            window.click(&mut studio, "Not now");
+            assert!(studio.upgrade_recovery_root.is_none());
+            assert_eq!(studio.scene_path, prior);
+        }
+    }
+
+    #[test]
+    fn ordinary_open_failure_keeps_the_picker_and_typed_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing").display().to_string();
+        let mut studio = StudioState::new_with_sample();
+        let mut window = Window::new(picker::<false>, vec2(1024., 640.));
+        window.wait(&mut studio, 3);
+        window.frame(&mut studio, vec![egui::Event::Text(missing.clone())]);
+        window.key(&mut studio, Key::Enter, egui::Modifiers::NONE);
+        window.click(&mut studio, "Back to recent projects");
+        window.rect_where("retained path", |_, value, input| {
+            input && value == Some(missing.as_str())
+        });
+        assert!(studio.upgrade_recovery_root.is_none());
     }
 
     #[test]

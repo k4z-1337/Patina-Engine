@@ -7,21 +7,38 @@ use engine_scene::viewport::studio::{StudioPatch, Window};
 const HEIGHT: f32 = 40.0;
 const BUTTON: f32 = 44.0;
 const BORDER: f32 = 4.0;
+const MENU_WIDTH: f32 = 245.0;
+const MENU_HEIGHT: f32 = 32.0;
+const MARK_WIDTH: f32 = 46.0;
+const CONTROLS: f32 = BUTTON * 3.0;
 
 pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) {
     let p = palette_for(studio.theme);
     let maximized = root.input(|i| i.viewport().maximized.unwrap_or_default());
+    // At maximum UI zoom, an 800-logical-pixel window is only 267 egui points wide.
+    // Keep the same menu widgets and reserve at least 48 points for dragging the title.
+    let stacked = root.available_width() < MARK_WIDTH + MENU_WIDTH + 48.0 + CONTROLS;
+    let height = if stacked {
+        HEIGHT + MENU_HEIGHT
+    } else {
+        HEIGHT
+    };
     Panel::top("patina_title_bar")
-        .exact_size(HEIGHT)
+        .exact_size(height)
         .frame(Frame::NONE.fill(p.bg_app))
         .show(root, |ui| {
-            let bounds = ui.max_rect();
+            let panel = ui.max_rect();
+            let bounds = Rect::from_min_size(panel.min, vec2(panel.width(), HEIGHT));
             let narrow = bounds.width() < 850.0;
-            let brand_width = if narrow { 46.0 } else { 146.0 };
-            let controls = BUTTON * 3.0;
-            let mut menu_bounds = bounds;
-            menu_bounds.min.x += brand_width;
-            menu_bounds.max.x = (menu_bounds.min.x + 245.0).min(bounds.right() - controls - 48.0);
+            let brand_width = if narrow { MARK_WIDTH } else { 146.0 };
+            let menu_bounds = if stacked {
+                Rect::from_min_max(
+                    bounds.left_bottom() + vec2(8., 0.),
+                    panel.max - vec2(8., 0.),
+                )
+            } else {
+                Rect::from_min_size(bounds.min + vec2(brand_width, 0.), vec2(MENU_WIDTH, HEIGHT))
+            };
             let center = bounds.center().y;
             let mark =
                 Rect::from_center_size(Pos2::new(bounds.left() + 23.0, center), vec2(26.0, 26.0));
@@ -64,9 +81,19 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
                     super::draw_app_menus(ui, studio, state);
                 },
             );
-            let controls_x = bounds.right() - controls;
+            let controls_x = bounds.right() - CONTROLS;
+            let drag_start = if stacked {
+                bounds.left() + brand_width
+            } else {
+                menu_bounds.right()
+            };
+            let top = if maximized {
+                bounds.top()
+            } else {
+                bounds.top() + BORDER
+            };
             let drag_rect = Rect::from_min_max(
-                Pos2::new(menu_bounds.right(), bounds.top() + BORDER),
+                Pos2::new(drag_start, top),
                 Pos2::new(controls_x, bounds.bottom()),
             );
             let (title, dirty) = studio.title_caption();
@@ -123,7 +150,12 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
             let theme = studio.theme;
             let control = |x: f32, kind| {
                 let rect = Rect::from_min_size(Pos2::new(x, bounds.top()), vec2(BUTTON, HEIGHT));
-                window_button(ui, rect, kind, theme)
+                let mut hit = rect;
+                hit.min.y = top;
+                if !maximized && kind == Action::Close {
+                    hit.max.x -= BORDER;
+                }
+                window_button(ui, rect, hit, kind, theme)
             };
             if control(controls_x, Action::Minimize) {
                 studio.set_workspace(StudioPatch {
@@ -151,9 +183,18 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
             if control(controls_x + 2.0 * BUTTON, Action::Close) {
                 studio.request_close_window();
             }
+            if !maximized {
+                // egui also picks nearby widgets across empty space. Give the OS resize
+                // strips their own pointer targets so a release cannot trigger Close.
+                let sense = Sense::click_and_drag() - Sense::focusable_noninteractive();
+                let north = Rect::from_min_max(bounds.min, bounds.right_top() + vec2(0., BORDER));
+                let east = Rect::from_min_max(bounds.right_top() - vec2(BORDER, 0.), bounds.max);
+                ui.interact(north, ui.scope_id().with("resize-north"), sense);
+                ui.interact(east, ui.scope_id().with("resize-east"), sense);
+            }
             ui.painter().hline(
-                bounds.x_range(),
-                bounds.bottom() - 0.5,
+                panel.x_range(),
+                panel.bottom() - 0.5,
                 Stroke::new(1., p.border_default),
             );
         });
@@ -170,7 +211,7 @@ enum Action {
     Close,
 }
 
-fn window_button(ui: &Ui, rect: Rect, action: Action, theme: StudioTheme) -> bool {
+fn window_button(ui: &Ui, rect: Rect, hit: Rect, action: Action, theme: StudioTheme) -> bool {
     let p = palette_for(theme);
     let label = match action {
         Action::Minimize => "Minimize",
@@ -178,11 +219,7 @@ fn window_button(ui: &Ui, rect: Rect, action: Action, theme: StudioTheme) -> boo
         Action::Restore => "Restore window",
         Action::Close => "Close window",
     };
-    let response = ui.interact(
-        rect.shrink2(vec2(0., BORDER)),
-        ui.scope_id().with(label),
-        Sense::click(),
-    );
+    let response = ui.interact(hit, ui.scope_id().with(label), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
     let hot = response.hovered() || response.is_pointer_button_down_on();
     let closing = hot && action == Action::Close;
@@ -292,7 +329,7 @@ mod tests {
         crate::theme::install_studio_fonts(&ctx);
         ctx.enable_accesskit();
         let mut state = StudioUiInteraction::new();
-        for width in [800., 1280.] {
+        for width in [800. / 3., 400., 800., 1280.] {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 640.))),
                 ..Default::default()
@@ -322,6 +359,95 @@ mod tests {
                         && f64::from(dot.center.x + dot.radius) <= drag.x1
                         && shape.clip_rect.contains(dot.center))
             }));
+        }
+    }
+
+    #[test]
+    fn zoomed_title_keeps_each_menu_accessible_below_the_caption_buttons() {
+        for zoom in [2., 3.] {
+            let size = vec2(800., 540.) / zoom;
+            let mut studio = StudioState::new_with_sample();
+            let mut window = super::super::place_browser_tests::Window::new(
+                |ui, _, studio, state| draw(ui, studio, state),
+                size,
+            );
+            window.wait(&mut studio, 2);
+            let mut right = 0.;
+            for label in ["File", "Edit", "View", "Map", "Help"] {
+                let rect = window.rect_where(label, |name, _, _| name == label);
+                assert!(
+                    rect.top() >= HEIGHT && rect.bottom() <= HEIGHT + MENU_HEIGHT,
+                    "{label}: {rect:?}"
+                );
+                assert!(
+                    rect.left() >= right && rect.right() <= size.x - BORDER,
+                    "{label}: {rect:?}"
+                );
+                right = rect.right();
+            }
+            window.click(&mut studio, "Help");
+            window.click(&mut studio, "Controls & Quick Tour  (F1)");
+            assert!(matches!(studio.modal, Some(StudioModal::ControlsHelp)));
+        }
+    }
+
+    #[test]
+    fn resize_strips_cannot_close_a_window_but_the_maximized_corner_can() {
+        use ResizeDirection as D;
+        use egui::{Event, Modifiers, PointerButton, ViewportId};
+
+        for (maximized, pos, resize) in [
+            (false, egui::pos2(798., 20.), Some(D::East)),
+            (false, egui::pos2(778., 2.), Some(D::North)),
+            (false, egui::pos2(799., 1.), Some(D::NorthEast)),
+            (false, egui::pos2(778., 38.), None),
+            (true, egui::pos2(799., 1.), None),
+        ] {
+            let mut studio = StudioState::new_with_sample();
+            let tile = IVec2::new(-2, 1);
+            let value = studio.doc.layer("Ground").unwrap().get_tile(tile);
+            studio
+                .paint_specific_tile_at("Ground", tile, if value == 3 { 1 } else { 3 }, None)
+                .unwrap();
+            let ctx = egui::Context::default();
+            crate::theme::install_studio_fonts(&ctx);
+            let mut state = StudioUiInteraction::new();
+            let mut frame = |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 540.))),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(ViewportId::ROOT)
+                    .or_default()
+                    .maximized = Some(maximized);
+                let mut out = ctx.run_ui(input, |ui| draw(ui, &mut studio, &mut state));
+                out.textures_delta.clear();
+                out.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .iter()
+                    .find_map(|cmd| match cmd {
+                        ViewportCommand::BeginResize(dir) => Some(*dir),
+                        _ => None,
+                    })
+            };
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos)]);
+            assert_eq!(frame(vec![click(true)]), resize, "{maximized} {pos:?}");
+            assert_eq!(frame(vec![click(false)]), None);
+            assert_eq!(
+                matches!(studio.modal, Some(StudioModal::UnsavedChangesPrompt { .. })),
+                resize.is_none(),
+                "{maximized} {pos:?}"
+            );
+            assert!(!studio.should_exit_app);
         }
     }
 

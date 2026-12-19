@@ -3860,11 +3860,34 @@ impl StudioState {
         best.map(|(id, _)| id)
     }
 
+    // A wide split renders the map as the main surface even when the selected
+    // document (and therefore Save's target) is the script beside it.
+    fn script_history_active(&self) -> bool {
+        self.scripts.surface == WorkspaceSurface::Script
+            || (self.pie.is_none()
+                && self.files.split_script_beside_map
+                && matches!(
+                    self.files.open_tabs.get(self.files.active_tab),
+                    Some(OpenTabKind::Script { .. })
+                ))
+    }
+
+    fn history_script(&self) -> Option<&ScriptDocument> {
+        let doc = self.scripts.active_doc()?;
+        if let Some(OpenTabKind::Script { rel_path }) =
+            self.files.open_tabs.get(self.files.active_tab)
+            && rel_path != &doc.asset_path
+        {
+            return None;
+        }
+        Some(doc)
+    }
+
     /// Whether the active document is the map, whose history the Undo History panel lists
     /// entry by entry.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn map_history_active(&self) -> bool {
-        self.scripts.surface != WorkspaceSurface::Script
+        !self.script_history_active()
             && !matches!(
                 self.files.open_tabs.get(self.files.active_tab),
                 Some(OpenTabKind::AssetPreview { .. })
@@ -3872,10 +3895,9 @@ impl StudioState {
     }
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn document_history_counts(&self) -> (usize, usize) {
-        if self.scripts.surface == WorkspaceSurface::Script {
+        if self.script_history_active() {
             return self
-                .scripts
-                .active_doc()
+                .history_script()
                 .map_or((0, 0), |doc| (doc.undo_len(), doc.redo_len()));
         }
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
@@ -3893,7 +3915,7 @@ impl StudioState {
     }
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn document_history_labels(&self) -> Vec<&str> {
-        if self.scripts.surface == WorkspaceSurface::Script {
+        if self.script_history_active() {
             return vec!["Edit script"; self.document_history_counts().0];
         }
         if let Some(OpenTabKind::AssetPreview { rel_path, .. }) =
@@ -6563,11 +6585,16 @@ end
                     input_path: default_path,
                 });
             }
-            CommandAction::Undo if self.scripts.surface == WorkspaceSurface::Script => {
-                self.undo_script();
-            }
-            CommandAction::Redo if self.scripts.surface == WorkspaceSurface::Script => {
-                self.redo_script();
+            CommandAction::Undo | CommandAction::Redo if self.script_history_active() => {
+                if self.history_script().is_none() {
+                    self.last_error_banner = Some(
+                        "Select the script tab again before undoing or redoing its edits.".into(),
+                    );
+                } else if action == CommandAction::Undo {
+                    self.undo_script();
+                } else {
+                    self.redo_script();
+                }
             }
             CommandAction::Undo => {
                 let _ = self.undo();
@@ -8708,6 +8735,75 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
         }
         self.refresh_validation();
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn split_history_follows_the_same_document_as_save() {
+    let project = tempfile::tempdir().unwrap();
+    let mut s = StudioState::new_with_sample();
+    s.bootstrap_and_open_sample_project(project.path()).unwrap();
+    let map = s.current_map_path();
+    let script = s.create_project_script("behaviors/split").unwrap();
+    s.open_project_file(&map);
+    let before = s.doc.clone();
+    let cell = IVec2::new(-2, 1);
+    let old = before.layer("Ground").unwrap().get_tile(cell);
+    s.paint_specific_tile_at("Ground", cell, if old == 3 { 1 } else { 3 }, None)
+        .unwrap();
+    let revision = s.undo.revision();
+    s.open_project_file_beside_map(&script);
+    assert_eq!(s.scripts.surface, WorkspaceSurface::Map);
+    assert!(!s.map_history_active());
+    assert_eq!(s.document_history_counts(), (0, 0));
+    let original = s.scripts.active_doc().unwrap().source.clone();
+    let edited = format!("{original}\n# split draft\n");
+    s.update_active_script_source(edited.clone());
+    s.execute_command_action(CommandAction::SaveScene);
+    assert_eq!(
+        std::fs::read_to_string(project.path().join(&script)).unwrap(),
+        edited
+    );
+    assert!(s.active_map_dirty());
+    assert_eq!(s.document_history_labels(), ["Edit script"]);
+    s.execute_command_action(CommandAction::Undo);
+    assert_eq!(s.scripts.active_doc().unwrap().source, original);
+    assert_eq!(s.document_history_counts(), (0, 1));
+    s.execute_command_action(CommandAction::Undo);
+    s.execute_command_action(CommandAction::Redo);
+    assert_eq!(s.scripts.active_doc().unwrap().source, edited);
+    assert_eq!(s.undo.revision(), revision);
+
+    s.open_project_file(&map);
+    assert!(s.files.split_script_beside_map && s.map_history_active());
+    s.execute_command_action(CommandAction::Undo);
+    assert_eq!(s.doc, before);
+    assert_eq!(s.scripts.active_doc().unwrap().source, edited);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn split_history_refuses_a_different_held_script() {
+    let mut s = StudioState::new_with_sample();
+    let entity = s.selected_entity.unwrap();
+    let tab = s.create_project_script("behaviors/selected").unwrap();
+    let other = s.create_project_script("behaviors/other").unwrap();
+    s.update_active_script_source("# held draft".into());
+    s.open_project_file_beside_map(&tab);
+    s.attach_existing_behavior(entity, &other).unwrap();
+    assert_eq!(s.files.open_tabs[s.files.active_tab].canonical_path(), tab);
+    assert_eq!(s.scripts.active_doc().unwrap().asset_path, other);
+    assert_eq!(s.document_history_counts(), (0, 0));
+    let revision = s.undo.revision();
+    s.execute_command_action(CommandAction::Undo);
+    assert!(
+        s.last_error_banner
+            .as_deref()
+            .unwrap()
+            .contains("script tab")
+    );
+    assert_eq!(s.scripts.active_doc().unwrap().source, "# held draft");
+    assert_eq!(s.undo.revision(), revision);
 }
 
 #[test]
