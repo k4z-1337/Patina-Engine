@@ -309,8 +309,8 @@ jobs:
           python3 -B tools/authoring_verify/run.py --mcp target/debug/patina-mcp \
             --out "$RUNNER_TEMP/recipes-$WGPU_BACKEND" --backend "$WGPU_BACKEND"
 
-      - name: GPU 3D M2/M3/M4/M5/M6 Route A2 and two-frame 2D cross-build pin (--features mesh3d)
-        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 -- --test-threads=1 --show-output
+      - name: GPU 3D M2–M7 pixel and native routes and two-frame 2D cross-build pin (--features mesh3d)
+        run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_render --features mesh3d --test gpu_2d_cross_build_pin --test gpu_3d_m2 --test gpu_3d_m3 --test gpu_3d_m4 --test gpu_3d_m5 --test gpu_3d_m6 --test gpu_3d_m7 -- --test-threads=1 --show-output
 
       - name: GPU layer and 3D renderer suites (engine_gpu, engine_gpu_3d)
         run: python3 .github/scripts/report-test-failure.py cargo test --locked -p engine_gpu -p engine_gpu_3d --all-features -- --test-threads=1

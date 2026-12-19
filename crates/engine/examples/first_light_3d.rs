@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
-//! Phase 2 3D Milestones `M2`–`M5` (`Route A2` First Light) showcase example (`ADR-0010`):
+//! First Light, a courtyard with pixel and native 3D cameras (ADR-0010).
 //!
-//! Renders an architectural pixel-art 3D courtyard into `SceneTarget` (`320×180` internal
-//! resolution, integer-upscaled crisp-nearest to the window via `CompositeUpscale` with
-//! `shift = (0, 0)`), illuminated by `DirectionalLight` (sun + moon with stabilized 2-cascade
-//! `3×3` PCF directional shadows), `SkyLight` driven from `WorldClock` (`ADR-0008` §8), 4 warm
+//! Press `R` to switch resolution with the scene, clock and orbit preserved.
+//! In native mode `T` cycles the render scale between 100%, 50% and 150%.
+//! `O` toggles a translucent pixel-art sun. `G` toggles the Meadow Day grade.
+//! The pixel route draws at 320 × 180. Native draws at the output size with
+//! one or four samples. Native builds also accept `--native` and `--native4`.
+//! The courtyard is illuminated by sun and moon with stabilized two-cascade
+//! `3×3` PCF directional shadows, `SkyLight` driven from `WorldClock` (`ADR-0008` §8), 4 warm
 //! `PointLight2d + LightHeight` colonnade/courtyard lanterns (`yup_meters_to_ground_light`), 1
 //! central overhead astrolabe `SpotLight`, procedural MikkTSpace tangent-space normal maps, and
 //! glowing HDR emissive lantern cores driving `PostBloom` on `PostTarget`.
@@ -40,8 +43,9 @@ use engine::render::mesh3d::{
     DirectionalShadowSettings3d, RenderStats3d, spawn_gltf_scene, yup_meters_to_ground_light,
 };
 use engine::render::{
-    BloomSettings, DirectionalLight, LightSettings, LookFrameStats, LookQuality, LookSettings,
-    PointLight2d, RenderFrameStats, RenderPlugin, SkyLight, SpotLight,
+    BloomSettings, DirectionalLight, GRADE_LUT_DEFAULT_SIZE, LightSettings, LookFrameStats,
+    LookQuality, LookSettings, PointLight2d, RenderFrameStats, RenderPlugin, SkyLight, SpotLight,
+    Sprite, grade_lut_from_fn, meadow_day_rgb,
 };
 
 const INTERNAL_3D: UVec2 = UVec2::new(320, 180);
@@ -197,7 +201,35 @@ fn look_settings_for(mode: LampBloomShowcaseMode) -> LookSettings {
     }
 }
 
+/// Pixel-art sun with translucent glass and an opaque brass rim. It stays at
+/// the top left of the game aperture while the 3D camera moves.
+fn sun_badge() -> ImageAsset {
+    let mut rgba8 = Vec::with_capacity(21 * 21 * 4);
+    for y in -10_i32..=10 {
+        for x in -10_i32..=10 {
+            let r2 = x * x + y * y;
+            let ray = x == 0 || y == 0 || x.abs() == y.abs();
+            let texel = match r2 {
+                0..=5 => [255, 248, 186, 255],
+                6..=15 => [255, 185, 65, 255],
+                25..=50 if ray => [255, 215, 122, 255],
+                16..=79 => [24, 36, 74, 175],
+                80..=94 => [235, 182, 91, 255],
+                95..=106 => [37, 28, 48, 255],
+                _ => [0; 4],
+            };
+            rgba8.extend_from_slice(&texel);
+        }
+    }
+    ImageAsset {
+        width: 21,
+        height: 21,
+        rgba8,
+    }
+}
+
 struct ShowcaseState {
+    badge: Entity,
     sun_entity: Entity,
     moon_entity: Entity,
     camera_entity: Entity,
@@ -385,6 +417,36 @@ fn build_lantern_emissive_image() -> ImageAsset {
     }
 }
 
+fn initial_resolution() -> RenderResolution3d {
+    #[cfg(not(target_family = "wasm"))]
+    for arg in std::env::args().skip(1) {
+        if matches!(arg.as_str(), "--native" | "--native4") {
+            return RenderResolution3d::Native {
+                scale_factor: 1.0,
+                msaa_samples: if arg == "--native4" { 4 } else { 1 },
+            };
+        }
+    }
+    RenderResolution3d::PixelArtSceneTarget
+}
+
+fn next_resolution(current: RenderResolution3d) -> RenderResolution3d {
+    use RenderResolution3d::{Native, PixelArtSceneTarget};
+    match current {
+        PixelArtSceneTarget => Native {
+            scale_factor: 1.0,
+            msaa_samples: 1,
+        },
+        Native {
+            msaa_samples: 1, ..
+        } => Native {
+            scale_factor: 1.0,
+            msaa_samples: 4,
+        },
+        Native { .. } => PixelArtSceneTarget,
+    }
+}
+
 fn setup(world: &mut World, res: &mut Resources) {
     // Configure WorldClock to start at golden mid-morning (09:30) and complete a 24h cycle every 48s.
     if let Some(clock) = res.get_mut::<WorldClock>() {
@@ -509,7 +571,7 @@ fn setup(world: &mut World, res: &mut Resources) {
                 near: 0.1,
                 far: 60.0,
             },
-            resolution: RenderResolution3d::PixelArtSceneTarget,
+            resolution: initial_resolution(),
             sky_mode: SkyMode3d::ProceduralAtmosphere,
             exposure: 1.05,
             active: true,
@@ -721,7 +783,15 @@ fn setup(world: &mut World, res: &mut Resources) {
         }
     };
 
+    let badge = world.spawn((
+        Sprite::new(assets.insert(sun_badge())),
+        Transform::from_xy(-150.0, -80.0),
+        RenderLayer::ACTORS,
+        Visibility::HIDDEN,
+    ));
     let initial_lamp_mode = LampBloomShowcaseMode::BothOn;
+    let mut look = look_settings_for(initial_lamp_mode);
+    look.grade.lut = Some(assets.insert(grade_lut_from_fn(GRADE_LUT_DEFAULT_SIZE, meadow_day_rgb)));
     let initial_fog_mode = WeatherFogShowcaseMode::Clear;
     if let Some(env) = res.get_mut::<Environment>() {
         env.set_weather(initial_fog_mode.to_weather());
@@ -736,8 +806,9 @@ fn setup(world: &mut World, res: &mut Resources) {
             .with_height_falloff_per_m(0.16)
             .with_start_distance_m(3.8),
     );
-    res.insert(look_settings_for(initial_lamp_mode));
+    res.insert(look);
     res.insert(ShowcaseState {
+        badge,
         sun_entity,
         moon_entity,
         camera_entity,
@@ -754,7 +825,7 @@ fn setup(world: &mut World, res: &mut Resources) {
         right_materials,
     });
     log::info!(
-        "first_light_3d: spawned Route A2 courtyard ({}x{} SceneTarget)",
+        "first_light_3d: courtyard ({}x{} pixel grid). R resolution, T native scale, O sun badge, G grade",
         INTERNAL_3D.x,
         INTERNAL_3D.y
     );
@@ -819,6 +890,10 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
         toggle_shadows,
         toggle_lamps_bloom,
         toggle_fog,
+        toggle_resolution,
+        cycle_scale,
+        toggle_badge,
+        toggle_grade,
         orbit_left,
         orbit_right,
         orbit_up,
@@ -836,6 +911,10 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
                 i.key_just_pressed(KeyCode::KeyC),
                 i.key_just_pressed(KeyCode::KeyL),
                 i.key_just_pressed(KeyCode::KeyF),
+                i.key_just_pressed(KeyCode::KeyR),
+                i.key_just_pressed(KeyCode::KeyT),
+                i.key_just_pressed(KeyCode::KeyO),
+                i.key_just_pressed(KeyCode::KeyG),
                 i.key_pressed(KeyCode::ArrowLeft) || i.key_pressed(KeyCode::KeyA),
                 i.key_pressed(KeyCode::ArrowRight) || i.key_pressed(KeyCode::KeyD),
                 i.key_pressed(KeyCode::ArrowUp) || i.key_pressed(KeyCode::KeyW),
@@ -844,12 +923,33 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
                 i.key_pressed(KeyCode::KeyQ),
             ]
         })
-        .unwrap_or([false; 13]);
+        .unwrap_or([false; 17]);
 
     let Some(mut state) = res.remove::<ShowcaseState>() else {
         return;
     };
 
+    if toggle_resolution && let Ok(mut camera) = world.get::<&mut Camera3d>(state.camera_entity) {
+        camera.resolution = next_resolution(camera.resolution);
+    }
+    if cycle_scale
+        && let Ok(mut camera) = world.get::<&mut Camera3d>(state.camera_entity)
+        && let RenderResolution3d::Native { scale_factor, .. } = &mut camera.resolution
+    {
+        *scale_factor = if *scale_factor == 1.0 {
+            0.5
+        } else if *scale_factor < 1.0 {
+            1.5
+        } else {
+            1.0
+        };
+    }
+    if toggle_badge && let Ok(mut badge) = world.get::<&mut Visibility>(state.badge) {
+        badge.visible = !badge.visible;
+    }
+    if toggle_grade && let Some(look) = res.get_mut::<LookSettings>() {
+        look.grade.enabled = !look.grade.enabled;
+    }
     if toggle_pause {
         state.paused = !state.paused;
         let mut frozen_secs = 0.0f64;
@@ -920,7 +1020,11 @@ fn update_showcase(world: &mut World, res: &mut Resources) {
 
     if toggle_lamps_bloom {
         state.lamp_bloom_mode = state.lamp_bloom_mode.next();
-        res.insert(look_settings_for(state.lamp_bloom_mode));
+        if let Some(look) = res.get_mut::<LookSettings>() {
+            let next = look_settings_for(state.lamp_bloom_mode);
+            look.lights = next.lights;
+            look.bloom = next.bloom;
+        }
     }
 
     if toggle_fog {
@@ -1178,7 +1282,7 @@ fn main() {
     let capture_path = parse_capture_path();
 
     let mut app = App::new(AppConfig {
-        title: "Patina Phase 2 3D M6 — First Light (Route A2)".to_owned(),
+        title: "Patina — First Light  •  R changes resolution".to_owned(),
         viewport: ViewportConfig {
             internal_size: INTERNAL_3D,
             scaling_mode: ScalingMode::Letterbox,
@@ -1202,6 +1306,7 @@ fn main() {
     app.add_system(Stage::Update, update_showcase);
 
     let mut rendered_frames: u64 = 0;
+    let mut last_resolution = None;
     let mut last_logged_shadow_key: Option<(bool, usize)> = Some((true, 2));
     let mut last_logged_lamp_mode: Option<LampBloomShowcaseMode> =
         Some(LampBloomShowcaseMode::BothOn);
@@ -1224,6 +1329,22 @@ fn main() {
             .copied()
             .unwrap_or_default();
 
+        let actual = (stats.output_size, s3d.native_size, s3d.msaa_samples, s3d.requested_samples, stats.sprites.drawn, look_stats.graded, look_stats.bloom_levels);
+        if last_resolution != Some(actual) {
+            last_resolution = Some(actual);
+            let (mode, size) = if s3d.native_size == UVec2::ZERO {
+                ("pixel", stats.logical_size)
+            } else {
+                ("native", s3d.native_size)
+            };
+            log::info!(
+                "[first_light_resolution] mode={mode} pixels={}x{} samples={} output={}x{} bloom={} sky={} shadows={} requested={} color4={} depth4={} fallback={} backend={:?} overlay={} grade={} scale={}",
+                size.x, size.y, s3d.msaa_samples, stats.output_size.x, stats.output_size.y,
+                look_stats.bloom_levels, s3d.sky_drawn, s3d.shadow_passes,
+                s3d.requested_samples, s3d.msaa4_support.color_resolve, s3d.msaa4_support.depth,
+                s3d.msaa_fallback.unwrap_or("none"), stats.backend, stats.sprites.drawn, look_stats.graded, s3d.requested_scale,
+            );
+        }
         if let Some(cur_shadow) = res.get::<DirectionalShadowSettings3d>().copied() {
             let cur_key = (cur_shadow.enabled, cur_shadow.config.cascades.count());
             if last_logged_shadow_key != Some(cur_key) {
@@ -1317,6 +1438,28 @@ mod tests {
     use super::{
         extract_y_yaw_radians, parse_query_smoke_clock_hour, resolve_smoke_clock_from_raw_values,
     };
+
+    #[test]
+    fn resolution_cycle_returns_to_the_same_pixel_camera() {
+        use super::{RenderResolution3d::*, next_resolution};
+        let native = next_resolution(PixelArtSceneTarget);
+        assert_eq!(
+            native,
+            Native {
+                scale_factor: 1.0,
+                msaa_samples: 1
+            }
+        );
+        let msaa = next_resolution(native);
+        assert_eq!(
+            msaa,
+            Native {
+                scale_factor: 1.0,
+                msaa_samples: 4
+            }
+        );
+        assert_eq!(next_resolution(msaa), PixelArtSceneTarget);
+    }
 
     #[test]
     fn smoke_clock_precedence_last_valid_wins_and_invalid_never_clears_valid_fallback() {

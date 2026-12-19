@@ -1,0 +1,511 @@
+//! M7 native camera route. Read the actual external image, keeping the renderer,
+//! extraction resources and output alive across changes of camera and post stack.
+#![cfg(all(not(target_family = "wasm"), feature = "mesh3d"))]
+
+mod common;
+
+use engine_assets::{AssetServer, ImageAsset};
+use engine_core::{Color, RenderLayer, Resources, ScalingMode, Transform, ViewportConfig, World};
+use engine_mesh::{
+    Camera3d, Mesh3d, Projection3d, RenderResolution3d, SkyDomeSettings3d, SkyMode3d,
+    StandardMaterial3d, box_mesh,
+};
+use engine_render::mesh3d::{Mesh3dFrameStats, extract_mesh3d};
+use engine_render::{
+    BloomSettings, ExternalTarget, ExtractedUi, GradeSettings, LookSettings, RenderFrameStats,
+    Renderer, SkyLight, Sprite, SpriteRect, UiQuad, extract_lighting, extract_look,
+    extract_sprites, extract_view_zoom, grade_lut_from_fn, read_texture_rgba8, wgpu,
+};
+use glam::{IVec2, UVec2, Vec2, Vec3};
+
+// 64×36 at 2× in a deliberately misproportioned, odd-sized output.
+// The 128×72 aperture starts at (8,17). The extra row and column go bottom/right.
+const OUTPUT: UVec2 = UVec2::new(145, 107);
+const BAR: [u8; 4] = [239, 211, 143, 255];
+const BLUE: [u8; 4] = [0, 0, 255, 255];
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+fn native(scale_factor: f32, msaa_samples: u32) -> RenderResolution3d {
+    RenderResolution3d::Native {
+        scale_factor,
+        msaa_samples,
+    }
+}
+
+fn camera(resolution: RenderResolution3d) -> Camera3d {
+    Camera3d {
+        resolution,
+        projection: Projection3d::Orthographic {
+            vertical_size: 6.0,
+            near: 0.1,
+            far: 10.0,
+        },
+        sky_mode: SkyMode3d::SolidColor(Color::rgb(0.0, 0.0, 1.0)),
+        ..Camera3d::default()
+    }
+}
+
+fn target(renderer: &Renderer, size: UVec2) -> wgpu::Texture {
+    renderer
+        .gpu()
+        .device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_3d_m7_out"),
+            size: wgpu::Extent3d {
+                width: size.x,
+                height: size.y,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+}
+
+struct Fixture {
+    adapter: wgpu::AdapterInfo,
+    renderer: Renderer,
+    world: World,
+    res: Resources,
+    extracted: Resources,
+    out: wgpu::Texture,
+}
+
+impl Fixture {
+    fn new(assets: AssetServer) -> Self {
+        let viewport = ViewportConfig {
+            internal_size: UVec2::new(64, 36),
+            scaling_mode: ScalingMode::Letterbox,
+            scene_density: 1,
+            sharp_upscale_below_scale: None,
+            clear_color: Color::from_rgba8(BAR[0], BAR[1], BAR[2], 73),
+            ..ViewportConfig::default()
+        };
+        let (gpu, adapter) = common::gpu_with_info();
+        let renderer = Renderer::new(gpu, None, &viewport);
+        let out = target(&renderer, OUTPUT);
+        let mut res = Resources::new();
+        res.insert(viewport);
+        res.insert(assets);
+        Self {
+            adapter,
+            renderer,
+            world: World::new(),
+            res,
+            extracted: Resources::new(),
+            out,
+        }
+    }
+
+    // Full RGBA readbacks include the asymmetrical bars and off-centre edges.
+    // Keep the per-pixel checks active on all devices, even outside the Mesa pin.
+    fn golden(&self, label: &str, pixels: &[u8], expected: &str) {
+        let actual = common::sha256_hex(pixels);
+        let backend = self.adapter.backend;
+        if common::resolve_pinned_sha256_policy_from_env(&self.adapter) {
+            assert_eq!(actual, expected, "M7 {label} {backend:?}");
+            eprintln!("[gpu_3d_m7] STRICT {label} {backend:?} sha256={actual}");
+        } else {
+            eprintln!(
+                "{}",
+                common::unpinned_m7_banner(&self.adapter, label, &actual, expected)
+            );
+        }
+    }
+
+    fn draw(&mut self) -> RenderFrameStats {
+        extract_look(&self.world, &self.res, &mut self.extracted);
+        extract_lighting(&self.world, &self.res, &mut self.extracted);
+        extract_sprites(&self.world, &self.res, &mut self.extracted);
+        extract_view_zoom(&self.world, &self.res, &mut self.extracted);
+        extract_mesh3d(&self.world, &self.res, &mut self.extracted);
+        self.renderer.render_to_external(
+            &self.extracted,
+            &self.res,
+            &ExternalTarget {
+                view: self
+                    .out
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+                size: UVec2::new(self.out.width(), self.out.height()),
+                format: self.out.format(),
+            },
+        )
+    }
+
+    fn read(&self, texture: &wgpu::Texture) -> Vec<u8> {
+        read_texture_rgba8(self.renderer.gpu(), texture).unwrap()
+    }
+
+    fn frame(&mut self) -> Vec<u8> {
+        let stats = self.draw();
+        assert!(
+            stats.rendered && stats.native_target_error.is_none(),
+            "{stats:?}"
+        );
+        assert_eq!(stats.output_size, OUTPUT);
+        let image = self.read(&self.out);
+        for y in 0..OUTPUT.y {
+            for x in 0..OUTPUT.x {
+                if !(8..136).contains(&x) || !(17..89).contains(&y) {
+                    assert_eq!(pixel(&image, x, y), BAR, "bar at ({x},{y})");
+                }
+            }
+        }
+        image
+    }
+}
+
+fn pixel(image: &[u8], x: u32, y: u32) -> [u8; 4] {
+    assert!(x < OUTPUT.x && y < OUTPUT.y);
+    let pos = usize::try_from((y * OUTPUT.x + x) * 4).unwrap();
+    image[pos..pos + 4].try_into().unwrap()
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_camera_switch_resolves_mesh_and_sky_inside_the_aperture() {
+    let mut assets = AssetServer::new("");
+    let mesh = assets.insert(box_mesh(Vec3::new(2.0, 2.0, 0.5)));
+    let mat = assets.insert(StandardMaterial3d {
+        base_color: Color::BLACK,
+        unlit: true,
+        ..StandardMaterial3d::default()
+    });
+    let mut f = Fixture::new(assets);
+    f.world.spawn((
+        Mesh3d::single(mesh, mat),
+        Transform::from_xyz(0.0, 0.0, -4.0).with_rotation_2d(std::f32::consts::FRAC_PI_4),
+    ));
+    f.world.spawn((
+        Camera3d {
+            sky_mode: SkyMode3d::SolidColor(Color::rgb(1.0, 0.0, 0.0)),
+            ..camera(RenderResolution3d::PixelArtSceneTarget)
+        },
+        Transform::IDENTITY,
+    ));
+    let priority = f.world.spawn((
+        Camera3d {
+            active: false,
+            order: -1,
+            ..camera(native(1.0, 1))
+        },
+        Transform::IDENTITY,
+    ));
+
+    let before = f.frame();
+    assert_eq!(pixel(&before, 72, 53), BLACK);
+    assert_eq!(pixel(&before, 8, 17), [255, 0, 0, 255]);
+    assert_eq!(f.renderer.mesh3d_stats().native_size, UVec2::ZERO);
+    let before_scene = f.read(f.renderer.scene_target().color_texture());
+
+    let support = f.renderer.msaa4_support();
+    f.world.get::<&mut Camera3d>(priority).unwrap().active = true;
+    for (label, scale, samples, size, expected) in [
+        (
+            "native",
+            1.0,
+            1,
+            OUTPUT,
+            "3b73f7d0551f8dbbd07f7df39ee29d42ed76bc45c47c3cb2ffb01b5e42d4e9c0",
+        ),
+        (
+            "msaa4",
+            1.0,
+            4,
+            OUTPUT,
+            "d463a4e351c5f0079b34853d7e433347c8d994268567ea9f7ae870920e2f3562",
+        ),
+        (
+            "half",
+            0.5,
+            4,
+            UVec2::new(73, 54),
+            "30f210fc528af1bb9c3c0d5514f648efd1dd18eb19bb8b4dc1cb8550b2449b45",
+        ),
+        (
+            "double",
+            2.0,
+            1,
+            UVec2::new(290, 214),
+            "2ec3674a2596f5936e592447165857cb4bbe85a69c3e102c1a35e8ea9a667117",
+        ),
+    ] {
+        f.world.get::<&mut Camera3d>(priority).unwrap().resolution = native(scale, samples);
+        let image = f.frame();
+        f.golden(label, &image, expected);
+        let s = f.renderer.mesh3d_stats();
+        assert!(s.active && f.renderer.look_stats().post_target_used);
+        assert_eq!(s.drawn_submeshes, 1);
+        assert_eq!(s.native_size, size);
+        assert_eq!(s.native_resampled, size != OUTPUT);
+        assert_eq!(s.requested_samples, samples);
+        assert_eq!(s.msaa4_support, support);
+        let fallback = if samples == 4 {
+            support.fallback_reason()
+        } else {
+            None
+        };
+        assert_eq!(s.msaa_fallback, fallback);
+        assert_eq!(s.msaa_samples, if fallback.is_some() { 1 } else { samples });
+        let post = f.renderer.post_target().unwrap();
+        assert_eq!(post.size(), OUTPUT);
+        assert_eq!(post.texture().sample_count(), 1);
+        assert_eq!(pixel(&image, 8, 17), BLUE);
+        assert_eq!(pixel(&image, 135, 88), BLUE);
+        // The rotated square has a projected half diagonal of 12√2 pixels
+        // in BOTH axes. Using the whole output aspect stretches it horizontally.
+        for (x, y) in [(60, 53), (84, 53), (72, 41), (72, 65)] {
+            assert_eq!(pixel(&image, x, y), BLACK, "interior ({x},{y}) at {scale}");
+        }
+        for (x, y) in [(52, 53), (92, 53), (72, 33), (72, 73)] {
+            assert_eq!(pixel(&image, x, y), BLUE, "exterior ({x},{y}) at {scale}");
+        }
+        if size == OUTPUT {
+            let partial = (17..89)
+                .flat_map(|y| (8..136).map(move |x| (x, y)))
+                .filter(|&(x, y)| (1..255).contains(&pixel(&image, x, y)[2]))
+                .count();
+            if s.msaa_samples == 4 {
+                assert!(
+                    partial >= 32,
+                    "only {partial} partially covered edge pixels"
+                );
+            } else {
+                assert_eq!(partial, 0);
+                // A 2× nearest-upscaled pixel camera cannot split a horizontal pair.
+                assert!(
+                    (8..136)
+                        .step_by(2)
+                        .any(|x| { pixel(&image, x, 54) != pixel(&image, x + 1, 54) }),
+                    "native edge still on a 2× grid"
+                );
+            }
+        }
+        assert!(
+            f.frame() == image,
+            "unstable image at {scale}×, {samples} samples"
+        );
+        assert!(!f.renderer.mesh3d_stats().native_targets_rebuilt);
+    }
+
+    f.res.insert(SkyLight {
+        sky: Vec3::new(0.10, 0.42, 0.98),
+        ground_bounce: Vec3::new(0.08, 0.30, 0.72),
+        intensity: 0.95,
+    });
+    f.res
+        .insert(SkyDomeSettings3d::default().with_star_intensity(0.0));
+    for samples in [1, 4] {
+        *f.world.get::<&mut Camera3d>(priority).unwrap() = Camera3d {
+            order: -1,
+            resolution: native(1.0, samples),
+            sky_mode: SkyMode3d::SolidColor(Color::BLACK),
+            ..Camera3d::default()
+        };
+        let sky = f.frame();
+        assert!(f.renderer.mesh3d_stats().sky_drawn);
+        assert_eq!(pixel(&sky, 72, 53), BLACK, "sky overwrote the foreground");
+        let horizon = pixel(&sky, 24, 53);
+        assert!(horizon[2] >= 175 && horizon[0] <= 120, "{horizon:?}");
+    }
+    f.res.remove::<SkyDomeSettings3d>();
+    f.res.remove::<SkyLight>();
+    f.world.get::<&mut Camera3d>(priority).unwrap().active = false;
+    assert!(f.frame() == before, "pixel camera did not recover");
+    assert!(f.read(f.renderer.scene_target().color_texture()) == before_scene);
+    let s = f.renderer.mesh3d_stats();
+    assert!(s.active && !s.sky_drawn && !f.renderer.look_stats().post_target_used);
+    assert_eq!((s.native_size, s.msaa_samples), (UVec2::ZERO, 1));
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_overlay_then_grade_then_bloom_then_one_pixel_ui() {
+    let mut assets = AssetServer::new("");
+    let sprite = assets.insert(ImageAsset::solid(8, 8, [255, 0, 0, 128]));
+    let ui_color = [109, 19, 221, 255];
+    let ui = assets.insert(ImageAsset::solid(1, 1, ui_color));
+    // On a two-node cube, min(r,b) at the corners interpolates to r*b.
+    // Grading pure red and blue separately would give zero red in the overlap.
+    let lut = assets.insert(grade_lut_from_fn(2, |[r, _, b]| [r.min(b), 191, 255 - b]));
+    let mut f = Fixture::new(assets);
+    f.world.spawn((camera(native(1.5, 4)), Transform::IDENTITY));
+    let overlay = f.world.spawn((
+        Sprite::new(sprite).with_pivot(Vec2::ZERO),
+        Transform::from_xy(-4.0, -4.0),
+        RenderLayer::ACTORS,
+    ));
+    let raw = f.frame();
+    assert_eq!(pixel(&raw, 72, 53), [128, 0, 127, 255]);
+    assert_eq!(pixel(&raw, 63, 53), BLUE);
+    assert_eq!(f.renderer.mesh3d_stats().native_size, UVec2::new(218, 161));
+
+    f.res.insert(LookSettings {
+        grade: GradeSettings {
+            enabled: true,
+            lut: Some(lut),
+            ..GradeSettings::default()
+        },
+        ..LookSettings::default()
+    });
+    let graded = f.frame();
+    assert!(f.renderer.look_stats().graded);
+    assert_eq!(pixel(&graded, 72, 53), [64, 191, 128, 255]);
+    assert_eq!(pixel(&graded, 63, 53), [0, 191, 0, 255]);
+
+    // Both ungraded colours and the graded backdrop fall below the threshold.
+    // The graded overlay and the bright bars exceed it. Only the overlay is eligible.
+    f.res.get_mut::<LookSettings>().unwrap().bloom = BloomSettings {
+        enabled: true,
+        threshold: 0.5,
+        intensity: 0.25,
+        levels: 1,
+        ..BloomSettings::default()
+    };
+    f.extracted.insert(ExtractedUi {
+        quads: vec![UiQuad::new(
+            ui,
+            SpriteRect::new(0, 0, 1, 1),
+            IVec2::new(66, 47),
+        )],
+        scale: Some(1),
+    });
+    let lit = f.frame();
+    f.golden(
+        "overlay_grade_bloom_ui",
+        &lit,
+        "6726e4d142c561ccfd644decaf2bedc3983556be8ac6daca0d8ddb57ef40a38a",
+    );
+    assert_eq!(f.renderer.look_stats().bloom_levels, 1);
+    let level = f.renderer.bloom_level0().unwrap();
+    assert_eq!((level.width(), level.height()), (OUTPUT.x, OUTPUT.y));
+    let bright = f.read(level);
+    for y in 0..OUTPUT.y {
+        for x in 0..OUTPUT.x {
+            let expected = if (64..80).contains(&x) && (45..61).contains(&y) {
+                [64, 191, 128, 255]
+            } else {
+                BLACK
+            };
+            assert_eq!(pixel(&bright, x, y), expected, "bright pass at ({x},{y})");
+        }
+    }
+    assert_eq!(pixel(&lit, 66, 47), ui_color);
+    for (x, y) in [(65, 47), (67, 47), (66, 46), (66, 48), (72, 53)] {
+        assert_eq!(pixel(&lit, x, y), [80, 239, 160, 255], "glow at ({x},{y})");
+    }
+    assert_eq!(pixel(&lit, 63, 53), [0, 191, 0, 255]);
+
+    // With only the bars above threshold, even the blurred chain must stay dark.
+    f.extracted.remove::<ExtractedUi>();
+    let bloom = &mut f.res.get_mut::<LookSettings>().unwrap().bloom;
+    bloom.threshold = 0.7;
+    bloom.levels = 3;
+    assert!(f.frame() == graded, "bright bars leaked into the aperture");
+    assert_eq!(f.renderer.look_stats().bloom_levels, 3);
+    f.res.remove::<LookSettings>();
+    assert!(f.frame() == raw, "stale post effect or UI");
+    assert_eq!(f.renderer.look_stats().bloom_levels, 0);
+    f.world.despawn(overlay).unwrap();
+    assert_eq!(pixel(&f.frame(), 72, 53), BLUE, "stale sprite overlay");
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_only_explicit_halos_reach_the_native_sprite_overlay() {
+    use engine_render::{LightGlow, LookQuality, PointLight2d};
+
+    let mut assets = AssetServer::new("");
+    let sprite = assets.insert(ImageAsset::solid(8, 8, [255, 255, 255, 128]));
+    let mut f = Fixture::new(assets);
+    let mut settings = LookSettings {
+        quality: LookQuality::High,
+        ..Default::default()
+    };
+    settings.lighting.enabled = true;
+    settings.lights.enabled = true;
+    f.res.insert(settings);
+    f.world.spawn((camera(native(0.5, 4)), Transform::IDENTITY));
+    let lamp = f.world.spawn((
+        PointLight2d::new(Color::rgb(1.0, 0.0, 0.0), 12.0),
+        Transform::IDENTITY,
+        LightGlow::new(1.0, 6.0),
+    ));
+    let pure = f.frame();
+    assert_eq!(f.renderer.look_stats().lights_drawn, 0);
+    assert_eq!(pixel(&pure, 72, 53), BLUE);
+
+    let overlay = f.world.spawn((
+        Sprite::new(sprite).with_pivot(Vec2::ZERO),
+        Transform::from_xy(12.0, -4.0),
+        RenderLayer::ACTORS,
+    ));
+    let with_glow = f.frame();
+    assert_eq!(f.renderer.look_stats().lights_drawn, 1);
+    assert_eq!(pixel(&with_glow, 72, 53), [255, 0, 255, 255]);
+    assert_eq!(pixel(&with_glow, 87, 53), BLUE);
+    assert_eq!(pixel(&with_glow, 7, 53), BAR);
+
+    f.world.remove_one::<LightGlow>(lamp).unwrap();
+    let ordinary = f.frame();
+    assert_eq!(f.renderer.look_stats().lights_drawn, 0);
+    assert_eq!(pixel(&ordinary, 72, 53), BLUE);
+    assert_eq!(pixel(&ordinary, 100, 53), [128, 128, 255, 255]);
+    f.world.despawn(overlay).unwrap();
+    assert_eq!(f.frame(), pure);
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_oversized_scale_preserves_output_and_recovers_on_resize_or_deactivation() {
+    let mut f = Fixture::new(AssetServer::new(""));
+    let cam = f.world.spawn((camera(native(1.0, 1)), Transform::IDENTITY));
+    // A real, legal, narrow attachment. Only the proposed 2× intermediate is too large.
+    let limit = f.renderer.gpu().max_texture_dimension();
+    let wide = UVec2::new(limit / 2 + 1, 36);
+    f.out = target(&f.renderer, wide);
+    assert!(f.draw().rendered);
+    assert_eq!(f.renderer.mesh3d_stats().native_size, wide);
+    assert!(f.renderer.look_stats().post_target_used);
+    let before = f.read(&f.out);
+    assert!(before.as_chunks::<4>().0.contains(&BLUE));
+    let request = native(2.0, 4);
+    {
+        let mut c = f.world.get::<&mut Camera3d>(cam).unwrap();
+        c.resolution = request;
+        c.sky_mode = SkyMode3d::SolidColor(Color::BLACK);
+    }
+    let refused = f.draw();
+    assert!(!refused.rendered);
+    assert_eq!(refused.draw_calls, 0);
+    let err = refused.native_target_error.unwrap();
+    assert_eq!(err.code, "native_target_too_large");
+    assert_eq!(
+        (err.output, err.max_edge, err.resolution),
+        (wide, limit, request)
+    );
+    assert!(!err.hint.is_empty());
+    assert_eq!(f.renderer.mesh3d_stats(), Mesh3dFrameStats::default());
+    assert!(!f.renderer.look_stats().post_target_used);
+    assert!(
+        f.read(&f.out) == before,
+        "refusal changed the external target"
+    );
+
+    f.out = target(&f.renderer, OUTPUT);
+    let recovered = f.frame();
+    assert_eq!(pixel(&recovered, 72, 53), BLACK);
+    assert_eq!(f.renderer.mesh3d_stats().native_size, OUTPUT * 2);
+    assert!(f.renderer.mesh3d_stats().native_targets_rebuilt);
+
+    f.world.get::<&mut Camera3d>(cam).unwrap().active = false;
+    let inactive = f.frame();
+    assert_eq!(f.renderer.mesh3d_stats(), Mesh3dFrameStats::default());
+    assert!(!f.renderer.look_stats().post_target_used);
+    assert_eq!(pixel(&inactive, 72, 53), BAR);
+    f.world.get::<&mut Camera3d>(cam).unwrap().active = true;
+    assert!(f.frame() == recovered);
+}
