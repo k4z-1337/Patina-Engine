@@ -150,6 +150,104 @@ fn write_checker(path: PathBuf) {
     writer.finish().unwrap();
 }
 
+fn painted_checker(root: &Path, projection: GridProjection) -> StudioState {
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Layer visibility", 32);
+    if projection == ISO {
+        studio
+            .set_scene_property("game_projection", Some(json!("isometric_2_to_1")))
+            .unwrap();
+    }
+    studio.files.project_root = Some(root.into());
+    studio.scene_path = root.join("map.scene.json");
+    studio.active_layer = "Ground".into();
+    studio.set_layer_tileset("checker.png").unwrap();
+    studio
+        .paint_specific_tile_at("Ground", IVec2::new(2, 0), 1, None)
+        .unwrap();
+    studio.set_camera_center(Vec2::new(80., 16.)).unwrap();
+    *studio.camera_zoom_index_mut() = 1;
+    *studio.camera_show_frame_mut() = false;
+    *studio.camera_show_grid_mut() = false;
+    studio
+}
+
+#[test]
+fn layer_eyes_change_edit_but_not_clean_game_or_play() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let dir = tempfile::tempdir().unwrap();
+    write_checker(dir.path().join("checker.png"));
+    let has_red = |frame: &[u8]| frame.as_chunks::<4>().0.contains(&quadrant(0, 0));
+    for projection in [GridProjection::Orthogonal, ISO] {
+        let mut studio = painted_checker(dir.path(), projection);
+        let game = shot(&gpu, &mut renderer, &studio);
+        assert!(has_red(&game));
+        assert!(has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));
+        studio.layer_visibility.insert("Ground".into(), false);
+        assert!(!has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));
+        assert!(
+            game == shot(&gpu, &mut renderer, &studio),
+            "{projection:?} clean Game"
+        );
+        studio.start_play().unwrap();
+        assert_eq!(studio.layer_visibility.get("Ground"), Some(&false));
+        assert!(
+            has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)),
+            "{projection:?} Play"
+        );
+        assert!(has_red(&shot(&gpu, &mut renderer, &studio)));
+        studio.stop_play();
+
+        // An authored hidden layer stays out of the game even with the Edit eye on.
+        studio.doc.layer_mut("Ground").unwrap().visible = false;
+        studio.layer_visibility.insert("Ground".into(), true);
+        assert!(!has_red(&shot(&gpu, &mut renderer, &studio)));
+        studio.start_play().unwrap();
+        assert!(!has_red(&grid_tests::shot(&gpu, &mut renderer, &studio)));
+    }
+}
+
+#[test]
+fn collision_feedback_survives_an_opaque_imported_layer() {
+    let Some((_guard, gpu)) = test_gpu() else {
+        return;
+    };
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let dir = tempfile::tempdir().unwrap();
+    write_checker(dir.path().join("checker.png"));
+    for projection in [GridProjection::Orthogonal, ISO] {
+        let mut studio = painted_checker(dir.path(), projection);
+        studio.delete_selected_entity().unwrap();
+        studio.doc.layer_mut("Ground").unwrap().name = "Canopy".into();
+        studio.execute_command_action(crate::CommandAction::SelectLayerCollision);
+        let game = shot(&gpu, &mut renderer, &studio);
+        let before = grid_tests::shot(&gpu, &mut renderer, &studio);
+        assert!(before.as_chunks::<4>().0.contains(&quadrant(0, 0)));
+        studio
+            .paint_specific_tile_at("Collision", IVec2::new(2, 0), 1, None)
+            .unwrap();
+        let after = grid_tests::shot(&gpu, &mut renderer, &studio);
+        let changed = before
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            changed,
+            if projection == ISO { 256 } else { 1024 },
+            "{projection:?}"
+        );
+        assert!(game == shot(&gpu, &mut renderer, &studio));
+    }
+}
+
 #[test]
 fn every_projected_texel_matches_the_inverse_grid_in_edit_and_play() {
     let Some((_guard, gpu)) = test_gpu() else {

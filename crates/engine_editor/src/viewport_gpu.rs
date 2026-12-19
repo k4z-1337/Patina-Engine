@@ -2381,18 +2381,19 @@ impl WgpuViewportRenderer {
             )
         };
         let visible = |layer: &engine_scene::TileLayerDoc| {
+            // Match the game's starter and own-tileset passes. Collision is
+            // drawn separately below. Layer eyes belong to the Edit viewport.
+            let art = layer.visible && layer.kind != engine_scene::SceneLayerKind::IntGrid;
+            if hide_editor_chrome || studio.pie.is_some() {
+                return art;
+            }
             let eye = studio
                 .layer_visibility
                 .get(&layer.name)
                 .copied()
                 .unwrap_or(layer.visible);
-            if diamond_map {
-                layer.visible
-                    && layer.kind != engine_scene::SceneLayerKind::IntGrid
-                    && (hide_editor_chrome || studio.pie.is_some() || eye)
-            } else {
-                eye
-            }
+            // Orthogonal editing can show imported logic as schematic tiles.
+            eye && (!diamond_map || art)
         };
         if let Some(ground) = studio.doc.layer("Ground")
             && visible(ground)
@@ -2497,7 +2498,36 @@ impl WgpuViewportRenderer {
             }
         }
 
-        // 3. Optional Collision overlay (Edit mode only).
+        // Render any additional imported tile layers (`Terrain`, `Tufts`, `Flowers`, etc.) when visible.
+        for extra_layer in &studio.doc.tile_layers {
+            if matches!(extra_layer.name.as_str(), "Ground" | "Decor" | "Collision") {
+                continue;
+            }
+            if !visible(extra_layer) || draw_own_tileset(self, extra_layer) {
+                continue;
+            }
+            let layout = studio.grid_for(&extra_layer.name);
+            let (first, last) = local_cells(layout);
+            for ty in first.y..=last.y {
+                for tx in first.x..=last.x {
+                    let tid = extra_layer.get_tile(IVec2::new(tx, ty));
+                    if tid <= 0 {
+                        continue;
+                    }
+                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
+                    let mapped_palette = ((tid - 1).rem_euclid(7)) + 1;
+                    self.push_uv_shaped(
+                        bmin,
+                        bsize,
+                        atlas_uvs::palette_tile(mapped_palette),
+                        [1.0; 4],
+                        mode,
+                    );
+                }
+            }
+        }
+
+        // 3. Keep Edit collision feedback above every painted layer, including opaque imports.
         for col_layer in studio.doc.tile_layers.iter().filter(|layer| {
             if hide_editor_chrome || studio.pie.is_some() {
                 return false;
@@ -2528,35 +2558,6 @@ impl WgpuViewportRenderer {
                         };
                         self.push_uv_shaped(bmin, bsize, uv, [1.0, 1.0, 1.0, 0.85], mode);
                     }
-                }
-            }
-        }
-
-        // Render any additional imported tile layers (`Terrain`, `Tufts`, `Flowers`, etc.) when visible.
-        for extra_layer in &studio.doc.tile_layers {
-            if matches!(extra_layer.name.as_str(), "Ground" | "Decor" | "Collision") {
-                continue;
-            }
-            if !visible(extra_layer) || draw_own_tileset(self, extra_layer) {
-                continue;
-            }
-            let layout = studio.grid_for(&extra_layer.name);
-            let (first, last) = local_cells(layout);
-            for ty in first.y..=last.y {
-                for tx in first.x..=last.x {
-                    let tid = extra_layer.get_tile(IVec2::new(tx, ty));
-                    if tid <= 0 {
-                        continue;
-                    }
-                    let (bmin, bsize, mode) = layer_box(IVec2::new(tx, ty), layout);
-                    let mapped_palette = ((tid - 1).rem_euclid(7)) + 1;
-                    self.push_uv_shaped(
-                        bmin,
-                        bsize,
-                        atlas_uvs::palette_tile(mapped_palette),
-                        [1.0; 4],
-                        mode,
-                    );
                 }
             }
         }
