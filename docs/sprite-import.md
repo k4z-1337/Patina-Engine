@@ -169,6 +169,8 @@ In Studio, choose **File → New project**, enter a name and tile size, and choo
 
 For a first game, keep **Playable map** instead. The map then starts with the starter player spawn, and Place and Tiles offer the built-in starter characters and tiles. Press **Play** at once, then paint Ground as Problems suggests. An agent creates the same project with MCP `project_create` and `"start": "playable"` (the default is `"empty"`), then `project_history` with `persist`. Both write identical files and support dry run, undo and redo before saving.
 
+**Start with** also offers **Meadowbrook** and **Firefly Crossing**, which Welcome's template rows choose for you. Saving copies the template's files, unchanged, into the folder you chose and opens your copy. The bundled template is never opened or written. An agent stages the same copy with `project_create` and `"template": "meadowbrook"` or `"firefly_crossing"` in place of `project`.
+
 For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or select `--batch` for a JSON command array. The parent directory must exist. Before a scene exists, `tools/list` exposes `project_info`, `project_create` and `project_history`. A read-only session can preview creation. A writable client can send this batch to create the project and continue editing in the same session.
 
 ```json

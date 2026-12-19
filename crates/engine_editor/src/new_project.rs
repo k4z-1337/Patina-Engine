@@ -10,7 +10,7 @@ use egui::{
 use engine_scene::{
     actor::STUDIO,
     project::{
-        EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, ProjectStart,
+        EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, ProjectStart, Template,
         check_destination,
     },
 };
@@ -29,6 +29,8 @@ pub(super) struct Panel {
     name: String,
     tile_size: u32,
     start: ProjectStart,
+    /// A bundled template to copy instead of a new map: Welcome's template rows choose one.
+    template: Option<Template>,
     draft: ProjectDraft,
     error: Option<String>,
     // A manual edit made while the native chooser is open takes precedence.
@@ -94,6 +96,12 @@ impl Panel {
             start: ProjectStart::Playable,
             ..Self::default()
         };
+    }
+
+    /// New project with `template` chosen: the person picks a folder for their own copy.
+    pub(super) fn begin_template(&mut self, template: Template) {
+        self.begin(true);
+        self.template = Some(template);
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -167,7 +175,7 @@ impl Panel {
         let theme = studio.theme;
         let p = palette_for(theme);
         let info = self.draft.inspect();
-        let staged = !info["project"].is_null();
+        let staged = !info["project"].is_null() || !info["template"].is_null();
         let (title, guidance, primary) = if !self.create {
             (
                 "Open project",
@@ -179,6 +187,19 @@ impl Panel {
                 "New project",
                 "Review the staged project. Undo creation to change its name, tile size or start.",
                 "Save and open project",
+            )
+        } else if let Some(template) = self.template {
+            (
+                "New project",
+                match template {
+                    Template::Meadowbrook => {
+                        "Choose an empty folder for your own copy of Meadowbrook."
+                    }
+                    Template::FireflyCrossing => {
+                        "Choose an empty folder for your own copy of Firefly Crossing."
+                    }
+                },
+                "Stage project",
             )
         } else {
             (
@@ -309,42 +330,65 @@ impl Panel {
         let mut submit = false;
         let tile_width = 170.0;
         let wide = ui.available_width() >= 480.0;
+        let template = self.template;
+        // A template's copy keeps its own name and tile size: shown, read-only, without
+        // replacing what the person typed for a new map.
+        let (mut template_name, mut template_tile) = template
+            .map(|t| (t.title().to_owned(), t.tile_size()))
+            .unwrap_or_default();
         ui.add_enabled_ui(!staged, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let width = if wide {
-                    ui.available_width() - tile_width - ui.spacing().item_spacing.x
-                } else {
-                    ui.available_width()
-                };
-                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-                    let label = ui.label(semibold("Project name", 15.0).color(p.text_primary));
-                    let name = ui
-                        .add_sized(
-                            [width, 40.0],
-                            egui::TextEdit::singleline(&mut self.name)
-                                .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(10, 9)),
-                        )
-                        .labelled_by(label.id);
-                    paint_focus_ring(ui, &name, theme);
-                    if name.changed() {
-                        self.error = None;
-                    }
-                    submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                });
-                ui.vertical(|ui| {
-                    let label =
-                        ui.label(semibold("Tile size (pixels)", 15.0).color(p.text_primary));
-                    let size = ui
-                        .add_sized(
-                            [tile_width, 40.0],
-                            egui::DragValue::new(&mut self.tile_size).range(1..=256),
-                        )
-                        .labelled_by(label.id);
-                    paint_focus_ring(ui, &size, theme);
-                    if size.changed() {
-                        self.error = None;
-                    }
+            ui.add_enabled_ui(template.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let width = if wide {
+                        ui.available_width() - tile_width - ui.spacing().item_spacing.x
+                    } else {
+                        ui.available_width()
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            let label =
+                                ui.label(semibold("Project name", 15.0).color(p.text_primary));
+                            let shown = if template.is_some() {
+                                &mut template_name
+                            } else {
+                                &mut self.name
+                            };
+                            let name = ui
+                                .add_sized(
+                                    [width, 40.0],
+                                    egui::TextEdit::singleline(shown)
+                                        .desired_width(f32::INFINITY)
+                                        .margin(Margin::symmetric(10, 9)),
+                                )
+                                .labelled_by(label.id);
+                            paint_focus_ring(ui, &name, theme);
+                            if name.changed() {
+                                self.error = None;
+                            }
+                            submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        },
+                    );
+                    ui.vertical(|ui| {
+                        let label =
+                            ui.label(semibold("Tile size (pixels)", 15.0).color(p.text_primary));
+                        let shown = if template.is_some() {
+                            &mut template_tile
+                        } else {
+                            &mut self.tile_size
+                        };
+                        let size = ui
+                            .add_sized(
+                                [tile_width, 40.0],
+                                egui::DragValue::new(shown).range(1..=256),
+                            )
+                            .labelled_by(label.id);
+                        paint_focus_ring(ui, &size, theme);
+                        if size.changed() {
+                            self.error = None;
+                        }
+                    });
                 });
             });
             ui.add_space(7.0);
@@ -362,15 +406,29 @@ impl Panel {
                         "No player and no starter art. Import your own sprites and tiles.",
                     ),
                 ] {
+                    let chosen = self.template.is_none() && self.start == start;
                     let choice = ui
-                        .add(
-                            Button::selectable(self.start == start, text)
-                                .min_size(vec2(150.0, 36.0)),
-                        )
+                        .add(Button::selectable(chosen, text).min_size(vec2(150.0, 36.0)))
                         .on_hover_text(hint);
                     paint_focus_ring(ui, &choice, theme);
                     if choice.clicked() {
                         self.start = start;
+                        self.template = None;
+                        self.error = None;
+                    }
+                }
+                for choice in Template::ALL {
+                    let button = ui
+                        .add(
+                            Button::selectable(self.template == Some(choice), choice.title())
+                                .min_size(vec2(150.0, 36.0)),
+                        )
+                        .on_hover_text(
+                            "Your own copy of this example. The bundled template is never changed.",
+                        );
+                    paint_focus_ring(ui, &button, theme);
+                    if button.clicked() {
+                        self.template = Some(choice);
                         self.error = None;
                     }
                 }
@@ -384,6 +442,35 @@ impl Panel {
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if let Some(template) = self.template {
+                    ui.label(
+                        semibold(
+                            format!(
+                                "{} · {} px tiles · your own copy of the template",
+                                template.title(),
+                                template.tile_size()
+                            ),
+                            16.0,
+                        )
+                        .color(p.accent_text),
+                    );
+                    let mut files: Vec<_> = template.files().iter().map(|(f, _)| *f).collect();
+                    files.push(MANIFEST);
+                    ui.label(
+                        RichText::new(files.join("   ·   "))
+                            .monospace()
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(if staged {
+                            "Ready to save. The template's files will be copied into the folder above. The bundled template is never changed."
+                        } else {
+                            "Staging is reversible. Files are copied only when you save."
+                        })
+                        .color(p.text_secondary),
+                    );
+                    return;
+                }
                 let contents = match self.start {
                     ProjectStart::Playable => "player spawn and starter art",
                     ProjectStart::Empty => "0 entities",
@@ -473,6 +560,11 @@ impl Panel {
             studio.open_staged_project(root, &self.draft)?;
         } else {
             check_destination(root).map_err(|e| e.to_string())?;
+            if let Some(template) = self.template {
+                self.draft
+                    .copy_template(self.draft.revision(), template, false, STUDIO)?;
+                return Ok(());
+            }
             self.draft.create(
                 self.draft.revision(),
                 EmptyProject {
@@ -490,13 +582,14 @@ impl Panel {
     }
 
     fn change_draft(&mut self, op: ProjectHistory) -> Result<(), String> {
-        let receipt = self.draft.history(self.draft.revision(), op, STUDIO)?;
+        self.draft.history(self.draft.revision(), op, STUDIO)?;
         if matches!(op, ProjectHistory::Redo) {
-            let project: EmptyProject =
-                serde_json::from_value(receipt["project"].clone()).map_err(|e| e.to_string())?;
-            self.name = project.name;
-            self.tile_size = project.tile_size;
-            self.start = project.start;
+            self.template = self.draft.template();
+            if let Some(project) = self.draft.project(false) {
+                self.name = project.name.clone();
+                self.tile_size = project.tile_size;
+                self.start = project.start;
+            }
         }
         Ok(())
     }

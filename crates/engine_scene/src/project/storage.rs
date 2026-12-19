@@ -115,55 +115,111 @@ pub fn check_destination(root: &Path) -> io::Result<()> {
     }
 }
 
-fn write_new(path: &Path, data: &str, created: &mut bool) -> io::Result<()> {
+fn write_new(path: &Path, data: &[u8], created: &mut bool) -> io::Result<()> {
     let mut f = fs::File::create_new(path)?;
     *created = true;
-    f.write_all(data.as_bytes())?;
+    f.write_all(data)?;
     f.sync_all()
 }
 
 pub(super) fn publish(root: &Path, manifest: &str, scene: &str) -> Result<(), CreateFailure> {
-    publish_with(root, scene, |path| {
+    publish_with(root, &[(FIRST_SCENE, scene.as_bytes())], |path| {
         engine_upgrade::fs::publish_new_file(path, manifest.as_bytes())
     })
 }
 
+/// Publishes `files` (`/`-separated paths inside the project) and then `manifest`, in a new or
+/// empty `root`, never over an existing file: a template's copy.
+pub(super) fn publish_files(
+    root: &Path,
+    files: &[(&str, &[u8])],
+    manifest: &[u8],
+) -> Result<(), CreateFailure> {
+    publish_with(root, files, |path| {
+        engine_upgrade::fs::publish_new_file(path, manifest)
+    })
+}
+
+/// What a failed publication created, removed newest first.
+#[derive(Default)]
+struct Created {
+    root: bool,
+    dirs: Vec<std::path::PathBuf>,
+    files: Vec<std::path::PathBuf>,
+}
+
+impl Created {
+    /// Makes each missing folder on `rel`'s way inside `root`, one level at a time, so a folder
+    /// another creator made first is refused (exclusive ownership serializes two creators
+    /// racing for an empty root).
+    fn folders(&mut self, root: &Path, rel: &str) -> io::Result<()> {
+        let mut dir = root.to_path_buf();
+        let parts: Vec<_> = rel.split('/').collect();
+        for (n, part) in parts[..parts.len().saturating_sub(1)].iter().enumerate() {
+            dir.push(part);
+            if self.dirs.contains(&dir) {
+                continue;
+            }
+            fs::create_dir(&dir).map_err(|e| named(&parts[..=n].join("/"), e))?;
+            self.dirs.push(dir.clone());
+        }
+        Ok(())
+    }
+}
+
+/// `e`, naming the project path it happened at, so a failure says which file or folder.
+fn named(rel: &str, e: io::Error) -> io::Error {
+    let hint = if e.kind() == io::ErrorKind::AlreadyExists {
+        " Another program created it first; nothing of this project was kept. Retry in a new folder."
+    } else {
+        ""
+    };
+    io::Error::new(e.kind(), format!("Could not create {rel} ({e}).{hint}"))
+}
+
 fn publish_with(
     root: &Path,
-    scene: &str,
+    files: &[(&str, &[u8])],
     publish_manifest: impl FnOnce(&Path) -> Result<(), CreateFailure>,
 ) -> Result<(), CreateFailure> {
     check_destination(root)?;
-    let created_root = match fs::create_dir(root) {
-        Ok(()) => true,
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            check_destination(root)?;
-            false
-        }
-        Err(e) => return Err(e.into()),
+    let mut created = Created {
+        root: match fs::create_dir(root) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                check_destination(root)?;
+                false
+            }
+            Err(e) => return Err(e.into()),
+        },
+        ..Created::default()
     };
-    let scenes = root.join("scenes");
-    // Exclusive ownership of this directory serializes two creators racing for an empty root.
-    if let Err(e) = fs::create_dir(&scenes) {
-        if created_root {
-            let _ = fs::remove_dir(root);
+    let names = files.iter().map(|(p, _)| *p).collect::<Vec<_>>().join(", ");
+    let mut written = || -> io::Result<()> {
+        for (rel, data) in files {
+            created.folders(root, rel)?;
+            let path = root.join(rel);
+            let mut made = false;
+            let result = write_new(&path, data, &mut made);
+            if made {
+                created.files.push(path);
+            }
+            result.map_err(|e| named(rel, e))?;
         }
-        return Err(e.into());
-    }
-    let published_scene = root.join(FIRST_SCENE);
-    let mut created_scene = false;
-    let error = match write_new(&published_scene, scene, &mut created_scene) {
+        Ok(())
+    };
+    let error = match written() {
         Err(e) => e,
         Ok(()) => {
-            // Publish the manifest last. If it may already refer to our scene,
-            // keep both files for recovery even when publication reported an error.
+            // Publish the manifest last. If it may already refer to our files,
+            // keep them all for recovery even when publication reported an error.
             match publish_manifest(&root.join(MANIFEST)) {
                 Ok(()) => return Ok(()),
                 Err(mut e) if e.incomplete => {
                     e.error = io::Error::new(
                         e.error.kind(),
                         format!(
-                            "Could not finish saving {MANIFEST} ({}). Kept {FIRST_SCENE}. \
+                            "Could not finish saving {MANIFEST} ({}). Kept {names}. \
                              Back up this folder and check the manifest for incomplete or \
                              existing data. Retry in a new folder.",
                             e.error
@@ -175,23 +231,33 @@ fn publish_with(
             }
         }
     };
-    if created_scene
-        && let Err(cleanup) = fs::remove_file(&published_scene)
-        && cleanup.kind() != io::ErrorKind::NotFound
-    {
+    // Remove everything this publication made, newest first, and name whatever stays.
+    let mut kept = Vec::new();
+    for path in created.files.iter().rev() {
+        if let Err(cleanup) = fs::remove_file(path)
+            && cleanup.kind() != io::ErrorKind::NotFound
+        {
+            let rel = path.strip_prefix(root).unwrap_or(path).display();
+            kept.push(format!("{rel} ({cleanup})"));
+        }
+    }
+    if !kept.is_empty() {
         return Err(CreateFailure {
             error: io::Error::new(
                 error.kind(),
                 format!(
-                    "{error}. Could not remove {FIRST_SCENE} ({cleanup}). \
-                     Back up this folder and inspect the scene. Retry in a new folder."
+                    "{error}. Could not remove {}. \
+                     Back up this folder and inspect it. Retry in a new folder.",
+                    kept.join(", ")
                 ),
             ),
             incomplete: true,
         });
     }
-    let _ = fs::remove_dir(&scenes);
-    if created_root {
+    for dir in created.dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+    if created.root {
         let _ = fs::remove_dir(root);
     }
     Err(error.into())
@@ -212,7 +278,7 @@ fn failed_manifest_publication_distinguishes_rollback_from_retained_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("new");
         let scene = root.join(FIRST_SCENE);
-        let failure = publish_with(&root, "scene", |dest| {
+        let failure = publish_with(&root, &[(FIRST_SCENE, b"scene")], |dest| {
             assert_eq!(fs::read(&scene).unwrap(), b"scene");
             if incomplete {
                 fs::write(dest, b"partial")?;
@@ -241,7 +307,7 @@ fn failed_scene_cleanup_reports_incomplete_creation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let scene = root.join(FIRST_SCENE);
-    let failure = publish_with(root, "scene", |_| {
+    let failure = publish_with(root, &[(FIRST_SCENE, b"scene")], |_| {
         fs::rename(&scene, root.join("kept"))?;
         fs::create_dir(&scene)?;
         Err(io::Error::other("manifest failed").into())
@@ -252,4 +318,48 @@ fn failed_scene_cleanup_reports_incomplete_creation() {
     assert!(failure.error.to_string().contains(FIRST_SCENE));
     assert!(scene.is_dir());
     assert_eq!(fs::read(root.join("kept")).unwrap(), b"scene");
+}
+
+#[test]
+fn a_failed_template_copy_removes_every_file_and_folder_it_made() {
+    let dir = tempfile::tempdir().unwrap();
+    for existing in [false, true] {
+        let root = dir.path().join(format!("copy-{existing}"));
+        if existing {
+            fs::create_dir(&root).unwrap();
+        }
+        let files: &[(&str, &[u8])] = &[
+            ("behaviors/guide.pscript", b"guide"),
+            ("scenes/deep/a.scene.json", b"a"),
+            ("scenes/b.scene.json", b"b"),
+        ];
+        let failure = publish_with(&root, files, |_| {
+            for (rel, data) in files {
+                assert_eq!(fs::read(root.join(rel)).unwrap(), *data);
+            }
+            Err(io::Error::other("manifest failed").into())
+        })
+        .unwrap_err();
+        assert!(!failure.incomplete);
+        assert_eq!(root.exists(), existing, "a folder the person chose stays");
+        if existing {
+            assert!(fs::read_dir(&root).unwrap().next().is_none(), "left empty");
+        }
+    }
+}
+
+#[test]
+fn a_template_copy_never_writes_into_a_folder_that_holds_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("taken");
+    fs::create_dir_all(root.join("scenes")).unwrap();
+    fs::write(root.join("scenes/b.scene.json"), b"theirs").unwrap();
+    let files: &[(&str, &[u8])] = &[("scenes/a.scene.json", b"a"), ("scenes/b.scene.json", b"b")];
+    let failure = publish_with(&root, files, |_| unreachable!()).unwrap_err();
+    assert!(!failure.incomplete);
+    assert_eq!(
+        fs::read(root.join("scenes/b.scene.json")).unwrap(),
+        b"theirs"
+    );
+    assert!(!root.join("scenes/a.scene.json").exists());
 }

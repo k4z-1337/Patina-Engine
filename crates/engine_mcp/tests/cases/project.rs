@@ -292,6 +292,144 @@ fn a_playable_start_is_the_same_first_game_over_mcp_and_in_studio() {
     assert!(player(&studio).x > start.x);
 }
 
+/// Every file under `root`, by `/`-separated path, with its bytes; not a host's lock files
+/// (`.patina-mcp.lock`, `.patina-studio.lock`), which are no part of the project's content.
+fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+            if path.is_dir() {
+                stack.push(path);
+            } else if !rel.starts_with(".patina-") || !rel.ends_with(".lock") {
+                files.push((rel.replace('\\', "/"), std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// An agent copies a bundled template into its own folder, edits and saves the copy, and the
+/// bundled template stays byte for byte. Studio's Welcome copy is the same command and bytes.
+#[test]
+fn a_template_copy_over_mcp_is_the_persons_own_and_leaves_the_bundled_template_untouched() {
+    let bundled_root =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/distribution/templates");
+    let bundled = tree(&bundled_root);
+    for (template, folder, map) in [
+        (
+            "meadowbrook",
+            "Meadowbrook",
+            "scenes/meadowbrook.scene.json",
+        ),
+        (
+            "firefly_crossing",
+            "FireflyCrossing",
+            "scenes/main.scene.json",
+        ),
+    ] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join(format!("My {folder}"));
+        let args = |rev: &str, dry_run| json!({"expected_revision":rev,"template":template,"dry_run":dry_run});
+        let mut c = cold(&root, true);
+        let found = c.call("docs_search", json!({"query":"template"}), true);
+        assert!(found.to_string().contains("project_create"), "{found}");
+        // Exactly one of project or template; an unknown template changes nothing.
+        let mut both = args("0", false);
+        both["project"] = json!({"name":"x","tile_size":16});
+        let refused = c.call("project_create", both, false);
+        assert!(refused.to_string().contains("got both"), "{refused}");
+        let neither = json!({"expected_revision":"0","dry_run":false});
+        let refused = c.call("project_create", neither, false);
+        assert!(refused.to_string().contains("got neither"), "{refused}");
+        let mut unknown = args("0", false);
+        unknown["template"] = json!("castle");
+        c.call("project_create", unknown, false);
+        let preview = c.call("project_create", args("0", true), true);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["scene"], map);
+        assert_eq!(preview["template"]["tile_size"], 32);
+        assert_eq!(
+            c.call("project_info", json!({}), true)["template"],
+            Value::Null
+        );
+        c.call("project_create", args("0", false), true);
+        let undone = c.call(
+            "project_history",
+            json!({"expected_revision":"1","operation":"undo"}),
+            true,
+        );
+        assert_eq!(undone["template"], Value::Null);
+        let redone = c.call(
+            "project_history",
+            json!({"expected_revision":"2","operation":"redo"}),
+            true,
+        );
+        assert_eq!(redone["template"]["template"], template);
+        assert!(!root.exists(), "nothing is written before persist");
+        let opened = c.call(
+            "project_history",
+            json!({"expected_revision":"3","operation":"persist"}),
+            true,
+        );
+        assert_eq!(opened["scene"], map);
+        let mut change = String::new();
+        c.output.read_line(&mut change).unwrap();
+        let prefix = format!("{folder}/");
+        let template_files: Vec<_> = bundled
+            .iter()
+            .filter_map(|(p, b)| p.strip_prefix(&prefix).map(|p| (p.to_owned(), b.clone())))
+            .collect();
+        assert_eq!(
+            tree(&root),
+            template_files,
+            "the copy is the template, byte for byte"
+        );
+
+        // The agent edits and saves its copy: the copy changes, the bundled template does not.
+        let cell = json!({"layer":"Ground","cell":[0,0]});
+        let old = c.call("tile_get", cell.clone(), true)["tile"]
+            .as_u64()
+            .unwrap();
+        let tile = if old == 1 { 2 } else { 1 };
+        c.call(
+            "transaction_apply",
+            json!({"expected_revision":"0","dry_run":false,"label":"Paint my copy",
+                "edits":[{"op":"tile.paint","layer":"Ground","cell":[0,0],"tile":tile}]}),
+            true,
+        );
+        c.call("scene_save", json!({"expected_revision":"1"}), true);
+        drop(c);
+        let saved = std::fs::read(root.join(map)).unwrap();
+        let original = &template_files.iter().find(|(p, _)| p == map).unwrap().1;
+        assert_ne!(&saved, original, "the copy took the edit");
+        assert_eq!(
+            tree(&bundled_root),
+            bundled,
+            "the bundled templates are untouched"
+        );
+
+        // Studio's Save and open of the same staged copy writes the same bytes.
+        let studio_root = parent.path().join("Studio copy");
+        let mut draft = ProjectDraft::default();
+        draft
+            .copy_template(
+                0,
+                serde_json::from_value(json!(template)).unwrap(),
+                false,
+                "rust",
+            )
+            .unwrap();
+        let mut studio = engine_editor::StudioState::new_with_sample();
+        studio.open_staged_project(&studio_root, &draft).unwrap();
+        assert_eq!(tree(&studio_root), template_files);
+        assert_eq!(studio.scene_path, studio_root.join(map));
+    }
+}
+
 #[test]
 fn competing_creators_never_mix_project_documents_or_overwrite_originals() {
     let parent = tempfile::tempdir().unwrap();
@@ -303,18 +441,25 @@ fn competing_creators_never_mix_project_documents_or_overwrite_originals() {
                 let (root, gate) = (&root, &gate);
                 scope.spawn(move || {
                     let mut draft = ProjectDraft::default();
-                    draft
-                        .create(
-                            0,
-                            EmptyProject {
-                                name: n.to_string(),
-                                tile_size: n,
-                                start: Default::default(),
-                            },
-                            false,
-                            "test",
-                        )
-                        .unwrap();
+                    // Odd creators copy Meadowbrook, whose several files and folders race the
+                    // blank creators' scene folder.
+                    if n % 2 == 1 {
+                        let meadowbrook = engine_scene::project::Template::Meadowbrook;
+                        draft.copy_template(0, meadowbrook, false, "test").unwrap();
+                    } else {
+                        draft
+                            .create(
+                                0,
+                                EmptyProject {
+                                    name: n.to_string(),
+                                    tile_size: n,
+                                    start: Default::default(),
+                                },
+                                false,
+                                "test",
+                            )
+                            .unwrap();
+                    }
                     gate.wait();
                     draft.persist(1, root).is_ok().then_some(n)
                 })
@@ -326,6 +471,19 @@ fn competing_creators_never_mix_project_documents_or_overwrite_originals() {
             .collect::<Vec<_>>()
     });
     assert_eq!(winner.len(), 1);
+    if winner[0] % 2 == 1 {
+        // A template won: the folder is the template's files alone, and no loser left any.
+        let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/distribution/templates/Meadowbrook");
+        assert_eq!(tree(&root), tree(&bundled));
+        return;
+    }
+    assert!(
+        !root.join("behaviors").exists(),
+        "a losing copy left nothing"
+    );
+    let names: Vec<_> = tree(&root).into_iter().map(|(p, _)| p).collect();
+    assert_eq!(names, ["patina.project.json", "scenes/main.scene.json"]);
     let v: Value =
         serde_json::from_slice(&std::fs::read(root.join("patina.project.json")).unwrap()).unwrap();
     assert_eq!(v["name"], winner[0].to_string());

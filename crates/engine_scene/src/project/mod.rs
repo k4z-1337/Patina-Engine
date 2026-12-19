@@ -84,13 +84,29 @@ pub enum ProjectHistory {
     Redo,
 }
 
+/// What a creation stages: a new project's first map, or a copy of a bundled template.
+#[derive(Clone, Debug)]
+enum Staged {
+    Project(EmptyProject),
+    Template(Template),
+}
+
+impl Staged {
+    fn scene(&self) -> &'static str {
+        match self {
+            Self::Project(_) => FIRST_SCENE,
+            Self::Template(t) => t.scene(),
+        }
+    }
+}
+
 /// A fresh project's creation transaction. Preview, apply and undo are memory-only.
-/// Persist publishes the initial map first and the manifest last.
+/// Persist publishes the initial map (or the template's files) first and the manifest last.
 #[derive(Default)]
 pub struct ProjectDraft {
     revision: u64,
-    active: Option<EmptyProject>,
-    undone: Option<EmptyProject>,
+    active: Option<Staged>,
+    undone: Option<Staged>,
     audit: Vec<Value>,
 }
 
@@ -98,9 +114,34 @@ impl ProjectDraft {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    /// The staged creation. `project` is a new project's settings and `template` a template
+    /// being copied; at most one is set.
     pub fn inspect(&self) -> Value {
-        json!({"revision": self.revision.to_string(), "project": self.active,
-            "can_redo": self.undone.is_some(), "scene": FIRST_SCENE, "audit": self.audit})
+        let (project, template) = match &self.active {
+            Some(Staged::Project(p)) => (json!(p), Value::Null),
+            Some(Staged::Template(t)) => (Value::Null, t.describe()),
+            None => (Value::Null, Value::Null),
+        };
+        json!({"revision": self.revision.to_string(), "project": project, "template": template,
+            "can_redo": self.undone.is_some(), "scene": self.scene(), "audit": self.audit})
+    }
+    /// The map persist publishes and opens: the staged template's, or a new project's first.
+    pub fn scene(&self) -> &'static str {
+        self.active.as_ref().map_or(FIRST_SCENE, Staged::scene)
+    }
+    /// The staged template, if a copy is staged.
+    pub fn template(&self) -> Option<Template> {
+        match self.active {
+            Some(Staged::Template(t)) => Some(t),
+            _ => None,
+        }
+    }
+    /// The settings of a staged or undone new project (not a template copy).
+    pub fn project(&self, undone: bool) -> Option<&EmptyProject> {
+        match if undone { &self.undone } else { &self.active } {
+            Some(Staged::Project(p)) => Some(p),
+            _ => None,
+        }
     }
     fn check(&self, expected: u64) -> Result<(), String> {
         if expected != self.revision {
@@ -142,7 +183,33 @@ impl ProjectDraft {
             );
         }
         let next = self.next_revision()?;
-        self.active = Some(project);
+        self.active = Some(Staged::Project(project));
+        self.undone = None;
+        self.record(next, actor, "project_create");
+        Ok(self.inspect())
+    }
+    /// Stage a copy of a bundled template, as [`Self::create`] stages a new project. Persist
+    /// writes the template's files unchanged into the chosen folder; the bundled template is
+    /// never opened or written.
+    pub fn copy_template(
+        &mut self,
+        expected: u64,
+        template: Template,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<Value, String> {
+        self.check(expected)?;
+        if self.active.is_some() {
+            return Err("Undo the staged creation before replacing it.".into());
+        }
+        if dry_run {
+            return Ok(
+                json!({"revision":self.revision.to_string(),"template":template.describe(),
+                "scene":template.scene(),"dry_run":true}),
+            );
+        }
+        let next = self.next_revision()?;
+        self.active = Some(Staged::Template(template));
         self.undone = None;
         self.record(next, actor, "project_create");
         Ok(self.inspect())
@@ -187,10 +254,13 @@ impl ProjectDraft {
         root: &Path,
     ) -> Result<(), engine_upgrade::fs::CreateFailure> {
         self.check(expected).map_err(io::Error::other)?;
-        let project = self
-            .active
-            .as_ref()
-            .ok_or_else(|| io::Error::other("Stage a project first."))?;
+        let project = match self.active.as_ref() {
+            None => return Err(io::Error::other("Stage a project first.").into()),
+            Some(Staged::Template(t)) => {
+                return storage::publish_files(root, t.files(), t.manifest());
+            }
+            Some(Staged::Project(project)) => project,
+        };
         let scene = project
             .first_map()
             .to_json_pretty()
@@ -359,10 +429,12 @@ pub fn default_scene_in(root: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 mod storage;
+mod template;
 pub use storage::{
     LockGuard, UNSAVED_LOCK, WRITER_LOCK, check_destination, exclude_unsaved_work,
     hold_unsaved_lock, take_writer_lock,
 };
+pub use template::{Template, TemplateFile};
 
 #[cfg(test)]
 mod tests {
@@ -410,6 +482,73 @@ mod tests {
             "scenes/a.scene.json\\.",
         ] {
             assert_eq!(default_scene_in(dir.path(), rel), None, "{rel}");
+        }
+    }
+
+    /// A template copy is the same reviewed command as a new project: previewed, undone and
+    /// redone in memory, then published as the template's own bytes, manifest last.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_template_copy_previews_undoes_and_publishes_the_bundled_bytes() {
+        for template in Template::ALL {
+            let mut draft = ProjectDraft::default();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("mine");
+            let preview = draft.copy_template(0, template, true, "agent").unwrap();
+            assert_eq!(preview["dry_run"], true);
+            assert_eq!(
+                preview["template"]["files"]
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap(),
+                MANIFEST
+            );
+            assert_eq!(draft.revision(), 0, "a preview changes nothing");
+            let staged = draft.copy_template(0, template, false, "agent").unwrap();
+            assert_eq!(staged["template"]["template"], template.id());
+            assert!(staged["project"].is_null());
+            assert_eq!(staged["scene"], template.scene());
+            assert_eq!(draft.scene(), template.scene());
+            assert_eq!(
+                draft
+                    .copy_template(1, template, false, "agent")
+                    .unwrap_err(),
+                "Undo the staged creation before replacing it."
+            );
+            draft.history(1, ProjectHistory::Undo, "studio").unwrap();
+            assert!(draft.template().is_none() && draft.persist(2, &root).is_err());
+            assert!(!root.exists(), "nothing is written before persist");
+            draft.history(2, ProjectHistory::Redo, "agent").unwrap();
+            assert_eq!(draft.template(), Some(template));
+            draft.persist(3, &root).unwrap();
+            for (rel, bytes) in template.files() {
+                assert_eq!(std::fs::read(root.join(rel)).unwrap(), *bytes, "{rel}");
+            }
+            assert_eq!(
+                std::fs::read(root.join(MANIFEST)).unwrap(),
+                template.manifest()
+            );
+            assert_eq!(
+                manifest_scene(&root).unwrap().unwrap(),
+                PathBuf::from(template.scene())
+            );
+            crate::SceneDocument::from_json(
+                &std::fs::read_to_string(root.join(template.scene())).unwrap(),
+            )
+            .unwrap();
+            let audit = draft.inspect()["audit"].clone();
+            let commands: Vec<_> = audit
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a["command"].as_str().unwrap())
+                .collect();
+            assert_eq!(commands, ["project_create", "project_undo", "project_redo"]);
+            assert!(
+                draft.persist(3, &root).is_err(),
+                "a second copy never overwrites"
+            );
         }
     }
 

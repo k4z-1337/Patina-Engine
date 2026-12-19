@@ -3,7 +3,8 @@
 
 use super::*;
 use egui::{Align2, Button, FontId, Response, ScrollArea, TextureId, UiBuilder};
-use std::path::{Path, PathBuf};
+use engine_scene::project::Template;
+use std::path::Path;
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -30,63 +31,6 @@ enum Action {
     Back,
 }
 
-// Installed executables sit next to templates/, except inside the macOS app.
-// A local build can also reach the distribution templates in its own checkout.
-// Never take a project from the process's working directory.
-fn example_path(exe: &Path, folder: &str) -> Option<PathBuf> {
-    let bin = exe.parent()?;
-    let install = if bin.ends_with("Contents/MacOS") {
-        bin.ancestors().nth(3)?
-    } else {
-        bin
-    };
-    let project = install.join("templates").join(folder);
-    if project.join(engine_scene::project::MANIFEST).is_file() {
-        return Some(project);
-    }
-    let target = bin
-        .ancestors()
-        .take(5)
-        .find(|dir| dir.ends_with("target"))?;
-    let source = target.parent()?;
-    if !source.join("crates/engine_editor/Cargo.toml").is_file() {
-        return None;
-    }
-    let project = source.join("tools/distribution/templates").join(folder);
-    project
-        .join(engine_scene::project::MANIFEST)
-        .is_file()
-        .then_some(project)
-}
-
-fn open_example(studio: &mut StudioState, folder: &str) {
-    let root = std::env::current_exe()
-        .ok()
-        .and_then(|exe| example_path(&exe, folder));
-    open_example_project(studio, folder, root.as_deref());
-}
-
-fn open_example_project(studio: &mut StudioState, folder: &str, root: Option<&Path>) {
-    if let Some(root) = root {
-        match studio.open_project_directory(root) {
-            Ok(()) if matches!(studio.modal, Some(StudioModal::StartScreen)) => {
-                studio.cancel_modal()
-            }
-            Ok(()) => {}
-            Err(error) => {
-                studio.last_error_banner = Some(format!("Cannot open {}. {error}", root.display()))
-            }
-        }
-    } else if folder == "Meadowbrook" && studio.files.project_root.is_none() {
-        // A starter map would target the held project's scenes folder on Save.
-        studio.request_open_sample();
-    } else {
-        studio.last_error_banner = Some(format!(
-            "Copy templates/{folder} from the Patina download, then choose Open project and select the copy."
-        ));
-    }
-}
-
 impl Action {
     fn run(self, studio: &mut StudioState, state: &mut StudioUiInteraction) {
         match self {
@@ -110,8 +54,18 @@ impl Action {
             Self::Recover => {
                 let _ = studio.request_recover_autosave();
             }
-            Self::Meadowbrook => open_example(studio, "Meadowbrook"),
-            Self::Crossing => open_example(studio, "FireflyCrossing"),
+            // A template opens as the person's own copy, in a folder they choose, through the
+            // same creation draft MCP's project_create stages; the bundled copy is never opened.
+            Self::Meadowbrook | Self::Crossing => {
+                studio.cancel_modal();
+                state
+                    .new_project
+                    .begin_template(if matches!(self, Self::Meadowbrook) {
+                        Template::Meadowbrook
+                    } else {
+                        Template::FireflyCrossing
+                    });
+            }
             Self::Tour => {
                 studio.request_open_sample();
                 if studio.modal.is_none() {
@@ -882,8 +836,8 @@ fn example(
     }
     row.widget_info(|| {
         let label = match target {
-            Action::Meadowbrook => "Open sample (Meadowbrook)".to_owned(),
-            Action::Crossing => "Open Firefly Crossing project".to_owned(),
+            Action::Meadowbrook => "Copy Meadowbrook to a new project".to_owned(),
+            Action::Crossing => "Copy Firefly Crossing to a new project".to_owned(),
             _ => format!("{title} — {detail}"),
         };
         WidgetInfo::labeled(Role::Button, true, label)
@@ -931,7 +885,7 @@ fn example(
     }
     let row = row.on_hover_cursor(egui::CursorIcon::PointingHand);
     if matches!(target, Action::Meadowbrook | Action::Crossing) {
-        row.on_hover_text("Open the example in place. To keep the original, copy its folder first and choose Open project.");
+        row.on_hover_text("Make your own copy of this example in a folder you choose. The bundled template is never changed.");
     }
     if village {
         let tour_rect = Rect::from_center_size(hit.right_center() + vec2(47., 0.), vec2(64., 32.));
@@ -1007,59 +961,119 @@ mod tests {
         window.rect_where(name, |label, _, _| label == name)
     }
 
+    /// Every file under `root` with its bytes, but not a host's lock files.
+    fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut files = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let rel = path.strip_prefix(root).unwrap().to_str().unwrap();
+                let rel = rel.replace('\\', "/");
+                if path.is_dir() {
+                    stack.push(path);
+                } else if !(rel.starts_with(".patina-") && rel.ends_with(".lock")) {
+                    files.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// Welcome's templates open as the person's own copy: a click picks the template in New
+    /// project, the person chooses a folder, and saving copies the template there unchanged.
+    /// Editing and saving the copy never touches the bundled template, and unsaved work is
+    /// refused before anything is written.
     #[test]
-    fn welcome_opens_an_installed_project_and_never_substitutes_a_map_in_a_held_one() {
-        let install = tempfile::tempdir().unwrap();
-        let exe = install.path().join("patina-studio");
-        let mut studio = StudioState::new_with_sample();
-        studio.new_blank_scene("Before sample", 32);
-        studio.undo.mark_saved();
-        studio.open_modal(StudioModal::StartScreen);
-        open_example_project(&mut studio, "Meadowbrook", None);
-        assert!(studio.modal.is_none() && studio.files.project_root.is_none());
-        assert_eq!(studio.doc.name, "Meadowbrook Sample");
+    fn welcome_templates_open_as_the_persons_own_copy_and_leave_the_bundled_one_untouched() {
+        let bundled_root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/distribution/templates");
+        let bundled = tree(&bundled_root);
+        for (template, row) in [
+            (Template::Meadowbrook, "Copy Meadowbrook to a new project"),
+            (
+                Template::FireflyCrossing,
+                "Copy Firefly Crossing to a new project",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join(format!("My {}", template.folder()));
+            let (mut window, mut studio, _) = welcome(vec2(1280., 800.));
+            window.click(&mut studio, row);
+            window.wait(&mut studio, 2);
+            assert!(studio.modal.is_none(), "Welcome hands over to New project");
+            window.frame(&mut studio, vec![Event::Text(root.display().to_string())]);
+            // The row chose its own template, shown with the template's name and tile size.
+            let summary = format!(
+                "{} · 32 px tiles · your own copy of the template",
+                template.title()
+            );
+            let copy_summary = |window: &mut Window| {
+                window.rect_where("summary", |_, v, _| v == Some(summary.as_str()));
+                window.rect_where("name", |_, v, _| v == Some(template.title()));
+            };
+            copy_summary(&mut window);
+            // Start with offers the blank starts and both templates; any can be chosen back,
+            // and a blank start keeps the name it had, not the template's.
+            window.click(&mut studio, "Playable map");
+            window.rect_where("player spawn", |_, v, _| {
+                v.is_some_and(|v| v.ends_with("player spawn and starter art"))
+            });
+            window.rect_where("typed name", |_, v, _| v == Some("Untitled Project"));
+            window.click(&mut studio, template.title());
+            copy_summary(&mut window);
+            // Unsaved work is refused before anything is copied.
+            let at = glam::IVec2::ZERO;
+            let old = studio.doc.layer("Ground").unwrap().get_tile(at);
+            let other = if old == 3 { 1 } else { 3 };
+            studio
+                .paint_specific_tile_at("Ground", at, other, None)
+                .unwrap();
+            window.click(&mut studio, "Stage project");
+            window.click(&mut studio, "Save and open project");
+            window.rect_where("refusal", |l, v, _| {
+                l.contains("Save or discard") || v.is_some_and(|v| v.contains("Save or discard"))
+            });
+            assert!(!root.exists(), "nothing written while work is unsaved");
+            studio.undo.mark_saved();
+            window.click(&mut studio, "Save and open project");
 
-        let mut studio = StudioState::new_with_sample();
-        let project = install.path().join("templates/Meadowbrook");
-        StudioState::new_with_sample()
-            .bootstrap_and_open_sample_project(&project)
-            .unwrap();
-        studio.open_modal(StudioModal::StartScreen);
-        let root = example_path(&exe, "Meadowbrook");
-        open_example_project(&mut studio, "Meadowbrook", root.as_deref());
-        assert!(studio.modal.is_none());
-        assert_eq!(
-            studio.files.project_root.as_deref(),
-            Some(project.as_path())
-        );
-        let original = project.join("scenes/meadowbrook.scene.json");
-        assert_eq!(studio.scene_path, original);
+            let copy = root.join(template.scene());
+            assert_eq!(studio.files.project_root.as_deref(), Some(root.as_path()));
+            assert_eq!(studio.scene_path, copy);
+            let prefix = format!("{}/", template.folder());
+            let original: Vec<_> = bundled
+                .iter()
+                .filter_map(|(p, b)| p.strip_prefix(&prefix).map(|p| (p.to_owned(), b.clone())))
+                .collect();
+            assert_eq!(
+                tree(&root),
+                original,
+                "the copy is the template, byte for byte"
+            );
 
-        for dirty in [false, true] {
-            if dirty {
-                let at = glam::IVec2::ZERO;
-                let old = studio.doc.layer("Ground").unwrap().get_tile(at);
-                studio
-                    .paint_specific_tile_at("Ground", at, if old == 3 { 1 } else { 3 }, None)
-                    .unwrap();
-            }
-            assert_eq!(studio.has_any_unsaved_changes(), dirty);
-            let revision = studio.undo.revision();
-            studio.open_modal(StudioModal::StartScreen);
-            for folder in ["Meadowbrook", "FireflyCrossing"] {
-                open_example_project(&mut studio, folder, None);
-                assert!(matches!(studio.modal, Some(StudioModal::StartScreen)));
-                assert!(
-                    studio
-                        .last_error_banner
-                        .as_deref()
-                        .unwrap()
-                        .contains(&format!("templates/{folder}"))
-                );
-                assert_eq!(studio.scene_path, original);
-                assert_eq!(studio.undo.revision(), revision);
-                assert_eq!(studio.has_any_unsaved_changes(), dirty);
-            }
+            // The person edits and saves their copy; the bundled template stays as it was.
+            let old = studio.doc.layer("Ground").unwrap().get_tile(at);
+            studio
+                .paint_specific_tile_at("Ground", at, if old == 3 { 1 } else { 3 }, None)
+                .unwrap();
+            assert_eq!(studio.save_scene().unwrap(), copy);
+            let saved = std::fs::read(&copy).unwrap();
+            assert_ne!(
+                saved,
+                original
+                    .iter()
+                    .find(|(p, _)| p == template.scene())
+                    .unwrap()
+                    .1,
+                "the copy took the edit"
+            );
+            assert_eq!(
+                tree(&bundled_root),
+                bundled,
+                "the bundled templates are untouched"
+            );
         }
     }
 

@@ -135,7 +135,7 @@ fn t25_start_screen_initial_focus_open_sample_recent_locate_remove_and_modal_foc
         assert!(!studio.recent_projects[missing_idx].is_missing);
         assert!(studio.modal.is_none());
 
-        // Re-open Start Screen, render 1 frame so `Open sample` receives focus, then press `Enter`!
+        // Re-open Start Screen, render 1 frame so the Meadowbrook row receives focus, then press `Enter`!
         studio.new_blank_scene("Scratch Before Sample", 32);
         studio.undo.mark_saved();
         studio.open_modal(StudioModal::StartScreen);
@@ -149,8 +149,20 @@ fn t25_start_screen_initial_focus_open_sample_recent_locate_remove_and_modal_foc
             size,
             key_press(Key::Enter, Modifiers::NONE),
         );
+        // Enter activates the row, which asks where the person's own copy goes (New project)
+        // instead of loading the bundled template in place.
         assert!(studio.modal.is_none());
-        assert_eq!(studio.doc.name, "Meadowbrook Sample");
+        assert_eq!(studio.doc.name, "Scratch Before Sample");
+        run_headless_frame(&ctx, &mut studio, &mut ui_state, size, Vec::new());
+        assert_ne!(ctx.memory(|m| m.focused()), Some(open_sample_id));
+        // Esc closes New project, as Cancel does.
+        run_headless_frame(
+            &ctx,
+            &mut studio,
+            &mut ui_state,
+            size,
+            key_press(Key::Escape, Modifiers::NONE),
+        );
 
         // Test Light theme render + F1 modal open & Esc focus restoration!
         studio.theme = StudioTheme::PatinaLight;

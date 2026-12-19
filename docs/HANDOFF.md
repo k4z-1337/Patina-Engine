@@ -54,7 +54,7 @@
     - `scene_validate` with a journey;
     - a previewed, applied and undone Ground paint;
     - Studio's identical files, the same "paint Ground" hint, and Play walking the player.
-- **Remaining.** Templates on Welcome still open in place, not as the person's own copy as the start-screen design shows.
+- **Remaining.** None from this slice. Welcome templates now open as the person's own copy (#4796, below).
 
 **First-steps checklist on both doors, on `claude-studio-gaps` (#4796).** The seven E1 steps were drawn only inside the F1 window, and nothing reported them over MCP. They counted Studio's own entry points only, so an agent's paint, edit, undo or save never counted.
 - **One count for both doors.** `engine_scene::first_steps::FirstSteps` reads the map histories both doors write: each entry's touched paths, undo and redo changes, and the new `UndoStack::save_count`.
@@ -86,7 +86,20 @@
   - A paint too large to list its cells (over 4,096) counts as soon as its layer holds any tile.
   - Moving an entity, including through the Inspector's Position field, counts as Place, not as an Inspector edit.
 
-**Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both installed examples open in place. Copy a sample folder and choose **Open project** on the copy to keep the bundled files untouched. A missing Meadowbrook template cannot create a map in the held project. The Welcome page identifies the source of a recovery copy before opening it.
+**Welcome templates as the person's own copy, on `claude-studio-gaps` (#4796).** Welcome opened the installed `templates/Meadowbrook` or `templates/FireflyCrossing` folder in place, so a person's edits and saves changed the bundled copy. From a source build with no install folder, Meadowbrook loaded an unsaved in-memory sample and Firefly Crossing refused.
+- **One command for both doors.** `engine_scene::project::Template` builds in the distribution's template files byte for byte. A test fails if a file is added to a template folder without being listed. `ProjectDraft::copy_template` stages a copy in the same draft as a new project, with the same dry run, undo, redo, audit and stale-revision checks. Persist writes the files into a new or empty folder with no-clobber writes and the manifest last. A failure names the file or folder it failed at. It then removes what it made and names anything it could not remove.
+- **What a person does.** A Welcome template row opens **New project** with that template chosen under **Start with**, which now also lists both templates. The name and tile size fields show the template's own values, read-only. The name typed for a new map is kept for switching back. The person picks a folder, then **Stage project** and **Save and open project**. Unsaved work is refused before anything is written. The Tour button still makes an in-memory Meadowbrook starter map.
+- **What an agent does.** `project_create` takes `"template": "meadowbrook"` or `"firefly_crossing"` in place of `project`, exactly one of the two. `project_history` persist opens the template's own map, and `project_info` reports the staged template, its tile size and its files.
+- **Checks.**
+  - `a_template_copy_previews_undoes_and_publishes_the_bundled_bytes`, `each_template_builds_in_exactly_the_bundled_folders_files`, and two storage tests for rollback and refusing a folder that holds anything (engine_scene).
+  - `a_template_copy_over_mcp_is_the_persons_own_and_leaves_the_bundled_template_untouched` drives the stdio binary through the both and neither refusals, an unknown template, dry run, stage, undo, redo and persist for both templates. It checks the copy byte for byte, then paints and saves the copy, and checks that the bundled folders are unchanged. It also checks that Studio writes the same bytes.
+  - `welcome_templates_open_as_the_persons_own_copy_and_leave_the_bundled_one_untouched` clicks each Welcome row and checks that the summary names that row's template. It switches Start with away and back, keeping the typed name, and is refused while work is unsaved. It then saves and opens, edits and saves the copy, and checks that the bundled folders are unchanged.
+  - `competing_creators_never_mix_project_documents_or_overwrite_originals` now races four Meadowbrook copies against four new projects for one folder. Exactly one wins, and no loser's file or folder is left.
+  - `t25_start_screen_…` now expects Enter on the focused Meadowbrook row to leave Welcome without loading a map in place. The in-crate Welcome test checks the panel it opens.
+- **No format change.** The copy writes the templates' existing files unchanged.
+- **Limits.** A live Studio share does not expose its New project panel. An agent makes the same copy through a cold `patina-mcp --project DIR` host, as for a new project. Studio has no default projects folder, so the person always chooses where the copy goes.
+
+**Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 
 **Windows tryout.** The unsigned build from `5a9c8c7c` predates both the Firefly Crossing caption and small canvas fixes. Avoid high zoom in a small window with unsaved work in that build. The editor and its matching MCP client link for x86-64 Windows GNU. The editor uses a safe native process counter on Windows and macOS. Keep the paired binaries next to `templates/`. Run `python3 -B crates/engine_editor/assets/verify_windows_icon.py PATH/TO/patina-studio.exe` to compare the executable’s ten icon resources with the source. A cross-build proves neither launch nor appearance. Check window controls, folder chooser, Explorer and taskbar icons, local clipboard and timing on a Windows desktop. Report local and remote sessions separately. Check the Wayland and macOS clipboards on their own platforms.
 

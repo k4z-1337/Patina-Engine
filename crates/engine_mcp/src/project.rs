@@ -264,8 +264,23 @@ impl Host {
                 let Create {
                     expected_revision,
                     project,
+                    template,
                     dry_run,
                 } = arguments(args)?;
+                let one = |got: &str| {
+                    failure(
+                        "invalid_arguments",
+                        format!("project_create takes either project or template; got {got}."),
+                        "project",
+                        "Send project for a new map, or template (meadowbrook or firefly_crossing) to copy a bundled example.",
+                    )
+                };
+                let start = match (project, template) {
+                    (Some(p), None) => Ok(p),
+                    (None, Some(t)) => Err(t),
+                    (Some(_), Some(_)) => return Err(one("both")),
+                    (None, None) => return Err(one("neither")),
+                };
                 if !dry_run && !writable {
                     return Err(denied());
                 }
@@ -277,9 +292,12 @@ impl Host {
                         "Choose an empty, writable project folder.",
                     )
                 })?;
-                draft
-                    .create(revision(&expected_revision)?, project, dry_run, &self.actor)
-                    .map_err(fail)
+                let expected = revision(&expected_revision)?;
+                match start {
+                    Ok(project) => draft.create(expected, project, dry_run, &self.actor),
+                    Err(template) => draft.copy_template(expected, template, dry_run, &self.actor),
+                }
+                .map_err(fail)
             }
             "project_history" => {
                 if !writable {
@@ -292,18 +310,15 @@ impl Host {
                 let rev = revision(&expected_revision)?;
                 if let Operation::Persist = operation {
                     draft.persist_checked(rev, root).map_err(publish_failure)?;
-                    let mut s = Session::open(
-                        root,
-                        Path::new(project::FIRST_SCENE),
-                        self.permissions,
-                        registry.clone(),
-                    )
-                    .map_err(saved_project_open_failure)?;
+                    let scene = draft.scene();
+                    let mut s =
+                        Session::open(root, Path::new(scene), self.permissions, registry.clone())
+                            .map_err(saved_project_open_failure)?;
                     s.set_actor(&self.actor);
                     let receipt = draft.inspect();
                     self.state = Workspace::Scene(Box::new(s));
                     self.tools = scene_tools(false);
-                    Ok(json!({"scene":project::FIRST_SCENE,"revision":"0","creation":receipt}))
+                    Ok(json!({"scene":scene,"revision":"0","creation":receipt}))
                 } else {
                     draft
                         .history(
@@ -630,7 +645,12 @@ fn manual_schema() -> Value {
 #[serde(deny_unknown_fields)]
 struct Create {
     expected_revision: String,
-    project: EmptyProject,
+    /// A new project's settings, or
+    #[serde(default)]
+    project: Option<EmptyProject>,
+    /// a bundled template to copy unchanged: exactly one of the two.
+    #[serde(default)]
+    template: Option<project::Template>,
     dry_run: bool,
 }
 #[derive(Deserialize)]
@@ -670,18 +690,20 @@ pub(crate) fn cold_tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "project_info",
-            description: "Read the staged blank project, creation revision and command history.",
+            description: "Read the staged new project or template copy, creation revision and command history.",
             access: Access::Read,
             input: object(json!({}), &[]),
         },
         Tool {
             name: "project_create",
-            description: "Preview or stage a new 2D project in the owner-selected directory. start playable gives a first game: the starter player spawn and Studio's starter tiles and characters. The default, empty, has neither.",
+            description: "Preview or stage a new 2D project in the owner-selected directory. Send project for a new map: start playable gives a first game, the starter player spawn and Studio's starter tiles and characters; the default, empty, has neither. Or send template (meadowbrook or firefly_crossing) instead to stage your own copy of a bundled example, as Studio's Welcome does: persist writes the template's files unchanged into this directory and opens its map, and the bundled template is never opened or written.",
             access: Access::PreviewOrWrite,
-            input: object(
-                json!({"expected_revision":rev,"project":EmptyProject::schema(),"dry_run":{"type":"boolean"}}),
-                &["expected_revision", "project", "dry_run"],
-            ),
+            input: json!({"type":"object","properties":{"expected_revision":rev,
+                "project":EmptyProject::schema(),"template":project::Template::schema(),
+                "dry_run":{"type":"boolean"}},
+                "required":["expected_revision", "dry_run"],
+                "oneOf":[{"required":["project"]},{"required":["template"]}],
+                "additionalProperties":false}),
         },
         Tool {
             name: "project_history",
