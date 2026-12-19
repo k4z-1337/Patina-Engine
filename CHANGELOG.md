@@ -4,6 +4,15 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- On the Studio workspace branch, the project chooser, scene list, inspector,
+  script tabs and custom title bar share a new desktop layout. Open Stats for
+  frame measurements and a text export. The MCP menu shows live sharing
+  activity and read-only setup instructions.
+- `viewport` reports the last displayed Studio frame and accepts reversible
+  workspace changes. `session_info.host_activity` remains available when the
+  shared map is in the background. Rust clients matching `ViewportOp` should
+  handle `SetDiagnostics` and `Studio`. Send JSON objects with named fields.
+
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;
   - `Quat`, a unit `[x, y, z, w]`. Its norm must be within 1e-4 of 1, checked before and after rounding to `f32`. It is never normalized and its sign is kept.

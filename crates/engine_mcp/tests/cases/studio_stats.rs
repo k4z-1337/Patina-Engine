@@ -400,6 +400,8 @@ fn a_standalone_session_has_no_display_and_so_no_studio_stats() {
     let mut c = Client::new(root.path(), true);
     let v = c.call("viewport", json!({}), true);
     assert_eq!(v["display"], Value::Null, "{v}");
+    let info = c.call("session_info", json!({}), true);
+    assert_eq!(info.get("host_activity"), Some(&Value::Null), "{info}");
     assert!(!v.to_string().contains("\"stats\""), "{v}");
 }
 
@@ -410,6 +412,16 @@ fn an_agent_finds_how_to_monitor_studio_stats() {
         .save_to_path(&root.path().join(MAP))
         .unwrap();
     let mut c = Client::new(root.path(), false);
+    let status = c.call("docs_search", json!({"query":"host_activity"}), true);
+    assert!(
+        status["matches"].as_array().unwrap().iter().any(|m| {
+            m["tool"] == "session_info"
+                && m["details"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("calls_served") && s.contains("uptime_ms"))
+        }),
+        "{status}"
+    );
     for query in [
         "studio stats",
         "display.stats",

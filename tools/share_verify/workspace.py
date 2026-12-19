@@ -2,7 +2,8 @@
 """Check the shared workspace, cross-client Play and an X11 paste with real binaries.
 
 From the repository root, run python3 -B tools/share_verify/workspace.py target/debug
-after building patina-studio and patina-mcp together. Linux, Python 3.11+, Xvfb
+after building patina-studio and patina-mcp together. Append --gl to remove
+Vulkan and require the OpenGL fallback. Linux, Python 3.11+, Xvfb
 with XTEST and DAMAGE, Mesa lavapipe and the X libraries used by measure_studio.
 This standalone check leaves no screenshots, protocol logs or clipboard data.
 """
@@ -23,6 +24,9 @@ import time
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
+# Linked worktrees can share a single Cargo cache. Both executables and our
+# temporary project must still live under that build's resolved target root.
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target").resolve()
 sys.path.insert(0, str(ROOT / "tools"))
 import measure_studio as screen
 
@@ -236,14 +240,14 @@ def paste(p, project, binary):
             screen.bind(x, "XFree", i, c.c_void_p)(data)
 
 
-def diagnostics(p, viewer, sample, env):
+def diagnostics(p, viewer, sample, env, backend):
     gpu = viewer.info["host_gpu"]
-    check(gpu["backend"] == sample["adapter"]["backend"] == "vulkan"
+    check(gpu["backend"] == sample["adapter"]["backend"] == backend
           and gpu["adapter"] == sample["adapter"]["name"] and "llvmpipe" in gpu["adapter"].lower(),
           "Wrong or misreported renderer")
     w, h = sample["resolution"]["viewport_px"]
     common = ["Patina Studio diagnostics v1", 'Scene = "Meadowbrook Sample"', "Mode = Edit",
-              "Window px = 1280 x 800", f"Viewport px = {w} x {h}", "Backend = vulkan",
+              "Window px = 1280 x 800", f"Viewport px = {w} x {h}", f"Backend = {backend}",
               "Entities = " + str(sample["world"]["entities"]), "Layers = " + str(sample["world"]["layers"]),
               "Project scenes = 1", "[CPU elapsed]"]
 
@@ -284,7 +288,7 @@ def state(view):
                                   "studio_controls", "audit", "can_undo", "can_redo"))
 
 
-def exercise(p, viewer, writer, env, project, binary):
+def exercise(p, viewer, writer, env, project, binary, backend):
     toolbar(p, False)
     first = frame(viewer)
     base, begin = first["studio_controls"], int(first["view_revision"])
@@ -311,7 +315,7 @@ def exercise(p, viewer, writer, env, project, binary):
           and panel["studio_controls"] == expected and panel["diagnostics_mode"] == "panel"
           and "properties" not in panel["display"]["studio"]["workspace"]["panels"], "Partial panel edit")
     toolbar(p, True)
-    last = diagnostics(p, viewer, panel["display"]["stats"], env)
+    last = diagnostics(p, viewer, panel["display"]["stats"], env, backend)
     undo = request(panel, {"op": "viewport.undo"})
     viewer.call(args=undo, refused="permission_denied")
     writer.call(args=undo)
@@ -410,7 +414,13 @@ def play_frame(p, viewer, prior, target):
 
 
 def exercise_play(p, viewer, writer, player):
-    session = viewer.call("session_info")["session"]
+    info = viewer.call("session_info")
+    session = info["session"]
+    activity = info["host_activity"]
+    check(activity["agents"] == list(PLAY_ACTORS)
+          and all(isinstance(activity[key], str) and activity[key].isdecimal()
+                  for key in ("calls_served", "uptime_ms"))
+          and int(activity["calls_served"]) > 0, "Missing or inaccurate Studio sharing activity")
     check(session["host"] == "studio" and
           [(a["actor"], a["kind"], a["write"], a["execute"]) for a in session["actors"]] ==
           [("studio", "person", True, True), (ACTORS[0], "agent", False, False),
@@ -522,11 +532,11 @@ def exercise_play(p, viewer, writer, player):
           "The Play exercise edited the project")
 
 
-def prove(directory, work):
+def prove(directory, work, backend):
     studio, mcp = directory / "patina-studio", directory / "patina-mcp"
-    check(all(path.is_file() and path.resolve().is_relative_to(ROOT / "target")
+    check(all(path.is_file() and path.resolve().is_relative_to(TARGET)
               and os.access(path, os.X_OK) for path in (studio, mcp)),
-          "Build both binaries in this checkout's target directory first")
+          "Build both binaries in the configured Cargo target directory first")
     source = ROOT / "testdata/upgrade/preview2/Meadowbrook"
     files = screen.manifest(source)
     check(set(files) == {"patina.project.json", SCENE, "behaviors/guide.pscript"}, "Unexpected fixture")
@@ -534,9 +544,13 @@ def prove(directory, work):
     shutil.copytree(source, project, symlinks=True)
     check(screen.manifest(project) == files, "Fixture copy differs")
     icds = sorted(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
-    check(icds and icds[0].is_file(), "Missing lavapipe ICD")
+    if backend == "gl":
+        icd = work / "absent-icd.json"
+    else:
+        check(icds and icds[0].is_file(), "Missing lavapipe ICD")
+        icd = icds[0]
     options = SimpleNamespace(size=(1280, 800), geometry=screen.GEOMETRY, paired_baseline=None, startup_timeout=45,
-                              xvfb="/usr/bin/Xvfb", icd=icds[0], expect_adapter="llvmpipe")
+                              xvfb="/usr/bin/Xvfb", icd=icd, expect_adapter="llvmpipe")
     env = screen.environment(work, options, work / "cache")
     # All processes share this private cwd. A short relative session
     # directory fits Unix sockets even in a deep checkout. JSON uses its absolute path.
@@ -561,7 +575,7 @@ def prove(directory, work):
         p.focus_studio()
         viewer = stack.enter_context(agent(mcp, project, env, "viewer"))
         writer = stack.enter_context(agent(mcp, project, env, "artist", True))
-        exercise(p, viewer, writer, env, project, mcp)
+        exercise(p, viewer, writer, env, project, mcp, backend)
         # The clipboard check above must finish with the original two clients.
         player = stack.enter_context(agent(mcp, project, env, "player", write=True, execute=True))
         exercise_play(p, viewer, writer, player)
@@ -574,11 +588,12 @@ def prove(directory, work):
 
 if __name__ == "__main__":
     try:
-        check(sys.platform == "linux" and len(sys.argv) == 2,
-              "Run python3 -B tools/share_verify/workspace.py target/debug on Linux")
-        with tempfile.TemporaryDirectory(dir=ROOT / "target") as tmp:
-            prove(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
-        print("PASS  Studio grants, diagnostics, X11 paste, Play, F9, Stop and cross-client history.")
+        check(sys.platform == "linux" and len(sys.argv) >= 2 and sys.argv[2:] in ([], ["--gl"]),
+              "Run python3 -B tools/share_verify/workspace.py target/debug [--gl] on Linux")
+        backend = "gl" if "--gl" in sys.argv[2:] else "vulkan"
+        with tempfile.TemporaryDirectory(dir=TARGET) as tmp:
+            prove(Path(sys.argv[1]).resolve(strict=True), Path(tmp), backend)
+        print(f"PASS  Studio {backend} grants, diagnostics, X11 paste, Play, F9, Stop and cross-client history.")
     except Failure as error:
         sys.exit(f"FAIL  {error}")
     except Exception as error:

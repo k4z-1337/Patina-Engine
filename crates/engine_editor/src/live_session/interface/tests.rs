@@ -138,6 +138,26 @@ impl Client {
         data.clone()
     }
 
+    fn check_activity(&mut self, studio: &mut StudioState, shared: &str) {
+        let before = studio.sharing_activity().unwrap();
+        let result = self.rpc(
+            studio,
+            "tools/call",
+            json!({"name":"session_info","arguments":{}}),
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        let data = &result["structuredContent"];
+        assert_eq!(data["scene"], shared);
+        let host = &data["host_activity"];
+        assert_eq!(host["agents"], json!(["stdio:viewer", "stdio:artist"]));
+        assert_eq!(host["calls_served"], before.calls_served.to_string());
+        let ms = host["uptime_ms"].as_str().unwrap().parse::<u64>().unwrap();
+        let after = studio.sharing_activity().unwrap();
+        assert!((before.uptime_ms..=after.uptime_ms).contains(&ms));
+        assert_eq!(after.calls_served, before.calls_served + 1);
+        assert_eq!(host.as_object().unwrap().len(), 3);
+    }
+
     fn read(&mut self, studio: &mut StudioState) -> Value {
         self.viewport(studio, json!({}), true)
     }
@@ -348,6 +368,7 @@ fn hosted_diagnostics_share_snapshot_permissions_lease_and_undo() {
         let revision = studio.undo.revision();
         let first = reader.read(studio);
         absent(&first, MAIN);
+        reader.check_activity(studio, MAIN);
         let now = published(studio, reader, FIRST, MAIN);
         assert_eq!(now["diagnostics_mode"], "off");
         assert_eq!(
@@ -476,6 +497,7 @@ fn only_the_active_shared_origin_lends_completed_layout_and_statistics() {
         absent(&reader.read(studio), MAIN);
         publish(studio, FIRST + 2);
         absent(&reader.read(studio), MAIN);
+        reader.check_activity(studio, MAIN);
         let refused = studio
             .share_map_instead(OTHER, edit["revision"].as_str().unwrap(), false)
             .unwrap_err();

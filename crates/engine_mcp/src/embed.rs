@@ -89,6 +89,18 @@ pub struct HostActivity {
     pub uptime_ms: u64,
 }
 
+impl HostActivity {
+    /// Session counters and display names, independent of the visible tab.
+    /// Both counters are decimal strings so JavaScript clients preserve u64.
+    pub fn wire(&self) -> Value {
+        json!({
+            "agents": self.agents,
+            "calls_served": self.calls_served.to_string(),
+            "uptime_ms": self.uptime_ms.to_string(),
+        })
+    }
+}
+
 /// The game's 320 × 180 view, nearest-neighbour upscaled by Studio to 2×.
 pub const GAME_FRAME_SIZE: [u32; 2] = [640, 360];
 
@@ -630,6 +642,7 @@ impl EmbeddedHost {
                     with_lent(&mut self.host, &mut lender.lend(), |host| {
                         if let Some(session) = host.session_mut() {
                             session.lent_map_drafts = dirty;
+                            session.lent_activity = Some(self.hub.activity());
                         }
                         self.hub.handle(event, host);
                     });

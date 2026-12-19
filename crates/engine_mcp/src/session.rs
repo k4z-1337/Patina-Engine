@@ -552,6 +552,8 @@ pub struct Session {
     retained: Option<Box<document::Retained>>,
     /// Snapshot for session_info only. Cleared when handing the map back.
     pub(crate) lent_map_drafts: bool,
+    /// Only the current session_info request, never the active tab's display.
+    pub(crate) lent_activity: Option<crate::embed::HostActivity>,
     /// Open-tab check for one loop reload. A map-only lender cannot confirm this.
     pub(crate) lent_loop_tab: Option<bool>,
     pub(crate) opened_target: Option<(String, u64)>,
@@ -810,6 +812,7 @@ impl Session {
             binding: None,
             opened_target: None,
             lent_map_drafts: false,
+            lent_activity: None,
             lent_loop_tab: None,
             host_gpu: None,
         }
@@ -829,6 +832,7 @@ impl Session {
         };
         // Also runs when a malformed or interrupted request never consumed its snapshot.
         self.lent_map_drafts = false;
+        self.lent_activity = None;
         self.lent_loop_tab = None;
         animators.clear();
         std::mem::swap(&mut self.doc, map.doc);
@@ -1552,9 +1556,18 @@ impl Session {
             "session_lease" => self.lease_command(args),
             "session_info" => {
                 let events = self.poll_events(args)?;
-                Ok(
-                    json!({"scene":self.scene_path(),"permission":if self.writable(){"write"}else{"read"},"revision":self.history.revision().to_string(),"dirty":self.history.is_dirty() || self.lent_map_drafts,"execute":self.executable(),"actor":self.actor,"recovery":self.recovery(),"hosted_by":self.is_lent().then_some("studio"),"session":self.presence(),"lease":self.lease_info(),"gesture_notices":self.gesture_notices(),"host_gpu":self.host_gpu,"events":events}),
-                )
+                Ok(json!({
+                    "scene":self.scene_path(),
+                    "permission":if self.writable(){"write"}else{"read"},
+                    "revision":self.history.revision().to_string(),
+                    "dirty":self.history.is_dirty() || self.lent_map_drafts,
+                    "execute":self.executable(), "actor":self.actor, "recovery":self.recovery(),
+                    "hosted_by":self.is_lent().then_some("studio"),
+                    "session":self.presence(), "lease":self.lease_info(),
+                    "gesture_notices":self.gesture_notices(), "host_gpu":self.host_gpu,
+                    "host_activity":self.lent_activity.as_ref().map(crate::embed::HostActivity::wire),
+                    "events":events,
+                }))
             }
             "scene_properties" => {
                 let _: Empty = arguments(args)?;

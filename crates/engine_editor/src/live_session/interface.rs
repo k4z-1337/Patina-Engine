@@ -110,12 +110,10 @@ impl Presented {
             "center_world":camera.center_world.to_array(),
             "scale":camera.effective_px_scale(), "zoom":camera.scale(), "diagnostics_mode":diagnostics,
         });
-        let mcp = json!({
-            "running":true, "transport":"stdio",
-            "shared_map":project_path.as_deref().and_then(key),
-            "agents":activity.agents, "calls_served":activity.calls_served.to_string(),
-            "uptime_ms":activity.uptime_ms.to_string(),
-        });
+        let mut mcp = activity.wire();
+        mcp["running"] = json!(true);
+        mcp["transport"] = json!("stdio");
+        mcp["shared_map"] = json!(project_path.as_deref().and_then(key));
         json!({
             "version":1,"frame_id":self.stats.frame_id.to_string(),
             "project":{"name":files.project_name,"scene":s.doc.name,

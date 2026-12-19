@@ -182,6 +182,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     ),
     (
         "session_info",
+        "host_activity",
+        "Studio sharing status even before the first frame or with the shared map in another tab. agents lists connected names in connection order. calls_served counts completed tools/call replies including refusals before this call. uptime_ms measures time since sharing began. Both counters are decimal strings. Null outside Studio.",
+    ),
+    (
+        "session_info",
         "host_gpu",
         "When Studio hosts: the GPU its window draws with, as backend (\"vulkan\", \"metal\", \"dx12\" or \"gl\", the fallback) and adapter (the driver's name). Null otherwise, including in a standalone session.",
     ),
@@ -246,7 +251,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "session_info",
-        "Read map, grants, revision, lease and recovery. Inspect session scope, permission, lease, revision and recovery copy.",
+        "Read map, grants, revision, lease and recovery. Inspect session scope, permission, lease, revision and recovery copy. Studio host_activity reports connected agents, calls_served and uptime_ms even while the shared map is parked.",
     ),
     (
         "history_list",
