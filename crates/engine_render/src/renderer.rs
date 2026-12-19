@@ -54,14 +54,16 @@ pub struct ExternalTarget {
 pub struct RenderFrameStats {
     /// `false` when the frame was skipped (no GPU yet, hidden window, surface unavailable).
     pub rendered: bool,
+    /// If a native 3D request was refused, the output is untouched. Do not use a previous image.
+    #[cfg(feature = "mesh3d")]
+    pub native_target_error: Option<crate::mesh3d::NativeTargetError>,
     /// Backend in use.
     pub backend: Option<wgpu::Backend>,
     /// Output size in pixels.
     pub output_size: UVec2,
     /// Output format.
     pub output_format: Option<wgpu::TextureFormat>,
-    /// Logical scene size `W × H` of the layout drawn: the zoomed view while a zoom step is
-    /// drawn (camera ADR-0009 §10).
+    /// Logical size of the drawn layout, including any zoom step (ADR-0009 §10).
     pub logical_size: UVec2,
     /// Integer upscale factor of the layout drawn (`S'` while a zoom step is drawn).
     pub scale: u32,
@@ -225,6 +227,8 @@ pub struct Renderer {
     overlay_pass: Option<Box<dyn OverlayPass>>,
     #[cfg(feature = "mesh3d")]
     mesh3d: Option<crate::mesh3d::Mesh3dState>,
+    #[cfg(feature = "mesh3d")]
+    msaa4_support: crate::Msaa4Support,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
     image_reader: EventReader<AssetEvent<ImageAsset>>,
     palette_reader: EventReader<AssetEvent<PaletteAsset>>,
@@ -234,18 +238,12 @@ pub struct Renderer {
 
 impl std::fmt::Debug for Renderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let formats: Vec<_> = self.composites.iter().map(CompositePass::format).collect();
         f.debug_struct("Renderer")
             .field("backend", &self.gpu.backend())
             .field("surface", &self.surface)
             .field("scene", self.scene.current())
-            .field(
-                "composite_formats",
-                &self
-                    .composites
-                    .iter()
-                    .map(CompositePass::format)
-                    .collect::<Vec<_>>(),
-            )
+            .field("composite_formats", &formats)
             .field("ui_target", &self.ui_target)
             .finish_non_exhaustive()
     }
@@ -268,6 +266,8 @@ impl Renderer {
             #[cfg(feature = "profiling")]
             timer: crate::gpu_timing::FrameTimer::new(&gpu.device),
             device_lost: gpu.watch_loss(),
+            #[cfg(feature = "mesh3d")]
+            msaa4_support: crate::msaa4_support(&gpu.adapter, &gpu.device),
             gpu,
             surface,
             scene,
@@ -395,80 +395,6 @@ impl Renderer {
         self.surface.as_ref()
     }
 
-    /// The low-resolution scene target of the last frame (the zoom step's cached target while
-    /// a zoom step is drawn).
-    pub fn scene_target(&self) -> &SceneTarget {
-        self.scene.current()
-    }
-
-    /// The scene-size cache after the last frame (tests and diagnostics).
-    #[doc(hidden)]
-    pub fn scene_cache_stats(&self) -> SceneCacheStats {
-        let sizes = self.scene.sizes();
-        let mut slots = [None; 4];
-        slots[..SCENE_SLOTS].copy_from_slice(&sizes);
-        SceneCacheStats {
-            slots,
-            current: self.scene.current_index(),
-            allocations: self.scene.allocations()
-                + self
-                    .composites
-                    .iter()
-                    .map(CompositePass::allocations)
-                    .sum::<u64>()
-                + self.look.slot_allocations(),
-        }
-    }
-
-    /// What the look did last frame.
-    pub fn look_stats(&self) -> LookFrameStats {
-        self.look.stats
-    }
-
-    /// Bytes in resident World2d packed occlusion maps and their shared depth
-    /// attachments, excluding driver allocation overhead. Zero outside Lit.
-    pub fn proxy_occlusion_texture_bytes(&self) -> u64 {
-        self.look.occlusion.as_ref().map_or(
-            0,
-            crate::lighting::occlusion_pass::OcclusionPass::texture_bytes,
-        )
-    }
-
-    /// Last frame's packed World2d light-space map, its world rectangle, shadow
-    /// offset per unit height and directional light entity id. The RG and BA
-    /// pairs are little-endian 16-bit height (1/16 px) and group id.
-    pub fn proxy_occlusion_map(
-        &self,
-        index: usize,
-    ) -> Option<(crate::lighting::cpu::IRect, glam::Vec2, u64, &wgpu::Texture)> {
-        self.look.occlusion.as_ref()?.texture(index)
-    }
-
-    /// The R8 shadow mask of the last frame that drew shadows (tests).
-    pub fn shadow_mask(&self) -> Option<&wgpu::Texture> {
-        self.look.shadow.as_ref().and_then(ShadowPass::mask_texture)
-    }
-
-    /// The native-resolution intermediate, once allocated (tests).
-    pub fn post_target(&self) -> Option<&PostTarget> {
-        self.look.post.target()
-    }
-
-    #[doc(hidden)]
-    pub fn bloom_level0(&self) -> Option<&wgpu::Texture> {
-        self.look.post.bloom_level0()
-    }
-
-    /// The sprite batcher (instances and batches of the last frame).
-    pub fn sprite_batcher(&self) -> &SpriteBatcher {
-        &self.sprites
-    }
-
-    /// UI canvas used by the last frame's `Ui` phase.
-    pub fn ui_target(&self) -> Option<UiTarget> {
-        self.ui_target
-    }
-
     /// Installs or removes the [`OverlayPass`] executed during [`RenderPhase::DebugOverlay`].
     pub fn set_overlay_pass(&mut self, pass: Option<Box<dyn OverlayPass>>) {
         self.overlay_pass = pass;
@@ -477,14 +403,6 @@ impl Renderer {
     /// Returns `true` when an [`OverlayPass`] is currently attached.
     pub fn has_overlay_pass(&self) -> bool {
         self.overlay_pass.is_some()
-    }
-
-    /// Per-frame 3D counters of the last frame (`default` when `Route A2` was inactive).
-    #[cfg(feature = "mesh3d")]
-    pub fn mesh3d_stats(&self) -> crate::mesh3d::Mesh3dFrameStats {
-        self.mesh3d
-            .as_ref()
-            .map_or_else(Default::default, crate::mesh3d::Mesh3dState::stats)
     }
 
     /// Consumes window resize / scale-factor events and image / palette / 3D change events.
@@ -691,6 +609,29 @@ impl Renderer {
             output_format,
             self.gpu.max_texture_dimension(),
         );
+        #[cfg(feature = "mesh3d")]
+        let scene3d = render_world.get::<crate::mesh3d::ExtractedScene3d>();
+        #[cfg(feature = "mesh3d")]
+        let native_plan = if let Some(resolution @ engine_mesh::RenderResolution3d::Native { .. }) =
+            scene3d.map(|scene| scene.camera.camera.resolution)
+        {
+            // Validate the actual request, even when the pixel layout would clamp it.
+            let mut layout = base_plan.layout;
+            layout.surface_size = output_size;
+            match crate::mesh3d::NativePlan::new(
+                &layout,
+                resolution,
+                self.gpu.max_texture_dimension(),
+                self.msaa4_support,
+            ) {
+                Ok(plan) => Some(plan),
+                Err(error) => return self.reject_native_frame(error, output_format),
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "mesh3d")]
+        let native_3d = native_plan.is_some();
         // A zoom step draws the zoomed layout; everything else keeps the base plan (camera
         // ADR-0009 §10). Without `ExtractedViewZoom` the frame path is unchanged.
         let zoom = render_world
@@ -729,18 +670,13 @@ impl Renderer {
             }
             self.look.evict_slots(evicted);
         }
-        #[cfg(feature = "mesh3d")]
-        let scene3d = render_world.get::<crate::mesh3d::ExtractedScene3d>();
-        #[cfg(feature = "mesh3d")]
-        let route_a2 = scene3d.is_some();
-
         let view = SceneView::new(
             camera.position,
             camera.zoom.saturating_mul(density),
             scene_size,
         );
         #[cfg(feature = "mesh3d")]
-        let (shift, sub_texel_frac) = if route_a2 {
+        let (shift, sub_texel_frac) = if scene3d.is_some() && !native_3d {
             (IVec2::ZERO, glam::Vec2::ZERO)
         } else {
             (
@@ -761,7 +697,7 @@ impl Renderer {
             .map_or(&[][..], |s| s.sprites.as_slice());
         let oblique_data = render_world.get::<crate::oblique::ExtractedObliqueMeshes>();
         #[cfg(feature = "mesh3d")]
-        let oblique_data = oblique_data.filter(|_| !route_a2);
+        let oblique_data = oblique_data.filter(|_| scene3d.is_none());
         #[cfg(feature = "materials")]
         if let Some(library) = res.get::<crate::material::MaterialLibrary>() {
             self.post_registry
@@ -799,9 +735,11 @@ impl Renderer {
         let extras = merged.as_ref().or(extras);
         let extras = extras.filter(|e| e.active());
         let fallback;
+        #[cfg(not(feature = "mesh3d"))]
+        let native_3d = false;
         let look = if let Some(look) = render_world.get::<ExtractedLook>() {
             Some(look)
-        } else if extras.is_some() || oblique_data.is_some() {
+        } else if extras.is_some() || oblique_data.is_some() || native_3d {
             fallback = ExtractedLook {
                 settings: Default::default(),
                 globals: crate::FrameGlobals::from_time(res.get()),
@@ -815,6 +753,15 @@ impl Renderer {
             ActiveLook::resolve(l, Some(self.gpu.backend()))
         });
         active.force_post_target |= extras.is_some();
+        #[cfg(feature = "mesh3d")]
+        if native_3d {
+            // A native camera always owns a PostTarget, even without a LookPlugin.
+            // Its meshes carry their own lights and atmospheric height fog.
+            active.force_post_target = true;
+            active.fog = false;
+            active.shadows = false;
+            active.lighting = LightingTier::Off;
+        }
         let casters = render_world
             .get::<ExtractedShadowCasters>()
             .map_or(&[][..], |c| c.casters.as_slice());
@@ -841,7 +788,12 @@ impl Renderer {
             active.lighting == LightingTier::Lit || oblique_data.is_some(),
         );
         #[cfg(feature = "mesh3d")]
-        let (active, lights) = Self::filter_look_for_route_a2(active, lights, route_a2);
+        let (active, lights) = Self::filter_3d_look(
+            active,
+            lights,
+            scene3d.is_some(),
+            native_3d && sprite_stats.drawn > 0,
+        );
         if let Some(meshes) = oblique_data {
             self.oblique
                 .get_or_insert_with(|| crate::oblique::ObliquePass::new(&self.gpu, &self.sprites))
@@ -851,7 +803,7 @@ impl Renderer {
             .get::<crate::particles::ExtractedParticles>()
             .filter(|data| !data.is_empty());
         #[cfg(feature = "mesh3d")]
-        let particle_data = particle_data.filter(|_| !route_a2);
+        let particle_data = particle_data.filter(|_| scene3d.is_none());
         if let Some(data) = particle_data {
             self.particles
                 .get_or_insert_with(|| {
@@ -898,7 +850,9 @@ impl Renderer {
                     .unwrap_or_default(),
                 rig,
                 #[cfg(feature = "mesh3d")]
-                world2d: !route_a2,
+                world2d: scene3d.is_none(),
+                #[cfg(feature = "mesh3d")]
+                native_3d,
                 #[cfg(not(feature = "mesh3d"))]
                 world2d: true,
                 lit: lit.map_or(&[], |s| s.sprites.as_slice()),
@@ -916,24 +870,51 @@ impl Renderer {
             .get::<crate::extract::ExtractedSpriteMasks>()
             .map_or(&[][..], |m| m.masks.as_slice());
         #[cfg(feature = "mesh3d")]
-        let mask_graded = !route_a2 && self.look.grade_share().is_some();
+        let mask_graded = scene3d.is_none() && self.look.grade_share().is_some();
         #[cfg(not(feature = "mesh3d"))]
         let mask_graded = self.look.grade_share().is_some();
         self.sprites
             .prepare_masks(&self.gpu, &view, sprite_masks, assets, mask_graded);
-        // ADR-0010 §4.1.2 & M5: Route A2 suppresses 2D `PostLights` discs & 2D `PostFog` plane
-        // fog while allowing `PostBloom` on `PostTarget` for 3D HDR emissive halos. Split-field
-        // `Self::prepare_route_a2_scene3d` lives in the EOF `#[cfg(feature = "mesh3d")]` block
-        // (line-count-balanced to 35 lines across 623..=657 for `sprites.wasm` SHA-256 parity).
         #[cfg(feature = "mesh3d")]
-        Self::prepare_route_a2_scene3d(
+        if let Some(scene) = scene3d.filter(|_| native_3d)
+            && (!use_post
+                || self
+                    .look
+                    .post
+                    .target()
+                    .is_none_or(|post| post.size() != output_size))
+        {
+            return self.reject_native_frame(
+                crate::mesh3d::NativeTargetError {
+                    code: "native_post_target_unavailable",
+                    output: output_size,
+                    resolution: scene.camera.camera.resolution,
+                    max_edge: self.gpu.max_texture_dimension(),
+                    hint: "Recreate the output-sized post target before rendering again.",
+                },
+                output_format,
+            );
+        }
+        #[cfg(feature = "mesh3d")]
+        Self::prepare_scene3d(
             &mut self.mesh3d,
             &self.gpu,
             self.scene.current(),
             scene3d,
+            native_plan,
             viewport.clear_color,
             assets,
         );
+        #[cfg(feature = "mesh3d")]
+        if self.mesh3d_stats().limit_error.is_some() {
+            self.look.stats = Default::default();
+            return RenderFrameStats {
+                backend: Some(self.gpu.backend()),
+                output_size,
+                output_format: Some(output_format),
+                ..Default::default()
+            };
+        }
         // `assets` must not be used below this line: `composite_index` takes `&mut self`.
 
         // Into the PostTarget the composite writes raw bytes and the raw bar colour (ADR-0006).
@@ -966,6 +947,25 @@ impl Renderer {
             Some(_) => composite_plan.clear_color(opaque_bar),
             None => composite_plan.clear_color(viewport.clear_color),
         };
+        // A pure native frame has no sprite pass. Leave both the binding
+        // cache and the uniform buffer alone in that case.
+        #[cfg(feature = "mesh3d")]
+        if !native_3d || sprite_stats.drawn > 0 {
+            let composite = &mut self.composites[ci];
+            composite.prepare_cached(
+                &self.gpu.device,
+                &self.gpu.queue,
+                self.scene.current(),
+                &uniform,
+                composite_clear,
+            );
+            if native_3d {
+                composite.prepare_overlay(&self.gpu.device);
+            }
+        }
+        // The default renderer has only the scene composite and requires
+        // no additional pipeline or per-frame dispatch.
+        #[cfg(not(feature = "mesh3d"))]
         self.composites[ci].prepare_cached(
             &self.gpu.device,
             &self.gpu.queue,
@@ -974,7 +974,6 @@ impl Renderer {
             composite_clear,
         );
         self.composites[ci].set_scissor(zoom_frame.map(|z| z.base_scissor));
-
         let mut encoder = self
             .gpu
             .device
@@ -988,7 +987,7 @@ impl Renderer {
         #[cfg(feature = "profiling")]
         let measure = {
             #[cfg(feature = "mesh3d")]
-            let world2d = !route_a2;
+            let world2d = scene3d.is_none();
             #[cfg(not(feature = "mesh3d"))]
             let world2d = true;
             world2d
@@ -1009,35 +1008,36 @@ impl Renderer {
             }
             match phase {
                 #[cfg(feature = "mesh3d")]
-                RenderPhase::Opaque3d if route_a2 => {
+                RenderPhase::Opaque3d if scene3d.is_some() => {
                     if let Some(state) = self.mesh3d.as_ref() {
-                        draw_calls += state.encode_route_a2(&mut encoder, self.scene.current());
+                        draw_calls += match self.look.post.target().filter(|_| native_3d) {
+                            Some(post) => state.encode_native(&mut encoder, post),
+                            None => state.encode_route_a2(&mut encoder, self.scene.current()),
+                        };
                     }
                 }
                 #[cfg(feature = "mesh3d")]
-                RenderPhase::World2d if route_a2 => {
-                    // ADR-0010 §4.1.2: skip World2d completely when no 2D overlay sprites exist;
-                    // otherwise composite 2D overlay sprites over Opaque3d with LoadOp::Load.
+                RenderPhase::World2d if scene3d.is_some() => {
                     if sprite_stats.drawn > 0 {
-                        draw_calls += match self.look.shadow.as_ref().filter(|s| s.has_work()) {
-                            Some(shadow) => {
-                                let mask = shadow.encode_mask(&mut encoder, &self.sprites);
-                                self.look.stats.shadow_draws = mask + 1;
-                                self.look.stats.extra_passes += 1;
-                                mask + encode_world_2d_overlay_pass_split(
-                                    &mut encoder,
-                                    self.scene.current(),
-                                    &self.sprites,
-                                    |pass| shadow.encode_resolve(pass),
-                                )
-                            }
-                            None => encode_world_2d_overlay_pass(
-                                &mut encoder,
-                                self.scene.current(),
-                                &self.sprites,
-                            ),
-                        };
+                        draw_calls += self.draw_sprite_overlay(&mut encoder, native_3d);
                     }
+                }
+                #[cfg(feature = "mesh3d")]
+                RenderPhase::LightingAndGrade if native_3d => {}
+                #[cfg(feature = "mesh3d")]
+                RenderPhase::Transition if native_3d && sprite_stats.drawn == 0 => {}
+                #[cfg(feature = "mesh3d")]
+                RenderPhase::CompositeUpscale if native_3d => {
+                    if sprite_stats.drawn > 0
+                        && let Some(post) = self.look.post.target()
+                    {
+                        draw_calls += self.composites[ci].encode_overlay(
+                            &mut encoder,
+                            post,
+                            self.look.post.frame().scissor,
+                        );
+                    }
+                    draw_calls += self.look.encode_native_grade(&mut encoder);
                 }
                 RenderPhase::Opaque3d => {
                     if let Some(maps) = &self.look.occlusion {
@@ -1260,6 +1260,8 @@ impl Renderer {
 
         RenderFrameStats {
             rendered: true,
+            #[cfg(feature = "mesh3d")]
+            native_target_error: None,
             backend: Some(self.gpu.backend()),
             output_size: plan.layout.surface_size,
             output_format: Some(output_format),
@@ -1296,10 +1298,8 @@ enum RendererInit {
     Failed,
 }
 
-fn spawn_init<F>(future: F)
-where
-    F: std::future::Future<Output = ()> + 'static,
-{
+/// Browser device creation must return to its event loop before the future can resolve.
+fn spawn_init<F: std::future::Future<Output = ()> + 'static>(future: F) {
     #[cfg(not(target_family = "wasm"))]
     pollster::block_on(future);
     #[cfg(target_family = "wasm")]
@@ -1480,14 +1480,36 @@ fn encode_world_2d_overlay_pass_split(
 
 #[cfg(feature = "mesh3d")]
 impl Renderer {
-    #[inline]
-    fn filter_look_for_route_a2(
+    fn draw_sprite_overlay(&mut self, encoder: &mut wgpu::CommandEncoder, native: bool) -> u32 {
+        let scene = self.scene.current();
+        if native {
+            // Straight-alpha sprites accumulate premultiplied colour and coverage
+            // in the pixel canvas. Empty texels must leave the 3D image alone.
+            return encode_world_2d_pass(encoder, scene, &self.sprites, Color::TRANSPARENT);
+        }
+        match self.look.shadow.as_ref().filter(|s| s.has_work()) {
+            Some(shadow) => {
+                let mask = shadow.encode_mask(encoder, &self.sprites);
+                self.look.stats.shadow_draws = mask + 1;
+                self.look.stats.extra_passes += 1;
+                mask + encode_world_2d_overlay_pass_split(encoder, scene, &self.sprites, |pass| {
+                    shadow.encode_resolve(pass)
+                })
+            }
+            None => encode_world_2d_overlay_pass(encoder, scene, &self.sprites),
+        }
+    }
+
+    fn filter_3d_look(
         mut active: ActiveLook,
         lights: &[crate::look::ExtractedLight],
-        route_a2: bool,
+        has_3d: bool,
+        native_overlay: bool,
     ) -> (ActiveLook, &[crate::look::ExtractedLight]) {
-        if route_a2 {
-            active.lights = false;
+        if has_3d {
+            // A 3D lamp is already shaded on the mesh. Only explicitly authored
+            // overlay glows may reach PostLights on a native frame.
+            active.lights &= native_overlay;
             active.fog = false;
             (active, &[])
         } else {
@@ -1495,17 +1517,41 @@ impl Renderer {
         }
     }
 
-    fn prepare_route_a2_scene3d(
+    fn reject_native_frame(
+        &mut self,
+        error: crate::mesh3d::NativeTargetError,
+        format: wgpu::TextureFormat,
+    ) -> RenderFrameStats {
+        if let Some(state) = &mut self.mesh3d {
+            state.reset_inactive_frame(&self.gpu.device);
+        }
+        self.look.stats = Default::default();
+        log::error!("{error}");
+        RenderFrameStats {
+            backend: Some(self.gpu.backend()),
+            output_size: error.output,
+            output_format: Some(format),
+            native_target_error: Some(error),
+            ..Default::default()
+        }
+    }
+
+    fn prepare_scene3d(
         mesh3d: &mut Option<crate::mesh3d::Mesh3dState>,
         gpu: &GpuContext,
         scene_target: &SceneTarget,
         scene3d: Option<&crate::mesh3d::ExtractedScene3d>,
+        native_plan: Option<crate::mesh3d::NativePlan>,
         clear_color: Color,
         assets: &AssetServer,
     ) {
-        if let Some(extracted_3d) = scene3d {
+        if let Some(scene) = scene3d {
             let state = mesh3d.get_or_insert_with(|| crate::mesh3d::Mesh3dState::new(gpu));
-            state.prepare(gpu, extracted_3d, scene_target, clear_color, assets);
+            if let Some(plan) = native_plan {
+                state.prepare_native(gpu, scene, plan, clear_color, assets);
+            } else {
+                state.prepare(gpu, scene, scene_target, clear_color, assets);
+            }
         } else if let Some(state) = mesh3d.as_mut() {
             state.reset_inactive_frame(&gpu.device);
         }
@@ -1539,6 +1585,97 @@ impl Renderer {
             0,
             crate::mesh3d::Mesh3dState::shadow_frame_bind_group_generation,
         )
+    }
+}
+
+// Frame diagnostics and readback accessors live outside the draw sequence.
+impl Renderer {
+    /// The low-resolution scene target of the last frame (the zoom step's cached target while
+    /// a zoom step is drawn).
+    pub fn scene_target(&self) -> &SceneTarget {
+        self.scene.current()
+    }
+
+    /// The scene-size cache after the last frame (tests and diagnostics).
+    #[doc(hidden)]
+    pub fn scene_cache_stats(&self) -> SceneCacheStats {
+        let sizes = self.scene.sizes();
+        let mut slots = [None; 4];
+        slots[..SCENE_SLOTS].copy_from_slice(&sizes);
+        SceneCacheStats {
+            slots,
+            current: self.scene.current_index(),
+            allocations: self.scene.allocations()
+                + self
+                    .composites
+                    .iter()
+                    .map(CompositePass::allocations)
+                    .sum::<u64>()
+                + self.look.slot_allocations(),
+        }
+    }
+
+    /// What the look did last frame.
+    pub fn look_stats(&self) -> LookFrameStats {
+        self.look.stats
+    }
+
+    /// Bytes in resident World2d packed occlusion maps and their shared depth
+    /// attachments, excluding driver allocation overhead. Zero outside Lit.
+    pub fn proxy_occlusion_texture_bytes(&self) -> u64 {
+        self.look.occlusion.as_ref().map_or(
+            0,
+            crate::lighting::occlusion_pass::OcclusionPass::texture_bytes,
+        )
+    }
+
+    /// Last frame's packed World2d light-space map, its world rectangle, shadow
+    /// offset per unit height and directional light entity id. The RG and BA
+    /// pairs are little-endian 16-bit height (1/16 px) and group id.
+    pub fn proxy_occlusion_map(
+        &self,
+        index: usize,
+    ) -> Option<(crate::lighting::cpu::IRect, glam::Vec2, u64, &wgpu::Texture)> {
+        self.look.occlusion.as_ref()?.texture(index)
+    }
+
+    /// The R8 shadow mask of the last frame that drew shadows (tests).
+    pub fn shadow_mask(&self) -> Option<&wgpu::Texture> {
+        self.look.shadow.as_ref().and_then(ShadowPass::mask_texture)
+    }
+
+    /// The native-resolution intermediate, once allocated (tests).
+    pub fn post_target(&self) -> Option<&PostTarget> {
+        self.look.post.target()
+    }
+
+    #[doc(hidden)]
+    pub fn bloom_level0(&self) -> Option<&wgpu::Texture> {
+        self.look.post.bloom_level0()
+    }
+
+    /// The sprite batcher (instances and batches of the last frame).
+    pub fn sprite_batcher(&self) -> &SpriteBatcher {
+        &self.sprites
+    }
+
+    /// UI canvas used by the last frame's `Ui` phase.
+    pub fn ui_target(&self) -> Option<UiTarget> {
+        self.ui_target
+    }
+
+    /// Four-sample support for the native 3D route on the current device.
+    #[cfg(feature = "mesh3d")]
+    pub fn msaa4_support(&self) -> crate::Msaa4Support {
+        self.msaa4_support
+    }
+
+    /// Per-frame 3D counters of the last frame (`default` when 3D was inactive).
+    #[cfg(feature = "mesh3d")]
+    pub fn mesh3d_stats(&self) -> crate::mesh3d::Mesh3dFrameStats {
+        self.mesh3d
+            .as_ref()
+            .map_or_else(Default::default, crate::mesh3d::Mesh3dState::stats)
     }
 }
 

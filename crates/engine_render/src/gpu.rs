@@ -480,6 +480,68 @@ impl SurfaceState {
     }
 }
 
+/// Render-target support on the actual device used to create the renderer.
+#[cfg(feature = "mesh3d")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Msaa4Support {
+    /// Four samples with hardware resolve to a single-sampled RGBA8 texture.
+    pub color_resolve: bool,
+    /// Four samples on the render-only Depth24Plus attachment.
+    pub depth: bool,
+}
+
+/// Use exactly the format feature set wgpu validates on this device. The adapter
+/// can support more than an embedded device such as Studio's requested.
+#[cfg(feature = "mesh3d")]
+pub fn msaa4_support(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Msaa4Support {
+    let features = device.features();
+    let use_adapter = features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        || !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+    let format = |f: wgpu::TextureFormat| {
+        if use_adapter {
+            adapter.get_texture_format_features(f)
+        } else {
+            f.guaranteed_format_features(features)
+        }
+    };
+    Msaa4Support::from_formats(
+        format(crate::post::PostTarget::FORMAT),
+        format(crate::mesh3d::NATIVE_DEPTH_FORMAT),
+    )
+}
+
+#[cfg(feature = "mesh3d")]
+impl Msaa4Support {
+    pub(crate) fn from_formats(
+        color: wgpu::TextureFormatFeatures,
+        depth: wgpu::TextureFormatFeatures,
+    ) -> Self {
+        use wgpu::{TextureFormatFeatureFlags as Flags, TextureUsages as Usage};
+        let multisample = |f: wgpu::TextureFormatFeatures| {
+            f.allowed_usages.contains(Usage::RENDER_ATTACHMENT)
+                && f.flags.contains(Flags::MULTISAMPLE_X4)
+        };
+        Self {
+            color_resolve: multisample(color) && color.flags.contains(Flags::MULTISAMPLE_RESOLVE),
+            depth: multisample(depth),
+        }
+    }
+
+    /// First missing capability, in the same order for every client.
+    pub fn fallback_reason(self) -> Option<&'static str> {
+        if !self.color_resolve {
+            Some("msaa4_color_unsupported")
+        } else if !self.depth {
+            Some("msaa4_depth_unsupported")
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

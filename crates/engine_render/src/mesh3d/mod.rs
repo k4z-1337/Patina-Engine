@@ -35,5 +35,7 @@ pub use extract::{
 };
 pub use gpu_cache::{CpuMipLevel, Mesh3dGpuCache, build_cpu_mipmap_chain};
 pub use pass::{
-    MESH3D_WGSL, Mesh3dFrameStats, Mesh3dState, RenderStats3d, SHADOW3D_WGSL, SKY3D_WGSL, Tonemap3d,
+    MESH3D_WGSL, Mesh3dFrameStats, Mesh3dLimitError, Mesh3dState, NativeTargetError, RenderStats3d,
+    SHADOW3D_WGSL, SKY3D_WGSL, Tonemap3d,
 };
+pub(crate) use pass::{NATIVE_DEPTH_FORMAT, NativePlan};

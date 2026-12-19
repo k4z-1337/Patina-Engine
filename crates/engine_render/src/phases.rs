@@ -108,6 +108,21 @@ impl RenderPhase {
         }
     }
 
+    /// Resolution for a selected 3D camera. The overlay still uses a pixel canvas.
+    /// Native grading runs during [`Self::CompositeUpscale`] after the overlay.
+    #[cfg(feature = "mesh3d")]
+    pub const fn resolution_for_camera(
+        self,
+        resolution: engine_mesh::RenderResolution3d,
+    ) -> PhaseResolution {
+        match (self, resolution) {
+            (Self::Opaque3d, engine_mesh::RenderResolution3d::Native { .. }) => {
+                PhaseResolution::Native
+            }
+            _ => self.resolution(),
+        }
+    }
+
     /// Whether the phase records GPU work in this build configuration.
     pub const fn is_implemented(self) -> bool {
         true

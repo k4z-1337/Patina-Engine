@@ -11,8 +11,8 @@ use engine_core::{
 use engine_ecs::{Children, Name, Parent};
 use engine_mesh::{
     Camera3d, DirectionalShadowConfig3d, GltfSceneAsset, HeightFogSettings3d,
-    MAX_GLTF_HIERARCHY_DEPTH, Mesh3d, MeshAsset, MeshInstanceGpu, RenderResolution3d,
-    ShadowCascadeCount3d, SkyDomeSettings3d, SkyMode3d, StandardMaterial3d, is_mirrored_winding,
+    MAX_GLTF_HIERARCHY_DEPTH, Mesh3d, MeshAsset, MeshInstanceGpu, ShadowCascadeCount3d,
+    SkyDomeSettings3d, SkyMode3d, StandardMaterial3d, is_mirrored_winding,
 };
 use glam::{Mat4, Vec2, Vec3};
 
@@ -39,7 +39,6 @@ pub const MAX_LOCAL_LIGHTS_3D: usize = 32;
 /// container entities) preserves its full ancestor chain cleanly.
 pub const MAX_HIERARCHY_DEPTH_3D: usize = MAX_GLTF_HIERARCHY_DEPTH + 16;
 
-static WARNED_NATIVE_RESOLUTION_PRE_M7: AtomicBool = AtomicBool::new(false);
 static WARNED_HIERARCHY_OVERFLOW_OR_CYCLE_3D: AtomicBool = AtomicBool::new(false);
 
 /// Optional `Resources` configuration activating Milestone `M4` stabilized directional cascaded
@@ -725,20 +724,10 @@ pub fn extract_mesh3d(world: &World, res: &Resources, render_world: &mut Resourc
         best
     };
 
-    let Some((_, cam_bits, cam_entity, mut camera)) = winning_camera_entity else {
+    let Some((_, cam_bits, cam_entity, camera)) = winning_camera_entity else {
         render_world.remove::<ExtractedScene3d>();
         return;
     };
-
-    if matches!(camera.resolution, RenderResolution3d::Native { .. }) {
-        if !WARNED_NATIVE_RESOLUTION_PRE_M7.swap(true, Ordering::Relaxed) {
-            log::warn!(concat!(
-                "engine_render::mesh3d: RenderResolution3d::Native lands in M7; falling back to ",
-                "Route A2 (PixelArtSceneTarget) until M7"
-            ));
-        }
-        camera.resolution = RenderResolution3d::PixelArtSceneTarget;
-    }
 
     // Reuse previous frame's vectors & interpolation memoization allocations when already active.
     let mut scene = render_world

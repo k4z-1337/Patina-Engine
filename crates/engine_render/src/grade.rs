@@ -1,4 +1,4 @@
-//! `LightingAndGrade`: 3D-LUT colour grade of the `SceneTarget` at internal resolution.
+//! 3D-LUT colour grade of the internal scene or the combined native 3D frame.
 //!
 //! LUT strip: an [`ImageAsset`] `N*N` wide, `N` tall (`2 <= N <= 45`, so the strip stays within
 //! the 2048 px WebGL2 downlevel texture limit; default 32 = 1024x32). Texel `(b*N + r, g)`
@@ -169,8 +169,8 @@ struct LutTexture {
     size: u32,
 }
 
-/// The scene-sized part of the grade for one scene-cache slot: the scratch copy of the scene
-/// and the bind group that reads it (keyed by the two LUT ids).
+/// A slot's scratch copy and its bind group, keyed by the two LUT ids.
+/// Both match the dimensions of the input to this grade.
 #[derive(Debug)]
 struct GradeSlot {
     /// The slot id (`SlotRef::id`) the entry was built for.
@@ -343,12 +343,12 @@ impl GradePass {
         Some(size)
     }
 
-    /// Uploads LUTs, the uniform and the bind group of `slot`, the scene-cache slot `scene`
-    /// belongs to. `false` = nothing to record this frame.
+    /// Prepare the scratch copy at the actual input texture size.
     pub(crate) fn prepare(
         &mut self,
         gpu: &GpuContext,
-        scene: &SceneTarget,
+        #[cfg(not(feature = "mesh3d"))] scene: &SceneTarget,
+        #[cfg(feature = "mesh3d")] size: UVec2,
         slot: SlotRef,
         s: &GradeSettings,
         assets: &AssetServer,
@@ -376,6 +376,7 @@ impl GradePass {
             },
             None => None,
         };
+        #[cfg(not(feature = "mesh3d"))]
         let size = scene.size();
         let stale = self
             .slots
@@ -410,8 +411,7 @@ impl GradePass {
             );
             self.allocations += 1;
         }
-        let key = (a_id, b_id.unwrap_or(a_id));
-        let luts = &self.luts;
+        let (key, luts) = ((a_id, b_id.unwrap_or(a_id)), &self.luts);
         let Some(entry) = self.slots.get_mut(slot.index) else {
             return false;
         };
@@ -542,6 +542,45 @@ impl GradePass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, bind_group, &[]);
         pass.draw(0..3, 0..1);
+        1
+    }
+
+    /// The resolved PostTarget uses the same raw RGBA8 format as SceneTarget.
+    /// Keep the full-size viewport for the LUT's 1:1 source lookup and load the
+    /// existing bars outside the aperture instead of running their colour through it.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn encode_native(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &crate::post::PostTarget,
+        scissor: [u32; 4],
+    ) -> u32 {
+        let Some(GradeSlot {
+            size,
+            texture: scratch,
+            bind_group: Some((_, bind_group)),
+            ..
+        }) = self.slots.get(self.current).filter(|_| self.ready)
+        else {
+            return 0;
+        };
+        if *size != target.size() || scissor[2] == 0 || scissor[3] == 0 {
+            return 0;
+        }
+        encoder.copy_texture_to_texture(
+            target.texture().as_image_copy(),
+            scratch.as_image_copy(),
+            target.texture().size(),
+        );
+        crate::post::fullscreen_pass(
+            encoder,
+            "native_grade_pass",
+            target.view(),
+            wgpu::LoadOp::Load,
+            &self.pipeline,
+            &[bind_group],
+            Some(scissor),
+        );
         1
     }
 }

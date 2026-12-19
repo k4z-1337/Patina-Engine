@@ -123,9 +123,9 @@ pub enum RenderResolution3d {
     /// Renders into `PostTarget` at native output resolution with optional `4x` MSAA (`M7` route;
     /// MSAA depth is strictly `RENDER_ATTACHMENT`-only with `StoreOp::Discard` for WebGL2 safety).
     Native {
-        /// Render-scale multiplier clamped to `0.25..=2.0` (`1.0` = full window resolution).
+        /// Render-scale multiplier. Accepted range `0.25..=2.0` (`1.0` = full window resolution).
         scale_factor: f32,
-        /// Sample count sanitized to `1` or `4`.
+        /// Request `1` or `4`. The renderer reports a single-sample fallback when needed.
         msaa_samples: u32,
     },
 }
