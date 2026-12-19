@@ -17,3 +17,5 @@ testdata/upgrade/constructed/tile-filter-v1/scenes/loom.scene.json -text
 testdata/upgrade/constructed/tile-filter-v1/prefabs/loom.prefab.json -text
 # The recovery test reopens an archived v1 journal byte for byte.
 testdata/upgrade/constructed/upgrade-record-v1/record.json -text
+# The f32-overflow v3 map and prefab must reopen byte for byte, unrewritten, on every OS.
+testdata/upgrade/constructed/f32-overflow-v3/** -text
