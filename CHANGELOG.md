@@ -4,17 +4,23 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
-- On the Studio workspace branch, the project chooser, scene list, inspector,
-  script tabs and custom title bar share a new desktop layout. Open Stats for
+- The project chooser, scene list, inspector, script tabs and custom title
+  bar share a new desktop layout. Open Stats for
   frame measurements and a text export. The MCP menu shows live sharing
   activity and read-only setup instructions. Launch without arguments to
   choose a project. The chooser and Stats panel adapt to high zoom. Closing
   a window now accounts for text pasted in the same frame. The file list
-  stays in place when painting or undoing a tile.
+  stays in place when painting or undoing a tile. `Ctrl+Shift+F` finds a
+  file and `Ctrl+Shift+E` focuses the tree. During Play, `F9` pauses and
+  opens Comments. The Windows executable carries the Patina icon.
 - `viewport` reports the last displayed Studio frame and accepts reversible
   workspace changes. `session_info.host_activity` remains available when the
   shared map is in the background. Rust clients matching `ViewportOp` should
   handle `SetDiagnostics` and `Studio`. Send JSON objects with named fields.
+  `viewport.studio` covers the workspace controls, including `files_focus`
+  (`search`, `tree` or `none`), `comment_paused` and `playing`; Play and
+  pause need the execute grant. `display.stats` carries the frame ID as a
+  decimal string and the Stats export text as `log_text`.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;
