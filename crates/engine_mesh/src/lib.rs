@@ -11,9 +11,22 @@
 //! front-face winding (`FrontFace::Ccw`).
 
 pub mod gltf_loader;
+pub mod light3d;
 pub mod material;
 pub mod primitives;
+
+mod authored_camera;
+pub use authored_camera::{
+    AuthoredCamera3d, AuthoredProjection3d, AuthoredResolution3d, AuthoredSkyMode3d, Camera3dError,
+};
+
 pub mod projection;
+
+mod render_resources3d;
+pub use render_resources3d::{
+    AuthoredLighting3d, AuthoredRenderResources3d, AuthoredShadows3d, AuthoredSkyLight3d,
+};
+
 pub mod shadow;
 pub mod vertex;
 
@@ -850,6 +863,9 @@ pub use gltf_loader::{
     decode_glb_bytes_with_stats, decode_png_bytes_with_metadata_policy,
     encode_mesh_glb_with_node_matrix, encode_multi_node_glb, encode_single_mesh_glb,
     load_glb_from_bytes,
+};
+pub use light3d::{
+    AuthoredLight3d, Light3d, Light3dError, LightKind3d, sanitize_spot_cone_cosines,
 };
 pub use material::{
     AlphaMode3d, MAT_TEX_BASE_COLOR, MAT_TEX_EMISSIVE, MAT_TEX_METALLIC_ROUGHNESS, MAT_TEX_NORMAL,

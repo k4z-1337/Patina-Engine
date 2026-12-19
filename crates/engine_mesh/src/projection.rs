@@ -57,14 +57,10 @@ impl Projection3d {
             1.0
         };
         match *self {
-            Self::Perspective {
-                fov_y_radians,
-                near,
-                far,
-            } => {
+            Self::Perspective { fov_y_radians, .. } => {
                 let fov = f64::from(fov_y_radians.clamp(0.01, std::f32::consts::PI - 0.01));
-                let n = f64::from(near.max(1e-4));
-                let f = f64::from(far.max((n as f32) + 1e-3));
+                let (near, far) = self.near_far();
+                let (n, f) = (f64::from(near), f64::from(far));
                 let g = 1.0 / libm::tan(fov * 0.5);
                 let inv_nf = 1.0 / (n - f);
                 Mat4::from_cols(
@@ -104,7 +100,10 @@ impl Projection3d {
         match *self {
             Self::Perspective { near, far, .. } => {
                 let n = near.max(1e-4);
-                (n, far.max(n + 1e-3))
+                // The authored metre gap was checked in f64. Repeating the
+                // addition in f32 can round past a valid narrowed far plane.
+                let f = if far > n { far } else { n + 1e-3 };
+                (n, f)
             }
             Self::Orthographic { near, far, .. } => {
                 let f = if far > near + 1e-4 { far } else { near + 1.0 };
@@ -564,6 +563,29 @@ mod tests {
     use crate::primitives::{box_mesh, capsule, cylinder, icosphere, plane, torus, uv_sphere};
     use crate::vertex::{MeshAsset, is_mirrored_winding};
     use engine_core::world_space::{quat_xyh_to_yup, yup_to_xyh};
+
+    #[test]
+    fn perspective_preserves_valid_narrowed_depth_planes() {
+        let near = 0.004_f32;
+        let far = 0.005_f32;
+        assert!(near + 0.001_f32 > far);
+        let projection = Projection3d::Perspective {
+            fov_y_radians: 1.0,
+            near,
+            far,
+        };
+        assert_eq!(projection.near_far(), (near, far));
+        let projected = projection.matrix(1.0);
+        let depth = f64::from(far) / (f64::from(near) - f64::from(far));
+        // Both operands are known constants with bounded depth near -5.
+        assert_eq!(projected.z_axis.z.to_bits(), (depth as f32).to_bits());
+        let reversed = Projection3d::Perspective {
+            fov_y_radians: 1.0,
+            near,
+            far: 0.0,
+        };
+        assert_eq!(reversed.near_far(), (near, near + 0.001_f32));
+    }
 
     #[test]
     fn perspective_and_frustum_enforce_webgpu_zero_to_one_depth() {
