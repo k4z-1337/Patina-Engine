@@ -3094,8 +3094,9 @@ fn draw_central_workspace(
             let pointer_at_cursor = hovered
                 .is_some_and(|world| studio.world_to_tile(world) == Some(studio.cursor_tile));
             ui_state.hovered_world_pos = if map_has_focus || response.has_focus() {
+                // A pointer past the cells is still where it is, not at the keyboard cursor.
                 hovered
-                    .filter(|_| pointer_at_cursor)
+                    .filter(|_| pointer_at_cursor || beyond_cells)
                     .or_else(|| Some(studio.cursor_cell_center()))
             } else {
                 hovered
@@ -3146,6 +3147,8 @@ fn draw_central_workspace(
                     if response.clicked_by(egui::PointerButton::Primary)
                         || response.clicked_by(egui::PointerButton::Secondary)
                         || response.drag_started_by(egui::PointerButton::Primary)
+                        || (ctx.input(|i| i.pointer.primary_released())
+                            && studio.stamp_corner.take().is_some())
                     {
                         studio.last_error_banner = Some(crate::state::BEYOND_CELLS.into());
                     }

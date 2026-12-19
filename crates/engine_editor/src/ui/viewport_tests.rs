@@ -586,43 +586,70 @@ fn an_idle_window_autosaves_after_a_minute_of_wall_time() {
     );
 }
 
+thread_local! {
+    static HOVERED: std::cell::Cell<Option<Vec2>> = const { std::cell::Cell::new(None) };
+}
+
 /// The map's cells end at the `i32` range, but a view can be centred far past it (any finite
 /// centre is valid, from a pan or MCP's view commands). Brush, Eraser and Fill there edit
 /// nothing and say why: the point is not clamped to the grid's last cell or the keyboard cursor.
+/// With the map focused too, the pointer stays where it is, for every tool.
 #[test]
 fn a_click_beyond_the_cell_grid_edits_nothing_and_says_why() {
-    for tool in [StudioTool::Brush, StudioTool::Eraser, StudioTool::Fill] {
-        let mut studio = StudioState::new_with_sample();
-        studio.pending_fit_to_map = false;
-        studio.set_camera_center(Vec2::splat(1e30)).unwrap();
-        studio.active_tool = tool;
-        let doc = studio.doc.clone();
-        let start = studio.cursor_tile;
-        let mut window = Window::new(
-            |ui, ctx, studio, state| {
-                draw_central_workspace(ui, ctx, studio, state, egui::TextureId::default(), false);
-            },
-            vec2(1280., 800.),
-        );
-        window.wait(&mut studio, 2);
-        let canvas = window.rect_where("canvas", |l, _, _| l.starts_with("Map viewport ("));
-        let pos = canvas.center();
-        let click = |pressed| Event::PointerButton {
-            pos,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
-        window.frame(&mut studio, vec![Event::PointerMoved(pos)]);
-        assert_eq!(studio.cursor_tile, start, "{tool:?}: the cursor stays");
-        window.frame(&mut studio, vec![click(true)]);
-        window.frame(&mut studio, vec![click(false)]);
-        assert_eq!(studio.doc, doc, "{tool:?}: nothing is edited");
-        assert!(!studio.undo.is_dirty(), "{tool:?}");
-        let banner = studio.last_error_banner.clone().unwrap_or_default();
-        assert!(
-            banner.contains("beyond the map's cells"),
-            "{tool:?}: {banner:?}"
-        );
+    fn unfocused(
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        s: &mut StudioState,
+        st: &mut StudioUiInteraction,
+    ) {
+        draw_central_workspace(ui, ctx, s, st, egui::TextureId::default(), false);
+        HOVERED.with(|h| h.set(st.hovered_world_pos));
+    }
+    fn focused(
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        s: &mut StudioState,
+        st: &mut StudioUiInteraction,
+    ) {
+        if st.viewport_rect.is_none() {
+            st.request_map_keyboard_focus = true;
+        }
+        unfocused(ui, ctx, s, st);
+    }
+    for focus in [false, true] {
+        for tool in [StudioTool::Brush, StudioTool::Eraser, StudioTool::Fill] {
+            let mut studio = StudioState::new_with_sample();
+            studio.pending_fit_to_map = false;
+            studio.set_camera_center(Vec2::splat(1e30)).unwrap();
+            studio.active_tool = tool;
+            let doc = studio.doc.clone();
+            let start = studio.cursor_tile;
+            let mut window =
+                Window::new(if focus { focused } else { unfocused }, vec2(1280., 800.));
+            window.wait(&mut studio, 2);
+            assert_eq!(window.focused("patina_map_viewport_canvas"), focus);
+            let canvas = window.rect_where("canvas", |l, _, _| l.starts_with("Map viewport ("));
+            let pos = canvas.center();
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            window.frame(&mut studio, vec![Event::PointerMoved(pos)]);
+            assert_eq!(studio.cursor_tile, start, "{tool:?}: the cursor stays");
+            // The pointer's own point, never the keyboard cursor's cell.
+            let hovered = HOVERED.with(std::cell::Cell::get).expect("hovered");
+            assert_eq!(studio.world_to_tile(hovered), None, "{tool:?} {focus}");
+            window.frame(&mut studio, vec![click(true)]);
+            window.frame(&mut studio, vec![click(false)]);
+            assert_eq!(studio.doc, doc, "{tool:?}: nothing is edited");
+            assert!(!studio.undo.is_dirty(), "{tool:?}");
+            let banner = studio.last_error_banner.clone().unwrap_or_default();
+            assert!(
+                banner.contains("beyond the map's cells"),
+                "{tool:?}: {banner:?}"
+            );
+        }
     }
 }

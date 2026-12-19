@@ -151,6 +151,11 @@
   - **Checks.**
     - `a_click_beyond_the_cell_grid_edits_nothing_and_says_why` (egui, Brush, Eraser and Fill) failed before: the cursor went to i32::MAX.
     - `a_point_past_the_cell_range_has_no_cell` covers the exact edges, non-finite points and a zero-sized cell.
+  - **Review follow-up.**
+    - With the map keyboard-focused, a pointer past the cells is passed through as itself. Select, Move, Shift+place, the footprint and the status bar no longer fall back to the keyboard cursor's cell.
+    - A Ctrl+Brush stamp released past the cells now says why it was dropped.
+    - The grid-line range keeps its old saturating bounds: it draws lines and edits nothing.
+    - The egui check covers the focused map too. That half failed without the pass-through.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 

@@ -2618,8 +2618,11 @@ impl WgpuViewportRenderer {
                 && (paint.cell_px != grid || paint.origin != IVec2::ZERO)
                 && let Some((min, max)) =
                     engine_scene::starter::game_bounds_px(&studio.doc, game_projection)
-                && let Some(first) = paint.cell(min)
             {
+                // Grid lines to draw, not cells to edit: both ends saturate alike.
+                let first = ((min - paint.origin.as_vec2()) / paint_size)
+                    .floor()
+                    .as_ivec2();
                 let end = ((max - paint.origin.as_vec2()) / paint_size)
                     .ceil()
                     .as_ivec2();
