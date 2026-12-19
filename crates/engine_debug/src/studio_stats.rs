@@ -21,6 +21,18 @@ pub struct Frames {
     pub fps: Option<f32>,
     pub last_ms: Option<f32>,
     pub p95_ms: Option<f32>,
+    /// Nearest-rank 50th and 99th percentiles and the largest interval in the window.
+    pub median_ms: Option<f32>,
+    pub p99_ms: Option<f32>,
+    pub worst_ms: Option<f32>,
+    /// Intervals longer than 1.5 times the median: a refresh missed at a steady rate.
+    pub long_intervals: u32,
+    /// The most long intervals in a row.
+    pub longest_long_run: u32,
+    /// Nearest-rank 95th percentile of the gap between the time step each frame's update
+    /// advanced and the interval at which that frame was presented. Motion stays even only
+    /// when the two agree. Absent when no update time step was reported.
+    pub dt_error_p95_ms: Option<f32>,
 }
 
 /// One rolling window per uninterrupted run of Edit or Play in the active scene.
@@ -28,12 +40,71 @@ pub struct Frames {
 pub struct Cadence {
     diagnostics: FrameDiagnostics,
     previous: Option<(Instant, u64, bool)>,
+    /// Present interval and the update time step of the same frame, in ms.
+    pacing: std::collections::VecDeque<(f32, Option<f32>)>,
+}
+
+/// Nearest rank, ceil(q/100 * n) - 1, with integer arithmetic at every width.
+fn rank(sorted: &[f32], percent: usize) -> Option<f32> {
+    let n = sorted.len();
+    let skip = n.checked_mul(100 - percent.min(100))? / 100;
+    sorted.get(n.checked_sub(skip)?.checked_sub(1)?).copied()
 }
 
 impl Cadence {
     /// Do not count the time spent minimized, occluded, asleep or changing maps as a frame.
     pub fn suspend(&mut self) {
         self.previous = None;
+    }
+
+    /// Like [`Cadence::presented`], also recording the time step the frame's update advanced.
+    pub fn presented_with_step(
+        &mut self,
+        now: Instant,
+        origin: u64,
+        playing: bool,
+        step: Option<Duration>,
+    ) -> Frames {
+        let mut frames = self.presented(now, origin, playing);
+        if frames.samples == 0 {
+            self.pacing.clear();
+            return frames;
+        }
+        let Some(ms) = frames.last_ms else {
+            return frames;
+        };
+        if self.pacing.len() >= self.diagnostics.capacity {
+            self.pacing.pop_front();
+        }
+        self.pacing
+            .push_back((ms, step.map(|d| d.as_secs_f32() * 1000.)));
+        let mut sorted: Vec<f32> = self.pacing.iter().map(|(ms, _)| *ms).collect();
+        sorted.sort_by(f32::total_cmp);
+        frames.median_ms = rank(&sorted, 50);
+        frames.p99_ms = rank(&sorted, 99);
+        frames.worst_ms = sorted.last().copied();
+        if let Some(median) = frames.median_ms {
+            let (mut run, mut longest, mut count) = (0_u32, 0_u32, 0_u32);
+            for (ms, _) in &self.pacing {
+                if *ms > median * 1.5 {
+                    count = count.saturating_add(1);
+                    run = run.saturating_add(1);
+                    longest = longest.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            frames.long_intervals = count;
+            frames.longest_long_run = longest;
+        }
+        let mut errors: Vec<f32> = self
+            .pacing
+            .iter()
+            .filter_map(|(ms, step)| step.map(|s| (s - ms).abs()))
+            .collect();
+        errors.sort_by(f32::total_cmp);
+        frames.dt_error_p95_ms = rank(&errors, 95);
+        frames
     }
 
     /// Measure intervals between successful desktop presents. An idle editor only draws
@@ -47,6 +118,7 @@ impl Cadence {
             .filter(|d| !d.is_zero() && (playing || *d <= Duration::from_millis(500)));
         let Some(elapsed) = elapsed else {
             self.diagnostics.frame_times_ms.clear();
+            self.pacing.clear();
             return Frames::default();
         };
         let diag = &mut self.diagnostics;
@@ -62,6 +134,7 @@ impl Cadence {
             fps: Some(diag.fps),
             last_ms: Some(diag.last_frame_ms),
             p95_ms: Some(diag.p95_frame_ms),
+            ..Frames::default()
         }
     }
 }
@@ -87,6 +160,8 @@ pub struct Cpu {
     pub ui_ms: Option<f64>,
     pub acquire_ms: Option<f64>,
     pub encode_submit_ms: Option<f64>,
+    /// The time step this frame's update advanced, measured between redraws.
+    pub update_dt_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -227,12 +302,25 @@ impl Snapshot {
         measurement(&mut frame, "FPS", self.frame.fps);
         measurement(&mut frame, "Last ms", self.frame.last_ms);
         measurement(&mut frame, "p95 ms", self.frame.p95_ms);
+        measurement(&mut frame, "Median ms", self.frame.median_ms);
+        measurement(&mut frame, "p99 ms", self.frame.p99_ms);
+        measurement(&mut frame, "Worst ms", self.frame.worst_ms);
+        if self.frame.median_ms.is_some() {
+            frame.push(("Long intervals", self.frame.long_intervals.to_string()));
+            frame.push(("Longest long run", self.frame.longest_long_run.to_string()));
+        }
+        measurement(
+            &mut frame,
+            "Step vs present p95 ms",
+            self.frame.dt_error_p95_ms,
+        );
 
         let mut cpu = Vec::new();
         measurement(&mut cpu, "Redraw to present ms", self.cpu.frame_ms);
         measurement(&mut cpu, "Update and UI ms", self.cpu.ui_ms);
         measurement(&mut cpu, "Acquire ms", self.cpu.acquire_ms);
         measurement(&mut cpu, "Encode and submit ms", self.cpu.encode_submit_ms);
+        measurement(&mut cpu, "Update step ms", self.cpu.update_dt_ms);
         let mut gpu = Vec::new();
         add(&mut gpu, "Source frame", self.gpu.frame_id);
         measurement(&mut gpu, "Viewport ms", self.gpu.viewport_ms);
@@ -362,6 +450,44 @@ mod tests {
     }
 
     #[test]
+    fn pacing_counts_missed_refreshes_and_steps_that_disagree_with_presents() {
+        let ms = |n: u64| Duration::from_micros(n);
+        let mut window = Cadence::default();
+        let mut now = Instant::now();
+        assert_eq!(
+            window.presented_with_step(now, 1, true, None),
+            Frames::default()
+        );
+        // 165 Hz with two consecutive missed refreshes and one single miss.
+        let pattern = [6061, 6061, 12121, 12121, 6061, 6061, 12121, 6061];
+        let mut frame = Frames::default();
+        for (i, us) in pattern.iter().enumerate() {
+            now += ms(*us);
+            // The update reports a steady step even though presents doubled.
+            let step = if i == 7 { None } else { Some(ms(6061)) };
+            frame = window.presented_with_step(now, 1, true, step);
+        }
+        assert_eq!(frame.samples, 8);
+        assert!((frame.median_ms.unwrap() - 6.061).abs() < 0.01);
+        assert!((frame.worst_ms.unwrap() - 12.121).abs() < 0.01);
+        assert_eq!(frame.p99_ms, frame.worst_ms);
+        assert_eq!(frame.long_intervals, 3);
+        assert_eq!(frame.longest_long_run, 2);
+        // Seven reported steps, three of them 6.06 ms short of their present interval.
+        assert!((frame.dt_error_p95_ms.unwrap() - 6.06).abs() < 0.01);
+        // A changed map starts a new window with no carried intervals.
+        now += ms(6061);
+        assert_eq!(
+            window.presented_with_step(now, 2, true, Some(ms(6061))),
+            Frames::default()
+        );
+        now += ms(6061);
+        let fresh = window.presented_with_step(now, 2, true, Some(ms(6061)));
+        assert_eq!((fresh.samples, fresh.long_intervals), (1, 0));
+        assert!(fresh.dt_error_p95_ms.unwrap() < 0.01);
+    }
+
+    #[test]
     fn slow_frames_and_short_spans_remain_distinguishable_from_zero() {
         let mut rows = vec![];
         for fps in [0., 0.0004, 0.04, 0.1] {
@@ -397,6 +523,7 @@ mod tests {
                 fps: Some(125.),
                 last_ms: Some(8.),
                 p95_ms: Some(8.),
+                ..Default::default()
             },
             memory: Memory {
                 resident_bytes: Some(1_u64 << 34),
@@ -415,6 +542,11 @@ mod tests {
         assert_eq!(m["memory"]["resident_bytes"], "17179869184");
         assert_eq!(m["frame"]["fps"], 125.);
         assert_eq!(m["cpu"]["ui_ms"], 2.25);
+        // Unmeasured pacing stays null rather than zero; counts are only listed with a median.
+        assert_eq!(m["frame"]["median_ms"], serde_json::Value::Null);
+        assert_eq!(m["frame"]["dt_error_p95_ms"], serde_json::Value::Null);
+        assert_eq!(m["frame"]["long_intervals"], 0);
+        assert_eq!(m["cpu"]["update_dt_ms"], serde_json::Value::Null);
         assert_eq!(
             m["gpu"],
             serde_json::json!({"frame_id":null,"viewport_ms":null,"ui_ms":null})
@@ -432,6 +564,7 @@ mod tests {
             assert!(text.contains(part));
         }
         assert!(!text.contains("[GPU timestamps]"));
+        assert!(!text.contains("Long intervals"));
         assert!(!text.contains("\n[forged]"));
 
         let partial = Snapshot {

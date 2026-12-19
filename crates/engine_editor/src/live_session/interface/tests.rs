@@ -2,7 +2,7 @@
 //! layout is drawn by Studio. Timing/device values below are wire fixtures,
 //! not measurements of the machine which happens to be running this test.
 use crate::{state::StudioState, ui::StudioUiInteraction};
-use engine_debug::studio_stats::{Adapter, Frames, Gpu, Memory, Resolution, Snapshot};
+use engine_debug::studio_stats::{Adapter, Cpu, Frames, Gpu, Memory, Resolution, Snapshot};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -254,8 +254,17 @@ fn publish_layout(studio: &mut StudioState, frame_id: u64, ui: &StudioUiInteract
             fps: Some(125.),
             last_ms: Some(8.),
             p95_ms: Some(12.5),
+            median_ms: Some(6.0625),
+            p99_ms: Some(12.125),
+            worst_ms: Some(12.125),
+            long_intervals: 2,
+            longest_long_run: 1,
+            dt_error_p95_ms: Some(0.25),
         },
-        cpu: Default::default(),
+        cpu: Cpu {
+            update_dt_ms: Some(6.0625),
+            ..Default::default()
+        },
         gpu: Gpu {
             frame_id: Some(frame_id - 2),
             viewport_ms: Some(0.75),
@@ -309,6 +318,18 @@ fn published(studio: &mut StudioState, client: &mut Client, id: u64, scene: &str
     assert_eq!(stats["gpu"]["frame_id"], (id - 2).to_string());
     assert_eq!(stats["memory"]["resident_bytes"], "8589934593");
     assert_eq!(stats["gpu"]["ui_ms"], Value::Null);
+    // Pacing reads arrive through the same generic read, with nothing hand-wired.
+    assert_eq!(stats["frame"]["median_ms"], 6.0625);
+    assert_eq!(stats["frame"]["worst_ms"], 12.125);
+    assert_eq!(stats["frame"]["long_intervals"], 2);
+    assert_eq!(stats["frame"]["longest_long_run"], 1);
+    assert_eq!(stats["frame"]["dt_error_p95_ms"], 0.25);
+    assert_eq!(stats["cpu"]["update_dt_ms"], 6.0625);
+    assert!(
+        source
+            .log_text()
+            .contains("Long intervals = 2\nLongest long run = 1\n")
+    );
     let state = &view["display"]["studio"];
     assert_eq!(state["version"], 1);
     assert_eq!(state["frame_id"], stats["frame_id"]);

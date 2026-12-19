@@ -408,6 +408,7 @@ mod tests {
                         fps: Some(60.),
                         last_ms: Some(16.75),
                         p95_ms: Some(25.),
+                        ..Default::default()
                     };
                     snapshot.render.viewport_draw_calls = Some(0);
                 }

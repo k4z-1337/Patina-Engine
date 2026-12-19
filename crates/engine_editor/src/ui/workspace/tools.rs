@@ -666,6 +666,7 @@ mod responsive_toolbar {
                     fps: Some(120.),
                     last_ms: Some(1012.5),
                     p95_ms: Some(1012.5),
+                    ..Default::default()
                 },
                 cpu: Default::default(),
                 gpu: Default::default(),

@@ -14,6 +14,8 @@ pub(super) struct Present {
     pub cpu: Cpu,
     pub gpu: Option<Sample>,
     pub counts: Option<(u32, u32)>,
+    /// Update time steps since the previous present.
+    pub step: Option<std::time::Duration>,
 }
 
 pub(super) struct Recorder {
@@ -62,7 +64,9 @@ impl Recorder {
         };
         let origin = studio.undo.origin();
         let playing = studio.pie.is_some();
-        let frame = self.cadence.presented(p.time, origin, playing);
+        let frame = self
+            .cadence
+            .presented_with_step(p.time, origin, playing, p.step);
         let first = match self.scope {
             Some((id, play, start)) if id == origin && play == playing => start,
             _ => p.frame_id,
@@ -179,6 +183,7 @@ fn partial_gpu_samples_belong_to_the_current_map_and_never_carry_forward() {
                 cpu: Cpu::default(),
                 gpu,
                 counts: None,
+                step: None,
             },
         );
         let gpu = studio.current_stats().unwrap().gpu;

@@ -369,6 +369,7 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         gamepad: engine_input::DesktopGamepad::new(),
         gpu: None,
         last_frame_instant: Instant::now(),
+        step_since_present: 0.0,
         rendered_frames: 0,
         screenshot_saved: false,
         repaint_at: None,
@@ -427,6 +428,9 @@ struct PatinaStudioDesktopApp {
     gamepad: Option<engine_input::DesktopGamepad>,
     gpu: Option<DesktopGpuState>,
     last_frame_instant: Instant,
+    /// Update time steps since the last present, including redraws that ran the update
+    /// but could not acquire a frame. Compared with the present interval in Stats.
+    step_since_present: f32,
     rendered_frames: u32,
     screenshot_saved: bool,
     /// When egui asked to be repainted next (a blinking cursor, a fading tooltip), if it did.
@@ -660,6 +664,7 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                         dt,
                     );
                 });
+                self.step_since_present += dt;
                 if let Some(ref tree) = full_output.platform_output.accesskit_update {
                     self.last_accesskit_tree = Some(tree.clone());
                 }
@@ -945,11 +950,14 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
                             ui_ms: Some(ui_ms),
                             acquire_ms: Some(acquire_ms),
                             encode_submit_ms: Some(encode_submit_ms),
+                            update_dt_ms: Some(f64::from(self.step_since_present) * 1000.0),
                         },
+                        step: std::time::Duration::try_from_secs_f32(self.step_since_present).ok(),
                         gpu: completed_gpu,
                         counts: viewport.and_then(|v| v.counts),
                     },
                 );
+                self.step_since_present = 0.0;
                 finish_comment_capture(
                     &mut self.ui_state,
                     &mut self.studio,

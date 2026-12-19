@@ -503,12 +503,14 @@ fn statistics_window(width: f32, height: f32) -> (Window, StudioState) {
                 fps: Some(125.),
                 last_ms: Some(8.),
                 p95_ms: Some(12.5),
+                ..Default::default()
             },
             cpu: Cpu {
                 frame_ms: Some(6.25),
                 ui_ms: Some(2.75),
                 acquire_ms: Some(0.125),
                 encode_submit_ms: Some(1.75),
+                ..Default::default()
             },
             gpu: Gpu {
                 frame_id: Some(40),

@@ -18,6 +18,27 @@
   - Meadowbrook captures at 1440 × 900 and 1024 × 700 at 100%, 150%, 200% and 300% were compared before and after, on Linux software rendering only.
 - **Unchanged.** Drawer open and close still go through `StudioPatch`, and MCP's `display.studio` panel list matches what Studio draws. No physical display or Windows check yet.
 
+**Frame pacing evidence, on `claude-studio-gaps` (#4788).** Matthew saw about 165 FPS in Play and 106 in Edit that did not feel smooth, with Acquire near 4.5 ms against a GPU viewport near 0.03 ms. No presentation policy changed.
+- **New reads.** Stats, its export log and MCP `display.stats` now add these fields to the same window of up to 120 present intervals:
+  - `frame.median_ms`, `p99_ms` and `worst_ms`;
+  - `long_intervals`, which counts intervals over 1.5 times the median, and `longest_long_run`;
+  - `dt_error_p95_ms`, the gap between the update's time step and the present interval;
+  - `cpu.update_dt_ms`.
+  The fields are additive within v1. They reset with the window, and unmeasured values stay null.
+- **Acquire is mostly waiting.** `get_current_texture` runs after the update, with AutoVsync. At 165 Hz the 6.06 ms refresh less about 1.5 ms of work leaves roughly the reported 4.5 ms. Delayed GPU timestamps name an earlier source frame and cover passes, not the wait.
+- **Homebase cannot reproduce it.** Xvfb with lavapipe has no vsync. Acquire read about 0.006 ms, Play ran near 290 FPS, and p99 stayed within 1.6 times the median.
+- **Play: a measured stutter that depends on refresh rate.** The Play camera centre is fractional and follows smoothly, but sprites draw at `round(pos − pivot)` in world pixels (`viewport_gpu.rs`). A headless walk in the sample at 144 world px/s and zoom 2 behaved differently at each rate:
+  - At 165 Hz the sprite held still in 21 of 164 frames while the background scrolled about 1.6 px.
+  - At 144 Hz it moved exactly 2 px every frame.
+  - At 60 Hz its steps alternated between 6 and 4 px.
+  This is a proven mechanism, not yet confirmed as what Matthew sees. A fix changes the pixel-snapping policy shared with the exported game, so it needs a decision first.
+- **Edit is paced by input.** Panning moves by pointer delta and redraws only on events, so 106 FPS can come from the input rate, not the renderer. The first update after an idle gap advances the 100 ms clamp, and `update_dt_ms` shows it.
+- **Next local check.** On the 165 Hz display, export Stats during a steady Play walk and an Edit pan. Steady intervals (few long intervals, p99 near the median) with motion still uneven point to snapping. Runs of long intervals point to pacing.
+- **Checks.**
+  - `pacing_counts_missed_refreshes_and_steps_that_disagree_with_presents`.
+  - The live-session MCP read.
+  - `tools/share_verify/workspace.py`, now matching the pacing rows between MCP and the exported file, on Vulkan and `--gl`.
+
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both installed examples open in place. Copy a sample folder and choose **Open project** on the copy to keep the bundled files untouched. A missing Meadowbrook template cannot create a map in the held project. The Welcome page identifies the source of a recovery copy before opening it.
 
 **Windows tryout.** The unsigned build from `5a9c8c7c` predates both the Firefly Crossing caption and small canvas fixes. Avoid high zoom in a small window with unsaved work in that build. The editor and its matching MCP client link for x86-64 Windows GNU. The editor uses a safe native process counter on Windows and macOS. Keep the paired binaries next to `templates/`. Run `python3 -B crates/engine_editor/assets/verify_windows_icon.py PATH/TO/patina-studio.exe` to compare the executable’s ten icon resources with the source. A cross-build proves neither launch nor appearance. Check window controls, folder chooser, Explorer and taskbar icons, local clipboard and timing on a Windows desktop. Report local and remote sessions separately. Check the Wayland and macOS clipboards on their own platforms.

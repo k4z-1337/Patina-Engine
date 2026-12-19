@@ -255,6 +255,20 @@ def measured_rows(sample):
         check(f"{label} ms = {elapsed(cpu[key])}" in rows, "CPU measurement differs from log")
     check(cpu["frame_ms"] > 0 and cpu["ui_ms"] > 0 and cpu["frame_ms"] >= cpu["ui_ms"],
           "CPU frame does not contain the update")
+    check(f"Update step ms = {elapsed(cpu['update_dt_ms'])}" in rows and cpu["update_dt_ms"] > 0,
+          "Update step differs from log")
+    frame = sample["frame"]
+    if frame["median_ms"] is None:
+        check(frame["samples"] <= 1 and "Long intervals = 0" not in rows, "Pacing looked measured")
+    else:
+        # Nearest-rank reads over one window are ordered, and the counts are listed with them.
+        check(frame["median_ms"] <= frame["p95_ms"] <= frame["p99_ms"] <= frame["worst_ms"]
+              and frame["longest_long_run"] <= frame["long_intervals"] < frame["samples"],
+              "Pacing reads are inconsistent")
+        for label, key in [("Median", "median_ms"), ("p99", "p99_ms"), ("Worst", "worst_ms")]:
+            check(f"{label} ms = {elapsed(frame[key])}" in rows, "Pacing differs from log")
+        for label, key in [("Long intervals", "long_intervals"), ("Longest long run", "longest_long_run")]:
+            check(f"{label} = {frame[key]}" in rows, "Pacing count differs from log")
     memory = sample["memory"]["resident_bytes"]
     check(isinstance(memory, str) and memory.isdecimal() and int(memory) > 0
           and f"Resident bytes = {memory}" in rows, "Missing process measurement")
