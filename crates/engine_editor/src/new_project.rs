@@ -415,6 +415,11 @@ impl Panel {
             Some((index, path)) => studio.open_recent_project_entry(path, Some(index)),
             None => studio.open_project_directory(Path::new(self.directory.trim())),
         };
+        // File > Open project can run on Welcome. Reopening the held folder
+        // reuses its documents and leaves the start screen for us to dismiss.
+        if result.is_ok() && matches!(studio.modal, Some(crate::state::StudioModal::StartScreen)) {
+            studio.cancel_modal();
+        }
         // An interrupted upgrade opens a separate recovery window. Release
         // the modal so Restore and Not now can receive keyboard and mouse input.
         if result.is_ok() || (!pending && recovering(studio)) {

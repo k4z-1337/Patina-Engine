@@ -181,7 +181,7 @@ pub(super) fn draw(root: &mut Ui, studio: &mut StudioState, state: &mut StudioUi
                 });
             }
             if control(controls_x + 2.0 * BUTTON, Action::Close) {
-                studio.request_close_window();
+                state.close_requested = true;
             }
             if !maximized {
                 // egui also picks nearby widgets across empty space. Give the OS resize
@@ -423,7 +423,16 @@ mod tests {
                     .entry(ViewportId::ROOT)
                     .or_default()
                     .maximized = Some(maximized);
-                let mut out = ctx.run_ui(input, |ui| draw(ui, &mut studio, &mut state));
+                let mut out = ctx.run_ui(input, |ui| {
+                    draw_studio_ui(
+                        ui,
+                        &mut studio,
+                        &mut state,
+                        egui::TextureId::default(),
+                        egui::TextureId::default(),
+                        0.0,
+                    );
+                });
                 out.textures_delta.clear();
                 out.viewport_output[&ViewportId::ROOT]
                     .commands

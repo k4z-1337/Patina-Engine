@@ -552,11 +552,17 @@ impl ApplicationHandler<StudioEvent> for PatinaStudioDesktopApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if self.studio.request_close_window() {
-                    event_loop.exit();
-                } else {
-                    gpu.window.request_redraw();
+                // Only the next UI pass can see edits already queued by winit.
+                // A minimized window can suppress that pass and hide the prompt.
+                self.ui_state.close_requested = true;
+                let size = gpu.window.inner_size();
+                if size.width == 0
+                    || size.height == 0
+                    || (!cfg!(target_os = "macos") && gpu.window.is_minimized() == Some(true))
+                {
+                    gpu.window.set_minimized(false);
                 }
+                gpu.window.request_redraw();
             }
             WindowEvent::Occluded(true) => gpu.measurements.suspend(),
             WindowEvent::Resized(new_size) => {

@@ -63,6 +63,8 @@ pub(crate) struct WindowStatus {
 #[derive(Default)]
 pub struct StudioUiInteraction {
     pub(crate) window: WindowStatus,
+    /// Both the OS and title button can ask to close before a focused editor sees input.
+    pub(crate) close_requested: bool,
     pub(crate) visible_panels: Vec<&'static str>,
     pub(crate) drawn_surface: Option<&'static str>,
     pub(crate) compact: bool,
@@ -275,6 +277,12 @@ pub fn draw_studio_ui(
     atlas_tex_id: egui::TextureId,
     dt_secs: f32,
 ) {
+    let confirming_close = matches!(
+        studio.modal,
+        Some(StudioModal::UnsavedChangesPrompt {
+            pending: PendingDestructiveAction::CloseWindow,
+        })
+    );
     draw_studio_ui_frame(
         root_ui,
         studio,
@@ -283,6 +291,15 @@ pub fn draw_studio_ui(
         atlas_tex_id,
         dt_secs,
     );
+    // All editors have now processed this frame's input. A duplicate close
+    // request during confirmation must respect the user's answer, including Cancel.
+    if std::mem::take(&mut ui_state.close_requested)
+        && !confirming_close
+        && !studio.should_exit_app
+        && !studio.request_close_window()
+    {
+        root_ui.ctx().request_repaint();
+    }
 }
 
 fn draw_studio_ui_frame(
@@ -4771,21 +4788,8 @@ mod place_browser_tests {
 
         /// Draws one frame 0.1 s after the last with these events.
         pub(super) fn frame(&mut self, studio: &mut StudioState, events: Vec<egui::Event>) {
-            self.time += 0.1;
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
-                time: Some(self.time),
-                events,
-                ..Default::default()
-            };
-            let ctx = self.ctx.clone();
-            let ui_state = &mut self.ui_state;
-            let draw = self.draw;
-            let mut out = ctx.run_ui(input, |ui| draw(ui, &ctx, studio, ui_state));
-            out.textures_delta.clear();
-            self.nodes = out
-                .platform_output
-                .accesskit_update
+            self.nodes = self
+                .accesskit_frame(studio, events)
                 .map(|update| {
                     update
                         .nodes
@@ -4811,6 +4815,26 @@ mod place_browser_tests {
                         .collect()
                 })
                 .unwrap_or_default();
+        }
+
+        fn accesskit_frame(
+            &mut self,
+            studio: &mut StudioState,
+            events: Vec<egui::Event>,
+        ) -> Option<egui::accesskit::TreeUpdate> {
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.ctx.clone();
+            let ui_state = &mut self.ui_state;
+            let draw = self.draw;
+            let mut out = ctx.run_ui(input, |ui| draw(ui, &ctx, studio, ui_state));
+            out.textures_delta.clear();
+            out.platform_output.accesskit_update
         }
 
         /// Lets `frames` frames (0.1 s each) pass with no input.
@@ -8561,6 +8585,103 @@ mod place_browser_tests {
             },
             egui::vec2(1600.0, 900.0),
         )
+    }
+
+    #[test]
+    fn closing_in_the_paste_frame_preserves_the_edit_until_explicit_discard() {
+        use egui::{
+            Event,
+            accesskit::{Action, ActionRequest, TreeId},
+        };
+        let click = |w: &mut Window, studio: &mut StudioState, label: &str| {
+            let tree = w.accesskit_frame(studio, Vec::new()).unwrap();
+            let target_node = tree
+                .nodes
+                .iter()
+                .find_map(|(id, n)| {
+                    (n.role() == Role::Button && n.label() == Some(label)).then_some(*id)
+                })
+                .unwrap_or_else(|| panic!("no button {label}"));
+            Event::AccessKitActionRequest(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node,
+                data: None,
+            })
+        };
+        for native in [false, true] {
+            let project = meadowbrook();
+            let path = project.path().join(GUIDE);
+            let disk = std::fs::read(&path).unwrap();
+            let mut studio = StudioState::new_with_sample();
+            studio.open_project_directory(project.path()).unwrap();
+            let mut w = studio_window();
+            show_script(&mut w, &mut studio, false, GUIDE);
+            w.wait(&mut studio, 2);
+            let original = shown(&studio).1;
+            w.focus_box(&mut studio, &original);
+            assert!(!studio.has_any_unsaved_changes());
+
+            let mut events = vec![Event::Paste("pending edit".into())];
+            if native {
+                w.ui_state.close_requested = true;
+            } else {
+                events.push(click(&mut w, &mut studio, "Close window"));
+            }
+            w.frame(&mut studio, events);
+            let edited = shown(&studio);
+            assert!(edited.1.contains("pending edit") && edited.2);
+            assert!(!studio.should_exit_app);
+            assert!(matches!(
+                studio.modal,
+                Some(StudioModal::UnsavedChangesPrompt {
+                    pending: PendingDestructiveAction::CloseWindow,
+                })
+            ));
+            w.wait(&mut studio, 2);
+            let cancel = click(&mut w, &mut studio, "Cancel (Keep Editing)");
+            w.ui_state.close_requested = true; // duplicate native close while deciding
+            w.frame(&mut studio, vec![cancel]);
+            assert!(studio.modal.is_none() && !studio.should_exit_app);
+            assert_eq!(shown(&studio), edited);
+
+            w.click(&mut studio, "Close window");
+            w.wait(&mut studio, 2);
+            assert!(!studio.should_exit_app);
+            w.click(&mut studio, "Discard Unsaved Changes");
+            assert!(studio.should_exit_app && studio.modal.is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), disk);
+        }
+    }
+
+    #[test]
+    fn file_menu_reopening_the_held_project_leaves_welcome_with_edits_intact() {
+        let project = meadowbrook();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(project.path()).unwrap();
+        let at = IVec2::new(0, 0);
+        let value = studio.doc.layer("Ground").unwrap().get_tile(at);
+        let painted = if value == 3 { 1 } else { 3 };
+        studio
+            .paint_specific_tile_at("Ground", at, painted, None)
+            .unwrap();
+        let revision = studio.undo.revision();
+        studio.execute_command_action(CommandAction::OpenStartScreen);
+        let mut w = studio_window();
+        w.wait(&mut studio, 2);
+        assert!(w.shows("start"));
+        w.click(&mut studio, "File");
+        w.click(&mut studio, "Open project directory…");
+        w.wait(&mut studio, 2);
+        assert!(w.ui_state.new_project.is_open());
+        w.type_text(&mut studio, &project.path().display().to_string());
+        w.key(&mut studio, Key::Enter, egui::Modifiers::NONE);
+        w.wait(&mut studio, 2);
+        assert!(!w.ui_state.new_project.is_open() && studio.modal.is_none());
+        assert!(!w.shows("start") && w.shows("scenes"));
+        assert!(studio.undo.is_dirty());
+        assert_eq!(studio.undo.revision(), revision);
+        assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(at), painted);
     }
 
     /// Clicks Open on the Start screen's Recent Projects entry for `path` and returns what the
