@@ -99,6 +99,17 @@ impl MapView {
         Ok(status)
     }
 
+    /// Eyes and locks as an agent reads them, the Collision eye included, for this map whether
+    /// it is the active tab or parked.
+    #[cfg(not(target_family = "wasm"))]
+    fn lent_layers(&self) -> engine_mcp::embed::LentLayers {
+        engine_mcp::embed::LentLayers {
+            hidden: self.layers.hidden,
+            locked: self.layers.locked,
+            collision: self.camera.show_collision,
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn history(&self) -> &Viewport {
         &self.history
@@ -318,17 +329,11 @@ impl StudioState {
                 zoom: self.view.camera.scale(),
                 scale: self.view.camera.effective_px_scale(),
                 playing: self.pie.is_some(),
+                layers: Some(self.view.lent_layers()),
             });
         }
         // Eyes and locks of a parked map index its own layer list too.
-        if self
-            .parked_maps
-            .values_mut()
-            .find(|tab| tab.undo.origin() == origin)
-            .is_some_and(|tab| tab.view.sync_layers(&tab.doc))
-        {
-            self.log(super::LogLevel::Info, super::LAYERS_RESTARTED);
-        }
+        self.sync_parked_layers(origin);
         let (view, document, game_projection, playing, shake) = {
             let tab = self
                 .parked_maps
@@ -365,6 +370,7 @@ impl StudioState {
             zoom: view.camera.scale(),
             scale: view.camera.effective_px_scale(),
             playing,
+            layers: Some(view.lent_layers()),
         })
     }
 

@@ -1,10 +1,12 @@
 //! Standalone map views have no renderer, camera input or display. A hosted
 //! session cannot substitute a headless view for the one its lender displays.
 use super::{Disk, Session, ToolResult, decimal, failure};
-use crate::embed::{LentFiles, ViewEdit};
+use crate::embed::{LentFiles, LentLayers, ViewEdit};
 use engine_scene::{
     ComponentRegistry,
-    viewport::{MAX_OPS, ViewError, ViewportOp},
+    viewport::{
+        MAX_OPS, MAX_VIEW_LAYERS, ViewError, ViewStatus, ViewportOp, layers::COLLISION_LAYER,
+    },
 };
 use glam::{DVec2, IVec2, Vec2};
 use serde::Deserialize;
@@ -124,6 +126,59 @@ fn pick_cells(
     )
 }
 
+/// `viewport`'s `layers`: each tile layer in scene order with its index, eye and lock as the
+/// view holds them (`flags`; null in a standalone session, which has no Studio view), and
+/// whether `hidden_layers` and `locked_layers` can name it. A layer at or past
+/// [`MAX_VIEW_LAYERS`] is listed, never dropped, with null flags. The Collision layer's eye is
+/// `collision` (`"eye":"collision"`), so its `hidden` is the overlay switched off.
+fn layer_rows(doc: &engine_scene::SceneDocument, flags: Option<LentLayers>) -> Value {
+    let rows: Vec<Value> = doc
+        .tile_layers
+        .iter()
+        .enumerate()
+        .map(|(position, layer)| {
+            let index = u32::try_from(position)
+                .ok()
+                .filter(|&i| i < MAX_VIEW_LAYERS);
+            let collision = layer.name == COLLISION_LAYER;
+            let (hidden, locked) = match (flags, index) {
+                (Some(flags), Some(i)) => (
+                    json!(if collision {
+                        !flags.collision
+                    } else {
+                        flags.hidden.contains(i)
+                    }),
+                    json!(flags.locked.contains(i)),
+                ),
+                _ => (Value::Null, Value::Null),
+            };
+            let mut row = json!({
+                // Lossless on every pointer width up to 64 bits; null past u64.
+                "index": u64::try_from(position).ok(), "name": layer.name,
+                "hidden": hidden, "locked": locked, "addressable": index.is_some(),
+            });
+            if collision {
+                row["eye"] = json!("collision");
+            }
+            row
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+/// The eyes and locks a reply shows: the (proposed) Studio controls of the active tab, else the
+/// host's own record of a parked map's.
+fn shown_layers(status: &ViewStatus, lent: Option<LentLayers>) -> Option<LentLayers> {
+    status
+        .studio_controls
+        .map(|c| LentLayers {
+            hidden: c.hidden_layers,
+            locked: c.locked_layers,
+            collision: c.collision,
+        })
+        .or(lent)
+}
+
 impl Session {
     pub(super) fn viewport(
         &mut self,
@@ -183,7 +238,7 @@ impl Session {
         };
         let before = request.as_ref().map(|edit| edit.expected_revision);
         let mut hit = Value::Null;
-        let (viewport, status, center, mut display, game_projection, tile_size) =
+        let (viewport, status, center, mut display, game_projection, tile_size, layers) =
             match (&mut self.disk, &mut files) {
                 (Disk::Baseline { viewport, .. }, None) => {
                     let projection = self.doc.game_projection().map_err(super::scene_error)?;
@@ -217,6 +272,7 @@ impl Session {
                         Value::Null,
                         projection,
                         self.doc.tile_size,
+                        layer_rows(&self.doc, shown_layers(&status, None)),
                     )
                 }
                 (Disk::Lent { lent: false, .. }, Some(host)) => {
@@ -244,6 +300,7 @@ impl Session {
                         "playing":view.playing,
                         "stats":stats,
                     });
+                    let layers = layer_rows(view.document, shown_layers(&view.status, view.layers));
                     (
                         view.history,
                         view.status,
@@ -251,6 +308,7 @@ impl Session {
                         display,
                         view.game_projection,
                         view.document.tile_size,
+                        layers,
                     )
                 }
                 _ => return Err(unavailable()),
@@ -297,6 +355,9 @@ impl Session {
                 Some([ViewportOp::Studio { controls }]) if controls.comment_paused.is_some() => {
                     "Studio comment pause"
                 }
+                Some([ViewportOp::Studio { controls }]) if controls.layers_only() => {
+                    "Studio layers"
+                }
                 Some([ViewportOp::Studio { .. }]) => "Studio workspace",
                 _ => "Viewport settings",
             };
@@ -314,6 +375,7 @@ impl Session {
             "diagnostics_mode":status.diagnostics_mode,
             "studio_controls":status.studio_controls,
             "studio_controls_schema":ComponentRegistry::studio_controls_schema(),
+            "layers":layers, "max_view_layers":MAX_VIEW_LAYERS,
             "center_world":status.center_world.to_array(),"display":display,
             "can_undo":status.can_undo, "can_redo":status.can_redo, "audit":audit,
             "ops_schema":ComponentRegistry::viewport_ops_schema()});

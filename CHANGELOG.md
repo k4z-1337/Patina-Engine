@@ -31,6 +31,15 @@ All notable changes to the engine repository are documented in this file.
   `view_history_full`.
 - An agent's lease on Studio's shared map no longer blocks the person's own
   zoom, tool, theme, panels, Play or Stop. The lease still reserves the map.
+- The Layers panel's eye and lock are now view changes: View > Undo view
+  change reverts them, and agents read and set them over MCP (`viewport`
+  `layers`, `viewport.studio` `hidden_layers` and `locked_layers`). A locked
+  layer refuses tile, fill, tileset and terrain edits from agents
+  (`layer_locked`) as it does from Studio, but never undo or redo. API:
+  `StudioState.layer_visibility` and `layer_locked` are removed;
+  `LentMap` gains `locked_layers` and `LentView` gains `layers`
+  (`engine_mcp::embed::LentLayers`); `SceneSdkError` gains `LayerLocked`;
+  `StudioControls` and `StudioPatch` gain `hidden_layers` and `locked_layers`.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;

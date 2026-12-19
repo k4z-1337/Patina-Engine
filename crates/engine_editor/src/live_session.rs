@@ -1107,12 +1107,20 @@ impl Lender for SharedMap<'_, '_> {
 
     fn lend(&mut self) -> LentMap<'_> {
         let s = &mut *self.studio;
+        // A backstop, as on tab activation: the locks lent index the lent map's own layers.
+        if s.undo.origin() == self.origin {
+            s.sync_layers();
+        } else {
+            s.sync_parked_layers(self.origin);
+        }
+        let active_locks = s.locked_layers();
         if s.undo.origin() != self.origin
             && let Some(tab) = s
                 .parked_maps
                 .values_mut()
                 .find(|t| t.undo.origin() == self.origin)
         {
+            let locked_layers = tab.locked_layers();
             return LentMap {
                 doc: &mut tab.doc,
                 history: &mut tab.undo,
@@ -1126,6 +1134,7 @@ impl Lender for SharedMap<'_, '_> {
                 prefab_drafts: &mut s.prefab_drafts,
                 loop_drafts: &mut s.loop_drafts,
                 scene_path: &tab.scene_path,
+                locked_layers,
             };
         }
         // The active map; when it is not the shared one, the pump lends nothing and says so.
@@ -1142,6 +1151,7 @@ impl Lender for SharedMap<'_, '_> {
             prefab_drafts: &mut s.prefab_drafts,
             loop_drafts: &mut s.loop_drafts,
             scene_path: &s.scene_path,
+            locked_layers: active_locks,
         }
     }
 }

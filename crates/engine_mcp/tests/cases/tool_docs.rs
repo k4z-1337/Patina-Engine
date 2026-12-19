@@ -31,6 +31,9 @@ const MOVED: &[(&str, &str)] = &[
     ("viewport", "files_focus"),
     ("viewport", "window.title"),
     ("viewport", "comment_paused"),
+    ("viewport", "hidden_layers"),
+    ("viewport", "locked_layers"),
+    ("transaction_apply", "layer_locked"),
 ];
 
 #[test]

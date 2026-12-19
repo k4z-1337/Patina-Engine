@@ -24,7 +24,7 @@ use crate::{
 };
 use engine_scene::{
     ChangeKind, ComponentRegistry, PrefabRegistry, SceneDocument, UndoStack,
-    document::KnownMapFiles, file_ops::ProjectFileHost, project::LockGuard,
+    document::KnownMapFiles, file_ops::ProjectFileHost, project::LockGuard, viewport::LayerSet,
 };
 use engine_session::{Endpoint, SessionError};
 use serde_json::{Value, json};
@@ -63,6 +63,11 @@ pub struct LentMap<'a> {
     /// hosting started on (the program opened or saved another map since): see
     /// [`PumpReport::closed`].
     pub scene_path: &'a Path,
+    /// The tile layers locked in this map's view, by index in scene order, as the program's
+    /// own tile edits honour them: a `transaction_apply` writing one is refused `layer_locked`.
+    /// Read only; locks change through the view (`viewport`'s `locked_layers`). A program
+    /// without layer locks lends [`LayerSet::default`].
+    pub locked_layers: LayerSet,
 }
 
 /// The GPU the hosting program draws with, as `session_info.host_gpu` reports it to agents.
@@ -204,6 +209,21 @@ pub struct LentView<'a> {
     pub zoom: f32,
     pub scale: f32,
     pub playing: bool,
+    /// The view's eyes and locks; `None` from a host without them.
+    pub layers: Option<LentLayers>,
+}
+
+/// The layer eyes and locks a program holds in the view of the map it lends, read as
+/// `viewport`'s `layers` also when the map is parked and `studio_controls` is null.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LentLayers {
+    /// Tile layers whose eye is closed in the editor's view, by index in scene order. Never
+    /// the Collision layer: its eye is `collision`.
+    pub hidden: LayerSet,
+    /// Tile layers locked against tile edits from every door.
+    pub locked: LayerSet,
+    /// The Collision layer's eye: whether its overlay is drawn.
+    pub collision: bool,
 }
 
 /// Project and view access between lends of the hosted map.
@@ -223,7 +243,9 @@ pub trait LentFiles {
     }
 
     /// Read or edit the hosted map's own transient view between map lends.
-    /// A bare lender has no display and must never get a substitute view.
+    /// A bare lender has no display and must never get a substitute view. A host with layer
+    /// eyes and locks reports them in [`LentView::layers`], for a parked map too, and lends
+    /// the same locks as [`LentMap::locked_layers`].
     fn viewport(
         &mut self,
         _edit: Option<ViewEdit<'_>>,
@@ -1171,6 +1193,7 @@ mod tests {
             loop_drafts: &mut Default::default(),
             play_pair: &mut Default::default(),
             scene_path: &path,
+            locked_layers: LayerSet::default(),
         };
         with_lent(&mut host, &mut lent, |host| {
             host.session_mut().unwrap().lent_loop_tab = Some(true);

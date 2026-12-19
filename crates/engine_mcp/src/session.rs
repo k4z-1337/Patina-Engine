@@ -26,6 +26,28 @@ use engine_scene::project::LockGuard;
 pub(crate) fn failure(code: &str, message: impl ToString, path: &str, hint: &str) -> Value {
     json!({"code":code,"message":message.to_string(),"path":path,"hint":hint})
 }
+
+/// `transaction_apply`'s refusal of an edit that writes a tile layer locked in the map's Studio
+/// view: the edit's `layer` path, the locked layer's name and index, and how to go on.
+fn layer_locked(locked: &engine_scene::viewport::layers::LayerLocked) -> Value {
+    let mut error = failure(
+        "layer_locked",
+        format!(
+            "Layer '{}' is locked in this map's Studio view.",
+            locked.layer
+        ),
+        &format!("edits[{}].layer", locked.edit),
+        "Edit another layer, or unlock it with viewport viewport.studio locked_layers (read viewport layers first; ask the person if the audit shows studio locked it).",
+    );
+    error["expected"] = json!("a layer unlocked in this map's Studio view");
+    error["got"] = json!(locked.layer);
+    error["layer_index"] = json!(locked.index);
+    if locked.via_terrain_display {
+        error["via"] = json!("terrain display");
+    }
+    error
+}
+
 /// Takes the project's single-writer lock, `.patina-mcp.lock`, held by every writable host on
 /// the project for as long as it may write.
 pub(crate) fn take_writer_lock(root: &Path) -> Result<LockGuard, engine_upgrade::fs::UpgradeError> {
@@ -559,6 +581,9 @@ pub struct Session {
     pub(crate) opened_target: Option<(String, u64)>,
     /// The GPU the program lending this session's map draws with; `None` outside Studio.
     host_gpu: Option<crate::embed::HostGpu>,
+    /// The lent map's locked tile layers while it is lent ([`crate::embed::LentMap`]); empty
+    /// otherwise, and always in a standalone session, which has no Studio view to lock in.
+    locked_layers: engine_scene::viewport::LayerSet,
 }
 
 /// An agent connected to a shared session: its actor and what it was launched to do.
@@ -815,6 +840,7 @@ impl Session {
             lent_activity: None,
             lent_loop_tab: None,
             host_gpu: None,
+            locked_layers: Default::default(),
         }
     }
 
@@ -846,6 +872,7 @@ impl Session {
         std::mem::swap(&mut self.prefab_drafts, map.prefab_drafts);
         std::mem::swap(&mut self.loop_drafts, map.loop_drafts);
         std::mem::swap(&mut self.play_pair, map.play_pair);
+        std::mem::swap(&mut self.locked_layers, &mut map.locked_layers);
         *lent = !*lent;
     }
 
@@ -1972,6 +1999,13 @@ impl Session {
                     )
                 }
             })?;
+        }
+        // A layer the person locked in Studio refuses an agent's tile edits as it refuses the
+        // person's own, previews included. Undo and redo never come here.
+        if let Err(locked) =
+            engine_scene::viewport::layers::refuse_locked(&self.doc, self.locked_layers, &a.edits)
+        {
+            return Err(layer_locked(&locked));
         }
         let transaction = SceneTransaction {
             expected_revision: decimal(&a.expected_revision, "expected_revision")?,

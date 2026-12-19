@@ -218,6 +218,45 @@ fn viewport_discovery_and_reader_preview() {
     }
 }
 
+/// A standalone session has no Studio view: no eyes or locks to read, none to set, and so none
+/// refuses a tile edit.
+#[test]
+fn standalone_reads_null_layer_flags_and_never_refuses_for_locks() {
+    let root = project();
+    let mut c = Client::new(root.path(), true);
+    let view = c.call("viewport", json!({}), true);
+    assert_eq!(view["max_view_layers"], 256);
+    let layers = view["layers"].as_array().expect("layers");
+    let names: Vec<_> = layers.iter().map(|row| row["name"].clone()).collect();
+    assert_eq!(names, [json!("Ground"), json!("Decor"), json!("Collision")]);
+    for (i, row) in (0_u32..).zip(layers) {
+        assert_eq!(row["index"], i);
+        assert_eq!(row["hidden"], Value::Null, "{row}");
+        assert_eq!(row["locked"], Value::Null, "{row}");
+        assert_eq!(row["addressable"], true, "{row}");
+    }
+    assert_eq!(layers[2]["eye"], "collision");
+    for dry_run in [true, false] {
+        let error = c.call(
+            "viewport",
+            request(
+                &view,
+                json!({"op":"viewport.studio","controls":{"locked_layers":[0]}}),
+                dry_run,
+            ),
+            false,
+        );
+        assert_eq!(error["code"], "studio_unavailable", "{error}");
+    }
+    assert_eq!(c.call("viewport", json!({}), true), view);
+    c.call(
+        "transaction_apply",
+        json!({"expected_revision":view["revision"],"label":"Paint","dry_run":false,
+            "edits":[{"op":"tile.paint","layer":"Ground","cell":[0, 0],"tile":3}]}),
+        true,
+    );
+}
+
 #[test]
 fn diagnostics_and_projection_share_atomic_preview_history_and_audit() {
     let root = project();

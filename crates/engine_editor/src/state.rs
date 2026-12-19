@@ -1057,6 +1057,12 @@ pub(crate) struct MapTabState {
 }
 
 impl MapTabState {
+    /// This parked map's locked tile layers, which still refuse an agent's tile edits.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn locked_layers(&self) -> engine_scene::viewport::LayerSet {
+        self.view.layers.locked
+    }
+
     pub(crate) fn dirty(&self) -> bool {
         #[cfg(not(target_family = "wasm"))]
         if self.animator_drafts.is_dirty() {
@@ -3018,6 +3024,26 @@ impl StudioState {
         if self.view.sync_layers(&self.doc) {
             self.log(LogLevel::Info, LAYERS_RESTARTED);
         }
+    }
+
+    /// [`Self::sync_layers`] for the parked map whose history has `origin`, before it is lent:
+    /// its eyes and locks index its own layer list.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn sync_parked_layers(&mut self, origin: u64) {
+        if self
+            .parked_maps
+            .values_mut()
+            .find(|tab| tab.undo.origin() == origin)
+            .is_some_and(|tab| tab.view.sync_layers(&tab.doc))
+        {
+            self.log(LogLevel::Info, LAYERS_RESTARTED);
+        }
+    }
+
+    /// The open map's locked tile layers, which refuse tile edits from every door.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn locked_layers(&self) -> engine_scene::viewport::LayerSet {
+        self.view.layers.locked
     }
 
     /// Computes painted map bounds `(min_cell, max_cell_inclusive)` across all layers (falls back to `20×12` around origin).

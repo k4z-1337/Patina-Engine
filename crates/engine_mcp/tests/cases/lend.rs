@@ -81,6 +81,7 @@ impl Lender {
             loop_drafts: &mut self.loop_drafts,
             play_pair: &mut self.play_pair,
             scene_path: &self.path,
+            locked_layers: Default::default(),
         }
     }
     fn paint(&mut self, x: i32, tile: i32) {

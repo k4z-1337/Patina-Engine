@@ -44,6 +44,8 @@ struct Client {
 mod controls_tests;
 #[path = "first_steps_tests.rs"]
 mod first_steps_tests;
+#[path = "layers_tests.rs"]
+mod layers_tests;
 impl Client {
     fn connect(studio: &mut StudioState, sessions: &Path, name: &str, write: bool) -> Self {
         Self::with_grants(studio, sessions, name, write, false)

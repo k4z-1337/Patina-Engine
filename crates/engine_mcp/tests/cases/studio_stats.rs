@@ -151,6 +151,7 @@ impl LentFiles for Display {
             zoom: 1.0,
             scale: 2.0,
             playing: false,
+            layers: None,
         })
     }
     fn studio_stats(&self) -> Option<Value> {
@@ -188,6 +189,7 @@ impl Lender for Display {
             loop_drafts: &mut self.loop_drafts,
             play_pair: &mut self.play_pair,
             scene_path: &self.path,
+            locked_layers: Default::default(),
         }
     }
 }
