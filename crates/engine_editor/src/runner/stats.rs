@@ -134,55 +134,11 @@ fn resident_bytes() -> Option<u64> {
     kib.checked_mul(1024)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn resident_bytes() -> Option<u64> {
-    use windows_sys::Win32::System::{
-        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
-        Threading::GetCurrentProcess,
-    };
-    let mut counters = PROCESS_MEMORY_COUNTERS::default();
-    let size = u32::try_from(std::mem::size_of_val(&counters)).ok()?;
-    // SAFETY: synchronous native call, using this process's pseudo-handle
-    // and an initialized SDK structure with its exact in-memory byte size.
-    #[expect(
-        unsafe_code,
-        reason = "Windows exposes working-set bytes through PSAPI"
-    )]
-    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
-    if ok == 0 {
-        return None;
-    }
-    u64::try_from(counters.WorkingSetSize).ok()
-}
-
-#[cfg(target_os = "macos")]
-fn resident_bytes() -> Option<u64> {
-    use mach2::{
-        kern_return::KERN_SUCCESS,
-        task::task_info,
-        task_info::{MACH_TASK_BASIC_INFO, MACH_TASK_BASIC_INFO_COUNT, mach_task_basic_info},
-        traps::mach_task_self,
-    };
-    let mut info = mach_task_basic_info::default();
-    let mut count = MACH_TASK_BASIC_INFO_COUNT;
-    // SAFETY: Mach receives the current task's send right and a live, writable
-    // MACH_TASK_BASIC_INFO buffer. The count is in natural_t units, per Mach.
-    #[expect(
-        unsafe_code,
-        reason = "Darwin exposes task resident bytes through Mach"
-    )]
-    let result = unsafe {
-        task_info(
-            mach_task_self(),
-            MACH_TASK_BASIC_INFO,
-            (&raw mut info).cast(),
-            &mut count,
-        )
-    };
-    if result != KERN_SUCCESS || count != MACH_TASK_BASIC_INFO_COUNT {
-        return None;
-    }
-    Some(info.resident_size)
+    // The host reports its current working set (Windows) or resident size
+    // (macOS) in bytes. Never send an in-memory length over the wire.
+    u64::try_from(memory_stats::memory_stats()?.physical_mem).ok()
 }
 
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
