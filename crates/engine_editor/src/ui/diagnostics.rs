@@ -64,11 +64,33 @@ pub(super) fn summary(ui: &mut Ui, snapshot: Option<&Snapshot>) {
 }
 
 /// The surrounding dock or window owns mode switching and the panel title.
-pub(super) fn panel(ui: &mut Ui, snapshot: Option<&Snapshot>, project_root: Option<&Path>) {
+pub(super) fn panel(
+    ui: &mut Ui,
+    snapshot: Option<&Snapshot>,
+    origin: u64,
+    project_root: Option<&Path>,
+    compact: bool,
+    compact_controls: impl FnOnce(&mut Ui),
+) {
     let theme = theme(ui);
     let p = palette_for(theme);
-    let notice = ui.make_persistent_id("diagnostics_export");
+    // A reopened map gets a new history, even at the same path.
+    let notice = ui.make_persistent_id(("diagnostics_export", origin));
+    let frame_info = |ui: &mut Ui| {
+        if let Some(s) = snapshot {
+            let (mode, accent) = if s.playing {
+                ("Play", p.copper_text)
+            } else {
+                ("Edit", p.accent_text)
+            };
+            ui.label(semibold(mode, 14.).color(accent));
+            ui.label(RichText::new(format!("Frame {}", s.frame_id)).color(p.text_primary));
+        }
+    };
     ui.horizontal_wrapped(|ui| {
+        if compact {
+            ui.spacing_mut().button_padding.x = 4.;
+        }
         let button = ui.add_enabled(snapshot.is_some(), Button::new("Export log"));
         paint_focus_ring(ui, &button, theme);
         if button
@@ -80,30 +102,37 @@ pub(super) fn panel(ui: &mut Ui, snapshot: Option<&Snapshot>, project_root: Opti
                 Ok(receipt) => (
                     true,
                     format!(
-                        "Saved {} bytes to {}",
+                        "Saved frame {} ({} bytes) to {}",
+                        s.frame_id,
                         receipt.bytes,
                         log_directory().join(receipt.file_name).display()
                     ),
                 ),
-                Err(e) => (false, format!("{} {} ({})", e.message, e.hint, e.code)),
+                Err(e) => (
+                    false,
+                    format!(
+                        "Frame {}. {} {} ({})",
+                        s.frame_id, e.message, e.hint, e.code
+                    ),
+                ),
             };
             ui.data_mut(|data| data.insert_temp(notice, result));
         }
-        if let Some(s) = snapshot {
-            let (mode, accent) = if s.playing {
-                ("Play", p.copper_text)
-            } else {
-                ("Edit", p.accent_text)
-            };
-            ui.label(semibold(mode, 14.).color(accent));
-            ui.label(RichText::new(format!("Frame {}", s.frame_id)).color(p.text_primary));
+        if compact {
+            compact_controls(ui);
+        } else {
+            frame_info(ui);
         }
     });
     ScrollArea::vertical()
         .id_salt("diagnostics_rows")
+        .min_scrolled_height(1.)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 3.;
+            if compact {
+                ui.horizontal_wrapped(frame_info);
+            }
             if let Some((saved, text)) = ui.data(|data| data.get_temp::<(bool, String)>(notice)) {
                 let color = if saved { p.success } else { p.error };
                 ui.add(Label::new(RichText::new(text).color(color)).wrap());
@@ -129,6 +158,15 @@ pub(super) fn panel(ui: &mut Ui, snapshot: Option<&Snapshot>, project_root: Opti
                     ui.label(RichText::new("Unavailable").color(p.text_secondary));
                 }
                 for (key, value) in rows {
+                    if compact {
+                        ui.add(
+                            Label::new(RichText::new(key).size(13.).color(p.text_secondary)).wrap(),
+                        );
+                        ui.add(
+                            Label::new(RichText::new(value).size(14.).color(p.text_primary)).wrap(),
+                        );
+                        continue;
+                    }
                     ui.columns_const(|[label, reading]| {
                         label.add(
                             Label::new(RichText::new(key).size(14.).color(p.text_secondary)).wrap(),
@@ -172,12 +210,9 @@ fn log_directory() -> PathBuf {
     engine_debug::debug_pins::resolve_default_data_root().join("logs")
 }
 
-/// Shared by the panel and the live agent host. Neither caller supplies a
-/// destination, and no file is created in the project.
-pub(crate) fn export_log(
-    snapshot: &Snapshot,
-    project_root: Option<&Path>,
-) -> Result<LogReceipt, LogError> {
+/// The panel writes to the local logs folder, outside the project. Agents
+/// can save the same formatted report from `display.stats.log_text`.
+fn export_log(snapshot: &Snapshot, project_root: Option<&Path>) -> Result<LogReceipt, LogError> {
     write_log(snapshot, project_root, &log_directory())
 }
 
@@ -277,6 +312,44 @@ mod tests {
     }
 
     #[test]
+    fn export_notices_stay_with_the_map_history_that_created_them() {
+        let ctx = egui::Context::default();
+        let snapshot = sample();
+        // Two histories of a map have the same scene name and path. Seed
+        // receipts without writing to the developer's actual logs folder.
+        let render = |origin: u64, result: Option<(bool, &str)>| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                if let Some((ok, text)) = result {
+                    let notice = ui.make_persistent_id(("diagnostics_export", origin));
+                    ui.data_mut(|data| data.insert_temp(notice, (ok, text.to_owned())));
+                }
+                panel(ui, Some(&snapshot), origin, None, false, |_| {});
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("Receipt ") => {
+                        Some(text.galley.text().to_owned())
+                    }
+                    _ => None,
+                })
+        };
+        assert_eq!(
+            render(1, Some((true, "Receipt A"))).as_deref(),
+            Some("Receipt A")
+        );
+        assert_eq!(render(2, None), None);
+        assert_eq!(
+            render(2, Some((false, "Receipt B"))).as_deref(),
+            Some("Receipt B")
+        );
+        assert_eq!(render(1, None).as_deref(), Some("Receipt A"));
+        assert_eq!(render(3, None), None);
+    }
+
+    #[test]
     fn consecutive_exports_preserve_exact_log_bytes_and_only_return_leaf_names() {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
@@ -347,7 +420,7 @@ mod tests {
                 };
                 let mut output = ctx.run_ui(input, |ui| {
                     summary(ui, Some(&snapshot));
-                    panel(ui, Some(&snapshot), None);
+                    panel(ui, Some(&snapshot), 1, None, false, |_| {});
                     assert!(ui.min_rect().width() <= 321.);
                 });
                 output.textures_delta.clear();

@@ -21,7 +21,7 @@ pub(super) fn button(
             .x
             + 9.
     };
-    let width = 32. + text_w + if play { 14. } else { 0. };
+    let width = 32. + text_w + if play && !visible.is_empty() { 14. } else { 0. };
     let (rect, _) = ui.allocate_exact_size(vec2(width, 31.), Sense::hover());
     let id = if play {
         Id::unique("patina_primary_play_stop_btn")
@@ -136,6 +136,84 @@ pub(super) fn reveal(s: &mut StudioState, controls: StudioPatch, dismiss_stats: 
     true
 }
 
+fn document_actions(
+    ui: &mut Ui,
+    s: &mut StudioState,
+    state: &mut StudioUiInteraction,
+    surface: &Surface,
+    width: f32,
+) {
+    let theme = s.theme;
+    if width >= 800. || surface.tools.is_none() {
+        divider(ui, theme);
+        if button(ui, theme, Glyph::Save, "", "Save all (Ctrl+Alt+S)", false).clicked() {
+            s.execute_command_action(CommandAction::SaveAll);
+        }
+        let (undos, redos) = s.document_history_counts();
+        for (icon, label, action, enabled) in [
+            (Glyph::Undo, "Undo (Ctrl+Z)", CommandAction::Undo, undos > 0),
+            (
+                Glyph::Redo,
+                "Redo (Ctrl+Shift+Z)",
+                CommandAction::Redo,
+                redos > 0,
+            ),
+        ] {
+            if ui
+                .add_enabled_ui(enabled, |ui| button(ui, theme, icon, "", label, false))
+                .inner
+                .clicked()
+            {
+                s.execute_command_action(action);
+            }
+        }
+        divider(ui, theme);
+    }
+    if let Some(tools) = surface.tools {
+        tools(ui, s, state, width < 1070.);
+    }
+}
+
+fn inspector_button(ui: &mut Ui, s: &mut StudioState, surface: &Surface, narrow: bool) {
+    let current = mode(s);
+    let theme = s.theme;
+    let inspector_visible = !s.focus_map_view
+        && current != DiagnosticsMode::Panel
+        && !s.workspace.hide_inspector
+        && (!narrow || s.workspace.compact_inspector);
+    if s.pie.is_none()
+        && surface.context.is_some()
+        && button(
+            ui,
+            theme,
+            Glyph::PanelRight,
+            "",
+            "Show or hide inspector",
+            inspector_visible,
+        )
+        .clicked()
+    {
+        let controls = StudioPatch {
+            focus: Some(false),
+            properties: Some(narrow || !inspector_visible),
+            compact_properties: narrow.then_some(!inspector_visible),
+            ..Default::default()
+        };
+        reveal(s, controls, current == DiagnosticsMode::Panel);
+    }
+}
+
+const COMPACT_ACTIONS: f32 = 620.;
+
+pub(super) fn tabs_in_actions(root: &Ui, s: &StudioState) -> bool {
+    // At 3× zoom the 34-point tab strip would leave only 22 points of canvas.
+    root.available_width() < COMPACT_ACTIONS
+        && root.available_height() < 130.
+        && !s.focus_map_view
+        && s.pie.is_none()
+        && s.files.open_tabs.len() > 1
+}
+
 pub(super) fn strip(
     root: &mut Ui,
     s: &mut StudioState,
@@ -147,16 +225,19 @@ pub(super) fn strip(
     let width = root.available_width();
     let theme = s.theme;
     let tiny = width < 810.;
+    let condensed = width < COMPACT_ACTIONS;
+    let folded_tabs = tabs_in_actions(root, s);
+    let minimal = width < 310.;
     Panel::top("workspace_actions")
-        .exact_size(48.)
-        .frame(
-            Frame::NONE
-                .fill(p.bg_panel)
-                .inner_margin(Margin::symmetric(12, 7)),
-        )
+        .exact_size(if condensed { 33. } else { 48. })
+        .frame(Frame::NONE.fill(p.bg_panel).inner_margin(if condensed {
+            Margin::symmetric(4, 1)
+        } else {
+            Margin::symmetric(12, 7)
+        }))
         .show(root, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.;
+                ui.spacing_mut().item_spacing.x = if condensed { 1. } else { 3. };
                 if s.pie.is_none() {
                     let script = !surface.project_panel;
                     let project_visible = !script
@@ -191,39 +272,61 @@ pub(super) fn strip(
                             reveal(s, controls, narrow && mode(s) == DiagnosticsMode::Panel);
                         }
                     }
-                    if width >= 800. || surface.tools.is_none() {
-                        divider(ui, theme);
-                        if button(ui, theme, Glyph::Save, "", "Save all (Ctrl+Alt+S)", false)
-                            .clicked()
-                        {
-                            s.execute_command_action(CommandAction::SaveAll);
-                        }
-                        let (undos, redos) = s.document_history_counts();
-                        for (icon, label, action, enabled) in [
-                            (Glyph::Undo, "Undo (Ctrl+Z)", CommandAction::Undo, undos > 0),
-                            (
-                                Glyph::Redo,
-                                "Redo (Ctrl+Shift+Z)",
-                                CommandAction::Redo,
-                                redos > 0,
-                            ),
-                        ] {
-                            if ui
-                                .add_enabled_ui(enabled, |ui| {
-                                    button(ui, theme, icon, "", label, false)
-                                })
-                                .inner
-                                .clicked()
-                            {
-                                s.execute_command_action(action);
+                    if condensed {
+                        let more = button(ui, theme, Glyph::More, "", "More actions", false);
+                        // Open documents uses egui's shared popup slot. Keep the
+                        // parent visible while that child list takes the slot.
+                        let id = more.id.with("folded_tabs");
+                        let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
+                        let tab = s.files.active_tab;
+                        let mut popup = egui::Popup::menu(&more);
+                        if folded_tabs {
+                            if more.clicked() {
+                                open = !open;
                             }
+                            popup = popup
+                                .open_bool(&mut open)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
                         }
-                        divider(ui, theme);
+                        popup.show(|ui| {
+                            ui.set_width(234.);
+                            if folded_tabs {
+                                state.visible_panels.push("tabs");
+                                ui.allocate_ui(vec2(234., 34.), |ui| {
+                                    crate::files_ui::draw_document_tab_bar(ui, s, state, true);
+                                });
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.;
+                                document_actions(ui, s, state, surface, width);
+                            });
+                            if width < 500. {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.;
+                                    if minimal {
+                                        inspector_button(ui, s, surface, narrow);
+                                    }
+                                    navigation::drawer_buttons(
+                                        ui,
+                                        s,
+                                        surface.supports_drawer,
+                                        false,
+                                    );
+                                });
+                                if s.has_autosave_recovery() {
+                                    ui.label(
+                                        RichText::new("Recovery copy available").color(p.warning),
+                                    );
+                                }
+                            }
+                        });
+                        ui.data_mut(|d| {
+                            d.insert_temp(id, folded_tabs && open && tab == s.files.active_tab);
+                        });
+                    } else {
+                        document_actions(ui, s, state, surface, width);
                     }
-                    if let Some(tools) = surface.tools {
-                        tools(ui, s, state, width < 1070.);
-                    }
-                } else {
+                } else if !minimal {
                     ui.add_space(6.);
                     ui.label(semibold("Playing", 14.).color(p.accent_text));
                     if !narrow {
@@ -237,7 +340,9 @@ pub(super) fn strip(
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     mcp::draw(ui, s, state);
-                    divider(ui, theme);
+                    if !condensed {
+                        divider(ui, theme);
+                    }
                     let current = mode(s);
                     if button(
                         ui,
@@ -258,38 +363,28 @@ pub(super) fn strip(
                             },
                         );
                     }
-                    let inspector_visible = !s.focus_map_view
-                        && current != DiagnosticsMode::Panel
-                        && !s.workspace.hide_inspector
-                        && (!narrow || s.workspace.compact_inspector);
-                    if s.pie.is_none()
-                        && surface.context.is_some()
-                        && button(
-                            ui,
-                            theme,
-                            Glyph::PanelRight,
-                            "",
-                            "Show or hide inspector",
-                            inspector_visible,
-                        )
-                        .clicked()
-                    {
-                        let controls = StudioPatch {
-                            focus: Some(false),
-                            properties: Some(narrow || !inspector_visible),
-                            compact_properties: narrow.then_some(!inspector_visible),
-                            ..Default::default()
-                        };
-                        reveal(s, controls, current == DiagnosticsMode::Panel);
+                    if !minimal {
+                        inspector_button(ui, s, surface, narrow);
                     }
-                    divider(ui, theme);
+                    if !condensed {
+                        divider(ui, theme);
+                    }
                     let playing = s.pie.is_some();
                     let (glyph, label, help) = if playing {
                         (Glyph::Stop, "Stop", "Stop preview (Escape)")
                     } else {
                         (Glyph::Play, "Play", "Play scene (F5)")
                     };
-                    if button(ui, theme, glyph, label, help, playing).clicked() {
+                    if button(
+                        ui,
+                        theme,
+                        glyph,
+                        if condensed { "" } else { label },
+                        help,
+                        playing,
+                    )
+                    .clicked()
+                    {
                         if playing {
                             s.execute_command_action(CommandAction::TogglePlayStop);
                         } else {
@@ -309,6 +404,15 @@ pub(in crate::ui) fn view_controls(
 ) {
     let p = palette_for(s.theme);
     let width = ui.available_width();
+    // Preserve the canvas in a short, zoomed window. The title menus and
+    // action strip still give access to the same view commands.
+    if ui.available_height() < 100. || width < 100. {
+        if mode(s) == DiagnosticsMode::Summary {
+            state.visible_panels.push("diagnostics");
+            diagnostics::summary(ui, s.current_stats());
+        }
+        return;
+    }
     let mut inline_summary = false;
     Panel::top("viewport_tools")
         .exact_size(39.)

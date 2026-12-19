@@ -7,25 +7,45 @@ pub(super) fn metrics(
     _state: &mut StudioUiInteraction,
     _atlas: egui::TextureId,
 ) {
-    let p = palette_for(s.theme);
-    ui.horizontal(|ui| {
-        ui.label(semibold("Performance", 16.).color(p.text_primary));
+    let theme = s.theme;
+    let p = palette_for(theme);
+    let compact = ui.available_width() < 270. || ui.available_height() < 140.;
+    let mut requested = None;
+    let mut controls = |ui: &mut Ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if button(ui, s.theme, Glyph::Close, "", "Close statistics", false).clicked() {
-                set_mode(s, DiagnosticsMode::Off);
+            if button(ui, theme, Glyph::Close, "", "Close statistics", false).clicked() {
+                requested = Some(DiagnosticsMode::Off);
             }
-            let summary = ui.add(egui::Button::new("Show summary").min_size(vec2(0., 28.)));
-            paint_focus_ring(ui, &summary, s.theme);
-            if summary
-                .on_hover_text("FPS, last frame time and p95")
-                .clicked()
-            {
-                set_mode(s, DiagnosticsMode::Summary);
+            let summary = if compact {
+                button(ui, theme, Glyph::Stats, "", "Show summary", false)
+            } else {
+                let summary = ui.add(egui::Button::new("Show summary").min_size(vec2(0., 28.)));
+                paint_focus_ring(ui, &summary, theme);
+                summary.on_hover_text("FPS, last frame time and p95")
+            };
+            if summary.clicked() {
+                requested = Some(DiagnosticsMode::Summary);
             }
         });
-    });
-    ui.separator();
-    diagnostics::panel(ui, s.current_stats(), s.files.project_root.as_deref());
+    };
+    if !compact {
+        ui.horizontal(|ui| {
+            ui.label(semibold("Performance", 16.).color(p.text_primary));
+            controls(ui);
+        });
+        ui.separator();
+    }
+    diagnostics::panel(
+        ui,
+        s.current_stats(),
+        s.undo.origin(),
+        s.files.project_root.as_deref(),
+        compact,
+        controls,
+    );
+    if let Some(mode) = requested {
+        set_mode(s, mode);
+    }
 }
 
 pub(super) fn context(

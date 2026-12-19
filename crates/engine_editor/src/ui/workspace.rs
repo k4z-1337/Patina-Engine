@@ -21,6 +21,8 @@ mod tools;
 const PROJECT_MIN: f32 = 222.;
 const INSPECTOR_MIN: f32 = 258.;
 const STATS_MIN: f32 = 326.;
+// Allow space for the 110-point drawer, its handle, and a readable panel body.
+const STACKED_DOCK_HEIGHT: f32 = 190.;
 const SPLIT_MIN: f32 = SPLIT_MAP_MIN + SPLIT_SCRIPT_MIN + 2.;
 
 #[derive(Clone, Copy)]
@@ -68,15 +70,26 @@ fn panel(
 ) {
     let limit = root.available_width() - reserve;
     let p = palette_for(s.theme);
-    let frame = Frame::NONE
-        .fill(p.bg_panel)
-        .inner_margin(Margin::symmetric(12, 10));
+    // At 200–300% UI zoom the ordinary 326-point dock could cover the whole
+    // canvas. A fixed, compact dock leaves at least 100 points on an 800px window.
+    let short = root.available_height() < STACKED_DOCK_HEIGHT;
+    let short_drawer = short && matches!(spec.dock, Dock::Drawer);
+    let paused_comments = short_drawer && s.bottom_tab == BottomTab::Comments && s.comment_paused();
+    let slim = paused_comments || (spec.id == "diagnostics" && limit < STATS_MIN + 180.);
+    let margin = if slim || short {
+        Margin::symmetric(4, 1)
+    } else {
+        Margin::symmetric(12, 10)
+    };
+    let frame = Frame::NONE.fill(p.bg_panel).inner_margin(margin);
     let panel = match spec.dock {
         Dock::Project => Panel::left(spec.id)
             .resizable(true)
             .default_size(if state.compact { 233. } else { 268. })
             .min_size(PROJECT_MIN)
             .max_size(limit.clamp(PROJECT_MIN, 360.)),
+        _ if slim => Panel::right("compact_side_panel")
+            .exact_size((limit * 0.56).clamp(162., STATS_MIN).min(limit.max(0.))),
         Dock::Properties => {
             let stats = spec.id == "diagnostics";
             let min = if stats { STATS_MIN } else { INSPECTOR_MIN };
@@ -92,6 +105,9 @@ fn panel(
                 .min_size(min)
                 .max_size(limit.clamp(min, 490.))
         }
+        Dock::Drawer if short => {
+            Panel::bottom("short_drawer").exact_size((root.available_height() * 0.55).min(104.))
+        }
         Dock::Drawer => {
             let limit = (root.available_height() * 0.47).max(114.);
             Panel::bottom(spec.id)
@@ -104,8 +120,32 @@ fn panel(
     state.visible_panels.push(spec.id);
     panel.frame(frame).show(root, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.spacing_mut().item_spacing = vec2(6., 6.);
-        (spec.render)(ui, s, state, atlas);
+        ui.spacing_mut().item_spacing = if slim { vec2(2., 2.) } else { vec2(6., 6.) };
+        if paused_comments {
+            // The first row contains Resume. Keep it in reach even at 3× zoom.
+            state.visible_panels.push("comments");
+            ScrollArea::both()
+                .id_salt("paused_comments")
+                .min_scrolled_height(1.)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(STATS_MIN);
+                    state.comments.draw(ui, s);
+                });
+        } else if short_drawer {
+            let width = ui.available_width().max(490.);
+            ScrollArea::both()
+                .id_salt("short_drawer_contents")
+                .min_scrolled_height(1.)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.set_height(150.);
+                    (spec.render)(ui, s, state, atlas);
+                });
+        } else {
+            (spec.render)(ui, s, state, atlas);
+        }
     });
 }
 
@@ -209,8 +249,9 @@ pub(super) fn draw(
     let width = root.available_width();
     let before = placement(s, compact, width);
 
+    let folded_tabs = tools::tabs_in_actions(root, s);
     tools::strip(root, s, state, before.surface, before.narrow);
-    if !s.focus_map_view && s.pie.is_none() && s.files.open_tabs.len() > 1 {
+    if !folded_tabs && !s.focus_map_view && s.pie.is_none() && s.files.open_tabs.len() > 1 {
         state.visible_panels.push("tabs");
         crate::files_ui::draw_document_tab_bar(root, s, state, compact);
     }
@@ -227,17 +268,20 @@ pub(super) fn draw(
             .exact_size(30.)
             .show(root, |ui| diagnostics::summary(ui, s.current_stats()));
     }
-    // The Comments dock can accompany a script or the running game.
-    // Neither requires switching tabs or revealing other editing tools.
-    if s.ui_mode == UiMode::Advanced
+    // Reserve the short workspace for the requested statistics, except when
+    // paused Comments needs its Resume button. These are layout choices only:
+    // the other dock returns with the space or when the foreground one closes.
+    let drawer = s.ui_mode == UiMode::Advanced
         && !s.focus_map_view
-        && (s.bottom_tab == BottomTab::Comments || (surface.supports_drawer && s.pie.is_none()))
-    {
+        && (s.bottom_tab == BottomTab::Comments || (surface.supports_drawer && s.pie.is_none()));
+    let short = root.available_height() < STACKED_DOCK_HEIGHT;
+    let paused = drawer && s.bottom_tab == BottomTab::Comments && s.comment_paused();
+    let show_metrics = mode(s) == DiagnosticsMode::Panel && !(short && paused);
+    if drawer && (!short || !show_metrics) {
         panel(root, &OUTPUT, s, state, atlas, 0.);
     }
 
     let edit = !s.focus_map_view && s.pie.is_none();
-    let show_metrics = mode(s) == DiagnosticsMode::Panel;
     let inspector = surface.context.filter(|_| {
         edit && !s.workspace.hide_inspector && (!narrow || s.workspace.compact_inspector)
     });

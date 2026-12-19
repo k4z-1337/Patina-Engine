@@ -475,3 +475,315 @@ fn focus_and_palette_shortcuts_share_view_history_with_the_host() {
             .all(|entry| entry.actor.as_deref() == Some(engine_scene::actor::STUDIO))
     );
 }
+
+fn statistics_window(width: f32, height: f32) -> (Window, StudioState) {
+    use engine_debug::studio_stats::{Adapter, Cpu, Frames, Gpu, Render, Resolution, Snapshot};
+
+    let mut studio = StudioState::new_with_sample();
+    studio.set_diagnostics(DiagnosticsMode::Panel).unwrap();
+    studio.publish_display(
+        Snapshot {
+            version: 1,
+            frame_id: 42,
+            captured_unix_ms: 1_800_000_000_000,
+            scene: studio.doc.name.clone(),
+            playing: false,
+            adapter: Adapter {
+                name: "Fixture adapter".into(),
+                backend: "Vulkan".into(),
+                driver: None,
+                driver_info: None,
+            },
+            resolution: Resolution {
+                window_px: [800, 540],
+                viewport_px: Some([142, 109]),
+            },
+            frame: Frames {
+                samples: 20,
+                fps: Some(125.),
+                last_ms: Some(8.),
+                p95_ms: Some(12.5),
+            },
+            cpu: Cpu {
+                frame_ms: Some(6.25),
+                ui_ms: Some(2.75),
+                acquire_ms: Some(0.125),
+                encode_submit_ms: Some(1.75),
+            },
+            gpu: Gpu {
+                frame_id: Some(40),
+                viewport_ms: Some(0.75),
+                ui_ms: Some(0.0004),
+            },
+            render: Render {
+                viewport_draw_calls: Some(7),
+                viewport_instances: Some(81),
+            },
+            world: Default::default(),
+            network: Default::default(),
+            memory: Default::default(),
+        },
+        &crate::ui::StudioUiInteraction::new(),
+    );
+    let mut window = Window::new(
+        |ui, _, studio, state| {
+            crate::ui::draw_studio_ui(
+                ui,
+                studio,
+                state,
+                egui::TextureId::default(),
+                egui::TextureId::default(),
+                0.,
+            );
+        },
+        egui::vec2(width, height),
+    );
+    window.wait(&mut studio, 3);
+    (window, studio)
+}
+
+#[test]
+fn statistics_panel_shows_the_completed_frame_and_delayed_gpu_source() {
+    let (w, studio) = statistics_window(1280., 1600.);
+    let log = studio.current_stats().unwrap().log_text();
+    for (key, value) in [
+        ("FPS", "125.0"),
+        ("Last ms", "8.000"),
+        ("p95 ms", "12.500"),
+        ("Redraw to present ms", "6.250"),
+        ("Update and UI ms", "2.750"),
+        ("Acquire ms", "0.125"),
+        ("Encode and submit ms", "1.750"),
+        ("Source frame", "40"),
+        ("Viewport ms", "0.750"),
+        ("Interface ms", "<0.001"),
+        ("Draw calls", "7"),
+        ("Instances", "81"),
+    ] {
+        let bounds = |text: &str| w.rect_where(text, |label, v, _| v.unwrap_or(label) == text);
+        let (title, reading) = (bounds(key), bounds(value));
+        assert!(
+            title.right() <= reading.left() && reading.right() <= 1280.,
+            "{key} {value}"
+        );
+        assert!(
+            reading.center().y >= title.top() && reading.center().y <= title.bottom(),
+            "{key} {value}"
+        );
+        assert!(log.lines().any(|line| line == format!("{key} = {value}")));
+    }
+}
+
+fn wheel(w: &mut Window, s: &mut StudioState, point: egui::Pos2, amount: f32) {
+    use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase, vec2};
+    w.frame(
+        s,
+        vec![
+            Event::PointerMoved(point),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                delta: vec2(0., amount),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    w.wait(s, 8);
+}
+
+#[test]
+fn zoomed_statistics_preserve_scroll_play_and_the_map() {
+    use egui::pos2;
+    const TOGGLE: &str = "Toggle performance panel";
+    for zoom in [2_f32, 3.] {
+        let (width, height) = (800. / zoom, 540. / zoom);
+        let (mut w, mut s) = statistics_window(width, height);
+        assert!(w.shows("diagnostics") && w.shows("map"));
+        assert!(!w.shows("scenes") && !w.shows("properties"));
+        let map = w.rect_where("map", |label, _, _| label.starts_with("Map viewport ("));
+        assert!(map.width() >= 96. && map.height() >= 44., "{zoom}x {map:?}");
+        let mut previous = 0.;
+        for key in [
+            PROJECT,
+            "More actions",
+            "Play scene (F5)",
+            TOGGLE,
+            "MCP off",
+        ] {
+            let rect = w.rect_where(key, |label, _, _| label == key);
+            assert!(
+                rect.left() >= previous
+                    && rect.right() <= width + 0.5
+                    && rect.bottom() <= map.top(),
+                "{key} {rect:?} at {zoom}x"
+            );
+            previous = rect.right();
+        }
+        let mut previous = map.right();
+        for key in ["Export log", "Show summary", "Close statistics"] {
+            let rect = w.rect_where(key, |label, _, _| label == key);
+            assert!(
+                rect.left() >= previous
+                    && rect.right() <= width + 0.5
+                    && rect.bottom() < map.bottom(),
+                "{key} {rect:?} at {zoom}x"
+            );
+            previous = rect.right();
+        }
+        let point = pos2(width - 50., map.bottom() - 9.);
+        wheel(&mut w, &mut s, point, -4096.);
+        let last = w.rect_where("last reading", |label, v, _| {
+            v.unwrap_or(label) == "142 x 109"
+        });
+        assert!(
+            last.left() >= map.right() && last.bottom() <= map.bottom() + 1.,
+            "{last:?} {map:?}"
+        );
+        w.click(&mut s, "Show summary");
+        assert_eq!(super::mode(&s), DiagnosticsMode::Summary);
+        w.click(&mut s, TOGGLE);
+        w.click(&mut s, "Close statistics");
+        assert_eq!(super::mode(&s), DiagnosticsMode::Off);
+        w.click(&mut s, TOGGLE);
+        w.click(&mut s, "Play scene (F5)");
+        assert!(s.pie.is_some() && w.shows("diagnostics"));
+        w.click(&mut s, "Stop preview (Escape)");
+        assert!(s.pie.is_none());
+        w.click(&mut s, PROJECT);
+        assert!(w.shows("scenes") && !w.shows("diagnostics"));
+    }
+}
+
+#[test]
+fn zoomed_statistics_restore_the_advanced_drawer_and_keep_document_tabs_reachable() {
+    for zoom in [2_f32, 3.] {
+        let (mut w, mut s) = statistics_window(800. / zoom, 540. / zoom);
+        s.open_project_file("behaviors/guide.pscript");
+        let draft = format!("{}\n# draft\n", s.scripts.active_doc().unwrap().source);
+        s.update_active_script_source(draft.clone());
+        s.activate_open_tab(0);
+        apply(
+            &mut w,
+            &mut s,
+            ViewportOp::Studio {
+                controls: StudioPatch {
+                    drawer: Some(Drawer::Console),
+                    ..Default::default()
+                },
+            },
+        );
+        let revision = s.view_revision();
+        assert_eq!(s.controls().drawer, Drawer::Console);
+        assert!(w.shows("diagnostics") && w.shows("map"));
+        assert!(!w.shows("drawer") && !w.shows("console"));
+        let map = w.rect_where("map", |label, _, _| label.starts_with("Map viewport ("));
+        assert!(map.width() >= 96. && map.height() >= 44., "{zoom}x {map:?}");
+        if zoom > 2. {
+            assert!(!w.shows("tabs"));
+            w.click(&mut s, "More actions");
+            w.wait(&mut s, 2);
+            assert!(w.shows("tabs"));
+            w.key(&mut s, egui::Key::Escape, egui::Modifiers::NONE);
+            w.wait(&mut s, 2);
+            assert!(!w.shows("tabs"));
+        } else {
+            assert!(w.shows("tabs"));
+        }
+        let mut wide = window(1280.);
+        wide.wait(&mut s, 3);
+        assert!(wide.shows("tabs") && wide.shows("drawer") && wide.shows("console"));
+        assert!(wide.shows("diagnostics") && wide.shows("map"));
+        assert_eq!(s.view_revision(), revision);
+        w.wait(&mut s, 2);
+        w.click(&mut s, "Close statistics");
+        assert!(w.shows("drawer") && w.shows("console") && !w.shows("diagnostics"));
+        assert_eq!(s.controls().drawer, Drawer::Console);
+        assert_eq!(s.scripts.active_doc().unwrap().source, draft);
+    }
+}
+
+#[test]
+fn zoomed_statistics_yield_to_paused_comments_until_resume() {
+    for zoom in [2_f32, 3.] {
+        let (width, height) = (800. / zoom, 540. / zoom);
+        let (mut w, mut s) = statistics_window(width, height);
+        w.click(&mut s, "Play scene (F5)");
+        w.key(&mut s, egui::Key::F9, egui::Modifiers::NONE);
+        w.wait(&mut s, 2);
+        assert!(s.comment_paused() && s.pie.is_some());
+        assert!(w.shows("comments") && w.shows("drawer") && !w.shows("diagnostics"));
+        assert_eq!(super::mode(&s), DiagnosticsMode::Panel);
+        let map = w.rect_where("map", |label, _, _| label.starts_with("Map viewport ("));
+        let resume = w.rect_where("Resume", |label, _, _| label == "Resume (F9)");
+        assert!(map.width() >= 96. && map.height() >= 44., "{zoom}x {map:?}");
+        assert!(
+            resume.left() >= map.right()
+                && resume.right() <= width
+                && resume.bottom() <= map.bottom(),
+            "{zoom}x {map:?} {resume:?}"
+        );
+        w.click(&mut s, "Resume (F9)");
+        w.wait(&mut s, 2);
+        assert!(!s.comment_paused() && s.pie.is_some());
+        assert!(w.shows("diagnostics") && !w.shows("drawer") && !w.shows("comments"));
+        w.click(&mut s, "Stop preview (Escape)");
+        assert!(s.pie.is_none());
+    }
+}
+
+#[test]
+fn zoomed_statistics_can_return_to_a_scrollable_scene_navigator() {
+    let (mut w, mut s) = statistics_window(800. / 3., 180.);
+    w.click(&mut s, PROJECT);
+    w.wait(&mut s, 3);
+    assert!(w.shows("scenes") && w.shows("files") && !w.shows("diagnostics"));
+    let map = w.rect_where("map", |label, _, _| label.starts_with("Map viewport ("));
+    let scene = |w: &Window| {
+        w.rect_where("active scene", |label, _, _| {
+            label.starts_with("Open scene ") && label.contains(", active")
+        })
+    };
+    let before = scene(&w);
+    let center = egui::pos2(before.center().x, map.center().y);
+    wheel(&mut w, &mut s, center, center.y - before.center().y);
+    let after = scene(&w);
+    assert!(
+        after.top() >= map.top() && after.bottom() <= map.bottom() && after.right() <= map.left(),
+        "scene {before:?} to {after:?} dock height {map:?}"
+    );
+    w.click(&mut s, PROJECT);
+    assert!(!w.shows("scenes"));
+}
+
+#[test]
+fn zoomed_statistics_allow_opening_a_held_script_from_folded_tabs() {
+    use egui::{Event, Modifiers, PointerButton};
+    let (mut w, mut s) = statistics_window(800. / 3., 180.);
+    s.open_project_file("behaviors/guide.pscript");
+    let draft = format!("{}\n# held draft\n", s.scripts.active_doc().unwrap().source);
+    s.update_active_script_source(draft.clone());
+    s.activate_open_tab(0);
+    w.wait(&mut s, 2);
+    w.click(&mut s, "More actions");
+    w.wait(&mut s, 2);
+    assert!(w.shows("tabs"));
+    w.click(&mut s, "2");
+    w.wait(&mut s, 2);
+    let script = w.rect_where("held script", |label, _, _| {
+        label.contains("(behaviors/guide.pscript)") && label.contains(", Unsaved")
+    });
+    let pos = script.center();
+    let pointer = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    w.frame(&mut s, vec![Event::PointerMoved(pos), pointer(true)]);
+    w.frame(&mut s, vec![pointer(false)]);
+    w.wait(&mut s, 2);
+    assert_eq!(s.files.active_tab, 1);
+    assert!(w.shows("script"));
+    assert_eq!(s.scripts.active_doc().unwrap().source, draft);
+}

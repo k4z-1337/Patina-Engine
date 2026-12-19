@@ -7,6 +7,23 @@ pub(super) fn project(
     state: &mut StudioUiInteraction,
     _atlas: egui::TextureId,
 ) {
+    if ui.available_height() < STACKED_DOCK_HEIGHT {
+        // Scroll the entire navigator when even one scene, the Files filter
+        // and their headers cannot fit. Bound the two nested scrolling lists.
+        ScrollArea::vertical()
+            .id_salt("short_project")
+            .min_scrolled_height(1.)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_height(410.);
+                project_contents(ui, s, state);
+            });
+    } else {
+        project_contents(ui, s, state);
+    }
+}
+
+fn project_contents(ui: &mut Ui, s: &mut StudioState, state: &mut StudioUiInteraction) {
     let p = palette_for(s.theme);
     // Scenes stay in view during file searches, focus navigation and hierarchy changes.
     ui.horizontal(|ui| {
@@ -115,16 +132,42 @@ pub(in crate::ui) fn identity(ui: &mut Ui, s: &StudioState) {
     }
 }
 
+pub(super) fn drawer_buttons(ui: &mut Ui, s: &mut StudioState, drawer: bool, wide: bool) {
+    if drawer && !s.focus_map_view && s.pie.is_none() {
+        for (icon, title, tab) in [
+            (Glyph::Warning, "Problems", BottomTab::Problems),
+            (Glyph::Console, "Console", BottomTab::Console),
+            (Glyph::History, "History", BottomTab::UndoHistory),
+        ] {
+            let show = s.ui_mode == UiMode::Advanced && s.bottom_tab == tab;
+            let caption = if tab == BottomTab::Problems {
+                format!("Problems  {}", s.problems.len())
+            } else if wide {
+                title.to_owned()
+            } else {
+                String::new()
+            };
+            if button(ui, s.theme, icon, &caption, title, show).clicked() {
+                s.set_workspace(StudioPatch {
+                    drawer: Some(if show { Drawer::Closed } else { tab.into() }),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
 pub(super) fn status(root: &mut Ui, s: &mut StudioState, drawer: bool) -> StatusBar {
     let p = palette_for(s.theme);
     let wide = root.available_width() >= 1100.;
+    let compact = root.available_width() < 500.;
     Panel::bottom("workspace_status")
-        .exact_size(36.)
-        .frame(
-            Frame::NONE
-                .fill(p.bg_app)
-                .inner_margin(Margin::symmetric(12, 2)),
-        )
+        .exact_size(if compact { 19. } else { 36. })
+        .frame(Frame::NONE.fill(p.bg_app).inner_margin(if compact {
+            Margin::symmetric(4, 0)
+        } else {
+            Margin::symmetric(12, 2)
+        }))
         .show(root, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.;
@@ -138,6 +181,16 @@ pub(super) fn status(root: &mut Ui, s: &mut StudioState, drawer: bool) -> Status
                     ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::hover());
                 let identity =
                     ui.new_child(egui::UiBuilder::new().max_rect(slot).layout(*ui.layout()));
+                if compact {
+                    // The title and action menus still expose Help and drawer commands.
+                    // Retain the current dirty, sharing and error indicators.
+                    let details = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(ui.available_rect_before_wrap())
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    return StatusBar { identity, details };
+                }
                 if s.has_autosave_recovery() {
                     ui.label(
                         RichText::new("Recovery copy available")
@@ -146,28 +199,7 @@ pub(super) fn status(root: &mut Ui, s: &mut StudioState, drawer: bool) -> Status
                     );
                 }
                 ui.add_space(12.);
-                if drawer && !s.focus_map_view && s.pie.is_none() {
-                    for (icon, title, tab) in [
-                        (Glyph::Warning, "Problems", BottomTab::Problems),
-                        (Glyph::Console, "Console", BottomTab::Console),
-                        (Glyph::History, "History", BottomTab::UndoHistory),
-                    ] {
-                        let show = s.ui_mode == UiMode::Advanced && s.bottom_tab == tab;
-                        let caption = if tab == BottomTab::Problems {
-                            format!("Problems  {}", s.problems.len())
-                        } else if wide {
-                            title.to_owned()
-                        } else {
-                            String::new()
-                        };
-                        if button(ui, s.theme, icon, &caption, title, show).clicked() {
-                            s.set_workspace(StudioPatch {
-                                drawer: Some(if show { Drawer::Closed } else { tab.into() }),
-                                ..Default::default()
-                            });
-                        }
-                    }
-                }
+                drawer_buttons(ui, s, drawer, wide);
                 let details = ui
                     .with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(
@@ -211,7 +243,10 @@ impl StatusBar {
         if let Some(error) = &s.last_error_banner {
             ui.add(egui::Label::new(RichText::new(error).color(p.error).size(12.5)).truncate())
                 .on_hover_text(error);
-        } else if !s.focus_map_view && s.pie.is_none() && s.scripts.surface == WorkspaceSurface::Map
+        } else if ui.available_width() >= 145.
+            && !s.focus_map_view
+            && s.pie.is_none()
+            && s.scripts.surface == WorkspaceSurface::Map
         {
             let cell = state
                 .hovered_world_pos
