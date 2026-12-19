@@ -21,6 +21,7 @@ pub use authored_camera::{
 };
 
 pub mod projection;
+pub mod resolve;
 
 mod render_resources3d;
 pub use render_resources3d::{
@@ -879,6 +880,12 @@ pub use projection::{
     Camera3d, Frustum3d, FrustumPlane3d, OBLIQUE_HEIGHT_RANGE_3D, OrbitFlyCameraController,
     Projection3d, Ray3d, RenderResolution3d, SkyMode3d, ndc_triangle_signed_area,
     oblique_view_proj_xyh, oblique_view_proj_yup_meters,
+};
+pub use resolve::{
+    MAX_DERIVED_NODES_3D, MAX_GLB_TABLE_ENTRIES_3D, MAX_HIERARCHY_DEPTH_3D,
+    MAX_MESH_DIAGNOSTICS_3D, MAX_MESH_SOURCE_BYTES_3D, MeshDiagnostic3d, MeshRequest3d,
+    MeshResolveError3d, MeshSource3d, MeshTableCounts3d, MeshTotals3d, ResolvedDraw3d,
+    ResolvedMeshes3d, resolve_meshes_3d, validate_meshes_3d,
 };
 pub use shadow::{
     DirectionalShadowConfig3d, MAX_DIRECTIONAL_SHADOW_CASCADES, MAX_SHADOW_CASCADE_RESOLUTION,
