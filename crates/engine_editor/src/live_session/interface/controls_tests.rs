@@ -156,8 +156,11 @@ fn hosted_workspace_and_diagnostics_preview_commit_and_undo_together() {
         studio
             .lease_command("release", held["lease"]["lease_id"].as_str(), false)
             .unwrap();
+        // Scene revisions come from one counter for the whole test process, so any fixed
+        // number can be the current one; one past the current revision never is.
+        let current: u64 = edit["expected_revision"].as_str().unwrap().parse().unwrap();
         let mut stale = edit.clone();
-        stale["expected_revision"] = json!("99");
+        stale["expected_revision"] = json!((current + 1).to_string());
         assert_eq!(
             writer.viewport(studio, stale, false)["code"],
             "revision_conflict"
