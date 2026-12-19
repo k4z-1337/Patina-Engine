@@ -1746,3 +1746,8 @@ mod tests {
         assert!(ImageAsset::from_png_bytes(&trailing).is_err());
     }
 }
+
+#[cfg(feature = "mesh3d")]
+mod cache_scope;
+#[cfg(feature = "mesh3d")]
+pub use cache_scope::AssetCacheScope;
