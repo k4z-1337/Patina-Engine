@@ -301,7 +301,26 @@ pub fn create_script<H: ProjectFileHost + ?Sized>(
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).map_err(|e| SceneSdkError::Io(e.to_string()))?;
         }
-        std::fs::write(&full, source).map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        // Published whole, and never over a file another program or agent made since the
+        // check above: a plain write would truncate it.
+        match engine_upgrade::fs::publish_new_file(&full, source.as_bytes()) {
+            Ok(()) => {}
+            Err(failure) if failure.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(refuse(
+                    host,
+                    format!("File `{}` already exists on disk.", full.display()),
+                ));
+            }
+            Err(failure) if failure.incomplete => {
+                return Err(SceneSdkError::Io(format!(
+                    "{}. `{}` may have been written; check it before creating the script \
+                     again.",
+                    failure.error,
+                    full.display()
+                )));
+            }
+            Err(failure) => return Err(SceneSdkError::Io(failure.error.to_string())),
+        }
         true
     } else {
         false
@@ -1897,10 +1916,23 @@ mod tests {
     struct Host {
         files: ProjectExplorerState,
         banners: Vec<String>,
+        /// Another writer: on the given call to `files`, it writes these bytes at this path.
+        racer: Option<(
+            std::cell::Cell<usize>,
+            usize,
+            std::path::PathBuf,
+            &'static [u8],
+        )>,
     }
 
     impl ProjectFileHost for Host {
         fn files(&self) -> &ProjectExplorerState {
+            if let Some((calls, at, path, bytes)) = &self.racer {
+                calls.set(calls.get() + 1);
+                if calls.get() == *at {
+                    std::fs::write(path, bytes).unwrap();
+                }
+            }
             &self.files
         }
         fn files_mut(&mut self) -> &mut ProjectExplorerState {
@@ -1947,6 +1979,56 @@ mod tests {
         fn restored(&mut self, _rel: &str, _script_source: Option<String>) {}
     }
 
+    /// A script another program or agent writes after the existence check but before Studio
+    /// or MCP writes the new one is refused and left exactly as it is, never truncated.
+    #[test]
+    fn a_new_script_never_overwrites_a_file_made_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut files = ProjectExplorerState::new_with_sample();
+        files.entries.clear();
+        files.project_root = Some(root.clone());
+        let target = root.join("behaviors/lamp.pscript");
+        // How many times the check reads the file list: the next read is the write's own.
+        let mut probe = Host {
+            files: files.clone(),
+            banners: Vec::new(),
+            racer: Some((Default::default(), usize::MAX, target.clone(), b"")),
+        };
+        check_create_script(&mut probe, "behaviors/lamp.pscript").unwrap();
+        let checked = probe.racer.as_ref().unwrap().0.get();
+        let mut host = Host {
+            files,
+            banners: Vec::new(),
+            racer: Some((Default::default(), checked + 1, target.clone(), b"theirs")),
+        };
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let refused = create_script(&mut host, "behaviors/lamp", "object Lamp\nend\n");
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+        assert!(!host.files.entries.contains_key("behaviors/lamp.pscript"));
+        assert!(host.files.file_undo_stack.is_empty());
+        assert_eq!(host.banners.len(), 1, "{:?}", host.banners);
+        let left: Vec<_> = std::fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["lamp.pscript"], "no staging file is left");
+
+        // Without a competitor the script is written whole.
+        std::fs::remove_file(&target).unwrap();
+        host.racer = None;
+        host.banners.clear();
+        assert_eq!(
+            create_script(&mut host, "behaviors/lamp", "object Lamp\nend\n").unwrap(),
+            "behaviors/lamp.pscript"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "object Lamp\nend\n"
+        );
+    }
+
     /// A map that changes on disk after it was read is not written over, and the maps already
     /// written are put back.
     #[test]
@@ -1965,6 +2047,7 @@ mod tests {
         let mut host = Host {
             files,
             banners: Vec::new(),
+            racer: None,
         };
         let plans = plan_rewrites(&mut host, OLD, NEW, None).unwrap();
         assert_eq!(plans.len(), 2);
@@ -2007,6 +2090,7 @@ mod tests {
         let mut host = Host {
             files,
             banners: Vec::new(),
+            racer: None,
         };
         let mut plans = plan_rewrites(&mut host, OLD, NEW, None).unwrap();
         plans.extend(plan_prefab_rewrites(&mut host, OLD, NEW, None).unwrap());
@@ -2067,6 +2151,7 @@ mod tests {
         let mut host = Host {
             files,
             banners: Vec::new(),
+            racer: None,
         };
         let offered = || {
             let kit = root.join(kit_rel);
@@ -2120,6 +2205,7 @@ mod tests {
         let host = Host {
             files,
             banners: Vec::new(),
+            racer: None,
         };
         (dir, root, host)
     }

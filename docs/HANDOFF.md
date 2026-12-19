@@ -134,6 +134,7 @@
     - Studio's `a_sprites_unrelated_json_neighbour_stays_through_rename_trash_and_undo` covers Files rename, Trash and two Undo File Actions.
     - Each failed before. `trash_takes_a_sprite_atlas_with_its_png_and_undo_brings_both_back` now uses a sheet; its old `{"meta":{}}` stub is no longer one.
   - MCP goes through the same `file_ops` functions.
+- **A new script never overwrites a file made after the check (Studio P2-2a).** Studio's New Script and MCP's script creation share `file_ops::create_script`. It checked that the path was free, then wrote with `fs::write`, which truncates. A file another program or agent created in between was overwritten, and a crash mid-write left a torn script. The script is now published with `engine_upgrade::fs::publish_new_file`, as a new project's manifest is: written to a staging file, synced, then linked into place only if nothing is there. A file that appeared meanwhile is refused with the same "already exists on disk" message, and left untouched and unregistered. Check: `a_new_script_never_overwrites_a_file_made_after_the_check` (engine_scene, `project-files`) writes a competing file at the moment between the check and the write. With the old write, the call returned Ok over it.
 
 **Welcome.** Double-click Studio or run it with no arguments to choose a project. An explicit project still opens directly. Both examples open as the person's own copy in a folder they choose, and the bundled templates are never opened (#4796). The Welcome page identifies the source of a recovery copy before opening it.
 
