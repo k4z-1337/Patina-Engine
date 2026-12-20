@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use engine_core::{
-    EventReader, Rig2dConfig, SplineTerrain2dConfig, Time, Transform, ViewportConfig, World,
-    jobs::JobCancelToken,
+    EventReader, GridProjection, Rig2dConfig, SplineTerrain2dConfig, Time, Transform,
+    ViewportConfig, World, jobs::JobCancelToken,
 };
 use engine_debug::{
     BuildProvenanceV1, CameraSnapshotV1, MemoryClipboard, PinCategory, RgbaImage,
@@ -36,8 +36,11 @@ use engine_destruction::{StructureId, journal::DamageKind};
 use engine_destruction_2d::runtime::{
     Destruction2d, DestructionArt, DestructionEvents, publish_collision, step_destruction,
 };
-use engine_ecs::physics2d::{
-    Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
+use engine_ecs::{
+    Name,
+    physics2d::{
+        Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
+    },
 };
 use engine_physics_rapier2d::{
     BodyKind, DynamicContact, DynamicsIssues, DynamicsWorld, Joint2d, RigidBody2d,
@@ -45,8 +48,10 @@ use engine_physics_rapier2d::{
 };
 use engine_scene::destruction::Destructible;
 use engine_scene::{
-    ComponentRegistry, PrefabRegistry, PreviewSession, SceneDocument, SceneEntityId,
-    SceneLayerKind, TILE_CHUNK_SIDE,
+    ComponentRegistry, LdtkEntityMeta, PrefabRegistry, PreviewSession, SceneDocument,
+    SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE,
+    sprite_source::SpriteSource,
+    starter::{PlayerSpawn, platformer::Platformer},
 };
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -332,30 +337,128 @@ impl IsolatedSim {
         self.events.push_back(event);
     }
 
+    fn fixed_controller(&self, projection: GridProjection) -> bool {
+        projection == GridProjection::Isometric2to1
+            || self
+                .preview
+                .world()
+                .query::<(&PlayerSpawn, &Platformer)>()
+                .iter()
+                .next()
+                .is_some()
+    }
+
+    fn find_scene_entity(
+        &self,
+        mut pred: impl FnMut(engine_core::Entity) -> bool,
+    ) -> Option<SceneEntityId> {
+        self.doc.entities.keys().copied().find(|id| {
+            self.preview
+                .map
+                .scene_to_ecs
+                .get(id)
+                .is_some_and(|&e| self.preview.world().get::<&Transform>(e).is_ok() && pred(e))
+        })
+    }
+
+    /// Pre-Slice-2 actor fallback preserved solely for replaying older `isolated_preview_v1`
+    /// journals whose recorded steps stored `"entity": null`.
+    fn legacy_default_actor(&self) -> Option<SceneEntityId> {
+        self.find_scene_entity(|e| {
+            self.preview
+                .world()
+                .get::<&RigidBody2d>(e)
+                .is_ok_and(|b| b.kind == BodyKind::Kinematic)
+        })
+        .or_else(|| self.find_scene_entity(|_| true))
+    }
+
+    /// Default controlled actor in deterministic ascending `SceneEntityId` order, matching
+    /// Studio Play (`StudioState::start_play` and `StudioState::game_actor`).
     fn default_actor(&self) -> Option<SceneEntityId> {
-        self.doc
-            .entities
-            .keys()
-            .copied()
-            .find(|id| {
-                self.preview.map.scene_to_ecs.get(id).is_some_and(|e| {
-                    self.preview.world().get::<&Transform>(*e).is_ok()
-                        && self
-                            .preview
-                            .world()
-                            .get::<&RigidBody2d>(*e)
-                            .is_ok_and(|b| b.kind == BodyKind::Kinematic)
+        let projection = self.doc.game_projection().unwrap_or_default();
+        let world = self.preview.world();
+        if let Some(id) = self.find_scene_entity(|e| world.get::<&PlayerSpawn>(e).is_ok()) {
+            return Some(id);
+        }
+        if self.fixed_controller(projection)
+            && let Some(id) = self.find_scene_entity(|e| {
+                world.get::<&SpriteSource>(e).is_ok()
+                    && !world
+                        .get::<&RigidBody2d>(e)
+                        .is_ok_and(|b| b.kind != BodyKind::Kinematic)
+            })
+        {
+            return Some(id);
+        }
+        self.find_scene_entity(|e| {
+            world
+                .get::<&LdtkEntityMeta>(e)
+                .is_ok_and(|m| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
+        })
+        .or_else(|| {
+            self.find_scene_entity(|e| {
+                world.get::<&Name>(e).is_ok_and(|nm| {
+                    nm.0 == "PlayerSpawn"
+                        || nm.0 == "Player Spawn"
+                        || nm.0.to_ascii_lowercase().contains("player_spawn")
                 })
             })
-            .or_else(|| {
-                self.doc.entities.keys().copied().find(|id| {
-                    self.preview
-                        .map
-                        .scene_to_ecs
-                        .get(id)
-                        .is_some_and(|e| self.preview.world().get::<&Transform>(*e).is_ok())
-                })
+        })
+        .or_else(|| {
+            self.find_scene_entity(|e| {
+                world
+                    .get::<&RigidBody2d>(e)
+                    .is_ok_and(|b| b.kind == BodyKind::Kinematic)
             })
+        })
+        .or_else(|| {
+            self.find_scene_entity(|e| {
+                world.get::<&SpriteSource>(e).is_ok()
+                    && world.get::<&Destructible>(e).is_err()
+                    && !world
+                        .get::<&RigidBody2d>(e)
+                        .is_ok_and(|b| b.kind != BodyKind::Kinematic)
+            })
+        })
+        .or_else(|| {
+            self.find_scene_entity(|e| {
+                world.get::<&Destructible>(e).is_err() && world.get::<&RigidBody2d>(e).is_err()
+            })
+        })
+        .or_else(|| self.find_scene_entity(|_| true))
+    }
+
+    /// Studio Play default movement speed (world px/s) when `speed` is omitted.
+    fn default_speed_for(&self, target: Option<SceneEntityId>) -> f32 {
+        let ts = UVec2::splat(self.doc.tile_size.max(1)).as_vec2().x;
+        let projection = self.doc.game_projection().unwrap_or_default();
+        let fixed = self.fixed_controller(projection);
+        let world = self.preview.world();
+        if let Some(id) = target
+            && let Some(&e) = self.preview.map.scene_to_ecs.get(&id)
+        {
+            if fixed && world.get::<&LdtkEntityMeta>(e).is_ok() {
+                return DEFAULT_SPEED;
+            }
+            if let Ok(spawn) = world.get::<&PlayerSpawn>(e) {
+                return if spawn.move_speed.is_finite() {
+                    let px_per_s = spawn.move_speed.max(0.0) * ts;
+                    if px_per_s.is_finite() {
+                        px_per_s
+                    } else {
+                        DEFAULT_SPEED
+                    }
+                } else {
+                    0.0
+                };
+            }
+            if projection == GridProjection::Isometric2to1 {
+                return DEFAULT_SPEED;
+            }
+            return PlayerSpawn::default().move_speed * ts;
+        }
+        PlayerSpawn::default().move_speed * ts
     }
 
     fn apply_step(&mut self, input: &DebugStepInput) -> Result<(), String> {
@@ -364,11 +467,14 @@ impl IsolatedSim {
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
             return Err("movement and speed must be finite non-negative numbers".into());
         }
-        let movement = self
-            .doc
-            .game_projection()
-            .map_err(|e| e.to_string())?
-            .logical_direction(movement);
+        let projection = self.doc.game_projection().map_err(|e| e.to_string())?;
+        let dir = if projection == GridProjection::Isometric2to1 {
+            projection.logical_direction(movement)
+        } else if movement.length_squared() > 1.0 {
+            movement.normalize()
+        } else {
+            movement
+        };
         if let Some(hit) = &input.hit {
             let tick = self.tick.saturating_add(1);
             let events = self
@@ -393,16 +499,11 @@ impl IsolatedSim {
         let target_id = input
             .entity
             .map(SceneEntityId)
-            .or_else(|| self.default_actor());
+            .or_else(|| self.legacy_default_actor());
         if let Some(scene_id) = target_id
             && let Some(&ecs_entity) = self.preview.map.scene_to_ecs.get(&scene_id)
-            && movement.length_squared() > 0.0
+            && dir.length_squared() > 0.0
         {
-            let dir = if movement.length_squared() > 1.0 {
-                movement.normalize()
-            } else {
-                movement
-            };
             let delta = dir * input.speed * dt;
             let pos = self
                 .preview
@@ -1298,10 +1399,16 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 .as_deref()
                 .map(|s| decimal(s, "entity"))
                 .transpose()?;
+            let target = entity
+                .map(SceneEntityId)
+                .or_else(|| active.sim.default_actor());
+            let speed = a
+                .speed
+                .unwrap_or_else(|| active.sim.default_speed_for(target));
             let input = DebugStepInput {
-                entity,
+                entity: target.map(|id| id.0),
                 movement: a.movement.unwrap_or([0.0, 0.0]),
-                speed: a.speed.unwrap_or(DEFAULT_SPEED),
+                speed,
                 hit: None,
             };
             let prev_events = active.sim.events.len();
@@ -1475,10 +1582,16 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
             } else {
                 None
             };
+            let target = entity
+                .map(SceneEntityId)
+                .or_else(|| active.sim.default_actor());
+            let speed = a
+                .speed
+                .unwrap_or_else(|| active.sim.default_speed_for(target));
             let input = DebugStepInput {
-                entity,
+                entity: target.map(|id| id.0),
                 movement: a.movement.unwrap_or([0.0, 0.0]),
-                speed: a.speed.unwrap_or(DEFAULT_SPEED),
+                speed,
                 hit: None,
             };
             let mut matched = false;
@@ -2760,4 +2873,166 @@ fn parse_divergent_tick(msg: &str) -> Option<u64> {
     let rest = msg.split("diverged at tick ").nth(1)?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_scene::EntityRecord;
+
+    #[test]
+    fn legacy_null_entity_journal_replays_compatibly_and_nonfinite_move_speed_is_safe() {
+        let project = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        let mut prefabs = PrefabRegistry::new();
+        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+
+        let mut doc = SceneDocument::new_template("LegacyPinCheck", 32);
+        let mut prop_components = BTreeMap::new();
+        prop_components.insert("engine.transform".to_owned(), json!({"xy": [16.0, 16.0]}));
+        prop_components.insert("engine.name".to_owned(), json!({"value": "Signpost"}));
+        doc.entities.insert(
+            SceneEntityId(1),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(1),
+                prefab: None,
+                components: prop_components,
+            },
+        );
+        let mut spawn_components = BTreeMap::new();
+        spawn_components.insert("engine.transform".to_owned(), json!({"xy": [64.0, 64.0]}));
+        spawn_components.insert("sample.player_spawn".to_owned(), json!({"move_speed": 4.5}));
+        doc.entities.insert(
+            SceneEntityId(2),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(2),
+                prefab: None,
+                components: spawn_components,
+            },
+        );
+        doc.next_entity_id = 3;
+
+        let sim = IsolatedSim::new(&doc, &registry, &prefabs, 20, Some(project.path())).unwrap();
+        assert_eq!(sim.default_actor(), Some(SceneEntityId(2)));
+        assert_eq!(sim.legacy_default_actor(), Some(SceneEntityId(1)));
+        assert_eq!(sim.default_speed_for(Some(SceneEntityId(2))), 144.0);
+
+        // Simulate a pre-Slice-2 pin bundle whose journal recorded `"entity": null`.
+        let mut active =
+            ActiveDebugSession::start(project.path(), data.path(), &doc, &prefabs, sim, true)
+                .unwrap();
+        let mut final_digest = String::new();
+        for _ in 0..60 {
+            final_digest = active
+                .step_one(DebugStepInput {
+                    entity: None,
+                    movement: [1.0, 0.0],
+                    speed: DEFAULT_SPEED,
+                    hit: None,
+                })
+                .unwrap();
+        }
+        let p1 = active.sim.entity_position(SceneEntityId(1)).unwrap();
+        assert!(
+            (p1.x - (16.0 + 96.0 * 3.0)).abs() < 0.1 && p1.y == 16.0,
+            "got {p1:?}"
+        );
+        assert_eq!(
+            active.sim.entity_position(SceneEntityId(2)),
+            Some(Vec2::new(64.0, 64.0))
+        );
+
+        let clean = render_debug_preview(&doc, Some(&active.sim), Vec2::new(64.0, 64.0));
+        let size = UVec2::new(clean.width, clean.height);
+        let mut res = engine_core::Resources::new();
+        res.insert(ViewportConfig {
+            internal_size: size,
+            ..Default::default()
+        });
+        let world = World::new();
+        let resolved = unproject_2d_pin(
+            &world,
+            &res,
+            &Default::default(),
+            Vec2::new(PREVIEW_W as f32 * 0.5, PREVIEW_H as f32 * 0.5),
+            None,
+        );
+        let saved = write_studio_pin_bundle(
+            WritePinBundleArgs {
+                session_dir: &active.session_dir,
+                session_id: &active.session_id,
+                build: BuildProvenanceV1::default(),
+                paused_at_frame: 60,
+                paused_at_fixed_tick: 60,
+                resolved_pin: &resolved,
+                camera: CameraSnapshotV1 {
+                    position: [64.0, 64.0],
+                    zoom: 1,
+                    zoom_steps: 0,
+                    viewport_logical_size: size.to_array(),
+                    viewport_surface_size: size.to_array(),
+                    viewport_scale: 1,
+                    scene_density: 1,
+                    rig_look_at_xyh: None,
+                },
+                category: PinCategory::Gameplay,
+                note: "Pre-Slice-2 null-entity journal",
+                clean_frame: &clean,
+                clipboard: &MemoryClipboard::default(),
+            },
+            StudioSceneRef {
+                map: "scenes/main.scene.json".to_owned(),
+                scene_entity_id: None,
+                replay_unavailable: None,
+            },
+        )
+        .unwrap();
+        let stored = StoredPin {
+            comment_dir: saved.comment_dir,
+            session_dir: saved.session_dir,
+            comment: saved.comment,
+        };
+        let (replayed_digest, report) = verify_isolated_pin(
+            &stored,
+            IsolatedScene {
+                doc: &doc,
+                registry: &registry,
+                prefabs: &prefabs,
+                project_root: project.path(),
+            },
+            &JobCancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(replayed_digest, final_digest);
+        assert_eq!(report.simulated_ticks, 60);
+        assert_eq!(report.verified_checkpoints, 1);
+
+        // Non-finite and negative PlayerSpawn.move_speed values stay finite and non-negative.
+        let ecs_spawn = *active
+            .sim
+            .preview
+            .map
+            .scene_to_ecs
+            .get(&SceneEntityId(2))
+            .unwrap();
+        for (raw, expected) in [
+            (-3.0_f32, 0.0_f32),
+            (f32::NAN, 0.0_f32),
+            (f32::INFINITY, 0.0_f32),
+            (f32::MAX, DEFAULT_SPEED),
+        ] {
+            active
+                .sim
+                .preview
+                .world_mut()
+                .get::<&mut PlayerSpawn>(ecs_spawn)
+                .unwrap()
+                .move_speed = raw;
+            let computed = active.sim.default_speed_for(Some(SceneEntityId(2)));
+            assert_eq!(computed, expected, "raw move_speed={raw}");
+        }
+    }
 }

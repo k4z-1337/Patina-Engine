@@ -419,7 +419,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "debug_session",
-        "Drive an isolated fixed-tick debugger; never edits the scene. Drive an isolated fixed-tick debugger without editing the scene; hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
+        "Drive an isolated fixed-tick debugger; never edits the scene. Drive an isolated fixed-tick debugger without editing the scene; omitted entity and speed match Studio Play's sample.player_spawn actor selection and move_speed * tile_size. hit strikes a destructible. capture is a CPU schematic (cpu_schematic_2d), not GPU pixels.",
     ),
     (
         "destruction",

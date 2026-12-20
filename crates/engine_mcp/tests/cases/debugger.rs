@@ -1175,3 +1175,264 @@ fn a_pin_changed_by_another_program_refuses_undo() {
     let undone = c.call("debug_pins", pin_op("undo", "1", json!({})), true);
     assert_eq!(undone["trashed"], true, "{undone}");
 }
+
+#[test]
+fn debug_session_matches_studio_player_spawn_selection_and_tile_scaled_speed() {
+    for (tile_size, expected_px_per_sec) in [(16_u32, 72.0_f64), (32_u32, 144.0_f64)] {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut doc = SceneDocument::new_template("SpawnParity", tile_size);
+
+        let mut prop = std::collections::BTreeMap::new();
+        prop.insert("engine.transform".to_owned(), json!({"xy": [16.0, 16.0]}));
+        prop.insert("sample.prop".to_owned(), json!({"sprite_kind": "signpost"}));
+        doc.entities.insert(
+            SceneEntityId(1),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(1),
+                prefab: None,
+                components: prop,
+            },
+        );
+
+        let mut npc = std::collections::BTreeMap::new();
+        npc.insert("engine.transform".to_owned(), json!({"xy": [32.0, 32.0]}));
+        npc.insert("sample.npc".to_owned(), json!({"display_name": "Rowan"}));
+        doc.entities.insert(
+            SceneEntityId(2),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(2),
+                prefab: None,
+                components: npc,
+            },
+        );
+
+        let mut kin = std::collections::BTreeMap::new();
+        kin.insert("engine.transform".to_owned(), json!({"xy": [48.0, 48.0]}));
+        kin.insert(
+            "engine.rigid_body_2d".to_owned(),
+            json!({"settings": {"id": "kin", "kind": "kinematic"}}),
+        );
+        doc.entities.insert(
+            SceneEntityId(3),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(3),
+                prefab: None,
+                components: kin,
+            },
+        );
+
+        let mut player = std::collections::BTreeMap::new();
+        player.insert("engine.transform".to_owned(), json!({"xy": [128.0, 128.0]}));
+        player.insert("sample.player_spawn".to_owned(), json!({"move_speed": 4.5}));
+        doc.entities.insert(
+            SceneEntityId(4),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(4),
+                prefab: None,
+                components: player,
+            },
+        );
+        doc.next_entity_id = 5;
+        doc.save_to_path(&root.path().join("map.scene.json"))
+            .unwrap();
+
+        let mut cmd = command(root.path(), "map.scene.json", true);
+        cmd.arg("--execute")
+            .env("PATINA_DEBUG_DATA_ROOT", data.path());
+        let mut c = Client::launch(cmd);
+
+        let docs = c.call("docs_search", json!({"query": "sample.player_spawn"}), true);
+        assert!(
+            docs["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool"] == "debug_session"),
+            "{docs}"
+        );
+
+        c.call("debug_session", json!({"op": "start", "hz": 20}), true);
+        let stepped = c.call(
+            "debug_session",
+            json!({"op": "step", "ticks": 10, "movement": [1.0, 0.0]}),
+            true,
+        );
+        let entities = stepped["entities"].as_array().unwrap();
+        let pos_of = |id: &str| -> [f64; 2] {
+            let row = entities
+                .iter()
+                .find(|e| e["entity"] == id)
+                .unwrap_or_else(|| panic!("missing entity {id} in {stepped}"));
+            [
+                row["position"][0].as_f64().unwrap(),
+                row["position"][1].as_f64().unwrap(),
+            ]
+        };
+        assert_eq!(pos_of("1"), [16.0, 16.0]);
+        assert_eq!(pos_of("2"), [32.0, 32.0]);
+        assert_eq!(pos_of("3"), [48.0, 48.0]);
+        let p4 = pos_of("4");
+        assert!(
+            (p4[0] - (128.0 + expected_px_per_sec * 0.5)).abs() < 0.05
+                && (p4[1] - 128.0).abs() < 1e-3,
+            "tile_size={tile_size}: got {p4:?}"
+        );
+
+        // Diagonal [1.0, 1.0] normalizes to unit length, not sqrt(2).
+        let diag = c.call(
+            "debug_session",
+            json!({"op": "step", "ticks": 10, "movement": [1.0, 1.0]}),
+            true,
+        );
+        let diag_entities = diag["entities"].as_array().unwrap();
+        let d4 = diag_entities.iter().find(|e| e["entity"] == "4").unwrap();
+        let dx = d4["position"][0].as_f64().unwrap() - p4[0];
+        let dy = d4["position"][1].as_f64().unwrap() - p4[1];
+        let dist = (dx * dx + dy * dy).sqrt();
+        assert!(
+            (dist - expected_px_per_sec * 0.5).abs() < 0.05,
+            "diagonal dist={dist}, expected={}",
+            expected_px_per_sec * 0.5
+        );
+
+        // Omitted-entity capture & pin creation focus on entity 4 (`sample.player_spawn`), and verify_replay passes.
+        let captured = c.call("debug_session", json!({"op": "capture"}), true);
+        assert!(
+            (captured["focus"][0].as_f64().unwrap() - d4["position"][0].as_f64().unwrap()).abs()
+                < 1e-3,
+            "{captured}"
+        );
+        let pinned = c.call(
+            "debug_pins",
+            json!({
+                "op": "create",
+                "source": "debug_session",
+                "category": "gameplay",
+                "note": "PlayerSpawn focus pin"
+            }),
+            true,
+        );
+        let pin_id = pinned["id"].as_str().unwrap();
+        let verified = c.call(
+            "debug_pins",
+            json!({"op": "verify_replay", "id": pin_id}),
+            true,
+        );
+        assert_eq!(verified["verified"], true, "{verified}");
+        assert_eq!(
+            verified["screenshot_diff"]["changed_pixels"], 0,
+            "{verified}"
+        );
+        c.call("debug_session", json!({"op": "stop"}), true);
+
+        // Custom `move_speed: 6.0` via `transaction_apply` scales by `tile_size`.
+        c.call(
+            "transaction_apply",
+            json!({
+                "expected_revision": "0",
+                "label": "Faster player",
+                "dry_run": false,
+                "edits": [{
+                    "op": "component.set",
+                    "entity": "4",
+                    "component": "sample.player_spawn",
+                    "field": "move_speed",
+                    "value": 6.0
+                }]
+            }),
+            true,
+        );
+        c.call("debug_session", json!({"op": "start", "hz": 20}), true);
+        let custom = c.call(
+            "debug_session",
+            json!({"op": "step", "ticks": 10, "movement": [0.0, 1.0]}),
+            true,
+        );
+        let c4 = custom["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["entity"] == "4")
+            .unwrap();
+        let expected_custom = 6.0 * f64::from(tile_size) * 0.5;
+        assert!(
+            (c4["position"][1].as_f64().unwrap() - (128.0 + expected_custom)).abs() < 0.05,
+            "tile_size={tile_size}: {c4}"
+        );
+        c.call("debug_session", json!({"op": "stop"}), true);
+    }
+
+    // Isometric2to1 without `PlayerSpawn` selects `engine.sprite_source` at Studio's 96.0 px/s fallback.
+    let iso_root = tempfile::tempdir().unwrap();
+    let iso_data = tempfile::tempdir().unwrap();
+    let mut iso = SceneDocument::new_template("IsoSprite", 32);
+    iso.properties
+        .insert("game_projection".to_owned(), json!("isometric_2_to_1"));
+    let mut fixed_body = std::collections::BTreeMap::new();
+    fixed_body.insert("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}));
+    fixed_body.insert(
+        "engine.rigid_body_2d".to_owned(),
+        json!({"settings": {"id": "wall", "kind": "fixed"}}),
+    );
+    iso.entities.insert(
+        SceneEntityId(1),
+        EntityRecord {
+            extra: Default::default(),
+            id: SceneEntityId(1),
+            prefab: None,
+            components: fixed_body,
+        },
+    );
+    let mut sprite_actor = std::collections::BTreeMap::new();
+    sprite_actor.insert("engine.transform".to_owned(), json!({"xy": [64.0, 64.0]}));
+    sprite_actor.insert(
+        "engine.sprite_source".to_owned(),
+        json!({"source": "sprites/hero.sprite.json"}),
+    );
+    iso.entities.insert(
+        SceneEntityId(2),
+        EntityRecord {
+            extra: Default::default(),
+            id: SceneEntityId(2),
+            prefab: None,
+            components: sprite_actor,
+        },
+    );
+    iso.next_entity_id = 3;
+    iso.save_to_path(&iso_root.path().join("iso.scene.json"))
+        .unwrap();
+
+    let mut iso_cmd = command(iso_root.path(), "iso.scene.json", true);
+    iso_cmd
+        .arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", iso_data.path());
+    let mut iso_c = Client::launch(iso_cmd);
+    iso_c.call("debug_session", json!({"op": "start", "hz": 20}), true);
+    let iso_step = iso_c.call(
+        "debug_session",
+        json!({"op": "step", "ticks": 10, "movement": [1.0, 0.0]}),
+        true,
+    );
+    let iso_entities = iso_step["entities"].as_array().unwrap();
+    let i1 = iso_entities.iter().find(|e| e["entity"] == "1").unwrap();
+    let i2 = iso_entities.iter().find(|e| e["entity"] == "2").unwrap();
+    assert_eq!(
+        [
+            i1["position"][0].as_f64().unwrap(),
+            i1["position"][1].as_f64().unwrap()
+        ],
+        [0.0, 0.0]
+    );
+    let idx = i2["position"][0].as_f64().unwrap() - 64.0;
+    let idy = i2["position"][1].as_f64().unwrap() - 64.0;
+    let idist = (idx * idx + idy * idy).sqrt();
+    assert!(
+        (idist - 48.0).abs() < 0.05 && idx > 0.0 && idy < 0.0,
+        "iso sprite moved ({idx}, {idy}), dist={idist}"
+    );
+}
