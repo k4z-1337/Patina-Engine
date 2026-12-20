@@ -11367,4 +11367,19 @@ bar pixels on a reused target.
 
 The renderer now uses `RenderResolution3d::checked_msaa_samples()`. See
 the [Rust migration](../CHANGELOG.md#unreleased) for the removed rounding
-helper. Device fallback applies only to valid requests. Review remains open.
+helper. Device fallback applies only to valid requests.
+
+**Local verification at `2ebb128d`.** All 19 M7 checks passed. Mesa
+llvmpipe Vulkan and GL each passed nine M7 tests, with ten strict image
+hashes and actual 4× MSAA on both direct resolve probes. Chromium 159
+selected `BrowserWebGpu` for WebGPU and `Gl` for forced WebGL2. Each
+SwiftShader run produced 16 First Light captures, three at 1× and
+thirteen at 4× with no fallback. All 32 images matched their respective
+`9ec6115a` references. Inspection confirmed the aperture, sprite overlay,
+grade and scale changes. The native GPU tests cover the transition itself.
+
+With `mesh3d` off, clean builds of `sprites.wasm` at `61667f13` and
+`2ebb128d` matched in all 19 sections and all 6,407,034 bytes. Both had
+SHA-256 `fdac9a70ea2f1b04bf934b754074a0930c87b75441c4acd8ea9fdbf232457718`.
+These runs used software adapters. Physical GPU and downstream game
+checks remain open. The branch awaits independent review.
