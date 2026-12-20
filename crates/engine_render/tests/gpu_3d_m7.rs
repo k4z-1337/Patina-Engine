@@ -566,3 +566,169 @@ fn gpu_m7_oversized_scale_preserves_output_and_recovers_on_resize_or_deactivatio
     f.world.get::<&mut Camera3d>(cam).unwrap().active = true;
     assert!(f.frame() == recovered);
 }
+
+// Keep the renderer, extraction state and external texture alive. The native
+// frame must overwrite this same texture before the first returning 2D frame.
+fn populated_2d_round_trip(
+    f: &mut Fixture,
+    world: &mut World,
+    res: &mut Resources,
+    size: UVec2,
+    shift: IVec2,
+) -> (Vec<u8>, Vec<u8>) {
+    f.out = target(&f.renderer, size);
+    let mut switch_world = |f: &mut Fixture| {
+        std::mem::swap(&mut f.world, world);
+        std::mem::swap(&mut f.res, res);
+    };
+    let mut capture_2d = |f: &mut Fixture| {
+        switch_world(f);
+        let stats = f.draw();
+        switch_world(f);
+        assert!(
+            stats.rendered && stats.native_target_error.is_none(),
+            "{stats:?}"
+        );
+        assert_eq!(stats.output_size, size);
+        assert_eq!(stats.sprites.drawn, 4);
+        assert_eq!(stats.scale, size.x / common::CANONICAL_LOGICAL_SIZE.x);
+        assert_eq!(stats.shift, shift);
+        assert!(
+            f.extracted
+                .get::<engine_render::mesh3d::ExtractedScene3d>()
+                .is_none()
+        );
+        assert_eq!(f.renderer.mesh3d_stats(), Mesh3dFrameStats::default());
+        assert!(!f.renderer.look_stats().post_target_used);
+        (
+            f.read(f.renderer.scene_target().color_texture()),
+            f.read(&f.out),
+        )
+    };
+
+    let (scene, output) = capture_2d(f);
+    let stats = f.draw();
+    assert!(
+        stats.rendered && stats.native_target_error.is_none(),
+        "{stats:?}"
+    );
+    let mesh = f.renderer.mesh3d_stats();
+    assert!(mesh.active && f.renderer.look_stats().post_target_used);
+    assert_eq!(mesh.native_size, size);
+    assert_eq!(mesh.drawn_submeshes, 1);
+    assert_eq!(stats.sprites.drawn, 0);
+    let image = f.read(&f.out);
+    let pixels = image.as_chunks::<4>().0;
+    assert_eq!(pixels[0], BLUE);
+    assert_eq!(
+        pixels[pixels.len() / 2 + usize::try_from(size.x / 2).unwrap()],
+        BLACK
+    );
+    assert!(image != output, "native frame left the 2D output intact");
+
+    let (after_scene, after_output) = capture_2d(f);
+    assert!(
+        scene == after_scene,
+        "2D scene changed after native 3D at {size}"
+    );
+    assert!(
+        output == after_output,
+        "2D output changed after native 3D at {size}"
+    );
+    (after_scene, after_output)
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_populated_2d_native_3d_round_trip_preserves_five_digests() {
+    let mut assets = AssetServer::new("");
+    let mesh = assets.insert(box_mesh(Vec3::new(2.0, 2.0, 0.5)));
+    let mat = assets.insert(StandardMaterial3d {
+        base_color: Color::BLACK,
+        unlit: true,
+        ..StandardMaterial3d::default()
+    });
+    let mut f = Fixture::new(assets);
+    f.world.spawn((
+        Mesh3d::single(mesh, mat),
+        Transform::from_xyz(0.0, 0.0, -4.0),
+    ));
+    f.world.spawn((camera(native(1.0, 1)), Transform::IDENTITY));
+    let pinned = common::resolve_pinned_sha256_policy_from_env(&f.adapter);
+
+    let (_, mut world, mut res) = common::build_canonical_2d_fixture();
+    let (scene, out) = populated_2d_round_trip(
+        &mut f,
+        &mut world,
+        &mut res,
+        common::CANONICAL_OUTPUT_SIZE,
+        IVec2::ZERO,
+    );
+    common::assert_conformant_canonical_2d_frame(&scene, &out);
+    let scene_sha = common::sha256_hex(&scene);
+    let out_sha = common::sha256_hex(&out);
+    if pinned {
+        assert_eq!(scene_sha, common::EXPECTED_2D_SCENE_SHA256);
+        assert_eq!(out_sha, common::EXPECTED_2D_OUTPUT_SHA256);
+        eprintln!(
+            "[gpu_3d_m7] STRICT canonical_d1 {:?} scene_sha256={scene_sha} output_sha256={out_sha}",
+            f.adapter.backend
+        );
+    } else {
+        eprintln!(
+            "{}",
+            common::format_unpinned_2d_sha256_skip_banner(
+                "gpu_3d_m7",
+                &f.adapter,
+                true,
+                &scene_sha,
+                &out_sha,
+                "canonical_d1 invariants and native round-trip bytes verified",
+            )
+        );
+    }
+
+    let (_, mut world, mut res) = common::build_fractional_density2_2d_fixture();
+    let (scene, integer) = populated_2d_round_trip(
+        &mut f,
+        &mut world,
+        &mut res,
+        common::FRAC_D2_INT_OUTPUT_SIZE,
+        common::FRAC_D2_EXPECTED_SHIFT,
+    );
+    let (filtered_scene, filtered) = populated_2d_round_trip(
+        &mut f,
+        &mut world,
+        &mut res,
+        common::FRAC_D2_FILT_OUTPUT_SIZE,
+        IVec2::ZERO,
+    );
+    assert!(
+        scene == filtered_scene,
+        "fractional scene changed with composite size"
+    );
+    common::assert_conformant_fractional_density2_2d_frame(&scene, &integer, &filtered);
+    let scene_sha = common::sha256_hex(&scene);
+    let int_sha = common::sha256_hex(&integer);
+    let filt_sha = common::sha256_hex(&filtered);
+    if pinned {
+        assert_eq!(scene_sha, common::EXPECTED_2D_FRAC_D2_SCENE_SHA256);
+        assert_eq!(int_sha, common::EXPECTED_2D_FRAC_D2_OUTPUT_SHA256);
+        assert_eq!(filt_sha, common::EXPECTED_2D_FRAC_D2_FILT_OUTPUT_SHA256);
+        eprintln!(
+            "[gpu_3d_m7] STRICT frac_d2 {:?} scene_sha256={scene_sha} output_sha256={int_sha} filt_output_sha256={filt_sha}",
+            f.adapter.backend
+        );
+    } else {
+        eprintln!(
+            "{}",
+            common::format_unpinned_2d_frac_d2_sha256_skip_banner(
+                "gpu_3d_m7",
+                &f.adapter,
+                true,
+                (&scene_sha, &int_sha, &filt_sha),
+                "frac_d2 invariants and native round-trip bytes verified",
+            )
+        );
+    }
+}
