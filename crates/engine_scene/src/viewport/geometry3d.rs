@@ -396,19 +396,20 @@ impl DisplayedView3d {
         // Invert the actual rounded axes. Their transpose can leak a
         // lateral coordinate into depth when two axes are almost exactly
         // aligned with world axes. A unit quaternion keeps det close to 1.
-        let inverse = self.basis().inverse();
+        let basis = self.basis();
+        let inverse = basis.inverse();
         let offset = point_m - self.eye;
         let local = inverse * offset;
         finite_xyz("point_m", local)?;
         let depth = -local.z;
         // Subtracting the eye from a world-space ray endpoint can lose
-        // low bits (10 - (10 - 0.1) < 0.1). Rotation can also recover
-        // a small depth from large lateral terms. Sum the absolute terms
-        // of each dot product before cancellation, scaling first to avoid
-        // overflow. Cap the extra depth error by both depth and clip span.
+        // low bits (10 - (10 - 0.1) < 0.1). Large terms can cancel
+        // during ray construction, before the inverse sees the offset.
+        // Bound both rotations with absolute terms, scaling first to avoid
+        // overflow. Limit the extra depth error by depth and clip span.
         const RELATIVE_ERROR: f64 = 16. * f64::EPSILON;
         let baseline = RELATIVE_ERROR * self.eye.abs().max_element().max(depth.abs());
-        let rotated = inverse.abs() * (offset.abs() * RELATIVE_ERROR);
+        let rotated = inverse.abs() * (basis.abs() * (local.abs() * RELATIVE_ERROR));
         let limit = f64::EPSILON.sqrt() * depth.abs().min(self.far - self.near);
         let roundoff = baseline.max(rotated.z.min(limit));
         if self.near - depth > roundoff || depth - self.far > roundoff {
