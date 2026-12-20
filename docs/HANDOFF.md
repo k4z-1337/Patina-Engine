@@ -11323,3 +11323,19 @@ Representative mobile and 1080p lighting timings need physical GPU hardware. Win
 ## Verification
 
 From the repo root export `PATH="$HOME/.cargo/bin:$PATH"` and `CARGO_TARGET_DIR="$PWD/target"`. Reuse this target directory. Run formatting and strict Clippy on touched crates, then `cargo test --locked --workspace --features engine/mesh3d`. Match the native Mesa Vulkan and GL regression steps and Wasmtime commands in CI. For new browser gates use the pinned Playwright version and commands in `.github/workflows/browser-2d.yml`. Run `cargo xtask size-report --release` for new web acceptance scenes. Ignored local receipts include `target/scene-authoring-staged.log`, `target/webgpu-primary-regression.log`, `target/browser-2d-evidence` and `target/terrain-paint.log`.
+
+## 3D renderer inventory
+
+Keep `engine_render` with `mesh3d` as the production path. See
+`docs/3d-renderer-inventory.md` in the repository for the audit of
+`ed4d4471`. Both standalone crates remain in the SDK. Of their 45 Rust
+source files under `src/`, 12 contain capability candidates, 25 stay
+for reference and eight contain infrastructure to review for removal
+after 3D-1. No performance port or removal is approved by this inventory.
+
+The comparison matched flat and grid images per API, but the standalone
+path lost box 65 and both tie lights. Hardware measurements remain open.
+The audit checked module coverage, dependencies, SDK packaging rules,
+fixture references and document links without running builds. Preserve
+the three browser examples, the comparison revisions and the SDK checks
+when planning any later cut.
