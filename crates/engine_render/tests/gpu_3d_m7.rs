@@ -166,8 +166,82 @@ impl Fixture {
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_zoom_keeps_one_native_grade_and_bloom_chain() {
+    use engine_render::{Camera2d, CameraZoom};
+
+    let mut assets = AssetServer::new("");
+    let lut = assets.insert(grade_lut_from_fn(2, |[r, g, b]| [b, g, r]));
+    let mut f = Fixture::new(assets);
+    f.world.spawn((camera(native(1.0, 1)), Transform::IDENTITY));
+    let overlay = f.world.spawn((
+        Camera2d::new(Vec2::ZERO),
+        CameraZoom {
+            steps: 0,
+            max_ratio_milli: None,
+        },
+    ));
+    f.res.insert(LookSettings {
+        grade: GradeSettings {
+            enabled: true,
+            lut: Some(lut),
+            ..GradeSettings::default()
+        },
+        bloom: BloomSettings {
+            enabled: true,
+            levels: 1,
+            threshold: 0.1,
+            intensity: 0.25,
+            ..BloomSettings::default()
+        },
+        ..LookSettings::default()
+    });
+    let reference = f.frame();
+    assert_eq!(pixel(&reference, 72, 53), [255, 0, 0, 255]);
+    let post = f.renderer.post_target().unwrap().generation();
+    let bloom = f.renderer.bloom_level0().unwrap().clone();
+    assert_eq!(UVec2::new(bloom.width(), bloom.height()), OUTPUT);
+    let mut allocations = f.renderer.scene_cache_stats().allocations;
+    // Fill every zoom slot, revisit 1, evict 2 with 4, then request 2 again.
+    // No sprites, so the only allocation on a miss is the logical scene target.
+    for (steps, misses) in [
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (1, 0),
+        (4, 1),
+        (3, 0),
+        (1, 0),
+        (2, 1),
+        (0, 0),
+    ] {
+        f.world.get::<&mut CameraZoom>(overlay).unwrap().steps = steps;
+        let frame = f.draw();
+        assert!(frame.rendered);
+        assert_eq!(frame.zoom_steps, steps);
+        let look = f.renderer.look_stats();
+        assert!(look.graded && look.bloom_levels == 1);
+        assert!(!f.renderer.mesh3d_stats().native_targets_rebuilt);
+        assert_eq!(f.renderer.post_target().unwrap().generation(), post);
+        allocations += misses;
+        assert_eq!(
+            f.renderer.scene_cache_stats().allocations,
+            allocations,
+            "zoom {steps}"
+        );
+        assert_eq!(f.renderer.bloom_level0(), Some(&bloom));
+        assert!(
+            f.read(&f.out) == reference,
+            "native pixels changed at zoom {steps}"
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m7_resize_releases_the_bloom_source_even_when_bloom_is_disabled() {
-    let mut f = Fixture::new(AssetServer::new(""));
+    let mut assets = AssetServer::new("");
+    let lut = assets.insert(grade_lut_from_fn(2, |[r, g, b]| [b, g, r]));
+    let mut f = Fixture::new(assets);
     f.world.spawn((camera(native(1., 1)), Transform::IDENTITY));
     let look = LookSettings {
         bloom: BloomSettings {
@@ -193,10 +267,16 @@ fn gpu_m7_resize_releases_the_bloom_source_even_when_bloom_is_disabled() {
             .num_kept_from_user
     };
     let smaller = UVec2::new(139, 95);
-    for size in [smaller, OUTPUT] {
-        f.res.insert(look.clone());
+    // The first resize drops the bloom input and its level. On the return
+    // trip also require the full-size grade scratch binding to go away.
+    for (size, graded, released) in [(smaller, false, 2), (OUTPUT, true, 3)] {
+        let mut settings = look.clone();
+        settings.grade.enabled = graded;
+        settings.grade.lut = Some(lut.clone());
+        f.res.insert(settings);
         assert!(f.draw().rendered);
         assert_eq!(f.renderer.look_stats().bloom_levels, 1);
+        assert_eq!(f.renderer.look_stats().graded, graded);
         f.res.remove::<LookSettings>();
         assert!(f.draw().rendered);
         assert_eq!(f.renderer.look_stats().bloom_levels, 0);
@@ -210,14 +290,15 @@ fn gpu_m7_resize_releases_the_bloom_source_even_when_bloom_is_disabled() {
         assert_ne!(old, f.renderer.post_target().unwrap().generation());
         assert_eq!(f.renderer.look_stats().bloom_levels, 0);
         assert_eq!(
-            bindings(&f) + 1,
+            bindings(&f) + released,
             cached,
-            "superseded bloom input still bound"
+            "superseded bloom or grade resource still bound"
         );
+        assert!(f.renderer.bloom_level0().is_none());
         let dark = f.read(&f.out);
         assert!(f.draw().rendered);
         assert_eq!(f.read(&f.out), dark);
-        assert_eq!(bindings(&f) + 1, cached);
+        assert_eq!(bindings(&f) + released, cached);
     }
 }
 

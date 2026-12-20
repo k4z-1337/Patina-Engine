@@ -11391,3 +11391,12 @@ and released a shadow atlas on the failed frame. Two consecutive refusals
 now leave the output unchanged and never bind an atlas. At 1,024 casters
 the buffer fits exactly, the frame recovers and the next frame reuses the
 targets. Mesa Vulkan and GL each passed all ten M7 and six M4 tests.
+
+The native grade scratch, bloom chain and resolve binding now share
+one output slot across all four logical scene slots. Zooming with no
+sprites adds only the scene target on a miss and nothing on a hit.
+The test keeps the same bloom texture and checks the full image through
+eviction and return. Resizing with effects off drops the old input,
+level and grade bindings. Both Mesa backends passed 11 M7 tests and
+nine camera zoom controls. With the native slot selection confined to
+`mesh3d`, the feature-off Wasm build again matches every byte.

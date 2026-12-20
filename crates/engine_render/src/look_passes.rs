@@ -78,6 +78,8 @@ pub(crate) struct LookPasses {
     glows: Vec<ExtractedLight>,
     directions: ShadowDirections,
     pub(crate) post: PostStack,
+    #[cfg(feature = "mesh3d")]
+    native_size: Option<glam::UVec2>,
 }
 
 impl LookPasses {
@@ -203,6 +205,8 @@ impl LookPasses {
         self.lit_ready = receivers_prepared && f.active.lighting == LightingTier::Lit;
         self.oblique_receivers_ready = receivers_prepared && f.oblique.is_some();
         self.grade_ready = false;
+        #[cfg(feature = "mesh3d")]
+        let effect_slot = self.effect_slot(f);
         // The native post target is validated after grade preparation. Never
         // allocate its scratch copy for an unsupported surface.
         #[cfg(feature = "mesh3d")]
@@ -228,8 +232,17 @@ impl LookPasses {
             } else {
                 scene.size()
             };
-            self.grade_ready =
-                pass.prepare(gpu, scene, f.slot, &look.settings.grade, f.assets, bypass);
+            self.grade_ready = pass.prepare(
+                gpu,
+                scene,
+                #[cfg(feature = "mesh3d")]
+                effect_slot,
+                #[cfg(not(feature = "mesh3d"))]
+                f.slot,
+                &look.settings.grade,
+                f.assets,
+                bypass,
+            );
             self.stats.graded = self.grade_ready;
             self.stats.extra_passes += u32::from(self.grade_ready);
         }
@@ -284,6 +297,9 @@ impl LookPasses {
                     native_3d: f.native_3d,
                     layout: &f.plan.layout,
                     zoom: f.zoom,
+                    #[cfg(feature = "mesh3d")]
+                    slot: effect_slot,
+                    #[cfg(not(feature = "mesh3d"))]
                     slot: f.slot,
                     srgb_output: f.plan.srgb_output,
                     output_format: f.output_format,
@@ -337,7 +353,21 @@ impl LookPasses {
         }
     }
 
-    /// Drops the scene-sized resources and bind groups of the evicted scene-cache slots.
+    // A letterbox resize can change the output without changing any scene
+    // size. Drop the old native entries even if the effects are off this frame.
+    #[cfg(feature = "mesh3d")]
+    fn effect_slot(&mut self, f: &LookFrame<'_>) -> SlotRef {
+        use crate::scene_cache::NATIVE_OUTPUT;
+
+        let size = f.native_3d.then_some(f.plan.layout.surface_size);
+        if self.native_size.is_some() && self.native_size != size {
+            self.evict_slots(1 << NATIVE_OUTPUT.index);
+        }
+        self.native_size = size;
+        if f.native_3d { NATIVE_OUTPUT } else { f.slot }
+    }
+
+    /// Drops cached textures and bind groups for the indicated slots.
     pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
         if mask == 0 {
             return;
