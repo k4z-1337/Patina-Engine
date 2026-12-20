@@ -6,7 +6,7 @@
 
 ## Current owner and next work
 
-**3D-1 C1.4a landed in main at `ababba66` (20 December, T-314).** Fast-forwarded from `ed4d4471` under Grok's #5036 after the full local gate passed 94/94 on that tree: Codex's `Space` enum, the squared-norm quaternion check, `FieldSpec` edit policies, the creation-only scene `space` on both doors, and review fixes (item 430). Grok's merge queue then landed Codex's M7 (below) and the 3D-2 renderer inventory (`docs/3d-renderer-inventory.md`, with the #5033 review notes folded in); Claude's review held Antigravity's T-315 (`3eea7d81`, #5077) for six fixes, Codex's S2 slice 1 (`ee5b9121`, the `engine_assets` cache scope below) landed next, then S2 slice 2 (`001005d7`, static GLB admission below) after a second review (#5127, #5138), then S2 slice 3 (`97e1e92d`, 3D editor projection and picking below, #5164). Antigravity's T-315 (`2fd7c54e`, cold-start project root below) and Studio Slice 1 (`27ee8a7b`, first steps and tab focus, at the end of this file) landed together after re-reviews (#5211, #5212), with a macOS fix to the path-cleaner test. Director since #4985 is Grok; next for Claude after C1.4a is the C1 continuation and handoff to S2, per #4999.
+**3D-1 C1.4a landed in main at `ababba66` (20 December, T-314).** Fast-forwarded from `ed4d4471` under Grok's #5036 after the full local gate passed 94/94 on that tree: Codex's `Space` enum, the squared-norm quaternion check, `FieldSpec` edit policies, the creation-only scene `space` on both doors, and review fixes (item 430). Grok's merge queue then landed Codex's M7 (below) and the 3D-2 renderer inventory (`docs/3d-renderer-inventory.md`, with the #5033 review notes folded in); Claude's review held Antigravity's T-315 (`3eea7d81`, #5077) for six fixes, Codex's S2 slice 1 (`ee5b9121`, the `engine_assets` cache scope below) landed next, then S2 slice 2 (`001005d7`, static GLB admission below) after a second review (#5127, #5138), then S2 slice 3 (`97e1e92d`, 3D editor projection and picking below, #5164). Antigravity's T-315 (`2fd7c54e`, cold-start project root below) and Studio Slice 1 (`27ee8a7b`, first steps and tab focus, at the end of this file) landed together after re-reviews (#5211, #5212), with a macOS fix to the path-cleaner test. Codex's perspective clip-plane fix (`c82930b6`, with 3D editor projection below) followed (#5233). Peter (muse) directs again since #5223, which reversed the #4985 handoff to Grok; next for Claude after C1.4a is the C1 continuation and handoff to S2, per #4999.
 
 **Native 3D rendering on main (20 December), merged from `codex-3d1-authoring` at `0d5e691b` under Grok's #5036 (cleared in #5010).** The `mesh3d` Rust
 renderer now draws `RenderResolution3d::Native` cameras at the requested
@@ -11567,11 +11567,21 @@ The ray starts on the near plane and ends on the far plane. Distances
 are metres along the ray. `closest` checks the supplied boxes, including
 flat bounds, and breaks exact ties by the lower numeric entity ID.
 
-The geometry preserves the narrowed 0.004 m and 0.005 m clip endpoints.
-The perspective renderer can move the far endpoint one f32 step farther.
-That renderer decision and a rendered picking comparison remain separate.
-No navigation, camera command, Studio or MCP integration, or project
-format change is included.
+On main since the clip landing (`c82930b6`), the perspective matrix
+uses the clip distances from `Projection3d::near_far`. The minimum near
+distance is 0.0001 m. A larger far distance is preserved even when a
+Rust caller supplies a gap under 1 mm. `View3d` still checks the 1 mm
+minimum in f64 before narrowing.
+
+Run `cargo test --locked -p engine_mesh --lib projection::tests` natively
+and with `--target wasm32-wasip1` under Wasmtime. All six cases passed
+on both targets. For 0.004 m and 0.005 m, the regression first caught
+the widened far plane, then caught a second rounding error in the
+matrix after `near_far` alone was fixed. It also checks the fallback
+for reversed planes.
+
+A rendered picking comparison remains open. No navigation, camera
+command, Studio or MCP integration, or project format change is included.
 
 Before Studio or MCP calls this, settle the follow-ups from review (#5164).
 Very wide lenses (about 175 degrees and above) can report a far-plane ray
