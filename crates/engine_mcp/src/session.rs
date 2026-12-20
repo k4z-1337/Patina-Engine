@@ -2061,10 +2061,10 @@ impl Session {
             return true;
         }
         let recovered_in_history = self.history.is_dirty()
-            && self
-                .history
-                .entries()
-                .any(|e| e.label == engine_scene::RecoverMapCommand::LABEL);
+            && self.history.entries().any(|e| {
+                e.label == engine_scene::RecoverMapCommand::LABEL
+                    && e.touched.iter().any(String::is_empty)
+            });
         !(recovered_in_history || self.lent_autosave_owned)
     }
 
