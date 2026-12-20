@@ -60,7 +60,7 @@ pub fn field(kind: FieldKind) -> Value {
         FieldKind::Quat => {
             let mut schema = array(json!({"type":"number"}), 4);
             schema["x-patina-quat"] = json!({"order":"xyzw",
-                "unit_tolerance":engine_scene::rotation::QUAT_UNIT_TOLERANCE});
+                "squared_norm_tolerance":engine_scene::rotation::QUAT_UNIT_TOLERANCE});
             schema
         }
         FieldKind::IVec2 => array(json!({"type":"integer"}), 2),
@@ -244,7 +244,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "transaction_apply",
         "detail",
-        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32) or quat_not_unit (norm, tolerance, after_f32: the [x, y, z, w] norm must be within tolerance of 1 as sent and once rounded to f32; never normalized). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
+        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32) or quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
     ),
     (
         "scene_export",

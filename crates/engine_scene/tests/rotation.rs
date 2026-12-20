@@ -522,9 +522,12 @@ fn round_trips_through_1000_compositions() {
         assert_nearest(acc, hint, hinted);
         // Canonical angles survive euler -> quat -> euler.
         assert_angles_close(euler(back, None), canonical, 1e-9, &context);
-        // The output is not renormalized but stays within a few ulps of unit length.
-        let norm = check_unit_quat(back).expect("output is a unit quaternion");
-        assert!((norm - 1.0).abs() <= 1e-15, "{context}: norm {norm}");
+        // The output is not renormalized but its squared norm stays within a few ulps of 1.
+        let squared_norm = check_unit_quat(back).expect("output is a unit quaternion");
+        assert!(
+            (squared_norm - 1.0).abs() <= 4e-15,
+            "{context}: squared norm {squared_norm}"
+        );
         for v in back.into_iter().chain(canonical).chain(hinted) {
             digest.write(v.to_bits());
         }
@@ -544,14 +547,17 @@ fn errors_are_typed_and_never_repair() {
     let err = euler_yxz_deg_from_quat([0.0, 0.0, 0.0, 1.001], None).unwrap_err();
     assert_eq!(err.code(), "quat_not_unit");
     assert_eq!(err.field(), "rotation_xyzw");
-    assert!(matches!(err, RotationError::QuatNotUnit { norm, tolerance }
-        if norm == 1.001 && tolerance == QUAT_UNIT_TOLERANCE));
+    assert!(
+        matches!(err, RotationError::QuatNotUnit { squared_norm, tolerance }
+        if squared_norm == 1.001 * 1.001 && tolerance == QUAT_UNIT_TOLERANCE)
+    );
     assert!(err.to_string().starts_with("quat_not_unit: "));
     assert!(!err.fix_hint().is_empty());
     let zero = euler_yxz_deg_from_quat([0.0; 4], None).unwrap_err();
     assert_eq!(zero.code(), "quat_not_unit");
-    // Inside the tolerance is accepted as-is and read as the rotation it represents.
-    let slightly_long = quat([10.0, 20.0, 30.0]).map(|v| v * (1.0 + 0.5e-4));
+    // Inside the tolerance (squared norm about 1 + 0.8e-4) is accepted as-is and read as the
+    // rotation it represents.
+    let slightly_long = quat([10.0, 20.0, 30.0]).map(|v| v * (1.0 + 0.4e-4));
     assert_angles_close(
         euler(slightly_long, None),
         [10.0, 20.0, 30.0],
@@ -610,6 +616,44 @@ fn errors_are_typed_and_never_repair() {
     );
     // Huge finite angles are reduced exactly, not refused.
     assert_eq!(quat([720.0 * 1e15, 0.0, 0.0]), [0.0, 0.0, 0.0, 1.0]);
+}
+
+/// The unit check is on the squared norm `s = ((x*x + y*y) + z*z) + w*w`, computed in `f64` in
+/// that order, against `|s - 1| <= QUAT_UNIT_TOLERANCE`, and returns `s`. The Euler reader
+/// inherits it. Near 1 the squared norm is off by about twice what the norm is, so a
+/// quaternion whose norm is within 1e-4 of 1 can still be refused.
+#[test]
+fn the_unit_check_is_on_the_squared_norm() {
+    // 1.00008² = 1.0001600064: the norm is 8e-5 from 1, the squared norm 1.6e-4.
+    let long = [0.0, 0.0, 0.0, 1.000_08];
+    let err = check_unit_quat(long).unwrap_err();
+    assert_eq!(err.code(), "quat_not_unit");
+    assert_eq!(err.field(), "rotation_xyzw");
+    assert!(
+        err.to_string().contains("squared norm 1.0001600064"),
+        "{err}"
+    );
+    let err = euler_yxz_deg_from_quat(long, None).unwrap_err();
+    assert_eq!(err.code(), "quat_not_unit", "the Euler reader checks too");
+    // 1.00004² = 1.0000800016 is inside, and the squared norm itself comes back.
+    assert_eq!(
+        check_unit_quat([0.0, 0.0, 0.0, 1.000_04]),
+        Ok(1.000_04 * 1.000_04)
+    );
+    euler([0.0, 0.0, 0.0, 1.000_04], None);
+    // The returned value is the sum in its fixed order, bit for bit.
+    let q = quat([10.0, 20.0, 30.0]).map(|v| v * (1.0 + 0.3e-4));
+    let [x, y, z, w] = q;
+    assert_eq!(
+        check_unit_quat(q).map(f64::to_bits),
+        Ok((((x * x + y * y) + z * z) + w * w).to_bits())
+    );
+    // Scaling a unit quaternion by 1 + 0.6e-4 keeps the norm inside but not the squared norm.
+    let scaled = quat([10.0, 20.0, 30.0]).map(|v| v * (1.0 + 0.6e-4));
+    assert_eq!(
+        euler_yxz_deg_from_quat(scaled, None).unwrap_err().code(),
+        "quat_not_unit"
+    );
 }
 
 /// 64-bit FNV-1a over the little-endian bytes of fixed-width values.

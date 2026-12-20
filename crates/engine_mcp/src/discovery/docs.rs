@@ -190,7 +190,7 @@ pub(super) const CANONICAL_KINDS: &[CanonicalKind] = &[
     ),
     (
         "quat",
-        "Unit quaternion, [x, y, z, w], never normalized. x-patina-quat gives the order and the unit tolerance.",
+        "Unit quaternion, [x, y, z, w], never normalized. x-patina-quat gives the order and the squared-norm tolerance.",
         FieldKind::Quat,
     ),
     ("ivec2", "Two integers, [x, y].", FieldKind::IVec2),

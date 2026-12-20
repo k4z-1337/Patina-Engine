@@ -377,7 +377,7 @@ fn three_d_field_kinds_flow_through_discovery_validation_history_and_readback() 
     assert_eq!(
         schema("heading"),
         json!({"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4,
-            "x-patina-quat":{"order":"xyzw","unit_tolerance":0.0001}})
+            "x-patina-quat":{"order":"xyzw","squared_norm_tolerance":0.0001}})
     );
     assert_eq!(
         schema("drift"),
@@ -434,7 +434,7 @@ fn three_d_field_kinds_flow_through_discovery_validation_history_and_readback() 
     );
     assert_eq!(data(2)["expected"], schema("velocity"));
     assert_eq!(data(3)["detail"]["after_f32"], false);
-    assert_eq!(data(3)["detail"]["norm"], 2.0);
+    assert_eq!(data(3)["detail"]["squared_norm"], 4.0);
     // A wrong shape stays the legacy refusal, with the field's schema as expected.
     assert!(replies[5].0);
     assert_eq!(data(5)["path"], "edits[0].fixture.flight.offset");
@@ -774,11 +774,12 @@ fn three_d_field_kinds_refuse_each_typed_code_over_component_set() {
             {"op":"component.set","entity":e,"component":"fixture.flight","field":field,"value":value}]})
     };
     // Python's struct packing gives the same numbers as Rust's f32 rounding (ties to even):
-    // [0, 0, 0.6, 0.800124985] has f64 norm 1.000099990811544, within 1e-4 of 1. Rounded to
-    // f32, 0.6 is 0.6000000238418579 and 0.800124985 is 0.800125002861023, so the norm is
-    // 1.0001000194048504, past 1 + 1e-4: refused with after_f32. [0, 0, 0.6, 0.80008] has norm
-    // 1.0000640011519262 as sent and 1.0000640165395387 once rounded: accepted.
-    let after_f32 = json!([0.0, 0.0, 0.6, 0.800_124_985]);
+    // [0, 0, 0.5, 0.866083136] has f64 squared norm ((x*x + y*y) + z*z) + w*w =
+    // 1.0000999984635945, within 1e-4 of 1. Rounded to f32, 0.5 stays and 0.866083136 is
+    // 0.8660831451416016, so the squared norm is 1.0001000142983685, past 1 + 1e-4: refused
+    // with after_f32. [0, 0, 0.6, 0.80006] has squared norm 1.0000960036 as sent and
+    // 1.0000959909168508 once rounded: accepted.
+    let after_f32 = json!([0.0, 0.0, 0.5, 0.866_083_136]);
     let calls = [
         ("transaction_apply", set("offset", json!([-100.5, 0.0]))),
         ("transaction_apply", set("gust", json!([0.0, 1e39, 0.0]))),
@@ -789,9 +790,10 @@ fn three_d_field_kinds_refuse_each_typed_code_over_component_set() {
         ("transaction_apply", set("heading", after_f32.clone())),
         (
             "transaction_apply",
-            set("heading", json!([0.0, 0.0, 0.6, 0.80008])),
+            set("heading", json!([0.0, 0.0, 0.6, 0.800_06])),
         ),
         ("entity_get", json!({"entity":e})),
+        ("docs_search", json!({"query":"squared_norm"})),
     ];
     let replies = session(temp.path(), scene, registry, &calls);
     let data = |i: usize| &replies[i].1;
@@ -853,11 +855,22 @@ fn three_d_field_kinds_refuse_each_typed_code_over_component_set() {
     let detail = &data(3)["detail"];
     assert_eq!(detail["after_f32"], true, "{detail}");
     assert_eq!(detail["tolerance"], 0.0001, "{detail}");
-    let norm = detail["norm"].as_f64().unwrap();
-    assert!((norm - 1.000_100_019_404_850_4).abs() < 1e-12, "{detail}");
+    assert_eq!(detail["squared_norm"], 1.000_100_014_298_368_5, "{detail}");
     assert!(!replies[4].0, "{}", data(4));
     assert_eq!(data(4)["revision"], "0");
     assert_eq!(data(5)["components"], json!({}));
+    // The detail's parameters are documented where an agent searches for them.
+    let docs = data(6)["matches"].as_array().unwrap();
+    assert!(
+        docs.iter().any(|m| m["tool"] == "transaction_apply"
+            && m["output"] == "detail"
+            && m["description"]
+                .as_str()
+                .unwrap()
+                .contains("quat_not_unit (squared_norm, tolerance, after_f32")),
+        "{}",
+        data(6)
+    );
 }
 
 /// scene_validate reports a stored value of each 3D-1 kind that its check refuses as an error
@@ -959,7 +972,7 @@ fn prefab_edit_refuses_three_d_kinds_and_its_save_keeps_the_unset_advice() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let draft = next_prefab_revision(root, scene, registry.clone(), prefab);
     // Unit as sent, not once rounded to f32 (the numbers are in the component.set test).
-    let after_f32 = json!([0.0, 0.0, 0.6, 0.800_124_985]);
+    let after_f32 = json!([0.0, 0.0, 0.5, 0.866_083_136]);
     let calls = [
         ("prefab_read", json!({"path":prefab})),
         (
@@ -1004,6 +1017,12 @@ fn prefab_edit_refuses_three_d_kinds_and_its_save_keeps_the_unset_advice() {
         assert!(d["actual"].is_string(), "{d}");
     }
     assert_eq!(data(1)["detail"]["after_f32"], true, "{}", data(1));
+    assert_eq!(
+        data(1)["detail"]["squared_norm"],
+        1.000_100_014_298_368_5,
+        "{}",
+        data(1)
+    );
     assert_eq!(data(1)["got"], after_f32);
     assert_eq!(data(2)["got"], json!(1e39));
     assert_eq!(

@@ -1279,6 +1279,125 @@ mod tests {
         history.undo(&mut doc, &registry, &prefabs).unwrap();
         assert!(doc.entities.is_empty());
     }
+
+    /// Studio's `SceneEdit::execute` and the MCP transaction path refuse the same quaternions
+    /// by their squared norm `((x*x + y*y) + z*z) + w*w`, as sent and once rounded to `f32`,
+    /// with the same typed detail and nothing changed, and accept the same ones, undoably.
+    #[test]
+    fn studio_and_transactions_check_a_quaternion_by_its_squared_norm() {
+        use crate::registry::{ComponentDescriptor, FieldDetail, FieldKind, FieldSpec};
+        static FIELDS: &[FieldSpec] = &[FieldSpec {
+            name: "heading",
+            label: "Heading",
+            tooltip: "",
+            category: "Test",
+            default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+            step: None,
+            hidden: false,
+            kind: FieldKind::Quat,
+        }];
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        registry.register(ComponentDescriptor {
+            stable_id: "fixture.glider",
+            display_name: "Glider",
+            category: "Test",
+            fields: FIELDS,
+            default_json: || json!({"heading": [0.0, 0.0, 0.0, 1.0]}),
+            serialize_entity: |_, _| None,
+            apply_to_entity: |_, _, _| Ok(()),
+        });
+        let prefabs = PrefabRegistry::new();
+        let mut doc = SceneDocument::new_template("Glide", 16);
+        let id = SceneEntityId(7);
+        doc.entities.insert(
+            id,
+            crate::document::EntityRecord {
+                id,
+                prefab: None,
+                components: BTreeMap::from([(
+                    "fixture.glider".to_owned(),
+                    json!({"heading": [0.0, 0.0, 0.0, 1.0]}),
+                )]),
+                extra: BTreeMap::new(),
+            },
+        );
+        let original = doc.clone();
+        let set = |value: Value| SceneEdit::Set {
+            entity: id,
+            component: "fixture.glider".into(),
+            field: "heading".into(),
+            value,
+        };
+        // 1.00008 has a norm 8e-5 from 1 but a squared norm 1.6e-4 from it: refused as sent.
+        // [0, 0, 0.5, 0.866083136] is inside as an f64 (1.0000999984635945) and outside once
+        // rounded to f32 (1.0001000142983685): refused after_f32.
+        for (value, squared_norm, after_f32) in [
+            (json!([0.0, 0.0, 0.0, 1.000_08]), 1.000_08 * 1.000_08, false),
+            (
+                json!([0.0, 0.0, 0.5, 0.866_083_136]),
+                1.000_100_014_298_368_5,
+                true,
+            ),
+        ] {
+            let want = FieldDetail::QuatNotUnit {
+                squared_norm,
+                tolerance: crate::rotation::QUAT_UNIT_TOLERANCE,
+                after_f32,
+            };
+            let mut history = UndoStack::new();
+            let edit = set(value.clone());
+            match edit.execute(&mut history, &mut doc, &registry, &prefabs, None) {
+                Err(SceneSdkError::FieldInvalid(r)) => {
+                    assert_eq!((r.detail, &r.got), (want, &value), "Studio {value}");
+                }
+                other => panic!("Studio {value}: {other:?}"),
+            }
+            for dry_run in [true, false] {
+                let edits = [edit.clone()];
+                let tx = SceneTransaction {
+                    expected_revision: 0,
+                    label: "Turn glider",
+                    edits: &edits,
+                };
+                match tx.run(&mut doc, &mut history, &registry, &prefabs, dry_run) {
+                    Err(TransactionError::InvalidEdit {
+                        index: 0,
+                        source: SceneSdkError::FieldInvalid(r),
+                    }) => assert_eq!((r.detail, &r.got), (want, &value), "MCP {value}"),
+                    other => panic!("MCP {value} dry_run {dry_run}: {:?}", other.map(|_| ())),
+                }
+            }
+            assert_eq!(doc, original, "{value}");
+            assert_eq!((history.revision(), history.undo_len()), (0, 0), "{value}");
+        }
+        // Squared norm 1.0000960036 as sent and 1.0000959909168508 once rounded: accepted on
+        // both paths, and undone.
+        let unit = json!([0.0, 0.0, 0.6, 0.800_06]);
+        let mut history = UndoStack::new();
+        set(unit.clone())
+            .execute(&mut history, &mut doc, &registry, &prefabs, None)
+            .unwrap();
+        assert_eq!(
+            doc.entities[&id].components["fixture.glider"]["heading"],
+            unit
+        );
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(doc, original);
+        let edits = [set(unit.clone())];
+        SceneTransaction {
+            expected_revision: history.revision(),
+            label: "Turn glider",
+            edits: &edits,
+        }
+        .run(&mut doc, &mut history, &registry, &prefabs, false)
+        .unwrap();
+        assert_eq!(
+            doc.entities[&id].components["fixture.glider"]["heading"],
+            unit
+        );
+        history.undo(&mut doc, &registry, &prefabs).unwrap();
+        assert_eq!(doc, original);
+    }
 }
 
 #[cfg(all(test, feature = "sprite-source"))]

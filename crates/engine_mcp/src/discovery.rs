@@ -560,7 +560,7 @@ mod tests {
         r#"["vec2","Two numbers, [x, y].",{"items":{"type":"number"},"maxItems":2,"minItems":2,"type":"array"}],"#,
         r#"["vec2_bounded","Two numbers, [x, y], each within an inclusive minimum and maximum.",{"items":{"maximum":1.0,"minimum":0.0,"type":"number"},"maxItems":2,"minItems":2,"type":"array"}],"#,
         r#"["vec3","Three numbers, [x, y, z].",{"items":{"type":"number"},"maxItems":3,"minItems":3,"type":"array"}],"#,
-        r#"["quat","Unit quaternion, [x, y, z, w], never normalized. x-patina-quat gives the order and the unit tolerance.",{"items":{"type":"number"},"maxItems":4,"minItems":4,"type":"array","x-patina-quat":{"order":"xyzw","unit_tolerance":0.0001}}],"#,
+        r#"["quat","Unit quaternion, [x, y, z, w], never normalized. x-patina-quat gives the order and the squared-norm tolerance.",{"items":{"type":"number"},"maxItems":4,"minItems":4,"type":"array","x-patina-quat":{"order":"xyzw","squared_norm_tolerance":0.0001}}],"#,
         r#"["ivec2","Two integers, [x, y].",{"items":{"type":"integer"},"maxItems":2,"minItems":2,"type":"array"}],"#,
         r#"["color","Four numbers from 0 to 1, [r, g, b, a].",{"items":{"maximum":1,"minimum":0,"type":"number"},"maxItems":4,"minItems":4,"type":"array"}],"#,
         r#"["string","Single-line text.",{"type":"string"}],"#,

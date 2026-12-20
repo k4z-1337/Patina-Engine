@@ -261,12 +261,12 @@ pub enum FieldDetail {
     F32Overflow,
     /// A computed value (such as a moved position) is not finite. JSON input cannot hold one.
     NonFinite,
-    /// The quaternion's `f64` norm is not within `tolerance` of 1, checked on the value as
-    /// given and, when `after_f32`, again once each component is rounded to `f32`. Never
-    /// normalized for you.
+    /// The quaternion's squared norm, `((x*x + y*y) + z*z) + w*w` in `f64`, is not within
+    /// `tolerance` of 1, checked on the value as given and, when `after_f32`, again once each
+    /// component is rounded to `f32`. Never normalized for you.
     QuatNotUnit {
-        /// The norm found.
-        norm: f64,
+        /// The squared norm found.
+        squared_norm: f64,
         /// [`crate::rotation::QUAT_UNIT_TOLERANCE`].
         tolerance: f64,
         /// Whether only the `f32`-rounded components failed.
@@ -300,7 +300,7 @@ impl FieldDetail {
                 "The computed result is not a finite f32: use a smaller change or move the entity nearer the origin."
             }
             Self::QuatNotUnit { .. } => {
-                "Send a unit quaternion [x, y, z, w] whose norm is within 0.0001 of 1; Patina does not normalize it for you."
+                "Send a unit quaternion [x, y, z, w] whose squared norm x²+y²+z²+w² is within 0.0001 of 1, as sent and once rounded to f32; Patina does not normalize it for you."
             }
         }
     }
@@ -324,11 +324,11 @@ impl FieldDetail {
             }
             Self::NonFinite => format!("{at}the computed value is not a finite f32"),
             Self::QuatNotUnit {
-                norm,
+                squared_norm,
                 tolerance,
                 after_f32,
             } => format!(
-                "quaternion {got} has norm {norm}{}, expected 1 ± {tolerance}",
+                "quaternion {got} has squared norm {squared_norm}{}, expected 1 ± {tolerance}",
                 if after_f32 {
                     " once rounded to f32"
                 } else {
@@ -446,9 +446,11 @@ pub enum FieldKind {
         /// Maximum allowed value of each axis.
         max: Option<f64>,
     },
-    /// `[x, y, z, w]` unit quaternion, used as `f32`s. Its norm must be within
-    /// [`crate::rotation::QUAT_UNIT_TOLERANCE`] of 1 as sent and once rounded to `f32`; it is
-    /// never normalized and its sign is kept.
+    /// `[x, y, z, w]` unit quaternion, used as `f32`s. Its squared norm,
+    /// `((x*x + y*y) + z*z) + w*w` in `f64`, must be within
+    /// [`crate::rotation::QUAT_UNIT_TOLERANCE`] of 1 as sent and once rounded to `f32`
+    /// ([`crate::rotation::check_unit_quat`] on each); it is never normalized and its sign is
+    /// kept.
     Quat,
     /// `[x, y]` integer grid vector.
     IVec2,
@@ -600,11 +602,14 @@ impl FieldSpec {
                 for (q, after_f32) in [(q, false), (narrowed, true)] {
                     match crate::rotation::check_unit_quat(q) {
                         Ok(_) => {}
-                        Err(crate::rotation::RotationError::QuatNotUnit { norm, tolerance }) => {
+                        Err(crate::rotation::RotationError::QuatNotUnit {
+                            squared_norm,
+                            tolerance,
+                        }) => {
                             return refuse(
                                 None,
                                 FieldDetail::QuatNotUnit {
-                                    norm,
+                                    squared_norm,
                                     tolerance,
                                     after_f32,
                                 },
@@ -1245,40 +1250,52 @@ mod field_kind_tests {
         shape_refused(BOUNDED, json!([1.0, 2.0, 3.0]));
     }
 
-    /// A quaternion is checked as sent and once rounded to f32, at QUAT_UNIT_TOLERANCE, with
-    /// its sign kept and nothing normalized.
+    /// A quaternion is checked as sent and once rounded to f32, by its squared norm
+    /// `((x*x + y*y) + z*z) + w*w` against QUAT_UNIT_TOLERANCE, with its sign kept and nothing
+    /// normalized.
     #[test]
     fn quaternions_must_be_unit_before_and_after_f32_rounding() {
         let q = FieldKind::Quat;
+        let detail = |val: Value| {
+            let r = refusal(q, val.clone());
+            assert_eq!(r.index, None, "{val}");
+            assert_eq!(r.got, val, "{val}");
+            assert_eq!(r.detail.code(), "quat_not_unit", "{val}");
+            serde_json::to_value(r.detail).unwrap()
+        };
         ok(q, json!([0.0, 0.0, 0.0, 1.0]));
         ok(q, json!([0.0, 0.0, 0.0, -1.0]));
-        ok(q, json!([0.0, 0.0, -0.6, 0.800_05]));
         ok(q, json!([0.5, -0.5, 0.5, -0.5]));
-        let r = refusal(q, json!([0.0, 0.0, 0.0, 1.0002]));
-        let FieldDetail::QuatNotUnit {
-            norm,
-            tolerance,
-            after_f32,
-        } = r.detail
-        else {
-            panic!("{:?}", r.detail)
-        };
-        assert!((norm - 1.0002).abs() < 1e-12);
-        assert_eq!(tolerance, crate::rotation::QUAT_UNIT_TOLERANCE);
-        assert!(!after_f32);
-        assert_eq!(r.index, None);
-        assert_eq!(r.got, json!([0.0, 0.0, 0.0, 1.0002]));
-        // 1.0001 is within 1e-4 of 1 as an f64 but its nearest f32, 1 + 839 * 2^-23, is not.
-        let r = refusal(q, json!([0.0, 0.0, 0.0, 1.0001]));
-        assert!(matches!(
-            r.detail,
-            FieldDetail::QuatNotUnit {
-                after_f32: true,
-                ..
-            }
-        ));
-        assert_eq!(r.detail.code(), "quat_not_unit");
-        ok(q, json!([0.0, 0.0, 0.0, 1.00009]));
+        // Squared norms 1.0000800025 and 1.0000800016: inside as sent and once rounded.
+        ok(q, json!([0.0, 0.0, -0.6, 0.800_05]));
+        ok(q, json!([0.0, 0.0, 0.0, 1.000_04]));
+        // 1.00008, 1.00009 and 1.0001 have norms within 1e-4 of 1, but squared norms
+        // 1.0001600064, 1.0001800081 and 1.00020001: refused as sent, as is 1.0002.
+        for (w, squared_norm) in [
+            (1.000_08, 1.000_08 * 1.000_08),
+            (1.000_09, 1.000_09 * 1.000_09),
+            (1.0001, 1.0001 * 1.0001),
+            (1.0002, 1.0002 * 1.0002),
+        ] {
+            assert_eq!(
+                detail(json!([0.0, 0.0, 0.0, w])),
+                json!({"code": "quat_not_unit", "squared_norm": squared_norm,
+                    "tolerance": crate::rotation::QUAT_UNIT_TOLERANCE, "after_f32": false}),
+                "{w}"
+            );
+        }
+        // [0, 0, 0.5, 0.866083136] has squared norm 1.0000999984635945 as an f64, inside. Its
+        // nearest f32s are 0.5 and 0.8660831451416016, whose squared norm is
+        // 1.0001000142983685, outside: refused after_f32.
+        let d = detail(json!([0.0, 0.0, 0.5, 0.866_083_136]));
+        assert_eq!(d["after_f32"], true, "{d}");
+        assert_eq!(d["squared_norm"], 1.000_100_014_298_368_5, "{d}");
+        assert_eq!(
+            SceneSdkError::FieldInvalid(Box::new(refusal(q, json!([0.0, 0.0, 0.0, 2.0]))))
+                .to_string(),
+            "Invalid value for `fixture.c.v`: quaternion [0.0,0.0,0.0,2.0] has squared norm 4, \
+             expected 1 ± 0.0001"
+        );
         let r = refusal(q, json!([1e39, 0.0, 0.0, 1.0]));
         assert_eq!((r.detail, r.index), (FieldDetail::F32Overflow, Some(0)));
         for bad in [
@@ -1310,12 +1327,12 @@ mod field_kind_tests {
         );
         assert_eq!(
             serde_json::to_value(FieldDetail::QuatNotUnit {
-                norm: 2.0,
+                squared_norm: 2.0,
                 tolerance: 1e-4,
                 after_f32: false
             })
             .unwrap(),
-            json!({"code": "quat_not_unit", "norm": 2.0, "tolerance": 1e-4, "after_f32": false})
+            json!({"code": "quat_not_unit", "squared_norm": 2.0, "tolerance": 1e-4, "after_f32": false})
         );
         let legacy = SceneSdkError::ValidationFailed {
             component: "c".into(),

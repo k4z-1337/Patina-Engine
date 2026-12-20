@@ -62,8 +62,9 @@
 
 use thiserror::Error;
 
-/// The largest accepted distance of a quaternion's `f64` norm from 1. Shared with the 3D-1
-/// transform checks (Q1, Q2, Q4, Q12): checked in fixed order, never repaired.
+/// The largest accepted distance from 1 of a quaternion's squared norm,
+/// `((x*x + y*y) + z*z) + w*w` in `f64`; near 1 the norm is about half as far from 1. Shared
+/// with the 3D-1 transform checks (Q1, Q2, Q4, Q12): checked in fixed order, never repaired.
 pub const QUAT_UNIT_TOLERANCE: f64 = 1e-4;
 
 /// A quaternion is at a gimbal pole when `|sin(pitch)| >= 1 - ROTATION_POLE_EPS`, that is when
@@ -112,9 +113,11 @@ pub enum RotationError {
     /// A component is NaN or infinite.
     #[error("non_finite: {field} is {value}, expected a finite number")]
     NonFinite { field: &'static str, value: f64 },
-    /// The quaternion's `f64` norm is outside `1 ± QUAT_UNIT_TOLERANCE`.
-    #[error("quat_not_unit: rotation_xyzw has norm {norm}, expected 1 ± {tolerance}")]
-    QuatNotUnit { norm: f64, tolerance: f64 },
+    /// The quaternion's `f64` squared norm is outside `1 ± QUAT_UNIT_TOLERANCE`.
+    #[error(
+        "quat_not_unit: rotation_xyzw has squared norm {squared_norm}, expected 1 ± {tolerance}"
+    )]
+    QuatNotUnit { squared_norm: f64, tolerance: f64 },
     /// A hint angle's magnitude exceeds [`HINT_LIMIT_DEG`].
     #[error("hint_out_of_range: {field} is {value}°, expected a magnitude <= {limit}°")]
     HintOutOfRange {
@@ -154,10 +157,13 @@ impl RotationError {
     }
 }
 
-/// Checks a `rotation_xyzw` quaternion without changing it and returns its `f64` norm.
+/// Checks a `rotation_xyzw` quaternion without changing it and returns its `f64` squared norm.
 ///
-/// Order: each component must be finite (first offender reported, `x` to `w`), then the norm
-/// `sqrt(((x*x + y*y) + z*z) + w*w)` must satisfy `|norm - 1| <= QUAT_UNIT_TOLERANCE`.
+/// Order: each component must be finite (first offender reported, `x` to `w`), then the squared
+/// norm `s = ((x*x + y*y) + z*z) + w*w`, summed in `f64` in that order with no fused
+/// multiply-add, must satisfy `|s - 1| <= QUAT_UNIT_TOLERANCE`. The check is on the value as
+/// given; a caller that stores `f32` components checks the rounded value too (the
+/// [`crate::registry::FieldKind::Quat`] check does both).
 pub fn check_unit_quat(q: [f64; 4]) -> Result<f64, RotationError> {
     for (field, value) in QUAT_FIELDS.into_iter().zip(q) {
         if !value.is_finite() {
@@ -165,12 +171,12 @@ pub fn check_unit_quat(q: [f64; 4]) -> Result<f64, RotationError> {
         }
     }
     let [x, y, z, w] = q;
-    let norm = (x * x + y * y + z * z + w * w).sqrt();
-    if (norm - 1.0).abs() <= QUAT_UNIT_TOLERANCE {
-        Ok(norm)
+    let squared_norm = ((x * x + y * y) + z * z) + w * w;
+    if (squared_norm - 1.0).abs() <= QUAT_UNIT_TOLERANCE {
+        Ok(squared_norm)
     } else {
         Err(RotationError::QuatNotUnit {
-            norm,
+            squared_norm,
             tolerance: QUAT_UNIT_TOLERANCE,
         })
     }
@@ -188,8 +194,9 @@ pub fn check_unit_quat(q: [f64; 4]) -> Result<f64, RotationError> {
 /// Zero components keep the sign the arithmetic gives them, so `-0.0` can occur (yaw 180°
 /// gives `[+0, 1, -0, +0]`); it compares equal to `0.0` and the golden bits pin it.
 ///
-/// Normalization: none. The product of three unit factors has a norm within a few `f64` ulps
-/// of 1 (tested to 1e-15); it is not rescaled afterwards.
+/// Normalization: none. The product of three unit factors has a squared norm within a few
+/// `f64` ulps of 1 (tested to 4e-15); it is not rescaled afterwards. The result is not checked:
+/// it is unit by construction, which `tests/rotation.rs` asserts with [`check_unit_quat`].
 pub fn quat_from_euler_yxz_deg(a: [f64; 3]) -> Result<[f64; 4], RotationError> {
     for (field, value) in EULER_FIELDS.into_iter().zip(a) {
         if !value.is_finite() {
@@ -226,11 +233,12 @@ pub fn align_hemisphere(new: [f64; 4], stored: [f64; 4]) -> [f64; 4] {
 
 /// Reads `[yaw, pitch, roll]` degrees from a `rotation_xyzw` quaternion, without changing it.
 ///
-/// The quaternion is checked by [`check_unit_quat`] first. Its sign does not matter: the angles
-/// are computed from a local copy folded into the `w >= 0` half (when `w == 0`, the first
-/// non-zero of `x`, `y`, `z` made positive), so `q` and `-q` give identical bits; the caller's
-/// value is untouched. The angles are scale-invariant, so a quaternion inside the tolerance is
-/// read as the rotation it represents, without renormalizing it.
+/// The quaternion is checked by [`check_unit_quat`] first, so its squared norm must be within
+/// [`QUAT_UNIT_TOLERANCE`] of 1. Its sign does not matter: the angles are computed from a local
+/// copy folded into the `w >= 0` half (when `w == 0`, the first non-zero of `x`, `y`, `z` made
+/// positive), so `q` and `-q` give identical bits; the caller's value is untouched. The angles
+/// are scale-invariant, so a quaternion inside the tolerance is read as the rotation it
+/// represents, without renormalizing it.
 ///
 /// # Without a hint (`None`)
 ///
