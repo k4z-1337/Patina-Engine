@@ -39,6 +39,7 @@ macro_rules! named_object {
     };
 }
 
+pub mod geometry3d;
 pub mod layers;
 pub mod studio;
 pub use layers::{LayerSet, MAX_VIEW_LAYERS};

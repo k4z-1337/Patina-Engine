@@ -11542,3 +11542,35 @@ explicit null on `node.mesh`, `primitive.mode`, `primitive.indices` and root
 `scene`; give the shared framing and size checks structured refusals before
 MCP import is exposed; run the chunk-layout check before the overrun check;
 test `gltf_extension_limit` on `extensionsRequired`.
+
+## 3D viewport geometry
+
+On `codex-3d1-s2-pose-geom`, `engine_core::editor_camera3d::default_pose`
+looks from (0, 5, 10) metres towards the origin. Use
+`engine_scene::viewport::geometry3d::View3d` for perspective and
+orthographic queries. The aperture excludes bars. Its raster is the
+logical scene size in pixel art or the visible destination size before
+native render scaling. The left and top edges belong to the image.
+The right and bottom edges are outside.
+
+`world_to_screen` and `screen_to_ray` use the original f64 inputs.
+`displayed()` first rounds the camera inputs and raster aspect to f32.
+Both paths check the quaternion at both precisions and leave it unchanged.
+The ray starts on the near plane and ends on the far plane. Distances
+are metres along the ray. `closest` checks the supplied boxes, including
+flat bounds, and breaks exact ties by the lower numeric entity ID.
+
+The geometry preserves the narrowed 0.004 m and 0.005 m clip endpoints.
+The perspective renderer can move the far endpoint one f32 step farther.
+That renderer decision and a rendered picking comparison remain separate.
+No navigation, camera command, Studio or MCP integration, or project
+format change is included.
+
+Run `cargo test --locked -p engine_scene --lib viewport::geometry3d`
+and repeat with `--target wasm32-wasip1` under Wasmtime. All 28 geometry
+cases passed on each target, as did the 13 existing `--test viewport`
+and 15 `--test rotation` cases. The default 2D `sprites.wasm` matched
+`7fef8bec` in all 19 sections and all 6,407,034 bytes. Preserve the
+explicit coordinate diagnostics and inline camera constructors when
+checking this baseline. Earlier variants shifted compiler-generated
+function names even with identical code and data.

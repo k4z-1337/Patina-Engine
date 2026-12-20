@@ -15,6 +15,7 @@ pub mod audio_emitter;
 pub mod color;
 pub mod debug_pause;
 pub mod digest;
+pub mod editor_camera3d;
 pub mod environment;
 pub mod events;
 pub mod game_pause;

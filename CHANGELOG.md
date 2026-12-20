@@ -4,6 +4,13 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Rust callers can use `engine_core::editor_camera3d::default_pose` and
+  `engine_scene::viewport::geometry3d` to project a point, construct a
+  clipped ray and pick the nearest oriented box. These functions leave
+  scene and viewport state unchanged. `View3d::displayed` rounds the
+  camera inputs to renderer precision. The renderer can still widen
+  a narrow perspective clip interval.
+
 - Rust callers can use `engine_mesh::gltf_loader::decode_authored_glb` to
   check a self-contained static glTF 2.0 binary and get a decoded document
   plus diagnostics for ignored features. Each explicit texture sampler must
