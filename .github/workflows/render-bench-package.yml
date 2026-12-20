@@ -47,6 +47,8 @@ jobs:
       - name: Install Linux build headers and Mesa software drivers (lavapipe, llvmpipe)
         if: runner.os == 'Linux'
         run: |
+          # The runner image's packages.microsoft.com source can fail apt-get update; Patina needs nothing from it.
+          { sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev \
             mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2

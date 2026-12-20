@@ -48,6 +48,8 @@ jobs:
           node-version: '22'
       - name: Install desktop and Chromium dependencies
         run: |
+          # The runner image's packages.microsoft.com source can fail apt-get update; Patina needs nothing from it.
+          { sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y pkg-config libudev-dev libasound2-dev libwayland-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxkbcommon-x11-0 xvfb xauth libvulkan1 mesa-vulkan-drivers
           npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2

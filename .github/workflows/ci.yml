@@ -38,6 +38,8 @@ jobs:
       - name: Install system dependencies (Linux windowing, audio & D-Bus daemon)
         if: runner.environment == 'github-hosted'
         run: |
+          # The runner image's packages.microsoft.com source can fail apt-get update; Patina needs nothing from it.
+          { sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y dbus pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
 
@@ -256,6 +258,8 @@ jobs:
       - name: Install Mesa software drivers (lavapipe Vulkan, llvmpipe EGL/GL) and build headers
         if: runner.environment == 'github-hosted'
         run: |
+          # The runner image's packages.microsoft.com source can fail apt-get update; Patina needs nothing from it.
+          { sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 \
             pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev
@@ -352,6 +356,8 @@ jobs:
       - name: Install Mesa software GL, Xvfb and build headers
         if: runner.environment == 'github-hosted'
         run: |
+          # The runner image's packages.microsoft.com source can fail apt-get update; Patina needs nothing from it.
+          { sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y libegl1 libegl-mesa0 libgl1-mesa-dri libgles2 xvfb xauth \
             pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libasound2-dev libudev-dev

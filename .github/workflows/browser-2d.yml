@@ -98,6 +98,8 @@ jobs:
             "$@"
           }
 
+          # The runner image's packages.microsoft.com source can fail apt-get update; Patina needs nothing from it.
+          { sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true; } | xargs -r sudo rm -f
           retry_install sudo apt-get update
           retry_install sudo apt-get install -y xvfb xauth libvulkan1 mesa-vulkan-drivers
           retry_install npm install --prefix "$PATINA_PLAYWRIGHT_ROOT" --no-audit --no-fund --ignore-scripts playwright@1.65.2
