@@ -1629,3 +1629,201 @@ fn closed_or_discarded_tab_returns_never_block_view_undo_and_previews_stay_side_
         after_discard_writer.close(studio);
     });
 }
+
+#[test]
+fn live_studio_play_steps_interacts_journals_and_rolls_back_over_mcp_with_full_guards() {
+    use engine_scene::first_steps::Step;
+
+    hosted(true, |studio, sessions| {
+        let pin_dir = tempfile::tempdir().unwrap();
+        studio.pin_store_root = Some(pin_dir.path().to_path_buf());
+        let (mut viewer, mut writer_only) = connect(studio, sessions);
+        let mut runner = Client::with_grants(studio, sessions, "runner", true, true);
+
+        // Argument validation runs before Play state.
+        for bad in [
+            json!({"play": {"ticks": 0}}),
+            json!({"play": {"ticks": 601}}),
+            json!({"play": {"movement": [1.5, 0.0]}}),
+            json!({"play": {"movement": [0.0]}}),
+            json!({"play": {"interact": "yes"}}),
+            json!({"play": {"dry_run": 1}}),
+            json!({"play": {"unknown": true}}),
+            json!({"play": {}, "pick": [0.0, 0.0]}),
+        ] {
+            let err = runner.viewport(studio, bad, false);
+            assert_eq!(err["code"], "invalid_arguments", "{err}");
+            assert_eq!(err["mutated"], false);
+        }
+        let bad_tick = runner.viewport(studio, json!({"play": {"expected_tick": "01"}}), false);
+        assert_eq!(bad_tick["code"], "invalid_id", "{bad_tick}");
+        assert_eq!(bad_tick["mutated"], false);
+
+        // Edit mode refuses with `studio_not_playing`.
+        let stopped = runner.viewport(studio, json!({"play": {"ticks": 1}}), false);
+        assert_eq!(stopped["code"], "studio_not_playing", "{stopped}");
+        assert_eq!(stopped["mutated"], false);
+
+        // Start Play via MCP (`view_revision` advances by 1).
+        let before_play = runner.read(studio);
+        let pre_camera = before_play["logical_center"].clone();
+        let started = runner.viewport(
+            studio,
+            request(&before_play, controls(json!({"playing": true})), false),
+            true,
+        );
+        assert_eq!(started["display"]["playing"], true);
+        let play_view_rev = started["view_revision"].clone();
+
+        // Reader can preview (`dry_run: true`), but `dry_run: false` refuses both reader and
+        // `--write`-without-`--execute`.
+        let reader_preview = viewer.viewport(
+            studio,
+            json!({"play": {"ticks": 5, "movement": [-1.0, 0.0], "dry_run": true}}),
+            true,
+        );
+        assert_eq!(reader_preview["play"]["dry_run"], true);
+        assert_eq!(reader_preview["play"]["mutated"], false);
+        assert_eq!(reader_preview["play"]["tick_before"], "0");
+        assert_eq!(reader_preview["play"]["tick_after"], "5");
+        assert_eq!(studio.pie.as_ref().unwrap().world_tick, 0);
+
+        let reader_commit = viewer.viewport(studio, json!({"play": {"ticks": 1}}), false);
+        assert_eq!(reader_commit["code"], "permission_denied");
+        assert_eq!(reader_commit["got"], "read-only");
+        assert_eq!(reader_commit["mutated"], false);
+
+        let writer_commit = writer_only.viewport(studio, json!({"play": {"ticks": 1}}), false);
+        assert_eq!(writer_commit["code"], "permission_denied");
+        assert_eq!(writer_commit["got"], "no execute grant");
+        assert_eq!(writer_commit["mutated"], false);
+
+        // Lease held by `writer_only` blocks `runner`'s commit (`lease_held`), while reader preview still works.
+        let leased = writer_only.rpc(
+            studio,
+            "tools/call",
+            json!({"name": "session_lease", "arguments": {"op": "acquire", "dry_run": false}}),
+        )["structuredContent"]["lease"]["lease_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let lease_blocked = runner.viewport(studio, json!({"play": {"ticks": 1}}), false);
+        assert_eq!(lease_blocked["code"], "lease_held", "{lease_blocked}");
+        assert_eq!(lease_blocked["mutated"], false);
+        let released = writer_only.rpc(
+            studio,
+            "tools/call",
+            json!({
+                "name": "session_lease",
+                "arguments": {"op": "release", "lease_id": leased, "dry_run": false}
+            }),
+        );
+        assert_eq!(released["isError"], false, "{released}");
+
+        // Highlighting a Script tab during Play keeps Play owning the canvas (`studio.undo.origin()`
+        // still matches `self.origin`), so `viewport` `play` continues to step cleanly!
+        studio.open_project_file("behaviors/guide.pscript");
+        assert!(!studio.active_map_tab_focused());
+        let walked = runner.viewport(
+            studio,
+            json!({"play": {"ticks": 31, "movement": [-1.0, 0.0], "expected_tick": "0"}}),
+            true,
+        );
+        assert_eq!(walked["play"]["mutated"], true);
+        assert_eq!(walked["play"]["tick_after"], "31");
+        assert_eq!(walked["play"]["recording"]["replay"], true);
+        assert_eq!(walked["view_revision"], play_view_rev);
+        assert_eq!(walked["revision"], before_play["revision"]);
+
+        // Walk up to Rowan and trigger edge-triggered `interact: true` once on tick 40.
+        let greeted = runner.viewport(
+            studio,
+            json!({
+                "play": {
+                    "ticks": 9,
+                    "movement": [0.0, -1.0],
+                    "interact": true,
+                    "expected_tick": "31"
+                }
+            }),
+            true,
+        );
+        assert_eq!(greeted["play"]["tick_after"], "40");
+        assert_eq!(greeted["play"]["interacted"], "2");
+        assert!(
+            greeted["play"]["dialogue"]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Welcome to Meadowbrook")),
+            "{greeted}"
+        );
+
+        // Focus back on MAIN, pause with F9 (`comment_paused: true`), step 2 ticks while paused,
+        // and verify audit recording (`Tier::Execute`).
+        studio.open_project_file(MAIN);
+        let current = runner.read(studio);
+        let paused = runner.viewport(
+            studio,
+            request(&current, controls(json!({"comment_paused": true})), false),
+            true,
+        );
+        assert_eq!(paused["studio_controls"]["comment_paused"], true);
+        let paused_step = runner.viewport(
+            studio,
+            json!({"play": {"ticks": 2, "expected_tick": "40"}}),
+            true,
+        );
+        assert_eq!(paused_step["play"]["tick_after"], "42");
+        assert_eq!(paused_step["play"]["comment_paused"], true);
+        assert_eq!(paused_step["studio_controls"]["comment_paused"], true);
+        assert_eq!(
+            paused_step["display"]["studio"]["play"]["comment_paused"],
+            true
+        );
+
+        let audit_rows = actions(&mut runner, studio);
+        assert!(
+            audit_rows.iter().any(|row| {
+                row["label"] == "Studio Play step"
+                    && row["tier"] == "execute"
+                    && row["tick_before"] == "40"
+                    && row["tick_after"] == "42"
+            }),
+            "{audit_rows:?}"
+        );
+
+        // Undo comment_paused (`viewport.undo`), then undo `playing: true` (`viewport.undo`):
+        // discards the entire Play fork, restores pre-Play camera, keeps `revision` unchanged, and
+        // completes `FirstSteps` `Step::Play`!
+        let unpaused = runner.viewport(
+            studio,
+            request(&paused_step, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(unpaused["studio_controls"]["comment_paused"], false);
+        let rolled_back = runner.viewport(
+            studio,
+            request(&unpaused, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(rolled_back["display"]["playing"], false);
+        assert_eq!(rolled_back["logical_center"], pre_camera);
+        assert_eq!(rolled_back["revision"], before_play["revision"]);
+        assert!(studio.first_steps().done(Step::Play));
+
+        // Parked shared map refuses `viewport` `play` with `studio_play_unavailable`.
+        studio.open_project_file(OTHER);
+        studio.start_play().unwrap();
+        let parked_refusal = runner.viewport(studio, json!({"play": {"ticks": 1}}), false);
+        assert_eq!(
+            parked_refusal["code"], "studio_play_unavailable",
+            "{parked_refusal}"
+        );
+        assert_eq!(parked_refusal["got"], "shared map is parked");
+        assert_eq!(parked_refusal["mutated"], false);
+        studio.stop_play();
+
+        viewer.close(studio);
+        writer_only.close(studio);
+        runner.close(studio);
+    });
+}

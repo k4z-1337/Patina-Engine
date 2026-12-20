@@ -1086,6 +1086,15 @@ impl LentFiles for SharedMap<'_, '_> {
         self.studio.project_relative(&path)
     }
 
+    fn step_play(&mut self, call: engine_mcp::embed::LivePlayStep<'_>) -> Result<Value, Value> {
+        if self.studio.undo.origin() != self.origin {
+            return Err(engine_mcp::embed::studio_play_step_unavailable(
+                "shared map is parked",
+            ));
+        }
+        self.studio.step_live_play(call)
+    }
+
     fn set_actor(&mut self, actor: &str) {
         self.studio.undo.set_actor(actor);
         for tab in self.studio.parked_maps.values_mut() {

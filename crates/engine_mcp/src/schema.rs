@@ -221,7 +221,12 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "viewport",
         "display.studio.play.recording",
-        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame. display.studio.play.pins_revision (decimal string) is the revision of the one pin history Studio shares with the agents it hosts; it moves on every pin change by either door: create, edit, trash, restore, undo, redo.",
+        "Studio Play's recording, as the Comments dock shows it: tick (decimal string, the paused tick a debug_pins studio_play pin keeps; send it as expected_tick), session_id (the debug session folder the pin joins), replay (a pin now would carry the journal) and replay_unavailable (why not, or null). Null outside Play or before Play's first Studio frame or agent play step. display.studio.play also reports comment_paused (F9 pause) and game_menu_open (scene game menu open), and display.studio.play.pins_revision (decimal string) is the revision of the one pin history Studio shares with the agents it hosts; it moves on every pin change by either door: create, edit, trash, restore, undo, redo.",
+    ),
+    (
+        "viewport",
+        "play",
+        "Result of viewport {\"play\": {...}} live Studio Play stepping: mutated, dry_run, tier (\"execute\"), actor, playing, comment_paused, tick_before, tick_after and script_tick (decimal strings), ticks_requested, ticks_advanced, movement ([x, y]), interact, interacted (decimal entity ID or null), dialogue and active_interaction ({speaker, text} or null), player_xy, state_digest (canonical Play SHA-256 matching game_frame state:true) and recording (PlayRecorder journal status so debug_pins source:\"studio_play\" still replays).",
     ),
     (
         "viewport",
@@ -315,7 +320,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "viewport",
-        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. Read display.stats for the latest completed Studio stats frame (fps and pacing, CPU, GPU, memory, render, world, network, log_text). Read display.studio for the interface and window. Read display.first_steps for Studio's session-wide First steps checklist even before the first frame or while the shared map is parked. A repeated frame_id means no new present. Live controls can change before the next frame. Null means unmeasured or unavailable for this map. u64 values are decimal strings. Read diagnostics_mode even when measurements are unavailable. Use viewport.set_diagnostics with mode off, summary or panel. On the active Studio tab, viewport.studio accepts controls from studio_controls_schema. While the shared map is parked in another tab (or whenever the active Studio tab is not this map's tab), send viewport.studio controls {\"active_tab\":true} alone to focus its tab in Studio (refused document_busy during Play or a live gesture, or studio_tab_switch_failed if the target tab cannot be loaded); on the active map, viewport.undo returns Studio to the previous tab and reports tab_restored true (or tab_restored false with tab_return_reason previous_tab_closed or no_previous_tab when that tab is gone, without blocking older view undo entries on the active map; studio_tab_switch_failed if the still-open target tab cannot be loaded — fix it or close that tab to undo without switching; studio_unavailable if this map is already parked), and viewport.redo re-focuses the map tab. Read studio_controls for current settings (studio_controls.active_tab is false whenever the active Studio tab is not this map's tab, true when this map's tab is focused, and studio_controls is null when the map is parked). In Edit set files_focus to search or tree to request keyboard focus, or none for map tools. This is the last target, not a keyboard monitor. To reveal Files on a map set project true, hierarchy, focus, command_palette and compact_properties false together. On narrow layouts also set diagnostics off in the batch. Set lighting_gizmos, physics_gizmos, rig_gizmos or spline_gizmos to true or false in controls. Lighting gizmos draw only outside Play. These overlays never change game_frame. Preview as a reader, commit with write access. Send playing or comment_paused alone with execute access, including undo and redo. During Play, comment_paused true is F9 pause and reveals Comments. False resumes without closing the drawer. The game menu may still pause gameplay. Undo Stop starts a fresh session in the prior pause mode. Opening the MCP menu does not grant sharing. For a stats export, save display.stats.log_text verbatim. Stats, panel geometry and frame_id describe the last completed frame. In display.studio read window.title for the desktop caption and workspace.panels for the command_palette on the map or Start screen. A commit returns the updated controls immediately. A preview leaves the live interface unchanged. Each setting keeps the last explicit target in a batch. A preview reports the proposed settings without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps. An untouched view follows game_projection. Pass pick alone as [u,v] in projected world pixels. The result has logical map pixels, cell, layers with offsets applied, and a decimal entity ID or null. Add the physical pixel offset from the viewport centre divided by display.scale to display.center_world to pick a screen point. The columns of logical_axes_in_view project logical XY. Place on the logical result via entity.spawn or tile.paint in transaction_apply. Layer eyes and locks: read layers (index, name, hidden, locked, addressable; max_view_layers is 256). On the active Studio tab set hidden_layers and locked_layers in viewport.studio controls, each the complete list of tile-layer indices from layers (ascending, unique, below 256); undo with viewport.undo. The Collision layer's eye is controls.collision, never a hidden_layers index (collision_layer_eye); an index past the map's layers is unknown_view_layer; layers sharing a name share the first's eye and lock, and a later one's index is duplicate_view_layer. Eyes change only Studio's Edit view, never game_frame or Play. A lock refuses tile.paint, tile.fill, terrain.paint and layer.tileset.set on its layer, and a paint or fill of a terrain source whose display layer it is, from Studio and agents alike, previews included, but never undo or redo. A writer can lift the person's lock, audited, unless the person holds the lease. A parked map's eyes and locks are readable and its locks enforced, but set only while it is the active tab (studio_unavailable). They are transient view state, never saved. A standalone session has no Studio view: hidden and locked are null.",
+        "Read with {} for the map path, revision, view_revision, projection, logical_center, projected center_world, history flags, recent actor audit and ops_schema. Studio lends the shared map even when parked. display reports center_world with shake applied, shake in pixels, zoom, effective scale and playing. Read display.stats for the latest completed Studio stats frame (fps and pacing, CPU, GPU, memory, render, world, network, log_text). Read display.studio for the interface and window. Read display.first_steps for Studio's session-wide First steps checklist even before the first frame or while the shared map is parked. A repeated frame_id means no new present. Live controls can change before the next frame. Null means unmeasured or unavailable for this map. u64 values are decimal strings. Read diagnostics_mode even when measurements are unavailable. Use viewport.set_diagnostics with mode off, summary or panel. On the active Studio tab, viewport.studio accepts controls from studio_controls_schema. While the shared map is parked in another tab (or whenever the active Studio tab is not this map's tab), send viewport.studio controls {\"active_tab\":true} alone to focus its tab in Studio (refused document_busy during Play or a live gesture, or studio_tab_switch_failed if the target tab cannot be loaded); on the active map, viewport.undo returns Studio to the previous tab and reports tab_restored true (or tab_restored false with tab_return_reason previous_tab_closed or no_previous_tab when that tab is gone, without blocking older view undo entries on the active map; studio_tab_switch_failed if the still-open target tab cannot be loaded — fix it or close that tab to undo without switching; studio_unavailable if this map is already parked), and viewport.redo re-focuses the map tab. Read studio_controls for current settings (studio_controls.active_tab is false whenever the active Studio tab is not this map's tab, true when this map's tab is focused, and studio_controls is null when the map is parked). In Edit set files_focus to search or tree to request keyboard focus, or none for map tools. This is the last target, not a keyboard monitor. To reveal Files on a map set project true, hierarchy, focus, command_palette and compact_properties false together. On narrow layouts also set diagnostics off in the batch. Set lighting_gizmos, physics_gizmos, rig_gizmos or spline_gizmos to true or false in controls. Lighting gizmos draw only outside Play. These overlays never change game_frame. Preview as a reader, commit with write access. Send playing or comment_paused alone with execute access, including undo and redo. During live Studio Play (running or F9 comment_paused, even if a Script or AssetPreview tab is highlighted while the playing map owns the canvas), send {\"play\": {...}} alone with optional ticks (1..=600, default 1), movement ([x, y] in -1.0..=1.0, default [0, 0]), interact (boolean, edge-triggered once on the final tick), expected_tick (decimal u64 string) and dry_run (preview as a reader; commit requires --write and --execute, audited at Tier::Execute, journaling into PlayRecorder so debug_pins source:\"studio_play\" still verifies replay, and rolled back as a whole when Play stops via playing:false or viewport.undo). Refused with studio_play_unavailable in standalone or when the shared map is parked, studio_not_playing in Edit mode, play_game_menu_open under an open game menu, play_tick_conflict on expected_tick mismatch, or play_tick_overflow near u64::MAX. During Play, comment_paused true is F9 pause and reveals Comments. False resumes without closing the drawer. The game menu may still pause gameplay. Undo Stop starts a fresh session in the prior pause mode. Opening the MCP menu does not grant sharing. For a stats export, save display.stats.log_text verbatim. Stats, panel geometry and frame_id describe the last completed frame. In display.studio read window.title for the desktop caption and workspace.panels for the command_palette on the map or Start screen. A commit returns the updated controls immediately. A preview leaves the live interface unchanged. Each setting keeps the last explicit target in a batch. A preview reports the proposed settings without changing the display. In a standalone session the center is the origin and there is no display. A host without a lent view returns viewport_unavailable. Send the two decimal strings as expected_revision and expected_view_revision with dry_run and ops. Preview as a reader. Commit as a writer with the lease if held. Use explicit viewport.set_projection targets, orthogonal or isometric_2_to_1. The last target in a batch wins. Send viewport.undo or viewport.redo alone. Each held map keeps its own transient view history. A change leaves the scene revision, undo history and saved file untouched. Read again after switching maps. An untouched view follows game_projection. Pass pick alone as [u,v] in projected world pixels. The result has logical map pixels, cell, layers with offsets applied, and a decimal entity ID or null. Add the physical pixel offset from the viewport centre divided by display.scale to display.center_world to pick a screen point. The columns of logical_axes_in_view project logical XY. Place on the logical result via entity.spawn or tile.paint in transaction_apply. Layer eyes and locks: read layers (index, name, hidden, locked, addressable; max_view_layers is 256). On the active Studio tab set hidden_layers and locked_layers in viewport.studio controls, each the complete list of tile-layer indices from layers (ascending, unique, below 256); undo with viewport.undo. The Collision layer's eye is controls.collision, never a hidden_layers index (collision_layer_eye); an index past the map's layers is unknown_view_layer; layers sharing a name share the first's eye and lock, and a later one's index is duplicate_view_layer. Eyes change only Studio's Edit view, never game_frame or Play. A lock refuses tile.paint, tile.fill, terrain.paint and layer.tileset.set on its layer, and a paint or fill of a terrain source whose display layer it is, from Studio and agents alike, previews included, but never undo or redo. A writer can lift the person's lock, audited, unless the person holds the lease. A parked map's eyes and locks are readable and its locks enforced, but set only while it is the active tab (studio_unavailable). They are transient view state, never saved. A standalone session has no Studio view: hidden and locked are null.",
     ),
     (
         "session_info",
@@ -699,6 +704,27 @@ pub fn tools() -> Vec<Tool> {
                     }),
                     &["query"],
                 );
+            }
+            "viewport" => {
+                t.input["properties"]["play"] = object(
+                    json!({
+                        "ticks": {"type": "integer", "minimum": 1, "maximum": crate::embed::MAX_PLAY_STEP_TICKS},
+                        "movement": array(
+                            json!({"type": "number", "minimum": -1.0, "maximum": 1.0}),
+                            2,
+                        ),
+                        "interact": {"type": "boolean"},
+                        "expected_tick": decimal(),
+                        "dry_run": {"type": "boolean"},
+                    }),
+                    &[],
+                );
+                t.input["oneOf"] = json!([
+                    {"maxProperties": 0},
+                    {"maxProperties": 1, "required": ["pick"]},
+                    {"maxProperties": 1, "required": ["play"]},
+                    {"minProperties": 4, "not": {"anyOf": [{"required": ["pick"]}, {"required": ["play"]}]}}
+                ]);
             }
             _ => {}
         }
@@ -1174,6 +1200,34 @@ mod tier_tests {
             Some(serde_json::json!({"type":"boolean"}))
         );
         current["properties"]["op"] = legacy["properties"]["op"].clone();
+        assert_eq!(current, legacy);
+    }
+
+    #[test]
+    fn legacy_viewport_schema_is_unchanged_and_the_current_one_extends_it() {
+        let viewport = |tools: Vec<super::Tool>| {
+            tools
+                .into_iter()
+                .find(|t| t.name == "viewport")
+                .unwrap()
+                .input
+        };
+        let legacy = viewport(super::legacy_tools());
+        assert!(legacy["properties"].get("play").is_none());
+        assert_eq!(legacy["oneOf"].as_array().unwrap().len(), 3);
+
+        let mut current = viewport(super::tools());
+        let play = current["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("play")
+            .unwrap();
+        assert_eq!(
+            play["properties"]["ticks"]["maximum"],
+            serde_json::json!(crate::embed::MAX_PLAY_STEP_TICKS)
+        );
+        assert_eq!(current["oneOf"].as_array().unwrap().len(), 4);
+        current["oneOf"] = legacy["oneOf"].clone();
         assert_eq!(current, legacy);
     }
 

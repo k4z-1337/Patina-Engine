@@ -210,9 +210,13 @@ after restart. A new MCP process repeats both routes. Inspect
 ## Reach a checkpoint, close the world and return
 
 Read `session_info`. Use its current revision as a decimal string, in place
-of `"0"` below. A saved scene needs exactly one starter player. Run
-`scene_validate` with just the `journey` object for a preflight check.
-Then pass these arguments to `playtest_bot_run`.
+of `"0"` below. The scene needs exactly one starter player. Unsaved in-memory
+scene edits on the open map are staged outside the project automatically
+without writing to project files, while unsaved non-scene drafts (scripts,
+prefabs, materials, sprites, sound loops or unapplied animators) and unreviewed
+crash-recovery copies return `journey_unsaved`. Run `scene_validate` with just
+the `journey` object for a preflight check. Then pass these arguments to
+`playtest_bot_run`.
 
 ```json
 {
@@ -286,9 +290,10 @@ scene with existing issues. For a map with navigation data, add
 A blocked or inconclusive search publishes nothing. Finding a route does
 not guarantee that a particular timed input follows it.
 
-1. To reproduce a timing regression, use the same edits with `dry_run:false`.
-   If another writer changed the revision, read the scene again and re-plan.
-   Carry the new revision into `scene_save`.
+1. To reproduce a timing or route regression, use the same edits with
+   `dry_run:false`. If another writer changed the revision, read the scene
+   again and re-plan. You can test the unsaved revision directly or carry the
+   new revision into `scene_save`.
 2. Replay with `{"expected_revision":"1","replay":"1","compare":true}`.
    Strict replay without `compare` refuses changed content. Comparison reports
    the failed bridge check and the first divergent step, 3. The original

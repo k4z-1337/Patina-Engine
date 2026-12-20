@@ -4,6 +4,37 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Live Studio Play stepping, unsaved playtest journey staging, and debugger
+  spawn/speed parity over MCP (Slice 2, `F1-P1`):
+  - `viewport` gains `{"play": {...}}` (`+0 B` on legacy single-page
+    `tools/list`) to advance live shared Studio Play deterministically by 1 to
+    600 fixed 20 Hz ticks with `movement` (`[x, y]` in `-1.0..=1.0`),
+    edge-triggered final-tick `interact`, optional `expected_tick` guard and
+    reader `dry_run` preview; commits require `--write` and `--execute`, audit
+    at `Tier::Execute`, preserve F9 `comment_paused` across steps, journal into
+    `PlayRecorder` so `debug_pins` (`source: "studio_play"`) pins verify replay,
+    and roll back cleanly when Play stops (`playing: false` or `viewport.undo`).
+    `display.studio.play` adds `comment_paused` and `game_menu_open`.
+  - `playtest_bot_run` (`journey` and `replay`) and `scene_validate` (`budget`)
+    now run against unsaved in-memory `SceneDocument` edits on the open map by
+    staging a private snapshot outside the project folder with zero writes or
+    timestamp changes in the project, while still refusing unsaved non-scene
+    drafts, unreviewed cold crash-recovery copies (`journey_unsaved`) and
+    external on-disk baseline edits (`journey_content`).
+  - `debug_session` (`IsolatedSim`) matches Studio Play when `entity` or
+    `speed` is omitted during `step` and `step_until`, preferring the lowest
+    `SceneEntityId` with `sample.player_spawn`, scaling `move_speed` by
+    `doc.tile_size` (with non-finite/negative fallback safety and Isometric 2:1
+    directional normalization), and recording resolved actor IDs in new journal
+    frames while keeping older `isolated_preview_v1` journals with `entity: null`
+    replay-compatible.
+  **Rust API compatibility.** `Launch` (`engine_playtest::journey`) gains
+  optional serde-defaulted `staged_scene` and `expected_baseline` fields.
+  `LentFiles::step_play` and `Lender::shared_map_autosave_owned` have default
+  implementations, and `engine_mcp` exports `content_digest_for_doc` alongside
+  `content_digest` and `engine_scene::document::load_staged_map`. Project files
+  are unchanged.
+
 - A component field, or a whole component, can be creation-only: chosen when its
   entity is created and fixed afterwards. `entity.spawn` may set it. Every later
   `component.set`, and a `component.remove` of a component that stores such a

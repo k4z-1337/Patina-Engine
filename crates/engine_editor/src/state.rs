@@ -462,7 +462,7 @@ enum PlayFeedback {
 pub struct LivePieRuntime {
     // The F9 pause belongs to this preview. Its only setter is the hosted
     // viewport command, independent of the game menu.
-    comment_paused: bool,
+    pub(crate) comment_paused: bool,
     /// Isolated ECS `App` + `World` forked from `SceneDocument`.
     pub session: PreviewSession,
     /// Controlled player entity inside `session.world()`.
@@ -6500,9 +6500,9 @@ impl StudioState {
             }
         }
         let seq = pie.next_intent_seq;
-        pie.next_intent_seq += 1;
+        pie.next_intent_seq = pie.next_intent_seq.saturating_add(1);
         let tick = pie.script_tick;
-        pie.script_tick += 1;
+        pie.script_tick = pie.script_tick.saturating_add(1);
 
         pie.sample_script_player();
         let pool_opt = pie
@@ -6566,9 +6566,9 @@ impl StudioState {
             }
         }
         let seq = pie.next_intent_seq;
-        pie.next_intent_seq += 1;
+        pie.next_intent_seq = pie.next_intent_seq.saturating_add(1);
         let tick = pie.script_tick;
-        pie.script_tick += 1;
+        pie.script_tick = pie.script_tick.saturating_add(1);
         pie.sample_script_player();
         let pool_opt = pie
             .session
@@ -6632,9 +6632,9 @@ impl StudioState {
             }
         }
         let seq = pie.next_intent_seq;
-        pie.next_intent_seq += 1;
+        pie.next_intent_seq = pie.next_intent_seq.saturating_add(1);
         let tick = pie.script_tick;
-        pie.script_tick += 1;
+        pie.script_tick = pie.script_tick.saturating_add(1);
         pie.sample_script_player();
         let pool_opt = pie
             .session

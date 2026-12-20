@@ -364,3 +364,174 @@ fn attached_reader_gets_studios_actual_edit_play_and_parked_frames() {
     studio.stop_play();
     studio.stop_sharing();
 }
+
+#[test]
+fn standalone_and_gpu_shared_play_stepping_matches_game_frame_and_pins_replay() {
+    // 1. Standalone refuses `viewport` `{"play": ...}` with `studio_play_unavailable`, while
+    // `tool_search` and `docs_search` expose `play` without adding bytes to legacy `tools/list`.
+    let standalone_proj = meadowbrook_copy();
+    let mut standalone_cmd = command(standalone_proj.path(), MAIN, true);
+    standalone_cmd.arg("--execute");
+    let mut standalone = Client::with_capabilities(standalone_cmd, "play-standalone", json!({}));
+    let searched = standalone.call("tool_search", json!({"name": "viewport"}), true);
+    let vp_tool = &searched["matches"][0];
+    assert_eq!(vp_tool["name"], "viewport");
+    assert!(vp_tool["inputSchema"]["properties"]["play"].is_object());
+    let docs = standalone.call("docs_search", json!({"query": "Studio Play step"}), true);
+    assert!(
+        docs["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool"] == "viewport"),
+        "{docs}"
+    );
+    let standalone_err = standalone.call("viewport", json!({"play": {"ticks": 1}}), false);
+    assert_eq!(standalone_err["code"], "studio_play_unavailable");
+    assert_eq!(standalone_err["got"], "standalone");
+    assert_eq!(standalone_err["mutated"], false);
+
+    // 2. Shared Studio + headless WgpuViewportRenderer: step Play via `viewport` `{"play": ...}`,
+    // verify `game_frame(state: true)` pixels + `tick` + `state_digest` + `player`, and verify
+    // `debug_pins` `source: "studio_play"` pin creation and journal replay!
+    let _gpu_guard = super::hold_headless_gpu();
+    let expected = std::env::var("PATINA_EXPECT_GPU_BACKEND").ok();
+    let Ok(gpu) = GpuContext::new_headless_blocking(&Default::default()) else {
+        assert!(
+            expected.is_none(),
+            "required adapter unavailable: {expected:?}"
+        );
+        eprintln!("skipped: no GPU adapter");
+        return;
+    };
+    let info = gpu.adapter.get_info();
+    let mut renderer =
+        WgpuViewportRenderer::new(&gpu.device, &gpu.queue, &StudioAtlasData::build());
+    let project = meadowbrook_copy();
+    let root = project.path().canonicalize().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let dir = sessions.path().join("s");
+    let pin_data = tempfile::tempdir().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&root).unwrap();
+    studio.pin_store_root = Some(pin_data.path().to_path_buf());
+    studio.set_host_gpu(info.backend.to_str(), &info.name);
+    studio.start_sharing(Some(&dir), Arc::new(|| {})).unwrap();
+
+    let mut cmd = command(&root, MAIN, true);
+    cmd.arg("--execute").env(SESSION_DIR_ENV, &dir);
+    let mut agent = pump_while(&mut studio, || Client::launch_as(cmd, "play-runner"));
+
+    let view0 = pump_while(&mut studio, || agent.call("viewport", json!({}), true));
+    let started = pump_while(&mut studio, || {
+        agent.call(
+            "viewport",
+            json!({
+                "expected_revision": view0["revision"],
+                "expected_view_revision": view0["view_revision"],
+                "dry_run": false,
+                "ops": [{"op": "viewport.studio", "controls": {"playing": true}}]
+            }),
+            true,
+        )
+    });
+    assert_eq!(started["display"]["playing"], true);
+
+    let frame0 = request(
+        &mut agent,
+        &mut studio,
+        &mut renderer,
+        &gpu,
+        json!({"state": true}),
+    );
+    let png0 = base64::engine::general_purpose::STANDARD
+        .decode(frame0["result"]["content"][1]["data"].as_str().unwrap())
+        .unwrap();
+    let img0 = RgbaImage::decode_png(&png0).unwrap();
+    assert_eq!(
+        frame0["result"]["structuredContent"]["frames"][0]["tick"],
+        "0"
+    );
+
+    let stepped = pump_while(&mut studio, || {
+        agent.call(
+            "viewport",
+            json!({"play": {"ticks": 31, "movement": [-1.0, 0.0], "expected_tick": "0"}}),
+            true,
+        )
+    });
+    let greeted = pump_while(&mut studio, || {
+        agent.call(
+            "viewport",
+            json!({
+                "play": {
+                    "ticks": 9,
+                    "movement": [0.0, -1.0],
+                    "interact": true,
+                    "expected_tick": stepped["play"]["tick_after"]
+                }
+            }),
+            true,
+        )
+    });
+    assert_eq!(greeted["play"]["tick_after"], "40");
+    assert_eq!(greeted["play"]["interacted"], "2");
+
+    let frame40 = request(
+        &mut agent,
+        &mut studio,
+        &mut renderer,
+        &gpu,
+        json!({"state": true}),
+    );
+    let data40 = &frame40["result"]["structuredContent"]["frames"][0];
+    let png40 = base64::engine::general_purpose::STANDARD
+        .decode(frame40["result"]["content"][1]["data"].as_str().unwrap())
+        .unwrap();
+    let img40 = RgbaImage::decode_png(&png40).unwrap();
+    assert_ne!(
+        img0.rgba8, img40.rgba8,
+        "rendered game frame moved with live Play"
+    );
+    assert_eq!(data40["tick"], "40");
+    assert_eq!(data40["script_tick"], greeted["play"]["script_tick"]);
+    assert_eq!(data40["state_digest"], greeted["play"]["state_digest"]);
+
+    // Pause with F9 (`comment_paused: true`) and create a live `studio_play` pin: `has_replay` is true!
+    let _paused = pump_while(&mut studio, || {
+        agent.call(
+            "viewport",
+            json!({
+                "expected_revision": greeted["revision"],
+                "expected_view_revision": greeted["view_revision"],
+                "dry_run": false,
+                "ops": [{"op": "viewport.studio", "controls": {"comment_paused": true}}]
+            }),
+            true,
+        )
+    });
+    let pinned = thread::scope(|s| {
+        let call = s.spawn(|| {
+            agent.call(
+                "debug_pins",
+                json!({
+                    "op": "create",
+                    "source": "studio_play",
+                    "expected_tick": "40",
+                    "note": "Greeted Rowan via MCP Play step"
+                }),
+                true,
+            )
+        });
+        while !call.is_finished() {
+            studio.pump_shared_session_with_renderer(&mut renderer, &gpu.device, &gpu.queue);
+            thread::sleep(Duration::from_millis(1));
+        }
+        call.join().unwrap()
+    });
+    assert_eq!(pinned["tick"], 40);
+    assert_eq!(pinned["has_replay"], true, "{pinned}");
+
+    studio.stop_play();
+    studio.stop_sharing();
+}

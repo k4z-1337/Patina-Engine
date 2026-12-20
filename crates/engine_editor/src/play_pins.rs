@@ -23,7 +23,7 @@ use engine_debug::{
         history::{PinCommand, PinRefusal, create_label},
         store::{MAX_NOTE_BYTES, StoredPin, resolve_data_root, studio_project_prefix},
     },
-    replay::{JournalWriter, SessionHeader},
+    replay::{JournalWriter, ReplayGame, SessionHeader},
 };
 use engine_render::ViewportLayout;
 use engine_scene::{LdtkEntityMeta, SceneEntityId};
@@ -211,6 +211,30 @@ impl LivePinPlan {
     }
 }
 
+struct RecordedTickOutcome {
+    interacted: Option<SceneEntityId>,
+    dialogue: Option<(String, String)>,
+}
+
+fn play_tick_overflow(cur: u64, ticks: u32) -> Value {
+    PinError::new(
+        "play_tick_overflow",
+        "play.ticks",
+        "Requested ticks exceed the Play session's u64 clock budget.",
+        "ticks within u64 clock budget",
+        format!("tick {cur} + {ticks}"),
+        "Restart Play with viewport.studio {playing:false} then {playing:true}.",
+    )
+    .wire()
+}
+
+fn interaction_wire(pair: Option<&(String, String)>) -> Value {
+    match pair {
+        Some((speaker, text)) => json!({"speaker": speaker, "text": text}),
+        None => Value::Null,
+    }
+}
+
 impl StudioState {
     /// The local debugger data root pins and Play journals are kept under: the injected
     /// [`Self::pin_store_root`], else `PATINA_DEBUG_DATA_ROOT` or the platform data folder.
@@ -392,39 +416,302 @@ impl StudioState {
                 return;
             }
             play.accumulator -= 0.05;
-            self.step_play(0.05, movement);
-            let Some(tick) = self.pie.as_ref().map(|pie| pie.world_tick) else {
+            let pending = std::mem::take(&mut play.interactions);
+            if self.step_recorded_tick(play, movement, pending).is_none() {
                 return;
-            };
-            let from = play.last_recorded_tick;
-            if from.checked_add(1) != Some(tick) && play.writer.is_some() {
-                // Something else stepped or rewound Play: the journal no longer matches it.
-                play.writer = None;
-                play.recording_error = Some(moved_outside_recorder(from, tick));
             }
-            let mut intents = Vec::new();
-            for _ in 0..std::mem::take(&mut play.interactions) {
-                if let Some(target) = self.nearest_play_target() {
-                    self.interact_with_entity_in_play(target);
-                    intents.push(StudioIntent::Interact { target });
+        }
+    }
+
+    fn step_recorded_tick(
+        &mut self,
+        play: &mut PlayRecorder,
+        movement: Vec2,
+        interactions: u64,
+    ) -> Option<RecordedTickOutcome> {
+        self.step_play(0.05, movement);
+        let tick = self.pie.as_ref().map(|pie| pie.world_tick)?;
+        let from = play.last_recorded_tick;
+        if from.checked_add(1) != Some(tick) && play.writer.is_some() {
+            // Something else stepped or rewound Play: the journal no longer matches it.
+            play.writer = None;
+            play.recording_error = Some(moved_outside_recorder(from, tick));
+        }
+        let mut intents = Vec::new();
+        let mut interacted = None;
+        let mut dialogue = None;
+        for _ in 0..interactions {
+            if let Some(target) = self.nearest_play_target() {
+                let line = self.interact_with_entity_in_play(target);
+                interacted = Some(target);
+                if let Some(pair) = line {
+                    dialogue = Some(pair);
                 }
+                intents.push(StudioIntent::Interact { target });
             }
-            for hit in self.take_play_hits() {
-                // Queued hits were checked; one that no longer lands is not journaled.
-                if self.hit_in_play(&hit).is_ok() {
-                    intents.push(hit.intent());
-                }
+        }
+        for hit in self.take_play_hits() {
+            // Queued hits were checked; one that no longer lands is not journaled.
+            if self.hit_in_play(&hit).is_ok() {
+                intents.push(hit.intent());
             }
-            if let Some(w) = &mut play.writer {
-                match replay::record_tick(w, self, tick, movement, &intents) {
-                    Ok(()) => play.last_recorded_tick = tick,
-                    Err(e) => {
-                        play.recording_error = Some(format!("Journal stopped: {e}"));
-                        play.writer = None;
-                    }
+        }
+        if let Some(w) = &mut play.writer {
+            match replay::record_tick(w, self, tick, movement, &intents) {
+                Ok(()) => play.last_recorded_tick = tick,
+                Err(e) => {
+                    play.recording_error = Some(format!("Journal stopped: {e}"));
+                    play.writer = None;
                 }
             }
         }
+        Some(RecordedTickOutcome {
+            interacted,
+            dialogue,
+        })
+    }
+
+    /// Deterministically advance live Studio Play by bounded fixed 20 Hz ticks over MCP,
+    /// journaling into [`PlayRecorder`] identically to [`Self::advance_play`] so live pins replay.
+    pub(crate) fn step_live_play(
+        &mut self,
+        call: engine_mcp::embed::LivePlayStep<'_>,
+    ) -> Result<Value, Value> {
+        let Some(pie) = self.pie.as_ref() else {
+            return Err(PinError::new(
+                "studio_not_playing",
+                "play",
+                "Start Studio Play before stepping it.",
+                "Studio Play running",
+                "stopped",
+                "Press F5 in Studio, or send viewport ops [{\"op\":\"viewport.studio\",\"controls\":{\"playing\":true}}] with --write --execute.",
+            )
+            .wire());
+        };
+        if pie.session.cancel_token.is_cancelled() {
+            return Err(PinError::new(
+                "recording_ended",
+                "play",
+                "Play session has stopped.",
+                "a running Play session",
+                "stopped",
+                "Start a fresh Play session before stepping.",
+            )
+            .wire());
+        }
+        if self.game_menu_open() {
+            let page = pie.game_menu.as_ref().map_or("menu", |m| m.menu().page());
+            return Err(PinError::new(
+                "play_game_menu_open",
+                "play",
+                "Close the game menu before stepping Play.",
+                "Play without an open game menu",
+                format!("game menu open ({page})"),
+                "Close the game menu in Studio (F1 or Back), or restart Play with viewport.studio {playing:false} then {playing:true}.",
+            )
+            .wire());
+        }
+        let tick_before = pie.world_tick;
+        if let Some(expected) = call.expected_tick
+            && expected != tick_before
+        {
+            return Err(PinError::new(
+                "play_tick_conflict",
+                "play.expected_tick",
+                "Play is at a different tick.",
+                expected.to_string(),
+                tick_before.to_string(),
+                "Read viewport (display.studio.play.tick) or pause Play with comment_paused:true and retry.",
+            )
+            .wire());
+        }
+        let ticks_u64 = u64::from(call.ticks);
+        let Some(planned_tick_after) = tick_before.checked_add(ticks_u64) else {
+            return Err(play_tick_overflow(tick_before, call.ticks));
+        };
+        if ticks_u64
+            .checked_add(u64::from(call.interact))
+            .and_then(|d| pie.script_tick.checked_add(d))
+            .is_none()
+            || (call.interact && pie.next_intent_seq.checked_add(1).is_none())
+        {
+            return Err(play_tick_overflow(tick_before, call.ticks));
+        }
+        let clean_axis = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let movement_arr = [clean_axis(call.movement[0]), clean_axis(call.movement[1])];
+        let movement = Vec2::from_array(movement_arr);
+
+        let sample_state_digest = |studio: &Self| -> Result<Option<String>, Value> {
+            if studio.pie.is_none() {
+                return Ok(None);
+            }
+            studio
+                .canonical_state()
+                .and_then(engine_core::digest::canonical_digest)
+                .map(Some)
+                .map_err(|why| {
+                    PinError::new(
+                        "play_state_unavailable",
+                        "play",
+                        "Could not compute Play state digest.",
+                        "canonical Play state",
+                        why,
+                        "Inspect active Play entities and transforms.",
+                    )
+                    .wire()
+                })
+        };
+        let sample_player_xy = |studio: &Self| -> Value {
+            studio
+                .pie
+                .as_ref()
+                .and_then(|p| p.session.world().get::<&Transform>(p.player_entity).ok())
+                .map_or(Value::Null, |t| json!(t.position.truncate().to_array()))
+        };
+
+        if call.dry_run {
+            let state_digest = sample_state_digest(self)?;
+            let player_xy = sample_player_xy(self);
+            let pie = self.pie.as_ref().expect("checked above");
+            let active = interaction_wire(pie.active_interaction.as_ref());
+            let script_tick = pie.script_tick.saturating_sub(1).to_string();
+            let recording = if pie.recorder.is_some() {
+                let mut rec = self.play_recording_wire();
+                rec["tick"] = json!(planned_tick_after.to_string());
+                rec
+            } else if tick_before == 0 {
+                json!({
+                    "tick": planned_tick_after.to_string(),
+                    "session_id": Value::Null,
+                    "replay": true,
+                    "replay_unavailable": Value::Null,
+                })
+            } else {
+                Value::Null
+            };
+            return Ok(json!({
+                "mutated": false,
+                "dry_run": true,
+                "tier": "execute",
+                "actor": call.actor,
+                "playing": true,
+                "comment_paused": self.comment_paused(),
+                "tick_before": tick_before.to_string(),
+                "tick_after": planned_tick_after.to_string(),
+                "script_tick": script_tick,
+                "ticks_requested": call.ticks,
+                "ticks_advanced": 0,
+                "movement": movement_arr,
+                "interact": call.interact,
+                "interacted": Value::Null,
+                "dialogue": Value::Null,
+                "active_interaction": active,
+                "player_xy": player_xy,
+                "state_digest": state_digest,
+                "recording": recording,
+            }));
+        }
+
+        if self.pie.as_ref().is_some_and(|p| p.recorder.is_none())
+            && let Some(rec) = self.start_recorder()
+            && let Some(pie) = self.pie.as_mut()
+        {
+            pie.recorder = Some(rec);
+        }
+        let mut recorder = self.pie.as_mut().and_then(|p| p.recorder.take());
+        if let Some(rec) = recorder.as_mut() {
+            self.stop_journal_if_preview_changed(rec);
+        }
+        let was_paused = self.comment_paused();
+        if let Some(pie) = self.pie.as_mut() {
+            pie.comment_paused = false;
+        }
+        let mut ticks_advanced = 0_u32;
+        let mut interacted = None;
+        let mut dialogue = None;
+        for step in 1..=call.ticks {
+            if self
+                .pie
+                .as_ref()
+                .is_none_or(|p| p.session.cancel_token.is_cancelled())
+            {
+                break;
+            }
+            let fire_interact = u64::from(call.interact && step == call.ticks);
+            if let Some(rec) = recorder.as_mut() {
+                let Some(outcome) = self.step_recorded_tick(rec, movement, fire_interact) else {
+                    break;
+                };
+                if outcome.interacted.is_some() {
+                    interacted = outcome.interacted;
+                }
+                if outcome.dialogue.is_some() {
+                    dialogue = outcome.dialogue;
+                }
+            } else {
+                self.step_play(0.05, movement);
+                if self.pie.is_none() {
+                    break;
+                }
+                if fire_interact > 0
+                    && let Some(target) = self.nearest_play_target()
+                {
+                    dialogue = self.interact_with_entity_in_play(target);
+                    interacted = Some(target);
+                }
+                for hit in self.take_play_hits() {
+                    let _ = self.hit_in_play(&hit);
+                }
+            }
+            ticks_advanced = ticks_advanced.saturating_add(1);
+        }
+        if let Some(pie) = self.pie.as_mut() {
+            pie.comment_paused = was_paused;
+            if !pie.session.cancel_token.is_cancelled() {
+                pie.recorder = recorder;
+            }
+        }
+        let state_digest = sample_state_digest(self)?;
+        let player_xy = sample_player_xy(self);
+        let playing = self
+            .pie
+            .as_ref()
+            .is_some_and(|p| !p.session.cancel_token.is_cancelled());
+        let tick_after = self
+            .pie
+            .as_ref()
+            .map_or(tick_before.saturating_add(u64::from(ticks_advanced)), |p| {
+                p.world_tick
+            });
+        let script_tick = self
+            .pie
+            .as_ref()
+            .map(|p| p.script_tick.saturating_sub(1).to_string());
+        let active = self.pie.as_ref().map_or(Value::Null, |p| {
+            interaction_wire(p.active_interaction.as_ref())
+        });
+        let dialogue_wire = interaction_wire(dialogue.as_ref());
+        Ok(json!({
+            "mutated": true,
+            "dry_run": false,
+            "tier": "execute",
+            "actor": call.actor,
+            "playing": playing,
+            "comment_paused": self.comment_paused(),
+            "tick_before": tick_before.to_string(),
+            "tick_after": tick_after.to_string(),
+            "script_tick": script_tick,
+            "ticks_requested": call.ticks,
+            "ticks_advanced": ticks_advanced,
+            "movement": movement_arr,
+            "interact": call.interact,
+            "interacted": interacted.map(|id| id.0.to_string()),
+            "dialogue": dialogue_wire,
+            "active_interaction": active,
+            "player_xy": player_xy,
+            "state_digest": state_digest,
+            "recording": self.play_recording_wire(),
+        }))
     }
 
     /// The world point a pin on `target` marks: an object's feet, as the game draws them.
@@ -1074,6 +1361,220 @@ mod tests {
                 format!("test undid pinned {id} at tick {tick}"),
                 format!("test redid pinned {id} at tick {tick}"),
             ]
+        );
+    }
+
+    #[test]
+    fn live_play_step_matches_diagonal_input_journals_cold_and_paused_pins_and_guards_clocks() {
+        use engine_mcp::embed::LivePlayStep;
+
+        for projection in [
+            engine_core::GridProjection::Orthogonal,
+            engine_core::GridProjection::Isometric2to1,
+        ] {
+            let dir_a = tempfile::tempdir().unwrap();
+            let dir_b = tempfile::tempdir().unwrap();
+            let mut human = StudioState::new_with_sample();
+            human
+                .bootstrap_and_open_sample_project(dir_a.path())
+                .unwrap();
+            human
+                .set_scene_property("game_projection", Some(json!(projection)))
+                .unwrap();
+            human.save_scene_to(&human.scene_path.clone()).unwrap();
+            let mut agent = StudioState::new_with_sample();
+            agent
+                .bootstrap_and_open_sample_project(dir_b.path())
+                .unwrap();
+            agent
+                .set_scene_property("game_projection", Some(json!(projection)))
+                .unwrap();
+            agent.save_scene_to(&agent.scene_path.clone()).unwrap();
+
+            let pins_a = tempfile::tempdir().unwrap();
+            let pins_b = tempfile::tempdir().unwrap();
+            human.pin_store_root = Some(pins_a.path().to_owned());
+            agent.pin_store_root = Some(pins_b.path().to_owned());
+
+            human.start_play().unwrap();
+            agent.start_play().unwrap();
+            for _ in 0..8 {
+                human.advance_play(0.05, Vec2::new(-1.0, 1.0), false);
+            }
+            let stepped = agent
+                .step_live_play(LivePlayStep {
+                    ticks: 8,
+                    movement: [-1.0, 1.0],
+                    interact: false,
+                    expected_tick: Some(0),
+                    dry_run: false,
+                    actor: "stdio:test",
+                })
+                .unwrap();
+            assert_eq!(stepped["tick_after"], "8");
+            assert_eq!(stepped["recording"]["replay"], true);
+            assert_eq!(
+                human.canonical_state().unwrap(),
+                agent.canonical_state().unwrap()
+            );
+        }
+
+        // Cold MCP Play start (zero UI frames) -> multi-tick walk + edge-triggered interact ->
+        // F9 pause -> step while paused -> live pin -> verify_studio_pin replays cleanly!
+        let proj = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio
+            .bootstrap_and_open_sample_project(proj.path())
+            .unwrap();
+        studio.pin_store_root = Some(data.path().to_owned());
+        assert_eq!(
+            studio
+                .step_live_play(LivePlayStep {
+                    ticks: 1,
+                    movement: [0.0, 0.0],
+                    interact: false,
+                    expected_tick: None,
+                    dry_run: false,
+                    actor: "stdio:test",
+                })
+                .unwrap_err()["code"],
+            "studio_not_playing"
+        );
+        studio.start_play().unwrap();
+
+        let preview = studio
+            .step_live_play(LivePlayStep {
+                ticks: 10,
+                movement: [-1.0, 0.0],
+                interact: false,
+                expected_tick: Some(0),
+                dry_run: true,
+                actor: "stdio:reader",
+            })
+            .unwrap();
+        assert_eq!(preview["mutated"], false);
+        assert_eq!(preview["tick_after"], "10");
+        assert!(studio.pie.as_ref().unwrap().recorder.is_none());
+        assert_eq!(studio.pie.as_ref().unwrap().world_tick, 0);
+
+        let walked = studio
+            .step_live_play(LivePlayStep {
+                ticks: 31,
+                movement: [-1.0, 0.0],
+                interact: false,
+                expected_tick: Some(0),
+                dry_run: false,
+                actor: "stdio:test",
+            })
+            .unwrap();
+        assert_eq!(walked["tick_after"], "31");
+
+        // Multi-tick step with `interact: true` triggers once on the final tick (greeting, not farewell).
+        let greeted = studio
+            .step_live_play(LivePlayStep {
+                ticks: 9,
+                movement: [0.0, -1.0],
+                interact: true,
+                expected_tick: Some(31),
+                dry_run: false,
+                actor: "stdio:test",
+            })
+            .unwrap();
+        assert_eq!(greeted["tick_after"], "40");
+        assert_eq!(greeted["interacted"], "2");
+        assert!(
+            greeted["dialogue"]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("Welcome to Meadowbrook")),
+            "{greeted}"
+        );
+
+        // Pause with F9 (`comment_paused: true`), step 2 more ticks while paused, and verify pin replay.
+        pause(&mut studio, true);
+        let paused_step = studio
+            .step_live_play(LivePlayStep {
+                ticks: 2,
+                movement: [0.0, 0.0],
+                interact: false,
+                expected_tick: Some(40),
+                dry_run: false,
+                actor: "stdio:test",
+            })
+            .unwrap();
+        assert_eq!(paused_step["tick_after"], "42");
+        assert_eq!(paused_step["comment_paused"], true);
+        assert!(studio.comment_paused());
+        assert_eq!(
+            studio
+                .step_live_play(LivePlayStep {
+                    ticks: 1,
+                    movement: [0.0, 0.0],
+                    interact: false,
+                    expected_tick: Some(40),
+                    dry_run: false,
+                    actor: "stdio:test",
+                })
+                .unwrap_err()["code"],
+            "play_tick_conflict"
+        );
+
+        let receipt = pin_player(&mut studio);
+        assert!(receipt.pin.has_replay());
+        let verified = crate::replay::verify_studio_pin(
+            &receipt.pin.comment_dir,
+            Some(&studio.pin_project_root()),
+            Some(&studio.scene_path),
+        )
+        .unwrap();
+        assert_eq!(verified.simulated_ticks, 42);
+
+        // Synthetic u64 overflow preflight refuses atomically before tick 1.
+        studio.pie.as_mut().unwrap().world_tick = u64::MAX - 2;
+        let overflow = studio
+            .step_live_play(LivePlayStep {
+                ticks: 5,
+                movement: [0.0, 0.0],
+                interact: false,
+                expected_tick: None,
+                dry_run: false,
+                actor: "stdio:test",
+            })
+            .unwrap_err();
+        assert_eq!(overflow["code"], "play_tick_overflow");
+        assert_eq!(overflow["mutated"], false);
+        assert_eq!(studio.pie.as_ref().unwrap().world_tick, u64::MAX - 2);
+
+        studio.pie.as_mut().unwrap().world_tick = 42;
+        studio.pie.as_mut().unwrap().next_intent_seq = u64::MAX;
+        assert_eq!(
+            studio
+                .step_live_play(LivePlayStep {
+                    ticks: 1,
+                    movement: [0.0, 0.0],
+                    interact: true,
+                    expected_tick: None,
+                    dry_run: false,
+                    actor: "stdio:test",
+                })
+                .unwrap_err()["code"],
+            "play_tick_overflow"
+        );
+
+        // Cancelled Play session refuses with `recording_ended`.
+        studio.pie.as_ref().unwrap().session.cancel_token.cancel();
+        assert_eq!(
+            studio
+                .step_live_play(LivePlayStep {
+                    ticks: 1,
+                    movement: [0.0, 0.0],
+                    interact: false,
+                    expected_tick: None,
+                    dry_run: false,
+                    actor: "stdio:test",
+                })
+                .unwrap_err()["code"],
+            "recording_ended"
         );
     }
 }

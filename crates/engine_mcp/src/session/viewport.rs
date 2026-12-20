@@ -1,9 +1,13 @@
 //! Standalone map views have no renderer, camera input or display. A hosted
 //! session cannot substitute a headless view for the one its lender displays.
 use super::{Disk, Session, ToolResult, decimal, failure};
-use crate::embed::{LentFiles, LentLayers, TabReturn, ViewEdit};
+use crate::embed::{
+    LentFiles, LentLayers, LivePlayStep, MAX_PLAY_STEP_TICKS, TabReturn, ViewEdit,
+    studio_play_step_unavailable,
+};
 use engine_scene::{
     ComponentRegistry,
+    tier::Tier,
     viewport::{
         MAX_OPS, MAX_VIEW_LAYERS, ViewError, ViewStatus, ViewportOp, layers::COLLISION_LAYER,
     },
@@ -81,6 +85,189 @@ fn direct_viewport_edit_requires_named_arguments() {
 #[serde(deny_unknown_fields)]
 struct Pick {
     pick: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlayStepArgs {
+    ticks: u32,
+    movement: [f32; 2],
+    interact: bool,
+    expected_tick: Option<u64>,
+    dry_run: bool,
+}
+
+fn play_error(
+    code: &str,
+    path: &str,
+    message: &str,
+    expected: impl Into<Value>,
+    got: impl Into<Value>,
+    hint: &str,
+) -> Value {
+    let mut err = failure(code, message, path, hint);
+    err["expected"] = expected.into();
+    err["got"] = got.into();
+    err["mutated"] = json!(false);
+    err
+}
+
+impl PlayStepArgs {
+    fn parse(args: &Value) -> Result<Self, Value> {
+        let Some(top) = args.as_object() else {
+            return Err(play_error(
+                "invalid_arguments",
+                "arguments",
+                "Expected a JSON object for viewport arguments.",
+                "{\"play\": {...}} alone",
+                "non-object arguments",
+                "Send play alone with its options without pick, ops or revision fields.",
+            ));
+        };
+        if top.len() != 1 {
+            let mut keys: Vec<_> = top.keys().cloned().collect();
+            keys.sort();
+            return Err(play_error(
+                "invalid_arguments",
+                "arguments",
+                "Send play alone without other viewport fields.",
+                "{\"play\": {...}} alone",
+                keys.join(", "),
+                "Send play alone with its options without pick, ops or revision fields.",
+            ));
+        }
+        let Some(play) = top.get("play").and_then(Value::as_object) else {
+            return Err(play_error(
+                "invalid_arguments",
+                "play",
+                "Expected play to be an object.",
+                "an object with optional ticks, movement, interact, expected_tick and dry_run",
+                top.get("play").cloned().unwrap_or(Value::Null),
+                "Read tool_search or docs_search for viewport play options.",
+            ));
+        };
+        for key in play.keys() {
+            if !matches!(
+                key.as_str(),
+                "ticks" | "movement" | "interact" | "expected_tick" | "dry_run"
+            ) {
+                return Err(play_error(
+                    "invalid_arguments",
+                    &format!("play.{key}"),
+                    "Unknown field in viewport play object.",
+                    "an object with optional ticks, movement, interact, expected_tick and dry_run",
+                    key.as_str(),
+                    "Read tool_search or docs_search for viewport play options.",
+                ));
+            }
+        }
+        let ticks = match play.get("ticks") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| (1..=MAX_PLAY_STEP_TICKS).contains(&n))
+                .ok_or_else(|| {
+                    play_error(
+                        "invalid_arguments",
+                        "play.ticks",
+                        "ticks must be an integer from 1 to 600.",
+                        format!("an integer in 1..={MAX_PLAY_STEP_TICKS}"),
+                        v.clone(),
+                        "Step 1 to 600 fixed 20 Hz ticks per call.",
+                    )
+                })?,
+        };
+        let movement = match play.get("movement") {
+            None => [0.0, 0.0],
+            Some(v) => {
+                let Some(items) = v.as_array().filter(|a| a.len() == 2) else {
+                    return Err(play_error(
+                        "invalid_arguments",
+                        "play.movement",
+                        "movement must be a two-number [x, y] array.",
+                        "an array of two finite numbers in -1.0..=1.0",
+                        v.clone(),
+                        "Send movement as [x, y] with each axis in -1.0..=1.0.",
+                    ));
+                };
+                let mut out = [0.0_f32; 2];
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(num) = item
+                        .as_f64()
+                        .filter(|n| n.is_finite() && (-1.0..=1.0).contains(n))
+                    else {
+                        return Err(play_error(
+                            "invalid_arguments",
+                            &format!("play.movement[{idx}]"),
+                            "Each movement axis must be a finite number in -1.0..=1.0.",
+                            "a finite number in -1.0..=1.0",
+                            item.clone(),
+                            "Send movement as [x, y] with each axis in -1.0..=1.0.",
+                        ));
+                    };
+                    // Bound proven: finite f64 in -1.0..=1.0 rounds to finite f32 in -1.0..=1.0.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let axis = num as f32;
+                    out[idx] = if axis == 0.0 { 0.0 } else { axis };
+                }
+                out
+            }
+        };
+        let bool_field = |name: &str| -> Result<bool, Value> {
+            match play.get(name) {
+                None => Ok(false),
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    play_error(
+                        "invalid_arguments",
+                        &format!("play.{name}"),
+                        &format!("{name} must be a boolean."),
+                        "a boolean",
+                        v.clone(),
+                        "Pass true or false, or omit the field.",
+                    )
+                }),
+            }
+        };
+        let interact = bool_field("interact")?;
+        let dry_run = bool_field("dry_run")?;
+        let expected_tick = match play.get("expected_tick") {
+            None => None,
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    play_error(
+                        "invalid_id",
+                        "play.expected_tick",
+                        "expected_tick must be a canonical unsigned decimal u64 string.",
+                        "a canonical unsigned decimal u64 string",
+                        v.clone(),
+                        "Use the decimal tick string from display.studio.play.tick or game_frame.",
+                    )
+                })?;
+                let parsed = s
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|n| n.to_string() == s)
+                    .ok_or_else(|| {
+                        play_error(
+                            "invalid_id",
+                            "play.expected_tick",
+                            "expected_tick must be a canonical unsigned decimal u64 string.",
+                            "a canonical unsigned decimal u64 string",
+                            s,
+                            "Use the decimal tick string from display.studio.play.tick or game_frame.",
+                        )
+                    })?;
+                Some(parsed)
+            }
+        };
+        Ok(Self {
+            ticks,
+            movement,
+            interact,
+            expected_tick,
+            dry_run,
+        })
+    }
 }
 
 fn pick_error(got: impl ToString) -> Value {
@@ -202,12 +389,25 @@ impl Session {
                 "Use Studio or a standalone session for projection commands.",
             )
         };
+        let play = if args.get("play").is_some() {
+            Some(PlayStepArgs::parse(&args)?)
+        } else {
+            None
+        };
         match (&self.disk, files.as_ref()) {
+            (Disk::Baseline { .. }, None) if play.is_some() => {
+                return Err(studio_play_step_unavailable("standalone"));
+            }
             (Disk::Baseline { .. }, None) => {}
             (_, Some(host)) if self.holds_display_map(*host) => {}
+            _ if play.is_some() => {
+                return Err(studio_play_step_unavailable("no shared display"));
+            }
             _ => return Err(unavailable()),
         }
-        let (parsed, pick) = if args.get("pick").is_some() {
+        let (parsed, pick) = if play.is_some() {
+            (None, None)
+        } else if args.get("pick").is_some() {
             let input: Pick = serde_json::from_value(args).map_err(pick_error)?;
             let point = Vec2::from(input.pick);
             if !point.is_finite() {
@@ -217,9 +417,66 @@ impl Session {
         } else {
             (parse(args)?, None)
         };
+        if let Some(play) = &play
+            && !play.dry_run
+        {
+            if !self.grant.write {
+                return Err(play_error(
+                    "permission_denied",
+                    "session",
+                    "Stepping live Studio Play requires write and execute permission.",
+                    "writer with execute permission",
+                    "read-only",
+                    "Preview with dry_run:true or connect with --write --execute.",
+                ));
+            }
+            if !self.executable() {
+                return Err(play_error(
+                    "permission_denied",
+                    "play",
+                    "Stepping live Studio Play requires execute permission.",
+                    "writer with execute permission",
+                    "no execute grant",
+                    "Preview with dry_run:true or connect with --write --execute.",
+                ));
+            }
+            self.check_lease(false).map_err(|mut err| {
+                err["mutated"] = json!(false);
+                err
+            })?;
+        }
         if parsed.as_ref().is_some_and(|e| !e.dry_run) {
             self.require_writer()?;
             self.check_lease(false)?;
+        }
+        if let Some(play) = &play
+            && !play.dry_run
+            && files
+                .as_ref()
+                .is_some_and(|host| host.history().has_live_gesture())
+        {
+            return Err(play_error(
+                "document_busy",
+                "play",
+                "A map gesture is active.",
+                "no live map gesture",
+                "active gesture",
+                "Finish the gesture in Studio and retry.",
+            ));
+        }
+        let mut play_receipt = None;
+        if let Some(play) = play {
+            let Some(host) = files.as_mut() else {
+                return Err(studio_play_step_unavailable("standalone"));
+            };
+            play_receipt = Some(host.step_play(LivePlayStep {
+                ticks: play.ticks,
+                movement: play.movement,
+                interact: play.interact,
+                expected_tick: play.expected_tick,
+                dry_run: play.dry_run,
+                actor: &self.actor,
+            })?);
         }
         let history = files.as_ref().map_or(&self.history, |host| host.history());
         let revision = history.revision();
@@ -381,6 +638,17 @@ impl Session {
                 action["view_revision"] = json!(view_revision);
             }
         }
+        if let Some(receipt) = &play_receipt
+            && receipt["dry_run"] == false
+        {
+            self.record_at(revision, "viewport", "Studio Play step", Tier::Execute);
+            if let Some(action) = self.audit.back_mut() {
+                action["scene"] = json!(scene);
+                action["view_revision"] = json!(view_revision);
+                action["tick_before"] = receipt["tick_before"].clone();
+                action["tick_after"] = receipt["tick_after"].clone();
+            }
+        }
         let mut result = json!({"scene":scene, "origin":origin.to_string(),
             "revision":revision.to_string(), "view_revision":view_revision,
             "game_projection":game_projection, "tile_size":tile_size,
@@ -395,6 +663,9 @@ impl Session {
             "ops_schema":ComponentRegistry::viewport_ops_schema()});
         if pick.is_some() {
             result["pick"] = hit;
+        }
+        if let Some(receipt) = play_receipt {
+            result["play"] = receipt;
         }
         if let Some(tab_return) = tab_return {
             let is_dry_run = parsed.as_ref().is_some_and(|e| e.dry_run);

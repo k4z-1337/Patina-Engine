@@ -157,6 +157,20 @@ pub fn game_frame_unavailable(got: &str) -> Value {
     })
 }
 
+/// Maximum fixed 20 Hz ticks one `viewport` `play` step call may advance (30 seconds).
+pub const MAX_PLAY_STEP_TICKS: u32 = 600;
+
+/// One bounded, deterministic fixed-tick input and step request for live Studio Play.
+#[derive(Clone, Copy, Debug)]
+pub struct LivePlayStep<'a> {
+    pub ticks: u32,
+    pub movement: [f32; 2],
+    pub interact: bool,
+    pub expected_tick: Option<u64>,
+    pub dry_run: bool,
+    pub actor: &'a str,
+}
+
 /// A Studio Play pin is refused when no shared, active Play map can take it. `got` names why:
 /// `standalone`, `no shared display`, `shared map is parked` or `host without Play pins`.
 pub fn studio_play_unavailable(got: &str) -> Value {
@@ -165,6 +179,15 @@ pub fn studio_play_unavailable(got: &str) -> Value {
         "message":"This session cannot pin Studio Play.",
         "expected":"a session attached to the map Studio is playing, in its active tab", "got":got,
         "hint":"Attach to the map Studio is playing and keep it the active tab, or use source debug_session."
+    })
+}
+
+pub fn studio_play_step_unavailable(got: &str) -> Value {
+    json!({
+        "code":"studio_play_unavailable", "path":"play", "mutated":false,
+        "message":"This session cannot step Studio Play.",
+        "expected":"a session attached to the map Studio is playing", "got":got,
+        "hint":"Attach to the map Studio is playing, or use debug_session or playtest_bot_run with --execute."
     })
 }
 
@@ -358,6 +381,12 @@ pub trait LentFiles {
     /// An agent ran and stopped Play on the hosted map (`playtest_bot_run` journey or
     /// `debug_session` stop).
     fn note_played(&mut self) {}
+
+    /// Advance live Studio Play by bounded fixed 20 Hz ticks between lends, journaling into the
+    /// running `PlayRecorder` so live debug pins still replay.
+    fn step_play(&mut self, _call: LivePlayStep<'_>) -> Result<Value, Value> {
+        Err(studio_play_step_unavailable("host without Studio Play"))
+    }
 
     /// Return the original absolute spelling of a held target, including aliases.
     fn held_map(&self, _path: &Path) -> Option<std::path::PathBuf> {
