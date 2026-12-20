@@ -11376,13 +11376,18 @@ selected `BrowserWebGpu` for WebGPU and `Gl` for forced WebGL2. Each
 SwiftShader run produced 16 First Light captures, three at 1× and
 thirteen at 4× with no fallback. All 32 images matched their respective
 `9ec6115a` references. Inspection confirmed the aperture, sprite overlay,
-grade and scale changes. The native GPU tests cover the transition itself.
+grade and scale changes. These browser captures do not exercise a native
+camera transition. That WebGPU and WebGL2 image check remains open.
+The desktop transition test covers 1× fade, wipe and flash at output
+scale. Mosaic, custom effects and scaled 4× transitions remain untested
+on the native route.
 
 With `mesh3d` off, clean builds of `sprites.wasm` at `61667f13` and
 `2ebb128d` matched in all 19 sections and all 6,407,034 bytes. Both had
 SHA-256 `fdac9a70ea2f1b04bf934b754074a0930c87b75441c4acd8ea9fdbf232457718`.
 These runs used software adapters. Physical GPU and downstream game
-checks remain open. The branch awaits independent review.
+checks remain open. Independent review cleared `6189b13b`. The resource
+lifetime changes below came later and still need review before integration.
 
 Native depth, colour and the shadow atlas are now prepared after the
 combined camera and cascade instance checks. The regression uses a real
@@ -11398,5 +11403,12 @@ sprites adds only the scene target on a miss and nothing on a hit.
 The test keeps the same bloom texture and checks the full image through
 eviction and return. Resizing with effects off drops the old input,
 level and grade bindings. Both Mesa backends passed 11 M7 tests and
-nine camera zoom controls. With the native slot selection confined to
-`mesh3d`, the feature-off Wasm build again matches every byte.
+nine camera zoom controls.
+
+**Resource checks at `8e3b0770`.** The complete 19-step local M7 run
+passed after both fixes. Chromium selected WebGPU and forced WebGL2
+on the same software adapters, with three 1× and thirteen 4× frames per
+backend. Each image matched its original `9ec6115a` reference, including
+every bar pixel through resizing. Fresh feature-off `sprites.wasm` builds
+at `61667f13` and `8e3b0770` matched in all 6,407,034 bytes and produced
+the same SHA-256 as the earlier run.
