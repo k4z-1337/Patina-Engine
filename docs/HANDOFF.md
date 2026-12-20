@@ -11428,3 +11428,9 @@ the sun sprite. All 107,401 bar pixels per frame stayed clear. Removing
 the cover restored the graded image in each case. All 16 original PNGs
 and the original receipt on each backend matched `9ec6115a` byte for byte.
 Physical adapters and the unsupported-4× path still need device checks.
+
+All 19 local M7 checks passed at `82289975`, including 416 test
+executions. A second run reproduced all 20 new PNGs byte for byte.
+An independent decode checked each cover and bar pixel against its
+expected colour. The feature-off `sprites.wasm` matched the verified
+`61667f13` reference in all 19 sections and all 6,407,034 bytes.
