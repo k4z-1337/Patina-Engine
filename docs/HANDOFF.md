@@ -11640,8 +11640,24 @@ An invalid input coordinate still reports `non_finite` at the input.
 ray origin overflows. Both strict calls return the first error in input
 order, even after a hit. `closest` keeps the entity prefix in `got`.
 
-Handling rejected boxes and boxes that contain the near-plane origin
-is the next step on this branch.
+In both strict queries a box containing the near-plane origin scores
+zero. A box enclosing only the eye can miss. The opt-in
+`PickRay3d::pick_with_report` returns the nearest surface entry and
+every rejected box in numeric entity order. A box strictly containing
+the origin wins only if there is no surface hit. Starting on a face
+or flat box counts as a surface hit at zero. Exact ties within either
+group still prefer the lower ID.
+
+The box basis divides the rotation matrix by the squared quaternion
+norm. Previously an exact quarter turn could lose an outward contact
+or put the origin just inside, letting a box two metres away win.
+Both failures reproduced on native and WASI. The fix preserves exact
+axis permutations without widening the boundary. Adjacent points
+inside and outside remain distinct.
+
+Studio and MCP still need a shared selection policy and rendered proof.
+Validate root scales separately from mirrored or flat GLB children.
+Transform valid child bounds to root space under the authored ID.
 
 Since the ray round-trip landing (21 December, from
 `codex-3d1-ray-roundtrip` at `0b184879`, reviewed in #5339, landed under

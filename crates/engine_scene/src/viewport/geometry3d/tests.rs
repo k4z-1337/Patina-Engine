@@ -520,6 +520,314 @@ fn strict_box_queries_keep_the_first_rejection_and_the_full_numeric_id() {
 }
 
 #[test]
+fn only_the_reporting_query_prefers_visible_entries_to_enclosing_boxes() {
+    let eye_only = PickBox3d {
+        position_m: DVec3::Z * 10.,
+        scale: DVec3::splat(0.25),
+        ..cube(1)
+    };
+    let room = PickBox3d {
+        scale: DVec3::splat(12.),
+        ..cube(2)
+    };
+    let near_only = PickBox3d {
+        position_m: DVec3::Z * 9.,
+        scale: DVec3::splat(0.25),
+        ..cube(3)
+    };
+    let object = PickBox3d {
+        position_m: DVec3::Z * 5.,
+        ..cube(u64::MAX)
+    };
+    for lens in [view().lens, Lens3d::Orthographic { vertical_size: 8. }] {
+        let camera = View3d { lens, ..view() };
+        let ray = camera.screen_to_ray(screen(0.5, 0.5)).unwrap().unwrap();
+        assert_eq!(ray.origin_m(), near_only.position_m);
+        assert_eq!(ray.closest(&[eye_only]).unwrap(), None);
+        let miss = ray.pick_with_report(&[eye_only]);
+        assert!(miss.hit.is_none() && miss.rejected.is_empty());
+        for order in [[room, near_only], [near_only, room]] {
+            let enclosing = Hit3d {
+                entity: room.entity,
+                distance_m: 0.,
+                point_m: ray.origin_m(),
+            };
+            assert_eq!(ray.pick_with_report(&order).hit, Some(enclosing));
+            let boxes = [order[0], object, eye_only, order[1], cube(4)];
+            assert_eq!(ray.closest(&boxes).unwrap(), Some(enclosing));
+            assert_eq!(ray.closest_detailed(&boxes).unwrap(), Some(enclosing));
+            let report = ray.pick_with_report(&boxes);
+            assert!(report.rejected.is_empty());
+            assert_eq!(
+                report.hit,
+                Some(Hit3d {
+                    entity: object.entity,
+                    distance_m: 3.,
+                    point_m: DVec3::Z * 6.,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn face_and_flat_contacts_at_the_origin_are_surface_hits() {
+    let origin = DVec3::Z * 9.;
+    let room = PickBox3d {
+        position_m: origin,
+        ..cube(1)
+    };
+    let flat = PickBox3d {
+        position_m: origin,
+        local_min: DVec3::new(-1., -1., 0.),
+        local_max: DVec3::new(1., 1., 0.),
+        ..cube(2)
+    };
+    let parallel = PickBox3d {
+        position_m: origin + DVec3::X,
+        ..cube(2)
+    };
+    for lens in [view().lens, Lens3d::Orthographic { vertical_size: 8. }] {
+        let camera = View3d { lens, ..view() };
+        let ray = camera.screen_to_ray(screen(0.5, 0.5)).unwrap().unwrap();
+        for face in [
+            flat,
+            parallel,
+            PickBox3d {
+                position_m: origin - DVec3::Z,
+                ..cube(2)
+            },
+            PickBox3d {
+                position_m: origin + DVec3::Z,
+                ..cube(2)
+            },
+        ] {
+            let tie = PickBox3d {
+                entity: SceneEntityId(3),
+                ..face
+            };
+            for boxes in [[room, face, tie], [tie, face, room]] {
+                assert_eq!(ray.closest(&boxes).unwrap().unwrap().entity, room.entity);
+                let report = ray.pick_with_report(&boxes);
+                assert!(report.rejected.is_empty());
+                assert_eq!(
+                    report.hit,
+                    Some(Hit3d {
+                        entity: face.entity,
+                        distance_m: 0.,
+                        point_m: origin,
+                    })
+                );
+            }
+        }
+        let inside = PickBox3d {
+            position_m: origin + DVec3::X * 1_f64.next_down(),
+            ..parallel
+        };
+        assert_eq!(
+            ray.pick_with_report(&[inside, cube(4)]).hit.unwrap().entity,
+            SceneEntityId(4)
+        );
+    }
+}
+
+#[test]
+fn quarter_turns_keep_outward_faces_distinct_from_adjacent_points() {
+    let a = std::f64::consts::FRAC_1_SQRT_2;
+    for component in [a, a.next_down().next_down()] {
+        let face = PickBox3d {
+            rotation_xyzw: [0., component, 0., component],
+            ..cube(1)
+        };
+        let beyond = PickBox3d {
+            position_m: DVec3::NEG_Z * 4.,
+            ..cube(2)
+        };
+        for distance in [1., 1_f64.next_down(), 1_f64.next_up()] {
+            let origin = DVec3::NEG_Z * distance;
+            let ray = PickRay3d::new(origin, DVec3::NEG_Z, 5.).unwrap();
+            let hit = Hit3d {
+                entity: face.entity,
+                distance_m: 0.,
+                point_m: origin,
+            };
+            assert_eq!(
+                ray.closest(&[face]).unwrap(),
+                (distance <= 1.).then_some(hit)
+            );
+            let expected = if distance == 1. {
+                Some(hit)
+            } else {
+                ray.closest(&[beyond]).unwrap()
+            };
+            assert_eq!(ray.pick_with_report(&[face, beyond]).hit, expected);
+        }
+    }
+}
+
+#[test]
+fn exact_axis_permutations_keep_surface_priority() {
+    // A rounded quarter turn whose normalized components shrink the box.
+    let a = 0.707_106_781_186_548_1;
+    let quarter = PickBox3d {
+        rotation_xyzw: [0., 0., a, a],
+        ..cube(1)
+    };
+    let cyclic = PickBox3d {
+        rotation_xyzw: [0.5; 4],
+        scale: DVec3::new(1., 4., 1.),
+        ..cube(1)
+    };
+    for (face, origin, direction) in [
+        (quarter, DVec3::X, DVec3::Z),
+        (cyclic, DVec3::new(0., 1., 3_f64.next_up()), DVec3::Y),
+    ] {
+        let ray = PickRay3d::new(origin, direction, 5.).unwrap();
+        let beyond = PickBox3d {
+            position_m: origin + direction * 3.,
+            ..cube(2)
+        };
+        let hit = ray.pick_with_report(&[beyond, face]).hit.unwrap();
+        assert_eq!(
+            (hit.entity, hit.distance_m, hit.point_m),
+            (face.entity, 0., origin)
+        );
+    }
+}
+
+#[test]
+fn oblique_box_axes_preserve_world_distances_for_both_quaternion_signs() {
+    // The columns of the rotation for [1, 2, 3, 4] / sqrt(30) are rational.
+    // A small accepted change in norm must leave all three axes unchanged.
+    for sign in [-1., 1.] {
+        let k = sign * 1.00004 / 30_f64.sqrt();
+        let item = PickBox3d {
+            rotation_xyzw: [k, 2. * k, 3. * k, 4. * k],
+            scale: DVec3::new(2., 1., 0.5),
+            ..cube(1)
+        };
+        for (axis, extent) in [
+            (DVec3::new(2., 14., -5.) / 15., 2.),
+            (DVec3::new(-2., 1., 2.) / 3., 1.),
+            (DVec3::new(11., 2., 10.) / 15., 0.5),
+        ] {
+            let ray = PickRay3d::new(axis * 5., -axis, 6.).unwrap();
+            let hit = ray.closest(&[item]).unwrap().unwrap();
+            near(hit.point_m, axis * extent);
+            assert!((hit.distance_m - (5. - extent)).abs() < 1e-12);
+            assert_eq!(ray.pick_with_report(&[item]).hit, Some(hit));
+        }
+    }
+}
+
+#[test]
+fn reporting_uses_scaled_local_bounds_and_full_numeric_ties() {
+    // The ray starts two metres along the box's local X axis.
+    let rotated = PickBox3d {
+        rotation_xyzw: [0.5; 4],
+        scale: DVec3::new(2.5, 0.25, 0.5),
+        ..cube(1)
+    };
+    let ray = PickRay3d::new(DVec3::Y * 2., DVec3::Z, 8.).unwrap();
+    let small = PickBox3d {
+        position_m: DVec3::new(0., 2., 4.),
+        ..cube((1_u64 << 54) - 1)
+    };
+    let tie = PickBox3d {
+        entity: SceneEntityId(1_u64 << 54),
+        ..small
+    };
+    for order in [[rotated, small, tie], [tie, small, rotated]] {
+        assert_eq!(ray.closest(&order).unwrap().unwrap().entity, rotated.entity);
+        let hit = ray.pick_with_report(&order).hit.unwrap();
+        assert_eq!((hit.entity, hit.distance_m), (small.entity, 3.));
+    }
+    let face = PickBox3d {
+        scale: DVec3::new(2., 0.25, 0.5),
+        ..rotated
+    };
+    assert_eq!(
+        ray.pick_with_report(&[small, face]).hit.unwrap().entity,
+        face.entity
+    );
+}
+
+#[test]
+fn report_retains_every_rejection_in_numeric_order_even_after_a_hit() {
+    let ray = view().screen_to_ray(screen(0.5, 0.5)).unwrap().unwrap();
+    let valid = cube(1);
+    let mirrored = PickBox3d {
+        scale: -DVec3::ONE,
+        ..cube(u64::MAX)
+    };
+    let distant = PickBox3d {
+        position_m: DVec3::X * 10_001.,
+        ..cube(10)
+    };
+    let inverted = PickBox3d {
+        local_max: DVec3::splat(-2.),
+        ..cube(2)
+    };
+    let rotated = PickBox3d {
+        rotation_xyzw: [0.; 4],
+        ..cube(10)
+    };
+    let scaled = PickBox3d {
+        scale: DVec3::ZERO,
+        ..cube(u64::MAX)
+    };
+    let mut boxes = [mirrored, distant, valid, inverted, rotated, scaled];
+    for _ in 0..2 {
+        let report = ray.pick_with_report(&boxes);
+        assert_eq!(report.hit, ray.closest(&[valid]).unwrap());
+        let errors = report
+            .rejected
+            .iter()
+            .map(|failure| (failure.entity.0, failure.error.path, failure.error.code))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            errors,
+            [
+                (2, "local_bounds", "invalid_local_bounds"),
+                (10, "position_m[0]", "out_of_range"),
+                (10, "rotation_xyzw", "quat_not_unit"),
+                (u64::MAX, "scale[0]", "out_of_range"),
+                (u64::MAX, "scale[0]", "out_of_range"),
+            ]
+        );
+        assert_eq!(report.rejected[1].error.got, "10001");
+        assert_eq!(report.rejected[3].error.got, "-1");
+        assert_eq!(report.rejected[4].error.got, "0");
+        boxes.reverse();
+    }
+    let invalid = ray.pick_with_report(&[mirrored, inverted]);
+    assert!(invalid.hit.is_none());
+    assert_eq!(invalid.rejected.len(), 2);
+    let empty = ray.pick_with_report(&[]);
+    assert!(empty.hit.is_none() && empty.rejected.is_empty());
+}
+
+#[test]
+fn an_unbounded_intermediate_slab_distance_is_not_a_box_error() {
+    // Dividing a metre by the tiny X component overflows. Both X faces
+    // are beyond the finite segment, so the Z slab decides the hit.
+    let ray = PickRay3d::new(DVec3::ZERO, DVec3::new(1e-310, 0., 1.), 4.).unwrap();
+    let front = PickBox3d {
+        position_m: DVec3::Z * 3.,
+        ..cube(2)
+    };
+    let miss = PickBox3d {
+        position_m: front.position_m + 2. * DVec3::X,
+        ..cube(1)
+    };
+    let report = ray.pick_with_report(&[front, miss]);
+    assert!(report.rejected.is_empty());
+    assert_eq!(report.hit, ray.closest(&[front, miss]).unwrap());
+    assert_eq!(report.hit.unwrap().distance_m, 2.);
+    assert_eq!(ray.pick_with_report(&[miss]).hit, None);
+}
+
+#[test]
 fn axis_and_plane_intersections_are_clipped_and_reject_nearly_parallel_rays() {
     let anchor = DVec3::new(2., 0., 0.);
     let toward = |x| PickRay3d::new(DVec3::Z * 6., DVec3::new(x, 0., -6.), 20.).unwrap();
@@ -815,6 +1123,12 @@ fn overflowing_rotations_name_the_derived_coordinates() {
     assert_eq!(failure.error.path, "local_origin_m");
     assert_eq!(failure.error.code, "geometry_overflow");
     assert_eq!(failure.error.got, local.got);
+    let report = ray.pick_with_report(&[cube(1), item]);
+    assert!(report.hit.is_none());
+    assert_eq!(report.rejected.len(), 1);
+    assert_eq!(report.rejected[0].entity, item.entity);
+    assert_eq!(report.rejected[0].error.path, "local_origin_m");
+    assert_eq!(report.rejected[0].error.got, local.got);
 }
 
 #[test]
