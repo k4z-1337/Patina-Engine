@@ -2462,6 +2462,7 @@ fn draw_inspector_panel(
                     .cloned()
                     .unwrap_or_else(|| (field.default_value)());
                 let def_val = (field.default_value)();
+                let locked = desc.creation_only(field.name, rec_snapshot.components.get(comp_id));
 
                 // Stacked label + Reset header row so sliders and inputs NEVER clip!
                 ui.horizontal(|ui| {
@@ -2480,7 +2481,9 @@ fn draw_inspector_panel(
                             field.tooltip, def_val, comp_id, field.name
                         ));
 
-                    if is_overridden {
+                    if let Some(detail) = locked {
+                        draw_creation_only_note(ui, field.label, detail, p.text_secondary);
+                    } else if is_overridden {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let rst = ui.add(
                                 egui::Button::new(
@@ -2510,11 +2513,12 @@ fn draw_inspector_panel(
                 let document_widget = ui.make_persistent_id(widget_scope);
                 if let Some((new_val, drag_grp)) = ui
                     .push_id(document_widget, |ui| {
-                        render_field_widget(
+                        render_component_field(
                             ui,
                             entity_id,
-                            comp_id,
+                            &desc,
                             field,
+                            rec_snapshot.components.get(comp_id),
                             &current_val,
                             ui_state,
                             &mut || studio.start_gesture(),
@@ -2579,6 +2583,120 @@ impl StudioUiInteraction {
             }
         }
     }
+}
+
+/// The note beside a creation-only field or component's label, in place of Reset, Unset or
+/// Remove: that it is set at creation, with what to do instead on hover.
+pub(crate) fn draw_creation_only_note(
+    ui: &mut Ui,
+    label: &str,
+    detail: engine_scene::registry::FieldDetail,
+    color: Color32,
+) {
+    let note = ui
+        .label(RichText::new("Set at creation").size(12.0).color(color))
+        .on_hover_text(detail.hint());
+    note.widget_info(|| {
+        WidgetInfo::labeled(Role::Label, true, format!("{label} is set at creation"))
+    });
+}
+
+/// Draws one field of a component whose own object on the entity or prefab is `stored`, and
+/// returns the edit made, if any. A creation-only field is shown as its value's text. While its
+/// stored value is one its check refuses, it is edited as a draft and applied once: the first
+/// valid value fixes the field, so a value passed through on the way must not be taken.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_component_field(
+    ui: &mut Ui,
+    entity_id: SceneEntityId,
+    desc: &engine_scene::ComponentDescriptor,
+    field: &FieldSpec,
+    stored: Option<&Value>,
+    current_val: &Value,
+    ui_state: &mut StudioUiInteraction,
+    alloc_group: &mut dyn FnMut() -> u64,
+) -> Option<(Value, Option<u64>)> {
+    let comp_id = desc.stable_id;
+    if desc.creation_only(field.name, stored).is_some() {
+        // As text: an editing widget rounds or clamps what it shows, and then begins a gesture.
+        let text = match current_val {
+            Value::String(text) if !text.is_empty() => text.clone(),
+            other => other.to_string(),
+        };
+        ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
+        return None;
+    }
+    if desc.creation_only(field.name, None).is_some() {
+        return draft_and_apply(ui, entity_id, comp_id, field, current_val);
+    }
+    render_field_widget(
+        ui,
+        entity_id,
+        comp_id,
+        field,
+        current_val,
+        ui_state,
+        alloc_group,
+    )
+}
+
+/// A field's value as JSON text, sent only by its Apply button and once the field accepts it.
+fn draft_and_apply(
+    ui: &mut Ui,
+    entity_id: SceneEntityId,
+    comp_id: &str,
+    field: &FieldSpec,
+    current_val: &Value,
+) -> Option<(Value, Option<u64>)> {
+    #[derive(Clone)]
+    struct Draft {
+        source: Value,
+        text: String,
+        error: Option<String>,
+    }
+    let id = ui.make_persistent_id(("structured_field", entity_id.0, comp_id, field.name));
+    let mut draft = ui
+        .ctx()
+        .data(|d| d.get_temp::<Draft>(id))
+        .filter(|d| d.source == *current_val)
+        .unwrap_or_else(|| Draft {
+            source: current_val.clone(),
+            text: serde_json::to_string_pretty(current_val).expect("JSON value"),
+            error: None,
+        });
+    let edit = ui.add(
+        egui::TextEdit::multiline(&mut draft.text)
+            .code_editor()
+            .desired_width(f32::INFINITY)
+            .desired_rows(4),
+    );
+    if edit.changed() {
+        draft.error = None;
+    }
+    if ui.button(format!("Apply {}", field.label)).clicked() {
+        match serde_json::from_str::<Value>(&draft.text)
+            .map_err(|e| e.to_string())
+            .and_then(|v| {
+                field
+                    .validate(comp_id, &v)
+                    .map(|()| v)
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(value) => {
+                ui.ctx().data_mut(|d| d.remove::<Draft>(id));
+                if value != *current_val {
+                    return Some((value, None));
+                }
+                return None;
+            }
+            Err(error) => draft.error = Some(error),
+        }
+    }
+    if let Some(error) = &draft.error {
+        ui.colored_label(ui.visuals().error_fg_color, error);
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+    None
 }
 
 pub(crate) fn render_field_widget(
@@ -2799,54 +2917,7 @@ pub(crate) fn render_field_widget(
             }
         }
         FieldKind::ValidatedJson(_) => {
-            #[derive(Clone)]
-            struct Draft {
-                source: Value,
-                text: String,
-                error: Option<String>,
-            }
-            let id = ui.make_persistent_id(("structured_field", entity_id.0, comp_id, field.name));
-            let mut draft = ui
-                .ctx()
-                .data(|d| d.get_temp::<Draft>(id))
-                .filter(|d| d.source == *current_val)
-                .unwrap_or_else(|| Draft {
-                    source: current_val.clone(),
-                    text: serde_json::to_string_pretty(current_val).expect("JSON value"),
-                    error: None,
-                });
-            let edit = ui.add(
-                egui::TextEdit::multiline(&mut draft.text)
-                    .code_editor()
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(4),
-            );
-            if edit.changed() {
-                draft.error = None;
-            }
-            if ui.button(format!("Apply {}", field.label)).clicked() {
-                match serde_json::from_str::<Value>(&draft.text)
-                    .map_err(|e| e.to_string())
-                    .and_then(|v| {
-                        field
-                            .validate(comp_id, &v)
-                            .map(|()| v)
-                            .map_err(|e| e.to_string())
-                    }) {
-                    Ok(value) => {
-                        ui.ctx().data_mut(|d| d.remove::<Draft>(id));
-                        if value != *current_val {
-                            return Some((value, None));
-                        }
-                        return None;
-                    }
-                    Err(error) => draft.error = Some(error),
-                }
-            }
-            if let Some(error) = &draft.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+            return draft_and_apply(ui, entity_id, comp_id, field, current_val);
         }
         FieldKind::Json => {
             if let Some(obj) = current_val.as_object() {
@@ -4746,7 +4817,7 @@ fn draw_reconnect_digest_game_frame_preview(
 #[cfg(test)]
 mod reflected_json_tests;
 #[cfg(test)]
-mod viewport_tests;
+pub(crate) mod viewport_tests;
 
 #[cfg(test)]
 pub(crate) mod place_browser_tests {
@@ -5266,6 +5337,14 @@ pub(crate) mod place_browser_tests {
             };
             self.frame(studio, vec![event(true)]);
             self.frame(studio, vec![event(false)]);
+        }
+
+        /// Replaces what the text box showing `text` holds with `new`, as Ctrl+A and typing do.
+        pub(crate) fn replace_text(&mut self, studio: &mut StudioState, text: &str, new: &str) {
+            self.focus_box(studio, text);
+            self.key(studio, egui::Key::A, egui::Modifiers::COMMAND);
+            self.type_text(studio, new);
+            self.wait(studio, 1);
         }
 
         fn type_text(&mut self, studio: &mut StudioState, text: &str) {

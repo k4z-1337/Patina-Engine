@@ -42,6 +42,7 @@ fn assert_refused(c: &mut Client, edits: &Value, index: u32, got: &Value) {
         assert_eq!(error["expected"]["readOnly"], true);
         assert_eq!(&error["got"], got, "{error}");
         assert_eq!(error["hint"], HINT);
+        assert_eq!(error["alternatives"], json!([]), "{error}");
         assert!(
             error["message"]
                 .as_str()

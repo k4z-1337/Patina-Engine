@@ -88,6 +88,7 @@ pub fn descriptor() -> ComponentDescriptor {
             }
             world.insert_one(e, data).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -147,5 +148,6 @@ pub fn tile_filter_descriptor() -> ComponentDescriptor {
             }
             world.insert_one(e, filter).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }

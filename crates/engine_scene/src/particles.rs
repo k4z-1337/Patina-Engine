@@ -319,6 +319,7 @@ pub fn descriptor() -> ComponentDescriptor {
             cfg.validate()?;
             world.insert_one(entity, cfg).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

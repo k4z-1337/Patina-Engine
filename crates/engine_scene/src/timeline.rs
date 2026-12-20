@@ -45,5 +45,6 @@ pub fn descriptor() -> ComponentDescriptor {
             t.validate()?;
             world.insert_one(id, t).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }

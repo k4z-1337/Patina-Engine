@@ -1306,6 +1306,7 @@ mod tests {
             default_json: || json!({"heading": [0.0, 0.0, 0.0, 1.0]}),
             serialize_entity: |_, _| None,
             apply_to_entity: |_, _, _| Ok(()),
+            ..ComponentDescriptor::BASE
         });
         let prefabs = PrefabRegistry::new();
         let mut doc = SceneDocument::new_template("Glide", 16);

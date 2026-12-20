@@ -777,3 +777,209 @@ fn only_a_ctrl_brush_release_past_the_cells_drops_its_stamp_corner() {
         );
     }
 }
+
+/// A component whose `team` is creation-only and whose `rank` is editable.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn badge() -> engine_scene::ComponentDescriptor {
+    use engine_scene::registry::{EditPolicy, FieldDetail};
+    const TEAM: FieldSpec = FieldSpec {
+        name: "team",
+        label: "Team",
+        kind: FieldKind::Int {
+            min: None,
+            max: None,
+        },
+        default_value: || json!(0),
+        edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+        ..FieldSpec::BASE
+    };
+    static FIELDS: &[FieldSpec] = &[
+        TEAM,
+        FieldSpec {
+            name: "rank",
+            label: "Rank",
+            edit: EditPolicy::Editable,
+            ..TEAM
+        },
+    ];
+    engine_scene::ComponentDescriptor {
+        stable_id: "game.badge",
+        display_name: "Badge",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"team": 0, "rank": 0}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..engine_scene::ComponentDescriptor::BASE
+    }
+}
+
+/// Drags the number showing `value` sideways.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn drag_number(window: &mut Window, studio: &mut StudioState, value: &str) {
+    let at = window
+        .rect_where(value, |_, v, _| v == Some(value))
+        .center();
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    window.frame(studio, vec![Event::PointerMoved(at), press(at, true)]);
+    let to = at + vec2(40.0, 0.0);
+    window.frame(studio, vec![Event::PointerMoved(to)]);
+    window.frame(studio, vec![press(to, false)]);
+    window.wait(studio, 1);
+}
+
+/// The Inspector shows a creation-only field as set at creation: its number does not drag and
+/// it has no Reset, while the component's other field keeps both. In Play a direct edit is
+/// refused too, and the preview keeps its value.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_inspector_keeps_a_creation_only_field_read_only() {
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Badge", 32);
+    studio.registry.register(badge());
+    let id = studio.selected_entity.unwrap();
+    studio
+        .doc
+        .entities
+        .get_mut(&id)
+        .unwrap()
+        .components
+        .insert("game.badge".into(), json!({"team": 71, "rank": 35}));
+    let mut window = Window::new(
+        |ui, _, studio, state| {
+            draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+        },
+        vec2(420., 2400.),
+    );
+    window.wait(&mut studio, 2);
+    // AccessKit gives a label's text as its value.
+    let shown = |window: &Window, text: &str| {
+        !window
+            .rects_where(|l, v, _| l == text || v == Some(text))
+            .is_empty()
+    };
+    assert!(shown(&window, "Team is set at creation"));
+    assert!(!shown(&window, "Reset Team to default"));
+    assert!(!shown(&window, "Rank is set at creation"));
+    assert!(shown(&window, "Reset Rank to default"));
+    let before = studio.doc.clone();
+    drag_number(&mut window, &mut studio, "71");
+    assert_eq!(studio.doc, before);
+    drag_number(&mut window, &mut studio, "35");
+    let badge = &studio.doc.entities[&id].components["game.badge"];
+    assert_eq!(badge["team"], 71);
+    assert_ne!(badge["rank"], 35, "the same drag edits an editable field");
+
+    studio.start_play().unwrap();
+    let refused = studio
+        .set_entity_property(id, "game.badge", "team", json!(1), None)
+        .unwrap_err();
+    assert_eq!(
+        refused.field_refusal().unwrap().detail.code(),
+        "field_creation_only"
+    );
+    assert!(studio.pie.as_ref().unwrap().temp_overrides.is_empty());
+    studio
+        .set_entity_property(id, "game.badge", "rank", json!(1), None)
+        .unwrap();
+    studio.stop_play();
+}
+
+/// A component whose creation-only `team` is 0 to 9 and creation-only `weight` 0 to 1.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn bounded_badge() -> engine_scene::ComponentDescriptor {
+    use engine_scene::registry::{EditPolicy, FieldDetail};
+    const LOCKED: FieldSpec = FieldSpec {
+        edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+        ..FieldSpec::BASE
+    };
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "team",
+            label: "Team",
+            kind: FieldKind::Int {
+                min: Some(0),
+                max: Some(9),
+            },
+            default_value: || json!(0),
+            ..LOCKED
+        },
+        FieldSpec {
+            name: "weight",
+            label: "Weight",
+            kind: FieldKind::Float {
+                min: Some(0.0),
+                max: Some(1.0),
+            },
+            default_value: || json!(0.5),
+            ..LOCKED
+        },
+    ];
+    engine_scene::ComponentDescriptor {
+        stable_id: "game.bounded",
+        display_name: "Bounded",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"team": 0, "weight": 0.5}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..engine_scene::ComponentDescriptor::BASE
+    }
+}
+
+/// Showing a creation-only field changes nothing and raises no error, though a slider clamps 99
+/// to 9 and rounds 0.1234. An invalid value is repaired as a draft, by Apply, and is then fixed.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_inspector_repairs_an_invalid_creation_only_value_only_on_apply() {
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Bounded", 32);
+    studio.registry.register(bounded_badge());
+    let id = studio.selected_entity.unwrap();
+    studio
+        .doc
+        .entities
+        .get_mut(&id)
+        .unwrap()
+        .components
+        .insert("game.bounded".into(), json!({"team": 99, "weight": 0.1234}));
+    let before = studio.doc.clone();
+    let mut window = Window::new(
+        |ui, _, studio, state| {
+            draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+        },
+        vec2(420., 2400.),
+    );
+    window.wait(&mut studio, 3);
+    assert_eq!(studio.doc, before);
+    assert!(studio.last_error_banner.is_none());
+    window.replace_text(&mut studio, "99", "12");
+    window.click(&mut studio, "Apply Team");
+    assert_eq!(studio.doc, before, "still out of range");
+    window.replace_text(&mut studio, "12", "7");
+    assert_eq!(studio.doc, before, "a draft until applied");
+    window.click(&mut studio, "Apply Team");
+    let bounded = &studio.doc.entities[&id].components["game.bounded"];
+    assert_eq!(*bounded, json!({"team": 7, "weight": 0.1234}));
+    let at = window
+        .rect_where("note", |_, v, _| v == Some("Team is set at creation"))
+        .center();
+    // A click while it is shown leaves no gesture, which would refuse the view controls.
+    let press = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    window.frame(&mut studio, vec![Event::PointerMoved(at)]);
+    window.frame(&mut studio, vec![press(true)]);
+    assert!(!studio.undo.has_live_gesture());
+    window.frame(&mut studio, vec![press(false)]);
+    // The value as stored, not as a slider would round it.
+    window.rect_where("weight", |_, v, _| v == Some("0.1234"));
+    studio.undo().unwrap();
+    assert_eq!(studio.doc, before);
+}

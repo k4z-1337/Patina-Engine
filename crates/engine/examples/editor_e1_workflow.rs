@@ -77,6 +77,7 @@ fn npc_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, NpcController { name, walk_speed });
             Ok(())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

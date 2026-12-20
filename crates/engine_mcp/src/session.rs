@@ -120,18 +120,31 @@ pub(crate) fn field_invalid(
 ) {
     error["path"] = json!(path);
     error["component"] = json!(refusal.component);
-    error["field"] = json!(refusal.field);
+    // A refusal of a whole component names no field.
+    if !refusal.field.is_empty() {
+        error["field"] = json!(refusal.field);
+    }
     if let Some(axis) = refusal.index {
         error["axis"] = json!(axis);
     }
     error["detail"] = json!(refusal.detail);
-    error["expected"] = if refusal.detail.is_creation_only() {
-        schema::creation_only(schema::field(refusal.kind))
-    } else {
-        schema::field(refusal.kind)
-    };
+    error["expected"] = refused_schema(refusal);
+    if refusal.detail.is_creation_only() {
+        // No value is accepted, so the schema's enum or bounds are not alternatives.
+        error["alternatives"] = json!([]);
+    }
     error["got"] = got;
     error["hint"] = json!(refusal.detail.hint());
+}
+
+/// The schema of the field `refusal` is about, marked when its edit policy refused the edit.
+fn refused_schema(refusal: &engine_scene::registry::FieldRefusal) -> Value {
+    let schema = schema::field(refusal.kind);
+    if refusal.detail.is_creation_only() {
+        schema::creation_only(schema)
+    } else {
+        schema
+    }
 }
 
 /// The entity's own stored field an op-level refusal is caused by (`cause` of an
@@ -139,7 +152,7 @@ pub(crate) fn field_invalid(
 /// field's schema as `expected`.
 fn stored_field(cause: &engine_scene::registry::FieldRefusal) -> Value {
     let mut stored = json!({"component": cause.component, "field": cause.field,
-        "got": cause.got, "expected": schema::field(cause.kind)});
+        "got": cause.got, "expected": refused_schema(cause)});
     if let Some(axis) = cause.index {
         stored["axis"] = json!(axis);
     }
@@ -215,7 +228,11 @@ fn group_refusal(
             Some((
                 refusal.field.clone(),
                 id_at(k),
-                "an entity whose transform stays valid once moved by delta",
+                if refusal.detail.is_creation_only() {
+                    "an entity whose position may be edited"
+                } else {
+                    "an entity whose transform stays valid once moved by delta"
+                },
             ))
         }
         SceneSdkError::ValidationFailed {
@@ -2212,8 +2229,12 @@ impl Session {
                     error["expected"] = json!(if on_layer {"the name of a visual tile layer of the map"} else {"a .png path, /-separated and relative to the scene's folder, or null to clear"});
                     error["hint"] = json!("Read the map's layers with scene_summary, then preview again.");
                 } else if let Some(refusal) = source.field_refusal() {
-                    // component.set: the legacy path, with `[k]` for an axis.
-                    let mut path = format!("edits[{index}].{}.{}", refusal.component, refusal.field);
+                    // component.set and component.remove: the legacy path, with `[k]` for an
+                    // axis, and the component alone when all of it is refused.
+                    let mut path = format!("edits[{index}].{}", refusal.component);
+                    if !refusal.field.is_empty() {
+                        path.push_str(&format!(".{}", refusal.field));
+                    }
                     if let Some(k) = refusal.index {
                         path.push_str(&format!("[{k}]"));
                     }

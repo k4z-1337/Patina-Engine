@@ -65,6 +65,7 @@ pub fn body() -> ComponentDescriptor {
             body.validate()?;
             w.insert_one(e, body).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 /// The `engine.joint_2d` hinge component.
@@ -82,6 +83,7 @@ pub fn joint() -> ComponentDescriptor {
             joint.validate()?;
             w.insert_one(e, joint).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

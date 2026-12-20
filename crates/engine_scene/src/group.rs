@@ -138,6 +138,15 @@ impl MoveEntitiesCommand {
                     cause: None,
                 })));
             }
+            // The refusal's cause shows the position the entity has, not the one computed.
+            let stored = resolved
+                .get("engine.transform")
+                .and_then(|tf| tf.get("xy"))
+                .cloned()
+                .unwrap_or_else(|| json!([x, y]));
+            transform
+                .check_set("xy", record.components.get("engine.transform"), &stored)
+                .map_err(at_entity)?;
             let mut edited = record.clone();
             let tf = edited
                 .components

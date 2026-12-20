@@ -83,10 +83,9 @@ pub fn creation_only(mut schema: Value) -> Value {
     schema
 }
 
-/// The published schema of a scene property: its kind's schema ([`field`]), marked
-/// [`creation_only`] when its edit policy is, which the shared command bus enforces on scene
-/// properties. An editable field's schema is exactly its kind's. Component fields publish
-/// [`field`] alone ([`describe`]).
+/// The published schema of a scene property or component field: its kind's schema ([`field`]), marked
+/// [`creation_only`] when its edit policy is, which the shared command bus enforces. An
+/// editable field's schema is exactly its kind's.
 #[must_use]
 pub fn spec(f: &FieldSpec) -> Value {
     match f.edit {
@@ -95,21 +94,28 @@ pub fn spec(f: &FieldSpec) -> Value {
     }
 }
 
-/// A component's published schema. A component field publishes its kind's schema alone
-/// ([`field`]), whatever its edit policy: `component.set` and the Inspector do not enforce a
-/// creation-only component field yet (C1.4b), so the schema does not claim they refuse it.
+/// A component's published schema. A creation-only field is marked as [`spec`] marks it; a
+/// creation-only component is marked itself, with all its fields.
 pub fn describe(descriptor: &ComponentDescriptor) -> Value {
     let fields: Vec<_> = descriptor
         .fields
         .iter()
         .map(|f| {
+            let schema = match descriptor.edit {
+                EditPolicy::Editable => spec(f),
+                EditPolicy::CreationOnly(_) => creation_only(field(f.kind)),
+            };
             json!({
                 "key": f.name, "label": f.label, "description": f.tooltip,
-                "category": f.category, "default": (f.default_value)(), "schema": field(f.kind),
+                "category": f.category, "default": (f.default_value)(), "schema": schema,
             })
         })
         .collect();
-    json!({"component":descriptor.stable_id,"label":descriptor.display_name,"category":descriptor.category,"fields":fields})
+    let out = json!({"component":descriptor.stable_id,"label":descriptor.display_name,"category":descriptor.category,"fields":fields});
+    match descriptor.edit {
+        EditPolicy::Editable => out,
+        EditPolicy::CreationOnly(_) => creation_only(out),
+    }
 }
 
 /// This list drives both discovery and permission checks; the request handler checks write scope
@@ -270,17 +276,17 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "docs_search",
         "edit_policy",
-        "A schema match for a built-in edit policy (creation_only): description, schema (the keywords the policy adds to a field's schema: readOnly and x-patina-creation-only) and schema_version, the vocabulary version hashed into build.",
+        "A schema match for a built-in edit policy (creation_only): description, schema (the keywords the policy adds to a field's schema, and to a creation-only component in schema_describe: readOnly and x-patina-creation-only) and schema_version, the vocabulary version hashed into build.",
     ),
     (
         "transaction_apply",
         "expected.readOnly",
-        "On invalid_edit with detail.code scene_space_immutable: the edit sets or removes the scene property space, which is chosen when the scene is created and never changed by an edit (creation-only). Every set or remove is refused, including one that changes nothing. path is edits[i].scene.properties.space, got the value sent (null for a remove), and expected the field's schema with readOnly true and x-patina-creation-only true. Nothing changed. To work in another space, create a new scene.",
+        "On invalid_edit with detail.code scene_space_immutable: the edit sets or removes the scene property space, which is chosen when the scene is created and never changed by an edit (creation-only). Every set or remove is refused, including one that changes nothing. path is edits[i].scene.properties.space, got the value sent (null for a remove), and expected the field's schema with readOnly true and x-patina-creation-only true. Nothing changed. To work in another space, create a new scene. On field_creation_only, the edit sets a component field that is chosen when the entity is created, or removes a component that stores one: path is edits[i].<component>.<field>. On component_creation_only or overlay_role_immutable, the whole component is chosen then, so component.set and component.remove are refused; for a remove path is edits[i].<component> and field is absent. Choose these values in entity.spawn's components; entity.delete is allowed. Only a stored value that is itself invalid may be repaired with component.set. alternatives is empty.",
     ),
     (
         "transaction_apply",
         "detail",
-        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized) or scene_space_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
+        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized) or scene_space_immutable, field_creation_only, component_creation_only or overlay_role_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
     ),
     (
         "scene_export",
@@ -295,7 +301,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "prefab_edit",
         "expected",
-        "On prefab_field_invalid with detail (codes as transaction_apply's detail): an object, the field's schema, with component, field, axis and path value[k] for a field edit or /components/<component>/<field>/<k> for a save; got is the JSON at path. Without detail: a string. actual stays the refused value as a string.",
+        "On prefab_field_invalid with detail (codes as transaction_apply's detail): an object, the field's schema, with component, field, axis and path value[k] for a field edit or /components/<component>/<field>/<k> for a save, unset_field or remove_component; got is the JSON at path, or null for unset_field, add_component and remove_component. For a creation-only field or component (detail.code field_creation_only, component_creation_only or overlay_role_immutable) expected has readOnly and x-patina-creation-only true; when add_component or remove_component is refused for the whole component, path is /components/<component> and field is absent. Without detail: a string. actual stays the refused value as a string.",
     ),
 ];
 
@@ -385,7 +391,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "prefab_edit",
-        "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does. Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
+        "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does. Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. A creation-only field (readOnly in schema_describe) refuses field and unset_field, and remove_component while it is stored, unless its stored value is invalid; add_component leaves it out, so it reads as its default; a creation-only component refuses add_component and remove_component too. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
     ),
     (
         "script_edit",
@@ -449,7 +455,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "transaction_apply",
-        "Preview or commit a labeled, atomic batch of Studio edits. An idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. Use review.no_new_problems to reject newly introduced warnings or errors. Supply review.routes to require successful route checks on the staged scene. asset_paths.use_slash fixes \\ in asset paths. An edit that writes a tile layer locked in the map's Studio view (tile.paint, tile.fill, layer.tileset.set, or terrain.paint on its layer or display layer) is refused layer_locked, in a preview too: path edits[i].layer, got the locked layer's name, layer_index, and via \"terrain display\" when the lock is on the display layer. Read viewport layers, then edit another layer or unlock it with viewport.studio locked_layers.",
+        "Preview or commit a labeled, atomic batch of Studio edits. An idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. Use review.no_new_problems to reject newly introduced warnings or errors. Supply review.routes to require successful route checks on the staged scene. asset_paths.use_slash fixes \\ in asset paths. component.set and component.remove refuse creation-only fields and components (readOnly in schema_describe); choose them in entity.spawn's components. An edit that writes a tile layer locked in the map's Studio view (tile.paint, tile.fill, layer.tileset.set, or terrain.paint on its layer or display layer) is refused layer_locked, in a preview too: path edits[i].layer, got the locked layer's name, layer_index, and via \"terrain display\" when the lock is on the display layer. Read viewport layers, then edit another layer or unlock it with viewport.studio locked_layers.",
     ),
     (
         "scene_export_targets",
@@ -473,7 +479,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "schema_describe",
-        "List registered components or return the authoritative Inspector field schemas of one component.",
+        "List registered components or return the authoritative Inspector field schemas of one component. readOnly and x-patina-creation-only on a field's schema, or on the component itself, mean entity.spawn chooses it and no later edit changes it.",
     ),
     (
         "docs_search",

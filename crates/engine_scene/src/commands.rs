@@ -648,7 +648,15 @@ impl EditorCommand for SetPropertyCommand {
         registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
-        // 1. Validate component, field, and value constraints FIRST (atomic no-op on error!).
+        // 1. Check the edit policy, then the component, field, and value constraints FIRST
+        // (atomic no-op on error!).
+        if let Some(desc) = registry.get(&self.component_id) {
+            let stored = doc
+                .entities
+                .get(&self.entity_id)
+                .and_then(|rec| rec.components.get(&self.component_id));
+            desc.check_set(&self.field_name, stored, &self.new_value)?;
+        }
         registry.validate_property(&self.component_id, &self.field_name, &self.new_value)?;
 
         // 2. Verify target entity exists BEFORE mutating.
@@ -827,13 +835,16 @@ impl EditorCommand for RemoveComponentCommand {
         registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
-        if registry.get(&self.component_id).is_none() {
-            return Err(SceneSdkError::UnknownComponent(self.component_id.clone()));
-        }
+        let desc = registry
+            .get(&self.component_id)
+            .ok_or_else(|| SceneSdkError::UnknownComponent(self.component_id.clone()))?;
         let rec = doc
             .entities
             .get_mut(&self.entity_id)
             .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+        if let Some(stored) = rec.components.get(&self.component_id) {
+            desc.check_remove(stored)?;
+        }
         let prev = rec.components.remove(&self.component_id).ok_or_else(|| {
             SceneSdkError::ValidationFailed {
                 component: self.component_id.clone(),

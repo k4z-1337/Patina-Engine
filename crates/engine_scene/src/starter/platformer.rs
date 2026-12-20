@@ -207,6 +207,7 @@ pub(super) fn descriptor() -> ComponentDescriptor {
                 .insert_one(entity, controller)
                 .map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

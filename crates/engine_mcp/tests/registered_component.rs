@@ -3,6 +3,7 @@ use engine_mcp::Permissions;
 use engine_scene::{
     ComponentDescriptor, ComponentRegistry, EntityRecord, FieldKind, FieldSpec, PrefabDocument,
     SceneDocument,
+    registry::{EditPolicy, FieldDetail},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -45,6 +46,7 @@ fn charges_descriptor() -> ComponentDescriptor {
                 .insert_one(entity, Charges(count))
                 .map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 #[test]
@@ -289,6 +291,7 @@ fn flight_descriptor() -> ComponentDescriptor {
         default_json: || json!({"offset":[0.0,0.0],"velocity":[0.0,0.0,0.0],"heading":[0.0,0.0,0.0,1.0],"drift":[0.0,0.0],"gust":[0.0,0.0,0.0]}),
         serialize_entity: |_, _| None,
         apply_to_entity: |_, _, _| Ok(()),
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -1065,4 +1068,253 @@ fn prefab_edit_refuses_three_d_kinds_and_its_save_keeps_the_unset_advice() {
         saved.components["fixture.flight"]["offset"],
         json!([0.0, 50.0])
     );
+}
+
+/// A game component with a creation-only field, and a creation-only marker, over MCP with no
+/// MCP code of their own: discovered as read-only, chosen by entity.spawn, refused by every
+/// later component.set and component.remove with the field, code and repair, and undoable.
+#[test]
+fn creation_only_fields_are_chosen_at_spawn_and_refused_afterwards() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scene = Path::new("scenes/map.scene.json");
+    let prefab = "prefabs/guard.prefab.json";
+    for dir in ["scenes", "prefabs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let bare = empty_map(root, scene);
+    let spawned = (bare.parse::<u64>().unwrap() + 1).to_string();
+    let guard = PrefabDocument::new("game.guard", "Guard", "Game")
+        .with_component("fixture.badge", json!({"team": 2, "rank": 1}));
+    std::fs::write(root.join(prefab), guard.to_json_pretty().unwrap()).unwrap();
+    std::fs::write(
+        root.join("patina.project.json"),
+        r#"{"default_scene":"scenes/map.scene.json","format_version":1}"#,
+    )
+    .unwrap();
+    let registry = || {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        registry.register(badge_descriptor());
+        registry.register(ComponentDescriptor {
+            stable_id: "fixture.marker",
+            fields: &[],
+            edit: EditPolicy::CreationOnly(FieldDetail::ComponentCreationOnly),
+            ..badge_descriptor()
+        });
+        registry
+    };
+    let apply = |rev: &str, dry_run: bool, edit: Value| {
+        (
+            "transaction_apply",
+            json!({"label":"Edit","expected_revision":rev,"dry_run":dry_run,"edits":[edit]}),
+        )
+    };
+    let set = |entity: &str, field: &str, value: i32| json!({"op":"component.set","entity":entity,"component":"fixture.badge","field":field,"value":value});
+    let remove =
+        |component: &str| json!({"op":"component.remove","entity":spawned,"component":component});
+    let _drafts = PREFAB_DRAFTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let draft = next_prefab_revision(root, scene, registry(), prefab);
+    let edit_prefab = |extra: Value| {
+        let mut args = json!({"path":prefab,"expected_revision":draft(1),"dry_run":false});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        ("prefab_edit", args)
+    };
+    let calls = [
+        ("schema_describe", json!({"component":"fixture.badge"})),
+        ("schema_describe", json!({"component":"fixture.marker"})),
+        ("docs_search", json!({"query":"field_creation_only"})),
+        apply(
+            "0",
+            false,
+            json!({"op":"entity.spawn","position":[0.0,0.0],"components":{
+                "fixture.badge":{"team":7,"rank":3},"fixture.marker":{}}}),
+        ),
+        ("entity_get", json!({"entity":spawned})),
+        // Refused: changed, unchanged, on an entity without the component, and by removal.
+        apply("1", true, set(&spawned, "team", 4)),
+        apply("1", false, set(&spawned, "team", 4)),
+        apply("1", false, set(&spawned, "team", 7)),
+        apply("1", false, set(&bare, "team", 4)),
+        apply("1", false, remove("fixture.badge")),
+        apply("1", false, remove("fixture.marker")),
+        // The other field stays editable; the history undoes it, then the spawn.
+        apply("1", false, set(&spawned, "rank", 5)),
+        ("undo", json!({"expected_revision":"2"})),
+        ("entity_get", json!({"entity":spawned})),
+        ("prefab_read", json!({"path":prefab})),
+        edit_prefab(json!({"op":"field","component":"fixture.badge","field":"team","value":4})),
+        edit_prefab(json!({"op":"unset_field","component":"fixture.badge","field":"team"})),
+        edit_prefab(json!({"op":"remove_component","component":"fixture.badge"})),
+        edit_prefab(json!({"op":"add_component","component":"fixture.marker"})),
+    ];
+    let replies = session(root, scene, registry(), &calls);
+    let data = |i: usize| &replies[i].1;
+    let marked = json!({"type":"integer","minimum":0,"maximum":9,"readOnly":true,"x-patina-creation-only":true});
+    assert_eq!(data(0)["fields"][0]["schema"], marked, "{}", data(0));
+    assert!(data(0)["fields"][1]["schema"].get("readOnly").is_none());
+    assert_eq!(data(1)["readOnly"], true, "{}", data(1));
+    assert!(
+        data(2)["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| { m["tool"] == "transaction_apply" && m["output"] == "expected.readOnly" }),
+        "{}",
+        data(2)
+    );
+    assert!(!replies[3].0, "{}", data(3));
+    let chosen = json!({"team":7,"rank":3});
+    assert_eq!(
+        data(4)["components"]["fixture.badge"],
+        chosen,
+        "{}",
+        data(4)
+    );
+    for (i, path, got) in [
+        (5, "edits[0].fixture.badge.team", json!(4)),
+        (6, "edits[0].fixture.badge.team", json!(4)),
+        (7, "edits[0].fixture.badge.team", json!(7)),
+        (8, "edits[0].fixture.badge.team", json!(4)),
+        (9, "edits[0].fixture.badge.team", Value::Null),
+        (15, "value", json!(4)),
+        (16, "/components/fixture.badge/team", Value::Null),
+        (17, "/components/fixture.badge/team", Value::Null),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{i}: {d}");
+        let code = if i < 15 {
+            "invalid_edit"
+        } else {
+            "prefab_field_invalid"
+        };
+        assert_eq!(d["code"], code, "{i}: {d}");
+        assert_eq!(
+            d["detail"],
+            json!({"code":"field_creation_only"}),
+            "{i}: {d}"
+        );
+        assert_eq!(d["path"], path, "{i}: {d}");
+        assert_eq!(d["component"], "fixture.badge", "{i}: {d}");
+        assert_eq!(d["field"], "team", "{i}: {d}");
+        assert_eq!(d["got"], got, "{i}: {d}");
+        assert_eq!(d["expected"], marked, "{i}: {d}");
+        assert_eq!(d["alternatives"], json!([]), "{i}: {d}");
+        assert!(
+            d["hint"].as_str().unwrap().contains("create a new"),
+            "{i}: {d}"
+        );
+        assert_eq!(d["mutated"], false, "{i}: {d}");
+    }
+    for (i, path) in [
+        (10, "edits[0].fixture.marker"),
+        (18, "/components/fixture.marker"),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{i}: {d}");
+        assert_eq!(d["detail"]["code"], "component_creation_only", "{i}: {d}");
+        assert_eq!(d["path"], path, "{i}: {d}");
+        assert!(d.get("field").is_none(), "{i}: {d}");
+    }
+    assert!(!replies[11].0, "{}", data(11));
+    assert!(!replies[12].0, "{}", data(12));
+    assert_eq!(
+        data(13)["components"]["fixture.badge"],
+        chosen,
+        "{}",
+        data(13)
+    );
+}
+
+/// entities.move of an entity whose position a game made creation-only: refused at the entity,
+/// with where it is as the cause, and nothing that suggests another delta.
+#[test]
+fn a_move_of_a_creation_only_position_is_refused_at_the_entity() {
+    let temp = tempfile::tempdir().unwrap();
+    let scene = Path::new("map.scene.json");
+    let mut doc = SceneDocument::new_template("Sky", 16);
+    let id = doc.allocate_entity_id();
+    let xy = json!([12.0, 34.0]);
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            extra: Default::default(),
+            id,
+            prefab: None,
+            components: [("engine.transform".to_owned(), json!({"xy": xy}))]
+                .into_iter()
+                .collect(),
+        },
+    );
+    doc.save_to_path(&temp.path().join(scene)).unwrap();
+    static FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "xy",
+        kind: FieldKind::Vec2,
+        default_value: || json!([0.0, 0.0]),
+        edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+        ..FieldSpec::BASE
+    }];
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(ComponentDescriptor {
+        stable_id: "engine.transform",
+        fields: FIELDS,
+        default_json: || json!({"xy": [0.0, 0.0]}),
+        ..ComponentDescriptor::BASE
+    });
+    let entity = id.0.to_string();
+    let call = (
+        "transaction_apply",
+        json!({"label":"Move","expected_revision":"0","dry_run":true,"edits":[
+            {"op":"entities.move","entities":[entity],"delta":[8.0,0.0]}]}),
+    );
+    let replies = session(temp.path(), scene, registry, &[call]);
+    let (is_error, d) = &replies[0];
+    assert!(is_error, "{d}");
+    assert_eq!(d["code"], "invalid_edit", "{d}");
+    assert_eq!(d["path"], "edits[0].entities[0]", "{d}");
+    assert_eq!(d["got"], entity.as_str(), "{d}");
+    assert_eq!(
+        d["expected"], "an entity whose position may be edited",
+        "{d}"
+    );
+    assert_eq!(d["alternatives"], json!([]), "{d}");
+    assert_eq!(d["detail"]["code"], "field_creation_only", "{d}");
+    assert_eq!(d["cause"]["component"], "engine.transform", "{d}");
+    assert_eq!(d["cause"]["field"], "xy", "{d}");
+    assert_eq!(d["cause"]["got"], xy, "{d}");
+    assert_eq!(d["cause"]["expected"]["readOnly"], true, "{d}");
+}
+
+/// A component with a creation-only `team` and an editable `rank`.
+fn badge_descriptor() -> ComponentDescriptor {
+    const TEAM: FieldSpec = FieldSpec {
+        name: "team",
+        kind: FieldKind::Int {
+            min: Some(0),
+            max: Some(9),
+        },
+        default_value: || json!(0),
+        edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+        ..FieldSpec::BASE
+    };
+    static FIELDS: &[FieldSpec] = &[
+        TEAM,
+        FieldSpec {
+            name: "rank",
+            edit: EditPolicy::Editable,
+            ..TEAM
+        },
+    ];
+    ComponentDescriptor {
+        stable_id: "fixture.badge",
+        display_name: "Badge",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"team": 0, "rank": 0}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..ComponentDescriptor::BASE
+    }
 }

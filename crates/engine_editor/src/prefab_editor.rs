@@ -248,8 +248,13 @@ pub(crate) fn draw_tab(
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.strong(desc.display_name);
-                        if ui.button("Remove").clicked() {
+                        let refused = desc.check_remove(obj).err();
+                        let remove = ui.add_enabled(refused.is_none(), egui::Button::new("Remove"));
+                        if remove.clicked() {
                             edits.push((PrefabOp::RemoveComponent(id.clone()), None));
+                        }
+                        if let Some(e) = refused {
+                            remove.on_disabled_hover_text(e.to_string());
                         }
                     });
                     let unset = |name: &str| {
@@ -275,10 +280,19 @@ pub(crate) fn draw_tab(
                         }
                     }
                     for field in desc.fields.iter().filter(|f| !f.hidden) {
+                        let locked = desc.creation_only(field.name, Some(obj));
                         ui.push_id(field.name, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(field.label);
-                                if obj.get(field.name).is_some()
+                                if let Some(detail) = locked {
+                                    let color = ui.visuals().weak_text_color();
+                                    crate::ui::draw_creation_only_note(
+                                        ui,
+                                        field.label,
+                                        detail,
+                                        color,
+                                    );
+                                } else if obj.get(field.name).is_some()
                                     && ui.small_button("Unset").clicked()
                                 {
                                     edits.push(unset(field.name));
@@ -288,16 +302,19 @@ pub(crate) fn draw_tab(
                                 .get(field.name)
                                 .cloned()
                                 .unwrap_or_else(field.default_value);
-                            if let Some((v, g)) = crate::ui::render_field_widget(
+                            let changed = crate::ui::render_component_field(
                                 ui,
                                 SceneEntityId(0),
-                                id,
+                                &desc,
                                 field,
+                                Some(obj),
                                 &current,
                                 ui_state,
                                 // A prefab gesture edits no map: it is not watched there.
                                 &mut || studio.allocate_interaction_group(),
-                            ) && field.validate(id, &v).is_ok()
+                            );
+                            if let Some((v, g)) = changed
+                                && field.validate(id, &v).is_ok()
                             {
                                 edits.push((
                                     PrefabOp::Field {
@@ -315,6 +332,7 @@ pub(crate) fn draw_tab(
             ui.menu_button("Add component", |ui| {
                 for desc in studio.registry.iter() {
                     if !value.components.contains_key(desc.stable_id)
+                        && desc.check_add().is_ok()
                         && ui.button(desc.display_name).clicked()
                     {
                         edits.push((PrefabOp::AddComponent(desc.stable_id.to_owned()), None));
@@ -366,6 +384,62 @@ mod tests {
             .files
             .register_prefab_entry(path, Some("npc.villager".into()));
         studio
+    }
+
+    /// The prefab tab shows a stored creation-only field as set at creation: its number does
+    /// not drag, and neither it nor its component can be removed. The other field can.
+    #[test]
+    fn the_prefab_tab_keeps_a_creation_only_field_read_only() {
+        use crate::ui::{
+            place_browser_tests::Window,
+            viewport_tests::{badge, drag_number},
+        };
+        const PATH: &str = "prefabs/badge.prefab.json";
+        let mut studio = StudioState::new_with_sample();
+        studio.registry.register(badge());
+        let prefab = PrefabDocument::new("game.badge", "Badge", "Game")
+            .with_component("game.badge", json!({"team": 71, "rank": 35}));
+        studio.prefab_drafts.hold(PATH, prefab.clone(), true);
+        let mut window = Window::new(
+            |ui, _, studio, state| draw_tab(ui, studio, state, PATH),
+            egui::vec2(600.0, 900.0),
+        );
+        window.wait(&mut studio, 2);
+        window.rect_where("note", |_, v, _| v == Some("Team is set at creation"));
+        let unsets = window.rects_where(|l, _, _| l == "Unset");
+        assert_eq!(unsets.len(), 1, "only Rank's");
+        drag_number(&mut window, &mut studio, "71");
+        window.click(&mut studio, "Remove");
+        assert_eq!(value(&studio, PATH), prefab);
+        drag_number(&mut window, &mut studio, "35");
+        let badge = value(&studio, PATH).components["game.badge"].clone();
+        assert_eq!(badge["team"], 71);
+        assert_ne!(badge["rank"], 35, "the same drag edits an editable field");
+    }
+
+    /// An invalid creation-only value is not changed by being shown; Apply repairs it once.
+    #[test]
+    fn the_prefab_tab_repairs_an_invalid_creation_only_value_only_on_apply() {
+        use crate::ui::{place_browser_tests::Window, viewport_tests::bounded_badge};
+        const PATH: &str = "prefabs/bounded.prefab.json";
+        let mut studio = StudioState::new_with_sample();
+        studio.registry.register(bounded_badge());
+        let prefab = PrefabDocument::new("game.bounded", "Bounded", "Game")
+            .with_component("game.bounded", json!({"team": 99, "weight": 0.1234}));
+        studio.prefab_drafts.hold(PATH, prefab.clone(), true);
+        let mut window = Window::new(
+            |ui, _, studio, state| draw_tab(ui, studio, state, PATH),
+            egui::vec2(600.0, 900.0),
+        );
+        window.wait(&mut studio, 3);
+        assert_eq!(value(&studio, PATH), prefab);
+        window.replace_text(&mut studio, "99", "7");
+        assert_eq!(value(&studio, PATH), prefab, "a draft until applied");
+        window.click(&mut studio, "Apply Team");
+        let team = value(&studio, PATH).components["game.bounded"]["team"].clone();
+        assert_eq!(team, 7);
+        window.rect_where("note", |_, v, _| v == Some("Team is set at creation"));
+        window.rect_where("weight", |_, v, _| v == Some("0.1234"));
     }
 
     #[test]

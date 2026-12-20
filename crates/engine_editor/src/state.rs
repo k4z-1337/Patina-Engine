@@ -3973,10 +3973,18 @@ impl StudioState {
         drag_group: Option<u64>,
     ) -> Result<(), SceneSdkError> {
         if self.pie.is_some() {
-            if let Err(err) = self
-                .registry
-                .validate_property(component_id, field_name, &new_value)
-            {
+            // A creation-only field is as fixed in Play as on the map.
+            let policy = self.registry.get(component_id).map_or(Ok(()), |desc| {
+                let stored = self
+                    .doc
+                    .entity(entity_id)
+                    .and_then(|rec| rec.components.get(component_id));
+                desc.check_set(field_name, stored, &new_value)
+            });
+            if let Err(err) = policy.and_then(|()| {
+                self.registry
+                    .validate_property(component_id, field_name, &new_value)
+            }) {
                 let msg = err.to_string();
                 self.last_error_banner = Some(msg.clone());
                 self.log(LogLevel::Error, format!("Rejected invalid edit: {msg}"));

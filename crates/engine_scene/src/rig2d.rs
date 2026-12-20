@@ -40,6 +40,7 @@ pub fn descriptor() -> ComponentDescriptor {
             rig.validate()?;
             w.insert_one(e, rig).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

@@ -314,6 +314,21 @@ fn known_component<'r>(
     })
 }
 
+/// The refusal of an edit of a creation-only field or component
+/// ([`crate::registry::EditPolicy`]), at the argument `at`, with the value sent, if any.
+fn creation_only(e: SceneSdkError, at: &'static str, sent: Option<&Value>) -> PrefabDraftError {
+    PrefabDraftError {
+        actual: sent.map(Value::to_string),
+        ..PrefabDraftError::new(
+            "prefab_field_invalid",
+            e.to_string(),
+            at,
+            "Nothing changed in the prefab.",
+        )
+    }
+    .with_refusal(e)
+}
+
 fn component_fields<'a>(
     doc: &'a mut PrefabDocument,
     component: &str,
@@ -367,6 +382,8 @@ fn changed(
                     "Name one of the component's fields (schema_describe lists them).",
                 )
             })?;
+            desc.check_set(&field, doc.components.get(&component), &value)
+                .map_err(|e| creation_only(e, "value", Some(&value)))?;
             spec.validate(&component, &value).map_err(|e| {
                 PrefabDraftError {
                     actual: Some(value.to_string()),
@@ -384,7 +401,9 @@ fn changed(
         PrefabOp::UnsetField { component, field } => {
             // Validate the component, not the key. An unrecognised key is
             // exactly what can prevent saving this prefab.
-            known_component(registry, doc, &component)?;
+            let desc = known_component(registry, doc, &component)?;
+            desc.check_set(&field, doc.components.get(&component), &Value::Null)
+                .map_err(|e| creation_only(e, "field", None))?;
             component_fields(&mut out, &component)?.remove(&field);
         }
         PrefabOp::AddComponent(id) => {
@@ -404,10 +423,14 @@ fn changed(
                     "Edit its fields instead.",
                 ));
             }
-            out.components.insert(id, (desc.default_json)());
+            desc.check_add()
+                .map_err(|e| creation_only(e, "component", None))?;
+            out.components.insert(id, desc.added_object());
         }
         PrefabOp::RemoveComponent(id) => {
-            known_component(registry, doc, &id)?;
+            let desc = known_component(registry, doc, &id)?;
+            desc.check_remove(&doc.components[&id])
+                .map_err(|e| creation_only(e, "component", None))?;
             out.components.remove(&id);
         }
         PrefabOp::Undo | PrefabOp::Redo => unreachable!("handled by apply"),

@@ -587,40 +587,56 @@ mod tests {
         );
     }
 
-    /// A component field's edit policy is not enforced by `component.set` or the Inspector
-    /// yet (C1.4b), so `schema_describe` publishes a component field's kind alone even when a
-    /// game registers it creation-only: the published schema never claims a refusal the shared
-    /// bus does not make.
+    /// `schema_describe` marks a creation-only component field, and a creation-only component
+    /// with all its fields, as the shared bus refuses them; an editable one keeps its kind's
+    /// schema alone. The policy governs edits, so a stored value is still judged by its kind.
     #[test]
-    fn a_component_field_publishes_no_creation_only_keywords_the_bus_does_not_enforce() {
+    fn a_creation_only_component_field_and_component_publish_their_keywords() {
         use engine_scene::{
             ComponentDescriptor, FieldSpec,
             registry::{EditPolicy, FieldDetail},
         };
-        static FIELDS: &[FieldSpec] = &[FieldSpec {
+        const HEADING: FieldSpec = FieldSpec {
             name: "heading",
             kind: FieldKind::Float {
                 min: None,
                 max: None,
             },
-            edit: EditPolicy::CreationOnly(FieldDetail::SceneSpaceImmutable),
             ..FieldSpec::BASE
-        }];
-        let descriptor = ComponentDescriptor {
-            stable_id: "game.locked",
-            display_name: "Locked",
-            category: "Game",
-            fields: FIELDS,
-            default_json: || json!({"heading": 0.0}),
-            serialize_entity: |_, _| None,
-            apply_to_entity: |_, _, _| Ok(()),
         };
-        assert_eq!(
-            schema::describe(&descriptor)["fields"][0]["schema"],
-            schema::field(FIELDS[0].kind)
-        );
+        static FIELDS: &[FieldSpec] = &[
+            FieldSpec {
+                edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+                ..HEADING
+            },
+            FieldSpec {
+                name: "speed",
+                ..HEADING
+            },
+        ];
+        let locked = ComponentDescriptor {
+            stable_id: "game.locked",
+            fields: FIELDS,
+            default_json: || json!({"heading": 0.0, "speed": 0.0}),
+            ..ComponentDescriptor::BASE
+        };
+        let marked = json!({"type":"number","readOnly":true,"x-patina-creation-only":true});
+        let published = schema::describe(&locked);
+        assert_eq!(published["fields"][0]["schema"], marked);
+        assert_eq!(published["fields"][1]["schema"], json!({"type":"number"}));
+        assert!(published.get("readOnly").is_none());
+        let marker = schema::describe(&ComponentDescriptor {
+            edit: EditPolicy::CreationOnly(FieldDetail::ComponentCreationOnly),
+            ..locked
+        });
+        assert_eq!(marker["readOnly"], true);
+        assert_eq!(marker["x-patina-creation-only"], true);
+        assert_eq!(marker["fields"][0]["schema"], marked);
+        assert_eq!(marker["fields"][1]["schema"], marked);
+        assert!(locked.check_set("heading", None, &json!(1.0)).is_err());
+        assert!(locked.check_set("speed", None, &json!(1.0)).is_ok());
         let mut registry = ComponentRegistry::new();
-        registry.register(descriptor);
+        registry.register(locked);
         assert!(
             registry
                 .validate_property("game.locked", "heading", &json!(1.0))
@@ -646,7 +662,7 @@ mod tests {
         r#"["asset","Project asset path. x-patina-asset names the asset family.",{"type":"string","x-patina-asset":"image"}],"#,
         r#"["json","Any JSON value.",{}]"#,
         r#"],["#,
-        r#"["creation_only","Chosen when the document is created and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema. Every set or remove is refused with invalid_edit and a detail code such as scene_space_immutable.",{"readOnly":true,"x-patina-creation-only":true}]"#,
+        r#"["creation_only","Chosen when the document or entity is created (entity.spawn may set it) and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema, or on the component when all of it is. Every later set or remove is refused with invalid_edit (prefab_field_invalid in prefab_edit) and a detail code such as scene_space_immutable or field_creation_only.",{"readOnly":true,"x-patina-creation-only":true}]"#,
         r#"]]"#,
     );
 }

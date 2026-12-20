@@ -106,6 +106,7 @@ pub(crate) fn render_layer_descriptor() -> ComponentDescriptor {
                 .insert_one(id, RenderLayer(layer))
                 .map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -175,6 +176,7 @@ pub(crate) fn ysort_descriptor() -> ComponentDescriptor {
             };
             world.insert_one(id, ysort).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -257,6 +259,7 @@ pub(crate) fn sorting_group_descriptor() -> ComponentDescriptor {
             };
             world.insert_one(id, group).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -340,6 +343,7 @@ pub(crate) fn sprite_mask_descriptor() -> ComponentDescriptor {
             };
             world.insert_one(id, mask).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -398,6 +402,7 @@ pub(crate) fn sprite_mask_interaction_descriptor() -> ComponentDescriptor {
             };
             world.insert_one(id, inter).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

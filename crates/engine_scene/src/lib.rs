@@ -184,6 +184,7 @@ mod tests {
                 let _ = world.insert_one(entity, npc);
                 Ok(())
             },
+            ..ComponentDescriptor::BASE
         }
     }
 

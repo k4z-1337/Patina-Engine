@@ -291,6 +291,15 @@ pub enum FieldDetail {
     /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::PREFAB_SPACE`]). Defined for the
     /// prefab format that stores a space; nothing raises it yet.
     PrefabSpaceImmutable,
+    /// A component field is chosen when its entity is created ([`EditPolicy::CreationOnly`] on
+    /// the field's spec); no edit sets, changes or removes it afterwards.
+    FieldCreationOnly,
+    /// A whole component is chosen when its entity is created ([`ComponentDescriptor::edit`]);
+    /// no edit adds, changes or removes it afterwards.
+    ComponentCreationOnly,
+    /// An entity's overlay role is chosen when the entity is created; no edit adds or removes
+    /// it. Defined for the overlay marker of 3D scenes; nothing registers it yet.
+    OverlayRoleImmutable,
 }
 
 impl FieldDetail {
@@ -304,6 +313,9 @@ impl FieldDetail {
             Self::QuatNotUnit { .. } => "quat_not_unit",
             Self::SceneSpaceImmutable => "scene_space_immutable",
             Self::PrefabSpaceImmutable => "prefab_space_immutable",
+            Self::FieldCreationOnly => "field_creation_only",
+            Self::ComponentCreationOnly => "component_creation_only",
+            Self::OverlayRoleImmutable => "overlay_role_immutable",
         }
     }
 
@@ -311,7 +323,14 @@ impl FieldDetail {
     /// whatever value was sent, rather than refusing the value itself.
     #[must_use]
     pub const fn is_creation_only(&self) -> bool {
-        matches!(self, Self::SceneSpaceImmutable | Self::PrefabSpaceImmutable)
+        matches!(
+            self,
+            Self::SceneSpaceImmutable
+                | Self::PrefabSpaceImmutable
+                | Self::FieldCreationOnly
+                | Self::ComponentCreationOnly
+                | Self::OverlayRoleImmutable
+        )
     }
 
     /// What to change to make the value accepted.
@@ -335,6 +354,15 @@ impl FieldDetail {
             }
             Self::PrefabSpaceImmutable => {
                 "Leave the prefab's space as it is: a prefab's space is chosen when the prefab is created. To use another space, create a new prefab."
+            }
+            Self::FieldCreationOnly => {
+                "Leave this field as it is: it is chosen when the entity or prefab is created. To use another value, create a new entity with it in entity.spawn's components and delete the old one; for a prefab, create a new prefab file."
+            }
+            Self::ComponentCreationOnly => {
+                "Leave this component as it is: it is chosen when the entity or prefab is created. To add, change or drop it, create a new entity with the components it needs (entity.spawn) and delete the old one; for a prefab, create a new prefab file."
+            }
+            Self::OverlayRoleImmutable => {
+                "Leave the overlay marker as it is: an entity's overlay role is chosen when the entity is created. To change it, create a new entity with or without the marker in entity.spawn's components and delete the old one."
             }
         }
     }
@@ -375,6 +403,15 @@ impl FieldDetail {
             Self::PrefabSpaceImmutable => {
                 "a prefab's space is chosen when it is created and cannot be changed".to_owned()
             }
+            Self::FieldCreationOnly => {
+                "it is chosen when the entity or prefab is created and cannot be changed".to_owned()
+            }
+            Self::ComponentCreationOnly => {
+                "it is chosen when the entity or prefab is created and cannot be added, changed or removed".to_owned()
+            }
+            Self::OverlayRoleImmutable => {
+                "an entity's overlay role is chosen when it is created and cannot be changed".to_owned()
+            }
         }
     }
 }
@@ -402,7 +439,8 @@ pub struct LdtkPropertyRefusal {
 pub struct FieldRefusal {
     /// Component stable ID, or an op tag (`entities.move`) for an op-level refusal.
     pub component: String,
-    /// Property name, or the op's argument (`entities[j]`).
+    /// Property name, or the op's argument (`entities[j]`). Empty when a whole component is
+    /// refused ([`ComponentDescriptor::edit`]).
     pub field: String,
     /// The axis (array item) refused, when the field is a vector.
     pub index: Option<u32>,
@@ -421,7 +459,12 @@ pub struct FieldRefusal {
 
 impl std::fmt::Display for FieldRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Invalid value for `{}.{}`: ", self.component, self.field)?;
+        // A refusal of a whole component names no field.
+        if self.field.is_empty() {
+            write!(f, "Invalid edit of `{}`: ", self.component)?;
+        } else {
+            write!(f, "Invalid value for `{}.{}`: ", self.component, self.field)?;
+        }
         match &self.cause {
             // The entity, then its stored field's own refusal: the words the legacy
             // `ValidationFailed` gave the same refusal.
@@ -528,19 +571,22 @@ pub enum FieldKind {
     ValidatedJson(&'static JsonField),
 }
 
-/// Whether a field's value may change once its document exists. Published in the field's
-/// schema and fingerprint; the shared command bus enforces it from the spec, never by comparing
-/// field names.
+/// Whether a field's value, or a whole component ([`ComponentDescriptor::edit`]), may change
+/// once its document or entity exists. Published in the schema and fingerprint; the shared
+/// command bus enforces it from the spec, never by comparing names.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditPolicy {
     /// Set, changed and removed by any edit that passes validation.
     Editable,
-    /// Chosen when the document is created and never changed by an edit afterwards: every set or
-    /// remove is refused as [`SceneSdkError::FieldInvalid`] with this detail, including one that
-    /// changes nothing. The shared command bus enforces it on scene properties
-    /// ([`crate::metadata::FIELDS`] and [`crate::metadata::RESERVED`]). On a component field it
-    /// is neither enforced nor published yet (C1.4b): `component.set` and the Inspector accept
-    /// the edit and `schema_describe` shows the field's kind alone.
+    /// Chosen at creation and never changed by an edit afterwards: every set or remove is
+    /// refused as [`SceneSdkError::FieldInvalid`] with this detail, including one that changes
+    /// nothing. A scene property ([`crate::metadata::FIELDS`], [`crate::metadata::RESERVED`])
+    /// is chosen when the scene is created; a component field when its entity is
+    /// (`entity.spawn`). [`ComponentDescriptor::check_set`] and
+    /// [`ComponentDescriptor::check_remove`] are the component checks; a stored value that is
+    /// itself invalid may still be repaired. This governs edits of documents, and Studio's
+    /// Inspector in Play: systems of a running game may change the live component, and opening,
+    /// reloading or recovering a file takes the file's values.
     CreationOnly(FieldDetail),
 }
 
@@ -788,9 +834,197 @@ pub struct ComponentDescriptor {
     pub serialize_entity: fn(&World, Entity) -> Option<Value>,
     /// Attaches or updates the component on `entity` in `world` from a validated JSON object.
     pub apply_to_entity: fn(&mut World, Entity, &Value) -> Result<(), String>,
+    /// Whether edits may add, change or remove the component on an entity that exists.
+    /// [`EditPolicy::CreationOnly`] covers the component and all its fields, whatever each
+    /// field's own policy.
+    pub edit: EditPolicy,
+    /// Checks rules that span several fields, on the component's complete resolved object
+    /// (its defaults under what [`crate::EntityRecord::resolve_components`] gives), each field
+    /// already valid on its own. Run with [`Self::validate_resolved_object`]. A sparse
+    /// override cannot be judged by it, so [`Self::validate_object`] and [`Self::attach`]
+    /// never call it, and no edit, Play or export runs it yet.
+    pub validate_resolved: Option<ResolvedCheck>,
+}
+
+/// A check of a component's complete object ([`ComponentDescriptor::validate_resolved`]).
+pub type ResolvedCheck = fn(&Value) -> Result<(), ResolvedRefusal>;
+
+/// Why a complete component object breaks a rule that spans several fields
+/// ([`ComponentDescriptor::validate_resolved`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedRefusal {
+    /// The field to point at: of the fields in the rule, the last the component declares.
+    pub field: &'static str,
+    /// The array item at fault, when the field is a vector.
+    pub index: Option<u32>,
+    /// Why.
+    pub detail: FieldDetail,
 }
 
 impl ComponentDescriptor {
+    /// The defaults a descriptor literal fills in with `..ComponentDescriptor::BASE`: an
+    /// editable component with no fields and no cross-field check, which never attaches. Every
+    /// literal names its own ID, fields and functions and ends with
+    /// `..ComponentDescriptor::BASE`, so adding a member to `ComponentDescriptor` never touches
+    /// it.
+    pub const BASE: ComponentDescriptor = ComponentDescriptor {
+        stable_id: "",
+        display_name: "",
+        category: "",
+        fields: &[],
+        default_json: || Value::Object(serde_json::Map::new()),
+        serialize_entity: |_, _| None,
+        apply_to_entity: |_, _, _| Err("this component has no apply_to_entity".to_owned()),
+        edit: EditPolicy::Editable,
+        validate_resolved: None,
+    };
+
+    /// Why no edit may set or remove `field` on an entity or prefab that exists, if its policy
+    /// or the whole component's says so (the component's first). `stored` is the component's
+    /// own object there, if any: a stored value the field's check refuses, as only a file
+    /// changed outside Patina can hold, is not fixed, so an edit may repair it. `None` for a
+    /// field the component does not declare.
+    #[must_use]
+    pub fn creation_only(&self, field: &str, stored: Option<&Value>) -> Option<FieldDetail> {
+        let spec = self.field(field)?;
+        let ((EditPolicy::CreationOnly(detail), _)
+        | (EditPolicy::Editable, EditPolicy::CreationOnly(detail))) = (self.edit, spec.edit)
+        else {
+            return None;
+        };
+        let broken = stored
+            .and_then(|object| object.get(field))
+            .is_some_and(|value| spec.validate(self.stable_id, value).is_err());
+        (!broken).then_some(detail)
+    }
+
+    fn creation_only_refusal(&self, field: &str, detail: FieldDetail, got: Value) -> SceneSdkError {
+        SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+            component: self.stable_id.to_owned(),
+            field: field.to_owned(),
+            index: None,
+            kind: self.field(field).map_or(FieldKind::Json, |f| f.kind),
+            detail,
+            got,
+            cause: None,
+        }))
+    }
+
+    /// Whether an edit may set `field` to `value` (`null` to remove it) on an entity or prefab
+    /// that exists and whose own object of this component is `stored`, going by the edit
+    /// policies alone ([`Self::creation_only`]).
+    ///
+    /// # Errors
+    /// [`SceneSdkError::FieldInvalid`] for a creation-only field or component.
+    pub fn check_set(
+        &self,
+        field: &str,
+        stored: Option<&Value>,
+        value: &Value,
+    ) -> Result<(), SceneSdkError> {
+        match self.creation_only(field, stored) {
+            Some(detail) => Err(self.creation_only_refusal(field, detail, value.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether an edit may add this component to an entity or prefab that exists.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::FieldInvalid`] with an empty `field` for a creation-only component.
+    pub fn check_add(&self) -> Result<(), SceneSdkError> {
+        match self.edit {
+            EditPolicy::Editable => Ok(()),
+            EditPolicy::CreationOnly(detail) => {
+                Err(self.creation_only_refusal("", detail, Value::Null))
+            }
+        }
+    }
+
+    /// Whether an edit may remove `stored`, this component's own object on an entity or prefab
+    /// that exists. Removing it would also drop the creation-only values it holds, after which
+    /// the field would read as its default or its prefab's value.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::FieldInvalid`]: with an empty `field` for a creation-only component,
+    /// else naming the first creation-only field `stored` holds.
+    pub fn check_remove(&self, stored: &Value) -> Result<(), SceneSdkError> {
+        self.check_add()?;
+        self.fields
+            .iter()
+            .filter(|spec| stored.get(spec.name).is_some())
+            .try_for_each(|spec| self.check_set(spec.name, Some(stored), &Value::Null))
+    }
+
+    /// Whether `spec`, one of this component's fields, is creation-only by its own policy or
+    /// the component's.
+    fn is_creation_only(&self, spec: &FieldSpec) -> bool {
+        self.edit != EditPolicy::Editable || spec.edit != EditPolicy::Editable
+    }
+
+    /// Adds the default of each creation-only field `object` lacks.
+    pub(crate) fn fill_creation_only(&self, object: &mut Value) {
+        let Some(object) = object.as_object_mut() else {
+            return;
+        };
+        for spec in self.fields.iter().filter(|s| self.is_creation_only(s)) {
+            if !object.contains_key(spec.name)
+                && let Some(value) = (self.default_json)().get(spec.name)
+            {
+                object.insert(spec.name.to_owned(), value.clone());
+            }
+        }
+    }
+
+    /// The object an edit stores when it adds this component: its defaults without the
+    /// creation-only fields, which read as their defaults while not stored. Storing one would
+    /// fix it, and the component could not be removed again.
+    #[cfg(feature = "project-files")]
+    pub(crate) fn added_object(&self) -> Value {
+        let mut object = (self.default_json)();
+        if let Some(object) = object.as_object_mut() {
+            for spec in self.fields.iter().filter(|s| self.is_creation_only(s)) {
+                object.remove(spec.name);
+            }
+        }
+        object
+    }
+
+    /// Validates the component's resolved object, completed with its defaults: each field
+    /// ([`Self::validate_object`]), then the rules that span fields
+    /// ([`Self::validate_resolved`]).
+    ///
+    /// # Errors
+    /// The first field refused, or [`SceneSdkError::FieldInvalid`] for a broken rule.
+    pub fn validate_resolved_object(&self, resolved: &Value) -> Result<(), SceneSdkError> {
+        self.validate_object(resolved)?;
+        let Some(check) = self.validate_resolved else {
+            return Ok(());
+        };
+        // A prefab may store only some of the fields, and its instances resolve to those.
+        let mut complete = (self.default_json)();
+        crate::document::merge_json_objects(&mut complete, resolved);
+        let Err(refused) = check(&complete) else {
+            return Ok(());
+        };
+        let value = complete.get(refused.field);
+        let got = match refused.index.and_then(|k| usize::try_from(k).ok()) {
+            Some(k) => value.and_then(|v| v.get(k)),
+            None => value,
+        };
+        Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+            component: self.stable_id.to_owned(),
+            field: refused.field.to_owned(),
+            index: refused.index,
+            kind: self
+                .field(refused.field)
+                .map_or(FieldKind::Json, |f| f.kind),
+            detail: refused.detail,
+            got: got.cloned().unwrap_or(Value::Null),
+            cause: None,
+        })))
+    }
+
     /// Looks up a `FieldSpec` by field name.
     pub fn field(&self, field_name: &str) -> Option<&FieldSpec> {
         self.fields.iter().find(|f| f.name == field_name)
@@ -1015,6 +1249,7 @@ fn builtin_name_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, Name(s));
             Ok(())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -1135,6 +1370,7 @@ fn builtin_transform_descriptor() -> ComponentDescriptor {
             let _ = world.insert(entity, (tf, GlobalTransform::from(tf)));
             Ok(())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -1168,6 +1404,7 @@ fn builtin_visibility_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, Visibility { visible: vis });
             Ok(())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 
@@ -1441,15 +1678,20 @@ mod field_kind_tests {
         assert!(SceneSdkError::UnknownEntity(1).field_location().is_none());
     }
 
-    /// A creation-only detail serializes as its bare code. No registered component field and
-    /// no published scene property is creation-only yet (component fields get the policy with
-    /// the descriptor sweep, C1.4b); the reserved `space` specs are, and `FieldSpec::BASE`
-    /// stays editable.
+    /// A creation-only detail serializes as its bare code. No built-in component, component
+    /// field or published scene property is creation-only; the reserved `space` specs are, and
+    /// both `BASE`s stay editable.
     #[test]
     fn creation_only_details_serialize_and_no_registered_field_is_creation_only() {
         for (detail, code) in [
             (FieldDetail::SceneSpaceImmutable, "scene_space_immutable"),
             (FieldDetail::PrefabSpaceImmutable, "prefab_space_immutable"),
+            (FieldDetail::FieldCreationOnly, "field_creation_only"),
+            (
+                FieldDetail::ComponentCreationOnly,
+                "component_creation_only",
+            ),
+            (FieldDetail::OverlayRoleImmutable, "overlay_role_immutable"),
         ] {
             assert_eq!(serde_json::to_value(detail).unwrap(), json!({"code": code}));
             assert_eq!(detail.code(), code);
@@ -1472,9 +1714,11 @@ mod field_kind_tests {
             assert!(!detail.is_creation_only(), "{detail:?}");
         }
         assert_eq!(FieldSpec::BASE.edit, EditPolicy::Editable);
+        assert_eq!(ComponentDescriptor::BASE.edit, EditPolicy::Editable);
         let mut registry = ComponentRegistry::with_engine_defaults();
         crate::starter::register_starter_pack(&mut registry, &mut crate::PrefabRegistry::new());
         for c in registry.iter() {
+            assert_eq!(c.edit, EditPolicy::Editable, "{}", c.stable_id);
             for field in c.fields {
                 assert_eq!(
                     field.edit,

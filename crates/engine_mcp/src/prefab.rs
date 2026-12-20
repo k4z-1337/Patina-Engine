@@ -13,7 +13,8 @@ use std::path::Path;
 
 /// A shared-store refusal as MCP's structured error. A typed field refusal adds its detail,
 /// component, field and axis, points `path` at the value (`value[k]` for an edit, the field's
-/// JSON pointer `/components/<component>/<field>/<k>` for a save), and makes `expected` the
+/// JSON pointer `/components/<component>/<field>/<k>` for a save, an unset or a component
+/// added or removed, without the field when the whole component is refused), and makes `expected` the
 /// field's schema object rather than a string; `actual` stays the legacy string. A save's
 /// `hint` is the detail's, followed by the save's own advice (Unset).
 pub(crate) fn refusal(e: PrefabDraftError) -> Value {
@@ -25,11 +26,12 @@ pub(crate) fn refusal(e: PrefabDraftError) -> Value {
         let mut path = if e.field == "value" {
             "value".to_owned()
         } else {
-            format!(
-                "/components/{}/{}",
-                pointer(&r.component),
-                pointer(&r.field)
-            )
+            let component = format!("/components/{}", pointer(&r.component));
+            if r.field.is_empty() {
+                component
+            } else {
+                format!("{component}/{}", pointer(&r.field))
+            }
         };
         if let Some(k) = r.index {
             path.push_str(&if e.field == "value" {
@@ -41,7 +43,7 @@ pub(crate) fn refusal(e: PrefabDraftError) -> Value {
         let got = r.got.clone();
         crate::session::field_invalid(&mut v, &r, path, got);
         if e.field != "value" {
-            // A save: the detail's repair, then the save's own advice, as Studio shows it.
+            // The detail's repair, then the operation's own advice, as Studio shows it.
             v["hint"] = json!(format!("{} {}", r.detail.hint(), e.hint));
         }
     }

@@ -95,13 +95,23 @@ impl EditorCommand for SetEntityBehaviorCommand {
     fn apply(
         &mut self,
         doc: &mut SceneDocument,
-        _registry: &ComponentRegistry,
+        registry: &ComponentRegistry,
         _prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
         let rec = doc
             .entities
             .get_mut(&self.entity_id)
             .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
+        // The edit policies the shared `component.remove` and `component.set` check.
+        if let Some(desc) = registry.get("patina.behavior") {
+            let stored = rec.components.get("patina.behavior");
+            if let Some(stored) = stored {
+                desc.check_remove(stored)?;
+            }
+            if let Some(asset) = self.new_behavior.as_ref().and_then(|b| b.get("asset")) {
+                desc.check_set("asset", stored, asset)?;
+            }
+        }
         if !self.has_captured_prev {
             self.prev_behavior = rec.components.get("patina.behavior").cloned();
             self.has_captured_prev = true;

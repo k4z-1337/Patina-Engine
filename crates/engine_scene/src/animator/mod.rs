@@ -40,5 +40,6 @@ pub fn descriptor() -> ComponentDescriptor {
                 .insert_one(id, Controller::new(def)?)
                 .map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }

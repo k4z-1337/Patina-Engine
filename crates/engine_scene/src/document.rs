@@ -400,7 +400,8 @@ pub struct EntityRecord {
 
 impl EntityRecord {
     /// Resolves the effective merged component map by overlaying `self.components` on top of
-    /// `prefabs.get(prefab_id)` (when `prefab` is set).
+    /// `prefabs.get(prefab_id)` (when `prefab` is set). A creation-only field neither stores
+    /// reads as its default.
     pub fn resolve_components(
         &self,
         registry: &ComponentRegistry,
@@ -425,12 +426,21 @@ impl EntityRecord {
             });
             merge_json_objects(base, override_val);
         }
+        // A prefab stores only some of its fields, and no edit can add a creation-only one
+        // later, so one that is missing reads as its default here rather than as absent.
+        if self.prefab.is_some() {
+            for (comp_id, object) in &mut resolved {
+                if let Some(desc) = registry.get(comp_id) {
+                    desc.fill_creation_only(object);
+                }
+            }
+        }
 
         Ok(resolved)
     }
 }
 
-fn merge_json_objects(target: &mut Value, patch: &Value) {
+pub(crate) fn merge_json_objects(target: &mut Value, patch: &Value) {
     if let (Some(dst), Some(src)) = (target.as_object_mut(), patch.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());

@@ -224,7 +224,7 @@ pub(super) type CanonicalPolicy = (&'static str, &'static str, EditPolicy);
 /// the form even while no published field uses it. `Editable` adds none.
 pub(super) const CANONICAL_POLICIES: &[CanonicalPolicy] = &[(
     "creation_only",
-    "Chosen when the document is created and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema. Every set or remove is refused with invalid_edit and a detail code such as scene_space_immutable.",
+    "Chosen when the document or entity is created (entity.spawn may set it) and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema, or on the component when all of it is. Every later set or remove is refused with invalid_edit (prefab_field_invalid in prefab_edit) and a detail code such as scene_space_immutable or field_creation_only.",
     EditPolicy::CreationOnly(FieldDetail::SceneSpaceImmutable),
 )];
 

@@ -156,6 +156,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
             validate_clips(&value["clips"])?;
             world.insert_one(entity, library).map_err(|e| e.to_string())
         },
+        ..ComponentDescriptor::BASE
     }
 }
 

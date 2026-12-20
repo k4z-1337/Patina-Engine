@@ -4,6 +4,31 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- A component field, or a whole component, can be creation-only: chosen when its
+  entity is created and fixed afterwards. `entity.spawn` may set it. Every later
+  `component.set`, and a `component.remove` of a component that stores such a
+  field, is refused in Studio and over MCP alike, previewed or applied, even when
+  it changes nothing. No built-in component uses this yet.
+  - Over MCP the refusal is `invalid_edit` with `detail.code`
+    `field_creation_only`, `component_creation_only` or `overlay_role_immutable`
+    (reserved for the 3D overlay marker), and an empty `alternatives`, as
+    `scene_space_immutable` now has too. When removing a creation-only component is
+    refused, `path` ends at the component and `field` is absent.
+    `schema_describe` marks the field, or the component, with `readOnly` and
+    `x-patina-creation-only`.
+  - `prefab_edit` refuses the same changes to a prefab with
+    `prefab_field_invalid`. `add_component` does not store a creation-only field,
+    and instances read its default.
+  - Studio's Inspector and prefab tab show such a field as **Set at creation**, with
+    its stored value as text that cannot be edited, in Play too.
+  - A stored value that its own check refuses, as a file changed outside Patina can
+    hold, may still be repaired. Studio then shows the field as text with an
+    **Apply** button.
+  - **Rust API compatibility.** `ComponentDescriptor` has two new members: `edit`
+    (`EditPolicy`) and `validate_resolved`, an optional check of rules that span
+    several fields, run by `ComponentDescriptor::validate_resolved_object`. No edit,
+    Play or export calls it yet. End `ComponentDescriptor` literals with
+    `..ComponentDescriptor::BASE`.
 - Studio-hosted `viewport` reads now report `display.first_steps` whenever
   Studio shares a map, including before the first frame and while the map is
   parked in a background tab (`display.studio` and `studio_controls` remain
@@ -258,7 +283,7 @@ All notable changes to the engine repository are documented in this file.
 - A scene's `space` (`2d` or `3d`) is creation-only. Every `scene.property.set` or `scene.property.remove` of `space`, including one that changes nothing, is refused by the shared command bus in Studio and over MCP alike, previewed or applied. Over MCP the refusal is `invalid_edit` with `detail.code` `scene_space_immutable`, `path` `edits[i].scene.properties.space`, `got` the value sent (`null` for a remove) and `expected` the property's schema with `readOnly` and `x-patina-creation-only`. Nothing changes and no history is recorded. The refusal comes from the property's edit policy, not its name.
   - Maps that already store a `space` property still open and validate unchanged. Earlier builds let any value be written there; it can no longer be changed or removed by an edit.
   - `metadata::SPACE` and `metadata::PREFAB_SPACE` describe the scene and prefab `space`, from `document::Space`. `SPACE` is listed in the new `metadata::RESERVED` rather than `metadata::FIELDS`, so `scene_properties`, `docs_search` and Studio's Add list do not offer it before the scene format that stores it.
-  - MCP `schema::spec` publishes `readOnly` and `x-patina-creation-only` for a creation-only scene property. The field-schema vocabulary gains the `creation_only` form, which `docs_search` finds as `edit_policy`. `schema_describe` shows a component field's kind schema alone, because component edits do not enforce a creation-only policy yet.
+  - MCP `schema::spec` publishes `readOnly` and `x-patina-creation-only` for a creation-only scene property. The field-schema vocabulary gains the `creation_only` form, which `docs_search` finds as `edit_policy`.
 - LDtk import (`file.import_ldtk` over MCP, Studio's Import LDtk, `SceneDocument::from_ldtk_json` and `all_from_ldtk_json`) refuses a level field that sets a creation-only scene property, today `space`, to a value its spec does not allow, such as `"interior"`, `null` or a number. The new `SceneSdkError::LdtkPropertyInvalid` (code `ldtk_property_invalid`) names the level, field, expected schema and value; nothing is written. `"2d"` and `"3d"` import as before. `SceneDocument::reimport_ldtk_json` keeps the space a scene already has when the source no longer names it, and refuses a source that changes or newly adds it with `scene_space_immutable`. Exhaustive matches on `SceneSdkError` need the new arm.
 - MCP replies around field refusals change:
   - `invalid_edit` for a `Float` range refusal takes its `hint` from `detail`. The message is unchanged.
