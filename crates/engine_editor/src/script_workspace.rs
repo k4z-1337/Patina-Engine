@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 #[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
 
+use engine_scene::document::Space;
 use engine_scene::{
     ComponentRegistry, EditorCommand, PrefabRegistry, SceneDocument, SceneEntityId, SceneSdkError,
 };
@@ -106,10 +107,10 @@ impl EditorCommand for SetEntityBehaviorCommand {
         if let Some(desc) = registry.get("patina.behavior") {
             let stored = rec.components.get("patina.behavior");
             if let Some(stored) = stored {
-                desc.check_remove(stored)?;
+                desc.check_remove(Space::TwoD, stored)?;
             }
             if let Some(asset) = self.new_behavior.as_ref().and_then(|b| b.get("asset")) {
-                desc.check_set("asset", stored, asset)?;
+                desc.check_set(Space::TwoD, "asset", stored, asset)?;
             }
         }
         if !self.has_captured_prev {

@@ -36,6 +36,7 @@ use egui::{
     Align, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, MenuBar, Panel, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, Ui, WidgetInfo, vec2,
 };
+use engine_scene::document::Space;
 use engine_scene::{FieldKind, FieldSpec, ProblemSeverity, SceneEntityId};
 use glam::{IVec2, Vec2};
 use serde_json::{Value, json};
@@ -2295,20 +2296,7 @@ fn draw_inspector_panel(
         use engine_scene::starter::platformer::COMPONENT;
         if rec_snapshot.components.contains_key(COMPONENT) {
             if ui.button("Remove Platformer").clicked() {
-                let edit = engine_scene::command_bus::SceneEdit::RemoveComponent {
-                    entity: entity_id,
-                    component: COMPONENT.into(),
-                };
-                studio.last_error_banner = edit
-                    .execute(
-                        &mut studio.undo,
-                        &mut studio.doc,
-                        &studio.registry,
-                        &studio.prefabs,
-                        None,
-                    )
-                    .err()
-                    .map(|error| error.to_string());
+                remove_component(studio, entity_id, COMPONENT.into());
             }
         } else if resolved.contains_key("sample.player_spawn")
             && !resolved.contains_key(COMPONENT)
@@ -2426,6 +2414,7 @@ fn draw_inspector_panel(
     }
     let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
     let mut pending_reset: Option<(String, String)> = None;
+    let mut pending_remove: Option<String> = None;
 
     for (comp_id, comp_val) in &resolved {
         if comp_id == "patina.behavior" {
@@ -2447,7 +2436,17 @@ fn draw_inspector_panel(
         .id_salt(("inspector_comp", entity_id.0, comp_id.as_str()))
         .default_open(true)
         .show(ui, |ui| {
-            for field in desc.fields {
+            let own = rec_snapshot.components.get(comp_id);
+            // The entity's own data can be removed here; a prefab's in the prefab.
+            let own_unused = own.and_then(|own| unused_in_2d(&desc, own));
+            let removable = own_unused.is_some() && studio.pie.is_none();
+            if let Some(why) = own_unused.or_else(|| unused_in_2d(&desc, comp_val)) {
+                ui.colored_label(ui.visuals().warn_fg_color, why);
+                if removable && ui.button("Remove component").clicked() {
+                    pending_remove = Some(comp_id.clone());
+                }
+            }
+            for field in desc.fields_in(Space::TwoD) {
                 if field.hidden && studio.ui_mode == UiMode::Simple {
                     continue;
                 }
@@ -2462,7 +2461,7 @@ fn draw_inspector_panel(
                     .cloned()
                     .unwrap_or_else(|| (field.default_value)());
                 let def_val = (field.default_value)();
-                let locked = desc.creation_only(field.name, rec_snapshot.components.get(comp_id));
+                let locked = desc.creation_only(Space::TwoD, field.name, own);
 
                 // Stacked label + Reset header row so sliders and inputs NEVER clip!
                 ui.horizontal(|ui| {
@@ -2517,8 +2516,8 @@ fn draw_inspector_panel(
                             ui,
                             entity_id,
                             &desc,
-                            field,
-                            rec_snapshot.components.get(comp_id),
+                            &field,
+                            own,
                             &current_val,
                             ui_state,
                             &mut || studio.start_gesture(),
@@ -2535,11 +2534,51 @@ fn draw_inspector_panel(
         ui.separator();
     }
 
-    if let Some((cid, fname)) = pending_reset {
+    if let Some(component) = pending_remove {
+        remove_component(studio, entity_id, component);
+    } else if let Some((cid, fname)) = pending_reset {
         let _ = studio.reset_property_to_default(entity_id, &cid, &fname);
     } else if let Some((cid, fname, val, grp)) = pending_edit {
         let _ = studio.set_entity_property(entity_id, &cid, &fname, val, grp);
     }
+}
+
+/// Removes the entity's own `component` through the shared, undoable `component.remove`, and
+/// checks the map again so Problems follows.
+fn remove_component(studio: &mut StudioState, entity: SceneEntityId, component: String) {
+    let edit = engine_scene::command_bus::SceneEdit::RemoveComponent { entity, component };
+    let refused = studio
+        .guard_map_edit("Remove component")
+        .and_then(|()| {
+            edit.execute(
+                &mut studio.undo,
+                &mut studio.doc,
+                &studio.registry,
+                &studio.prefabs,
+                None,
+            )
+            .map(|_| ())
+        })
+        .err();
+    if refused.is_none() {
+        studio.refresh_validation();
+    }
+    studio.last_error_banner = refused.map(|error| error.to_string());
+}
+
+/// Why a 2D map cannot use component `desc`, or a field `stored` holds, if so: the words its
+/// validation gives.
+fn unused_in_2d(desc: &engine_scene::ComponentDescriptor, stored: &Value) -> Option<String> {
+    if let Err(refused) = desc.check_space(Space::TwoD) {
+        return Some(refused.to_string());
+    }
+    desc.fields
+        .iter()
+        .filter(|f| desc.effective_field(Space::TwoD, f.name).is_none())
+        .find_map(|f| {
+            let refused = desc.validate_field_in(Space::TwoD, f.name, stored.get(f.name)?);
+            refused.err().map(|e| e.to_string())
+        })
 }
 
 /// After a frame's input: a gesture refused for reaching what another actor changed during it
@@ -2617,7 +2656,10 @@ pub(crate) fn render_component_field(
     alloc_group: &mut dyn FnMut() -> u64,
 ) -> Option<(Value, Option<u64>)> {
     let comp_id = desc.stable_id;
-    if desc.creation_only(field.name, stored).is_some() {
+    if desc
+        .creation_only(Space::TwoD, field.name, stored)
+        .is_some()
+    {
         // As text: an editing widget rounds or clamps what it shows, and then begins a gesture.
         let text = match current_val {
             Value::String(text) if !text.is_empty() => text.clone(),
@@ -2626,7 +2668,7 @@ pub(crate) fn render_component_field(
         ui.add(egui::Label::new(RichText::new(text).monospace()).wrap());
         return None;
     }
-    if desc.creation_only(field.name, None).is_some() {
+    if desc.creation_only(Space::TwoD, field.name, None).is_some() {
         return draft_and_apply(ui, entity_id, comp_id, field, current_val);
     }
     render_field_widget(

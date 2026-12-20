@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glam::IVec2;
 use serde_json::{Map, Value, json};
 
-use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId};
+use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::history_path::PathSet;
 use crate::registry::{ComponentRegistry, SceneSdkError};
 
@@ -655,7 +655,7 @@ impl EditorCommand for SetPropertyCommand {
                 .entities
                 .get(&self.entity_id)
                 .and_then(|rec| rec.components.get(&self.component_id));
-            desc.check_set(&self.field_name, stored, &self.new_value)?;
+            desc.check_set(Space::TwoD, &self.field_name, stored, &self.new_value)?;
         }
         registry.validate_property(&self.component_id, &self.field_name, &self.new_value)?;
 
@@ -843,7 +843,7 @@ impl EditorCommand for RemoveComponentCommand {
             .get_mut(&self.entity_id)
             .ok_or(SceneSdkError::UnknownEntity(self.entity_id.0))?;
         if let Some(stored) = rec.components.get(&self.component_id) {
-            desc.check_remove(stored)?;
+            desc.check_remove(Space::TwoD, stored)?;
         }
         let prev = rec.components.remove(&self.component_id).ok_or_else(|| {
             SceneSdkError::ValidationFailed {

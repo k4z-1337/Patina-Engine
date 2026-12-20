@@ -7,6 +7,8 @@ use engine_ecs::Name;
 use serde_json::{Value, json};
 use thiserror::Error;
 
+use crate::document::Space;
+
 /// Errors raised by `ComponentRegistry`, `SceneDocument`, `UndoStack`, or `PreviewSession`.
 #[derive(Debug, Error)]
 pub enum SceneSdkError {
@@ -300,6 +302,16 @@ pub enum FieldDetail {
     /// An entity's overlay role is chosen when the entity is created; no edit adds or removes
     /// it. Defined for the overlay marker of 3D scenes; nothing registers it yet.
     OverlayRoleImmutable,
+    /// The component, or the field, is not used in the document's coordinate space
+    /// ([`ComponentDescriptor::spaces`], [`ComponentDescriptor::field_spaces`]). A stored one
+    /// is kept until its component is removed, which is then always allowed
+    /// ([`ComponentDescriptor::check_remove`]).
+    SpaceUnsupported {
+        /// The document's space.
+        space: Space,
+        /// The spaces the component or field is used in.
+        supported: Spaces,
+    },
 }
 
 impl FieldDetail {
@@ -316,6 +328,7 @@ impl FieldDetail {
             Self::FieldCreationOnly => "field_creation_only",
             Self::ComponentCreationOnly => "component_creation_only",
             Self::OverlayRoleImmutable => "overlay_role_immutable",
+            Self::SpaceUnsupported { .. } => "space_unsupported",
         }
     }
 
@@ -331,6 +344,13 @@ impl FieldDetail {
                 | Self::ComponentCreationOnly
                 | Self::OverlayRoleImmutable
         )
+    }
+
+    /// Whether this refuses the edit whatever value was sent: a creation-only field
+    /// ([`Self::is_creation_only`]), or a component or field the document's space does not use.
+    #[must_use]
+    pub const fn refuses_any_value(&self) -> bool {
+        self.is_creation_only() || matches!(self, Self::SpaceUnsupported { .. })
     }
 
     /// What to change to make the value accepted.
@@ -363,6 +383,9 @@ impl FieldDetail {
             }
             Self::OverlayRoleImmutable => {
                 "Leave the overlay marker as it is: an entity's overlay role is chosen when the entity is created. To change it, create a new entity with or without the marker in entity.spawn's components and delete the old one."
+            }
+            Self::SpaceUnsupported { .. } => {
+                "Leave it out of this document, or remove it if it is stored: it is used only in the space detail.supported names, and this document's is detail.space. schema_describe marks a component or field used in one space with space."
             }
         }
     }
@@ -411,6 +434,9 @@ impl FieldDetail {
             }
             Self::OverlayRoleImmutable => {
                 "an entity's overlay role is chosen when it is created and cannot be changed".to_owned()
+            }
+            Self::SpaceUnsupported { space, supported } => {
+                format!("it is used only in {supported} documents, and this one is {space}")
             }
         }
     }
@@ -569,6 +595,44 @@ pub enum FieldKind {
     /// Structured JSON value (array or key-value object, e.g. imported custom properties or tags).
     Json,
     ValidatedJson(&'static JsonField),
+}
+
+/// The coordinate spaces ([`Space`]) a component or field is used in. Published in the schema
+/// and fingerprint when it is not [`Self::Any`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum Spaces {
+    /// Both 2D and 3D documents.
+    #[default]
+    #[serde(rename = "any")]
+    Any,
+    /// 2D documents only.
+    #[serde(rename = "2d")]
+    TwoD,
+    /// 3D documents only.
+    #[serde(rename = "3d")]
+    ThreeD,
+}
+
+impl Spaces {
+    /// Whether these include `space`.
+    #[must_use]
+    pub const fn allows(self, space: Space) -> bool {
+        matches!(
+            (self, space),
+            (Self::Any, _) | (Self::TwoD, Space::TwoD) | (Self::ThreeD, Space::ThreeD)
+        )
+    }
+}
+
+impl std::fmt::Display for Spaces {
+    /// As serialized: `any`, `2d` or `3d`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Any => "any",
+            Self::TwoD => "2d",
+            Self::ThreeD => "3d",
+        })
+    }
 }
 
 /// Whether a field's value, or a whole component ([`ComponentDescriptor::edit`]), may change
@@ -828,9 +892,11 @@ pub struct ComponentDescriptor {
     pub category: &'static str,
     /// Ordered Inspector property specifications.
     pub fields: &'static [FieldSpec],
-    /// Produces a complete default JSON object for this component.
+    /// Produces a complete default JSON object for this component. [`Self::default_for`] fits
+    /// it to a document's space.
     pub default_json: fn() -> Value,
-    /// Reads the live component on `entity` in `world` into JSON, if attached.
+    /// Reads the live component on `entity` in `world` into JSON, if attached, leaving out the
+    /// fields its document's space does not use.
     pub serialize_entity: fn(&World, Entity) -> Option<Value>,
     /// Attaches or updates the component on `entity` in `world` from a validated JSON object.
     pub apply_to_entity: fn(&mut World, Entity, &Value) -> Result<(), String>,
@@ -844,6 +910,16 @@ pub struct ComponentDescriptor {
     /// override cannot be judged by it, so [`Self::validate_object`] and [`Self::attach`]
     /// never call it, and no edit, Play or export runs it yet.
     pub validate_resolved: Option<ResolvedCheck>,
+    /// The documents the component is used in. In any other it is refused with
+    /// [`FieldDetail::SpaceUnsupported`].
+    pub spaces: Spaces,
+    /// The fields used in fewer documents than the component, by name. A field not listed is
+    /// used wherever the component is. [`ComponentRegistry::register`] checks the names.
+    pub field_spaces: &'static [(&'static str, Spaces)],
+    /// The kind a field used in both spaces has in a 3D document, where it differs from its
+    /// [`FieldSpec::kind`], by name. The field's default must be valid as both.
+    /// [`ComponentRegistry::register`] checks the names.
+    pub kinds_3d: &'static [(&'static str, FieldKind)],
 }
 
 /// A check of a component's complete object ([`ComponentDescriptor::validate_resolved`]).
@@ -877,16 +953,168 @@ impl ComponentDescriptor {
         apply_to_entity: |_, _, _| Err("this component has no apply_to_entity".to_owned()),
         edit: EditPolicy::Editable,
         validate_resolved: None,
+        spaces: Spaces::Any,
+        field_spaces: &[],
+        kinds_3d: &[],
     };
 
-    /// Why no edit may set or remove `field` on an entity or prefab that exists, if its policy
-    /// or the whole component's says so (the component's first). `stored` is the component's
-    /// own object there, if any: a stored value the field's check refuses, as only a file
-    /// changed outside Patina can hold, is not fixed, so an edit may repair it. `None` for a
-    /// field the component does not declare.
+    /// The spaces `field` is used in: its entry in [`Self::field_spaces`], else the component's.
     #[must_use]
-    pub fn creation_only(&self, field: &str, stored: Option<&Value>) -> Option<FieldDetail> {
-        let spec = self.field(field)?;
+    pub fn spaces_of(&self, field: &str) -> Spaces {
+        listed(self.field_spaces, field).unwrap_or(self.spaces)
+    }
+
+    /// The field `name` as a document in `space` uses it, with its kind there. `None` when the
+    /// component does not declare it or that space does not use it.
+    #[must_use]
+    pub fn effective_field(&self, space: Space, name: &str) -> Option<(&FieldSpec, FieldKind)> {
+        let spec = self.field(name)?;
+        if !self.spaces.allows(space) || !self.spaces_of(name).allows(space) {
+            return None;
+        }
+        let kind = match space {
+            Space::TwoD => None,
+            Space::ThreeD => listed(self.kinds_3d, name),
+        };
+        Some((spec, kind.unwrap_or(spec.kind)))
+    }
+
+    /// The fields a document in `space` uses, in Inspector order, each with its kind there.
+    pub fn fields_in(&self, space: Space) -> impl Iterator<Item = FieldSpec> + '_ {
+        self.fields.iter().filter_map(move |spec| {
+            self.effective_field(space, spec.name)
+                .map(|(spec, kind)| FieldSpec { kind, ..*spec })
+        })
+    }
+
+    /// The component's default object in a document in `space`: [`Self::default_json`] without
+    /// the fields that space does not use, and with the default of each field only a 3D
+    /// document uses.
+    #[must_use]
+    pub fn default_for(&self, space: Space) -> Value {
+        let mut object = (self.default_json)();
+        if let Some(map) = object.as_object_mut() {
+            for spec in self.fields {
+                if self.effective_field(space, spec.name).is_none() {
+                    map.remove(spec.name);
+                } else if listed(self.field_spaces, spec.name) == Some(Spaces::ThreeD)
+                    && !map.contains_key(spec.name)
+                {
+                    map.insert(spec.name.to_owned(), (spec.default_value)());
+                }
+            }
+        }
+        object
+    }
+
+    /// What is wrong with [`Self::field_spaces`] or [`Self::kinds_3d`], if anything: a name the
+    /// component does not declare exactly once or that is listed twice, a field used where its
+    /// component is not, or a 3D kind for a field that is not used in both spaces.
+    fn spaces_problem(&self) -> Option<String> {
+        let id = self.stable_id;
+        let names = |list: &str, names: Vec<&str>| {
+            names.iter().enumerate().find_map(|(i, name)| {
+                let declared = self.fields.iter().filter(|f| f.name == *name).count();
+                if declared != 1 {
+                    Some(format!(
+                        "`{id}` lists `{name}` in {list} but declares it {declared} times"
+                    ))
+                } else if names[..i].contains(name) {
+                    Some(format!("`{id}` lists `{name}` twice in {list}"))
+                } else {
+                    None
+                }
+            })
+        };
+        names(
+            "field_spaces",
+            self.field_spaces.iter().map(|e| e.0).collect(),
+        )
+        .or_else(|| names("kinds_3d", self.kinds_3d.iter().map(|e| e.0).collect()))
+        .or_else(|| {
+            let &(name, spaces) = self
+                .field_spaces
+                .iter()
+                .find(|(_, spaces)| self.spaces != Spaces::Any && *spaces != self.spaces)?;
+            Some(format!(
+                "`{id}` is used in {} documents but lists `{name}` as {spaces} in field_spaces",
+                self.spaces
+            ))
+        })
+        .or_else(|| {
+            let &(name, _) = self
+                .kinds_3d
+                .iter()
+                .find(|(name, _)| self.spaces_of(name) != Spaces::Any)?;
+            Some(format!(
+                "`{id}` lists `{name}` in kinds_3d, but only a field used in both spaces has a \
+                 separate 3D kind"
+            ))
+        })
+    }
+
+    /// Whether a document in `space` uses this component.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::FieldInvalid`] with an empty `field` and
+    /// [`FieldDetail::SpaceUnsupported`].
+    pub fn check_space(&self, space: Space) -> Result<(), SceneSdkError> {
+        self.check_space_of(space, &Value::Null)
+    }
+
+    /// [`Self::check_space`] for `sent`, the JSON its refusal carries.
+    fn check_space_of(&self, space: Space, sent: &Value) -> Result<(), SceneSdkError> {
+        if self.spaces.allows(space) {
+            return Ok(());
+        }
+        let detail = FieldDetail::SpaceUnsupported {
+            space,
+            supported: self.spaces,
+        };
+        Err(self.refusal(space, "", detail, sent.clone()))
+    }
+
+    /// Validates `value` for the field `name` of a document in `space`.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::UnknownField`], [`FieldDetail::SpaceUnsupported`] for the component or
+    /// the field, or the field's own refusal of the value.
+    pub fn validate_field_in(
+        &self,
+        space: Space,
+        name: &str,
+        value: &Value,
+    ) -> Result<(), SceneSdkError> {
+        self.check_space_of(space, value)?;
+        if self.field(name).is_none() {
+            return Err(SceneSdkError::UnknownField {
+                component: self.stable_id.to_owned(),
+                field: name.to_owned(),
+            });
+        }
+        let Some((spec, kind)) = self.effective_field(space, name) else {
+            let detail = FieldDetail::SpaceUnsupported {
+                space,
+                supported: self.spaces_of(name),
+            };
+            return Err(self.refusal(space, name, detail, value.clone()));
+        };
+        FieldSpec { kind, ..*spec }.validate(self.stable_id, value)
+    }
+
+    /// Why no edit may set or remove `field` on an entity or prefab that exists in a document
+    /// in `space`, if its policy or the whole component's says so (the component's first).
+    /// `stored` is the component's own object there, if any: a stored value the field's check
+    /// refuses, as only a file changed outside Patina can hold, is not fixed, so an edit may
+    /// repair it. `None` for a field the component does not declare or `space` does not use.
+    #[must_use]
+    pub fn creation_only(
+        &self,
+        space: Space,
+        field: &str,
+        stored: Option<&Value>,
+    ) -> Option<FieldDetail> {
+        let (spec, _) = self.effective_field(space, field)?;
         let ((EditPolicy::CreationOnly(detail), _)
         | (EditPolicy::Editable, EditPolicy::CreationOnly(detail))) = (self.edit, spec.edit)
         else {
@@ -894,16 +1122,21 @@ impl ComponentDescriptor {
         };
         let broken = stored
             .and_then(|object| object.get(field))
-            .is_some_and(|value| spec.validate(self.stable_id, value).is_err());
+            .is_some_and(|value| self.validate_field_in(space, field, value).is_err());
         (!broken).then_some(detail)
     }
 
-    fn creation_only_refusal(&self, field: &str, detail: FieldDetail, got: Value) -> SceneSdkError {
+    fn refusal(&self, space: Space, field: &str, detail: FieldDetail, got: Value) -> SceneSdkError {
+        // A field `space` does not use has no kind there: its declared one stands in.
+        let kind = self
+            .effective_field(space, field)
+            .map(|(_, kind)| kind)
+            .or_else(|| self.field(field).map(|f| f.kind));
         SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
             component: self.stable_id.to_owned(),
             field: field.to_owned(),
             index: None,
-            kind: self.field(field).map_or(FieldKind::Json, |f| f.kind),
+            kind: kind.unwrap_or(FieldKind::Json),
             detail,
             got,
             cause: None,
@@ -911,49 +1144,59 @@ impl ComponentDescriptor {
     }
 
     /// Whether an edit may set `field` to `value` (`null` to remove it) on an entity or prefab
-    /// that exists and whose own object of this component is `stored`, going by the edit
-    /// policies alone ([`Self::creation_only`]).
+    /// that exists in a document in `space` and whose own object of this component is `stored`,
+    /// going by the edit policies alone ([`Self::creation_only`]).
     ///
     /// # Errors
     /// [`SceneSdkError::FieldInvalid`] for a creation-only field or component.
     pub fn check_set(
         &self,
+        space: Space,
         field: &str,
         stored: Option<&Value>,
         value: &Value,
     ) -> Result<(), SceneSdkError> {
-        match self.creation_only(field, stored) {
-            Some(detail) => Err(self.creation_only_refusal(field, detail, value.clone())),
+        match self.creation_only(space, field, stored) {
+            Some(detail) => Err(self.refusal(space, field, detail, value.clone())),
             None => Ok(()),
         }
     }
 
-    /// Whether an edit may add this component to an entity or prefab that exists.
+    /// Whether an edit may add this component to an entity or prefab that exists in a document
+    /// in `space`.
     ///
     /// # Errors
-    /// [`SceneSdkError::FieldInvalid`] with an empty `field` for a creation-only component.
-    pub fn check_add(&self) -> Result<(), SceneSdkError> {
+    /// [`SceneSdkError::FieldInvalid`] with an empty `field` for a component that space does
+    /// not use or that is creation-only.
+    pub fn check_add(&self, space: Space) -> Result<(), SceneSdkError> {
+        self.check_space(space)?;
         match self.edit {
             EditPolicy::Editable => Ok(()),
-            EditPolicy::CreationOnly(detail) => {
-                Err(self.creation_only_refusal("", detail, Value::Null))
-            }
+            EditPolicy::CreationOnly(detail) => Err(self.refusal(space, "", detail, Value::Null)),
         }
     }
 
     /// Whether an edit may remove `stored`, this component's own object on an entity or prefab
-    /// that exists. Removing it would also drop the creation-only values it holds, after which
-    /// the field would read as its default or its prefab's value.
+    /// that exists in a document in `space`. Removing it would also drop the creation-only
+    /// values it holds, after which the field would read as its default or its prefab's value.
+    /// A component that `space` does not use, or that stores a field `space` does not use, may
+    /// always be removed: that is its repair.
     ///
     /// # Errors
     /// [`SceneSdkError::FieldInvalid`]: with an empty `field` for a creation-only component,
     /// else naming the first creation-only field `stored` holds.
-    pub fn check_remove(&self, stored: &Value) -> Result<(), SceneSdkError> {
-        self.check_add()?;
+    pub fn check_remove(&self, space: Space, stored: &Value) -> Result<(), SceneSdkError> {
+        let unused = |spec: &FieldSpec| {
+            stored.get(spec.name).is_some() && self.effective_field(space, spec.name).is_none()
+        };
+        if !self.spaces.allows(space) || self.fields.iter().any(unused) {
+            return Ok(());
+        }
+        self.check_add(space)?;
         self.fields
             .iter()
             .filter(|spec| stored.get(spec.name).is_some())
-            .try_for_each(|spec| self.check_set(spec.name, Some(stored), &Value::Null))
+            .try_for_each(|spec| self.check_set(space, spec.name, Some(stored), &Value::Null))
     }
 
     /// Whether `spec`, one of this component's fields, is creation-only by its own policy or
@@ -962,26 +1205,26 @@ impl ComponentDescriptor {
         self.edit != EditPolicy::Editable || spec.edit != EditPolicy::Editable
     }
 
-    /// Adds the default of each creation-only field `object` lacks.
-    pub(crate) fn fill_creation_only(&self, object: &mut Value) {
+    /// Adds the default of each creation-only field `object` lacks and `space` uses.
+    pub(crate) fn fill_creation_only(&self, space: Space, object: &mut Value) {
         let Some(object) = object.as_object_mut() else {
             return;
         };
         for spec in self.fields.iter().filter(|s| self.is_creation_only(s)) {
             if !object.contains_key(spec.name)
-                && let Some(value) = (self.default_json)().get(spec.name)
+                && let Some(value) = self.default_for(space).get(spec.name)
             {
                 object.insert(spec.name.to_owned(), value.clone());
             }
         }
     }
 
-    /// The object an edit stores when it adds this component: its defaults without the
-    /// creation-only fields, which read as their defaults while not stored. Storing one would
+    /// The object an edit stores when it adds this component to a document in `space`: its
+    /// defaults there without the creation-only fields, which read as their defaults while not stored. Storing one would
     /// fix it, and the component could not be removed again.
     #[cfg(feature = "project-files")]
-    pub(crate) fn added_object(&self) -> Value {
-        let mut object = (self.default_json)();
+    pub(crate) fn added_object(&self, space: Space) -> Value {
+        let mut object = self.default_for(space);
         if let Some(object) = object.as_object_mut() {
             for spec in self.fields.iter().filter(|s| self.is_creation_only(s)) {
                 object.remove(spec.name);
@@ -990,19 +1233,31 @@ impl ComponentDescriptor {
         object
     }
 
-    /// Validates the component's resolved object, completed with its defaults: each field
-    /// ([`Self::validate_object`]), then the rules that span fields
-    /// ([`Self::validate_resolved`]).
+    /// [`Self::validate_resolved_object_in`] for a 2D document.
+    ///
+    /// # Errors
+    /// As [`Self::validate_resolved_object_in`].
+    pub fn validate_resolved_object(&self, resolved: &Value) -> Result<(), SceneSdkError> {
+        self.validate_resolved_object_in(Space::TwoD, resolved)
+    }
+
+    /// Validates the component's resolved object in a document in `space`, completed with its
+    /// defaults there: each field ([`Self::validate_object_in`]), then the rules that span
+    /// fields ([`Self::validate_resolved`]).
     ///
     /// # Errors
     /// The first field refused, or [`SceneSdkError::FieldInvalid`] for a broken rule.
-    pub fn validate_resolved_object(&self, resolved: &Value) -> Result<(), SceneSdkError> {
-        self.validate_object(resolved)?;
+    pub fn validate_resolved_object_in(
+        &self,
+        space: Space,
+        resolved: &Value,
+    ) -> Result<(), SceneSdkError> {
+        self.validate_object_in(space, resolved)?;
         let Some(check) = self.validate_resolved else {
             return Ok(());
         };
         // A prefab may store only some of the fields, and its instances resolve to those.
-        let mut complete = (self.default_json)();
+        let mut complete = self.default_for(space);
         crate::document::merge_json_objects(&mut complete, resolved);
         let Err(refused) = check(&complete) else {
             return Ok(());
@@ -1017,8 +1272,8 @@ impl ComponentDescriptor {
             field: refused.field.to_owned(),
             index: refused.index,
             kind: self
-                .field(refused.field)
-                .map_or(FieldKind::Json, |f| f.kind),
+                .effective_field(space, refused.field)
+                .map_or(FieldKind::Json, |(_, kind)| kind),
             detail: refused.detail,
             got: got.cloned().unwrap_or(Value::Null),
             cause: None,
@@ -1030,8 +1285,21 @@ impl ComponentDescriptor {
         self.fields.iter().find(|f| f.name == field_name)
     }
 
-    /// Validates all properties in `obj` against `self.fields`.
+    /// [`Self::validate_object_in`] for a 2D document.
+    ///
+    /// # Errors
+    /// As [`Self::validate_object_in`].
     pub fn validate_object(&self, obj: &Value) -> Result<(), SceneSdkError> {
+        self.validate_object_in(Space::TwoD, obj)
+    }
+
+    /// Validates all properties in `obj` as a document in `space` holds them
+    /// ([`Self::validate_field_in`]).
+    ///
+    /// # Errors
+    /// The first refusal, or the component's own when `space` does not use it.
+    pub fn validate_object_in(&self, space: Space, obj: &Value) -> Result<(), SceneSdkError> {
+        self.check_space_of(space, obj)?;
         let Some(map) = obj.as_object() else {
             return Err(SceneSdkError::ValidationFailed {
                 component: self.stable_id.to_owned(),
@@ -1040,11 +1308,7 @@ impl ComponentDescriptor {
             });
         };
         for (k, v) in map {
-            let spec = self.field(k).ok_or_else(|| SceneSdkError::UnknownField {
-                component: self.stable_id.to_owned(),
-                field: k.clone(),
-            })?;
-            spec.validate(self.stable_id, v)?;
+            self.validate_field_in(space, k, v)?;
         }
         Ok(())
     }
@@ -1068,6 +1332,11 @@ impl ComponentDescriptor {
             }
         })
     }
+}
+
+/// The entry for `name` in a descriptor's per-field list.
+fn listed<T: Copy>(list: &[(&str, T)], name: &str) -> Option<T> {
+    list.iter().find(|(n, _)| *n == name).map(|&(_, v)| v)
 }
 
 /// Registry of all engine and game components editable in the Inspector and serializable in `*.scene.json`.
@@ -1162,7 +1431,16 @@ impl ComponentRegistry {
     }
 
     /// Registers a `ComponentDescriptor` under its `stable_id`.
+    ///
+    /// # Panics
+    /// When [`ComponentDescriptor::field_spaces`] or [`ComponentDescriptor::kinds_3d`] names a
+    /// field the component does not declare exactly once, names one twice, or contradicts where
+    /// the component or field is used: a mistake in the descriptor's own source, which would
+    /// otherwise leave the field unrestricted.
     pub fn register(&mut self, descriptor: ComponentDescriptor) -> &mut Self {
+        if let Some(problem) = descriptor.spaces_problem() {
+            panic!("component descriptor: {problem}");
+        }
         self.entries.insert(descriptor.stable_id, descriptor);
         self
     }
@@ -1177,23 +1455,34 @@ impl ComponentRegistry {
         self.entries.values()
     }
 
-    /// Validates a single property edit `(component_id, field_name, value)`.
+    /// [`Self::validate_property_in`] for a 2D document.
+    ///
+    /// # Errors
+    /// As [`Self::validate_property_in`].
     pub fn validate_property(
         &self,
         component_id: &str,
         field_name: &str,
         value: &Value,
     ) -> Result<(), SceneSdkError> {
-        let desc = self
-            .get(component_id)
-            .ok_or_else(|| SceneSdkError::UnknownComponent(component_id.to_owned()))?;
-        let field = desc
-            .field(field_name)
-            .ok_or_else(|| SceneSdkError::UnknownField {
-                component: component_id.to_owned(),
-                field: field_name.to_owned(),
-            })?;
-        field.validate(component_id, value)
+        self.validate_property_in(Space::TwoD, component_id, field_name, value)
+    }
+
+    /// Validates a single property edit `(component_id, field_name, value)` of a document in
+    /// `space`.
+    ///
+    /// # Errors
+    /// [`SceneSdkError::UnknownComponent`], or as [`ComponentDescriptor::validate_field_in`].
+    pub fn validate_property_in(
+        &self,
+        space: Space,
+        component_id: &str,
+        field_name: &str,
+        value: &Value,
+    ) -> Result<(), SceneSdkError> {
+        self.get(component_id)
+            .ok_or_else(|| SceneSdkError::UnknownComponent(component_id.to_owned()))?
+            .validate_field_in(space, field_name, value)
     }
 }
 
@@ -1821,5 +2110,140 @@ mod field_kind_tests {
             (FieldDetail::F32Overflow, Some(1), &json!(-1e39))
         );
         assert_eq!(r.component, "engine.transform");
+    }
+}
+
+#[cfg(test)]
+mod spaces_tests {
+    //! A descriptor's own mistakes in `field_spaces` and `kinds_3d`. Pure.
+    use super::*;
+
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "a",
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "b",
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "b",
+            ..FieldSpec::BASE
+        },
+    ];
+    const GOOD: ComponentDescriptor = ComponentDescriptor {
+        stable_id: "game.spaces",
+        fields: FIELDS,
+        ..ComponentDescriptor::BASE
+    };
+
+    #[test]
+    fn a_descriptor_that_contradicts_itself_about_spaces_is_named() {
+        let kind = FieldKind::Quat;
+        let good = [
+            GOOD,
+            ComponentDescriptor {
+                field_spaces: &[("a", Spaces::ThreeD)],
+                ..GOOD
+            },
+            ComponentDescriptor {
+                spaces: Spaces::ThreeD,
+                field_spaces: &[("a", Spaces::ThreeD)],
+                ..GOOD
+            },
+            ComponentDescriptor {
+                kinds_3d: &[("a", FieldKind::Quat)],
+                ..GOOD
+            },
+        ];
+        for desc in good {
+            assert_eq!(desc.spaces_problem(), None);
+        }
+        let bad = [
+            (
+                ComponentDescriptor {
+                    field_spaces: &[("c", Spaces::ThreeD)],
+                    ..GOOD
+                },
+                "lists `c` in field_spaces but declares it 0 times",
+            ),
+            (
+                ComponentDescriptor {
+                    field_spaces: &[("b", Spaces::ThreeD)],
+                    ..GOOD
+                },
+                "lists `b` in field_spaces but declares it 2 times",
+            ),
+            (
+                ComponentDescriptor {
+                    field_spaces: &[("a", Spaces::ThreeD), ("a", Spaces::TwoD)],
+                    ..GOOD
+                },
+                "lists `a` twice in field_spaces",
+            ),
+            (
+                ComponentDescriptor {
+                    kinds_3d: &[("c", FieldKind::Quat)],
+                    ..GOOD
+                },
+                "lists `c` in kinds_3d but declares it 0 times",
+            ),
+            (
+                ComponentDescriptor {
+                    spaces: Spaces::TwoD,
+                    field_spaces: &[("a", Spaces::Any)],
+                    ..GOOD
+                },
+                "is used in 2d documents but lists `a` as any in field_spaces",
+            ),
+            (
+                ComponentDescriptor {
+                    field_spaces: &[("a", Spaces::ThreeD)],
+                    kinds_3d: &[("a", FieldKind::Quat)],
+                    ..GOOD
+                },
+                "only a field used in both spaces has a separate 3D kind",
+            ),
+            (
+                ComponentDescriptor {
+                    spaces: Spaces::ThreeD,
+                    kinds_3d: &[("a", FieldKind::Quat)],
+                    ..GOOD
+                },
+                "only a field used in both spaces has a separate 3D kind",
+            ),
+        ];
+        for (desc, want) in bad {
+            let problem = desc.spaces_problem().expect(want);
+            assert!(problem.contains(want), "{problem}");
+            assert!(problem.starts_with("`game.spaces`"), "{problem}");
+        }
+        assert_eq!(good[3].effective_field(Space::ThreeD, "a").unwrap().1, kind);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[should_panic(expected = "lists `c` in field_spaces but declares it 0 times")]
+    fn registering_a_misspelt_field_stops_at_startup() {
+        ComponentRegistry::new().register(ComponentDescriptor {
+            field_spaces: &[("c", Spaces::ThreeD)],
+            ..GOOD
+        });
+    }
+
+    #[test]
+    fn a_space_refusal_serializes_both_spaces() {
+        let detail = FieldDetail::SpaceUnsupported {
+            space: Space::TwoD,
+            supported: Spaces::ThreeD,
+        };
+        assert_eq!(
+            json!(detail),
+            json!({"code": "space_unsupported", "space": "2d", "supported": "3d"})
+        );
+        assert!(detail.refuses_any_value() && !detail.is_creation_only());
+        assert!(FieldDetail::SceneSpaceImmutable.refuses_any_value());
+        assert!(!FieldDetail::F32Overflow.refuses_any_value());
     }
 }

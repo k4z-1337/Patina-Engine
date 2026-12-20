@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use crate::commands::EditorCommand;
-use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId};
+use crate::document::{EntityRecord, PrefabRegistry, SceneDocument, SceneEntityId, Space};
 use crate::registry::{ComponentRegistry, FieldDetail, FieldKind, FieldRefusal, SceneSdkError};
 
 /// The op name group-move refusals carry as their `component`, so a host can point at the edit.
@@ -145,7 +145,12 @@ impl MoveEntitiesCommand {
                 .cloned()
                 .unwrap_or_else(|| json!([x, y]));
             transform
-                .check_set("xy", record.components.get("engine.transform"), &stored)
+                .check_set(
+                    Space::TwoD,
+                    "xy",
+                    record.components.get("engine.transform"),
+                    &stored,
+                )
                 .map_err(at_entity)?;
             let mut edited = record.clone();
             let tf = edited

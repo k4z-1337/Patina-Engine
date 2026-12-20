@@ -28,7 +28,8 @@ check and physical GPU coverage remain separate and unverified here.
 loop yet. Review the shared scene and prefab upgrades separately. Since C1.4a the
 registry enforces the scene's creation-only space and the unit-quaternion
 check, and since C1.4b creation-only component fields and components (on main
-at `d0d39012`, item 430). Both Studio and MCP must
+at `d0d39012`, item 430). Branch `claude-c1-spaces` adds which spaces a component or
+field is used in; it is not merged. Both Studio and MCP must
 use the same commands for selection, editing, validation, dry-run and
 undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
@@ -11182,8 +11183,16 @@ Notes for `claude-c1-4b-creation-only` (C1.4b, landed in main at `d0d39012` thro
 - **Exempt.** Opening, reloading or recovering a file takes the file's values, and an instance follows its prefab's file. The policy governs edits, not the systems of a running game.
 - **`validate_resolved` (#4889 Q8).** The hook and `validate_resolved_object` exist and are tested. Nothing calls them yet; C3 does.
 - **Before anything registers as creation-only** (`engine.overlay2d` first): Studio needs a way to choose the value when it creates an entity, and prefabs need one too, or must say they cannot hold the marker. Over MCP, `entity.spawn` already can.
-- **Still to come in C1:** the descriptor members `spaces`, `field_spaces` and `kinds_3d`.
 - **Tests.** `engine_scene/tests/component_policy.rs`, `registered_component::creation_only_fields_are_chosen_at_spawn_and_refused_afterwards` (MCP), `the_inspector_keeps_a_creation_only_field_read_only` and `the_prefab_tab_keeps_a_creation_only_field_read_only` (Studio), and the discovery test that now expects the keywords.
+
+Notes for `claude-c1-spaces` (the rest of C1's descriptor members, on its branch, not merged):
+- **What it adds.** `ComponentDescriptor` gains `spaces`, `field_spaces` and `kinds_3d` (#4632, #4635, #4637), with `effective_field(space, name)`, `fields_in`, `default_for`, `validate_field_in`, `validate_object_in`, `validate_resolved_object_in` and `ComponentRegistry::validate_property_in`. The forms without a space stay the 2D forms. A component or field the space does not use is refused as `FieldInvalid` with `FieldDetail::SpaceUnsupported` (`space_unsupported`).
+- **Declared once.** `register` panics on a name in either list that the component does not declare exactly once, a name listed twice, a field used where its component is not, or a 3D kind for a field not used in both spaces.
+- **Scene properties.** `metadata::PROPERTIES` describes `metadata::FIELDS` with the same members, and `metadata::validate_in` checks a property in a space.
+- **Repair.** Opening never fails on this. `component.remove` is always allowed for a component that is, or stores a field, the space does not use, even beside a creation-only value; so is `unset_field` in a prefab. Scenes have no edit that unsets one stored field, so in a map the repair is to remove the component.
+- **For S2.** No built-in is classified: S2 does that with scene v4, when a 3D document can exist. Every caller is 2D. To find what must take the document's, or an overlay entity's, space, search for `Space::TwoD` and for the forms without a space: `validate_object`, `validate_property`, `validate_resolved_object` and `metadata::validate` (spawn, set, group moves, capture, prefab save, Studio, export and scene Play use those). `resolve_components`, `attach` and the tween host take none yet. `serialize_entity` must leave out fields the document's space does not use, or capture refuses the entity. `engine.transform` needs that and `kinds_3d` for `xy` and `scale_xy`.
+- **build_id** moved, because the vocabulary lists the two `space` keywords. `FIELD_SCHEMA_VERSION` stays 1: no keyword changed meaning. `schema_describe` of every built-in is unchanged.
+- **Tests.** `component_policy.rs` (both doors, prefab drafts, defaults, removal), `registry::spaces_tests`, `what_only_3d_documents_use_is_marked_refused_reported_and_removable_in_a_2d_map` (MCP), and one Studio test each for the Inspector and the prefab tab.
 
 S2, C2.2–C2.7, C3.2, C4.1 and C4.2 stay parked until Peter signals.
 
@@ -11191,7 +11200,7 @@ Open, with the C4 CI slice:
 - The rotation goldens and the registry tests pass under Wasmtime locally only. CI's wasip1 job runs `engine_scene --lib command_bus` alone, so CI does not cover them.
 - The C4 CI slice must add separate `--test rotation` and `--lib registry` invocations. A single positional filter would also filter the rotation binary.
 - It must also show from the CI log that the named tests ran, with counts, and land as its own gated commit (hub #4665).
-- Its basis is main from `7f4ef126` on, because the registry tests arrived with fieldkinds. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests (15, 2 and 7 since `claude-c1-space-policy` landed). It stays parked until fieldkinds is in main and Peter directs it (#4711, #4713).
+- Its basis is main from `7f4ef126` on, because the registry tests arrived with fieldkinds. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests (15, 2 and 7 since `claude-c1-space-policy` landed; `claude-c1-spaces` makes the last one 10 natively and 9 on Wasm). It stays parked until fieldkinds is in main and Peter directs it (#4711, #4713).
 
 431. **3D-1 C4.0: pre-v4 2D export goldens, landed in main from review branch `claude-c4-0-goldens` (#4719).** Peter's #4681 rulings (a)–(e) apply.
 - The Preview 2 maps are exported with `scene_export` and played headless. Their goldens are in `testdata/export_goldens/pre_v4/`, and SOURCE.md records how they were made:
