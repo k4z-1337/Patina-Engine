@@ -4,6 +4,12 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Rust caches can opt into the `engine_assets` crate's `mesh3d` feature.
+  Use `AssetCacheScope::bind` to detect a server change and clear stale
+  entries. `Handle::same_binding` distinguishes handles with the same local
+  ID from different servers. `AssetServer::owns_handle` checks whether a
+  binding is still registered. Check `AssetServer::state` for readiness.
+
 - The Rust `mesh3d` renderer now honours
   `camera.resolution = RenderResolution3d::Native { scale_factor, msaa_samples }`
   on a `Camera3d`.

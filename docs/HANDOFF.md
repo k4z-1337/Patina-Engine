@@ -11445,3 +11445,22 @@ executions. A second run reproduced all 20 new PNGs byte for byte.
 An independent decode checked each cover and bar pixel against its
 expected colour. The feature-off `sprites.wasm` matched the verified
 `61667f13` reference in all 19 sections and all 6,407,034 bytes.
+
+## Asset cache ownership
+
+On `codex-3d1-s2-cache`, enable `engine_assets/mesh3d` explicitly.
+Numeric IDs and revisions can coincide across servers. Call
+`AssetCacheScope::bind` before lookup and discard cached entries when it
+returns true. Check `AssetServer::owns_handle` before reading a handle
+that might come from another server. A failed load can still belong to
+this server. Check readiness separately. Renderer consumers and project
+editing remain outside this change.
+
+`cargo test --locked -p engine_assets --features mesh3d --lib` passed all
+nine tests on native and on `wasm32-wasip1` under Wasmtime. The tests
+cover server moves and swaps, equal IDs, failed loads, explicit unload
+and retirement after the last event releases its handle. Both targets
+passed five tests with default features and ten with all features.
+The default 2D `sprites.wasm` matched the clean `7fef8bec` build in all
+19 sections and all 6,407,034 bytes. The 59 name suffixes that changed
+at `3d2713d7` stayed identical to that base.
