@@ -364,7 +364,7 @@ pub(crate) struct PostFrameState {
     pub bloom_levels: u32,
     pub scissor: [u32; 4],
     pub passes: u32,
-    /// The scene-cache slot whose resolve bind group the resolve uses.
+    /// Resolve binding index for a scene slot or the fifth, native output slot.
     pub slot: usize,
     /// While a zoom step is drawn: the resolve's scissor (the unzoomed aperture) and clear
     /// (the bar colour). `None`: clear to black, no scissor.
@@ -381,10 +381,10 @@ struct PostCore {
     resolve_bgl: wgpu::BindGroupLayout,
     resolve_buffer: wgpu::Buffer,
     resolve_pipelines: Vec<(wgpu::TextureFormat, bool, wgpu::RenderPipeline)>,
-    /// One resolve bind group per scene-cache slot (each slot has its own bloom chain), keyed
-    /// by the post target, bloom and noise generations. The post target and the noise are
-    /// shared by every slot: once either is replaced, every entry that reads the old one is
-    /// dropped (see `PostStack::prepare`).
+    /// Each scene slot can cache its own resolve binding. Native frames share a
+    /// fifth slot at output size across zoom steps. Keys track post target, bloom
+    /// and noise generations. `PostStack::prepare` drops bindings that still read
+    /// a replaced post target or noise texture in any slot.
     resolve_bgs: PerSlot<((u64, u64, u64), wgpu::BindGroup)>,
     resolve_allocations: u64,
     linear: wgpu::Sampler,

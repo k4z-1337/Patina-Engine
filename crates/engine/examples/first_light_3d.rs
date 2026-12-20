@@ -1097,6 +1097,17 @@ fn parse_query_smoke_clock_hour(url: &str) -> Option<f32> {
     resolve_smoke_clock_from_raw_values(None, vals)
 }
 
+// Only the frozen browser proof installs the transition control.
+#[cfg(any(target_family = "wasm", test))]
+fn smoke_transition_enabled(url: &str) -> bool {
+    parse_query_smoke_clock_hour(url).is_some()
+        && url
+            .split('#')
+            .next()
+            .and_then(|s| s.split_once('?'))
+            .is_some_and(|(_, query)| query.split('&').any(|p| p == "smoke_transition=1"))
+}
+
 #[cfg(target_family = "wasm")]
 mod wasm_doc_url {
     use wasm_bindgen::prelude::wasm_bindgen;
@@ -1304,8 +1315,31 @@ fn main() {
     app.add_system(Stage::Startup, setup);
     app.add_system(Stage::FixedUpdate, fixed_step_astrolabe);
     app.add_system(Stage::Update, update_showcase);
+    #[cfg(target_family = "wasm")]
+    if wasm_doc_url::current_url().is_some_and(|url| smoke_transition_enabled(&url)) {
+        app.add_system(Stage::Update, |_, res| {
+            use engine::render::{ScreenTransition, TransitionDirection, TransitionKind};
+
+            if !res.get::<ShowcaseState>().is_some_and(|s| s.paused)
+                || !res
+                    .get::<InputState>()
+                    .is_some_and(|i| i.key_just_pressed(KeyCode::KeyV))
+            {
+                return;
+            }
+            if res.remove::<ScreenTransition>().is_none() {
+                res.insert(ScreenTransition::new(
+                    TransitionKind::Fade,
+                    Color::from_rgba8(42, 82, 162, 255),
+                    TransitionDirection::Cover,
+                    std::time::Duration::ZERO,
+                ));
+            }
+        });
+    }
 
     let mut rendered_frames: u64 = 0;
+    let mut was_covered = false;
     let mut last_resolution = None;
     let mut last_logged_shadow_key: Option<(bool, usize)> = Some((true, 2));
     let mut last_logged_lamp_mode: Option<LampBloomShowcaseMode> =
@@ -1329,7 +1363,18 @@ fn main() {
             .copied()
             .unwrap_or_default();
 
-        let actual = (stats.output_size, s3d.native_size, s3d.msaa_samples, s3d.requested_samples, stats.sprites.drawn, look_stats.graded, look_stats.bloom_levels);
+        // Signal both the first covered draw and a later draw with the same
+        // resource. A key event alone cannot confirm that a frame rendered.
+        let covered = res
+            .get::<engine::render::ScreenTransition>()
+            .is_some_and(|t| t.finished() && t.coverage() == 1.0);
+        let phase = match (covered, was_covered) {
+            (true, false) => "cover",
+            (true, true) => "held",
+            (false, _) => "open",
+        };
+        was_covered = covered;
+        let actual = (stats.output_size, s3d.native_size, s3d.msaa_samples, s3d.requested_samples, stats.sprites.drawn, look_stats.graded, look_stats.bloom_levels, phase);
         if last_resolution != Some(actual) {
             last_resolution = Some(actual);
             let (mode, size) = if s3d.native_size == UVec2::ZERO {
@@ -1338,7 +1383,7 @@ fn main() {
                 ("native", s3d.native_size)
             };
             log::info!(
-                "[first_light_resolution] mode={mode} pixels={}x{} samples={} output={}x{} bloom={} sky={} shadows={} requested={} color4={} depth4={} fallback={} backend={:?} overlay={} grade={} scale={}",
+                "[first_light_resolution] mode={mode} pixels={}x{} samples={} output={}x{} bloom={} sky={} shadows={} requested={} color4={} depth4={} fallback={} backend={:?} overlay={} grade={} scale={} phase={phase} frame={rendered_frames}",
                 size.x, size.y, s3d.msaa_samples, stats.output_size.x, stats.output_size.y,
                 look_stats.bloom_levels, s3d.sky_drawn, s3d.shadow_passes,
                 s3d.requested_samples, s3d.msaa4_support.color_resolve, s3d.msaa4_support.depth,
@@ -1459,6 +1504,24 @@ mod tests {
             }
         );
         assert_eq!(next_resolution(msaa), PixelArtSceneTarget);
+    }
+
+    #[test]
+    fn transition_proof_requires_both_query_options() {
+        use super::smoke_transition_enabled;
+
+        assert!(smoke_transition_enabled(
+            "?smoke_transition=1&smoke_clock=9.5"
+        ));
+        for url in [
+            "?smoke_transition=1",
+            "?smoke_clock=bad&smoke_transition=1",
+            "?smoke_clock=9.5",
+            "?smoke_clock=9.5&smoke_transition=10",
+            "?smoke_clock=9.5#&smoke_transition=1",
+        ] {
+            assert!(!smoke_transition_enabled(url), "{url}");
+        }
     }
 
     #[test]

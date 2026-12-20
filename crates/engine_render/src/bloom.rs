@@ -194,7 +194,7 @@ struct BloomLevel {
     src_bg: wgpu::BindGroup,
 }
 
-/// The level chain of one scene-cache slot (its sizes follow the slot's scene size).
+/// Pixel bloom follows a scene slot. Native bloom uses the fifth, output-sized slot.
 #[derive(Debug)]
 struct BloomLevels {
     /// The slot id (`SlotRef::id`) the chain was built for.

@@ -3,9 +3,9 @@
 //! A zoom step renders a smaller scene, so the resources sized by the scene would be
 //! reallocated on every step and again on the way back. The renderer keeps them for up to
 //! [`SCENE_SLOTS`] scene sizes instead: slot 0 is the unzoomed (base) size and slots 1 to 3 hold
-//! zoom sizes of the current base size. Every pass that owns a scene-sized resource, or a bind
-//! group that reads one, keeps one entry per slot ([`PerSlot`]), tagged with the slot's id, so
-//! revisiting a size allocates nothing and switching slots never rebinds.
+//! zoom sizes of the current base size. [`PerSlot`] caches resources by scene generation.
+//! With `mesh3d`, grade, bloom and resolve share a fifth, output-sized slot for native 3D.
+//! A zoom step can evict a scene target without evicting those native resources.
 //!
 //! Policy:
 //! - A frame at the base size uses slot 0, which behaves exactly as the single scene target

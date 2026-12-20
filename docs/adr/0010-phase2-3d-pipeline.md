@@ -187,7 +187,7 @@ do
 done
 ```
 
-The native suite exercises the same renderer across populated 2D, native 3D and populated 2D again. It compares the restored bytes even on unpinned adapters. Each Chromium run asserts the backend and writes 16 frames and a `receipt.json` under its backend name. Review the scale, overlay and grade changes, the odd-size resize and the restored image. Count 4× coverage only when the receipt records four actual samples. The browser runs are separate from the native CI step. These checks supplement the standing Wasm identity and downstream gates.
+The native suite exercises the same renderer across populated 2D, native 3D and populated 2D again. It compares the restored bytes even on unpinned adapters. Each Chromium run verifies the backend and writes 16 frames and a `receipt.json` under its backend name. Review the scale, overlay and grade changes, the odd-size resize and the restored image. With four actual samples the run also writes ten frames and a separate `transitions/receipt.json` under that backend. They show a held cover at half scale with and without the sprite, restoration and two control frames. A fallback records the reason in the transition receipt and leaves 4× coverage open. The browser runs are separate from the native CI step. These checks supplement the standing Wasm identity and downstream gates.
 
 ### Slice 1 Milestones (`M1`–`M9`)
 | Milestone | Scope | Exit Gate |

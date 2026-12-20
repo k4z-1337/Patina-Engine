@@ -21,7 +21,7 @@ const html = `<!doctype html><meta charset="utf-8"><title>Patina First Light</ti
 <canvas id="engine-canvas" tabindex="0"></canvas>
 <script type="module">
 import init from "./first_light_3d.js";
-history.replaceState({}, "", "/?smoke_clock=9.5");
+history.replaceState({}, "", "/?smoke_clock=9.5&smoke_transition=1");
 init().catch(e => { if (!String(e).includes("Using exceptions for control flow")) throw e; });
 </script>`;
 
@@ -29,6 +29,8 @@ const fullSize = {width:640, height:360};
 const oddSize = {width:773, height:437};
 let game, apertures;
 const evidence = {backend, frames: [], apertureDeltas: []};
+const transitions = {backend, frames: [], apertureDeltas: []};
+const transitionDir = join(dir, 'transitions');
 
 // openGame keeps a rolling diagnostic tail. Cursor positions for proof events
 // must survive unrelated driver output and the initial load.
@@ -80,12 +82,16 @@ async function untilLog(pattern, after = 0) {
         await game.page.waitForTimeout(75);
     }
 }
-async function sample(label, mode, requested, action, {scale=1, overlay=0, grade=false, size=fullSize}={}) {
+async function sample(label, mode, requested, action, {
+    scale=1, overlay=0, grade=false, size=fullSize, probe=false, phase='open', after=0,
+}={}) {
     const {page, canvas, selected} = game;
-    const offset = action ? markers.length : 0;
+    const offset = action ? markers.length : after;
     if (action) await action();
-    const line = await untilLog(/\[first_light_resolution\]/, offset);
-    const fields = fieldsOf(line);
+    const pattern = phase === 'held' ? /\[first_light_resolution\].* phase=held / : /\[first_light_resolution\]/;
+    const line = await untilLog(pattern, offset);
+    const {phase:actualPhase, frame, ...fields} = fieldsOf(line);
+    assert.equal(actualPhase, phase);
     console.log(label, line);
     assert.equal(fields.mode, mode);
     assert.equal(fields.requested, String(requested));
@@ -113,11 +119,22 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
     assert.equal(fields.overlay, String(overlay));
     assert.equal(fields.grade, String(grade));
     if (backend === 'webgpu') await watchDevice(canvas);
+    if (probe) {
+        assert.equal(fields.samples, '4');
+        assert.equal(fields.fallback, 'none');
+        assert.match(frame, /^[1-9][0-9]*$/);
+        assert.ok(BigInt(frame) > BigInt(transitions.frames.at(-1)?.frame ?? '0'), 'Stale draw for ' + label);
+        assert.ok(await canvas.evaluate((c, backend) => {
+            if (backend === 'webgl2') return c.getContext('webgl2')?.isContextLost() === false;
+            const device = c.getContext('webgpu')?.getConfiguration()?.device;
+            return !!device && device === c.__patinaObservedDevice;
+        }, backend), 'Lost or unobserved game device');
+    }
     // Wait for presentation, then inspect the screenshot, not the GPU buffer.
     await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
     assert.deepEqual(await canvas.evaluate(c => [c.width, c.height]), dimensions);
     const png = await canvas.screenshot({timeout: 60000});
-    const facts = await apertures.evaluate(async (frames, {label, encoded}) => {
+    const facts = await apertures.evaluate(async (frames, {label, encoded, covered}) => {
         const bitmap = await createImageBitmap(await (await fetch('data:image/png;base64,' + encoded)).blob());
         const {width, height} = bitmap;
         const ctx = new OffscreenCanvas(width, height).getContext('2d');
@@ -149,20 +166,36 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
         frames.set(label, image);
         const center = (40 * image.width + 40) * 4;
         const badgeCenter = Array.from(image.data.subarray(center, center+3));
-        return {width, height, colors: colors.size, variation, bars, barPixels, aperture, badgeCenter};
-    }, {label, encoded:png.toString('base64')});
-    await writeFile(join(dir, label + '.png'), png);
+        const facts = {width, height, colors: colors.size, variation, bars, barPixels, aperture, badgeCenter};
+        if (covered) {
+            const p = image.data;
+            facts.coverPixels = 0;
+            for (let i = 0; i < p.length; i += 4) {
+                if (p[i] === 42 && p[i+1] === 82 && p[i+2] === 162 && p[i+3] === 255) facts.coverPixels++;
+            }
+        }
+        return facts;
+    }, {label, encoded:png.toString('base64'), covered:phase !== 'open'});
+    await writeFile(join(probe ? transitionDir : dir, label + '.png'), png);
     assert.deepEqual(facts.bars, [], 'A world or grade pass leaked into the letterbox');
     assert.deepEqual([facts.width, facts.height], dimensions);
     assert.deepEqual(facts.aperture, size === oddSize ? [66, 38, 640, 360] : [0, 0, 640, 360]);
     assert.equal(facts.barPixels, size.width * size.height - 640 * 360);
-    if (overlay) {
-        const [r,g,b] = facts.badgeCenter;
-        assert.ok(r >= 230 && g >= 220 && b >= 150, label + ' missing bright sun ' + facts.badgeCenter);
+    if (phase === 'open') {
+        if (overlay) {
+            const [r,g,b] = facts.badgeCenter;
+            assert.ok(r >= 230 && g >= 220 && b >= 150, label + ' missing bright sun ' + facts.badgeCenter);
+        }
+        assert.ok(facts.colors > 256 && facts.variation > facts.width * 2, JSON.stringify(facts));
+    } else {
+        assert.ok(probe);
+        assert.equal(facts.coverPixels, 640 * 360, JSON.stringify(facts));
+        assert.equal(facts.colors, 2);
     }
-    assert.ok(facts.colors > 256 && facts.variation > facts.width * 2, JSON.stringify(facts));
     const sha256 = createHash('sha256').update(png).digest('hex');
-    evidence.frames.push({label, fields, ...facts, sha256});
+    const shot = {label, fields, ...facts, sha256};
+    if (probe) transitions.frames.push({...shot, frame, phase});
+    else evidence.frames.push(shot);
     assertHealthy();
     return sha256;
 }
@@ -170,7 +203,7 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
 // Count visible changes in the decoded, aligned 640×360 aperture. An eight-level
 // channel delta ignores rounding noise. The sun is a 21×21 sprite at (10,10)
 // on the 320×180 grid, so its footprint at 2× is [20,62) in each direction.
-async function checkChange(from, to, effect) {
+async function checkChange(from, to, effect, receipt=evidence) {
     const delta = await apertures.evaluate((frames, [from, to]) => {
         const a = frames.get(from).data;
         const b = frames.get(to).data;
@@ -183,7 +216,7 @@ async function checkChange(from, to, effect) {
         }
         return {from, to, minChannelDelta:8, badge, world};
     }, [from, to]);
-    evidence.apertureDeltas.push(delta);
+    receipt.apertureDeltas.push(delta);
     const detail = JSON.stringify(delta);
     if (effect === 'overlay') {
         assert.ok(delta.badge >= 512 && delta.world < 128, 'Expected a localized sun ' + detail);
@@ -192,6 +225,45 @@ async function checkChange(from, to, effect) {
     } else {
         assert.ok(delta.world >= 256, 'Expected a visible change in the scene ' + detail);
     }
+}
+
+// Start and finish on the original resized-half frame. Keep its receipt
+// independent, including when a real adapter only supports one sample.
+async function checkTransitions(badge, grade) {
+    const half = evidence.frames.at(-1);
+    assert.equal(half.label, 'resized-half');
+    await mkdir(transitionDir, {recursive:true});
+    Object.assign(transitions, {
+        browser:evidence.browser, adapter:evidence.adapter, wgpu:evidence.wgpu,
+        reference:{label:half.label, sha256:half.sha256},
+    });
+    if (half.fields.samples !== '4') {
+        transitions.unavailable = half.fields.fallback;
+        console.log('M7_TRANSITIONS_UNAVAILABLE', transitions.unavailable);
+        return;
+    }
+    const opts = {probe:true, scale:0.5, size:oddSize, grade:true};
+    const toggle = () => game.page.keyboard.press('v');
+    const draw = (label, action, extra) => sample(label, 'native', 4, action, {...opts, ...extra});
+    const run = async (name, action, overlay) => {
+        const before = await draw(name + '-before', action, {overlay});
+        // The second render marker can arrive during the first screenshot.
+        const after = markers.length;
+        const covered = await draw(name + '-cover', toggle, {overlay, phase:'cover'});
+        const held = await draw(name + '-held', null, {overlay, phase:'held', after});
+        assert.equal(held, covered, 'Completed cover changed without an input');
+        assert.equal(await draw(name + '-restored', toggle, {overlay}), before, 'Cover did not clear');
+        return {before, covered};
+    };
+    const world = await run('world', grade, 0);
+    const sun = await run('badge', badge, 1);
+    assert.notEqual(world.before, half.sha256, 'Grade left the plain world unchanged');
+    assert.equal(sun.covered, world.covered, 'Sprite leaked through the cover');
+    await draw('badge-ungraded', grade, {overlay:1, grade:false});
+    assert.equal(await draw('plain-again', badge, {grade:false}), half.sha256);
+    await checkChange('badge-ungraded', 'badge-before', 'grade', transitions);
+    await checkChange('world-before', 'badge-before', 'overlay', transitions);
+    await checkChange('plain-again', 'badge-ungraded', 'overlay', transitions);
 }
 
 try {
@@ -245,6 +317,7 @@ try {
     await checkChange('resized-graded', 'resized-overlay', 'grade');
     await checkChange('resized-overlay', 'resized', 'overlay');
     await sample('resized-half', 'native', 4, scale, {scale:0.5, size:oddSize});
+    await checkTransitions(badge, grade);
     await sample('resized-supersampled', 'native', 4, scale, {scale:1.5, size:oddSize});
     await checkChange('resized', 'resized-half');
     await checkChange('resized', 'resized-supersampled');
@@ -255,6 +328,8 @@ try {
     assert.equal(restored, four, 'Resize changed the frozen native frame');
     assert.equal(await sample('pixel-again', 'pixel', 1, cycle), pixel, 'Round trip changed the pixel route');
     assertHealthy();
+    await writeFile(join(transitionDir, 'receipt.json'), JSON.stringify(transitions, null, 2) + '\n');
+    if (!transitions.unavailable) console.log('M7_TRANSITIONS_PASS', selected.backend, transitions.frames.length);
     await writeFile(join(dir, 'receipt.json'), JSON.stringify(evidence, null, 2) + '\n');
     console.log('M7_BROWSER_PASS', selected.backend);
 } finally {

@@ -740,6 +740,120 @@ fn gpu_m7_native_transition_covers_the_graded_frame_once_and_leaves_ui_and_bars_
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_scaled_mosaic_and_custom_transitions_use_the_graded_output_grid() {
+    use engine_render::{ScreenTransition, TransitionDirection, TransitionKind};
+    use std::time::Duration;
+
+    let mut assets = AssetServer::new("");
+    let sprite = assets.insert(ImageAsset::solid(8, 8, [255, 0, 0, 255]));
+    let mesh = assets.insert(box_mesh(Vec3::splat(1.5)));
+    let material = assets.insert(StandardMaterial3d {
+        base_color: Color::BLACK,
+        unlit: true,
+        ..StandardMaterial3d::default()
+    });
+    // Red and blue have different offsets. Swapping channels before the LUT
+    // would give different bytes from swapping the already graded image.
+    let lut = assets.insert(grade_lut_from_fn(2, |[r, _, b]| {
+        [
+            if r == 0 { 18 } else { 206 },
+            106,
+            if b == 0 { 40 } else { 168 },
+        ]
+    }));
+    let mut f = Fixture::new(assets);
+    let cam = f.world.spawn((camera(native(0.5, 4)), Transform::IDENTITY));
+    f.world.spawn((
+        Mesh3d::single(mesh, material),
+        Transform::from_xyz(-2.5, 0., -4.).with_rotation_2d(0.4),
+    ));
+    f.world.spawn((
+        Sprite::new(sprite).with_pivot(Vec2::ZERO),
+        Transform::from_xy(-4., -4.),
+        RenderLayer::ACTORS,
+    ));
+    f.res.insert(LookSettings {
+        grade: GradeSettings {
+            enabled: true,
+            lut: Some(lut),
+            ..GradeSettings::default()
+        },
+        ..LookSettings::default()
+    });
+    let shader = r"
+        @fragment fn fs_custom(i: FullscreenOut) -> @location(0) vec4<f32> {
+            return source_pixel(vec2<i32>(i.clip_position.xy)).bgra;
+        }";
+    pollster::block_on(f.renderer.register_post_shader("swap", shader)).unwrap();
+    let cover = |kind| {
+        ScreenTransition::new(
+            kind,
+            Color::TRANSPARENT,
+            TransitionDirection::Cover,
+            Duration::ZERO,
+        )
+    };
+
+    for (scale, size) in [(0.5, UVec2::new(73, 54)), (1.5, UVec2::new(218, 161))] {
+        f.world.get::<&mut Camera3d>(cam).unwrap().resolution = native(scale, 4);
+        let plain = f.frame();
+        assert!(f.renderer.look_stats().graded);
+        assert_eq!(pixel(&plain, 8, 17), [18, 106, 168, 255]); // sky
+        assert_eq!(pixel(&plain, 42, 53), [18, 106, 40, 255]); // mesh
+        assert_eq!(pixel(&plain, 72, 53), [206, 106, 40, 255]); // sprite
+
+        f.res.insert(cover(TransitionKind::Mosaic { block_px: 9 }));
+        let mosaic = f.frame();
+        let mosaic_stats = f.renderer.mesh3d_stats();
+        // The first red cell starts at 8 + 7*9 relative to the output origin.
+        assert_ne!(pixel(&mosaic, 70, 53), pixel(&mosaic, 71, 53));
+        assert_ne!(pixel(&mosaic, 71, 61), pixel(&plain, 71, 61));
+        f.res.remove::<ScreenTransition>();
+        assert!(f.frame() == plain, "stale mosaic at scale {scale}");
+
+        f.res.insert(cover(TransitionKind::Custom("swap".into())));
+        let custom = f.frame();
+        for s in [mosaic_stats, f.renderer.mesh3d_stats()] {
+            let fallback = f.renderer.msaa4_support().fallback_reason();
+            assert!(s.active && s.native_resampled && !s.native_targets_rebuilt);
+            assert_eq!(s.drawn_submeshes, 1);
+            assert_eq!(s.native_size, size);
+            assert_eq!(s.requested_samples, 4);
+            assert_eq!(s.msaa_fallback, fallback);
+            assert_eq!(s.msaa_samples, if fallback.is_some() { 1 } else { 4 });
+        }
+        let post = f.renderer.post_target().unwrap();
+        assert_eq!(post.size(), OUTPUT);
+        assert_eq!(post.texture().sample_count(), 1);
+        // frame() has already checked every bar. Use the actual resampled
+        // pixels as the oracle so this also covers antialiased mesh edges.
+        for y in 17..89 {
+            for x in 8..136 {
+                let anchor = (8 + (x - 8) / 9 * 9, 17 + (y - 17) / 9 * 9);
+                assert_eq!(
+                    pixel(&mosaic, x, y),
+                    pixel(&plain, anchor.0, anchor.1),
+                    "mosaic {scale} at {x},{y}"
+                );
+                let [r, g, b, a] = pixel(&plain, x, y);
+                assert_eq!(
+                    pixel(&custom, x, y),
+                    [b, g, r, a],
+                    "custom {scale} at {x},{y}"
+                );
+            }
+        }
+        f.res.remove::<ScreenTransition>();
+        assert!(f.frame() == plain, "stale custom effect at scale {scale}");
+        eprintln!(
+            "[gpu_3d_m7] mosaic + custom {:?} scale={scale} requested=4 actual={} fallback={:?}",
+            f.adapter.backend, mosaic_stats.msaa_samples, mosaic_stats.msaa_fallback
+        );
+    }
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m7_only_explicit_halos_reach_the_native_sprite_overlay() {
     use engine_render::{LightGlow, LookQuality, PointLight2d};
 

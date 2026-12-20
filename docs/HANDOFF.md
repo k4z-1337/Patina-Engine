@@ -11376,11 +11376,9 @@ selected `BrowserWebGpu` for WebGPU and `Gl` for forced WebGL2. Each
 SwiftShader run produced 16 First Light captures, three at 1× and
 thirteen at 4× with no fallback. All 32 images matched their respective
 `9ec6115a` references. Inspection confirmed the aperture, sprite overlay,
-grade and scale changes. These browser captures do not exercise a native
-camera transition. That WebGPU and WebGL2 image check remains open.
-The desktop transition test covers 1× fade, wipe and flash at output
-scale. Mosaic, custom effects and scaled 4× transitions remain untested
-on the native route.
+grade and scale changes. At this revision the desktop transition test
+covered 1× fade, wipe and flash at output scale. The browser captures
+did not yet include a transition.
 
 With `mesh3d` off, clean builds of `sprites.wasm` at `61667f13` and
 `2ebb128d` matched in all 19 sections and all 6,407,034 bytes. Both had
@@ -11412,3 +11410,21 @@ backend. Each image matched its original `9ec6115a` reference, including
 every bar pixel through resizing. Fresh feature-off `sprites.wasm` builds
 at `61667f13` and `8e3b0770` matched in all 6,407,034 bytes and produced
 the same SHA-256 as the earlier run.
+
+**Transition proof after `0a65f405`.** Independent review cleared the
+resource changes. The new desktop test compares every pixel inside the
+aperture against a graded frame at 0.5× and 1.5× scale. Mosaic samples
+nine-pixel blocks from the aperture origin. A registered custom shader
+swaps red and blue. Removing either effect restores the entire frame.
+Mesa Vulkan and GL each passed all 12 M7 tests with four actual samples
+in the new cases.
+
+The First Light browser test uses a paused clock and an explicit smoke
+option. Chromium 159 on SwiftShader produced ten additional captures
+per backend under `transitions/`. WebGPU and forced WebGL2 each used
+four samples at 387×219 with a 773×437 output. A nonblack cover filled
+all 230,400 aperture pixels and held across draws, both with and without
+the sun sprite. All 107,401 bar pixels per frame stayed clear. Removing
+the cover restored the graded image in each case. All 16 original PNGs
+and the original receipt on each backend matched `9ec6115a` byte for byte.
+Physical adapters and the unsupported-4× path still need device checks.
