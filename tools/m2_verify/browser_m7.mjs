@@ -16,6 +16,7 @@ await mkdir(dir, {recursive: true});
 const web = await mkdtemp(join(dir, 'serve-'));
 const name = 'first_light_3d';
 const html = `<!doctype html><meta charset="utf-8"><title>Patina First Light</title>
+<link rel="icon" href="data:,">
 <style>html,body {margin:0; overflow:hidden} canvas {display:block;width:100vw;height:100vh;outline:none}</style>
 <canvas id="engine-canvas" tabindex="0"></canvas>
 <script type="module">
@@ -28,22 +29,63 @@ const fullSize = {width:640, height:360};
 const oddSize = {width:773, height:437};
 let game, apertures;
 const evidence = {backend, frames: [], apertureDeltas: []};
+
+// openGame keeps a rolling diagnostic tail. Cursor positions for proof events
+// must survive unrelated driver output and the initial load.
+const markers = [];
+let consoleFailure;
+function beforeLoad(page) {
+    page.on('console', message => {
+        const text = message.text();
+        // The example can still reach READY after omitting a failed GLB.
+        if (message.type() === 'error' || text.includes('first_light_3d: failed to decode in-memory astrolabe .glb')) {
+            consoleFailure ??= 'console.' + message.type() + ': ' + text;
+        }
+        if (/\[first_light_(?:3d_ready|resolution)\]|first_light_3d: clock paused =/.test(text)) {
+            markers.push(text);
+        }
+    });
+}
+function assertHealthy() {
+    if (consoleFailure) throw Error(consoleFailure);
+    assert.deepEqual(game.errors, []);
+}
+function fieldsOf(line) {
+    return Object.fromEntries([...line.matchAll(/(\w+)=([^\s]+)/g)].map(m => [m[1], m[2]]));
+}
+function checkReady(line, selected) {
+    const fields = fieldsOf(line);
+    const expected = {
+        backend: 'Some(' + selected.backend + ')', scene: '320x180x2',
+        submeshes: '27', local_lights: '5', shadow_passes: '2',
+        atlas_bytes: String(8 * 1024 * 1024), bloom_levels: '3', sky_drawn: 'true',
+    };
+    for (const [key, value] of Object.entries(expected)) {
+        assert.equal(fields[key], value, 'Unexpected READY ' + key + ' in ' + line);
+    }
+    // Batching can change the number of draws without changing the courtyard.
+    // Preserve the exact counters in the receipt and require work in both passes.
+    for (const key of ['draws_3d', 'shadow_draws']) {
+        assert.match(fields[key], /^[1-9]\d*$/, 'Expected a positive READY ' + key + ' in ' + line);
+    }
+    return fields;
+}
 async function untilLog(pattern, after = 0) {
     const deadline = Date.now() + 60000;
     for (;;) {
-        assert.deepEqual(game.errors, []);
-        const line = game.logs.slice(after).find(text => pattern.test(text));
+        assertHealthy();
+        const line = markers.slice(after).find(text => pattern.test(text));
         if (line) return line;
         if (Date.now() > deadline) throw Error('Missing ' + pattern + '\n' + game.logs.slice(-15).join('\n'));
         await game.page.waitForTimeout(75);
     }
 }
 async function sample(label, mode, requested, action, {scale=1, overlay=0, grade=false, size=fullSize}={}) {
-    const {page, canvas, logs, errors, selected} = game;
-    const offset = action ? logs.length : 0;
+    const {page, canvas, selected} = game;
+    const offset = action ? markers.length : 0;
     if (action) await action();
     const line = await untilLog(/\[first_light_resolution\]/, offset);
-    const fields = Object.fromEntries([...line.matchAll(/(\w+)=([^\s]+)/g)].map(m => [m[1], m[2]]));
+    const fields = fieldsOf(line);
     console.log(label, line);
     assert.equal(fields.mode, mode);
     assert.equal(fields.requested, String(requested));
@@ -121,7 +163,7 @@ async function sample(label, mode, requested, action, {scale=1, overlay=0, grade
     assert.ok(facts.colors > 256 && facts.variation > facts.width * 2, JSON.stringify(facts));
     const sha256 = createHash('sha256').update(png).digest('hex');
     evidence.frames.push({label, fields, ...facts, sha256});
-    assert.deepEqual(errors, []);
+    assertHealthy();
     return sha256;
 }
 
@@ -155,17 +197,18 @@ async function checkChange(from, to, effect) {
 try {
     await writeFile(join(web, 'index.html'), html);
     for (const ext of ['.js', '_bg.wasm']) await copyFile(join(bundle, name + ext), join(web, name + ext));
-    game = await openGame(name, [320, 180], web, backend);
-    const {page, canvas, browser, errors, selected} = game;
+    game = await openGame(name, [320, 180], web, backend, beforeLoad);
+    const {page, canvas, browser, selected} = game;
     apertures = await page.evaluateHandle(() => new Map());
     evidence.adapter = await game.adapter();
     evidence.wgpu = selected;
     evidence.browser = browser.version();
+    evidence.ready = checkReady(await untilLog(/\[first_light_3d_ready\]/), selected);
     console.log(JSON.stringify(evidence));
-    await untilLog(/\[first_light_3d_ready\]/);
     await canvas.focus();
+    const pauseOffset = markers.length;
     await page.keyboard.press('Space');
-    await untilLog(/clock paused = true, frozen_hour = 9.5000/);
+    await untilLog(/clock paused = true, frozen_hour = 9.5000/, pauseOffset);
     const cycle = () => page.keyboard.press('r');
     const pixel = await sample('pixel', 'pixel', 1);
     const native = await sample('native', 'native', 1, cycle);
@@ -211,12 +254,14 @@ try {
     const restored = await sample('restored', 'native', 4, () => page.setViewportSize(fullSize));
     assert.equal(restored, four, 'Resize changed the frozen native frame');
     assert.equal(await sample('pixel-again', 'pixel', 1, cycle), pixel, 'Round trip changed the pixel route');
-    assert.deepEqual(errors, []);
+    assertHealthy();
     await writeFile(join(dir, 'receipt.json'), JSON.stringify(evidence, null, 2) + '\n');
     console.log('M7_BROWSER_PASS', selected.backend);
 } finally {
     if (game) {
-        await writeFile(join(dir, 'console.log'), [...game.logs, ...game.errors].join('\n') + '\n');
+        const lines = [...game.logs, ...game.errors];
+        if (consoleFailure) lines.push(consoleFailure);
+        await writeFile(join(dir, 'console.log'), lines.join('\n') + '\n');
         await game.browser.close();
     }
     await rm(web, {recursive: true, force: true});
