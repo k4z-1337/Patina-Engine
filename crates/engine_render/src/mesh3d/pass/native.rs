@@ -76,11 +76,7 @@ impl Plan {
             max_edge,
             hint,
         };
-        let RenderResolution3d::Native {
-            scale_factor,
-            msaa_samples,
-        } = resolution
-        else {
+        let RenderResolution3d::Native { scale_factor, .. } = resolution else {
             return Err(refuse(
                 "native_camera_required",
                 "Choose a native-resolution camera.",
@@ -92,12 +88,9 @@ impl Plan {
                 "Set scale_factor to a finite number in [0.25, 2].",
             ));
         }
-        if !matches!(msaa_samples, 1 | 4) {
-            return Err(refuse(
-                "msaa_samples_invalid",
-                "Set msaa_samples to 1 or 4.",
-            ));
-        }
+        let msaa_samples = resolution
+            .checked_msaa_samples()
+            .ok_or_else(|| refuse("msaa_samples_invalid", "Set msaa_samples to 1 or 4."))?;
         if output.min_element() == 0 || output.max_element() > max_edge {
             return Err(refuse(
                 "native_output_invalid",
@@ -529,6 +522,13 @@ mod tests {
             assert_eq!(plan.requested_samples, 4);
             assert_eq!(plan.support.fallback_reason(), Some(reason));
             assert_eq!(plan.target.size, UVec2::new(501, 401));
+            // Fallback applies only to a valid four-sample request.
+            let single = Plan::new(&view, native(0.5, 1), 4096, support).unwrap();
+            assert_eq!((single.requested_samples, single.target.samples), (1, 1));
+            let invalid = native(0.5, 8);
+            let err = Plan::new(&view, invalid, 4096, support).unwrap_err();
+            assert_eq!(err.code, "msaa_samples_invalid");
+            assert_eq!(err.resolution, invalid);
         }
     }
 
@@ -544,8 +544,11 @@ mod tests {
             (native(2.01, 1), "native_scale_invalid"),
             (native(f32::NAN, 1), "native_scale_invalid"),
             (native(f32::INFINITY, 1), "native_scale_invalid"),
+            (native(0.0, 2), "native_scale_invalid"),
+            (native(1.0, 0), "msaa_samples_invalid"),
             (native(1.0, 2), "msaa_samples_invalid"),
             (native(1.0, 8), "msaa_samples_invalid"),
+            (native(1.0, u32::MAX), "msaa_samples_invalid"),
             (native(2.0, 4), "native_target_too_large"),
         ] {
             let err = Plan::new(&view, request, 1024, SUPPORT).unwrap_err();

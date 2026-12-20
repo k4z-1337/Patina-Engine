@@ -15,6 +15,11 @@ All notable changes to the engine repository are documented in this file.
   `RenderFrameStats` or `Mesh3dFrameStats` with struct literals can use
   `..Default::default()` for the new fields. No project data changes.
   Try the resolution, scale, sprite and grade controls in `first_light_3d`.
+  **Breaking Rust API change.** Replace `resolution.sanitized_msaa_samples()`
+  with `resolution.checked_msaa_samples()` and handle `None` as an invalid
+  request. The old helper rounded 2 to 1 and 8 to 4. The replacement returns
+  `Some(1)` for pixel art and accepts exactly 1 or 4 in native mode. Check
+  `Renderer::mesh3d_stats()` for the actual sample count after device fallback.
 
 - The project chooser, scene list, inspector, script tabs and custom title
   bar share a new desktop layout. Open Stats for

@@ -11361,4 +11361,10 @@ preferences, bar and UI checks at `750f0740`.
 Native target errors log once per uninterrupted error code. A mesh limit
 logs again when the resource changes. Each rejected frame still reports
 its current request, even during a resize. The M7 GPU test checks the
-actual log records, recovery and deactivation. Review remains open.
+actual log records, recovery and deactivation. It also verifies the first
+direct 4× MSAA resolve after a resize and overwrites deliberately different
+bar pixels on a reused target.
+
+The renderer now uses `RenderResolution3d::checked_msaa_samples()`. See
+the [Rust migration](../CHANGELOG.md#unreleased) for the removed rounding
+helper. Device fallback applies only to valid requests. Review remains open.
