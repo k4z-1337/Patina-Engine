@@ -21,27 +21,6 @@ pub(crate) struct Workspace {
     hide_spline_gizmos: bool,
     pub window: Window,
     pub pending_window: Option<Window>,
-    pub(super) tab_returns:
-        std::collections::BTreeMap<(u64, u64), crate::project_files::OpenTabKind>,
-}
-
-const MAX_TAB_RETURNS: usize = 4096;
-
-impl Workspace {
-    pub(super) fn remember_tab_return(
-        &mut self,
-        origin: u64,
-        entry: u64,
-        tab: crate::project_files::OpenTabKind,
-    ) {
-        if !self.tab_returns.contains_key(&(origin, entry))
-            && self.tab_returns.len() >= MAX_TAB_RETURNS
-            && let Some(&oldest) = self.tab_returns.keys().next()
-        {
-            self.tab_returns.remove(&oldest);
-        }
-        self.tab_returns.insert((origin, entry), tab);
-    }
 }
 
 macro_rules! mapping {
@@ -93,16 +72,19 @@ impl StudioState {
     }
 
     pub(crate) fn active_map_tab_focused(&self) -> bool {
-        self.files
-            .open_tabs
-            .get(self.files.active_tab)
-            .is_none_or(|tab| {
-                matches!(
-                    tab,
-                    crate::project_files::OpenTabKind::MapScene { rel_path }
-                        if *rel_path == self.current_map_path()
-                )
-            })
+        (self.pie.is_some()
+            || self.scripts.surface != crate::script_workspace::WorkspaceSurface::Script)
+            && self
+                .files
+                .open_tabs
+                .get(self.files.active_tab)
+                .is_none_or(|tab| {
+                    matches!(
+                        tab,
+                        crate::project_files::OpenTabKind::MapScene { rel_path }
+                            if *rel_path == self.current_map_path()
+                    )
+                })
     }
 
     pub(super) fn studio_busy_for_tab_switch(&self) -> bool {
@@ -151,7 +133,7 @@ impl StudioState {
             bounds: camera.show_bounds,
             camera_frame: camera.show_camera_frame,
             zoom: zoom_at(camera.zoom_index),
-            active_tab: true,
+            active_tab: self.active_map_tab_focused(),
             playing: self.pie.is_some(),
             comment_paused: self.comment_paused(),
             hidden_layers: self.view.layers.hidden,

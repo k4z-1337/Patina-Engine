@@ -1685,11 +1685,11 @@ impl StudioState {
     /// Inspector's Edit script and its starter templates, and switching to a Script tab all go
     /// through this. Retain the guard through the caller's template or tab change.
     #[cfg(not(target_family = "wasm"))]
-    fn load_unheld_script(
+    pub(super) fn load_unheld_script_quiet(
         &mut self,
         rel: &str,
     ) -> Result<Option<engine_upgrade::fs::ProjectRead>, String> {
-        let generation = self.active_project_read().map_err(|e| e.to_string())?;
+        let generation = self.project_generation_guard().map_err(|e| e.to_string())?;
         if self.scripts.drafts.documents.contains_key(rel) {
             return Ok(generation);
         }
@@ -1712,13 +1712,21 @@ impl StudioState {
                 // Establish the recovery root for the new draft the caller creates.
                 self.scripts.drafts.loaded_from(&root);
             }
-            Err(refusal) => {
-                self.last_error_banner = Some(refusal.message.clone());
-                self.log(LogLevel::Error, refusal.message.clone());
-                return Err(refusal.message);
-            }
+            Err(refusal) => return Err(refusal.message),
         }
         Ok(generation)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn load_unheld_script(
+        &mut self,
+        rel: &str,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, String> {
+        let _ = self.active_project_read().map_err(|e| e.to_string())?;
+        self.load_unheld_script_quiet(rel).inspect_err(|msg| {
+            self.last_error_banner = Some(msg.clone());
+            self.log(LogLevel::Error, msg.clone());
+        })
     }
 
     /// The project validation reads files from, and Play reads a script Studio does not hold.
@@ -4383,6 +4391,33 @@ impl StudioState {
                 crate::project_upgrade::message(error)
             ))
         })
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn quiet_project_read(
+        &self,
+        root: &Path,
+    ) -> Result<Option<engine_upgrade::fs::ProjectRead>, SceneSdkError> {
+        let check_root = if root.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            root
+        };
+        let read = engine_upgrade::fs::project_read_if_present(check_root).map_err(|e| {
+            SceneSdkError::Io(format!(
+                "{}: {}",
+                check_root.display(),
+                crate::project_upgrade::message(e)
+            ))
+        })?;
+        if self.generation_changed(root, read.as_ref())? {
+            return Err(SceneSdkError::Io(format!(
+                "{}: {}",
+                root.display(),
+                self.changed_project_error()
+            )));
+        }
+        Ok(read)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -7057,6 +7092,14 @@ end
 
     /// Switches the viewport document without changing the selected tab or writing any files.
     pub(crate) fn activate_map_document(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+        self.activate_map_document_inner(rel, false)
+    }
+
+    pub(super) fn activate_map_document_quiet(&mut self, rel: &str) -> Result<(), SceneSdkError> {
+        self.activate_map_document_inner(rel, true)
+    }
+
+    fn activate_map_document_inner(&mut self, rel: &str, quiet: bool) -> Result<(), SceneSdkError> {
         let current = self.current_map_path();
         if current == rel {
             return Ok(());
@@ -7068,8 +7111,14 @@ end
                 .project_root
                 .clone()
                 .unwrap_or_else(|| self.scene_read_root(Path::new(rel)));
-            self.checked_project_read(&root)?
+            if quiet {
+                self.quiet_project_read(&root)?
+            } else {
+                self.checked_project_read(&root)?
+            }
         };
+        #[cfg(target_family = "wasm")]
+        let _ = quiet;
         // The outgoing map is dropped below unless a tab still holds it: count it first.
         self.first_steps();
         let mut next = if let Some(map) = self.parked_maps.remove(rel) {
@@ -7517,6 +7566,63 @@ end
         self.files.active_tab = tab_index;
     }
 
+    /// Fallible, banner-free tab switch used by viewport tab-focus undo so a refused target never
+    /// consumes a view revision or mutates Studio's error banner or console log.
+    pub(super) fn try_activate_open_tab(
+        &mut self,
+        tab_index: usize,
+    ) -> Result<(), engine_scene::viewport::ViewError> {
+        let tab = self
+            .files
+            .open_tabs
+            .get(tab_index)
+            .cloned()
+            .ok_or_else(|| engine_scene::viewport::ViewError {
+                code: "studio_tab_switch_failed",
+                path: "ops",
+                expected: "an open Studio tab".into(),
+                got: tab_index.to_string(),
+                hint: "Read viewport again.",
+            })?;
+        match tab {
+            OpenTabKind::MapScene { rel_path } => {
+                self.activate_map_document_quiet(&rel_path).map_err(|err| {
+                    engine_scene::viewport::ViewError {
+                        code: "studio_tab_switch_failed",
+                        path: "ops",
+                        expected: "an openable project map tab".into(),
+                        got: err.to_string(),
+                        hint: "Reopen or upgrade the project in Studio and retry.",
+                    }
+                })?;
+                self.scripts.surface = WorkspaceSurface::Map;
+            }
+            OpenTabKind::Script { rel_path } => {
+                #[cfg(not(target_family = "wasm"))]
+                self.load_unheld_script_quiet(&rel_path).map_err(|err| {
+                    engine_scene::viewport::ViewError {
+                        code: "studio_tab_switch_failed",
+                        path: "ops",
+                        expected: "a readable project script tab".into(),
+                        got: err,
+                        hint: "Restore or fix the script file in Studio before returning to its tab.",
+                    }
+                })?;
+                if self.files.split_script_beside_map {
+                    self.scripts.open_script(&rel_path, self.selected_entity);
+                    self.scripts.surface = WorkspaceSurface::Map;
+                } else {
+                    self.scripts.open_script(&rel_path, self.selected_entity);
+                }
+            }
+            OpenTabKind::AssetPreview { .. } => {
+                self.scripts.surface = WorkspaceSurface::Map;
+            }
+        }
+        self.files.active_tab = tab_index;
+        Ok(())
+    }
+
     /// Shows another document when a caller made refused Script tab `refused` active (closing the
     /// active tab beside it makes it next). It tries the current map's tab, then the other map
     /// tabs, then the other tabs that open without a refusal (not a Script tab Studio holds no
@@ -7639,7 +7745,7 @@ end
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
+    pub(crate) fn discard_map_document(&mut self) -> Result<(), SceneSdkError> {
         // Reopen only scene data. Loading the whole project would replace sibling script drafts.
         let root = self.scene_read_root(&self.scene_path);
         let _generation = self.checked_project_read(&root)?;
@@ -8716,6 +8822,10 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             self.scripts.active_script = Some(new_norm.to_owned());
         }
         self.prefab_drafts.relocated(old_norm, new_norm);
+        self.view.rename_tab_returns(old_norm, new_norm);
+        for parked in self.parked_maps.values_mut() {
+            parked.view.rename_tab_returns(old_norm, new_norm);
+        }
         #[cfg(not(target_family = "wasm"))]
         self.prefabs.relocate_project_prefab(old_norm, new_norm);
         #[cfg(not(target_family = "wasm"))]
