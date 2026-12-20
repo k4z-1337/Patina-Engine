@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Serialized as an [x,y] pair. Ordering is x, then y.
+/// Serialized as an `[x,y]` pair. Ordering is x, then y.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Cell(pub [i32; 2]);

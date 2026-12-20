@@ -1,6 +1,10 @@
-//! `Route A2` (`PixelArtSceneTarget`) `Opaque3d` render pass, stabilized 1/2-cascade
+//! Pixel-art and native `Opaque3d` passes, stabilized 1/2-cascade
 //! `Depth24Plus` + `sampler_comparison` directional shadow prepass (`M4`), frustum culling, and
-//! WebGL2-safe instanced batching (`ADR-0010` §4.1.2 & §4.3).
+//! WebGL2-safe instanced batching (`ADR-0010` §§4.1–4.3).
+
+mod limits;
+mod native;
+mod screen;
 
 use std::ops::Range;
 
@@ -21,6 +25,56 @@ use super::extract::{
 use super::gpu_cache::Mesh3dGpuCache;
 use crate::gpu::GpuContext;
 use crate::scene_target::SceneTarget;
+
+pub use limits::Mesh3dLimitError;
+pub use native::NativeTargetError;
+
+/// Uniform layouts are fixed Pod records, all below the WebGL2 uniform limit.
+/// The alignment and exact byte sizes are asserted by the shader ABI tests.
+fn uniform_bytes<T: Pod>() -> u64 {
+    u64::try_from(std::mem::size_of::<T>()).expect("fixed shader uniform fits the GPU byte domain")
+}
+pub(crate) use native::Plan as NativePlan;
+pub(crate) const NATIVE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24Plus;
+
+// Pixel art shares the sprite depth/stencil attachment. Native colour and
+// depth are isolated and discard depth, even at one sample.
+#[derive(Clone, Copy)]
+enum WorldTarget {
+    Pixel,
+    Native,
+    Native4,
+}
+impl WorldTarget {
+    fn from_stats(stats: &Mesh3dFrameStats) -> Self {
+        if stats.native_size == UVec2::ZERO {
+            Self::Pixel
+        } else if stats.msaa_samples == 4 {
+            Self::Native4
+        } else {
+            Self::Native
+        }
+    }
+
+    fn slot(self) -> usize {
+        match self {
+            Self::Pixel => 0,
+            Self::Native => 1,
+            Self::Native4 => 2,
+        }
+    }
+
+    fn samples(self) -> u32 {
+        if matches!(self, Self::Native4) { 4 } else { 1 }
+    }
+
+    fn depth(self) -> wgpu::TextureFormat {
+        match self {
+            Self::Pixel => SceneTarget::DEPTH_FORMAT,
+            Self::Native | Self::Native4 => NATIVE_DEPTH_FORMAT,
+        }
+    }
+}
 
 /// WGSL source of the 3D surface, stabilized `3×3` PCF shadow-receiver, & analytical height-fog shader (`mesh3d.wgsl`).
 pub const MESH3D_WGSL: &str = include_str!("../shaders/mesh3d.wgsl");
@@ -46,8 +100,28 @@ pub enum Tonemap3d {
 /// Per-frame 3D counters stored in `RenderResources` when `mesh3d` is enabled.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Mesh3dFrameStats {
-    /// Whether `Route A2` (`Opaque3d` into `SceneTarget`) executed this frame.
+    /// Failed instance or draw preflight. No part of this frame was drawn.
+    pub limit_error: Option<Mesh3dLimitError>,
+    /// Whether a pixel-art or native 3D camera owns the frame.
     pub active: bool,
+    /// Physical 3D colour/depth dimensions before any resampling. Zero outside Route B.
+    pub native_size: UVec2,
+    /// Actual main colour and depth sample count (1 or 4). Zero when inactive.
+    pub msaa_samples: u32,
+    /// The native attachment set was allocated or replaced this frame.
+    pub native_targets_rebuilt: bool,
+    /// A scaled 3D intermediate is resampled into the output-sized post target.
+    pub native_resampled: bool,
+    /// Requested render scale for a native camera. The actual dimensions are in native_size.
+    pub requested_scale: f32,
+    /// Requested sample count before device negotiation.
+    pub requested_samples: u32,
+    /// Four-sample capabilities of the active renderer for native 3D.
+    pub msaa4_support: crate::Msaa4Support,
+    /// Stable reason the native camera used a single sample, when requested 4× was unavailable.
+    pub msaa_fallback: Option<&'static str>,
+    /// Additional native draws for the camera background or resolution conversion.
+    pub native_aux_draws: u32,
     /// Submesh instances drawn in the main colour pass after frustum culling.
     pub drawn_submeshes: u32,
     /// Submesh instances culled by [`Frustum3d`] in the main colour pass.
@@ -95,6 +169,19 @@ pub struct Mesh3dFrameStats {
     /// calls executed this frame (`0` on steady-state disabled/absent frames, `1` on an enabled ->
     /// disabled zeroing transition, `1` when sky or height fog is active, `M6`).
     pub atmosphere_ubo_writes: u32,
+}
+
+impl Mesh3dFrameStats {
+    /// Keep the full error for this frame. A changing instance count alone
+    /// should not log another line while the same resource stays over budget.
+    fn record_limit_error(
+        &mut self,
+        previous: Option<Mesh3dLimitError>,
+        error: Mesh3dLimitError,
+    ) -> bool {
+        self.limit_error = Some(error);
+        previous.is_none_or(|last| last.resource != error.resource)
+    }
 }
 
 /// Alias exposing 3D frame & directional shadow statistics (`ADR-0010` Milestone `M4`).
@@ -176,6 +263,7 @@ impl CompiledSkyPipeline3d {
         frame_buffer: &wgpu::Buffer,
         lights_buffer: &wgpu::Buffer,
         atmosphere_buffer: &wgpu::Buffer,
+        target: WorldTarget,
     ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mesh3d_sky_bgl"),
@@ -186,10 +274,9 @@ impl CompiledSkyPipeline3d {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            Frame3dUniform,
-                        >()
-                            as u64),
+                        min_binding_size: std::num::NonZeroU64::new(
+                            uniform_bytes::<Frame3dUniform>(),
+                        ),
                     },
                     count: None,
                 },
@@ -199,10 +286,9 @@ impl CompiledSkyPipeline3d {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                        min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                             LightRig3dUniform,
-                        >()
-                            as u64),
+                        >()),
                     },
                     count: None,
                 },
@@ -212,10 +298,9 @@ impl CompiledSkyPipeline3d {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                        min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                             Atmosphere3dUniform,
-                        >()
-                            as u64),
+                        >()),
                     },
                     count: None,
                 },
@@ -265,13 +350,16 @@ impl CompiledSkyPipeline3d {
                 ..Default::default()
             },
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: SceneTarget::DEPTH_FORMAT,
+                format: target.depth(),
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: target.samples(),
+                ..Default::default()
+            },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_sky"),
@@ -305,14 +393,6 @@ impl PipelineKey3d {
         (usize::from(self.alpha_blend) << 2)
             | (usize::from(self.double_sided) << 1)
             | usize::from(self.mirrored_cw)
-    }
-
-    fn from_index(idx: usize) -> Self {
-        Self {
-            mirrored_cw: (idx & 1) != 0,
-            double_sided: (idx & 2) != 0,
-            alpha_blend: (idx & 4) != 0,
-        }
     }
 }
 
@@ -556,10 +636,9 @@ impl CompiledShadowPipelines3d {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                        min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                             ShadowCascadeUniform,
-                        >()
-                            as u64),
+                        >()),
                     },
                     count: None,
                 }],
@@ -572,7 +651,7 @@ impl CompiledShadowPipelines3d {
                     } else {
                         "mesh3d_shadow_cascade1_ubo"
                     }),
-                    size: std::mem::size_of::<ShadowCascadeUniform>() as u64,
+                    size: uniform_bytes::<ShadowCascadeUniform>(),
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
@@ -627,9 +706,12 @@ impl CompiledShadowPipelines3d {
     }
 
     fn compiled_variant_count(&self) -> u32 {
-        let opaque = self.opaque_pipelines.iter().filter(|p| p.is_some()).count();
-        let mask = self.mask_pipelines.iter().filter(|p| p.is_some()).count();
-        (opaque + mask) as u32
+        // Exactly four slots per array.
+        self.opaque_pipelines
+            .iter()
+            .chain(&self.mask_pipelines)
+            .filter(|p| p.is_some())
+            .fold(0u32, |total, _| total + 1)
     }
 
     fn ensure_variant(&mut self, device: &wgpu::Device, key: ShadowPipelineKey3d) {
@@ -676,9 +758,12 @@ pub struct Mesh3dState {
     _fallback_shadow_tex: wgpu::Texture,
     fallback_shadow_view: wgpu::TextureView,
     shadow_binding: shadow_binding::FrameShadowBinding3d,
-    pipelines: [wgpu::RenderPipeline; 8],
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: [[Option<wgpu::RenderPipeline>; 8]; 3],
+    native: native::NativeState,
     shadow_pipelines: Option<CompiledShadowPipelines3d>,
-    sky_pipeline: Option<CompiledSkyPipeline3d>,
+    sky_pipelines: [Option<CompiledSkyPipeline3d>; 3],
     sky_active: bool,
     opaque_batch_count: usize,
     warned_unplannable_shadows: bool,
@@ -688,7 +773,6 @@ pub struct Mesh3dState {
     scratch_shadow: Vec<PreparedShadowDraw3d>,
     shadow_batches: [Vec<ShadowBatch3d>; MAX_DIRECTIONAL_SHADOW_CASCADES],
     instance_buffer: wgpu::Buffer,
-    instance_capacity: usize,
     instances: Vec<MeshInstanceGpu>,
     scratch_local_lights: Vec<(f32, u64, usize)>,
     scratch_opaque: Vec<PreparedDraw3d>,
@@ -703,7 +787,7 @@ impl std::fmt::Debug for Mesh3dState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mesh3dState")
             .field("cache", &self.cache)
-            .field("instance_capacity", &self.instance_capacity)
+            .field("instance_buffer_bytes", &self.instance_buffer.size())
             .field("active_shadow_cascades", &self.active_shadow_cascades)
             .field("stats", &self.stats)
             .finish_non_exhaustive()
@@ -800,11 +884,10 @@ impl Mesh3dState {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                                 Frame3dUniform,
                             >(
-                            )
-                                as u64),
+                            )),
                         },
                         count: None,
                     },
@@ -814,11 +897,10 @@ impl Mesh3dState {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                                 LightRig3dUniform,
                             >(
-                            )
-                                as u64),
+                            )),
                         },
                         count: None,
                     },
@@ -844,11 +926,10 @@ impl Mesh3dState {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                                 Shadow3dUniform,
                             >(
-                            )
-                                as u64),
+                            )),
                         },
                         count: None,
                     },
@@ -858,11 +939,10 @@ impl Mesh3dState {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            min_binding_size: std::num::NonZeroU64::new(uniform_bytes::<
                                 Atmosphere3dUniform,
                             >(
-                            )
-                                as u64),
+                            )),
                         },
                         count: None,
                     },
@@ -871,13 +951,13 @@ impl Mesh3dState {
 
         let frame_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh3d_frame_ubo"),
-            size: std::mem::size_of::<Frame3dUniform>() as u64,
+            size: uniform_bytes::<Frame3dUniform>(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let lights_buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mesh3d_lights_ubo"),
-            size: std::mem::size_of::<LightRig3dUniform>() as u64,
+            size: uniform_bytes::<LightRig3dUniform>(),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -962,13 +1042,8 @@ impl Mesh3dState {
                 immediate_size: 0,
             });
 
-        let pipelines = std::array::from_fn(|idx| {
-            let key = PipelineKey3d::from_index(idx);
-            create_mesh3d_pipeline(&gpu.device, &shader, &pipeline_layout, key)
-        });
-
-        let initial_cap = 64usize;
-        let instance_buffer = create_instance_buffer(&gpu.device, initial_cap);
+        let initial_bytes = (64 * MeshInstanceGpu::STRIDE).min(gpu.device.limits().max_buffer_size);
+        let instance_buffer = create_instance_buffer(&gpu.device, initial_bytes);
 
         Self {
             cache,
@@ -983,9 +1058,12 @@ impl Mesh3dState {
             _fallback_shadow_tex: fallback_shadow_tex,
             fallback_shadow_view,
             shadow_binding,
-            pipelines,
+            shader,
+            pipeline_layout,
+            pipelines: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            native: native::NativeState::default(),
             shadow_pipelines: None,
-            sky_pipeline: None,
+            sky_pipelines: [None, None, None],
             sky_active: false,
             opaque_batch_count: 0,
             warned_unplannable_shadows: false,
@@ -995,7 +1073,6 @@ impl Mesh3dState {
             scratch_shadow: Vec::new(),
             shadow_batches: [Vec::new(), Vec::new()],
             instance_buffer,
-            instance_capacity: initial_cap,
             instances: Vec::new(),
             scratch_local_lights: Vec::new(),
             scratch_opaque: Vec::new(),
@@ -1025,6 +1102,7 @@ impl Mesh3dState {
     /// Resets per-frame stats and immediately drops any resident `Depth24Plus` shadow atlas
     /// (rebinding the `1×1` fallback depth view) when a frame renders pure 2D after an earlier 3D frame.
     pub fn reset_inactive_frame(&mut self, device: &wgpu::Device) {
+        self.native.release_targets();
         self.active_shadow_cascades = 0;
         self.sky_active = false;
         self.opaque_batch_count = 0;
@@ -1073,6 +1151,58 @@ impl Mesh3dState {
         viewport_clear: Color,
         assets: &AssetServer,
     ) -> Mesh3dFrameStats {
+        self.native.release_targets();
+        self.prepare_frame(
+            gpu,
+            extracted,
+            scene_target.logical_size(),
+            viewport_clear,
+            assets,
+            None,
+        )
+    }
+
+    // Both routes share the camera, culling, light and shadow calculations. Keep the
+    // projection tied to the displayed aperture, independent of render-scale rounding.
+    fn prepare_frame(
+        &mut self,
+        gpu: &GpuContext,
+        extracted: &ExtractedScene3d,
+        aperture: UVec2,
+        viewport_clear: Color,
+        assets: &AssetServer,
+        native_plan: Option<NativePlan>,
+    ) -> Mesh3dFrameStats {
+        match self.try_prepare_frame(
+            gpu,
+            extracted,
+            aperture,
+            viewport_clear,
+            assets,
+            native_plan,
+        ) {
+            Ok(frame) => self.stats = frame,
+            Err(error) => {
+                let previous = self.stats.limit_error;
+                self.reset_inactive_frame(&gpu.device);
+                self.batches.clear();
+                if self.stats.record_limit_error(previous, error) {
+                    log::error!("{error}");
+                }
+            }
+        }
+        self.stats
+    }
+
+    fn try_prepare_frame(
+        &mut self,
+        gpu: &GpuContext,
+        extracted: &ExtractedScene3d,
+        aperture: UVec2,
+        viewport_clear: Color,
+        assets: &AssetServer,
+        native_plan: Option<NativePlan>,
+    ) -> Result<Mesh3dFrameStats, Mesh3dLimitError> {
         self.instances.clear();
         self.scratch_opaque.clear();
         self.scratch_blend.clear();
@@ -1085,8 +1215,8 @@ impl Mesh3dState {
         self.opaque_batch_count = 0;
         self.clear_color = extracted.resolve_clear_color(viewport_clear);
 
-        let inner = scene_target.logical_size().max(UVec2::ONE);
-        let aspect = inner.x as f32 / inner.y as f32;
+        let inner = aperture.max(UVec2::ONE).as_vec2();
+        let aspect = inner.x / inner.y;
         let cam = &extracted.camera.camera;
         let cam_tr = &extracted.camera.transform;
         let view = Camera3d::view_matrix(cam_tr);
@@ -1109,8 +1239,8 @@ impl Mesh3dState {
                 cam_tr.position.z,
                 cam.exposure.max(1e-4),
             ],
-            viewport_near_far: [inner.x as f32, inner.y as f32, near, far],
-            // `SceneTarget` is raw `Rgba8Unorm`, so `encode_srgb = 1` (`ADR-0010` §5.2).
+            viewport_near_far: [inner.x, inner.y, near, far],
+            // Both colour targets are raw `Rgba8Unorm`, so `encode_srgb = 1` (`ADR-0010` §5.2).
             flags: [self.tonemap as u32, 1, 0, 0],
         };
         gpu.queue
@@ -1149,7 +1279,7 @@ impl Mesh3dState {
                 center: loc.position_yup,
                 radius: loc.radius_m,
             }) {
-                culled_local_lights += 1;
+                culled_local_lights = limits::add(culled_local_lights, 1, "culled_local_lights")?;
                 continue;
             }
             let dist_sq = (loc.position_yup - cam_pos).length_squared();
@@ -1163,7 +1293,10 @@ impl Mesh3dState {
         });
         let in_frustum_locals = self.scratch_local_lights.len();
         let local_count = in_frustum_locals.min(MAX_LOCAL_LIGHTS_3D);
-        let capped_local_lights = (in_frustum_locals - local_count) as u32;
+        let capped_local_lights =
+            limits::count(in_frustum_locals - local_count, "capped_local_lights")?;
+        let directional_lights = limits::count(dir_count, "directional_lights")?;
+        let packed_local_count = limits::count(local_count, "local_lights")?;
         let mut local_lights = [LocalLight3dUniform::zeroed(); MAX_LOCAL_LIGHTS_3D];
         for (slot, &(_, _, src_idx)) in self
             .scratch_local_lights
@@ -1223,7 +1356,7 @@ impl Mesh3dState {
                 rig.ref_wrap,
                 rig.ref_sun_bands as f32,
             ],
-            counts: [dir_count as u32, local_count as u32, 0, 0],
+            counts: [directional_lights, packed_local_count, 0, 0],
             dir_directions,
             dir_colors,
             local_lights,
@@ -1309,7 +1442,7 @@ impl Mesh3dState {
             for sm in &gpu_mesh.submeshes {
                 let world_aabb = sm.local_aabb.transformed(item.world_matrix);
                 if !frustum.intersects_aabb(&world_aabb) {
-                    culled_submeshes += 1;
+                    culled_submeshes = limits::add(culled_submeshes, 1, "culled_submeshes")?;
                     continue;
                 }
                 let mat_id = item
@@ -1369,8 +1502,20 @@ impl Mesh3dState {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        for draw in self.scratch_opaque.iter().chain(self.scratch_blend.iter()) {
-            let inst_idx = self.instances.len() as u32;
+        let max_buffer = gpu.device.limits().max_buffer_size;
+        let ordered = self.scratch_opaque.iter().chain(&self.scratch_blend);
+        let main_count = self
+            .scratch_opaque
+            .len()
+            .checked_add(self.scratch_blend.len())
+            .ok_or(Mesh3dLimitError {
+                resource: "instances",
+                requested: None,
+                maximum: u64::from(u32::MAX),
+            })?;
+        let indices = limits::instance_range(0, main_count, max_buffer)?;
+        let drawn_main_submeshes = indices.end;
+        for (inst_idx, draw) in indices.zip(ordered) {
             self.instances.push(draw.instance);
             let can_coalesce = !draw.pipeline.alpha_blend
                 && self.batches.last().is_some_and(|last| {
@@ -1408,14 +1553,6 @@ impl Mesh3dState {
             .map(SkyDomeSettings3d::sanitized);
         let sky_enabled = sky_cfg_opt.is_some_and(|s| s.enabled)
             && !matches!(cam.sky_mode, SkyMode3d::Transparent);
-        if sky_enabled && self.sky_pipeline.is_none() {
-            self.sky_pipeline = Some(CompiledSkyPipeline3d::new(
-                &gpu.device,
-                &self.frame_buffer,
-                &self.lights_buffer,
-                &self.atmosphere_buffer,
-            ));
-        }
         self.sky_active = sky_enabled;
 
         let fog_cfg_opt = extracted
@@ -1540,25 +1677,11 @@ impl Mesh3dState {
             atmosphere_ubo_writes += 1;
         }
 
-        let drawn_main_submeshes = self.instances.len() as u32;
         let mut shadow_passes = 0u32;
         let mut shadow_caster_draws = 0u32;
         let mut shadow_ubo_writes = 0u32;
 
         if let Some((shadow_dir_idx, plan)) = shadow_selection {
-            // Ensure single-sampled (`sample_count: 1`) `Depth24Plus` shadow atlas matches `plan.atlas_size`
-            // and rebinds `frame_bind_group` atomically via `FrameShadowBinding3d::bind_atlas`.
-            self.shadow_binding.bind_atlas(
-                &gpu.device,
-                &self.frame_layout,
-                &self.frame_buffer,
-                &self.lights_buffer,
-                &self.shadow_comp_sampler,
-                &self.shadow_buffer,
-                &self.atmosphere_buffer,
-                plan.atlas_size,
-            );
-
             // Lazily initialize `shadow3d.wgsl` on the first shadowed frame; invalidate cached
             // pipeline slots only when `(constant_depth_bias, slope_depth_bias.to_bits())` changes
             // (receiver & normal-offset biases live purely in `Shadow3dUniform`), compiling only
@@ -1614,8 +1737,8 @@ impl Mesh3dState {
                 ],
                 flags: [
                     1,
-                    plan.cascade_count as u32,
-                    shadow_dir_idx as u32,
+                    limits::count(plan.cascade_count, "shadow_cascades")?,
+                    limits::count(shadow_dir_idx, "shadow_directional_index")?,
                     u32::from(plan.pcf_3x3),
                 ],
             };
@@ -1625,7 +1748,7 @@ impl Mesh3dState {
             shadow_ubo_writes += 1;
 
             self.active_shadow_cascades = plan.cascade_count;
-            shadow_passes = plan.cascade_count as u32;
+            shadow_passes = limits::count(plan.cascade_count, "shadow_cascades")?;
 
             for ci in 0..plan.cascade_count {
                 let cascade = &plan.cascades[ci];
@@ -1701,8 +1824,12 @@ impl Mesh3dState {
                         ))
                 });
 
-                for sdraw in &self.scratch_shadow {
-                    let inst_idx = self.instances.len() as u32;
+                let indices = limits::instance_range(
+                    self.instances.len(),
+                    self.scratch_shadow.len(),
+                    max_buffer,
+                )?;
+                for (inst_idx, sdraw) in indices.zip(&self.scratch_shadow) {
                     self.instances.push(sdraw.instance);
                     let can_coalesce = self.shadow_batches[ci].last().is_some_and(|last| {
                         last.pipeline == sdraw.pipeline
@@ -1730,7 +1857,11 @@ impl Mesh3dState {
                 for sbatch in &self.shadow_batches[ci] {
                     sp.ensure_variant(&gpu.device, sbatch.pipeline);
                 }
-                shadow_caster_draws += self.shadow_batches[ci].len() as u32;
+                shadow_caster_draws = limits::add(
+                    shadow_caster_draws,
+                    limits::count(self.shadow_batches[ci].len(), "shadow_draws")?,
+                    "shadow_draws",
+                )?;
             }
         } else {
             // Immediately release any resident `Depth24Plus` shadow atlas and rebind the `1×1`
@@ -1755,11 +1886,20 @@ impl Mesh3dState {
             }
         }
 
-        if self.instances.len() > self.instance_capacity {
-            self.instance_capacity = self.instances.len().next_power_of_two();
-            self.instance_buffer = create_instance_buffer(&gpu.device, self.instance_capacity);
-        }
+        let draw_calls = limits::add(
+            limits::count(self.batches.len(), "draws")?,
+            u32::from(self.sky_active),
+            "draws",
+        )?;
+        limits::add(draw_calls, shadow_caster_draws, "total_mesh_draws")?;
         if !self.instances.is_empty() {
+            let size = limits::allocation_bytes(
+                limits::count(self.instances.len(), "instances")?,
+                max_buffer,
+            )?;
+            if self.instance_buffer.size() < size {
+                self.instance_buffer = create_instance_buffer(&gpu.device, size);
+            }
             gpu.queue.write_buffer(
                 &self.instance_buffer,
                 0,
@@ -1767,17 +1907,64 @@ impl Mesh3dState {
             );
         }
 
+        // The colour pass and all shadow cascades share one instance buffer.
+        // Allocate attachments only after the combined stream and draw counts fit.
+        let stats = match native_plan {
+            Some(plan) => self
+                .native
+                .prepare(gpu, plan, viewport_clear, self.clear_color),
+            None => Mesh3dFrameStats {
+                msaa_samples: 1,
+                requested_samples: 1,
+                ..Default::default()
+            },
+        };
+        if let Some((_, plan)) = shadow_selection {
+            self.shadow_binding.bind_atlas(
+                &gpu.device,
+                &self.frame_layout,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.shadow_comp_sampler,
+                &self.shadow_buffer,
+                &self.atmosphere_buffer,
+                plan.atlas_size,
+            );
+        }
+        let target = WorldTarget::from_stats(&stats);
+        for batch in &self.batches {
+            self.pipelines[target.slot()][batch.pipeline.index()].get_or_insert_with(|| {
+                create_mesh3d_pipeline(
+                    &gpu.device,
+                    &self.shader,
+                    &self.pipeline_layout,
+                    batch.pipeline,
+                    target,
+                )
+            });
+        }
+        let sky_pipeline = &mut self.sky_pipelines[target.slot()];
+        if sky_enabled && sky_pipeline.is_none() {
+            *sky_pipeline = Some(CompiledSkyPipeline3d::new(
+                &gpu.device,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.atmosphere_buffer,
+                target,
+            ));
+        }
+
         let shadow_atlas_bytes = self.shadow_binding.resident_atlas_bytes();
 
-        let sky_drawn = self.sky_active && self.sky_pipeline.is_some();
+        let sky_drawn = self.sky_active;
 
-        self.stats = Mesh3dFrameStats {
+        Ok(Mesh3dFrameStats {
             active: true,
             drawn_submeshes: drawn_main_submeshes,
             culled_submeshes,
-            draw_calls: self.batches.len() as u32 + u32::from(sky_drawn),
-            directional_lights: dir_count as u32,
-            local_lights: local_count as u32,
+            draw_calls,
+            directional_lights,
+            local_lights: packed_local_count,
             culled_local_lights,
             capped_local_lights,
             shadow_passes,
@@ -1790,11 +1977,11 @@ impl Mesh3dState {
             shadow_atlas_bytes,
             shadow_ubo_writes,
             sky_drawn,
-            sky_pipeline_compiled: self.sky_pipeline.is_some(),
+            sky_pipeline_compiled: self.sky_pipelines.iter().any(Option::is_some),
             active_fog_density,
             atmosphere_ubo_writes,
-        };
-        self.stats
+            ..stats
+        })
     }
 
     /// Encodes `RenderPhase::Opaque3d` (`Route A2`):
@@ -1805,6 +1992,48 @@ impl Mesh3dState {
     ///    and `Depth24Plus` (`1.0`), restricts viewport & scissor to the inner `W*D × H*D` region
     ///    at offset `(1, 1)`, and records all main 3D instanced draws.
     pub fn encode_route_a2(&self, encoder: &mut wgpu::CommandEncoder, scene: &SceneTarget) -> u32 {
+        let shadow_draws = self.encode_shadows(encoder);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("opaque_3d_route_a2_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene.color_view(),
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(self.clear_color.r),
+                        g: f64::from(self.clear_color.g),
+                        b: f64::from(self.clear_color.b),
+                        a: f64::from(self.clear_color.a),
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: scene.depth_view(),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        let inner = scene.logical_size().max(UVec2::ONE);
+        let m = SceneTarget::MARGIN;
+        pass.set_viewport(m as f32, m as f32, inner.x as f32, inner.y as f32, 0.0, 1.0);
+        pass.set_scissor_rect(m, m, inner.x, inner.y);
+
+        shadow_draws + self.encode_world(&mut pass)
+    }
+
+    fn encode_shadows(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
         let stride = MeshInstanceGpu::STRIDE;
         let mut total_draws = 0u32;
 
@@ -1880,103 +2109,46 @@ impl Mesh3dState {
             }
         }
 
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("opaque_3d_route_a2_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: scene.color_view(),
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(self.clear_color.r),
-                        g: f64::from(self.clear_color.g),
-                        b: f64::from(self.clear_color.b),
-                        a: f64::from(self.clear_color.a),
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: scene.depth_view(),
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        total_draws
+    }
 
-        let inner = scene.logical_size().max(UVec2::ONE);
-        let m = SceneTarget::MARGIN;
-        pass.set_viewport(m as f32, m as f32, inner.x as f32, inner.y as f32, 0.0, 1.0);
-        pass.set_scissor_rect(m, m, inner.x, inner.y);
+    fn encode_world(&self, pass: &mut wgpu::RenderPass<'_>) -> u32 {
+        // Alpha-tested and opaque meshes write depth before the sky. The sky
+        // appears behind blended geometry, which is ordered back to front.
+        let split = self.opaque_batch_count.min(self.batches.len());
+        let mut draws = self.encode_batches(pass, &self.batches[..split]);
+        if self.sky_active
+            && let Some(sky) = &self.sky_pipelines[WorldTarget::from_stats(&self.stats).slot()]
+        {
+            pass.set_pipeline(&sky.pipeline);
+            pass.set_bind_group(0, &sky.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+            draws += 1;
+        }
+        draws + self.encode_batches(pass, &self.batches[split..])
+    }
 
+    fn encode_batches(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[InstancedBatch3d]) -> u32 {
+        let stride = MeshInstanceGpu::STRIDE;
+        let mut total_draws = 0;
+        let pipelines = &self.pipelines[WorldTarget::from_stats(&self.stats).slot()];
         let mut bound_pipeline: Option<PipelineKey3d> = None;
         let mut bound_material: Option<Option<u64>> = None;
         let mut bound_mesh: Option<u64> = None;
-
-        let split = self.opaque_batch_count.min(self.batches.len());
-
-        // 1) Draw all `Opaque` and `AlphaMode3d::Mask` 3D batches first (`depth_write_enabled: true`),
-        //    populating `SceneTarget` depth (`< 1.0`) for early-Z occlusion against the sky dome.
-        for batch in &self.batches[..split] {
+        for batch in batches {
             let Some(gpu_mesh) = self.cache.get_mesh(batch.mesh_id) else {
                 continue;
             };
             if bound_pipeline != Some(batch.pipeline) {
-                pass.set_pipeline(&self.pipelines[batch.pipeline.index()]);
-                pass.set_bind_group(0, self.shadow_binding.frame_bind_group(), &[]);
-                bound_pipeline = Some(batch.pipeline);
-            }
-            if bound_material != Some(batch.material_id) {
-                let gpu_mat = self.cache.get_material(batch.material_id);
-                pass.set_bind_group(1, &gpu_mat.bind_group, &[]);
-                bound_material = Some(batch.material_id);
-            }
-            if bound_mesh != Some(batch.mesh_id) {
-                pass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
-                pass.set_index_buffer(gpu_mesh.index_buffer.slice(..), gpu_mesh.index_format);
-                bound_mesh = Some(batch.mesh_id);
-            }
-            let inst_start = u64::from(batch.instances.start) * stride;
-            let inst_end = u64::from(batch.instances.end) * stride;
-            pass.set_vertex_buffer(1, self.instance_buffer.slice(inst_start..inst_end));
-            pass.draw_indexed(
-                batch.first_index..(batch.first_index + batch.index_count),
-                0,
-                0..(batch.instances.end - batch.instances.start),
-            );
-            total_draws += 1;
-        }
-
-        // 2) Draw procedural sky dome (`sky3d.wgsl`, `z_ndc = 1.0`, `LessEqual`, `depth_write = false`)
-        //    AFTER `Opaque`/`Mask` (early-Z skips covered pixels) and BEFORE `AlphaMode3d::Blend`
-        //    (so transparent 3D glass alpha-composites over the procedural sky dome!).
-        if self.sky_active
-            && let Some(ref sky_pipe) = self.sky_pipeline
-        {
-            pass.set_pipeline(&sky_pipe.pipeline);
-            pass.set_bind_group(0, &sky_pipe.bind_group, &[]);
-            pass.draw(0..3, 0..1);
-            total_draws += 1;
-            bound_pipeline = None;
-            bound_material = None;
-            bound_mesh = None;
-        }
-
-        // 3) Draw back-to-front `AlphaMode3d::Blend` batches over both opaque geometry and sky dome.
-        for batch in &self.batches[split..] {
-            let Some(gpu_mesh) = self.cache.get_mesh(batch.mesh_id) else {
-                continue;
-            };
-            if bound_pipeline != Some(batch.pipeline) {
-                pass.set_pipeline(&self.pipelines[batch.pipeline.index()]);
+                let index = batch.pipeline.index();
+                // Every index in this frame was compiled in prepare_frame.
+                let Some(pipeline) = &pipelines[index] else {
+                    log::error!(
+                        "mesh3d.pipeline: missing variant {index}. Prepare the frame before encoding."
+                    );
+                    continue;
+                };
+                pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, self.shadow_binding.frame_bind_group(), &[]);
                 bound_pipeline = Some(batch.pipeline);
             }
@@ -2077,10 +2249,10 @@ fn create_frame_bind_group(
     })
 }
 
-fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+fn create_instance_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("mesh3d_instance_buf"),
-        size: (capacity.max(1) as u64) * MeshInstanceGpu::STRIDE,
+        size,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
@@ -2160,6 +2332,7 @@ fn create_mesh3d_pipeline(
     shader: &wgpu::ShaderModule,
     layout: &wgpu::PipelineLayout,
     key: PipelineKey3d,
+    target: WorldTarget,
 ) -> wgpu::RenderPipeline {
     let front_face = if key.mirrored_cw {
         wgpu::FrontFace::Cw
@@ -2178,7 +2351,7 @@ fn create_mesh3d_pipeline(
     };
 
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("mesh3d_route_a2_pipeline"),
+        label: Some("mesh3d_surface_pipeline"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
@@ -2205,13 +2378,16 @@ fn create_mesh3d_pipeline(
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
-            format: SceneTarget::DEPTH_FORMAT,
+            format: target.depth(),
             depth_write_enabled: Some(!key.alpha_blend),
             depth_compare: Some(wgpu::CompareFunction::LessEqual),
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample: wgpu::MultisampleState {
+            count: target.samples(),
+            ..Default::default()
+        },
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some("fs_main"),
@@ -2232,6 +2408,42 @@ mod tests {
     use glam::Vec4;
 
     use super::*;
+
+    #[test]
+    fn limit_error_logs_on_resource_changes_and_retains_each_request() {
+        let bytes = Mesh3dLimitError {
+            resource: "instance_buffer_bytes",
+            requested: Some(80),
+            maximum: 64,
+        };
+        let overflow = Mesh3dLimitError {
+            resource: "instances",
+            requested: None,
+            maximum: u64::from(u32::MAX),
+        };
+        let mut previous = None;
+        for (error, report) in [
+            (bytes, true),
+            (bytes, false),
+            (
+                Mesh3dLimitError {
+                    requested: Some(96),
+                    ..bytes
+                },
+                false,
+            ),
+            (overflow, true),
+            (overflow, false),
+            (bytes, true),
+        ] {
+            let mut frame = Mesh3dFrameStats::default();
+            assert_eq!(frame.record_limit_error(previous, error), report);
+            assert_eq!(frame.limit_error, Some(error));
+            previous = frame.limit_error;
+        }
+        let mut recovered = Mesh3dFrameStats::default();
+        assert!(recovered.record_limit_error(None, bytes));
+    }
 
     #[test]
     fn uniform_sizes_are_16_byte_webgl2_aligned() {
@@ -2308,6 +2520,23 @@ mod tests {
                     (naga::ShaderStage::Fragment, "fs_shadow_opaque"),
                     (naga::ShaderStage::Vertex, "vs_shadow_mask"),
                     (naga::ShaderStage::Fragment, "fs_shadow_mask"),
+                ][..],
+            ),
+            (
+                "OVERLAY_WGSL",
+                crate::composite::OVERLAY_WGSL,
+                &[
+                    (naga::ShaderStage::Vertex, "vs_main"),
+                    (naga::ShaderStage::Fragment, "fs_overlay"),
+                ][..],
+            ),
+            (
+                "NATIVE3D_WGSL",
+                screen::NATIVE3D_WGSL,
+                &[
+                    (naga::ShaderStage::Vertex, "vs_fullscreen"),
+                    (naga::ShaderStage::Fragment, "fs_background"),
+                    (naga::ShaderStage::Fragment, "fs_resample"),
                 ][..],
             ),
             (

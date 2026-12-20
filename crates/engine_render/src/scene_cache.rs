@@ -3,9 +3,9 @@
 //! A zoom step renders a smaller scene, so the resources sized by the scene would be
 //! reallocated on every step and again on the way back. The renderer keeps them for up to
 //! [`SCENE_SLOTS`] scene sizes instead: slot 0 is the unzoomed (base) size and slots 1 to 3 hold
-//! zoom sizes of the current base size. Every pass that owns a scene-sized resource, or a bind
-//! group that reads one, keeps one entry per slot ([`PerSlot`]), tagged with the slot's id, so
-//! revisiting a size allocates nothing and switching slots never rebinds.
+//! zoom sizes of the current base size. [`PerSlot`] caches resources by scene generation.
+//! With `mesh3d`, grade, bloom and resolve share a fifth, output-sized slot for native 3D.
+//! A zoom step can evict a scene target without evicting those native resources.
 //!
 //! Policy:
 //! - A frame at the base size uses slot 0, which behaves exactly as the single scene target
@@ -34,9 +34,9 @@ pub(crate) struct SlotRef {
 /// Bit `i` set: the resources of slot `i` were dropped this frame.
 pub(crate) type SlotMask = u8;
 
-/// One optional entry per slot.
+/// One optional entry per scene slot, plus the native output slot with `mesh3d`.
 #[derive(Debug)]
-pub(crate) struct PerSlot<T>([Option<T>; SCENE_SLOTS]);
+pub(crate) struct PerSlot<T>([Option<T>; EFFECT_SLOTS]);
 
 impl<T> Default for PerSlot<T> {
     fn default() -> Self {
@@ -55,7 +55,7 @@ impl<T> PerSlot<T> {
 
     /// Stores `value` in slot `index` (dropping what was there) and returns it.
     pub(crate) fn set(&mut self, index: usize, value: T) -> &mut T {
-        self.0[index.min(SCENE_SLOTS - 1)].insert(value)
+        self.0[index.min(EFFECT_SLOTS - 1)].insert(value)
     }
 
     /// Drops every entry for which `keep` is false.
@@ -210,3 +210,17 @@ impl SceneCache {
         self.allocations
     }
 }
+
+// Native grade, bloom and resolve follow the output, independent of the scene
+// LRU. The extra entry never owns a scene target. Grade checks its dimensions
+// and bloom replaces the sentinel id with the actual post generation.
+const EFFECT_SLOTS: usize = if cfg!(feature = "mesh3d") {
+    SCENE_SLOTS + 1
+} else {
+    SCENE_SLOTS
+};
+#[cfg(feature = "mesh3d")]
+pub(crate) const NATIVE_OUTPUT: SlotRef = SlotRef {
+    index: SCENE_SLOTS,
+    id: 0,
+};

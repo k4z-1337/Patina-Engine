@@ -188,18 +188,16 @@ struct SceneBinding {
 }
 
 /// Pipelines and bindings for one output format.
-///
-/// [`prepare`](Self::prepare) keeps one bind group, for the scene target it was last prepared
-/// with (keyed by `SceneTarget::generation`, which is unique per allocation), so a caller that
-/// resizes its own target frees the old texture. The renderer instead keeps one bind group per
-/// cached scene size (up to four, the least recently used replaced, each dropped with its cache
-/// slot), so switching between zoom steps rebinds nothing.
+/// [`prepare`](Self::prepare) retains only the last scene generation. The renderer
+/// instead caches up to four bindings, evicted with their scene-cache slots.
 #[derive(Debug)]
 pub struct CompositePass {
     format: wgpu::TextureFormat,
     bars: wgpu::RenderPipeline,
     integer: wgpu::RenderPipeline,
     sharp: wgpu::RenderPipeline,
+    #[cfg(feature = "mesh3d")]
+    overlay: Option<wgpu::RenderPipeline>,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     bindings: Vec<SceneBinding>,
@@ -292,6 +290,8 @@ impl CompositePass {
             bars,
             integer,
             sharp,
+            #[cfg(feature = "mesh3d")]
+            overlay: None,
             bind_group_layout,
             uniform_buffer,
             bindings: Vec::with_capacity(SCENE_SLOTS),
@@ -412,7 +412,7 @@ impl CompositePass {
     }
 
     /// Records the upscale into `output`: the pass clear, then the bars and the aperture as
-    /// separate scissored draws (see [`CompositeDraws`]), within the scissor of
+    /// separate scissored draws (see `CompositeDraws`), within the scissor of
     /// [`set_scissor`](Self::set_scissor). Returns the draws recorded; `0` before `prepare`.
     ///
     /// `output` must be the size the uniform was planned for (`surface_size`), as the
@@ -656,3 +656,13 @@ mod tests {
         assert_eq!(cases, 5 * 17 * 12 * 7);
     }
 }
+
+#[cfg(feature = "mesh3d")]
+mod overlay;
+
+#[cfg(feature = "mesh3d")]
+pub(crate) const OVERLAY_WGSL: &str = concat!(
+    include_str!("shaders/composite.wgsl"),
+    "\n",
+    include_str!("composite/overlay.wgsl")
+);

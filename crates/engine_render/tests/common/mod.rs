@@ -1200,6 +1200,32 @@ pub fn format_unpinned_3d_m5_sha256_skip_banner(
     )
 }
 
+/// M7 output hashes are common across both pinned backends. Unpinned runs
+/// still enforce the aperture, edge coverage, blend, grade and UI checks.
+pub fn unpinned_m7_banner(
+    info: &wgpu::AdapterInfo,
+    label: &str,
+    actual: &str,
+    expected: &str,
+) -> String {
+    format!(
+        concat!(
+            "[gpu_3d_m7] SKIP exact SHA-256 digest check on unpinned adapter/driver: ",
+            "backend={:?} mesh3d=true name={:?} driver={:?} driver_info={:?} ",
+            "frame={} m7_3d_output_sha256={} digest_matches_pinned={} ",
+            "(pixel assertions active; exact SHA-256 pins not enforced on unpinned adapter, reference {})"
+        ),
+        info.backend,
+        info.name,
+        info.driver,
+        info.driver_info,
+        sanitize_unpinned_invariants_note(label),
+        actual,
+        actual == expected,
+        PINNED_REFERENCE,
+    )
+}
+
 /// Formats the single-space `SKIP` banner for Milestone `M6`'s 3D procedural sky-dome +
 /// analytical exponential height-fog golden on unpinned adapters.
 pub fn format_unpinned_3d_m6_sha256_skip_banner(

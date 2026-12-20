@@ -1,4 +1,4 @@
-//! `PostBloom`: world-anchored dual-filter Kawase bloom chain (ADR-0006 §2, D10).
+//! `PostBloom`: dual-filter Kawase bloom on the world grid or native output pixels.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{IVec2, UVec2, Vec2};
@@ -8,6 +8,7 @@ use crate::look::BloomSettings;
 use crate::post::{PostTarget, fullscreen_pass, fullscreen_pipeline, next_generation};
 use crate::scene_cache::{PerSlot, SlotMask, SlotRef};
 
+#[cfg(not(feature = "mesh3d"))]
 pub(crate) const BLOOM_WGSL: &str = concat!(
     include_str!("shaders/fullscreen.wgsl"),
     "\n",
@@ -193,7 +194,7 @@ struct BloomLevel {
     src_bg: wgpu::BindGroup,
 }
 
-/// The level chain of one scene-cache slot (its sizes follow the slot's scene size).
+/// Pixel bloom follows a scene slot. Native bloom uses the fifth, output-sized slot.
 #[derive(Debug)]
 struct BloomLevels {
     /// The slot id (`SlotRef::id`) the chain was built for.
@@ -209,6 +210,8 @@ pub(crate) struct BloomChain {
     globals_bgl: wgpu::BindGroupLayout,
     src_bgl: wgpu::BindGroupLayout,
     bright_pipeline: wgpu::RenderPipeline,
+    #[cfg(feature = "mesh3d")]
+    native: native::NativeBright,
     down_pipeline: wgpu::RenderPipeline,
     up_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
@@ -310,6 +313,8 @@ impl BloomChain {
             globals_bgl,
             src_bgl,
             bright_pipeline,
+            #[cfg(feature = "mesh3d")]
+            native: native::NativeBright::new(shader),
             down_pipeline,
             up_pipeline,
             uniform,
@@ -333,8 +338,18 @@ impl BloomChain {
         post_target: &PostTarget,
         post_view_buffer: &wgpu::Buffer,
         linear: &wgpu::Sampler,
+        #[cfg(feature = "mesh3d")] native_3d: bool,
     ) -> (UVec2, IVec2, u32) {
         let n = settings.levels.clamp(1, 6);
+        #[cfg(feature = "mesh3d")]
+        let (slot, scene_target_size, target_origin_texels) = self.select_grid(
+            gpu,
+            native_3d,
+            post_target,
+            slot,
+            scene_target_size,
+            target_origin_texels,
+        );
         let key = (scene_target_size, density.max(1), n);
         self.current = slot.index;
         if self
@@ -342,6 +357,9 @@ impl BloomChain {
             .get(slot.index)
             .is_none_or(|s| s.id != slot.id || s.spec != key)
         {
+            #[cfg(feature = "mesh3d")]
+            let sizes = self.native.sizes(scene_target_size, density, n);
+            #[cfg(not(feature = "mesh3d"))]
             let sizes = bloom_level_sizes(scene_target_size, density, n);
             let levels = sizes
                 .into_iter()
@@ -464,29 +482,8 @@ impl BloomChain {
             .map_or(&[][..], |s| s.levels.as_slice())
     }
 
-    /// The generation of the last prepared slot's chain (0 before the first `prepare`).
-    pub(crate) fn generation(&self) -> u64 {
-        self.slots.get(self.current).map_or(0, |s| s.generation)
-    }
-
-    pub(crate) fn level0_view(&self) -> Option<&wgpu::TextureView> {
-        self.levels().first().map(|l| &l.view)
-    }
-
-    pub(crate) fn level0_texture(&self) -> Option<&wgpu::Texture> {
-        self.levels().first().map(|l| &l.texture)
-    }
-
-    /// Drops the level chains of the evicted scene-cache slots.
-    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
-        self.slots.evict(mask);
-    }
-
-    /// Level chains (textures and their bind groups) created so far.
-    pub(crate) fn allocations(&self) -> u64 {
-        self.allocations
-    }
-
+    /// Threshold the selected grid, then downsample and accumulate back into L0.
+    /// The dual filter uses the same passes for both grids.
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) -> u32 {
         let (Some(globals_bg), Some((_, post_bg))) = (&self.globals_bg, &self.post_src_bg) else {
             return 0;
@@ -496,12 +493,15 @@ impl BloomChain {
             return 0;
         }
         let n = levels.len();
+        let bright = &self.bright_pipeline;
+        #[cfg(feature = "mesh3d")]
+        let bright = self.native.pipeline(bright);
         fullscreen_pass(
             encoder,
             "bloom_bright_pass",
             &levels[0].view,
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-            &self.bright_pipeline,
+            bright,
             &[globals_bg, post_bg],
             None,
         );
@@ -527,9 +527,65 @@ impl BloomChain {
                 None,
             );
         }
+        // prepare limits the chain to six levels and at most eleven draws.
         (2 * n - 1) as u32
     }
+
+    /// The generation of the last prepared slot's chain (0 before the first `prepare`).
+    pub(crate) fn generation(&self) -> u64 {
+        self.slots.get(self.current).map_or(0, |s| s.generation)
+    }
+
+    pub(crate) fn level0_view(&self) -> Option<&wgpu::TextureView> {
+        self.levels().first().map(|l| &l.view)
+    }
+
+    pub(crate) fn level0_texture(&self) -> Option<&wgpu::Texture> {
+        self.levels().first().map(|l| &l.texture)
+    }
+
+    /// Drops the level chains of the evicted scene-cache slots.
+    pub(crate) fn evict_slots(&mut self, mask: SlotMask) {
+        self.slots.evict(mask);
+    }
+
+    /// Level chains (textures and their bind groups) created so far.
+    pub(crate) fn allocations(&self) -> u64 {
+        self.allocations
+    }
+
+    /// The bind group holds the previous colour view alive even while
+    /// bloom is disabled. A new surface has a different target generation.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn retain_source(&mut self, generation: u64) {
+        if self
+            .post_src_bg
+            .as_ref()
+            .is_some_and(|(id, _)| *id != generation)
+        {
+            self.post_src_bg = None;
+        }
+    }
 }
+
+#[cfg(feature = "mesh3d")]
+mod native;
+
+// Build one shader module in either configuration. Only a native 3D frame
+// compiles the extra bright-pass pipeline.
+#[cfg(feature = "mesh3d")]
+pub(crate) const BLOOM_NATIVE_WGSL: &str = concat!(
+    include_str!("shaders/fullscreen.wgsl"),
+    "\n",
+    include_str!("shaders/post_common.wgsl"),
+    "\n",
+    include_str!("shaders/bloom.wgsl"),
+    "\n",
+    include_str!("shaders/bloom_native.wgsl")
+);
+
+#[cfg(feature = "mesh3d")]
+pub(crate) use BLOOM_NATIVE_WGSL as BLOOM_WGSL;
 
 #[cfg(test)]
 mod tests {

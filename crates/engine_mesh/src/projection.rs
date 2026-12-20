@@ -120,29 +120,33 @@ pub enum RenderResolution3d {
     /// Renders into the low-resolution integer-upscaled `SceneTarget` (`M2`–`M6` pixel-3D route).
     #[default]
     PixelArtSceneTarget,
-    /// Renders into `PostTarget` at native output resolution with optional `4x` MSAA (`M7` route;
-    /// MSAA depth is strictly `RENDER_ATTACHMENT`-only with `StoreOp::Discard` for WebGL2 safety).
+    /// Render at a scale of the physical output size. Each scaled edge rounds
+    /// to the nearest pixel (minimum one). At matching dimensions the colour
+    /// goes straight to the single-sample `PostTarget`. Other sizes use one
+    /// bilinear resampling pass. Edges beyond the device limit are rejected.
+    /// Multisampled depth is a discarded render attachment on both web backends.
     Native {
-        /// Render-scale multiplier clamped to `0.25..=2.0` (`1.0` = full window resolution).
+        /// Render-scale multiplier. Accepted range `0.25..=2.0` (`1.0` = full window resolution).
         scale_factor: f32,
-        /// Sample count sanitized to `1` or `4`.
+        /// Request `1` or `4`. The renderer reports a single-sample fallback when needed.
         msaa_samples: u32,
     },
 }
 
 impl RenderResolution3d {
-    /// Sanitizes `msaa_samples` to `1` or `4` (`wgpu` / WebGL2 universally portable counts).
+    /// Returns the requested sample count before device negotiation.
+    /// Pixel art always uses one sample. Native requests other than one or
+    /// four return `None`. This checks only the count. A valid 4× request can
+    /// still fall back to 1× if colour resolve or depth support is missing.
     #[inline]
-    pub fn sanitized_msaa_samples(&self) -> u32 {
+    pub const fn checked_msaa_samples(&self) -> Option<u32> {
         match *self {
-            Self::PixelArtSceneTarget => 1,
-            Self::Native { msaa_samples, .. } => {
-                if msaa_samples >= 4 {
-                    4
-                } else {
-                    1
-                }
-            }
+            Self::PixelArtSceneTarget => Some(1),
+            Self::Native {
+                msaa_samples: count @ (1 | 4),
+                ..
+            } => Some(count),
+            Self::Native { .. } => None,
         }
     }
 }
@@ -564,6 +568,30 @@ mod tests {
     use crate::primitives::{box_mesh, capsule, cylinder, icosphere, plane, torus, uv_sphere};
     use crate::vertex::{MeshAsset, is_mirrored_winding};
     use engine_core::world_space::{quat_xyh_to_yup, yup_to_xyh};
+
+    #[test]
+    fn requested_samples_reject_invalid_counts_without_rounding() {
+        assert_eq!(
+            RenderResolution3d::PixelArtSceneTarget.checked_msaa_samples(),
+            Some(1)
+        );
+        for (msaa_samples, expected) in [
+            (0, None),
+            (1, Some(1)),
+            (2, None),
+            (3, None),
+            (4, Some(4)),
+            (5, None),
+            (8, None),
+            (u32::MAX, None),
+        ] {
+            let resolution = RenderResolution3d::Native {
+                scale_factor: 0.5,
+                msaa_samples,
+            };
+            assert_eq!(resolution.checked_msaa_samples(), expected);
+        }
+    }
 
     #[test]
     fn perspective_and_frustum_enforce_webgpu_zero_to_one_depth() {

@@ -8,7 +8,7 @@ use engine_ecs::physics2d::{Character2d, Physics2dPlugin};
 use glam::{DVec2, Vec2};
 use std::collections::{BTreeMap, VecDeque};
 
-/// World-space position of the upper-left edge of cell [0,0], and square cell size in pixels.
+/// World-space position of the upper-left edge of cell `[0,0]`, and square cell size in pixels.
 #[derive(Debug, Clone, Copy)]
 pub struct NavSpace {
     origin: Vec2,

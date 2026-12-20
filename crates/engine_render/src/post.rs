@@ -309,7 +309,7 @@ pub(crate) fn fullscreen_pass(
     });
     pass.set_pipeline(pipeline);
     for (i, bg) in bind_groups.iter().enumerate() {
-        pass.set_bind_group(i as u32, *bg, &[]);
+        pass.set_bind_group(i as u32, *bg, &[]); // bounded by the pipeline's max_bind_groups
     }
     if let Some([x, y, w, h]) = scissor {
         pass.set_scissor_rect(x, y, w, h);
@@ -319,11 +319,11 @@ pub(crate) fn fullscreen_pass(
 
 pub(crate) struct PostFrame<'a> {
     pub world2d: bool,
-    /// The drawn layout (the zoomed one while a zoom step is drawn).
+    #[cfg(feature = "mesh3d")]
+    pub native_3d: bool,
     pub layout: &'a ViewportLayout,
     /// The unzoomed aperture, scale and bar clear while a zoom step is drawn.
     pub zoom: Option<&'a ZoomFrame>,
-    /// The scene-cache slot of this frame's scene target.
     pub slot: SlotRef,
     pub srgb_output: bool,
     pub output_format: wgpu::TextureFormat,
@@ -364,7 +364,7 @@ pub(crate) struct PostFrameState {
     pub bloom_levels: u32,
     pub scissor: [u32; 4],
     pub passes: u32,
-    /// The scene-cache slot whose resolve bind group the resolve uses.
+    /// Resolve binding index for a scene slot or the fifth, native output slot.
     pub slot: usize,
     /// While a zoom step is drawn: the resolve's scissor (the unzoomed aperture) and clear
     /// (the bar colour). `None`: clear to black, no scissor.
@@ -381,10 +381,10 @@ struct PostCore {
     resolve_bgl: wgpu::BindGroupLayout,
     resolve_buffer: wgpu::Buffer,
     resolve_pipelines: Vec<(wgpu::TextureFormat, bool, wgpu::RenderPipeline)>,
-    /// One resolve bind group per scene-cache slot (each slot has its own bloom chain), keyed
-    /// by the post target, bloom and noise generations. The post target and the noise are
-    /// shared by every slot: once either is replaced, every entry that reads the old one is
-    /// dropped (see `PostStack::prepare`).
+    /// Each scene slot can cache its own resolve binding. Native frames share a
+    /// fifth slot at output size across zoom steps. Keys track post target, bloom
+    /// and noise generations. `PostStack::prepare` drops bindings that still read
+    /// a replaced post target or noise texture in any slot.
     resolve_bgs: PerSlot<((u64, u64, u64), wgpu::BindGroup)>,
     resolve_allocations: u64,
     linear: wgpu::Sampler,
@@ -564,22 +564,10 @@ impl PostCore {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct PostStack {
-    core: Option<PostCore>,
-    lights: Option<LightsPass>,
-    bloom: Option<BloomChain>,
-    fog: FogState,
-    light_scratch: Vec<LightInstance>,
-    frame: PostFrameState,
-    warned_oversize: bool,
-}
-
 impl PostStack {
     pub(crate) fn prepare(&mut self, gpu: &GpuContext, f: &PostFrame<'_>) -> bool {
         let s = &f.look.settings;
         let density = f.layout.scene_density.max(1);
-
         let has_lights = if f.active.lights {
             light_instances(
                 f.lights,
@@ -596,6 +584,18 @@ impl PostStack {
         let wanted = has_lights || bloom || fog || vignette || f.active.force_post_target;
 
         let u_view = PostViewUniform::new(f.layout, f.view, f.shift, &f.look.globals);
+        #[cfg(feature = "mesh3d")]
+        let overlay_view = u_view;
+        #[cfg(feature = "mesh3d")]
+        let (u_view, density) = if f.native_3d {
+            let Some(scissor) = native::post_aperture(f.layout, f.zoom) else {
+                self.frame = PostFrameState::default();
+                return false;
+            };
+            (native::PostView3d::new(u_view, scissor, f.zoom).uniform, 1)
+        } else {
+            (u_view, density)
+        };
         let (vis_lo, vis_hi) = post_visible_rect(&u_view);
         let empty_vis = vis_lo.x >= vis_hi.x || vis_lo.y >= vis_hi.y;
         let oversize = f.layout.surface_size.max_element() > gpu.max_texture_dimension();
@@ -620,6 +620,20 @@ impl PostStack {
         gpu.queue
             .write_buffer(&core.post_view_buffer, 0, bytemuck::bytes_of(&u_view));
 
+        #[cfg(feature = "mesh3d")]
+        {
+            // Native frames keep the post target active even without bloom.
+            if let Some(chain) = self.bloom.as_mut() {
+                chain.retain_source(core.target.generation());
+            }
+            self.native_3d = f.native_3d;
+            if f.native_3d && has_lights {
+                self.overlay
+                    .get_or_insert_with(|| native::OverlayView::new(gpu, &core.post_view_bgl))
+                    .upload(gpu, &overlay_view);
+            }
+        }
+
         let n_lights = if has_lights {
             self.lights
                 .get_or_insert_with(|| LightsPass::new(gpu, &core.post_view_bgl))
@@ -641,6 +655,8 @@ impl PostStack {
                     &core.target,
                     &core.post_view_buffer,
                     &core.linear,
+                    #[cfg(feature = "mesh3d")]
+                    f.native_3d,
                 )
         } else {
             (UVec2::ZERO, IVec2::ZERO, 0)
@@ -658,6 +674,8 @@ impl PostStack {
         let (fc, vc) = (s.fog.color, s.vignette.color);
         // The ramp keeps its on-screen width under a zoom step (logical px scale by S / S').
         let vignette_width = match f.zoom {
+            #[cfg(feature = "mesh3d")]
+            Some(_) if f.native_3d => s.vignette.width.max(1.0),
             Some(z) => vignette_width_for_zoom(s.vignette.width, z.base_scale, f.layout.scale),
             None => s.vignette.width.max(1.0),
         };
@@ -767,6 +785,7 @@ impl PostStack {
             core.resolve_allocations += 1;
         }
 
+        // Visible edges are clipped to the surface and have non-negative extents.
         let visible = [
             vis_lo.x as u32,
             vis_lo.y as u32,
@@ -816,6 +835,17 @@ impl PostStack {
         let (Some(core), Some(lights)) = (&self.core, &self.lights) else {
             return 0;
         };
+        #[cfg(feature = "mesh3d")]
+        if self.native_3d
+            && let Some(overlay) = &self.overlay
+        {
+            return lights.encode(
+                encoder,
+                core.target.view(),
+                &overlay.bind_group,
+                self.frame.scissor,
+            );
+        }
         lights.encode(
             encoder,
             core.target.view(),
@@ -890,6 +920,24 @@ impl PostStack {
         self.fog.invalidate_image(id);
     }
 }
+
+#[derive(Debug, Default)]
+pub(crate) struct PostStack {
+    core: Option<PostCore>,
+    lights: Option<LightsPass>,
+    bloom: Option<BloomChain>,
+    fog: FogState,
+    light_scratch: Vec<LightInstance>,
+    frame: PostFrameState,
+    warned_oversize: bool,
+    #[cfg(feature = "mesh3d")]
+    overlay: Option<native::OverlayView>,
+    #[cfg(feature = "mesh3d")]
+    native_3d: bool,
+}
+
+#[cfg(feature = "mesh3d")]
+mod native;
 
 #[cfg(test)]
 mod tests {

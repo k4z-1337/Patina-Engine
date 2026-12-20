@@ -203,6 +203,19 @@ fn post_resolve_shader_is_valid_and_webgl2_translatable() {
 
 #[cfg(feature = "mesh3d")]
 #[test]
+fn native_bloom_shader_is_valid_and_webgl2_translatable() {
+    check(
+        "BLOOM_NATIVE_WGSL",
+        crate::bloom::BLOOM_NATIVE_WGSL,
+        &[
+            (naga::ShaderStage::Vertex, "vs_fullscreen"),
+            (naga::ShaderStage::Fragment, "fs_bloom_bright_native"),
+        ],
+    );
+}
+
+#[cfg(feature = "mesh3d")]
+#[test]
 fn mesh3d_shader_is_valid_and_webgl2_translatable() {
     check(
         "MESH3D_WGSL",

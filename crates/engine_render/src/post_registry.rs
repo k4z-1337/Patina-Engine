@@ -213,7 +213,7 @@ impl Scratch {
     }
 }
 
-/// The registry dispatches internal transitions and the ordered native stages through one frame graph.
+/// The registry dispatches transitions and the ordered native stages through one frame graph.
 #[derive(Default)]
 pub(crate) struct PostPassRegistry {
     programs: Option<Programs>,
@@ -353,6 +353,7 @@ impl PostPassRegistry {
         gpu: &GpuContext,
         enc: &mut wgpu::CommandEncoder,
         scene: &SceneTarget,
+        #[cfg(feature = "mesh3d")] native: Option<&PostStack>,
         transition: Option<&ScreenTransition>,
         flash_enabled: bool,
     ) -> u32 {
@@ -385,6 +386,23 @@ impl PostPassRegistry {
             values: [mode, strength, block, 0.],
             ..Uniform::zeroed()
         };
+        // Native frames preflight the post target. It holds the graded
+        // image even when there is no sprite layer to composite.
+        #[cfg(feature = "mesh3d")]
+        if let Some(stack) = native
+            && let Some(post) = stack.target()
+        {
+            return self.draw(
+                gpu,
+                enc,
+                RenderPhase::Transition,
+                post.texture(),
+                post.view(),
+                stack.frame().scissor,
+                uniform,
+                custom,
+            );
+        }
         let size = scene.size();
         self.draw(
             gpu,

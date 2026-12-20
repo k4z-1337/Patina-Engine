@@ -2,7 +2,7 @@
 
 The original 2D batch is on public `main`. Checked entries record tested runtime or desktop paths. Shared command and MCP coverage for existing Studio paths is tracked separately below.
 
-The current priority is project storage and cooked game exports. See `docs/storage-plan.md` for the staged rollout. The automated 2D work is complete. Human review, physical testing and the network soak are deferred. M7–M9, Studio E4 and the 3D debugger pins wait for storage integration and separate direction.
+Automated 2D work is complete. Human review, physical testing and further network soak testing remain deferred. The storage plan, `docs/storage-plan.md`, tracks project storage and cooked exports. The M7 Rust renderer is on main. The next 3D goal is to build, edit, export and play the same scene through Studio and MCP. M8, M9 and 3D debugger pins remain pending.
 
 ---
 
@@ -89,7 +89,7 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 **Memory64.** Desktop ships native 64-bit; wasm32 is the browser target. Rust lists wasm64 as Tier 3 with no distributed standard library. The current stable toolchain does not list a downloadable wasm64 target. The locked wasm-bindgen/web-sys, wgpu and winit stack needs an end-to-end browser proof before changing that. Keep stored sizes/offsets in u64, use checked conversions at host/JS/GPU boundaries, and check native/WASI digest parity and peak linear memory. Revisit on measured sustained memory pressure despite eviction, stable target-browser support, or upstream Rust and web dependency support. At that point trial a separately budgeted opt-in module with a tiny Memory64 validation probe, a wasm32 fallback and CI for both binaries. [Rust target](https://doc.rust-lang.org/rustc/platform-support/wasm64-unknown-unknown.html) · [JavaScript memory descriptor](https://developer.mozilla.org/en-US/docs/WebAssembly/Reference/JavaScript_interface/Memory/Memory)
 
-**Deferred 3D sequence.** Decide the render tiers in an ADR before phase 0 (M7–M9 and E4). Phase 1 covers capability tiers, cooking and compression; 2 covers physics, animation and navigation; 3 covers Tier B image quality; 4 covers terrain, foliage, water and weather; 5 covers Studio 3D authoring; 6 is demand-driven advanced rendering. Deferred on purpose: runtime USD, hair/fluid solvers, consoles/XR/native mobile, proprietary upscalers, mesh-shader-first design, virtualized geometry and real-time GI clones, motion matching, fracture/splatting/virtual textures, visual scripting clones, marketplaces and runtime ML.
+**Longer-term 3D roadmap.** Record the renderer and tier decisions in an ADR. Phase 1 covers capability tiers, cooking and compression; 2 covers physics, animation and navigation; 3 covers Tier B image quality; 4 covers terrain, foliage, water and weather; 5 covers Studio 3D authoring; 6 is demand-driven advanced rendering. Deferred on purpose: runtime USD, hair/fluid solvers, consoles/XR/native mobile, proprietary upscalers, mesh-shader-first design, virtualized geometry and real-time GI clones, motion matching, fracture/splatting/virtual textures, visual scripting clones, marketplaces and runtime ML.
 
 ---
 
@@ -110,14 +110,13 @@ Keep tooling dependencies outside the game and Wasm facade. Use generic reflecte
 
 ### 1. Phase 2 3D Pipeline Completion (`ADR-0010` Milestones `M7`–`M9`)
 
-- [ ] **`M7` — Native-Resolution 3D Route (`RenderResolution3d::Native`, Route B) (`crates/engine_render/src/mesh3d/`, `renderer.rs`):**
-  - Implement native swapchain/viewport-resolution 3D colour + depth rendering alongside `PixelArtSceneTarget` (`Route A2`), selectable per `Camera3d` at runtime.
-  - Add WebGL2-safe `1×` and `4×` MSAA (`RENDER_ATTACHMENT`-only multisampled targets resolved via `StoreOp::Discard`, avoiding WebGL2 multisampled-depth sampling restrictions).
-  - Implement `OverlayComposite` premultiplied `(One, OneMinusSrcAlpha)` 2D pixel-art overlay over native 3D + post-overlay `PostTarget` 3D-LUT colour grading inside `RenderPhase::CompositeUpscale` (keeping `RenderPhase::ORDERED` unchanged).
-  - Add native-resolution 3D bloom (`PostView3d` / `fs_bloom_bright_native`) registered through the unified post-pass registry.
+- [ ] **`M7` — Native-resolution 3D (`RenderResolution3d::Native`, Route B)**
+  - On main since M7, a Rust game can switch each `Camera3d` between pixel art and native 3D. The renderer accepts 25%–200% scale and 1× or 4× sampling. It reports a fallback to 1× when the device lacks 4× support.
+  - `LightingAndGrade` composites sprites and grades the combined image. `Transition` runs inside the output aperture. Native bloom uses the output grid. See [ADR-0010](docs/adr/0010-phase2-3d-pipeline.md#native-3d-checks).
+  - Finish review and integration. Expose the same controls in Studio and through MCP with shared validation, undo and capture tests. Preview 2 does not include this work.
 - [ ] **`M8` — Weather Surface Coupling & 3D Precipitation (`crates/engine_render/src/shaders/mesh3d.wgsl`):**
-  - Couple `Environment::weather().surface_wetness` (porosity albedo darkening + specular roughness floor) and `snow_cover` (world-up `+Y` normal accumulation with normal-map detail preservation) across both `Pbr` and `StylizedBanded` materials once `WeatherState` v2 shading rules are finalized.
-  - Drive 3D rain, snow, sleet, and hail precipitation through the shared 2D/3D GPU particle emitter (`Track 3 — P4`), advected by `WeatherState::wind`.
+  - Couple `Environment::weather().surface_wetness` (porosity albedo darkening + specular roughness floor) and `snow_cover` (world-up `+Y` normal accumulation with normal-map detail preservation) across both `Pbr` and `StylizedBanded` materials using the shared `WeatherState` v2 forecast.
+  - Extend the existing GPU emitter with 3D billboards for rain, snow, sleet and hail. Use `WeatherState::wind` for drift.
 - [ ] **`M9` — Hybrid 2D-in-3D Diorama Cards, Skinned Rigging & `.glb` Bundling (`crates/engine_mesh`, `crates/engine_render`, `tools/xtask`):**
   - Support upright 2D pixel-art sprite cards/billboards depth-tested inside 3D diorama scenes (`ADR-0007` / `ADR-0008` `(X, Y, H)` height & oblique/perspective bridge) with `R8` palette remap and Aseprite animations intact.
   - Add glTF 2.0 skeletal skinning (`JOINTS_0`, `WEIGHTS_0`, WebGL2 UBO joint palette) and animation clip playback.

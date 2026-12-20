@@ -1,8 +1,10 @@
 //! Side-view destruction in a game: the runtime Studio's Play and MCP's `debug_session` run,
 //! drawn with the game's own art.
 //!
-//! Add [`DynamicsPlugin`](crate::dynamics::DynamicsPlugin), then [`Destruction2dPlugin`], then
-//! [`DestructionSpritesPlugin`]; after instantiating the scene, call [`start`]. Each
+//! Add [`DynamicsPlugin`](crate::dynamics::DynamicsPlugin), then
+//! [`Destruction2dPlugin`](crate::destruction2d::Destruction2dPlugin), then
+//! [`DestructionSpritesPlugin`](crate::destruction2d::DestructionSpritesPlugin).
+//! After instantiating the scene, call [`start`](crate::destruction2d::start). Each
 //! destructible's sprite is then drawn piece by piece: every standing piece, falling section
 //! and piece of rubble is a crop of that sprite, at the solver's pose, lowered as its joint
 //! sags. Drawing never feeds the simulation.

@@ -37,7 +37,7 @@ When a project lock or upgrade error prevents `patina-mcp` from starting, the se
 - **2D runtime.** Fixed-tick collision, area streaming, positional audio, weather, particles and sprite lighting, plus optional navigation, [save slots](docs/save-slots.md) and in-game accessibility (`nav`, `save` and `accessibility` features). Games and `patina-save import` can tell whether the primary save or its backup blocked a write because it belongs to another game, uses a newer progress schema or uses an unsupported save format version.
 - **Palette cycling for Rust games.** [`PaletteSlotCycle`](crates/engine_render/src/palette.rs) rotates a range of colors within one palette row on fixed ticks. Keep the original strip and call `apply_to_asset` with the current tick. Only changed colors trigger a palette refresh.
 - **Destruction (built into Studio and MCP; the `destruction-2d` feature for Rust games, off by default).** Make 2D structures destructible, then check and preview them in Studio or over MCP. They break when a script hits them in Play and in exported games, and an agent can hit them in a debug session. 3D destruction is groundwork only, with no Studio or MCP surface yet.
-- **3D rendering (optional `mesh3d` feature).** Binary glTF (`.glb`) models, PBR and cel-banded materials, directional cascaded shadows, point and spot lights, a sky dome and height fog. Studio has no 3D view, and MCP has no 3D tools yet.
+- **3D rendering (optional `mesh3d` feature).** Binary glTF (`.glb`) models, PBR and cel-banded materials, directional cascaded shadows, point and spot lights, a sky dome and height fog. On main, after Preview 2, Rust games can switch between pixel art and native-resolution 3D, scale the render from 25% to 200% and request 4× anti-aliasing. Studio has no 3D view, and MCP has no 3D tools yet.
 - **Agents.** Over MCP, an agent can create a project and edit scenes as transactions with dry-run, undo and save. It can import and place sprites, author materials and sound loops, read and edit a script's text and Cards as Studio's Script view does (with dry-run, undo and save), edit a prefab's name, category, thumbnail and component defaults as Studio's prefab tab does (with dry-run, undo and save), validate a scene, playtest it with a bot, drive a fixed-tick debug session, inspect crashes, export the game and upgrade a project made with an older Patina.
 
 Rust games can [cross-fade between two palette rows](crates/engine_render/src/palette_fade.rs) over a fixed number of ticks. Keep an unchanged copy of the strip and pass it with the elapsed ticks to `PaletteRowFade::apply_to_asset`. Only the source row changes, including its alpha values. A duration of zero cuts straight to the destination colors.
@@ -168,6 +168,14 @@ cargo run --locked -p engine --example breaking_wall --features destruction-2d  
 cargo run --locked -p engine --example coop_relay --features net                 # co-op replication over a simulated network
 cargo run --locked -p engine --example first_light_3d --features mesh3d          # 3D rendering
 ```
+
+On main, run the last command to compare the same courtyard at three
+settings. Press **R** to cycle through 320×180 pixel art, native
+resolution and native with 4× MSAA. Unsupported devices use one sample and
+report the reason in the log. In native mode, **T** cycles through 100%,
+50% and 150% render scale. **O** toggles the sun sprite and **G** toggles
+the colour grade. On desktop, add `-- --native` or `-- --native4` to start
+in either native mode.
 
 ## New renderer crates (in progress, not yet wired in)
 

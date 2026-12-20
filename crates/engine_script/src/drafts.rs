@@ -60,7 +60,7 @@ pub struct ScriptDocument {
     /// Last saved `.pscript` text on disk (`Save` writes incomplete/broken drafts too!).
     pub saved_source: String,
     /// The draft's revision: a new one for every edit, undo, redo and Discard, taken from one
-    /// process-wide clock ([`next_revision`]), so no two states of any held script share one,
+    /// process-wide clock (`next_revision`), so no two states of any held script share one,
     /// even after a script is closed and opened again.
     pub draft_rev: u64,
     /// `draft_rev` that matches `saved_source` (`None` when unsaved new file).
