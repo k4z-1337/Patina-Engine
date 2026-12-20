@@ -134,7 +134,7 @@ pub struct ListenServerReport {
     /// Both games' worlds showed both avatars exactly where the server had them at the end.
     pub worlds_match_server: bool,
     pub passed: bool,
-    /// SHA-256 of the end state in a fixed-width encoding ([`listen_state_digest`]): the
+    /// SHA-256 of the end state in a fixed-width encoding (`listen_state_digest`): the
     /// server's replicated entities and what each game showed. The same on every target.
     pub state_digest: String,
 }

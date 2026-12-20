@@ -412,7 +412,7 @@ impl CompositePass {
     }
 
     /// Records the upscale into `output`: the pass clear, then the bars and the aperture as
-    /// separate scissored draws (see [`CompositeDraws`]), within the scissor of
+    /// separate scissored draws (see `CompositeDraws`), within the scissor of
     /// [`set_scissor`](Self::set_scissor). Returns the draws recorded; `0` before `prepare`.
     ///
     /// `output` must be the size the uniform was planned for (`surface_size`), as the

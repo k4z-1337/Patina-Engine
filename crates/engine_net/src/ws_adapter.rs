@@ -1,4 +1,4 @@
-//! Adapts Patina's cross-platform [`WsClient`] and [`LoopbackTransport`] to the versioned public
+//! Adapts Patina's cross-platform [`WsClient`] and [`LoopbackTransport`](crate::LoopbackTransport) to the versioned public
 //! [`TransportAdapter`] trait with lane framing, strict payload caps, and honest degraded-TCP
 //! stale-snapshot shedding.
 #![forbid(unsafe_code)]

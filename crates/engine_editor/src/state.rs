@@ -4759,7 +4759,7 @@ impl StudioState {
     /// Advances the autosave clocks by the wall time since the previous call, however few
     /// frames came between: Studio draws nothing while idle, so a map left with unsaved edits
     /// is still written about a minute later. The first call, and the first after
-    /// [`Self::rest_autosave_clock`], only starts the clock.
+    /// `Self::rest_autosave_clock`, only starts the clock.
     #[cfg(not(target_family = "wasm"))]
     pub fn tick_autosave_at(&mut self, now: web_time::Instant) {
         let dt = self.autosave_clock.replace(now).map_or(0.0, |last| {
@@ -6429,7 +6429,7 @@ impl StudioState {
         Ok(applied.changed)
     }
 
-    /// Replaces the active `.pscript` source with `new_source` ([`Self::edit_active_script`]).
+    /// Replaces the active `.pscript` source with `new_source` (`Self::edit_active_script`).
     pub fn update_active_script_source(&mut self, new_source: String) {
         self.edit_active_script(engine_script::drafts::ScriptOp::Text {
             span: None,
