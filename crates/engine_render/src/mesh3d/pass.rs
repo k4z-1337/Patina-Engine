@@ -1152,18 +1152,13 @@ impl Mesh3dState {
         assets: &AssetServer,
     ) -> Mesh3dFrameStats {
         self.native.release_targets();
-        let stats = Mesh3dFrameStats {
-            msaa_samples: 1,
-            requested_samples: 1,
-            ..Default::default()
-        };
         self.prepare_frame(
             gpu,
             extracted,
             scene_target.logical_size(),
             viewport_clear,
             assets,
-            stats,
+            None,
         )
     }
 
@@ -1176,9 +1171,16 @@ impl Mesh3dState {
         aperture: UVec2,
         viewport_clear: Color,
         assets: &AssetServer,
-        stats: Mesh3dFrameStats,
+        native_plan: Option<NativePlan>,
     ) -> Mesh3dFrameStats {
-        match self.try_prepare_frame(gpu, extracted, aperture, viewport_clear, assets, stats) {
+        match self.try_prepare_frame(
+            gpu,
+            extracted,
+            aperture,
+            viewport_clear,
+            assets,
+            native_plan,
+        ) {
             Ok(frame) => self.stats = frame,
             Err(error) => {
                 let previous = self.stats.limit_error;
@@ -1199,7 +1201,7 @@ impl Mesh3dState {
         aperture: UVec2,
         viewport_clear: Color,
         assets: &AssetServer,
-        stats: Mesh3dFrameStats,
+        native_plan: Option<NativePlan>,
     ) -> Result<Mesh3dFrameStats, Mesh3dLimitError> {
         self.instances.clear();
         self.scratch_opaque.clear();
@@ -1551,28 +1553,6 @@ impl Mesh3dState {
             .map(SkyDomeSettings3d::sanitized);
         let sky_enabled = sky_cfg_opt.is_some_and(|s| s.enabled)
             && !matches!(cam.sky_mode, SkyMode3d::Transparent);
-        let target = WorldTarget::from_stats(&stats);
-        for batch in &self.batches {
-            self.pipelines[target.slot()][batch.pipeline.index()].get_or_insert_with(|| {
-                create_mesh3d_pipeline(
-                    &gpu.device,
-                    &self.shader,
-                    &self.pipeline_layout,
-                    batch.pipeline,
-                    target,
-                )
-            });
-        }
-        let sky_pipeline = &mut self.sky_pipelines[target.slot()];
-        if sky_enabled && sky_pipeline.is_none() {
-            *sky_pipeline = Some(CompiledSkyPipeline3d::new(
-                &gpu.device,
-                &self.frame_buffer,
-                &self.lights_buffer,
-                &self.atmosphere_buffer,
-                target,
-            ));
-        }
         self.sky_active = sky_enabled;
 
         let fog_cfg_opt = extracted
@@ -1702,19 +1682,6 @@ impl Mesh3dState {
         let mut shadow_ubo_writes = 0u32;
 
         if let Some((shadow_dir_idx, plan)) = shadow_selection {
-            // Ensure single-sampled (`sample_count: 1`) `Depth24Plus` shadow atlas matches `plan.atlas_size`
-            // and rebinds `frame_bind_group` atomically via `FrameShadowBinding3d::bind_atlas`.
-            self.shadow_binding.bind_atlas(
-                &gpu.device,
-                &self.frame_layout,
-                &self.frame_buffer,
-                &self.lights_buffer,
-                &self.shadow_comp_sampler,
-                &self.shadow_buffer,
-                &self.atmosphere_buffer,
-                plan.atlas_size,
-            );
-
             // Lazily initialize `shadow3d.wgsl` on the first shadowed frame; invalidate cached
             // pipeline slots only when `(constant_depth_bias, slope_depth_bias.to_bits())` changes
             // (receiver & normal-offset biases live purely in `Shadow3dUniform`), compiling only
@@ -1938,6 +1905,53 @@ impl Mesh3dState {
                 0,
                 bytemuck::cast_slice(&self.instances),
             );
+        }
+
+        // The colour pass and all shadow cascades share one instance buffer.
+        // Allocate attachments only after the combined stream and draw counts fit.
+        let stats = match native_plan {
+            Some(plan) => self
+                .native
+                .prepare(gpu, plan, viewport_clear, self.clear_color),
+            None => Mesh3dFrameStats {
+                msaa_samples: 1,
+                requested_samples: 1,
+                ..Default::default()
+            },
+        };
+        if let Some((_, plan)) = shadow_selection {
+            self.shadow_binding.bind_atlas(
+                &gpu.device,
+                &self.frame_layout,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.shadow_comp_sampler,
+                &self.shadow_buffer,
+                &self.atmosphere_buffer,
+                plan.atlas_size,
+            );
+        }
+        let target = WorldTarget::from_stats(&stats);
+        for batch in &self.batches {
+            self.pipelines[target.slot()][batch.pipeline.index()].get_or_insert_with(|| {
+                create_mesh3d_pipeline(
+                    &gpu.device,
+                    &self.shader,
+                    &self.pipeline_layout,
+                    batch.pipeline,
+                    target,
+                )
+            });
+        }
+        let sky_pipeline = &mut self.sky_pipelines[target.slot()];
+        if sky_enabled && sky_pipeline.is_none() {
+            *sky_pipeline = Some(CompiledSkyPipeline3d::new(
+                &gpu.device,
+                &self.frame_buffer,
+                &self.lights_buffer,
+                &self.atmosphere_buffer,
+                target,
+            ));
         }
 
         let shadow_atlas_bytes = self.shadow_binding.resident_atlas_bytes();

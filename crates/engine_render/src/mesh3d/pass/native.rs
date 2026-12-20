@@ -249,7 +249,7 @@ impl NativeState {
         self.frame = None;
     }
 
-    fn prepare(
+    pub(super) fn prepare(
         &mut self,
         gpu: &GpuContext,
         plan: Plan,
@@ -361,12 +361,6 @@ impl Mesh3dState {
         viewport_clear: Color,
         assets: &AssetServer,
     ) -> Mesh3dFrameStats {
-        let stats = self.native.prepare(
-            gpu,
-            plan,
-            viewport_clear,
-            extracted.resolve_clear_color(viewport_clear),
-        );
         let [_, _, w, h] = plan.destination;
         self.prepare_frame(
             gpu,
@@ -374,7 +368,7 @@ impl Mesh3dState {
             UVec2::new(w, h),
             viewport_clear,
             assets,
-            stats,
+            Some(plan),
         )
     }
 

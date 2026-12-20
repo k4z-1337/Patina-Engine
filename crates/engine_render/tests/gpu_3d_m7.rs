@@ -76,6 +76,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(assets: AssetServer) -> Self {
+        Self::with_gpu(assets, common::gpu_with_info())
+    }
+
+    fn with_gpu(
+        assets: AssetServer,
+        (gpu, adapter): (engine_render::GpuContext, wgpu::AdapterInfo),
+    ) -> Self {
         let viewport = ViewportConfig {
             internal_size: UVec2::new(64, 36),
             scaling_mode: ScalingMode::Letterbox,
@@ -84,7 +91,6 @@ impl Fixture {
             clear_color: Color::from_rgba8(BAR[0], BAR[1], BAR[2], 73),
             ..ViewportConfig::default()
         };
-        let (gpu, adapter) = common::gpu_with_info();
         let renderer = Renderer::new(gpu, None, &viewport);
         let out = target(&renderer, OUTPUT);
         let mut res = Resources::new();
@@ -761,6 +767,70 @@ fn gpu_m7_native_refusals_log_once_per_reason_and_keep_current_frame_errors() {
     assert!(f.draw().rendered);
     f.world.get::<&mut Camera3d>(cam).unwrap().active = true;
     refuse(&mut f, 1., 2, samples, true);
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_refused_shadow_instances_skip_attachment_setup_and_recover() {
+    use engine_mesh::MeshInstanceGpu;
+    use engine_render::{DirectionalLight, mesh3d::DirectionalShadowSettings3d};
+
+    // The main and shadow draws each fit separately. Together they fill the
+    // device buffer at 1024 casters and exceed it by two instances at 1025.
+    const LIMIT: u64 = 2048 * MeshInstanceGpu::STRIDE;
+    let (mut gpu, adapter) = common::gpu_with_info();
+    (gpu.device, gpu.queue) =
+        pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("m7_bounded_instances"),
+            required_limits: wgpu::Limits {
+                max_buffer_size: LIMIT,
+                ..wgpu::Limits::downlevel_webgl2_defaults()
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    assert_eq!(gpu.device.limits().max_buffer_size, LIMIT);
+    let mut assets = AssetServer::new("");
+    let caster = (
+        Mesh3d::single(
+            assets.insert(box_mesh(Vec3::splat(0.1))),
+            assets.insert(StandardMaterial3d::default()),
+        ),
+        Transform::from_xyz(0.0, 0.0, -4.0),
+    );
+    let mut f = Fixture::with_gpu(assets, (gpu, adapter));
+    f.world.spawn((camera(native(0.5, 4)), Transform::IDENTITY));
+    let before = f.frame();
+    f.world.spawn((DirectionalLight::from_angles(90.0, 45.0),));
+    f.res
+        .insert(DirectionalShadowSettings3d::one_cascade().with_resolution(256));
+    for _ in 0..1024 {
+        f.world.spawn(caster.clone());
+    }
+    let extra = f.world.spawn(caster);
+    for _ in 0..2 {
+        assert!(!f.draw().rendered);
+        let stats = f.renderer.mesh3d_stats();
+        let error = stats.limit_error.unwrap();
+        assert_eq!(error.resource, "instance_buffer_bytes");
+        assert_eq!(error.maximum, LIMIT);
+        assert_eq!(error.requested, Some(2050 * MeshInstanceGpu::STRIDE));
+        assert!(!stats.active && !stats.native_targets_rebuilt);
+        assert_eq!(f.read(&f.out), before);
+        assert!(f.renderer.shadow_bind_group_uses_fallback_3d());
+        // Also catches allocate-then-drop, invisible in the final resident bytes.
+        assert_eq!(f.renderer.shadow_frame_bind_group_generation_3d(), 0);
+    }
+    f.world.despawn(extra).unwrap();
+    for rebuilt in [true, false] {
+        assert!(f.draw().rendered);
+        let s = f.renderer.mesh3d_stats();
+        assert!(s.limit_error.is_none() && s.active);
+        assert_eq!(s.drawn_submeshes, 1024);
+        assert_eq!(s.shadow_passes, 1);
+        assert_eq!(s.native_targets_rebuilt, rebuilt);
+        assert_eq!(f.renderer.shadow_frame_bind_group_generation_3d(), 1);
+    }
 }
 
 #[test]

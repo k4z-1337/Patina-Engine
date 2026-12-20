@@ -11383,3 +11383,11 @@ With `mesh3d` off, clean builds of `sprites.wasm` at `61667f13` and
 SHA-256 `fdac9a70ea2f1b04bf934b754074a0930c87b75441c4acd8ea9fdbf232457718`.
 These runs used software adapters. Physical GPU and downstream game
 checks remain open. The branch awaits independent review.
+
+Native depth, colour and the shadow atlas are now prepared after the
+combined camera and cascade instance checks. The regression uses a real
+256 KiB device buffer limit. At 1,025 visible casters, the old path bound
+and released a shadow atlas on the failed frame. Two consecutive refusals
+now leave the output unchanged and never bind an atlas. At 1,024 casters
+the buffer fits exactly, the frame recovers and the next frame reuses the
+targets. Mesa Vulkan and GL each passed all ten M7 and six M4 tests.
