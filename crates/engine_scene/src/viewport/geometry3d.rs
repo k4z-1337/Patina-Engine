@@ -9,7 +9,7 @@
     clippy::cast_lossless
 )]
 
-use glam::{DQuat, DVec2, DVec3};
+use glam::{DMat3, DQuat, DVec2, DVec3};
 
 use super::ViewError;
 use crate::{
@@ -170,10 +170,32 @@ impl EditorPose3d {
         Ok((position, rotation))
     }
 
-    fn basis(self) -> Result<DQuat, ViewError> {
+    fn basis(self) -> Result<DMat3, ViewError> {
         self.validate()?;
-        // Construct a rigid basis without changing the stored quaternion.
-        Ok(DQuat::from_array(self.rotation_xyzw).normalize())
+        // Normalize the rotation matrix by the checked squared norm. For
+        // exact axis permutations the paired squares cancel and the other
+        // coefficients divide to ±1. Normalizing the quaternion first can
+        // move a face one rounding step inside or outside its own box.
+        let [x, y, z, w] = self.rotation_xyzw;
+        let [xx, yy, zz, ww] = self.rotation_xyzw.map(|v| v * v);
+        let basis = DMat3::from_cols(
+            DVec3::new(
+                (ww + xx) - (yy + zz),
+                2. * (x * y + w * z),
+                2. * (x * z - w * y),
+            ),
+            DVec3::new(
+                2. * (x * y - w * z),
+                (ww + yy) - (xx + zz),
+                2. * (y * z + w * x),
+            ),
+            DVec3::new(
+                2. * (x * z + w * y),
+                2. * (y * z - w * x),
+                (ww + zz) - (xx + yy),
+            ),
+        );
+        Ok(basis / ((xx + yy) + (zz + ww)))
     }
 }
 
@@ -476,7 +498,7 @@ pub struct PickBox3d {
 }
 
 impl PickBox3d {
-    fn basis(&self) -> Result<DQuat, ViewError> {
+    fn basis(&self) -> Result<DMat3, ViewError> {
         for (path, value) in ["scale[0]", "scale[1]", "scale[2]"]
             .into_iter()
             .zip(self.scale.to_array())
@@ -528,6 +550,22 @@ pub struct Hit3d {
     pub point_m: DVec3,
 }
 
+impl Hit3d {
+    fn keep_nearest(self, best: &mut Option<Self>) {
+        if best.is_none_or(|old| {
+            self.distance_m < old.distance_m
+                || (self.distance_m == old.distance_m && self.entity < old.entity)
+        }) {
+            *best = Some(self);
+        }
+    }
+}
+
+struct BoxHit {
+    hit: Hit3d,
+    contains_origin: bool,
+}
+
 /// A rejected box. The ID is separate from the offending value in `error.got`.
 #[derive(Debug, thiserror::Error)]
 #[error("entity {}: {error}", .entity.0)]
@@ -535,6 +573,24 @@ pub struct PickError3d {
     pub entity: SceneEntityId,
     #[source]
     pub error: ViewError,
+}
+
+impl PickError3d {
+    // A caller may supply multiple boxes under one authored ID.
+    fn order_key(&self) -> (SceneEntityId, &str, &str, &str, &str, &str) {
+        let e = &self.error;
+        (self.entity, e.path, e.code, &e.got, &e.expected, e.hint)
+    }
+}
+
+/// Outcome of [`PickRay3d::pick_with_report`]. Valid misses are omitted.
+#[derive(Debug)]
+#[must_use]
+pub struct PickReport3d {
+    /// Nearest surface entry, falling back to a box containing the origin.
+    pub hit: Option<Hit3d>,
+    /// One error per unusable box, ordered by numeric ID and then diagnostic.
+    pub rejected: Vec<PickError3d>,
 }
 
 fn direction(path: &'static str, vector: DVec3) -> Result<DVec3, ViewError> {
@@ -642,8 +698,8 @@ impl PickRay3d {
         Ok(Some(distance))
     }
 
-    fn entry(self, item: &PickBox3d) -> Result<Option<f64>, ViewError> {
-        let inverse = item.basis()?.conjugate();
+    fn entry(self, item: &PickBox3d) -> Result<Option<BoxHit>, ViewError> {
+        let inverse = item.basis()?.transpose();
         let origin = inverse * (self.origin_m - item.position_m);
         finite_result_xyz("local_origin_m", origin)?;
         let delta = inverse * self.direction;
@@ -673,13 +729,39 @@ impl PickRay3d {
                 return Ok(None);
             }
         }
-        Ok(self.on_segment(enter))
+        Ok(self.on_segment(enter).map(|distance_m| BoxHit {
+            hit: Hit3d {
+                entity: item.entity,
+                distance_m,
+                point_m: self.point_at(distance_m),
+            },
+            // A zero distance alone includes faces and flat boxes. Only
+            // the open interior of the scaled local bounds is a fallback.
+            contains_origin: origin.cmpgt(lower).all() && origin.cmplt(upper).all(),
+        }))
     }
 
-    /// Pick the nearest eligible box supplied by the caller. Touching a face
-    /// counts, including at the origin. Equal distances prefer the lower ID.
+    fn intersections(
+        self,
+        boxes: &[PickBox3d],
+    ) -> impl Iterator<Item = Result<BoxHit, PickError3d>> + '_ {
+        boxes.iter().filter_map(move |item| {
+            self.entry(item)
+                .map_err(|error| PickError3d {
+                    entity: item.entity,
+                    error,
+                })
+                .transpose()
+        })
+    }
+
+    /// Pick the nearest eligible box supplied by the caller. Starting on a
+    /// face or inside scores zero. For a screen ray the origin is on
+    /// the near plane, so a box enclosing only the eye can miss.
+    /// Equal distances prefer the lower ID.
     /// The first invalid box fails the entire query, even after a hit.
-    /// Use [`Self::closest_detailed`] to get its ID separately.
+    /// Use [`Self::closest_detailed`] to get its ID separately or
+    /// [`Self::pick_with_report`] to keep searching for a surface hit.
     pub fn closest(self, boxes: &[PickBox3d]) -> Result<Option<Hit3d>, ViewError> {
         self.closest_detailed(boxes).map_err(|failure| {
             // Keep the original ViewError signature and entity prefix.
@@ -691,25 +773,33 @@ impl PickRay3d {
 
     /// The same strict query as [`Self::closest`], with a typed ID on failure.
     pub fn closest_detailed(self, boxes: &[PickBox3d]) -> Result<Option<Hit3d>, PickError3d> {
-        let mut best: Option<Hit3d> = None;
-        for item in boxes {
-            let entry = self.entry(item).map_err(|error| PickError3d {
-                entity: item.entity,
-                error,
-            })?;
-            if let Some(distance_m) = entry
-                && best.is_none_or(|old| {
-                    distance_m < old.distance_m
-                        || (distance_m == old.distance_m && item.entity < old.entity)
-                })
-            {
-                best = Some(Hit3d {
-                    entity: item.entity,
-                    distance_m,
-                    point_m: self.point_at(distance_m),
-                });
-            }
+        let mut best = None;
+        for found in self.intersections(boxes) {
+            found?.hit.keep_nearest(&mut best);
         }
         Ok(best)
+    }
+
+    /// Skip invalid boxes and report every rejection, even after a hit.
+    /// Prefer the nearest surface entry so an enclosing room cannot hide
+    /// its contents. Contacts at the origin, including flat boxes, count
+    /// as surface hits. Only if none is found can a box strictly containing
+    /// the origin win at distance zero. Equal distances within each group
+    /// prefer the lower numeric ID.
+    pub fn pick_with_report(self, boxes: &[PickBox3d]) -> PickReport3d {
+        let (mut surface, mut containing) = (None, None);
+        let mut rejected = Vec::new();
+        for found in self.intersections(boxes) {
+            match found {
+                Ok(entry) if entry.contains_origin => entry.hit.keep_nearest(&mut containing),
+                Ok(entry) => entry.hit.keep_nearest(&mut surface),
+                Err(error) => rejected.push(error),
+            }
+        }
+        rejected.sort_unstable_by(|a, b| a.order_key().cmp(&b.order_key()));
+        PickReport3d {
+            hit: surface.or(containing),
+            rejected,
+        }
     }
 }

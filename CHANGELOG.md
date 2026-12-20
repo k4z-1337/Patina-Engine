@@ -81,6 +81,10 @@ All notable changes to the engine repository are documented in this file.
   Existing `closest` calls keep their signature and entity prefix.
   When matching errors, use `geometry_overflow` for a calculation that
   overflows with finite inputs and `non_finite` for invalid coordinates.
+  Use `pick_with_report` to skip unusable boxes, get all rejections by
+  numeric entity ID and prefer a surface hit over an enclosing volume.
+  The strict calls still stop at the first error. Box rotations now
+  preserve exact axis permutations at quarter turns.
 
 - For perspective cameras, `Projection3d::matrix` and
   `Projection3d::near_far` now keep the supplied far plane whenever it

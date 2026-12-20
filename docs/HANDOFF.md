@@ -11604,13 +11604,31 @@ An invalid input coordinate still reports `non_finite` at the input.
 ray origin overflows. Both strict calls return the first error in input
 order, even after a hit. `closest` keeps the entity prefix in `got`.
 
-Handling rejected boxes and boxes that contain the near-plane origin
-is the next step on this branch. Rotated-ray precision and near-unit
-rotation tests are separate work on `codex-3d1-ray-roundtrip`.
+In both strict queries a box containing the near-plane origin scores
+zero. A box enclosing only the eye can miss. The opt-in
+`PickRay3d::pick_with_report` returns the nearest surface entry and
+every rejected box in numeric entity order. A box strictly containing
+the origin wins only if there is no surface hit. Starting on a face
+or flat box counts as a surface hit at zero. Exact ties within either
+group still prefer the lower ID.
+
+The box basis divides the rotation matrix by the squared quaternion
+norm. Previously an exact quarter turn could lose an outward contact
+or put the origin just inside, letting a box two metres away win.
+Both failures reproduced on native and WASI. The fix preserves exact
+axis permutations without widening the boundary. Adjacent points
+inside and outside remain distinct.
+
+Studio and MCP still need a shared selection policy and rendered proof.
+Validate root scales separately from mirrored or flat GLB children.
+Transform valid child bounds to root space under the authored ID.
+Camera reprojection remains separate on `codex-3d1-ray-roundtrip`.
 
 Run `cargo test --locked -p engine_scene --lib viewport::geometry3d`
-and repeat with `--target wasm32-wasip1` under Wasmtime. All 31 geometry
-cases passed on both targets with the new diagnostics.
+and repeat with `--target wasm32-wasip1` under Wasmtime. All 39 geometry
+cases passed on both targets with the new queries. A full gate on
+the eventual integration tree is still required.
+Compare default 2D `sprites.wasm` with clean `caa5f7e9` (#5255).
 On the original geometry commit, 13 `--test viewport` and 15
 `--test rotation` cases passed. The default 2D `sprites.wasm` matched
 `7fef8bec` in all 19 sections and all 6,407,034 bytes. Preserve the
