@@ -37,6 +37,19 @@ impl StudioState {
             .ok_or_else(|| "Open a project folder first.".to_owned())
     }
 
+    pub(crate) fn recovery_root_is_interrupted(&self) -> bool {
+        self.upgrade_recovery_root.as_deref().is_some_and(|root| {
+            let root = if root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root
+            };
+            fs::project_read_if_present(root)
+                .err()
+                .is_some_and(|e| e.code == "upgrade.interrupted")
+        })
+    }
+
     /// Pin one generation for all the reads that make up an open. Only the upgrade
     /// window sees an interrupted folder. Keep the previous document and its drafts.
     pub(crate) fn project_read(
@@ -115,7 +128,7 @@ impl StudioState {
     /// Refused while anything is unsaved: the upgrade rewrites project files.
     pub fn apply_project_upgrade(&mut self, plan_id: &str) -> Result<ApplyReceipt, String> {
         let root = self.upgrade_root()?;
-        if self.upgrade_recovery_root.is_some() {
+        if self.recovery_root_is_interrupted() {
             return Err(
                 "Restore the interrupted upgrade and open the project before applying a new plan."
                     .into(),
@@ -193,13 +206,25 @@ impl StudioState {
         // The upgrade rewrote files Studio may hold clean drafts of (materials); unsaved ones
         // were refused before it ran.
         self.material_drafts.close_saved(root);
+        let was_unopened_upgrade_root = self.files.project_root.is_none()
+            && self.upgrade_recovery_root.as_deref() == Some(root);
         let previous = self.files.project_root.take();
-        self.open_project_directory(root).map_err(|e| {
-            self.files.project_root = previous;
-            format!(
-                "{done} but the project could not be reopened: {e}. Studio still shows it as it was before; open the project again."
-            )
-        })
+        match self.open_project_directory(root) {
+            Ok(()) => Ok(()),
+            Err(_) if was_unopened_upgrade_root && !self.recovery_root_is_interrupted() => {
+                self.upgrade_recovery_root = Some(root.to_owned());
+                self.last_error_banner = None;
+                self.refresh_project_upgrade_offer();
+                self.upgrade_prompt = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.files.project_root = previous;
+                Err(format!(
+                    "{done} but the project could not be reopened: {e}. Studio still shows it as it was before; open the project again."
+                ))
+            }
+        }
     }
 }
 
@@ -259,6 +284,9 @@ impl Panel {
         self.open = open && !close;
         if !self.open {
             studio.dismiss_upgrade_recovery();
+            if studio.should_return_to_welcome() && studio.modal.is_none() {
+                studio.open_modal(crate::state::StudioModal::StartScreen);
+            }
         }
     }
 
@@ -266,11 +294,19 @@ impl Panel {
     fn contents(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) -> bool {
         let mut close = false;
         let mut action: Option<Action> = None;
+        let interrupted_recovery = studio.recovery_root_is_interrupted();
         if let Some(path) = &studio.upgrade_recovery_root {
-            ui.label(format!(
-                "Recovery only for {}. This folder has not opened.",
-                path.display()
-            ));
+            if interrupted_recovery {
+                ui.label(format!(
+                    "Recovery only for {}. This folder has not opened.",
+                    path.display()
+                ));
+            } else {
+                ui.label(format!(
+                    "Project upgrade for {}. No scene file is open in this folder yet.",
+                    path.display()
+                ));
+            }
         }
         if let Some(i) = &self.inspection {
             let c = &i.plan.counts;
@@ -307,7 +343,7 @@ impl Panel {
             ui.horizontal(|ui| {
                 let ready = i.plan.status == PlanStatus::Ready
                     && i.interrupted.is_empty()
-                    && studio.upgrade_recovery_root.is_none();
+                    && !interrupted_recovery;
                 if ui
                     .add_enabled(ready, egui::Button::new("Upgrade"))
                     .clicked()
@@ -368,7 +404,7 @@ impl Panel {
                         r.id, r.status, r.actor, r.files
                     ));
                     if r.status == "applied"
-                        && studio.upgrade_recovery_root.is_none()
+                        && !interrupted_recovery
                         && self
                             .inspection
                             .as_ref()

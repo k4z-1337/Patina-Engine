@@ -1069,7 +1069,7 @@ impl ProjectExplorerState {
             } else if let Ok(rel) = path.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 let rel_lower = rel_str.to_ascii_lowercase();
-                if rel_lower.ends_with(".scene.json") {
+                if crate::project_path::has_scene_json_suffix(&rel_str) {
                     self.register_map_entry(&rel_str);
                 } else if rel_lower.ends_with(".pscript") {
                     self.register_script_entry(&rel_str, false);

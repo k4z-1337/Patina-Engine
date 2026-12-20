@@ -268,15 +268,33 @@ impl Host {
                     sample,
                     dry_run,
                 } = arguments(args)?;
-                let one = |got: &str| {
-                    failure(
-                        "invalid_arguments",
-                        format!(
-                            "project_create takes one of project, template or sample; got {got}."
+                let mut supplied = Vec::new();
+                if project.is_some() {
+                    supplied.push("project");
+                }
+                if template.is_some() {
+                    supplied.push("template");
+                }
+                if sample.is_some() {
+                    supplied.push("sample");
+                }
+                let one = |label: &str, supplied: &[&str]| {
+                    let path = if supplied.is_empty() {
+                        "arguments".to_owned()
+                    } else {
+                        supplied.join("/")
+                    };
+                    json!({
+                        "code": "invalid_arguments",
+                        "message": format!(
+                            "project_create takes one of project, template or sample; got {label}."
                         ),
-                        "project",
-                        "Send project for a new map, template (meadowbrook or firefly_crossing) to copy a bundled example, or sample for a built-in starter or recipe project.",
-                    )
+                        "path": path,
+                        "expected": "exactly one of project, template or sample",
+                        "got": supplied,
+                        "alternatives": ["project", "template", "sample"],
+                        "hint": "Send project for a new map, template (meadowbrook or firefly_crossing) to copy a bundled example, or sample for a built-in starter or recipe project.",
+                    })
                 };
                 enum StartChoice {
                     Project(EmptyProject),
@@ -287,9 +305,9 @@ impl Host {
                     (Some(p), None, None) => StartChoice::Project(p),
                     (None, Some(t), None) => StartChoice::Template(t),
                     (None, None, Some(s)) => StartChoice::Sample(s),
-                    (None, None, None) => return Err(one("neither")),
-                    (Some(_), Some(_), Some(_)) => return Err(one("all three")),
-                    _ => return Err(one("both")),
+                    (None, None, None) => return Err(one("neither", &supplied)),
+                    (Some(_), Some(_), Some(_)) => return Err(one("all three", &supplied)),
+                    _ => return Err(one("both", &supplied)),
                 };
                 if !dry_run && !writable {
                     return Err(denied());
@@ -313,7 +331,7 @@ impl Host {
                     StartChoice::Sample(sample) => draft.create_sample(
                         expected,
                         sample,
-                        sample_scripts(sample),
+                        engine_script::drafts::sample_companion_scripts(sample),
                         dry_run,
                         &self.actor,
                     ),
@@ -678,22 +696,6 @@ struct Create {
     dry_run: bool,
 }
 
-fn sample_scripts(
-    sample: engine_scene::starter::maps::Sample,
-) -> Vec<(&'static str, &'static str)> {
-    let mut registry = ComponentRegistry::with_engine_defaults();
-    let mut prefabs = engine_scene::PrefabRegistry::new();
-    engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
-    let doc = sample.build(&registry, &prefabs);
-    engine_script::cards::BehaviorTemplateKind::ALL
-        .into_iter()
-        .filter_map(|kind| {
-            let path = kind.default_asset_path();
-            (!engine_scene::file_ops::script_reference_targets(&doc, path).is_empty())
-                .then_some((path, kind.template_source()))
-        })
-        .collect()
-}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct History {
@@ -731,7 +733,7 @@ pub(crate) fn cold_tools() -> Vec<Tool> {
     vec![
         Tool {
             name: "project_info",
-            description: "Read the staged new project or template copy, creation revision and command history.",
+            description: "Read the staged new project, template copy or starter sample, creation revision and command history.",
             access: Access::Read,
             input: object(json!({}), &[]),
         },

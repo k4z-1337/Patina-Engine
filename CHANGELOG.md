@@ -4,6 +4,17 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Cold desktop Welcome now asks for a new or empty project folder before
+  opening any starter, recipe, tutorial, empty map or LDtk import, matching
+  MCP `project_create` (`project`, `template` or `sample`), and `Esc` no
+  longer dismisses Welcome when no workspace is open. Saving an unrooted CLI
+  showcase carries its open map, edits and scripts into a chosen project
+  folder, and relative **Open Scene** / **Save Scene As** paths resolve
+  against the open project (or working folder). `patina-studio --project`
+  now classifies existing projects, upgradeable folders and new destinations
+  the same way as `patina-mcp --project` (refusing non-empty non-project
+  folders and writing the bundled Meadowbrook template for new folders).
+
 - Rust callers can use `engine_core::editor_camera3d::default_pose` and
   `engine_scene::viewport::geometry3d` to project a point, construct a
   clipped ray and pick the nearest oriented box. These functions leave

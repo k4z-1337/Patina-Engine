@@ -316,7 +316,7 @@ impl DisplayList {
     }
 }
 
-const EXAMPLES: [&str; 18] = [
+const EXAMPLES: [&str; 20] = [
     "Meadowbrook",
     "Firefly Crossing",
     "Top-down adventure",
@@ -325,6 +325,8 @@ const EXAMPLES: [&str; 18] = [
     "Supply counter",
     "Party / Roster gate",
     "Reconnect digest",
+    "Errand notice board",
+    "Practice trial",
     "Empty map",
     "Import LDtk level",
     "Paint your first path",
@@ -373,7 +375,7 @@ fn t104_every_example_scrolls_into_view_with_a_crisp_icon_and_aligned_text() {
             assert!(examples.bottom() < search.top() && search.bottom() < meadow.top());
             let mut seen = [false; EXAMPLES.len()];
             let mut left_edge = None;
-            for step in 0..75 {
+            for step in 0..95 {
                 let mut events = vec![egui::Event::PointerMoved(meadow.center())];
                 if step % 4 == 1 {
                     events.push(egui::Event::MouseWheel {
@@ -418,7 +420,7 @@ fn t104_every_example_scrolls_into_view_with_a_crisp_icon_and_aligned_text() {
                     assert!((label.left() - detail.left()).abs() < 1.);
                     assert!((label.left() - *left_edge.get_or_insert(label.left())).abs() < 1.);
                     assert!(icon.min.x.fract() == 0. && icon.min.y.fract() == 0.);
-                    if matches!(index, 3 | 4 | 6 | 7 | 8 | 9) {
+                    if matches!(index, 3 | 4 | 6 | 7 | 8 | 9 | 10 | 11) {
                         assert_eq!(icon.size(), vec2(32., 32.), "{title}");
                     } else if matches!(index, 2 | 5) {
                         assert!(icon.height() >= 34., "{title}");
@@ -458,5 +460,22 @@ fn t105_launch_filters_reset_scroll_and_open_the_requested_action() {
         assert!(launcher.studio.modal.is_none());
         assert!(launcher.studio.files.project_root.is_none());
         picker.visible("New project");
+
+        let temp = tempfile::tempdir().unwrap();
+        let dest = temp.path().join("ldtk_project");
+        launcher.frame(vec![egui::Event::Text(dest.display().to_string())]);
+        let picker = launcher.frame(vec![]);
+        let staged = launcher.click(picker.visible("Stage project").center());
+        assert!(!dest.exists());
+        launcher.click(staged.visible("Save and open project").center());
+        assert_eq!(
+            launcher.studio.files.project_root.as_deref(),
+            Some(dest.as_path())
+        );
+        assert!(
+            matches!(launcher.studio.modal, Some(StudioModal::ImportLdtk { .. })),
+            "Save and open project after choosing Import LDtk level must open ImportLdtk modal, got {:?}",
+            launcher.studio.modal
+        );
     }
 }

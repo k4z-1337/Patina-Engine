@@ -1,7 +1,6 @@
 //! Translate a reflected map source to one undoable Files operation.
 use super::{MapCreation, ProjectFileHost, Value, failure, file_ops, json, refusal};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneSdkError, starter};
-use engine_script::cards::BehaviorTemplateKind;
 
 pub(super) fn create(
     host: &mut (impl ProjectFileHost + ?Sized),
@@ -35,12 +34,7 @@ pub(super) fn create(
         MapCreation::Sample { template } => {
             let (registry, prefabs) = defaults();
             let doc = template.build(&registry, &prefabs);
-            for kind in BehaviorTemplateKind::ALL {
-                let path = kind.default_asset_path();
-                if !file_ops::script_reference_targets(&doc, path).is_empty() {
-                    scripts.push((path, kind.template_source()));
-                }
-            }
+            scripts = engine_script::drafts::sample_companion_scripts(*template);
             ("Create sample map", template.target(), doc)
         }
         MapCreation::ImportLdtk { path, level } => {

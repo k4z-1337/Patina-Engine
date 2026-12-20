@@ -24,6 +24,8 @@ enum Action {
     Supply,
     Roster,
     Digest,
+    Errand,
+    Practice,
     Blank,
     Import,
     Help,
@@ -35,12 +37,13 @@ enum Action {
 impl Action {
     fn run(self, studio: &mut StudioState, state: &mut StudioUiInteraction) {
         let cold = !studio.has_open_workspace();
+        let return_welcome = studio.should_return_to_welcome();
         match self {
             Self::Open | Self::Create => {
                 studio.cancel_modal();
                 state
                     .new_project
-                    .begin_from_welcome(matches!(self, Self::Create), cold);
+                    .begin_from_welcome(matches!(self, Self::Create), return_welcome);
             }
             Self::Recent(index) => {
                 let path = studio.recent_projects[index].path.clone();
@@ -68,7 +71,7 @@ impl Action {
                     } else {
                         Template::FireflyCrossing
                     },
-                    cold,
+                    return_welcome,
                 );
             }
             Self::Tour => {
@@ -77,7 +80,7 @@ impl Action {
                     state.new_project.begin_sample(
                         Sample::MeadowbrookSample,
                         Some(AfterOpen::ControlsHelp),
-                        true,
+                        return_welcome,
                     );
                 } else {
                     studio.request_open_sample();
@@ -91,7 +94,7 @@ impl Action {
                     studio.cancel_modal();
                     state
                         .new_project
-                        .begin_sample(Sample::MeadowbrookSample, None, true);
+                        .begin_sample(Sample::MeadowbrookSample, None, return_welcome);
                 } else {
                     studio.request_open_sample();
                 }
@@ -101,7 +104,7 @@ impl Action {
                     studio.cancel_modal();
                     state
                         .new_project
-                        .begin_sample(Sample::TrialCourtyard, None, true);
+                        .begin_sample(Sample::TrialCourtyard, None, return_welcome);
                 } else {
                     studio.request_open_trial_template();
                 }
@@ -111,7 +114,7 @@ impl Action {
                     studio.cancel_modal();
                     state
                         .new_project
-                        .begin_sample(Sample::ApproachRoad, None, true);
+                        .begin_sample(Sample::ApproachRoad, None, return_welcome);
                 } else {
                     studio.request_open_approach_template();
                 }
@@ -121,7 +124,7 @@ impl Action {
                     studio.cancel_modal();
                     state
                         .new_project
-                        .begin_sample(Sample::SupplyWaystation, None, true);
+                        .begin_sample(Sample::SupplyWaystation, None, return_welcome);
                 } else {
                     studio.request_open_supply_template();
                 }
@@ -131,7 +134,7 @@ impl Action {
                     studio.cancel_modal();
                     state
                         .new_project
-                        .begin_sample(Sample::RosterGate, None, true);
+                        .begin_sample(Sample::RosterGate, None, return_welcome);
                 } else {
                     studio.request_open_roster_template();
                 }
@@ -141,15 +144,35 @@ impl Action {
                     studio.cancel_modal();
                     state
                         .new_project
-                        .begin_sample(Sample::ReconnectDigest, None, true);
+                        .begin_sample(Sample::ReconnectDigest, None, return_welcome);
                 } else {
                     studio.request_open_digest_template();
+                }
+            }
+            Self::Errand => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::ErrandNoticeBoard, None, return_welcome);
+                } else {
+                    studio.request_open_errand_template();
+                }
+            }
+            Self::Practice => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::PracticeTrial, None, return_welcome);
+                } else {
+                    studio.request_open_practice_trial_template();
                 }
             }
             Self::Blank => {
                 if cold {
                     studio.cancel_modal();
-                    state.new_project.begin_blank_from_welcome(true);
+                    state.new_project.begin_blank_from_welcome(return_welcome);
                 } else {
                     studio.execute_command_action(CommandAction::NewBlankScene);
                 }
@@ -157,19 +180,21 @@ impl Action {
             Self::Import => {
                 if cold {
                     studio.cancel_modal();
-                    state.new_project.begin_for_ldtk_from_welcome(true);
+                    state
+                        .new_project
+                        .begin_for_ldtk_from_welcome(return_welcome);
                 } else {
                     studio.execute_command_action(CommandAction::ImportLdtkModal);
                 }
             }
             Self::Help => {
-                state.return_to_start_screen = cold;
+                state.return_to_start_screen = return_welcome;
                 studio.open_modal(StudioModal::ControlsHelp);
             }
             Self::Theme => studio.execute_command_action(CommandAction::ToggleTheme),
             Self::Mode => studio.execute_command_action(CommandAction::ToggleUiMode),
             Self::Back => {
-                if !cold {
+                if !return_welcome {
                     studio.cancel_modal();
                 }
             }
@@ -383,7 +408,7 @@ fn activated(ui: &Ui, response: &Response, theme: StudioTheme) -> bool {
 fn footer_actions(ui: &mut Ui, studio: &StudioState, stacked: bool, action: &mut Option<Action>) {
     let theme = studio.theme;
     let p = palette_for(theme);
-    if studio.has_open_workspace() {
+    if !studio.should_return_to_welcome() {
         let back = ui.add(
             Button::new(semibold("Keep current map  ·  Esc", 14.0).color(p.accent_text))
                 .frame(false),
@@ -438,14 +463,8 @@ fn footer_actions(ui: &mut Ui, studio: &StudioState, stacked: bool, action: &mut
 // perform extra disk reads and could change which sidecar a link names.
 fn recovery_source(scene: &Path) -> (String, String) {
     let copy = engine_scene::document::autosave_path_for(scene);
-    let path = copy.display();
-    if copy.is_relative() {
-        let source = format!("Launch folder · {path}");
-        (source.clone(), source)
-    } else {
-        let name = copy.file_name().unwrap_or_default().to_string_lossy();
-        (name.into_owned(), path.to_string())
-    }
+    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+    (name.into_owned(), copy.display().to_string())
 }
 
 fn recents(
@@ -733,6 +752,18 @@ const MAPS: &[Entry] = &[
         "While You Were Away & resume",
         atlas_uvs::BOULDER,
         Action::Digest,
+    ),
+    (
+        "Errand notice board",
+        "Notice board, steps & turn-in",
+        atlas_uvs::SIGNPOST,
+        Action::Errand,
+    ),
+    (
+        "Practice trial",
+        "Coach, tactical ring & retry",
+        atlas_uvs::WAYSTONE,
+        Action::Practice,
     ),
     (
         "Empty map",
@@ -1172,18 +1203,19 @@ mod tests {
     #[test]
     fn welcome_identifies_the_recovery_source_before_opening_it() {
         let (mut window, mut studio, body) = welcome(vec2(400., 270.));
-        let (caption, source) = recovery_source(&studio.scene_path);
-        assert_eq!(
-            caption,
-            "Launch folder · scenes/meadowbrook_sample.scene.json.autosave.json"
+        assert!(
+            studio.autosave_recovery().is_none(),
+            "unrooted cold Welcome never probes or offers a launch-folder recovery copy"
         );
-        assert_eq!(source, caption);
 
         let project = tempfile::tempdir().unwrap();
         studio
             .bootstrap_and_open_sample_project(project.path())
             .unwrap();
         let copy = studio.doc.write_autosave(&studio.scene_path).unwrap();
+        let (caption, source) = recovery_source(&studio.scene_path);
+        assert_eq!(caption, "meadowbrook.scene.json.autosave.json");
+        assert_eq!(source, copy.display().to_string());
         studio.open_modal(StudioModal::StartScreen);
         window.wait(&mut studio, 3);
         let recover = format!("Recover {}", copy.display());
@@ -1272,7 +1304,9 @@ mod tests {
                 studio.modal.is_none(),
                 "hands over to New project folder picker"
             );
-            window.rect_where("new project", |l, _, _| l == "New project");
+            window.rect_where("new project", |l, value, _| {
+                l == "New project" || value == Some("New project")
+            });
         }
     }
 
@@ -1353,6 +1387,20 @@ mod tests {
                 false,
             ),
             (
+                "errand",
+                "Errand notice board",
+                "Errand notice board — Notice board, steps & turn-in",
+                "scenes/errand_notice_board.scene.json",
+                false,
+            ),
+            (
+                "practice",
+                "Practice trial",
+                "Practice trial — Coach, tactical ring & retry",
+                "scenes/practice_trial.scene.json",
+                false,
+            ),
+            (
                 "tutorial",
                 "Paint your first path",
                 "Paint your first path — Tiles",
@@ -1416,5 +1464,95 @@ mod tests {
                 assert_eq!(studio.modal, None);
             }
         }
+    }
+
+    #[test]
+    fn cold_controls_help_and_open_project_redirects_always_return_to_start_screen() {
+        let mut studio = StudioState::new_with_sample();
+        studio.open_modal(StudioModal::StartScreen);
+        let mut window = Window::new(
+            |ui, _, studio, state| {
+                draw_studio_ui(
+                    ui,
+                    studio,
+                    state,
+                    TextureId::default(),
+                    TextureId::default(),
+                    0.,
+                );
+            },
+            vec2(1440., 900.),
+        );
+        window.wait(&mut studio, 3);
+
+        // 1. Closing cold ControlsHelp via Esc, F1, and "Close (Esc)" returns to StartScreen.
+        window.click(&mut studio, "Controls & Quick Tour (F1)");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+        window.key(&mut studio, Key::Escape, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+
+        window.key(&mut studio, Key::F1, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+        window.key(&mut studio, Key::F1, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+
+        window.click(&mut studio, "Controls & Quick Tour (F1)");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+        window.click(&mut studio, "Close (Esc)");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+
+        // 2. Cancelling cold Open project (button, Esc, and Ctrl+O) returns to StartScreen.
+        window.click(&mut studio, "Open project directory");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, None);
+        window.click(&mut studio, "Cancel");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+
+        window.key(&mut studio, Key::O, Modifiers::COMMAND);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, None);
+        window.rect_where("open project", |l, value, _| {
+            l == "Open project" || value == Some("Open project")
+        });
+        window.key(&mut studio, Key::Escape, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+
+        // 3. While cold ControlsHelp is open, File-menu redirects and Ctrl+O keep return_to_welcome = true!
+        window.key(&mut studio, Key::F1, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+        window.click(&mut studio, "File");
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "Open Sample Scene");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, None);
+        window.click(&mut studio, "Cancel");
+        window.wait(&mut studio, 2);
+        assert_eq!(
+            studio.modal,
+            Some(StudioModal::StartScreen),
+            "cancelling File -> Open Sample Scene launched from cold ControlsHelp must return to StartScreen"
+        );
+        assert!(!studio.has_open_workspace());
+
+        window.key(&mut studio, Key::F1, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+        window.key(&mut studio, Key::O, Modifiers::COMMAND);
+        window.wait(&mut studio, 2);
+        window.rect_where("open project from help", |l, value, _| {
+            l == "Open project" || value == Some("Open project")
+        });
+        window.click(&mut studio, "Cancel");
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
     }
 }

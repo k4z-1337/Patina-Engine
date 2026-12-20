@@ -35,13 +35,13 @@ impl Scene<'_> {
 
     /// Retain the folder and stem, including for maps with identical titles.
     fn location(&self) -> &str {
-        self.path.strip_suffix(".scene.json").unwrap_or(self.path)
+        engine_scene::project_path::strip_scene_json_suffix(self.path).unwrap_or(self.path)
     }
 }
 
 fn filename_title(path: &str) -> String {
     let base = path.rsplit('/').next().unwrap_or(path);
-    let stem = base.strip_suffix(".scene.json").unwrap_or(base);
+    let stem = engine_scene::project_path::strip_scene_json_suffix(base).unwrap_or(base);
     let name = stem.replace(['_', '-'], " ");
     let mut letters = name.trim().chars();
     let Some(initial) = letters.next() else {
@@ -205,7 +205,9 @@ pub(super) fn draw(
             );
             paint_focus_ring(ui, &link, theme);
             if link.clicked() {
-                state.new_project.begin(false);
+                state
+                    .new_project
+                    .begin_from_welcome(false, studio.should_return_to_welcome());
             }
         }
     });

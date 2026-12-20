@@ -145,6 +145,10 @@ pub enum PendingDestructiveAction {
     OpenRosterTemplate,
     /// Replace current scene with `"Reconnect Digest"` (`T-103` While You Were Away digest template).
     OpenDigestTemplate,
+    /// Replace current scene with `"Errand / Notice Board"` recipe template.
+    OpenErrandTemplate,
+    /// Replace current scene with `"Practice Trial"` tactical recipe template.
+    OpenPracticeTrialTemplate,
     /// Replace current scene with a blank template.
     NewScene {
         /// New scene name.
@@ -222,6 +226,18 @@ pub enum StudioModal {
     },
     /// Discoverable keyboard & mouse controls cheat-sheet (`F1`).
     ControlsHelp,
+}
+
+/// Follow-up action to run once an unrooted session is saved into a newly chosen project folder.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnrootedSaveFollowUp {
+    /// Keep the saved map open in the newly adopted project folder.
+    StayOpen,
+    /// Finish the pending action from `UnsavedChangesPrompt` (`Save & Continue`).
+    ContinuePending(PendingDestructiveAction),
+    /// Close the tab whose dirty-close prompt requested `Save`.
+    CloseTab(usize),
 }
 
 mod camera;
@@ -1352,6 +1368,14 @@ pub struct StudioState {
     pub start_screen_just_opened: bool,
     /// Request restoring keyboard focus to the pre-modal control after closing `ControlsHelp` / `StartScreen`.
     pub restore_focus_after_modal: bool,
+    /// True when Studio entered cold Welcome (`StartScreen` with no workspace and no unrooted CLI showcase),
+    /// so closing auxiliary modals (`ControlsHelp`, project picker) returns to `StartScreen`.
+    pub(crate) cold_welcome_active: bool,
+    /// True when Studio was launched directly into an unrooted showcase/CLI document (`--demo-e1`, `--trial-template`, etc.).
+    pub(crate) entered_unrooted_workspace: bool,
+    /// Queued request to open `new_project::Panel` in current-session save mode on the next UI frame.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) pending_unrooted_save: Option<UnrootedSaveFollowUp>,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
     /// Material files open in the Material Editor, with their unapplied text and unsaved
@@ -1546,6 +1570,10 @@ impl StudioState {
             locating_recent_index: None,
             start_screen_just_opened: false,
             restore_focus_after_modal: false,
+            cold_welcome_active: false,
+            entered_unrooted_workspace: false,
+            #[cfg(not(target_family = "wasm"))]
+            pending_unrooted_save: None,
             should_exit_app: false,
             #[cfg(not(target_family = "wasm"))]
             material_drafts: Default::default(),
@@ -1618,9 +1646,40 @@ impl StudioState {
         }
     }
 
+    /// Whether closing a cold modal or cancelling a cold project picker should reopen `StartScreen`.
+    pub fn should_return_to_welcome(&self) -> bool {
+        self.cold_welcome_active && !self.has_open_workspace()
+    }
+
     #[cfg(not(target_family = "wasm"))]
     fn path_has_storage_root(project_root: Option<&Path>, path: &Path) -> bool {
         project_root.is_some() || path.is_absolute()
+    }
+
+    /// Resolves a user-entered `Open Scene` or `Save Scene As` path: absolute paths stay as
+    /// written (preserving symlink/`..` tests), while relative paths resolve against
+    /// `files.project_root` when open, or against the working folder (`current_dir`), made absolute.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn resolve_user_scene_path(&self, raw: &Path) -> Result<PathBuf, SceneSdkError> {
+        let trimmed = Path::new(
+            raw.to_str()
+                .map_or_else(|| raw.as_os_str(), |s| s.trim().as_ref()),
+        );
+        if trimmed.as_os_str().is_empty() {
+            return Ok(PathBuf::new());
+        }
+        if trimmed.is_absolute() {
+            return Ok(trimmed.to_path_buf());
+        }
+        let base = match &self.files.project_root {
+            Some(root) if root.is_absolute() => root.clone(),
+            Some(root) => std::env::current_dir()
+                .map_err(|e| SceneSdkError::Io(format!("Cannot resolve working folder: {e}")))?
+                .join(root),
+            None => std::env::current_dir()
+                .map_err(|e| SceneSdkError::Io(format!("Cannot resolve working folder: {e}")))?,
+        };
+        Ok(lexical_clean_non_symlink_parents(&base.join(trimmed)))
     }
 
     /// The companion starter scripts a built-in `Sample` map references, matching MCP's
@@ -1628,18 +1687,7 @@ impl StudioState {
     pub fn sample_project_scripts(
         sample: engine_scene::starter::maps::Sample,
     ) -> Vec<(&'static str, &'static str)> {
-        let mut registry = ComponentRegistry::with_engine_defaults();
-        let mut prefabs = PrefabRegistry::new();
-        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
-        let doc = sample.build(&registry, &prefabs);
-        BehaviorTemplateKind::ALL
-            .into_iter()
-            .filter_map(|kind| {
-                let path = kind.default_asset_path();
-                (!engine_scene::file_ops::script_reference_targets(&doc, path).is_empty())
-                    .then_some((path, kind.template_source()))
-            })
-            .collect()
+        engine_script::drafts::sample_companion_scripts(sample)
     }
 
     /// Re-evaluates `BuiltInSceneValidator` + all registered `SceneValidator`s against `self.doc`,
@@ -1797,6 +1845,9 @@ impl StudioState {
     /// Opens a modal dialog (can be cancelled safely via `cancel_modal`).
     pub fn open_modal(&mut self, modal: StudioModal) {
         if matches!(modal, StudioModal::StartScreen) {
+            if !self.has_open_workspace() && !self.entered_unrooted_workspace {
+                self.cold_welcome_active = true;
+            }
             self.start_screen_just_opened = true;
             self.locating_recent_index = None;
         }
@@ -1898,7 +1949,8 @@ impl StudioState {
     ) -> Result<(), SceneSdkError> {
         use std::io::ErrorKind;
 
-        let recorded = Path::new(&path);
+        let resolved = self.resolve_user_scene_path(Path::new(&path))?;
+        let recorded = resolved.as_path();
         match recorded.metadata() {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 // Open Scene can activate a parked map or prompt to save a new import
@@ -2151,6 +2203,42 @@ impl StudioState {
         }
     }
 
+    /// Requests opening the `"Errand / Notice Board"` recipe template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_errand_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenErrandTemplate)
+            .is_err()
+        {
+            return;
+        }
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenErrandTemplate,
+            });
+        } else {
+            self.open_errand_notice_board_scene();
+        }
+    }
+
+    /// Requests opening the `"Practice Trial"` tactical recipe template, prompting `Save / Discard / Cancel` if dirty.
+    pub fn request_open_practice_trial_template(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if self
+            .refuse_taken_replacement(&PendingDestructiveAction::OpenPracticeTrialTemplate)
+            .is_err()
+        {
+            return;
+        }
+        if self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenPracticeTrialTemplate,
+            });
+        } else {
+            self.open_practice_trial_scene();
+        }
+    }
+
     /// Requests creating a new template scene, prompting `Save / Discard / Cancel` if dirty (`#166`).
     pub fn request_new_scene(&mut self, name: impl Into<String>, tile_size: u32) {
         let name = name.into();
@@ -2239,6 +2327,11 @@ impl StudioState {
             self.undo.mark_saved();
             return self.install_recovery(recovered);
         }
+        if !self.has_open_workspace() && pending != PendingDestructiveAction::RecoverAutosave {
+            self.modal = None;
+            self.pending_unrooted_save = Some(UnrootedSaveFollowUp::ContinuePending(pending));
+            return Ok(());
+        }
         if pending != PendingDestructiveAction::CloseWindow {
             self.check_shared_lease(true)?;
         }
@@ -2304,6 +2397,8 @@ impl StudioState {
                 | PendingDestructiveAction::OpenSupplyTemplate
                 | PendingDestructiveAction::OpenRosterTemplate
                 | PendingDestructiveAction::OpenDigestTemplate
+                | PendingDestructiveAction::OpenErrandTemplate
+                | PendingDestructiveAction::OpenPracticeTrialTemplate
                 | PendingDestructiveAction::ImportLdtk { .. }
         );
         if replacing {
@@ -2346,6 +2441,14 @@ impl StudioState {
             }
             PendingDestructiveAction::OpenDigestTemplate => {
                 self.open_digest_template_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenErrandTemplate => {
+                self.open_errand_notice_board_scene();
+                Ok(())
+            }
+            PendingDestructiveAction::OpenPracticeTrialTemplate => {
+                self.open_practice_trial_scene();
                 Ok(())
             }
             PendingDestructiveAction::NewScene { name, tile_size } => {
@@ -3068,6 +3171,8 @@ impl StudioState {
             PendingDestructiveAction::OpenSupplyTemplate => Sample::SupplyWaystation.target(),
             PendingDestructiveAction::OpenRosterTemplate => Sample::RosterGate.target(),
             PendingDestructiveAction::OpenDigestTemplate => Sample::ReconnectDigest.target(),
+            PendingDestructiveAction::OpenErrandTemplate => Sample::ErrandNoticeBoard.target(),
+            PendingDestructiveAction::OpenPracticeTrialTemplate => Sample::PracticeTrial.target(),
             _ => return Ok(()),
         };
         let Err(err) = self.ensure_new_map_target_free(&rel) else {
@@ -4228,15 +4333,24 @@ impl StudioState {
     /// Saves `self.doc` to `self.scene_path` (`Ctrl+S`), marking `UndoStack` clean.
     #[cfg(not(target_family = "wasm"))]
     pub fn save_scene(&mut self) -> Result<PathBuf, SceneSdkError> {
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), &self.scene_path) {
+            let err = SceneSdkError::Io(
+                "Create or open a project folder before saving this map.".to_owned(),
+            );
+            self.last_error_banner = Some(err.to_string());
+            return Err(err);
+        }
         let path = self.scene_path.clone();
         self.save_scene_to(&path)?;
-        Ok(path)
+        Ok(self.scene_path.clone())
     }
 
     /// Saves `self.doc` to `path` (`*.scene.json`), clearing `.autosave.json` and marking `UndoStack` clean.
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
     #[cfg(not(target_family = "wasm"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
+        let resolved = self.resolve_user_scene_path(path)?;
+        let path = resolved.as_path();
         if !Self::path_has_storage_root(self.files.project_root.as_deref(), path) {
             let err = SceneSdkError::Io(
                 "Create or open a project folder before saving this map.".to_owned(),
@@ -4304,6 +4418,7 @@ impl StudioState {
         if self.files.project_root.is_none() {
             self.remember_generation(&target, read.as_ref());
         }
+        self.cold_welcome_active = false;
         self.scene_path = spelled;
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
@@ -4339,6 +4454,8 @@ impl StudioState {
         path: &Path,
         discard_edits: bool,
     ) -> Result<(), SceneSdkError> {
+        let resolved = self.resolve_user_scene_path(path)?;
+        let path = resolved.as_path();
         let root = self.scene_read_root(path);
         let read = self.checked_project_read(&root)?;
         self.load_scene(path, discard_edits)?;
@@ -4619,6 +4736,7 @@ impl StudioState {
 
     #[cfg(not(target_family = "wasm"))]
     fn install_loaded_scene(&mut self, path: &Path, loaded: SceneDocument) {
+        self.cold_welcome_active = false;
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -6730,20 +6848,30 @@ end
                     level_name: String::new(),
                 });
             }
-            CommandAction::SaveScene => {
+            CommandAction::SaveScene =>
+            {
                 #[cfg(not(target_family = "wasm"))]
-                if let Some(tab) = self.files.open_tabs.get(self.files.active_tab).cloned() {
+                if !self.has_open_workspace() {
+                    self.pending_unrooted_save = Some(UnrootedSaveFollowUp::StayOpen);
+                } else if let Some(tab) = self.files.open_tabs.get(self.files.active_tab).cloned() {
                     self.last_error_banner = self.save_document(&tab).err().map(|e| e.to_string());
                 }
             }
             CommandAction::SaveAll =>
             {
                 #[cfg(not(target_family = "wasm"))]
-                if let Err(e) = self.save_all_documents() {
+                if !self.has_open_workspace() {
+                    self.pending_unrooted_save = Some(UnrootedSaveFollowUp::StayOpen);
+                } else if let Err(e) = self.save_all_documents() {
                     self.last_error_banner = Some(e.to_string());
                 }
             }
             CommandAction::SaveSceneAsModal => {
+                #[cfg(not(target_family = "wasm"))]
+                if !self.has_open_workspace() {
+                    self.pending_unrooted_save = Some(UnrootedSaveFollowUp::StayOpen);
+                    return;
+                }
                 #[cfg(not(target_family = "wasm"))]
                 let default_path = self.scene_path.display().to_string();
                 #[cfg(target_family = "wasm")]
@@ -7390,7 +7518,7 @@ end
     /// Checks whether a specific project-relative path has unsaved edits.
     pub fn is_project_path_dirty(&self, rel_path: &str) -> bool {
         let norm = rel_path.replace('\\', "/");
-        if norm.ends_with(".scene.json") {
+        if engine_scene::project_path::has_scene_json_suffix(&norm) {
             if norm == self.current_map_path() {
                 return self.active_map_dirty();
             }
@@ -7412,7 +7540,7 @@ end
     /// Returns `(error_count, warning_count)` for `rel_path`.
     pub fn diagnostics_for_project_path(&self, rel_path: &str) -> (usize, usize) {
         let norm = rel_path.replace('\\', "/");
-        if norm.ends_with(".scene.json") {
+        if engine_scene::project_path::has_scene_json_suffix(&norm) {
             let problems = if norm == self.current_map_path() {
                 &self.problems
             } else if let Some(map) = self.parked_maps.get(&norm) {
@@ -7850,6 +7978,12 @@ end
             return Ok(());
         };
         #[cfg(not(target_family = "wasm"))]
+        if !self.has_open_workspace() {
+            self.files.pending_close_dirty_tab = None;
+            self.pending_unrooted_save = Some(UnrootedSaveFollowUp::CloseTab(tab_index));
+            return Ok(());
+        }
+        #[cfg(not(target_family = "wasm"))]
         self.check_tab_lease(tab.canonical_path(), true)?;
         #[cfg(not(target_family = "wasm"))]
         let result = self.save_document(&tab);
@@ -7975,9 +8109,9 @@ end
         self.activate_open_tab(next);
     }
 
-    /// Creates a real saved starter project on disk inside `project_dir` containing
-    /// `scenes/meadowbrook.scene.json` (with Rowan referencing `"behaviors/guide.pscript"`)
-    /// AND `behaviors/guide.pscript`, then opens it cleanly from a cold start (`T-35` §Delivery item 1)!
+    /// Copies the bundled `Template::Meadowbrook` project (`patina.project.json`,
+    /// `scenes/meadowbrook.scene.json`, `behaviors/guide.pscript` and its starter assets)
+    /// into a new or empty `project_dir` via `ProjectDraft::copy_template` and opens it.
     #[cfg(not(target_family = "wasm"))]
     pub fn bootstrap_and_open_sample_project(
         &mut self,
@@ -8021,6 +8155,15 @@ end
     /// `Behaviors/*.pscript` / `behaviors/*.pscript`, `Prefabs/*.prefab.json`, and optional `patina.project.json`).
     #[cfg(not(target_family = "wasm"))]
     pub fn open_project_directory(&mut self, project_dir: &Path) -> Result<(), SceneSdkError> {
+        self.open_project_directory_with_scene(project_dir, None)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn open_project_directory_with_scene(
+        &mut self,
+        project_dir: &Path,
+        explicit_scene: Option<&Path>,
+    ) -> Result<(), SceneSdkError> {
         let read = self.project_read(project_dir)?;
         let changed = self
             .generation_changed(project_dir, read.as_ref())
@@ -8040,22 +8183,56 @@ end
             .and_then(|m| m.default_scene.as_deref())
             .and_then(|rel| engine_scene::project::default_scene_in(project_dir, rel));
 
-        let scene_to_open = if let Some(ms) = manifest_scene {
+        let scene_to_open = if let Some(req) = explicit_scene {
+            let candidate = if req.is_relative() {
+                lexical_clean_non_symlink_parents(&project_dir.join(req))
+            } else {
+                req.to_path_buf()
+            };
+            let real_proj = project_dir.canonicalize().map_err(|e| {
+                let msg = format!("{}: {e}", project_dir.display());
+                self.last_error_banner = Some(msg.clone());
+                SceneSdkError::Io(msg)
+            })?;
+            let outside = !candidate.starts_with(project_dir)
+                || candidate
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|real| !real.starts_with(&real_proj))
+                || candidate
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|real_parent| !real_parent.starts_with(&real_proj));
+            if outside {
+                let msg = format!(
+                    "Scene `{}` is outside project `{}`.",
+                    req.display(),
+                    project_dir.display()
+                );
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::Io(msg));
+            }
+            candidate
+        } else if let Some(ms) = manifest_scene {
             ms
         } else if default_scene.exists() {
             default_scene
         } else {
-            // Pick first `*.scene.json` under `Maps/` or `scenes/` (preserving exact on-disk casing!)
+            // Pick first `*.scene.json` under `Maps/` or `scenes/` (preserving exact on-disk casing!),
+            // then fall back to any confined regular `*.scene.json` inside the project folder.
             let mut found = None;
             if let Ok(top) = std::fs::read_dir(project_dir) {
                 let mut subdirs: Vec<PathBuf> = top
                     .flatten()
+                    .filter(|e| {
+                        e.file_type()
+                            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+                    })
                     .map(|e| e.path())
                     .filter(|p| {
-                        p.is_dir()
-                            && p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                                matches!(n.to_ascii_lowercase().as_str(), "maps" | "scenes")
-                            })
+                        p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                            matches!(n.to_ascii_lowercase().as_str(), "maps" | "scenes")
+                        })
                     })
                     .collect();
                 subdirs.sort();
@@ -8063,8 +8240,12 @@ end
                     if let Ok(rd) = std::fs::read_dir(&sub) {
                         let mut scenes: Vec<PathBuf> = rd
                             .flatten()
+                            .filter(|e| {
+                                e.file_type()
+                                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
+                            })
                             .map(|e| e.path())
-                            .filter(|p| p.to_string_lossy().ends_with(".scene.json"))
+                            .filter(|p| engine_scene::project_path::has_scene_json_ext(p))
                             .collect();
                         scenes.sort();
                         if let Some(first) = scenes.into_iter().next() {
@@ -8074,7 +8255,26 @@ end
                     }
                 }
             }
-            found.unwrap_or(default_scene)
+            if let Some(found) = found.or_else(|| discover_any_project_scene(project_dir)) {
+                found
+            } else if manifest
+                .as_ref()
+                .and_then(|m| m.default_scene.as_deref())
+                .is_none()
+                && engine_sprite::upgrade::offers_upgrade(project_dir)
+            {
+                self.upgrade_recovery_root = Some(project_dir.to_owned());
+                self.refresh_project_upgrade_offer();
+                self.upgrade_prompt = true;
+                let msg = format!(
+                    "{}: this older Patina project has files to upgrade and no scene file to open yet.",
+                    project_dir.display()
+                );
+                self.last_error_banner = Some(msg.clone());
+                return Err(SceneSdkError::Io(msg));
+            } else {
+                default_scene
+            }
         };
 
         let rel_scene = scene_to_open
@@ -8209,8 +8409,140 @@ end
             project_dir.display().to_string(),
         );
         self.upgrade_recovery_root = None;
+        self.cold_welcome_active = false;
         self.refresh_project_upgrade_offer();
         self.first_steps.note_opened();
+        Ok(())
+    }
+
+    /// Saves the current unrooted session (`doc`, `undo`, `parked_maps`, and held scripts) into a
+    /// newly staged project folder `root`, adopting `root` as `files.project_root` without
+    /// discarding in-memory edits or undo history, then executes `follow_up`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn save_current_session_into_staged_project(
+        &mut self,
+        root: &Path,
+        draft: &engine_scene::project::ProjectDraft,
+        follow_up: UnrootedSaveFollowUp,
+    ) -> Result<(), String> {
+        let project_name = draft
+            .project(false)
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| {
+                let n = self.doc.name.trim();
+                if n.is_empty() {
+                    "Untitled Project".to_owned()
+                } else {
+                    n.to_owned()
+                }
+            });
+        let old_path = self.current_map_path();
+        let active_rel = if engine_scene::project_path::validate_rel(&old_path).is_ok()
+            && engine_scene::project_path::has_scene_json_suffix(&old_path)
+        {
+            old_path.clone()
+        } else {
+            engine_scene::project::FIRST_SCENE.to_owned()
+        };
+        self.apply_map_animators().map_err(|e| e.to_string())?;
+        draft.persist(draft.revision(), root)?;
+        if active_rel != engine_scene::project::FIRST_SCENE
+            && !self
+                .parked_maps
+                .contains_key(engine_scene::project::FIRST_SCENE)
+        {
+            let _ = std::fs::remove_file(root.join(engine_scene::project::FIRST_SCENE));
+        }
+        let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
+            "name": project_name,
+            "format_version": engine_scene::upgrade::MANIFEST_FORMAT_VERSION,
+            "default_scene": active_rel,
+            "include_sample_assets": self.place_offers_starter,
+        }))
+        .map_err(|e| e.to_string())?;
+        std::fs::write(root.join(engine_scene::project::MANIFEST), manifest_json)
+            .map_err(|e| format!("Failed writing project manifest: {e}"))?;
+
+        let active_target = root.join(&active_rel);
+        self.known_maps
+            .save(&self.doc, &active_target)
+            .map_err(|e| e.to_string())?;
+
+        let mut required_scripts = self.referenced_scripts(&self.doc);
+        let parked_keys: Vec<String> = self.parked_maps.keys().cloned().collect();
+        for key in parked_keys {
+            if engine_scene::project_path::validate_rel(&key).is_ok()
+                && engine_scene::project_path::has_scene_json_suffix(&key)
+            {
+                let parked_doc = self.parked_maps[&key].doc.clone();
+                required_scripts.extend(self.referenced_scripts(&parked_doc));
+                let target = root.join(&key);
+                self.known_maps
+                    .save(&parked_doc, &target)
+                    .map_err(|e| e.to_string())?;
+                if let Some(tab) = self.parked_maps.get_mut(&key) {
+                    tab.scene_path = target;
+                    tab.undo.mark_saved();
+                }
+            }
+        }
+        for tab in &self.files.open_tabs {
+            if let OpenTabKind::Script { rel_path } = tab
+                && engine_scene::project_path::validate_rel(rel_path).is_ok()
+            {
+                required_scripts.push(rel_path.clone());
+            }
+        }
+        self.scripts
+            .save_all_drafts_under(root, &required_scripts, true, true)?;
+        for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
+            draft.save().map_err(|e| e.to_string())?;
+        }
+
+        let read = engine_upgrade::fs::project_read_if_present(root)
+            .map_err(|e| format!("{}: {}", root.display(), crate::project_upgrade::message(e)))?;
+        let prior_tabs = self.files.open_tabs.clone();
+        let prior_active = self.files.active_tab;
+        self.files.scan_project_directory(root, &active_rel);
+        self.files.project_name = project_name;
+        if !prior_tabs.is_empty() {
+            self.files.open_tabs = prior_tabs;
+            self.files.active_tab = prior_active.min(self.files.open_tabs.len() - 1);
+            if old_path != active_rel {
+                self.files.rename_open_tabs(&old_path, &active_rel);
+            }
+        }
+        let _ = self.scripts.load_project_manifest_from(root);
+        self.load_project_prefabs_under(root);
+        self.remember_generation(root, read.as_ref());
+        self.scene_path = active_target;
+        self.retarget_map_tab(&old_path);
+        self.undo.mark_saved();
+        self.autosave_timer_secs = 0.0;
+        self.cold_welcome_active = false;
+        self.modal = None;
+        self.last_error_banner = None;
+        self.upgrade_recovery_root = None;
+        self.record_recent_project(self.files.project_name.clone(), root.display().to_string());
+        self.refresh_project_upgrade_offer();
+        self.first_steps.note_opened();
+        self.refresh_validation();
+        self.log(
+            LogLevel::Info,
+            format!("Saved session into project `{}`.", root.display()),
+        );
+        match follow_up {
+            UnrootedSaveFollowUp::StayOpen => {}
+            UnrootedSaveFollowUp::ContinuePending(pending) => {
+                self.execute_pending_destructive_action(pending)
+                    .map_err(|e| e.to_string())?;
+            }
+            UnrootedSaveFollowUp::CloseTab(tab_index) => {
+                self.files.pending_close_dirty_tab = None;
+                self.remove_tab_unchecked(tab_index);
+            }
+        }
         Ok(())
     }
 
@@ -8459,6 +8791,110 @@ fn same_folder(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn lexical_clean_non_symlink_parents(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let last_is_normal =
+                    matches!(out.components().next_back(), Some(Component::Normal(_)));
+                let last_is_symlink =
+                    std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink());
+                if last_is_normal && !last_is_symlink {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn discover_any_project_scene(project_dir: &Path) -> Option<PathBuf> {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        depth: u32,
+        preferred: &mut Vec<PathBuf>,
+        other: &mut Vec<PathBuf>,
+    ) {
+        if depth > crate::MAX_PROJECT_SCAN_DEPTH {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut subdirs = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            if ft.is_dir() {
+                if depth == 0
+                    && (name_str.eq_ignore_ascii_case("target")
+                        || name_str.eq_ignore_ascii_case("exports"))
+                {
+                    continue;
+                }
+                subdirs.push(path);
+            } else if ft.is_file() && engine_scene::project_path::has_scene_json_ext(&path) {
+                let in_maps_or_scenes = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|rel| rel.components().next())
+                    .and_then(|c| c.as_os_str().to_str())
+                    .is_some_and(|top| {
+                        top.eq_ignore_ascii_case("maps") || top.eq_ignore_ascii_case("scenes")
+                    });
+                if in_maps_or_scenes {
+                    preferred.push(path);
+                } else {
+                    other.push(path);
+                }
+            }
+        }
+        subdirs.sort();
+        for sub in subdirs {
+            walk(root, &sub, depth.saturating_add(1), preferred, other);
+        }
+    }
+
+    let mut preferred = Vec::new();
+    let mut other = Vec::new();
+    walk(project_dir, project_dir, 0, &mut preferred, &mut other);
+    preferred.sort();
+    if let Some(first) = preferred.into_iter().next() {
+        return Some(first);
+    }
+    other.sort_by(|a, b| {
+        let depth_a = a
+            .strip_prefix(project_dir)
+            .map_or(usize::MAX, |p| p.components().count());
+        let depth_b = b
+            .strip_prefix(project_dir)
+            .map_or(usize::MAX, |p| p.components().count());
+        depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
+    });
+    other.into_iter().next()
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

@@ -257,10 +257,5 @@ pub(crate) fn call(
 /// Whether the folder holds a project with something to upgrade (or an upgrade to restore).
 /// A new or empty folder, and a current project, offer none.
 pub(crate) fn offers_upgrade(root: &Path) -> bool {
-    let Ok(registry) = engine_sprite::upgrade::project_registry() else {
-        return false;
-    };
-    fs::inspect(root, &registry).is_ok_and(|i| {
-        i.plan.status != engine_upgrade::PlanStatus::Current || !i.interrupted.is_empty()
-    })
+    engine_sprite::upgrade::offers_upgrade(root)
 }

@@ -337,14 +337,46 @@ fn a_template_copy_over_mcp_is_the_persons_own_and_leaves_the_bundled_template_u
         let mut c = cold(&root, true);
         let found = c.call("docs_search", json!({"query":"template"}), true);
         assert!(found.to_string().contains("project_create"), "{found}");
-        // Exactly one of project or template; an unknown template changes nothing.
+        // Exactly one of project, template or sample; an unknown template changes nothing.
         let mut both = args("0", false);
         both["project"] = json!({"name":"x","tile_size":16});
         let refused = c.call("project_create", both, false);
         assert!(refused.to_string().contains("got both"), "{refused}");
+        assert_eq!(refused["path"], "project/template");
+        assert_eq!(
+            refused["expected"],
+            "exactly one of project, template or sample"
+        );
+        assert_eq!(refused["got"], json!(["project", "template"]));
+        assert_eq!(
+            refused["alternatives"],
+            json!(["project", "template", "sample"])
+        );
+        let tpl_and_sample = json!({
+            "expected_revision": "0",
+            "template": template,
+            "sample": "trial_courtyard",
+            "dry_run": false
+        });
+        let refused = c.call("project_create", tpl_and_sample, false);
+        assert_eq!(refused["path"], "template/sample");
+        assert_eq!(refused["got"], json!(["template", "sample"]));
+        let all_three = json!({
+            "expected_revision": "0",
+            "project": {"name": "x", "tile_size": 16},
+            "template": template,
+            "sample": "trial_courtyard",
+            "dry_run": false
+        });
+        let refused = c.call("project_create", all_three, false);
+        assert!(refused.to_string().contains("got all three"), "{refused}");
+        assert_eq!(refused["path"], "project/template/sample");
+        assert_eq!(refused["got"], json!(["project", "template", "sample"]));
         let neither = json!({"expected_revision":"0","dry_run":false});
         let refused = c.call("project_create", neither, false);
         assert!(refused.to_string().contains("got neither"), "{refused}");
+        assert_eq!(refused["path"], "arguments");
+        assert_eq!(refused["got"], json!([]));
         let mut unknown = args("0", false);
         unknown["template"] = json!("castle");
         c.call("project_create", unknown, false);
@@ -638,22 +670,12 @@ fn cold_mcp_and_studio_refuse_nonempty_destinations_and_stage_recipe_samples_ide
 
     let studio_root = parent.path().join("studio_trial");
     let sample = engine_scene::starter::maps::Sample::TrialCourtyard;
-    let mut draft = ProjectDraft::default();
-    draft
-        .create_sample(
-            0,
-            sample,
-            engine_editor::StudioState::sample_project_scripts(sample),
-            false,
-            "rust",
-        )
-        .unwrap();
     let mut studio = engine_editor::StudioState::new_with_sample();
-    studio.open_staged_project(&studio_root, &draft).unwrap();
+    engine_editor::ui::create_sample_project_through_panel(&mut studio, sample, &studio_root);
     assert_eq!(
         tree(&studio_root),
         files,
-        "Studio and MCP publish byte-for-byte identical starter recipe projects"
+        "Studio New project panel and MCP publish byte-for-byte identical starter recipe projects"
     );
     assert_eq!(
         studio.files.project_root.as_deref(),

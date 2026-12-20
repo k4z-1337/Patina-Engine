@@ -28,6 +28,8 @@ mod menu_access;
 mod net_panel;
 #[path = "new_project.rs"]
 mod new_project;
+#[doc(hidden)]
+pub use new_project::create_sample_project_through_panel;
 #[path = "timeline_preview.rs"]
 mod timeline_preview;
 
@@ -450,6 +452,13 @@ fn draw_studio_ui_frame(
     first_steps::card(&ctx, studio, ui_state);
     ui_state.viewport_rect = None;
     ui_state.net_panel.update(&ctx, studio);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(follow_up) = studio.pending_unrooted_save.take() {
+        let return_to_welcome = studio.should_return_to_welcome();
+        ui_state
+            .new_project
+            .begin_save_current_session(studio, follow_up, return_to_welcome);
+    }
     ui_state.new_project.show(&ctx, studio);
     ui_state.project_upgrade.show(&ctx, studio);
     ui_state.export_panel.show(&ctx, studio);
@@ -551,16 +560,20 @@ fn handle_global_shortcuts(
             )
         });
 
+    if ui_state.new_project.is_open() {
+        return;
+    }
+
     if esc {
         if studio.command_palette_open {
             set_command_palette(studio, false);
         } else if matches!(studio.modal, Some(StudioModal::StartScreen)) {
-            if studio.has_open_workspace() {
+            if !studio.should_return_to_welcome() {
                 studio.cancel_modal();
             }
         } else if studio.modal.is_some() {
-            let reopen_start = matches!(studio.modal, Some(StudioModal::ControlsHelp))
-                && ui_state.return_to_start_screen
+            let reopen_start = (ui_state.return_to_start_screen
+                || studio.should_return_to_welcome())
                 && !studio.has_open_workspace();
             studio.cancel_modal();
             if reopen_start {
@@ -575,14 +588,48 @@ fn handle_global_shortcuts(
         return;
     }
 
-    // While any modal is open, only allow F1 to close ControlsHelp itself — never let F1/F5/Ctrl+P bypass UnsavedChangesPrompt (`#195`)!
+    // While any modal is open, only allow F1 to close ControlsHelp itself (or cold-start
+    // project shortcuts on cold StartScreen / ControlsHelp) — never let F1/F5/Ctrl+P bypass UnsavedChangesPrompt (`#195`)!
     if studio.modal.is_some() {
         if f1 && matches!(studio.modal, Some(StudioModal::ControlsHelp)) {
-            let reopen_start = ui_state.return_to_start_screen && !studio.has_open_workspace();
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1));
+            let reopen_start = (ui_state.return_to_start_screen
+                || studio.should_return_to_welcome())
+                && !studio.has_open_workspace();
             studio.cancel_modal();
             if reopen_start {
                 ui_state.return_to_start_screen = false;
                 studio.open_modal(StudioModal::StartScreen);
+            }
+            return;
+        }
+        if studio.should_return_to_welcome()
+            && matches!(
+                studio.modal,
+                Some(StudioModal::StartScreen | StudioModal::ControlsHelp)
+            )
+        {
+            let (ldtk, ctrl_o, ctrl_n) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::I),
+                    i.consume_key(egui::Modifiers::COMMAND, Key::O),
+                    i.consume_key(egui::Modifiers::COMMAND, Key::N),
+                )
+            });
+            if ldtk || ctrl_shift_i {
+                studio.cancel_modal();
+                ui_state.new_project.begin_for_ldtk_from_welcome(true);
+                return;
+            }
+            if ctrl_o {
+                studio.cancel_modal();
+                ui_state.new_project.begin_from_welcome(false, true);
+                return;
+            }
+            if ctrl_n {
+                studio.cancel_modal();
+                ui_state.new_project.begin_blank_from_welcome(true);
+                return;
             }
         }
         return;
@@ -654,40 +701,23 @@ fn handle_global_shortcuts(
 
     if studio.scripts.surface == WorkspaceSurface::Script {
         let wants_kb = ctx.egui_wants_keyboard_input();
-        let unrooted = !studio.has_open_workspace();
-        let mut open_project_picker = false;
         ctx.input(|i| {
             if i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::S) {
-                if unrooted {
-                    open_project_picker = true;
-                } else {
-                    studio.execute_command_action(CommandAction::SaveAll);
-                }
+                studio.execute_command_action(CommandAction::SaveAll);
             } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
-                if unrooted {
-                    open_project_picker = true;
-                } else {
-                    studio.execute_command_action(CommandAction::SaveSceneAsModal);
-                }
+                studio.execute_command_action(CommandAction::SaveSceneAsModal);
             } else if i.modifiers.command && i.key_pressed(Key::S) {
-                if unrooted {
-                    open_project_picker = true;
-                } else {
-                    studio.execute_command_action(CommandAction::SaveScene);
-                }
+                studio.execute_command_action(CommandAction::SaveScene);
             } else if !wants_kb {
                 if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
                     let _ = studio.redo_script();
-                } else if i.modifiers.command && i.key_pressed(Key::Z) {
+                } else if i.modifiers.command && !i.modifiers.shift && i.key_pressed(Key::Z) {
                     let _ = studio.undo_script();
                 } else if i.modifiers.command && i.key_pressed(Key::Y) {
                     let _ = studio.redo_script();
                 }
             }
         });
-        if open_project_picker {
-            ui_state.new_project.begin(true);
-        }
         return;
     }
 
@@ -697,32 +727,20 @@ fn handle_global_shortcuts(
         ctx.memory(|m| m.focused() == Some(Id::unique("patina_files_tree_keyboard_host")));
     let wants_text_kb = ctx.egui_wants_keyboard_input();
 
-    let unrooted = !studio.has_open_workspace();
-    let mut open_project_picker = false;
+    let unrooted_clean = !studio.has_open_workspace() && !studio.has_any_unsaved_changes();
+    let mut open_blank_project = false;
     ctx.input(|i| {
         if i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::S) {
-            if unrooted {
-                open_project_picker = true;
-            } else {
-                studio.execute_command_action(CommandAction::SaveAll);
-            }
+            studio.execute_command_action(CommandAction::SaveAll);
         } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
-            if unrooted {
-                open_project_picker = true;
-            } else {
-                studio.execute_command_action(CommandAction::SaveSceneAsModal);
-            }
+            studio.execute_command_action(CommandAction::SaveSceneAsModal);
         } else if i.modifiers.command && i.key_pressed(Key::S) {
-            if unrooted {
-                open_project_picker = true;
-            } else {
-                studio.execute_command_action(CommandAction::SaveScene);
-            }
+            studio.execute_command_action(CommandAction::SaveScene);
         } else if i.modifiers.command && i.key_pressed(Key::O) {
             studio.execute_command_action(CommandAction::OpenSceneModal);
         } else if i.modifiers.command && i.key_pressed(Key::N) {
-            if unrooted {
-                open_project_picker = true;
+            if unrooted_clean {
+                open_blank_project = true;
             } else {
                 studio.execute_command_action(CommandAction::NewBlankScene);
             }
@@ -799,8 +817,10 @@ fn handle_global_shortcuts(
             }
         }
     });
-    if open_project_picker {
-        ui_state.new_project.begin(true);
+    if open_blank_project {
+        ui_state
+            .new_project
+            .begin_blank_from_welcome(studio.should_return_to_welcome());
     }
 }
 
@@ -818,18 +838,18 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
     let p = palette_for(studio.theme);
     MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
-            let cold_welcome = matches!(studio.modal, Some(StudioModal::StartScreen))
-                && !studio.has_open_workspace();
+            let cold_welcome = studio.should_return_to_welcome();
             let unrooted = !studio.has_open_workspace();
+            let unrooted_clean = unrooted && !studio.has_any_unsaved_changes();
             if ui.button("New project…").clicked() {
-                if cold_welcome {
+                if studio.modal.is_some() {
                     studio.cancel_modal();
                 }
                 ui_state.new_project.begin_from_welcome(true, cold_welcome);
                 ui.close();
             }
             if ui.button("Open project directory…").clicked() {
-                if cold_welcome {
+                if studio.modal.is_some() {
                     studio.cancel_modal();
                 }
                 ui_state.new_project.begin_from_welcome(false, cold_welcome);
@@ -864,12 +884,13 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Welcome / Start Screen...").clicked() {
+                ui_state.new_project.close_without_reopen();
                 ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
                 studio.open_modal(StudioModal::StartScreen);
                 ui.close();
             }
             if ui.button("Open Sample Scene").clicked() {
-                if unrooted {
+                if cold_welcome || unrooted_clean {
                     studio.cancel_modal();
                     ui_state.new_project.begin_sample(
                         engine_scene::starter::maps::Sample::MeadowbrookSample,
@@ -882,7 +903,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("New from Template...  (Ctrl+N)").clicked() {
-                if unrooted {
+                if cold_welcome || unrooted_clean {
                     studio.cancel_modal();
                     ui_state.new_project.begin_blank_from_welcome(cold_welcome);
                 } else {
@@ -901,7 +922,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Import LDtk Level...  (Ctrl+Shift+I)").clicked() {
-                if unrooted {
+                if cold_welcome || unrooted_clean {
                     studio.cancel_modal();
                     ui_state
                         .new_project
@@ -912,22 +933,21 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             ui.separator();
-            if ui.button("Save Active Document  (Ctrl+S)").clicked() {
-                if unrooted {
-                    studio.cancel_modal();
-                    ui_state.new_project.begin_from_welcome(true, cold_welcome);
-                } else {
-                    studio.execute_command_action(CommandAction::SaveScene);
-                }
+            if ui
+                .add_enabled(
+                    !cold_welcome,
+                    egui::Button::new("Save Active Document  (Ctrl+S)"),
+                )
+                .clicked()
+            {
+                studio.execute_command_action(CommandAction::SaveScene);
                 ui.close();
             }
-            if ui.button("Save All  (Ctrl+Alt+S)").clicked() {
-                if unrooted {
-                    studio.cancel_modal();
-                    ui_state.new_project.begin_from_welcome(true, cold_welcome);
-                } else {
-                    studio.execute_command_action(CommandAction::SaveAll);
-                }
+            if ui
+                .add_enabled(!cold_welcome, egui::Button::new("Save All  (Ctrl+Alt+S)"))
+                .clicked()
+            {
+                studio.execute_command_action(CommandAction::SaveAll);
                 ui.close();
             }
             if ui
@@ -937,11 +957,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 )
                 .clicked()
             {
-                if unrooted {
-                    ui_state.new_project.begin(true);
-                } else {
-                    studio.execute_command_action(CommandAction::SaveSceneAsModal);
-                }
+                studio.execute_command_action(CommandAction::SaveSceneAsModal);
                 ui.close();
             }
             match studio.autosave_recovery() {
@@ -1004,8 +1020,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 focus_files(ui.ctx(), studio, CommandAction::FindProjectFile);
                 ui.close();
             }
-            let cold_welcome = matches!(studio.modal, Some(StudioModal::StartScreen))
-                && !studio.has_open_workspace();
+            let cold_welcome = studio.should_return_to_welcome() || ui_state.new_project.is_open();
             if ui
                 .add_enabled(
                     !cold_welcome,
@@ -1131,9 +1146,8 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Controls & Quick Tour  (F1)").clicked() {
-                if matches!(studio.modal, Some(StudioModal::StartScreen))
-                    && !studio.has_open_workspace()
-                {
+                ui_state.new_project.close_without_reopen();
+                if studio.should_return_to_welcome() {
                     ui_state.return_to_start_screen = true;
                 }
                 ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
@@ -1156,6 +1170,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Welcome / Start Screen").clicked() {
+                ui_state.new_project.close_without_reopen();
                 ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
                 studio.open_modal(StudioModal::StartScreen);
                 ui.close();
@@ -4097,6 +4112,12 @@ fn draw_active_modal(
                 }
                 PendingDestructiveAction::OpenRosterTemplate => "opening Roster Gate template",
                 PendingDestructiveAction::OpenDigestTemplate => "opening Reconnect Digest template",
+                PendingDestructiveAction::OpenErrandTemplate => {
+                    "opening Errand Notice Board template"
+                }
+                PendingDestructiveAction::OpenPracticeTrialTemplate => {
+                    "opening Practice Trial template"
+                }
                 PendingDestructiveAction::NewScene { .. } => "creating a new scene",
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",
@@ -4196,7 +4217,7 @@ fn draw_active_modal(
                         ui.label(RichText::new("Discovered scenes:").small());
                         for e in entries.flatten() {
                             let p = e.path();
-                            if p.to_string_lossy().ends_with(".scene.json")
+                            if engine_scene::project_path::has_scene_json_ext(&p)
                                 && ui.small_button(p.display().to_string()).clicked()
                             {
                                 input_path = p.display().to_string();
@@ -4426,8 +4447,9 @@ fn draw_active_modal(
                     let cl_r = ui.button("Close (Esc)");
                     paint_focus_ring(ui, &cl_r, studio.theme);
                     if cl_r.clicked() {
-                        let reopen_start =
-                            ui_state.return_to_start_screen && !studio.has_open_workspace();
+                        let reopen_start = (ui_state.return_to_start_screen
+                            || studio.should_return_to_welcome())
+                            && !studio.has_open_workspace();
                         studio.cancel_modal();
                         if reopen_start {
                             ui_state.return_to_start_screen = false;
@@ -6686,24 +6708,90 @@ pub(crate) mod place_browser_tests {
         assert_eq!(studio.current_map_path(), climbed);
 
         // Another project's map as written, this project's map through a link from outside it,
-        // and through a path relative to Studio's working folder: each opens as another
-        // project's map, held under its whole path, as before.
-        for typed in [
-            other.path().join(MAIN_MAP).display().to_string(),
-            alias.join(MAIN_MAP).display().to_string(),
-            format!(
-                "{ups}{}",
-                root.join(MAIN_MAP)
-                    .display()
-                    .to_string()
-                    .trim_start_matches('/')
+        // and a relative path that climbs out of `project_root` into another project: each opens
+        // as another project's map under its resolved path, while a relative path inside
+        // `project_root` stays inside `project_root`.
+        let inside_rel = open(MAIN_MAP);
+        assert_eq!(inside_rel.files.project_root.as_deref(), Some(root));
+        assert_eq!(map_tabs(&inside_rel), [MAIN_MAP]);
+        assert_eq!(inside_rel.current_map_path(), MAIN_MAP);
+
+        let expected_other = other.path().join(MAIN_MAP).display().to_string();
+        for (typed, expected) in [
+            (expected_other.clone(), expected_other.clone()),
+            (
+                alias.join(MAIN_MAP).display().to_string(),
+                alias.join(MAIN_MAP).display().to_string(),
             ),
+            (climbed.clone(), expected_other),
         ] {
             let studio = open(&typed);
             assert_eq!(studio.files.project_root, None, "{typed}");
-            assert_eq!(map_tabs(&studio), std::slice::from_ref(&typed), "{typed}");
-            assert_eq!(studio.current_map_path(), typed, "{typed}");
+            assert_eq!(
+                map_tabs(&studio),
+                std::slice::from_ref(&expected),
+                "{typed}"
+            );
+            assert_eq!(studio.current_map_path(), expected, "{typed}");
         }
+
+        // Relative Open Scene and Save Scene As resolve against `project_root` when open (or
+        // `current_dir` when none is open) so `Ctrl+S` always persists edits cleanly.
+        let mut rooted = map_session_on(root, false, false);
+        rooted
+            .save_scene_to(std::path::Path::new("scenes/relative_copy.scene.json"))
+            .unwrap();
+        assert_eq!(
+            rooted.scene_path,
+            root.join("scenes/relative_copy.scene.json")
+        );
+        assert!(root.join("scenes/relative_copy.scene.json").is_file());
+        let cell = glam::IVec2::new(0, 0);
+        let next_tile = if rooted.doc.layer("Ground").unwrap().get_tile(cell) == 3 {
+            1
+        } else {
+            3
+        };
+        rooted
+            .paint_specific_tile_at("Ground", cell, next_tile, None)
+            .unwrap();
+        rooted.save_scene().unwrap();
+        let reloaded = engine_scene::SceneDocument::from_json(
+            &std::fs::read_to_string(root.join("scenes/relative_copy.scene.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reloaded.layer("Ground").unwrap().get_tile(cell), next_tile);
+
+        let cwd_rel = format!(
+            "{ups}{}",
+            other
+                .path()
+                .join(MAIN_MAP)
+                .display()
+                .to_string()
+                .trim_start_matches('/')
+        );
+        let mut rootless = StudioState::new_with_sample();
+        rootless.request_open_scene(cwd_rel).unwrap();
+        assert!(
+            rootless.scene_path.is_absolute(),
+            "relative Open Scene without project_root must resolve to an absolute path"
+        );
+        assert!(rootless.has_open_workspace());
+        let before_tile = rootless.doc.layer("Ground").unwrap().get_tile(cell);
+        let edited_tile = if before_tile == 4 { 2 } else { 4 };
+        rootless
+            .paint_specific_tile_at("Ground", cell, edited_tile, None)
+            .unwrap();
+        rootless.save_scene().unwrap();
+        let saved_other = engine_scene::SceneDocument::from_json(
+            &std::fs::read_to_string(other.path().join(MAIN_MAP)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_other.layer("Ground").unwrap().get_tile(cell),
+            edited_tile
+        );
 
         // A map held under a spelling outside the project (saved as through the link from
         // outside) takes Files' spelling, as before, when opened as Files spells it.

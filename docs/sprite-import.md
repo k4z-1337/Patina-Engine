@@ -171,6 +171,8 @@ For a first game, keep **Playable map** instead. The map then starts with the st
 
 **Start with** also offers **Meadowbrook** and **Firefly Crossing**, which Welcome's template rows choose for you. Saving copies the template's files, unchanged, into the folder you chose and opens your copy. The bundled template is never opened or written. An agent stages the same copy with `project_create` and `"template": "meadowbrook"` or `"firefly_crossing"` in place of `project`.
 
+**Start with** and Welcome also offer the built-in starter and recipe projects (**Meadowbrook Sample**, **Trial Courtyard**, **Approach Road**, **Supply Waystation**, **Roster Gate**, **Reconnect Digest**, **Errand Notice Board** and **Practice Trial**). On cold launch, every Welcome entry asks for a new or empty project folder before opening, and saving writes the map, its companion `.pscript` behaviors and `patina.project.json` together. An agent stages the same project with `project_create` and `"sample"` (for example `"sample": "trial_courtyard"`): send `project`, `template` or `sample`, exactly one of the three.
+
 For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or select `--batch` for a JSON command array. The parent directory must exist. Before a scene exists, `tools/list` exposes `project_info`, `project_create` and `project_history`. A read-only session can preview creation. A writable client can send this batch to create the project and continue editing in the same session.
 
 ```json
