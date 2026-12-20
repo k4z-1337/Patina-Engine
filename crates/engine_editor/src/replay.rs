@@ -359,14 +359,31 @@ pub fn verify_studio_pin_cancellable(
     };
     cancelled()?;
     let mut studio = StudioState::new_with_sample();
-    if let Some(dir) = project
-        && let Err(err) = studio.open_project_directory(dir)
-        && scene.is_none()
-    {
-        return Err(err.to_string());
-    }
-    if let Some(path) = scene {
-        studio.open_scene_from(path).map_err(|e| e.to_string())?;
+    match (project, scene) {
+        (Some(dir), Some(path)) => {
+            if studio.open_project_directory(dir).is_ok()
+                && let Some(root) = studio.files.project_root.clone()
+            {
+                let resolved = crate::state::resolve_scene_inside_project(&root, path, path, dir)
+                    .map_err(|e| e.to_string())?;
+                studio
+                    .open_scene_from(&resolved)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                studio
+                    .open_project_directory_with_scene(dir, Some(path))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        (Some(dir), None) => {
+            studio
+                .open_project_directory(dir)
+                .map_err(|e| e.to_string())?;
+        }
+        (None, Some(path)) => {
+            studio.open_scene_from(path).map_err(|e| e.to_string())?;
+        }
+        (None, None) => {}
     }
     let session = pin
         .parent()

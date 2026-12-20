@@ -48,6 +48,25 @@ fn revisions_exhausted() -> bool {
 }
 
 pub use engine_scene::drafts::ScriptOnDisk;
+
+/// The companion starter `.pscript` files (`(rel_path, source)`) referenced by entities in
+/// `sample`, shared across cold `project_create`, `project_file_edit`, and Studio Welcome.
+pub fn sample_companion_scripts(
+    sample: engine_scene::starter::maps::Sample,
+) -> Vec<(&'static str, &'static str)> {
+    let mut registry = engine_scene::ComponentRegistry::with_engine_defaults();
+    let mut prefabs = engine_scene::PrefabRegistry::new();
+    engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+    let doc = sample.build(&registry, &prefabs);
+    crate::cards::BehaviorTemplateKind::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let path = kind.default_asset_path();
+            (!engine_scene::drafts::script_reference_targets(&doc, path).is_empty())
+                .then_some((path, kind.template_source()))
+        })
+        .collect()
+}
 use engine_scene::drafts::{ScriptTrash, TrashedScript};
 
 /// Authoring buffer, revision counters, undo history, and live AST/Cards/IR cache for one `.pscript` asset.

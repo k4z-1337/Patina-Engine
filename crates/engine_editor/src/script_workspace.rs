@@ -529,8 +529,11 @@ impl ScriptWorkspaceState {
     #[cfg(not(target_family = "wasm"))]
     pub fn project_root_for_scene(scene_path: &Path) -> PathBuf {
         let parent = scene_path.parent().unwrap_or_else(|| Path::new("."));
+        let max_ancestors = usize::try_from(crate::MAX_PROJECT_SCAN_DEPTH)
+            .unwrap_or(32)
+            .saturating_add(2);
         let mut anc = Some(parent);
-        for _ in 0..4 {
+        for _ in 0..max_ancestors {
             let Some(dir) = anc else { break };
             if dir.join("patina.project.json").exists() {
                 return dir.to_path_buf();

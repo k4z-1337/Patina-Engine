@@ -37,6 +37,19 @@ impl StudioState {
             .ok_or_else(|| "Open a project folder first.".to_owned())
     }
 
+    pub(crate) fn recovery_root_is_interrupted(&self) -> bool {
+        self.upgrade_recovery_root.as_deref().is_some_and(|root| {
+            let root = if root.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                root
+            };
+            fs::project_read_if_present(root)
+                .err()
+                .is_some_and(|e| e.code == "upgrade.interrupted")
+        })
+    }
+
     /// Pin one generation for all the reads that make up an open. Only the upgrade
     /// window sees an interrupted folder. Keep the previous document and its drafts.
     pub(crate) fn project_read(
@@ -44,11 +57,12 @@ impl StudioState {
         root: &Path,
     ) -> Result<Option<fs::ProjectRead>, SceneSdkError> {
         // Match with_project_read for an absent destination of bootstrap or Save As.
-        let root = if root.as_os_str().is_empty() {
-            Path::new(".")
+        let root_buf = if root.as_os_str().is_empty() {
+            crate::state::clean_absolute_project_root(Path::new("."))?
         } else {
-            root
+            crate::state::clean_absolute_project_root(root)?
         };
+        let root = root_buf.as_path();
         match fs::project_read_if_present(root) {
             Ok(read) => Ok(read),
             Err(e) => {
@@ -115,7 +129,7 @@ impl StudioState {
     /// Refused while anything is unsaved: the upgrade rewrites project files.
     pub fn apply_project_upgrade(&mut self, plan_id: &str) -> Result<ApplyReceipt, String> {
         let root = self.upgrade_root()?;
-        if self.upgrade_recovery_root.is_some() {
+        if self.recovery_root_is_interrupted() {
             return Err(
                 "Restore the interrupted upgrade and open the project before applying a new plan."
                     .into(),
@@ -193,14 +207,75 @@ impl StudioState {
         // The upgrade rewrote files Studio may hold clean drafts of (materials); unsaved ones
         // were refused before it ran.
         self.material_drafts.close_saved(root);
+        let was_unopened_upgrade_root = self.files.project_root.is_none()
+            && self
+                .upgrade_recovery_root
+                .as_deref()
+                .is_some_and(|r| crate::state::same_folder(r, root));
         let previous = self.files.project_root.take();
-        self.open_project_directory(root).map_err(|e| {
-            self.files.project_root = previous;
-            format!(
-                "{done} but the project could not be reopened: {e}. Studio still shows it as it was before; open the project again."
-            )
-        })
+        match self.open_project_directory(root) {
+            Ok(()) => Ok(()),
+            Err(ref e)
+                if was_unopened_upgrade_root
+                    && !self.has_any_unsaved_changes()
+                    && self.sharing_status().is_none()
+                    && is_genuinely_mapless_upgrade_root(root, e) =>
+            {
+                self.upgrade_recovery_root = Some(root.to_owned());
+                self.last_error_banner = None;
+                self.refresh_project_upgrade_offer();
+                self.upgrade_prompt = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.files.project_root = previous;
+                if was_unopened_upgrade_root && self.upgrade_recovery_root.is_none() {
+                    self.upgrade_recovery_root = Some(root.to_owned());
+                }
+                Err(format!(
+                    "{done} but the project could not be reopened: {e}. Studio still shows it as it was before; open the project again."
+                ))
+            }
+        }
     }
+}
+
+/// True only when `root` is a readable, non-interrupted, current-or-older project folder that
+/// neither configures a `default_scene` in `patina.project.json` nor contains any scene file.
+fn is_genuinely_mapless_upgrade_root(root: &Path, err: &SceneSdkError) -> bool {
+    if matches!(
+        err,
+        SceneSdkError::Json(_)
+            | SceneSdkError::NewerProject(_)
+            | SceneSdkError::ValidationFailed { .. }
+    ) {
+        return false;
+    }
+    let check_root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        root
+    };
+    if !matches!(fs::project_read_if_present(check_root), Ok(Some(_))) {
+        return false;
+    }
+    if engine_scene::project::refuse_newer_project(check_root).is_err() {
+        return false;
+    }
+    match engine_scene::project::read_manifest_value(check_root) {
+        Ok(None) => {}
+        Ok(Some(v))
+            if v.get("default_scene")
+                .is_none_or(serde_json::Value::is_null) => {}
+        Ok(Some(_)) | Err(_) => return false,
+    }
+    let default_meadow = check_root.join("scenes").join("meadowbrook.scene.json");
+    if !std::fs::symlink_metadata(&default_meadow)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+    crate::state::discover_any_project_scene(check_root).is_none()
 }
 
 /// The Project upgrade window.
@@ -259,6 +334,9 @@ impl Panel {
         self.open = open && !close;
         if !self.open {
             studio.dismiss_upgrade_recovery();
+            if studio.should_return_to_welcome() && studio.modal.is_none() {
+                studio.open_modal(crate::state::StudioModal::StartScreen);
+            }
         }
     }
 
@@ -266,11 +344,19 @@ impl Panel {
     fn contents(&mut self, ui: &mut egui::Ui, studio: &mut StudioState) -> bool {
         let mut close = false;
         let mut action: Option<Action> = None;
+        let interrupted_recovery = studio.recovery_root_is_interrupted();
         if let Some(path) = &studio.upgrade_recovery_root {
-            ui.label(format!(
-                "Recovery only for {}. This folder has not opened.",
-                path.display()
-            ));
+            if interrupted_recovery {
+                ui.label(format!(
+                    "Recovery only for {}. This folder has not opened.",
+                    path.display()
+                ));
+            } else {
+                ui.label(format!(
+                    "Project upgrade for {}. No scene file is open in this folder yet.",
+                    path.display()
+                ));
+            }
         }
         if let Some(i) = &self.inspection {
             let c = &i.plan.counts;
@@ -307,7 +393,7 @@ impl Panel {
             ui.horizontal(|ui| {
                 let ready = i.plan.status == PlanStatus::Ready
                     && i.interrupted.is_empty()
-                    && studio.upgrade_recovery_root.is_none();
+                    && !interrupted_recovery;
                 if ui
                     .add_enabled(ready, egui::Button::new("Upgrade"))
                     .clicked()
@@ -368,7 +454,7 @@ impl Panel {
                         r.id, r.status, r.actor, r.files
                     ));
                     if r.status == "applied"
-                        && studio.upgrade_recovery_root.is_none()
+                        && !interrupted_recovery
                         && self
                             .inspection
                             .as_ref()
@@ -909,5 +995,44 @@ mod tests {
         edit_and_save(&mut studio).unwrap();
         let saved = std::fs::read_to_string(project.path().join("water.material.json")).unwrap();
         assert!(saved.contains("3.0"), "{saved}");
+    }
+
+    #[test]
+    fn reopen_after_upgrade_reports_real_scene_errors_instead_of_swallowing_them() {
+        // Item G: If an unopened recovery/upgrade root has a configured or discovered map that
+        // fails to parse when reopening after restore/apply, `reopen_after_upgrade` MUST surface
+        // `"...could not be reopened: ..."` rather than wiping the error as mapless!
+        let base = tempfile::tempdir().unwrap();
+        let sound_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/upgrade/constructed/sound-loop-v0");
+        let root = base.path().join("corrupt_after_upgrade");
+        std::fs::create_dir_all(root.join("sounds")).unwrap();
+        std::fs::copy(
+            sound_fixture.join("sounds").join("bell.wav.meta.json"),
+            root.join("sounds").join("bell.wav.meta.json"),
+        )
+        .unwrap();
+
+        let mut studio = StudioState::new_with_sample();
+        assert!(studio.open_project_directory(&root).is_err());
+        assert_eq!(
+            studio.upgrade_recovery_root.as_deref(),
+            Some(root.as_path())
+        );
+        let plan_id = studio.project_upgrade_offer().unwrap().plan.plan_id.clone();
+        let receipt = studio.apply_project_upgrade(&plan_id).unwrap();
+
+        // Now drop a corrupt map into `scenes/broken.scene.json` before restoring the upgrade:
+        // `restore_project_upgrade` reopens `root`, finds `scenes/broken.scene.json`, fails JSON
+        // parse, and must return the actionable reopen error rather than swallowing `Err(_)`.
+        std::fs::create_dir_all(root.join("scenes")).unwrap();
+        std::fs::write(root.join("scenes/broken.scene.json"), "{ invalid json").unwrap();
+        let err = studio
+            .restore_project_upgrade(receipt.record)
+            .expect_err("corrupt scene on reopen after restore must return Err");
+        assert!(
+            err.contains("could not be reopened"),
+            "expected actionable reopen error, got: {err}"
+        );
     }
 }

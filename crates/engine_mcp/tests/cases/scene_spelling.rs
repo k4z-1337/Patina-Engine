@@ -121,7 +121,7 @@ fn listed_maps(listing: &Value) -> Vec<String> {
         .unwrap()
         .iter()
         .map(|e| e["path"].as_str().unwrap().to_owned())
-        .filter(|p| p.ends_with(".scene.json"))
+        .filter(|p| engine_scene::project_path::has_scene_json_suffix(p))
         .collect()
 }
 
@@ -220,7 +220,7 @@ fn a_manifest_default_scene_with_a_dot_or_empty_segment_is_keyed_as_files_lists_
             .entries
             .values()
             .map(|e| e.rel_path.as_str())
-            .filter(|p| p.ends_with(".scene.json"))
+            .filter(|p| engine_scene::project_path::has_scene_json_suffix(p))
             .collect();
         assert_eq!(rows, [MAIN, SECOND], "{named}");
         assert_eq!(

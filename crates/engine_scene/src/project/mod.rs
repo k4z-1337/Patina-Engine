@@ -84,11 +84,16 @@ pub enum ProjectHistory {
     Redo,
 }
 
-/// What a creation stages: a new project's first map, or a copy of a bundled template.
+/// What a creation stages: a new project's first map, a copy of a bundled template, or a
+/// built-in starter/recipe sample project.
 #[derive(Clone, Debug)]
 enum Staged {
     Project(EmptyProject),
     Template(Template),
+    Sample {
+        sample: crate::starter::maps::Sample,
+        scripts: Vec<(&'static str, &'static str)>,
+    },
 }
 
 impl Staged {
@@ -96,8 +101,25 @@ impl Staged {
         match self {
             Self::Project(_) => FIRST_SCENE,
             Self::Template(t) => t.scene(),
+            Self::Sample { sample, .. } => sample.scene(),
         }
     }
+}
+
+fn describe_sample(
+    sample: crate::starter::maps::Sample,
+    scripts: &[(&'static str, &'static str)],
+) -> Value {
+    let mut files: Vec<&'static str> = scripts.iter().map(|(path, _)| *path).collect();
+    files.push(sample.scene());
+    files.push(MANIFEST);
+    json!({
+        "sample": sample,
+        "title": sample.title(),
+        "scene": sample.scene(),
+        "tile_size": 32,
+        "files": files,
+    })
 }
 
 /// A fresh project's creation transaction. Preview, apply and undo are memory-only.
@@ -114,18 +136,22 @@ impl ProjectDraft {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    /// The staged creation. `project` is a new project's settings and `template` a template
-    /// being copied; at most one is set.
+    /// The staged creation. `project` is a new project's settings, `template` a template
+    /// being copied, and `sample` a built-in starter/recipe project; at most one is set.
     pub fn inspect(&self) -> Value {
-        let (project, template) = match &self.active {
-            Some(Staged::Project(p)) => (json!(p), Value::Null),
-            Some(Staged::Template(t)) => (Value::Null, t.describe()),
-            None => (Value::Null, Value::Null),
+        let (project, template, sample) = match &self.active {
+            Some(Staged::Project(p)) => (json!(p), Value::Null, Value::Null),
+            Some(Staged::Template(t)) => (Value::Null, t.describe(), Value::Null),
+            Some(Staged::Sample { sample, scripts }) => {
+                (Value::Null, Value::Null, describe_sample(*sample, scripts))
+            }
+            None => (Value::Null, Value::Null, Value::Null),
         };
         json!({"revision": self.revision.to_string(), "project": project, "template": template,
-            "can_redo": self.undone.is_some(), "scene": self.scene(), "audit": self.audit})
+            "sample": sample, "can_redo": self.undone.is_some(), "scene": self.scene(),
+            "audit": self.audit})
     }
-    /// The map persist publishes and opens: the staged template's, or a new project's first.
+    /// The map persist publishes and opens: the staged template's, sample's, or a new project's first.
     pub fn scene(&self) -> &'static str {
         self.active.as_ref().map_or(FIRST_SCENE, Staged::scene)
     }
@@ -133,6 +159,25 @@ impl ProjectDraft {
     pub fn template(&self) -> Option<Template> {
         match self.active {
             Some(Staged::Template(t)) => Some(t),
+            _ => None,
+        }
+    }
+    /// The staged built-in starter/recipe sample, if one is staged.
+    pub fn sample(&self) -> Option<crate::starter::maps::Sample> {
+        match self.active {
+            Some(Staged::Sample { sample, .. }) => Some(sample),
+            _ => None,
+        }
+    }
+    /// The files a staged sample will write on persist, manifest last.
+    pub fn sample_files(&self) -> Option<Vec<&'static str>> {
+        match &self.active {
+            Some(Staged::Sample { sample, scripts }) => {
+                let mut files: Vec<&'static str> = scripts.iter().map(|(p, _)| *p).collect();
+                files.push(sample.scene());
+                files.push(MANIFEST);
+                Some(files)
+            }
             _ => None,
         }
     }
@@ -214,6 +259,34 @@ impl ProjectDraft {
         self.record(next, actor, "project_create");
         Ok(self.inspect())
     }
+    /// Stage a built-in starter or recipe sample project in a fresh folder, publishing its map,
+    /// referenced starter scripts and manifest together when persisted.
+    pub fn create_sample(
+        &mut self,
+        expected: u64,
+        sample: crate::starter::maps::Sample,
+        scripts: Vec<(&'static str, &'static str)>,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<Value, String> {
+        self.check(expected)?;
+        if self.active.is_some() {
+            return Err("Undo the staged creation before replacing it.".into());
+        }
+        if dry_run {
+            return Ok(json!({
+                "revision": self.revision.to_string(),
+                "sample": describe_sample(sample, &scripts),
+                "scene": sample.scene(),
+                "dry_run": true,
+            }));
+        }
+        let next = self.next_revision()?;
+        self.active = Some(Staged::Sample { sample, scripts });
+        self.undone = None;
+        self.record(next, actor, "project_create");
+        Ok(self.inspect())
+    }
     pub fn history(
         &mut self,
         expected: u64,
@@ -258,6 +331,26 @@ impl ProjectDraft {
             None => return Err(io::Error::other("Stage a project first.").into()),
             Some(Staged::Template(t)) => {
                 return storage::publish_files(root, t.files(), t.manifest());
+            }
+            Some(Staged::Sample { sample, scripts }) => {
+                let mut registry = crate::ComponentRegistry::with_engine_defaults();
+                let mut prefabs = crate::PrefabRegistry::new();
+                crate::starter::register_starter_pack(&mut registry, &mut prefabs);
+                let doc = sample.build(&registry, &prefabs);
+                let scene = doc.to_json_pretty().map_err(io::Error::other)?;
+                let manifest = serde_json::to_string_pretty(&json!({
+                    "name": doc.name,
+                    "format_version": crate::upgrade::MANIFEST_FORMAT_VERSION,
+                    "default_scene": sample.scene(),
+                    "include_sample_assets": true,
+                }))
+                .map_err(io::Error::other)?;
+                let mut files: Vec<(&str, &[u8])> = scripts
+                    .iter()
+                    .map(|(path, source)| (*path, source.as_bytes()))
+                    .collect();
+                files.push((sample.scene(), scene.as_bytes()));
+                return storage::publish_files(root, &files, manifest.as_bytes());
             }
             Some(Staged::Project(project)) => project,
         };
@@ -380,9 +473,9 @@ pub fn manifest_scene(root: &Path) -> io::Result<Option<PathBuf>> {
         io::Error::other("Project manifest has no default_scene. Supply --scene.")
     })?);
     if !plain_names(&path)
-        || !path
-            .to_str()
-            .is_some_and(|p| p.ends_with(".scene.json") && !p.contains('\\') && !p.contains(':'))
+        || !path.to_str().is_some_and(|p| {
+            crate::project_path::has_scene_json_suffix(p) && !p.contains('\\') && !p.contains(':')
+        })
     {
         return Err(io::Error::other("Invalid project default_scene path."));
     }

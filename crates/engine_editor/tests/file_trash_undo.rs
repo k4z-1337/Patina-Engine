@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn open_sample(outer: &Path) -> (StudioState, PathBuf) {
+    fs::create_dir_all(outer).unwrap();
     let proj = outer.join("proj");
     let mut studio = StudioState::new_with_sample();
     studio.bootstrap_and_open_sample_project(&proj).unwrap();

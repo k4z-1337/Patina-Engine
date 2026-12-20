@@ -27,3 +27,15 @@ fn project_components() -> engine_scene::ComponentRegistry {
     components.register(engine_script::patina_behavior_descriptor());
     components
 }
+
+/// Whether `root` holds a project with something to upgrade or an interrupted upgrade to restore.
+/// Missing, empty, non-project, and already-current folders return `false`.
+#[cfg(not(target_family = "wasm"))]
+pub fn offers_upgrade(root: &std::path::Path) -> bool {
+    let Ok(registry) = project_registry() else {
+        return false;
+    };
+    engine_upgrade::fs::inspect(root, &registry).is_ok_and(|i| {
+        i.plan.status != engine_upgrade::PlanStatus::Current || !i.interrupted.is_empty()
+    })
+}

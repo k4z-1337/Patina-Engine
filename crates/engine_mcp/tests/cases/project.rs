@@ -337,14 +337,46 @@ fn a_template_copy_over_mcp_is_the_persons_own_and_leaves_the_bundled_template_u
         let mut c = cold(&root, true);
         let found = c.call("docs_search", json!({"query":"template"}), true);
         assert!(found.to_string().contains("project_create"), "{found}");
-        // Exactly one of project or template; an unknown template changes nothing.
+        // Exactly one of project, template or sample; an unknown template changes nothing.
         let mut both = args("0", false);
         both["project"] = json!({"name":"x","tile_size":16});
         let refused = c.call("project_create", both, false);
         assert!(refused.to_string().contains("got both"), "{refused}");
+        assert_eq!(refused["path"], "project/template");
+        assert_eq!(
+            refused["expected"],
+            "exactly one of project, template or sample"
+        );
+        assert_eq!(refused["got"], json!(["project", "template"]));
+        assert_eq!(
+            refused["alternatives"],
+            json!(["project", "template", "sample"])
+        );
+        let tpl_and_sample = json!({
+            "expected_revision": "0",
+            "template": template,
+            "sample": "trial_courtyard",
+            "dry_run": false
+        });
+        let refused = c.call("project_create", tpl_and_sample, false);
+        assert_eq!(refused["path"], "template/sample");
+        assert_eq!(refused["got"], json!(["template", "sample"]));
+        let all_three = json!({
+            "expected_revision": "0",
+            "project": {"name": "x", "tile_size": 16},
+            "template": template,
+            "sample": "trial_courtyard",
+            "dry_run": false
+        });
+        let refused = c.call("project_create", all_three, false);
+        assert!(refused.to_string().contains("got all three"), "{refused}");
+        assert_eq!(refused["path"], "project/template/sample");
+        assert_eq!(refused["got"], json!(["project", "template", "sample"]));
         let neither = json!({"expected_revision":"0","dry_run":false});
         let refused = c.call("project_create", neither, false);
         assert!(refused.to_string().contains("got neither"), "{refused}");
+        assert_eq!(refused["path"], "arguments");
+        assert_eq!(refused["got"], json!([]));
         let mut unknown = args("0", false);
         unknown["template"] = json!("castle");
         c.call("project_create", unknown, false);
@@ -549,5 +581,203 @@ fn a_project_from_a_newer_patina_is_refused_with_or_without_a_scene() {
     assert_eq!(
         fs::read_to_string(root.join("scenes/main.scene.json")).unwrap(),
         map
+    );
+}
+
+#[test]
+fn cold_mcp_and_studio_refuse_nonempty_destinations_and_stage_recipe_samples_identically() {
+    let parent = tempfile::tempdir().unwrap();
+    let occupied = parent.path().join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("notes.txt"), b"keep").unwrap();
+
+    let mut mcp_cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+    mcp_cmd
+        .arg("--stdio")
+        .arg("--project")
+        .arg(&occupied)
+        .arg("--write");
+    let mcp_out = mcp_cmd.stdin(Stdio::null()).output().unwrap();
+    let mcp_err = String::from_utf8_lossy(&mcp_out.stderr);
+    assert!(!mcp_out.status.success());
+    assert!(
+        mcp_err.contains("Choose a new or empty project directory."),
+        "{mcp_err}"
+    );
+
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    let studio_err = studio
+        .bootstrap_and_open_sample_project(&occupied)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        studio_err.contains("Choose a new or empty project directory."),
+        "{studio_err}"
+    );
+    assert_eq!(
+        tree(&occupied),
+        vec![("notes.txt".into(), b"keep".to_vec())]
+    );
+
+    let mcp_root = parent.path().join("mcp_trial");
+    let mut c = cold(&mcp_root, true);
+    let hits = c.call("docs_search", json!({"query": "sample"}), true);
+    assert!(hits.to_string().contains("project_create"), "{hits}");
+    let args = |rev: &str, dry_run| json!({"expected_revision": rev, "sample": "trial_courtyard", "dry_run": dry_run});
+    let preview = c.call("project_create", args("0", true), true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["scene"], "scenes/trial_courtyard.scene.json");
+    assert_eq!(
+        c.call("project_info", json!({}), true)["sample"],
+        Value::Null
+    );
+    c.call("project_create", args("0", false), true);
+    let undone = c.call(
+        "project_history",
+        json!({"expected_revision": "1", "operation": "undo"}),
+        true,
+    );
+    assert_eq!(undone["sample"], Value::Null);
+    let redone = c.call(
+        "project_history",
+        json!({"expected_revision": "2", "operation": "redo"}),
+        true,
+    );
+    assert_eq!(redone["sample"]["sample"], "trial_courtyard");
+    assert!(!mcp_root.exists());
+    let opened = c.call(
+        "project_history",
+        json!({"expected_revision": "3", "operation": "persist"}),
+        true,
+    );
+    assert_eq!(opened["scene"], "scenes/trial_courtyard.scene.json");
+    let mut change = String::new();
+    c.output.read_line(&mut change).unwrap();
+    assert_eq!(c.call("scene_validate", json!({}), true)["errors"], 0);
+    drop(c);
+
+    let files = tree(&mcp_root);
+    let names: Vec<_> = files.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "behaviors/milestone_ledger.pscript",
+            "behaviors/steward_trial.pscript",
+            "patina.project.json",
+            "scenes/trial_courtyard.scene.json",
+        ]
+    );
+
+    let studio_root = parent.path().join("studio_trial");
+    let sample = engine_scene::starter::maps::Sample::TrialCourtyard;
+    let mut draft = engine_scene::project::ProjectDraft::default();
+    draft
+        .create_sample(
+            0,
+            sample,
+            engine_editor::StudioState::sample_project_scripts(sample),
+            false,
+            "rust",
+        )
+        .unwrap();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_staged_project(&studio_root, &draft).unwrap();
+    assert_eq!(
+        tree(&studio_root),
+        files,
+        "Studio staged project and MCP publish byte-for-byte identical starter recipe projects"
+    );
+    assert_eq!(
+        studio.files.project_root.as_deref(),
+        Some(studio_root.as_path())
+    );
+    assert_eq!(
+        studio.scene_path,
+        studio_root.join("scenes/trial_courtyard.scene.json")
+    );
+}
+
+#[test]
+fn mixed_case_scene_suffixes_and_manifestless_nested_scenes_work_across_mcp_and_studio() {
+    let base = tempfile::tempdir().unwrap();
+    let seed = engine_scene::SceneDocument::new_template("Case Town", 32)
+        .to_json_pretty()
+        .unwrap();
+
+    // 1. Item H: Mixed-case `scenes/Town.Scene.Json` in a manifestless folder is discovered by
+    // `project_upgrade` (`fallback_scene`), recorded in `patina.project.json`, and opened by both
+    // `patina-mcp` (via `default_scene` and via `--scene`) and Studio!
+    let mixed_dir = base.path().join("mixed_case");
+    std::fs::create_dir_all(mixed_dir.join("scenes")).unwrap();
+    std::fs::write(mixed_dir.join("scenes/Town.Scene.Json"), &seed).unwrap();
+
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(&mixed_dir).unwrap();
+    assert_eq!(studio.scene_path, mixed_dir.join("scenes/Town.Scene.Json"));
+    assert!(
+        studio.project_upgrade_offer().is_some(),
+        "manifestless mixed-case project offers manifest 0->1 upgrade in Studio"
+    );
+    drop(studio);
+
+    let mut up = cold(&mixed_dir, true);
+    let plan = up.call("project_upgrade", json!({"operation": "dry_run"}), true);
+    let plan_id = plan["plan"]["plan_id"].as_str().unwrap().to_owned();
+    let applied = up.call(
+        "project_upgrade",
+        json!({"operation": "apply", "plan_id": plan_id}),
+        true,
+    );
+    assert_eq!(
+        (applied["workspace"].as_str(), applied["scene"].as_str()),
+        (Some("scene"), Some("scenes/Town.Scene.Json"))
+    );
+    let mut change = String::new();
+    up.output.read_line(&mut change).unwrap();
+    let info = up.call("session_info", json!({}), true);
+    assert_eq!(info["scene"], "scenes/Town.Scene.Json");
+    drop(up);
+
+    let mut explicit =
+        super::Client::launch(super::command(&mixed_dir, "scenes/Town.Scene.Json", false));
+    assert_eq!(
+        explicit.call("session_info", json!({}), true)["scene"],
+        "scenes/Town.Scene.Json"
+    );
+    drop(explicit);
+
+    // 2. Item I: Manifestless nested `scenes/act1/opening.scene.json` starts `patina-mcp --project`
+    // in upgrade-only mode (and opens directly when `--scene scenes/act1/opening.scene.json` is passed),
+    // while Studio opens the discovered nested map editable with a `Project upgrade` offer.
+    let nested_dir = base.path().join("nested_manifestless");
+    std::fs::create_dir_all(nested_dir.join("scenes/act1")).unwrap();
+    std::fs::write(nested_dir.join("scenes/act1/opening.scene.json"), &seed).unwrap();
+
+    let mut studio_nested = engine_editor::StudioState::new_with_sample();
+    studio_nested.open_project_directory(&nested_dir).unwrap();
+    assert_eq!(
+        studio_nested.scene_path,
+        nested_dir.join("scenes/act1/opening.scene.json")
+    );
+    assert!(studio_nested.project_upgrade_offer().is_some());
+    drop(studio_nested);
+
+    let mut mcp_upgrade = cold(&nested_dir, false);
+    assert_eq!(tools(&mut mcp_upgrade), ["project_upgrade", "docs_search"]);
+    let upgrade_refusal = mcp_upgrade.rpc(
+        "tools/call",
+        json!({"name": "scene_summary", "arguments": {}}),
+    );
+    assert_eq!(upgrade_refusal["error"]["message"], "Unknown tool name");
+    drop(mcp_upgrade);
+
+    let mut mcp_explicit = super::Client::launch(super::command(
+        &nested_dir,
+        "scenes/act1/opening.scene.json",
+        false,
+    ));
+    assert_eq!(
+        mcp_explicit.call("session_info", json!({}), true)["scene"],
+        "scenes/act1/opening.scene.json"
     );
 }

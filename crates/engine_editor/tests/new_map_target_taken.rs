@@ -95,7 +95,14 @@ fn assert_refused(project: &Project, studio: &mut StudioState, rel: &str, case: 
     assert_eq!(studio.scene_path, project.path(MAIN), "{case}");
     let before = fs::read(project.path(rel)).ok();
     let _ = studio.save_scene();
-    assert_eq!(fs::read(project.path(rel)).ok(), before, "{case}");
+    if rel == MAIN {
+        let saved =
+            engine_scene::SceneDocument::from_json(&fs::read_to_string(project.path(rel)).unwrap())
+                .unwrap();
+        assert_eq!(saved, studio.doc, "{case}");
+    } else {
+        assert_eq!(fs::read(project.path(rel)).ok(), before, "{case}");
+    }
 }
 
 #[test]

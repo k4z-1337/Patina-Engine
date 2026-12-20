@@ -9,6 +9,32 @@ use std::path::{Path, PathBuf};
 /// Longest project-relative path accepted, in bytes. A policy limit.
 pub const MAX_PROJECT_PATH_BYTES: usize = 1024;
 
+/// Canonical extension for Patina scene documents (`*.scene.json`), matched
+/// ASCII-case-insensitively across filesystem discovery and Studio document keys.
+pub const SCENE_JSON_EXT: &str = ".scene.json";
+
+/// Strips a trailing `.scene.json` suffix in any ASCII letter case (`".scene.json"`,
+/// `".SCENE.JSON"`, `".Scene.Json"`).
+pub fn strip_scene_json_suffix(s: &str) -> Option<&str> {
+    let prefix_len = s.len().checked_sub(SCENE_JSON_EXT.len())?;
+    // `SCENE_JSON_EXT` is pure ASCII, so matching tail bytes guarantees `prefix_len` lies on a
+    // UTF-8 character boundary.
+    s.as_bytes()[prefix_len..]
+        .eq_ignore_ascii_case(SCENE_JSON_EXT.as_bytes())
+        .then(|| &s[..prefix_len])
+}
+
+/// Whether `s` ends with `.scene.json` in any ASCII letter case.
+pub fn has_scene_json_suffix(s: &str) -> bool {
+    strip_scene_json_suffix(s).is_some()
+}
+
+/// Whether `path`'s file name ends with `.scene.json` in any ASCII letter case.
+pub fn has_scene_json_ext(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| has_scene_json_suffix(&name.to_string_lossy()))
+}
+
 /// Check that `rel` names a file inside the project: `/`-separated, not empty, not absolute,
 /// with no `.`/`..`/empty segment, no `\`, `:`, NUL or control characters, and at most
 /// [`MAX_PROJECT_PATH_BYTES`]. The error says what is wrong, for a validation message.

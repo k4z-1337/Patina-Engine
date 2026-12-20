@@ -13,12 +13,20 @@ use engine_scene::{
         EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, ProjectStart, Template,
         check_destination,
     },
+    starter::maps::Sample,
 };
+use std::borrow::Cow;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::{path::Path, process::Command};
 
 /// The chosen folder, cancellation, or a failure the user can act on.
 type PickResult = Result<Option<String>, String>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterOpen {
+    ControlsHelp,
+    ImportLdtk,
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -31,6 +39,12 @@ pub(super) struct Panel {
     start: ProjectStart,
     /// A bundled template to copy instead of a new map: Welcome's template rows choose one.
     template: Option<Template>,
+    /// A built-in starter or recipe sample to create in the chosen folder.
+    sample: Option<Sample>,
+    /// Present when saving an already-edited unrooted session into a newly chosen project folder.
+    save_current: Option<crate::state::UnrootedSaveFollowUp>,
+    after_open: Option<AfterOpen>,
+    return_to_welcome: bool,
     draft: ProjectDraft,
     error: Option<String>,
     // A manual edit made while the native chooser is open takes precedence.
@@ -98,10 +112,121 @@ impl Panel {
         };
     }
 
+    pub(super) fn begin_from_welcome(&mut self, create: bool, return_to_welcome: bool) {
+        self.begin(create);
+        self.return_to_welcome = return_to_welcome;
+    }
+
     /// New project with `template` chosen: the person picks a folder for their own copy.
     pub(super) fn begin_template(&mut self, template: Template) {
         self.begin(true);
         self.template = Some(template);
+    }
+
+    pub(super) fn begin_template_from_welcome(
+        &mut self,
+        template: Template,
+        return_to_welcome: bool,
+    ) {
+        self.begin_template(template);
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    /// New project with a built-in starter or recipe `sample` chosen.
+    pub(super) fn begin_sample(
+        &mut self,
+        sample: Sample,
+        after_open: Option<AfterOpen>,
+        return_to_welcome: bool,
+    ) {
+        self.begin(true);
+        self.tile_size = 32;
+        self.sample = Some(sample);
+        self.after_open = after_open;
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    pub(super) fn begin_blank_from_welcome(&mut self, return_to_welcome: bool) {
+        self.begin(true);
+        self.tile_size = 32;
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    pub(super) fn begin_for_ldtk_from_welcome(&mut self, return_to_welcome: bool) {
+        self.begin(true);
+        self.tile_size = 32;
+        self.after_open = Some(AfterOpen::ImportLdtk);
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    pub(super) fn begin_save_current_session(
+        &mut self,
+        studio: &StudioState,
+        follow_up: crate::state::UnrootedSaveFollowUp,
+        return_to_welcome: bool,
+    ) {
+        let doc_name = studio.doc.name.trim();
+        let name = if doc_name.is_empty() {
+            "Untitled Project".into()
+        } else {
+            doc_name.to_owned()
+        };
+        let tile_size = studio.doc.tile_size.clamp(1, 256);
+        let start = if studio.place_offers_starter
+            && engine_scene::starter::maps::BLANK_TILE_SIZES.contains(&tile_size)
+        {
+            ProjectStart::Playable
+        } else {
+            ProjectStart::Empty
+        };
+        *self = Self {
+            open: true,
+            create: true,
+            focus_directory: true,
+            name,
+            tile_size,
+            start,
+            save_current: Some(follow_up),
+            return_to_welcome,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn close_without_reopen(&mut self) {
+        self.open = false;
+        self.browsing = None;
+        self.save_current = None;
+    }
+
+    fn cancel(&mut self, studio: &mut StudioState) {
+        let follow_up = self.save_current.take();
+        let reopen_welcome = self.return_to_welcome && !studio.has_open_workspace();
+        self.open = false;
+        self.browsing = None;
+        match follow_up {
+            Some(crate::state::UnrootedSaveFollowUp::ContinuePending(pending)) => {
+                studio.modal = Some(crate::state::StudioModal::UnsavedChangesPrompt { pending });
+            }
+            Some(crate::state::UnrootedSaveFollowUp::CloseTab(idx)) => {
+                studio.files.pending_close_dirty_tab = Some(idx);
+            }
+            _ if reopen_welcome => {
+                studio.open_modal(crate::state::StudioModal::StartScreen);
+            }
+            _ => {}
+        }
+    }
+
+    fn finish_open(&mut self, studio: &mut StudioState) {
+        match self.after_open.take() {
+            Some(AfterOpen::ControlsHelp) => {
+                studio.open_modal(crate::state::StudioModal::ControlsHelp);
+            }
+            Some(AfterOpen::ImportLdtk) => {
+                studio.execute_command_action(crate::state::CommandAction::ImportLdtkModal);
+            }
+            None => {}
+        }
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -121,8 +246,7 @@ impl Panel {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            self.open = false;
-            self.browsing = None;
+            self.cancel(studio);
             return;
         }
         if self.poll_browse() {
@@ -130,8 +254,12 @@ impl Panel {
         }
         let p = palette_for(studio.theme);
         let screen = ctx.content_rect().size();
-        let pad = if screen.x < 720.0 { 16 } else { 28 };
-        let inset = 2.0 * f32::from(pad) + 32.0;
+        let pad = if screen.x < 720.0 || screen.y < 700.0 {
+            16
+        } else {
+            24
+        };
+        let inset = 2.0 * f32::from(pad) + 24.0;
         let width = (screen.x * 0.74)
             .clamp(740.0, 916.0)
             .min((screen.x - inset).max(1.0));
@@ -152,7 +280,7 @@ impl Panel {
                 // Modal's default centre area can clip the action row before
                 // ScrollArea observes the actual content extent. Reserve the body.
                 let height = if self.create {
-                    560.0
+                    620.0
                 } else {
                     (screen.y * 0.70).clamp(420., 670.)
                 };
@@ -175,36 +303,60 @@ impl Panel {
         let theme = studio.theme;
         let p = palette_for(theme);
         let info = self.draft.inspect();
-        let staged = !info["project"].is_null() || !info["template"].is_null();
-        let (title, guidance, primary) = if !self.create {
+        let staged =
+            !info["project"].is_null() || !info["template"].is_null() || !info["sample"].is_null();
+        let (title, guidance, primary): (&str, Cow<'static, str>, &str) = if !self.create {
             (
                 "Open project",
-                "Choose a folder containing patina.project.json, scenes or Maps.",
+                "Choose a folder containing patina.project.json, scenes or Maps.".into(),
                 "Open project",
             )
         } else if staged {
             (
                 "New project",
-                "Review the staged project. Undo creation to change its name, tile size or start.",
+                if self.save_current.is_some() {
+                    "Review the staged project. Undo creation to change its name or folder.".into()
+                } else {
+                    "Review the staged project. Undo creation to change its name, tile size or start."
+                        .into()
+                },
                 "Save and open project",
+            )
+        } else if self.save_current.is_some() {
+            (
+                "New project",
+                "Choose an empty folder or type a new folder name to save your current map and edits as a project."
+                    .into(),
+                "Stage project",
             )
         } else if let Some(template) = self.template {
             (
                 "New project",
                 match template {
                     Template::Meadowbrook => {
-                        "Choose an empty folder for your own copy of Meadowbrook."
+                        "Choose an empty folder for your own copy of Meadowbrook.".into()
                     }
                     Template::FireflyCrossing => {
-                        "Choose an empty folder for your own copy of Firefly Crossing."
+                        "Choose an empty folder for your own copy of Firefly Crossing.".into()
                     }
                 },
+                "Stage project",
+            )
+        } else if let Some(sample) = self.sample {
+            (
+                "New project",
+                format!(
+                    "Choose an empty folder for your own {} project.",
+                    sample.title()
+                )
+                .into(),
                 "Stage project",
             )
         } else {
             (
                 "New project",
-                "Choose an empty folder or type a new folder name inside an existing directory.",
+                "Choose an empty folder or type a new folder name inside an existing directory."
+                    .into(),
                 "Stage project",
             )
         };
@@ -217,18 +369,18 @@ impl Panel {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.label(semibold(title, 24.0).color(p.text_primary));
-                ui.label(RichText::new(guidance).color(p.text_secondary));
+                ui.label(RichText::new(guidance.as_ref()).color(p.text_secondary));
             });
         });
-        ui.add_space(9.0);
+        ui.add_space(6.0);
         ui.separator();
-        ui.add_space(7.0);
+        ui.add_space(5.0);
         let mut submit = self.directory_field(ui, theme);
         if self.create {
-            ui.add_space(7.0);
-            submit |= self.project_fields(ui, theme, staged);
+            ui.add_space(5.0);
+            submit |= self.project_fields(ui, studio, theme, staged);
         }
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         let ready = self.browsing.is_none() && !self.directory.trim().is_empty();
         ui.horizontal_wrapped(|ui| {
             let action = ui.add_enabled(
@@ -257,7 +409,7 @@ impl Panel {
             let cancel = ui.add(Button::new("Cancel").min_size(vec2(90.0, 40.0)));
             paint_focus_ring(ui, &cancel, theme);
             if cancel.on_hover_text("Cancel (Esc)").clicked() {
-                self.open = false;
+                self.cancel(studio);
             }
         });
 
@@ -325,33 +477,46 @@ impl Panel {
         .inner
     }
 
-    fn project_fields(&mut self, ui: &mut Ui, theme: StudioTheme, staged: bool) -> bool {
+    fn project_fields(
+        &mut self,
+        ui: &mut Ui,
+        studio: &StudioState,
+        theme: StudioTheme,
+        staged: bool,
+    ) -> bool {
         let p = palette_for(theme);
         let mut submit = false;
         let tile_width = 170.0;
         let wide = ui.available_width() >= 480.0;
+        let saving_current = self.save_current.is_some();
         let template = self.template;
-        // A template's copy keeps its own name and tile size: shown, read-only, without
+        let sample = self.sample;
+        let fixed_preset = template.is_some() || sample.is_some();
+        // A template or sample keeps its own name and tile size: shown, read-only, without
         // replacing what the person typed for a new map.
-        let (mut template_name, mut template_tile) = template
-            .map(|t| (t.title().to_owned(), t.tile_size()))
-            .unwrap_or_default();
+        let (mut preset_name, mut preset_tile) = if let Some(t) = template {
+            (t.title().to_owned(), t.tile_size())
+        } else if let Some(s) = sample {
+            (s.title().to_owned(), 32)
+        } else {
+            (String::new(), self.tile_size)
+        };
         ui.add_enabled_ui(!staged, |ui| {
-            ui.add_enabled_ui(template.is_none(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let width = if wide {
-                        ui.available_width() - tile_width - ui.spacing().item_spacing.x
-                    } else {
-                        ui.available_width()
-                    };
+            ui.horizontal_wrapped(|ui| {
+                let width = if wide {
+                    ui.available_width() - tile_width - ui.spacing().item_spacing.x
+                } else {
+                    ui.available_width()
+                };
+                ui.add_enabled_ui(!fixed_preset, |ui| {
                     ui.allocate_ui_with_layout(
                         vec2(width, 0.0),
                         Layout::top_down(Align::Min),
                         |ui| {
                             let label =
                                 ui.label(semibold("Project name", 15.0).color(p.text_primary));
-                            let shown = if template.is_some() {
-                                &mut template_name
+                            let shown = if fixed_preset {
+                                &mut preset_name
                             } else {
                                 &mut self.name
                             };
@@ -370,11 +535,13 @@ impl Panel {
                             submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                         },
                     );
+                });
+                ui.add_enabled_ui(!fixed_preset && !saving_current, |ui| {
                     ui.vertical(|ui| {
                         let label =
                             ui.label(semibold("Tile size (pixels)", 15.0).color(p.text_primary));
-                        let shown = if template.is_some() {
-                            &mut template_tile
+                        let shown = if fixed_preset || saving_current {
+                            &mut preset_tile
                         } else {
                             &mut self.tile_size
                         };
@@ -391,9 +558,20 @@ impl Panel {
                     });
                 });
             });
-            ui.add_space(7.0);
+            ui.add_space(5.0);
             ui.label(semibold("Start with", 15.0).color(p.text_primary));
             ui.horizontal_wrapped(|ui| {
+                if saving_current {
+                    let choice = ui
+                        .add(
+                            Button::selectable(true, "Current session").min_size(vec2(128.0, 29.0)),
+                        )
+                        .on_hover_text(
+                            "Saves your open map, edits, undo history, tabs and scripts into the chosen project folder.",
+                        );
+                    paint_focus_ring(ui, &choice, theme);
+                    return;
+                }
                 for (start, text, hint) in [
                     (
                         ProjectStart::Playable,
@@ -406,14 +584,16 @@ impl Panel {
                         "No player and no starter art. Import your own sprites and tiles.",
                     ),
                 ] {
-                    let chosen = self.template.is_none() && self.start == start;
+                    let chosen =
+                        self.template.is_none() && self.sample.is_none() && self.start == start;
                     let choice = ui
-                        .add(Button::selectable(chosen, text).min_size(vec2(150.0, 36.0)))
+                        .add(Button::selectable(chosen, text).min_size(vec2(128.0, 29.0)))
                         .on_hover_text(hint);
                     paint_focus_ring(ui, &choice, theme);
                     if choice.clicked() {
                         self.start = start;
                         self.template = None;
+                        self.sample = None;
                         self.error = None;
                     }
                 }
@@ -421,7 +601,7 @@ impl Panel {
                     let button = ui
                         .add(
                             Button::selectable(self.template == Some(choice), choice.title())
-                                .min_size(vec2(150.0, 36.0)),
+                                .min_size(vec2(128.0, 29.0)),
                         )
                         .on_hover_text(
                             "Your own copy of this example. The bundled template is never changed.",
@@ -429,19 +609,76 @@ impl Panel {
                     paint_focus_ring(ui, &button, theme);
                     if button.clicked() {
                         self.template = Some(choice);
+                        self.sample = None;
+                        self.error = None;
+                    }
+                }
+                for choice in Sample::ALL {
+                    let button = ui
+                        .add(
+                            Button::selectable(self.sample == Some(choice), choice.title())
+                                .min_size(vec2(128.0, 29.0)),
+                        )
+                        .on_hover_text(
+                            "Your own starter or recipe project, with its map and companion scripts.",
+                        );
+                    paint_focus_ring(ui, &button, theme);
+                    if button.clicked() {
+                        self.sample = Some(choice);
+                        self.template = None;
                         self.error = None;
                     }
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         Frame::NONE
             .fill(p.bg_sunken)
             .stroke(Stroke::new(1.0, p.border_default))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(11))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if saving_current {
+                    let current = studio.current_map_path();
+                    let active_rel = if engine_scene::project_path::validate_rel(&current).is_ok()
+                        && engine_scene::project_path::has_scene_json_suffix(&current)
+                    {
+                        current
+                    } else {
+                        FIRST_SCENE.to_owned()
+                    };
+                    ui.label(
+                        semibold(
+                            format!(
+                                "{} · {} px tiles · current session",
+                                studio.doc.name, self.tile_size
+                            ),
+                            16.0,
+                        )
+                        .color(p.accent_text),
+                    );
+                    let mut files = vec![active_rel, MANIFEST.to_owned()];
+                    for parked in studio.parked_maps.keys() {
+                        if !files.contains(parked) {
+                            files.insert(files.len() - 1, parked.clone());
+                        }
+                    }
+                    ui.label(
+                        RichText::new(files.join("   ·   "))
+                            .monospace()
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(if staged {
+                            "Ready to save. Your open map, edits and scripts will be written into the folder above."
+                        } else {
+                            "Staging is reversible. Files are written only when you save."
+                        })
+                        .color(p.text_secondary),
+                    );
+                    return;
+                }
                 if let Some(template) = self.template {
                     ui.label(
                         semibold(
@@ -466,6 +703,35 @@ impl Panel {
                             "Ready to save. The template's files will be copied into the folder above. The bundled template is never changed."
                         } else {
                             "Staging is reversible. Files are copied only when you save."
+                        })
+                        .color(p.text_secondary),
+                    );
+                    return;
+                }
+                if let Some(sample) = self.sample {
+                    ui.label(
+                        semibold(
+                            format!("{} · 32 px tiles · starter project", sample.title()),
+                            16.0,
+                        )
+                        .color(p.accent_text),
+                    );
+                    let mut files: Vec<&str> = StudioState::sample_project_scripts(sample)
+                        .into_iter()
+                        .map(|(f, _)| f)
+                        .collect();
+                    files.push(sample.scene());
+                    files.push(MANIFEST);
+                    ui.label(
+                        RichText::new(files.join("   ·   "))
+                            .monospace()
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(if staged {
+                            "Ready to save. The project's files will be created in the folder above."
+                        } else {
+                            "Staging is reversible. Files are created only when you save."
                         })
                         .color(p.text_secondary),
                     );
@@ -534,6 +800,20 @@ impl Panel {
     ) -> Result<(), String> {
         let recovering = |s: &StudioState| s.upgrade_prompt && s.upgrade_recovery_root.is_some();
         let pending = recovering(studio);
+        if recent.is_none() && !studio.has_open_workspace() && studio.has_any_unsaved_changes() {
+            let clean = crate::state::clean_absolute_project_root(Path::new(self.directory.trim()))
+                .map_err(|e| e.to_string())?;
+            if !clean.is_dir() {
+                return Err(format!("{}: directory does not exist.", clean.display()));
+            }
+            self.open = false;
+            studio.open_modal(crate::state::StudioModal::UnsavedChangesPrompt {
+                pending: crate::state::PendingDestructiveAction::OpenProject {
+                    path: Some(clean.display().to_string()),
+                },
+            });
+            return Ok(());
+        }
         let result = match recent {
             Some((index, path)) => studio.open_recent_project_entry(path, Some(index)),
             None => studio.open_project_directory(Path::new(self.directory.trim())),
@@ -541,12 +821,15 @@ impl Panel {
         // File > Open project can run on Welcome. Reopening the held folder
         // reuses its documents and leaves the start screen for us to dismiss.
         if result.is_ok() && matches!(studio.modal, Some(crate::state::StudioModal::StartScreen)) {
-            studio.cancel_modal();
+            studio.dismiss_modal_for_picker();
         }
         // An interrupted upgrade opens a separate recovery window. Release
         // the modal so Restore and Not now can receive keyboard and mouse input.
         if result.is_ok() || (!pending && recovering(studio)) {
             self.open = false;
+            if result.is_ok() {
+                self.finish_open(studio);
+            }
         }
         result.map_err(|e| e.to_string())
     }
@@ -557,12 +840,35 @@ impl Panel {
         }
         let root = Path::new(self.directory.trim());
         if staged {
+            if self.save_current.is_some() {
+                studio.save_current_session_into_staged_project(root, &self.draft)?;
+                let follow_up = self.save_current.take();
+                studio.pending_unrooted_save = None;
+                self.open = false;
+                self.browsing = None;
+                self.error = None;
+                self.finish_open(studio);
+                if let Some(follow_up) = follow_up {
+                    studio.finish_unrooted_save_follow_up(follow_up);
+                }
+                return Ok(());
+            }
             studio.open_staged_project(root, &self.draft)?;
         } else {
             check_destination(root).map_err(|e| e.to_string())?;
             if let Some(template) = self.template {
                 self.draft
                     .copy_template(self.draft.revision(), template, false, STUDIO)?;
+                return Ok(());
+            }
+            if let Some(sample) = self.sample {
+                self.draft.create_sample(
+                    self.draft.revision(),
+                    sample,
+                    StudioState::sample_project_scripts(sample),
+                    false,
+                    STUDIO,
+                )?;
                 return Ok(());
             }
             self.draft.create(
@@ -578,6 +884,7 @@ impl Panel {
             return Ok(());
         }
         self.open = false;
+        self.finish_open(studio);
         Ok(())
     }
 
@@ -585,6 +892,7 @@ impl Panel {
         self.draft.history(self.draft.revision(), op, STUDIO)?;
         if matches!(op, ProjectHistory::Redo) {
             self.template = self.draft.template();
+            self.sample = self.draft.sample();
             if let Some(project) = self.draft.project(false) {
                 self.name = project.name.clone();
                 self.tile_size = project.tile_size;
@@ -690,8 +998,12 @@ impl StudioState {
                     .into(),
             );
         }
-        draft.persist(draft.revision(), root)?;
-        self.open_project_directory(root).map_err(|e| e.to_string())
+        check_destination(root).map_err(|e| e.to_string())?;
+        let clean_root =
+            crate::state::clean_absolute_project_root(root).map_err(|e| e.to_string())?;
+        draft.persist(draft.revision(), &clean_root)?;
+        self.open_project_directory(&clean_root)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1105,5 +1417,383 @@ mod tests {
         assert!(root.join(FIRST_SCENE).is_file());
         assert_eq!(studio.files.project_root.as_deref(), Some(root.as_path()));
         assert_eq!(studio.doc.name, "Main");
+    }
+
+    #[test]
+    fn unrooted_dirty_session_saves_current_map_and_edits_into_chosen_project_and_continues() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("SavedTrial");
+        let mut studio = StudioState::new_with_sample();
+        studio.open_trial_template_scene();
+        let cell = glam::IVec2::new(1, 1);
+        let original = studio.doc.layer("Ground").unwrap().get_tile(cell);
+        let painted = if original == 4 { 2 } else { 4 };
+        studio
+            .paint_specific_tile_at("Ground", cell, painted, None)
+            .unwrap();
+        assert!(!studio.has_open_workspace());
+        assert!(studio.has_any_unsaved_changes());
+
+        // Ctrl+S / SaveScene queues current-session save in new_project::Panel without dead-ending.
+        studio.execute_command_action(crate::state::CommandAction::SaveScene);
+        let mut window = Window::new(
+            |_, ctx, studio, ui| {
+                crate::theme::apply_studio_theme(ctx, studio.theme);
+                if let Some(follow_up) = studio.pending_unrooted_save.take() {
+                    let welcome = studio.should_return_to_welcome();
+                    ui.new_project
+                        .begin_save_current_session(studio, follow_up, welcome);
+                }
+                ui.new_project.show(ctx, studio);
+            },
+            vec2(1024.0, 640.0),
+        );
+        window.wait(&mut studio, 3);
+        window.frame(
+            &mut studio,
+            vec![egui::Event::Text(root.display().to_string())],
+        );
+        window.click(&mut studio, "Stage project");
+        assert!(!root.exists(), "staging must not touch disk");
+        window.click(&mut studio, "Save and open project");
+
+        assert_eq!(studio.files.project_root.as_deref(), Some(root.as_path()));
+        assert!(!studio.has_any_unsaved_changes());
+        assert_eq!(
+            studio.doc.layer("Ground").unwrap().get_tile(cell),
+            painted,
+            "in-memory painted edit preserved"
+        );
+        let disk_scene = engine_scene::SceneDocument::from_json(
+            &std::fs::read_to_string(root.join("scenes/trial_courtyard.scene.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            disk_scene.layer("Ground").unwrap().get_tile(cell),
+            painted,
+            "disk scene in chosen project contains the painted edit"
+        );
+        assert!(
+            root.join("behaviors/steward_trial.pscript").is_file(),
+            "companion scripts saved into chosen project"
+        );
+        // Undo stack survives adopting the project folder!
+        studio.undo().unwrap().unwrap();
+        assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(cell), original);
+
+        // Also verify UnsavedChangesPrompt -> Save & Continue (`CloseWindow`) on an unrooted dirty session!
+        let close_root = temp.path().join("SavedOnClose");
+        let mut closing = StudioState::new_with_sample();
+        closing
+            .paint_specific_tile_at("Ground", cell, painted, None)
+            .unwrap();
+        assert!(!closing.request_close_window());
+        assert!(matches!(
+            closing.modal,
+            Some(crate::state::StudioModal::UnsavedChangesPrompt { .. })
+        ));
+        closing.confirm_save_and_continue().unwrap();
+        let mut close_win = Window::new(
+            |_, ctx, studio, ui| {
+                crate::theme::apply_studio_theme(ctx, studio.theme);
+                if let Some(follow_up) = studio.pending_unrooted_save.take() {
+                    let welcome = studio.should_return_to_welcome();
+                    ui.new_project
+                        .begin_save_current_session(studio, follow_up, welcome);
+                }
+                ui.new_project.show(ctx, studio);
+            },
+            vec2(1024.0, 640.0),
+        );
+        close_win.wait(&mut closing, 3);
+        // Cancelling returns to UnsavedChangesPrompt without losing edits.
+        close_win.click(&mut closing, "Cancel");
+        assert!(matches!(
+            closing.modal,
+            Some(crate::state::StudioModal::UnsavedChangesPrompt { .. })
+        ));
+        closing.confirm_save_and_continue().unwrap();
+        close_win.wait(&mut closing, 2);
+        close_win.frame(
+            &mut closing,
+            vec![egui::Event::Text(close_root.display().to_string())],
+        );
+        close_win.click(&mut closing, "Stage project");
+        close_win.click(&mut closing, "Save and open project");
+        assert!(closing.should_exit_app);
+        let saved_close_doc = engine_scene::SceneDocument::from_json(
+            &std::fs::read_to_string(close_root.join("scenes/meadowbrook_sample.scene.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved_close_doc.layer("Ground").unwrap().get_tile(cell),
+            painted
+        );
+    }
+
+    fn collect_project_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(".patina-") && name_str.ends_with(".lock") {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, root, &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
+    #[test]
+    fn new_project_panel_offers_and_stages_every_sample_matching_mcp() {
+        let temp = tempfile::tempdir().unwrap();
+        for (idx, sample) in Sample::ALL.into_iter().enumerate() {
+            let studio_dir = temp.path().join(format!("panel_{idx}"));
+            let agent_dir = temp.path().join(format!("agent_{idx}"));
+            let mut studio = StudioState::new_with_sample();
+            let mut window = Window::new(picker::<true>, vec2(1280.0, 760.0));
+            window.wait(&mut studio, 3);
+            window.frame(
+                &mut studio,
+                vec![egui::Event::Text(studio_dir.display().to_string())],
+            );
+            window.click(&mut studio, sample.title());
+            window.click(&mut studio, "Stage project");
+            assert!(!studio_dir.exists());
+            window.click(&mut studio, "Save and open project");
+
+            let mut draft = ProjectDraft::default();
+            draft
+                .create_sample(
+                    0,
+                    sample,
+                    StudioState::sample_project_scripts(sample),
+                    false,
+                    "stdio:agent",
+                )
+                .unwrap();
+            draft.persist(1, &agent_dir).unwrap();
+            assert_eq!(
+                collect_project_tree(&studio_dir),
+                collect_project_tree(&agent_dir),
+                "{sample:?}: full project tree must match MCP byte-for-byte with zero extra files"
+            );
+        }
+    }
+
+    #[test]
+    fn unrooted_prefab_edits_and_queued_follow_ups_persist_cleanly_and_release_picker() {
+        use crate::state::{PendingDestructiveAction, StudioModal, UnrootedSaveFollowUp};
+        use engine_scene::drafts::PrefabOp;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Item A + N1 + N8: Unrooted `--trial-template` prefab draft edit saved on `CloseTab`
+        // (`Save & Close`), removing unused `scenes/main.scene.json` (`FIRST_SCENE`).
+        let mut trial = StudioState::new_with_sample();
+        trial.entered_unrooted_workspace = true;
+        trial.open_trial_template_scene();
+        assert!(trial.files.project_root.is_none());
+        trial.open_project_file("prefabs/guide_ranger.prefab.json");
+        let prefab_tab_idx = trial
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == "prefabs/guide_ranger.prefab.json")
+            .expect("prefab tab opened");
+        trial
+            .edit_prefab(
+                "prefabs/guide_ranger.prefab.json",
+                PrefabOp::DisplayName("Saved Trial Ranger".into()),
+                None,
+            )
+            .unwrap();
+        assert!(trial.prefab_drafts.any_dirty());
+        assert!(trial.has_any_unsaved_changes());
+
+        trial.pending_unrooted_save = Some(UnrootedSaveFollowUp::CloseTab(prefab_tab_idx));
+        let trial_root = temp.path().join("saved_trial_prefab");
+        let mut win = Window::new(
+            |_, ctx, studio, ui| {
+                crate::theme::apply_studio_theme(ctx, studio.theme);
+                if let Some(follow_up) = studio.pending_unrooted_save.take() {
+                    let welcome = studio.should_return_to_welcome();
+                    ui.new_project
+                        .begin_save_current_session(studio, follow_up, welcome);
+                }
+                ui.new_project.show(ctx, studio);
+            },
+            vec2(1024.0, 640.0),
+        );
+        win.wait(&mut trial, 3);
+        win.frame(
+            &mut trial,
+            vec![egui::Event::Text(trial_root.display().to_string())],
+        );
+        win.click(&mut trial, "Stage project");
+        win.click(&mut trial, "Save and open project");
+
+        assert_eq!(
+            trial.files.project_root.as_deref(),
+            Some(trial_root.as_path())
+        );
+        assert!(!trial.has_any_unsaved_changes());
+        assert!(
+            !trial
+                .files
+                .open_tabs
+                .iter()
+                .any(|t| t.canonical_path() == "prefabs/guide_ranger.prefab.json"),
+            "CloseTab follow-up closes the prefab tab after persisting its edits"
+        );
+        let saved_prefab =
+            std::fs::read_to_string(trial_root.join("prefabs/guide_ranger.prefab.json")).unwrap();
+        assert!(
+            saved_prefab.contains("Saved Trial Ranger"),
+            "{saved_prefab}"
+        );
+        assert!(
+            !trial_root.join("scenes/main.scene.json").exists(),
+            "unused FIRST_SCENE removed when saving scenes/trial_courtyard.scene.json"
+        );
+
+        // 2. Item B: Queued relative `OpenScene` resolves against `cwd` (before adopting new root),
+        // and a failing `OpenScene` follow-up still closes `new_project::Panel`, clears `save_current`,
+        // and surfaces the error on `last_error_banner`!
+        let cwd_holder = tempfile::Builder::new()
+            .prefix("patina_rel_followup_")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let rel_holder = cwd_holder.path().file_name().unwrap();
+        let rel_external_scene = Path::new(rel_holder).join("external_cave.scene.json");
+        let external_doc = engine_scene::SceneDocument::new_template("External Cave", 32);
+        std::fs::write(
+            cwd_holder.path().join("external_cave.scene.json"),
+            external_doc.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+
+        let mut unrooted = StudioState::new_with_sample();
+        unrooted.entered_unrooted_workspace = true;
+        unrooted
+            .paint_specific_tile_at("Ground", glam::IVec2::new(1, 1), 4, None)
+            .unwrap();
+        unrooted
+            .request_open_scene(rel_external_scene.display().to_string())
+            .unwrap();
+        unrooted.confirm_save_and_continue().unwrap();
+        let saved_for_open = temp.path().join("saved_before_rel_open");
+        win.wait(&mut unrooted, 3);
+        win.frame(
+            &mut unrooted,
+            vec![egui::Event::Text(saved_for_open.display().to_string())],
+        );
+        win.click(&mut unrooted, "Stage project");
+        win.click(&mut unrooted, "Save and open project");
+        assert_eq!(unrooted.doc.name, "External Cave");
+        assert!(
+            saved_for_open
+                .join("scenes/meadowbrook_sample.scene.json")
+                .is_file()
+        );
+
+        let mut failing_followup = StudioState::new_with_sample();
+        failing_followup.entered_unrooted_workspace = true;
+        failing_followup
+            .paint_specific_tile_at("Ground", glam::IVec2::new(2, 2), 5, None)
+            .unwrap();
+        failing_followup
+            .request_open_scene("definitely_missing_followup.scene.json")
+            .unwrap();
+        failing_followup.confirm_save_and_continue().unwrap();
+        let saved_despite_fail = temp.path().join("saved_despite_missing_followup");
+        let mut panel_win = Window::new(
+            |_, ctx, studio, ui| {
+                crate::theme::apply_studio_theme(ctx, studio.theme);
+                if let Some(follow_up) = studio.pending_unrooted_save.take() {
+                    ui.new_project
+                        .begin_save_current_session(studio, follow_up, false);
+                }
+                ui.new_project.show(ctx, studio);
+            },
+            vec2(1024.0, 640.0),
+        );
+        panel_win.wait(&mut failing_followup, 3);
+        panel_win.frame(
+            &mut failing_followup,
+            vec![egui::Event::Text(saved_despite_fail.display().to_string())],
+        );
+        panel_win.click(&mut failing_followup, "Stage project");
+        panel_win.click(&mut failing_followup, "Save and open project");
+        assert!(
+            !panel_win.ui_state().new_project.is_open()
+                && panel_win.ui_state().new_project.save_current.is_none(),
+            "new_project::Panel must close and clear save_current once the project save succeeds"
+        );
+        assert_eq!(
+            failing_followup.files.project_root.as_deref(),
+            Some(saved_despite_fail.as_path())
+        );
+        assert!(!failing_followup.has_any_unsaved_changes());
+        assert!(
+            failing_followup
+                .last_error_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("definitely_missing_followup.scene.json")),
+            "follow-up error surfaced on last_error_banner: {:?}",
+            failing_followup.last_error_banner
+        );
+
+        // 3. Nit N2: Dirty unrooted session `OpenProject` follow-up saves into chosen folder first,
+        // then switches cleanly to the requested existing project!
+        let target_proj = temp.path().join("other_existing_proj");
+        let mut seed_studio = StudioState::new_with_sample();
+        seed_studio
+            .bootstrap_and_open_sample_project(&target_proj)
+            .unwrap();
+
+        let mut switch_proj = StudioState::new_with_sample();
+        switch_proj.entered_unrooted_workspace = true;
+        switch_proj
+            .paint_specific_tile_at("Ground", glam::IVec2::new(0, 1), 6, None)
+            .unwrap();
+        switch_proj.open_modal(StudioModal::UnsavedChangesPrompt {
+            pending: PendingDestructiveAction::OpenProject {
+                path: Some(target_proj.display().to_string()),
+            },
+        });
+        switch_proj.confirm_save_and_continue().unwrap();
+        let saved_before_switch = temp.path().join("saved_before_open_project");
+        win.wait(&mut switch_proj, 3);
+        win.frame(
+            &mut switch_proj,
+            vec![egui::Event::Text(saved_before_switch.display().to_string())],
+        );
+        win.click(&mut switch_proj, "Stage project");
+        win.click(&mut switch_proj, "Save and open project");
+        assert_eq!(
+            switch_proj.files.project_root.as_deref(),
+            Some(target_proj.as_path())
+        );
+        assert!(
+            saved_before_switch
+                .join("scenes/meadowbrook_sample.scene.json")
+                .is_file()
+        );
     }
 }
