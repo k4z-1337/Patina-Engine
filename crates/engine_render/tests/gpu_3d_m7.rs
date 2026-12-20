@@ -223,6 +223,62 @@ fn pixel(image: &[u8], x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_direct_msaa_resolves_every_bar_after_resize_and_reuse() {
+    let mut f = Fixture::new(AssetServer::new(""));
+    let cam = f.world.spawn((camera(native(1., 1)), Transform::IDENTITY));
+    f.out = target(&f.renderer, UVec2::new(139, 95));
+    assert!(f.draw().rendered);
+    let old = f.renderer.post_target().unwrap().generation();
+
+    // The first frame at this size must resolve the entire attachment.
+    // A scaled route would separately clear the bars during resampling.
+    f.out = target(&f.renderer, OUTPUT);
+    let direct = |f: &mut Fixture| {
+        f.world.get::<&mut Camera3d>(cam).unwrap().resolution = native(1., 4);
+        let image = f.frame(); // Checks every bar on the output.
+        let s = f.renderer.mesh3d_stats();
+        let fallback = f.renderer.msaa4_support().fallback_reason();
+        assert_eq!(s.requested_samples, 4);
+        assert_eq!(s.msaa_fallback, fallback);
+        assert_eq!(s.msaa_samples, if fallback.is_some() { 1 } else { 4 });
+        assert_eq!(s.native_size, OUTPUT);
+        assert!(!s.native_resampled);
+        eprintln!(
+            "[gpu_3d_m7] direct resolve {:?} requested=4 actual={} fallback={fallback:?}",
+            f.adapter.backend, s.msaa_samples
+        );
+        let post = f.renderer.post_target().unwrap();
+        assert!(
+            f.read(post.texture()) == image,
+            "post and presented pixels differ"
+        );
+        for y in 17..89 {
+            for x in 8..136 {
+                assert_eq!(pixel(&image, x, y), BLUE, "aperture at ({x},{y})");
+            }
+        }
+        post.generation()
+    };
+    let resized = direct(&mut f);
+    assert_ne!(resized, old);
+
+    // Write distinct bytes into the same resolve destination. GLES uses a
+    // blit at pass end, so a lingering aperture scissor can leave these pink.
+    let clear = f.res.get::<ViewportConfig>().unwrap().clear_color;
+    f.res.get_mut::<ViewportConfig>().unwrap().clear_color = Color::rgb(1., 0., 1.);
+    f.world.get::<&mut Camera3d>(cam).unwrap().resolution = native(1., 1);
+    assert!(f.draw().rendered);
+    let post = f.renderer.post_target().unwrap();
+    assert_eq!(post.generation(), resized);
+    let pink = f.read(post.texture());
+    assert_eq!(pixel(&pink, 0, 0), [255, 0, 255, 255]);
+    assert_eq!(pixel(&pink, OUTPUT.x - 1, OUTPUT.y - 1), [255, 0, 255, 255]);
+    f.res.get_mut::<ViewportConfig>().unwrap().clear_color = clear;
+    assert_eq!(direct(&mut f), resized);
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m7_camera_switch_resolves_mesh_and_sky_inside_the_aperture() {
     let mut assets = AssetServer::new("");
     let mesh = assets.insert(box_mesh(Vec3::new(2.0, 2.0, 0.5)));
