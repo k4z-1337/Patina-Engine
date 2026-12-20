@@ -246,16 +246,8 @@ impl Session {
         };
         let before = request.as_ref().map(|edit| edit.expected_revision);
         let mut hit = Value::Null;
-        let (
-            viewport,
-            status,
-            center,
-            mut display,
-            game_projection,
-            tile_size,
-            layers,
-            tab_return,
-        ) = match (&mut self.disk, &mut files) {
+        let (viewport, status, center, mut display, game_projection, tile_size, layers, tab_return) =
+            match (&mut self.disk, &mut files) {
                 (Disk::Baseline { viewport, .. }, None) => {
                     let projection = self.doc.game_projection().map_err(super::scene_error)?;
                     viewport.follow_game_projection(projection);
@@ -405,6 +397,7 @@ impl Session {
             result["pick"] = hit;
         }
         if let Some(tab_return) = tab_return {
+            let is_dry_run = parsed.as_ref().is_some_and(|e| e.dry_run);
             match tab_return {
                 TabReturn::Restored => {
                     result["tab_restored"] = json!(true);
@@ -412,16 +405,20 @@ impl Session {
                 TabReturn::Closed => {
                     result["tab_restored"] = json!(false);
                     result["tab_return_reason"] = json!("previous_tab_closed");
-                    result["hint"] = json!(
+                    result["hint"] = json!(if is_dry_run {
+                        "The previous Studio tab was closed; this view entry would undo without changing tabs."
+                    } else {
                         "The previous Studio tab was closed; this view entry was undone without changing tabs."
-                    );
+                    });
                 }
                 TabReturn::Missing => {
                     result["tab_restored"] = json!(false);
                     result["tab_return_reason"] = json!("no_previous_tab");
-                    result["hint"] = json!(
+                    result["hint"] = json!(if is_dry_run {
+                        "No previous Studio tab was recorded for this view entry; it would undo without changing tabs."
+                    } else {
                         "No previous Studio tab was recorded for this view entry; it was undone without changing tabs."
-                    );
+                    });
                 }
             }
         }

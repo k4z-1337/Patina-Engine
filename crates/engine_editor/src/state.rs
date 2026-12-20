@@ -7592,20 +7592,20 @@ end
                         path: "ops",
                         expected: "an openable project map tab".into(),
                         got: err.to_string(),
-                        hint: "Reopen or upgrade the project in Studio and retry.",
+                        hint: "Reopen or upgrade the project in Studio and retry, or close that tab to undo without switching.",
                     }
                 })?;
                 self.scripts.surface = WorkspaceSurface::Map;
             }
             OpenTabKind::Script { rel_path } => {
                 #[cfg(not(target_family = "wasm"))]
-                self.load_unheld_script_quiet(&rel_path).map_err(|err| {
+                let _generation = self.load_unheld_script_quiet(&rel_path).map_err(|err| {
                     engine_scene::viewport::ViewError {
                         code: "studio_tab_switch_failed",
                         path: "ops",
                         expected: "a readable project script tab".into(),
                         got: err,
-                        hint: "Restore or fix the script file in Studio before returning to its tab.",
+                        hint: "Restore or fix the script file in Studio before returning to its tab, or close that tab to undo without switching.",
                     }
                 })?;
                 if self.files.split_script_beside_map {
@@ -9821,6 +9821,8 @@ pub(crate) mod studio_history_tests {
         assert_eq!(studio.current_map_path(), other);
         assert_eq!(studio.view_status().unwrap(), foreground);
         studio.activate_map_document(&first).unwrap();
+        assert!(!studio.active_map_tab_focused());
+        studio.open_project_file(&first);
         assert_eq!(studio.doc, saved);
         assert!(!studio.undo.is_dirty());
         assert_eq!(studio.view_status().unwrap(), view);

@@ -10,12 +10,12 @@ All notable changes to the engine repository are documented in this file.
   `null` when parked), and passing authored `playtest_bot_run` journeys or
   stopped `debug_session` runs on the shared map advance **Play and stop** on
   the shared `First steps` checklist. `StudioControls` and `StudioPatch` gain
-  `active_tab` (`studio_controls.active_tab` reads `false` while a script or
-  preview tab covers the active map, and `viewport.studio`
-  `{"active_tab": true}` focuses a background map tab; `viewport.undo` returns
-  to the previous tab with `tab_restored: true`, or undoes without blocking
-  older view history when that tab was closed, reporting `tab_restored: false`
-  and `tab_return_reason`).
+  `active_tab` (`studio_controls.active_tab` reads `false` whenever the active
+  Studio tab is not this map's tab, and `viewport.studio`
+  `{"active_tab": true}` focuses a background map tab; on the active map,
+  `viewport.undo` returns to the previous tab with `tab_restored: true`, or
+  undoes without blocking older view history when that tab was closed,
+  reporting `tab_restored: false` and `tab_return_reason`).
   **Rust API compatibility.** `StudioControls` and `LentView` literals must
   supply `active_tab` and `tab_return` (`Option<TabReturn>`), and `StudioPatch`
   and `PumpReport` literals gain `active_tab` and `played` (or use

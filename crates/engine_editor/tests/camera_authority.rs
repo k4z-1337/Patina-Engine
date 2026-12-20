@@ -89,8 +89,9 @@ fn discard_reverts_map_edits_but_keeps_the_same_view_and_projection_history() {
         .unwrap();
     let center = Vec2::new(96., -32.);
     studio.set_camera_center(center).unwrap();
-    let view = studio.view_status().unwrap();
+    let mut view = studio.view_status().unwrap();
     assert!(view.can_undo);
+    assert!(view.studio_controls.as_ref().unwrap().active_tab);
     studio
         .paint_specific_tile_at("Ground", glam::IVec2::new(42, -9), 4, None)
         .unwrap();
@@ -104,6 +105,7 @@ fn discard_reverts_map_edits_but_keeps_the_same_view_and_projection_history() {
     assert_eq!(studio.doc, saved);
     assert!(!studio.undo.is_dirty());
     assert_eq!(studio.view_revision(), view.revision);
+    view.studio_controls.as_mut().unwrap().active_tab = false;
     assert_eq!(studio.view_status().unwrap(), view);
     assert_eq!(studio.camera().projection, GridProjection::Isometric2to1);
     assert_eq!(studio.camera_center(), center);
