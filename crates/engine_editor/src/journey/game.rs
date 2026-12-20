@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 fn checked_path(root: &Path, scene: &str) -> Result<std::path::PathBuf, Value> {
-    if !scene.ends_with(".scene.json")
+    if !engine_scene::project_path::has_scene_json_suffix(scene)
         || engine_scene::project_path::plain_rel(Path::new(scene)).as_deref() != Some(scene)
     {
         return Err(unavailable("expected a project-relative .scene.json path"));

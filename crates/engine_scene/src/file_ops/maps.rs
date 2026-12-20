@@ -106,7 +106,11 @@ fn path(root: &Path, rel: &str, suffix: &str, new_map: bool) -> Result<PathBuf, 
         )
     };
     validate_rel(rel).map_err(outside)?;
-    if !rel.ends_with(suffix) {
+    if !rel
+        .as_bytes()
+        .get(rel.len().wrapping_sub(suffix.len())..)
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+    {
         return Err(issue(
             "invalid_arguments",
             rel,

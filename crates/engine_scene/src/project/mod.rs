@@ -473,9 +473,9 @@ pub fn manifest_scene(root: &Path) -> io::Result<Option<PathBuf>> {
         io::Error::other("Project manifest has no default_scene. Supply --scene.")
     })?);
     if !plain_names(&path)
-        || !path
-            .to_str()
-            .is_some_and(|p| p.ends_with(".scene.json") && !p.contains('\\') && !p.contains(':'))
+        || !path.to_str().is_some_and(|p| {
+            crate::project_path::has_scene_json_suffix(p) && !p.contains('\\') && !p.contains(':')
+        })
     {
         return Err(io::Error::other("Invalid project default_scene path."));
     }

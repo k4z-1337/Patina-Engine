@@ -140,13 +140,7 @@ fn share_on_launch(
 }
 
 fn directory_holds_existing_project(proj_dir: &Path) -> bool {
-    if proj_dir.as_os_str().is_empty() {
-        return false;
-    }
-    if std::fs::symlink_metadata(proj_dir)
-        .ok()
-        .is_none_or(|m| !m.file_type().is_dir())
-    {
+    if proj_dir.as_os_str().is_empty() || !proj_dir.is_dir() {
         return false;
     }
     if std::fs::symlink_metadata(proj_dir.join(engine_scene::project::MANIFEST)).is_ok() {
@@ -162,7 +156,10 @@ fn directory_holds_existing_project(proj_dir: &Path) -> bool {
 }
 
 fn find_enclosing_project_root(resolved_scene: &Path) -> Option<PathBuf> {
-    for dir in resolved_scene.ancestors().skip(1).take(4) {
+    let max_ancestors = usize::try_from(crate::MAX_PROJECT_SCAN_DEPTH)
+        .unwrap_or(32)
+        .saturating_add(2);
+    for dir in resolved_scene.ancestors().skip(1).take(max_ancestors) {
         if dir.join(engine_upgrade::fs::UPGRADE_DIR).is_dir()
             || std::fs::symlink_metadata(dir.join(engine_scene::project::MANIFEST)).is_ok()
         {
@@ -173,7 +170,7 @@ fn find_enclosing_project_root(resolved_scene: &Path) -> Option<PathBuf> {
             });
         }
     }
-    for dir in resolved_scene.ancestors().skip(1).take(4) {
+    for dir in resolved_scene.ancestors().skip(1).take(max_ancestors) {
         if dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -241,33 +238,23 @@ fn initial_studio(
     }
     if let Some(ref path) = options.initial_scene {
         if let Some(ref proj_dir) = options.initial_project {
-            let resolved = if path.is_relative() {
-                proj_dir.join(path)
-            } else {
-                path.clone()
-            };
+            let clean_proj = crate::state::clean_absolute_project_root(proj_dir).map_err(|e| {
+                format!(
+                    "Failed to open requested project {}: {e}",
+                    proj_dir.display()
+                )
+            })?;
             let open_res = if studio.files.project_root.is_some() {
-                let real_proj = proj_dir.canonicalize().ok();
-                let outside = !resolved.starts_with(proj_dir)
-                    || real_proj.as_ref().is_some_and(|rp| {
-                        resolved
-                            .canonicalize()
-                            .ok()
-                            .is_some_and(|rs| !rs.starts_with(rp))
-                    });
-                if outside {
-                    let msg = format!(
-                        "Scene `{}` is outside project `{}`.",
-                        path.display(),
-                        proj_dir.display()
-                    );
-                    studio.last_error_banner = Some(msg.clone());
-                    Err(engine_scene::SceneSdkError::Io(msg))
-                } else {
-                    studio.open_scene_from(&resolved)
+                match crate::state::resolve_scene_inside_project(&clean_proj, path, path, proj_dir)
+                {
+                    Ok(resolved) => studio.open_scene_from(&resolved),
+                    Err(err) => {
+                        studio.last_error_banner = Some(err.to_string());
+                        Err(err)
+                    }
                 }
             } else {
-                studio.open_project_directory_with_scene(proj_dir, Some(&resolved))
+                studio.open_project_directory_with_scene(proj_dir, Some(path))
             };
             if let Err(error) = open_res {
                 if studio.upgrade_recovery_root.is_some() {
@@ -284,15 +271,12 @@ fn initial_studio(
                 }
             }
         } else {
-            let resolved = if path.is_relative() {
-                std::env::current_dir()
-                    .map(|cwd| cwd.join(path))
-                    .unwrap_or_else(|_| path.clone())
-            } else {
-                path.clone()
-            };
-            let open_res = if let Some(root) = find_enclosing_project_root(&resolved) {
-                studio.open_project_directory_with_scene(&root, Some(&resolved))
+            let resolved = studio
+                .resolve_user_scene_path(path)
+                .unwrap_or_else(|_| path.clone());
+            let enclosing = find_enclosing_project_root(&resolved);
+            let open_res = if let Some(ref root) = enclosing {
+                studio.open_project_directory_with_scene(root, Some(&resolved))
             } else {
                 studio.open_scene_from(&resolved)
             };
@@ -303,7 +287,10 @@ fn initial_studio(
                 if studio.last_error_banner.is_none() {
                     studio.last_error_banner = Some(error.to_string());
                 }
-                if require_requested_map {
+                let newer = enclosing
+                    .as_deref()
+                    .is_some_and(|root| engine_scene::project::refuse_newer_project(root).is_err());
+                if require_requested_map || newer {
                     return Err(format!(
                         "Failed to open requested scene {}: {error}",
                         path.display()
@@ -2778,19 +2765,20 @@ mod size_tests {
             "{headless_err}"
         );
 
-        // Interactive launch leaves the refusal visible on `last_error_banner` instead of dropping it.
-        let interactive = initial_studio(
+        // Interactive launch also refuses a newer-manifest project consistently with `--project`.
+        let interactive_err = match initial_studio(
             &StudioLaunchOptions {
                 initial_scene: Some(scene_path.clone()),
                 ..Default::default()
             },
             None,
-        )
-        .unwrap();
-        let banner = interactive.last_error_banner.as_deref().unwrap_or_default();
+        ) {
+            Ok(_) => panic!("interactive --scene inside newer-manifest project must be refused"),
+            Err(err) => err,
+        };
         assert!(
-            banner.contains("newer") || banner.contains("999"),
-            "interactive --scene inside newer-manifest project must surface error banner, got {banner:?}"
+            interactive_err.contains("newer") || interactive_err.contains("999"),
+            "{interactive_err}"
         );
 
         // With a current manifest, `--scene` opens both the enclosing project and the nested map, and Ctrl+S saves cleanly.
@@ -2894,5 +2882,201 @@ mod size_tests {
         studio
             .restore_project_upgrade(receipt.record)
             .expect("restoring upgrade on mapless sound-loop-v0 succeeds");
+    }
+
+    #[test]
+    fn relative_project_flag_and_symlink_to_existing_project_open_without_double_prefixing() {
+        // Item D: Relative `--project <rel>` (the QUICKSTART spelling) works with no `--scene`,
+        // with a relative `--scene`, and with an absolute `--scene`, adopts a clean-absolute
+        // `project_root`, and `save_scene_to(&studio.scene_path)` (as Save Scene As prefills it)
+        // never creates a nested `<rel>/<rel>/...` duplicate!
+        let rel_holder = tempfile::Builder::new()
+            .prefix("patina_rel_cli_")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let rel_parent = Path::new(rel_holder.path().file_name().unwrap());
+        let rel_proj = rel_parent.join("mygame");
+        let abs_proj = rel_holder.path().join("mygame");
+
+        let mut booted = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(rel_proj.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("relative --project bootstrap must succeed");
+        assert_eq!(
+            booted.files.project_root.as_deref(),
+            Some(abs_proj.as_path()),
+            "adopted project_root must be clean-absolute"
+        );
+        assert!(booted.scene_path.is_absolute());
+        let second_map = abs_proj.join("scenes/town.scene.json");
+        std::fs::write(
+            &second_map,
+            SceneDocument::new_template("Town", 32)
+                .to_json_pretty()
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Save Scene As prefill (`save_scene_to(&booted.scene_path.clone())`) writes in place, never `mygame/mygame/...`.
+        let prefill = booted.scene_path.clone();
+        booted.save_scene_to(&prefill).unwrap();
+        assert!(
+            !abs_proj.join("mygame").exists(),
+            "Save Scene As prefill must never double-prefix relative project root"
+        );
+
+        // Relative `--project` + relative `--scene`
+        let with_rel_scene = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(rel_proj.clone()),
+                initial_scene: Some(PathBuf::from("scenes/town.scene.json")),
+                headless: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("relative --project + relative --scene must succeed");
+        assert_eq!(with_rel_scene.scene_path, second_map);
+
+        // Relative `--project` + absolute `--scene` inside the project
+        let with_abs_scene = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(rel_proj.clone()),
+                initial_scene: Some(second_map.clone()),
+                headless: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("relative --project + absolute --scene inside project must succeed");
+        assert_eq!(with_abs_scene.scene_path, second_map);
+
+        // Leading `./` relative `--project` also cleans to the same clean-absolute root.
+        let dot_slash_proj = Path::new(".").join(&rel_proj);
+        let via_dot_slash = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(dot_slash_proj),
+                headless: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("leading ./ relative --project must open");
+        assert_eq!(
+            via_dot_slash.files.project_root.as_deref(),
+            Some(abs_proj.as_path())
+        );
+
+        // Relative `--project` + `--scene ../outside.scene.json` is refused in headless mode
+        // and keeps the fallback map with an error banner in interactive mode.
+        let outside_scene = rel_holder.path().join("outside.scene.json");
+        std::fs::write(
+            &outside_scene,
+            SceneDocument::new_template("Outside", 32)
+                .to_json_pretty()
+                .unwrap(),
+        )
+        .unwrap();
+        let headless_outside = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(rel_proj.clone()),
+                initial_scene: Some(PathBuf::from("../outside.scene.json")),
+                headless: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .err()
+        .expect("headless --project + --scene ../outside.scene.json must fail");
+        assert!(
+            headless_outside.contains("is outside project"),
+            "unexpected error: {headless_outside}"
+        );
+        let interactive_outside = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(rel_proj.clone()),
+                initial_scene: Some(PathBuf::from("../outside.scene.json")),
+                headless: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("interactive --project + --scene ../outside.scene.json falls back with banner");
+        assert_eq!(
+            interactive_outside.files.project_root.as_deref(),
+            Some(abs_proj.as_path())
+        );
+        assert!(
+            interactive_outside
+                .last_error_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("is outside project")),
+            "expected outside-project error banner, got {:?}",
+            interactive_outside.last_error_banner
+        );
+
+        // Item F: `--project` through a symlink to an existing project opens cleanly (matching
+        // `3eea7d81` and `patina-mcp`), preserving the symlink root spelling!
+        #[cfg(unix)]
+        {
+            let link_parent = tempfile::tempdir().unwrap();
+            let linked_proj = link_parent.path().join("linked_mygame");
+            std::os::unix::fs::symlink(&abs_proj, &linked_proj).unwrap();
+            let via_link = initial_studio(
+                &StudioLaunchOptions {
+                    initial_project: Some(linked_proj.clone()),
+                    headless: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("--project through a symlink to an existing project must open");
+            assert_eq!(
+                via_link.files.project_root.as_deref(),
+                Some(linked_proj.as_path())
+            );
+
+            let via_link_rel_scene = initial_studio(
+                &StudioLaunchOptions {
+                    initial_project: Some(linked_proj.clone()),
+                    initial_scene: Some(PathBuf::from("scenes/town.scene.json")),
+                    headless: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("symlink --project + relative --scene must open");
+            assert_eq!(
+                via_link_rel_scene.scene_path,
+                linked_proj.join("scenes/town.scene.json")
+            );
+            assert_eq!(
+                via_link_rel_scene.current_map_path(),
+                "scenes/town.scene.json"
+            );
+
+            let via_link_real_scene = initial_studio(
+                &StudioLaunchOptions {
+                    initial_project: Some(linked_proj.clone()),
+                    initial_scene: Some(second_map.clone()),
+                    headless: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("symlink --project + canonical --scene must re-root under symlink");
+            assert_eq!(
+                via_link_real_scene.scene_path,
+                linked_proj.join("scenes/town.scene.json")
+            );
+            assert_eq!(
+                via_link_real_scene.current_map_path(),
+                "scenes/town.scene.json"
+            );
+        }
     }
 }

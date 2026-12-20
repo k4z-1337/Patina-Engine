@@ -28,8 +28,6 @@ mod menu_access;
 mod net_panel;
 #[path = "new_project.rs"]
 mod new_project;
-#[doc(hidden)]
-pub use new_project::create_sample_project_through_panel;
 #[path = "timeline_preview.rs"]
 mod timeline_preview;
 
@@ -459,6 +457,32 @@ fn draw_studio_ui_frame(
             .new_project
             .begin_save_current_session(studio, follow_up, return_to_welcome);
     }
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(picker) = studio.pending_project_picker.take() {
+        let return_to_welcome = studio.should_return_to_welcome();
+        match picker {
+            crate::state::QueuedProjectPicker::Open => {
+                ui_state
+                    .new_project
+                    .begin_from_welcome(false, return_to_welcome);
+            }
+            crate::state::QueuedProjectPicker::Create { template, sample } => {
+                if let Some(template) = template {
+                    ui_state
+                        .new_project
+                        .begin_template_from_welcome(template, return_to_welcome);
+                } else if let Some(sample) = sample {
+                    ui_state
+                        .new_project
+                        .begin_sample(sample, None, return_to_welcome);
+                } else {
+                    ui_state
+                        .new_project
+                        .begin_from_welcome(true, return_to_welcome);
+                }
+            }
+        }
+    }
     ui_state.new_project.show(&ctx, studio);
     ui_state.project_upgrade.show(&ctx, studio);
     ui_state.export_panel.show(&ctx, studio);
@@ -467,10 +491,20 @@ fn draw_studio_ui_frame(
         .crash_inspector
         .show(&ctx, studio.files.project_root.as_deref());
 
-    if matches!(studio.modal, Some(StudioModal::StartScreen)) {
-        workspace::start_bar(root_ui, studio, ui_state);
-        launch::draw(root_ui, &ctx, studio, ui_state, atlas_tex_id, compact_width);
-        draw_command_palette(&ctx, studio, ui_state);
+    if matches!(studio.modal, Some(StudioModal::StartScreen)) || studio.should_return_to_welcome() {
+        let welcome_interactive = matches!(studio.modal, Some(StudioModal::StartScreen))
+            && !ui_state.new_project.is_open();
+        if !welcome_interactive {
+            studio.start_screen_just_opened = false;
+        }
+        root_ui.add_enabled_ui(welcome_interactive, |root_ui| {
+            workspace::start_bar(root_ui, studio, ui_state);
+            launch::draw(root_ui, &ctx, studio, ui_state, atlas_tex_id, compact_width);
+        });
+        if !studio.should_return_to_welcome() {
+            draw_command_palette(&ctx, studio, ui_state);
+        }
+        draw_active_modal(&ctx, studio, ui_state);
         return;
     }
 
@@ -617,17 +651,17 @@ fn handle_global_shortcuts(
                 )
             });
             if ldtk || ctrl_shift_i {
-                studio.cancel_modal();
+                studio.dismiss_modal_for_picker();
                 ui_state.new_project.begin_for_ldtk_from_welcome(true);
                 return;
             }
             if ctrl_o {
-                studio.cancel_modal();
+                studio.dismiss_modal_for_picker();
                 ui_state.new_project.begin_from_welcome(false, true);
                 return;
             }
             if ctrl_n {
-                studio.cancel_modal();
+                studio.dismiss_modal_for_picker();
                 ui_state.new_project.begin_blank_from_welcome(true);
                 return;
             }
@@ -841,18 +875,34 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             let cold_welcome = studio.should_return_to_welcome();
             let unrooted = !studio.has_open_workspace();
             let unrooted_clean = unrooted && !studio.has_any_unsaved_changes();
+            let unrooted_dirty = unrooted && studio.has_any_unsaved_changes();
             if ui.button("New project…").clicked() {
-                if studio.modal.is_some() {
-                    studio.cancel_modal();
+                if unrooted_dirty {
+                    studio.open_modal(StudioModal::UnsavedChangesPrompt {
+                        pending: PendingDestructiveAction::NewProject {
+                            template: None,
+                            sample: None,
+                        },
+                    });
+                } else {
+                    if studio.modal.is_some() {
+                        studio.dismiss_modal_for_picker();
+                    }
+                    ui_state.new_project.begin_from_welcome(true, cold_welcome);
                 }
-                ui_state.new_project.begin_from_welcome(true, cold_welcome);
                 ui.close();
             }
             if ui.button("Open project directory…").clicked() {
-                if studio.modal.is_some() {
-                    studio.cancel_modal();
+                if unrooted_dirty {
+                    studio.open_modal(StudioModal::UnsavedChangesPrompt {
+                        pending: PendingDestructiveAction::OpenProject { path: None },
+                    });
+                } else {
+                    if studio.modal.is_some() {
+                        studio.dismiss_modal_for_picker();
+                    }
+                    ui_state.new_project.begin_from_welcome(false, cold_welcome);
                 }
-                ui_state.new_project.begin_from_welcome(false, cold_welcome);
                 ui.close();
             }
             if ui
@@ -891,7 +941,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             }
             if ui.button("Open Sample Scene").clicked() {
                 if cold_welcome || unrooted_clean {
-                    studio.cancel_modal();
+                    studio.dismiss_modal_for_picker();
                     ui_state.new_project.begin_sample(
                         engine_scene::starter::maps::Sample::MeadowbrookSample,
                         None,
@@ -904,7 +954,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             }
             if ui.button("New from Template...  (Ctrl+N)").clicked() {
                 if cold_welcome || unrooted_clean {
-                    studio.cancel_modal();
+                    studio.dismiss_modal_for_picker();
                     ui_state.new_project.begin_blank_from_welcome(cold_welcome);
                 } else {
                     studio.execute_command_action(CommandAction::NewBlankScene);
@@ -923,7 +973,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             }
             if ui.button("Import LDtk Level...  (Ctrl+Shift+I)").clicked() {
                 if cold_welcome || unrooted_clean {
-                    studio.cancel_modal();
+                    studio.dismiss_modal_for_picker();
                     ui_state
                         .new_project
                         .begin_for_ldtk_from_welcome(cold_welcome);
@@ -982,10 +1032,12 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
         });
 
         ui.menu_button("Edit", |ui| {
+            let cold_welcome = studio.should_return_to_welcome()
+                || (ui_state.new_project.is_open() && !studio.has_open_workspace());
             let undo_lbl = format!("Undo ({})  (Ctrl+Z)", studio.document_history_counts().0);
             if ui
                 .add_enabled(
-                    studio.document_history_counts().0 > 0,
+                    !cold_welcome && studio.document_history_counts().0 > 0,
                     egui::Button::new(undo_lbl),
                 )
                 .clicked()
@@ -996,7 +1048,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             let redo_lbl = format!("Redo ({})  (Ctrl+Y)", studio.document_history_counts().1);
             if ui
                 .add_enabled(
-                    studio.document_history_counts().1 > 0,
+                    !cold_welcome && studio.document_history_counts().1 > 0,
                     egui::Button::new(redo_lbl),
                 )
                 .clicked()
@@ -1007,7 +1059,7 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             ui.separator();
             if ui
                 .add_enabled(
-                    studio.selected_entity.is_some(),
+                    !cold_welcome && studio.selected_entity.is_some(),
                     egui::Button::new("Delete Selected Entity  (Delete)"),
                 )
                 .clicked()
@@ -1016,11 +1068,16 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             ui.separator();
-            if ui.button("Find Project File...  (Ctrl+Shift+F)").clicked() {
+            if ui
+                .add_enabled(
+                    !cold_welcome,
+                    egui::Button::new("Find Project File...  (Ctrl+Shift+F)"),
+                )
+                .clicked()
+            {
                 focus_files(ui.ctx(), studio, CommandAction::FindProjectFile);
                 ui.close();
             }
-            let cold_welcome = studio.should_return_to_welcome() || ui_state.new_project.is_open();
             if ui
                 .add_enabled(
                     !cold_welcome,
@@ -1034,11 +1091,20 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
         });
 
         ui.menu_button("View", |ui| {
-            if ui.button("Comments (#DBG)").clicked() && crate::comments::open_dock(studio) {
+            let cold_welcome = studio.should_return_to_welcome()
+                || (ui_state.new_project.is_open() && !studio.has_open_workspace());
+            if ui
+                .add_enabled(!cold_welcome, egui::Button::new("Comments (#DBG)"))
+                .clicked()
+                && crate::comments::open_dock(studio)
+            {
                 ui.close();
             }
             if ui
-                .button("Project Files Explorer  (Ctrl+Shift+E)")
+                .add_enabled(
+                    !cold_welcome,
+                    egui::Button::new("Project Files Explorer  (Ctrl+Shift+E)"),
+                )
                 .clicked()
             {
                 focus_files(ui.ctx(), studio, CommandAction::ToggleProjectFiles);
@@ -4122,6 +4188,8 @@ fn draw_active_modal(
                 PendingDestructiveAction::OpenScene { .. } => "opening another scene file",
                 PendingDestructiveAction::ImportLdtk { .. } => "importing an LDtk level",
                 PendingDestructiveAction::RecoverAutosave => "recovering the crash autosave",
+                PendingDestructiveAction::OpenProject { .. } => "opening another project",
+                PendingDestructiveAction::NewProject { .. } => "creating a new project",
                 PendingDestructiveAction::CloseWindow => "closing Patina Studio",
             };
             egui::Window::new("Unsaved Changes")
@@ -4151,8 +4219,9 @@ fn draw_active_modal(
                         paint_focus_ring(ui, &s_r, studio.theme);
                         let recovering =
                             matches!(pending, PendingDestructiveAction::RecoverAutosave);
-                        if s_r.clicked() && recovering {
-                            // Recovery saves only the map being replaced, after validating its sidecar.
+                        if s_r.clicked() && (recovering || !studio.has_open_workspace()) {
+                            // Recovery saves only the map being replaced; unrooted sessions open
+                            // the New Project save-current dialog before writing any files.
                             let _ = studio.confirm_save_and_continue();
                         } else if s_r.clicked() {
                             // Panel drafts first: if one cannot be saved, nothing is closed.

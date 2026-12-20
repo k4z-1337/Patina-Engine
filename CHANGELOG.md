@@ -5,15 +5,26 @@ All notable changes to the engine repository are documented in this file.
 ## [Unreleased]
 
 - Cold desktop Welcome now asks for a new or empty project folder before
-  opening any starter, recipe, tutorial, empty map or LDtk import, matching
-  MCP `project_create` (`project`, `template` or `sample`), and `Esc` no
-  longer dismisses Welcome when no workspace is open. Saving an unrooted CLI
-  showcase carries its open map, edits and scripts into a chosen project
-  folder, and relative **Open Scene** / **Save Scene As** paths resolve
-  against the open project (or working folder). `patina-studio --project`
-  now classifies existing projects, upgradeable folders and new destinations
-  the same way as `patina-mcp --project` (refusing non-empty non-project
-  folders and writing the bundled Meadowbrook template for new folders).
+  opening any starter, recipe, tutorial, **Tour**, **Empty map** or **Import
+  LDtk level** choice, and MCP `project_create` gains `"sample"`
+  (`meadowbrook_sample`, `trial_courtyard`, `approach_road`,
+  `supply_waystation`, `roster_gate`, `reconnect_digest`,
+  `errand_notice_board`, `practice_trial`) alongside `project` and `template`.
+  `Esc` no longer dismisses Welcome when no workspace is open, unrooted
+  relative maps no longer write `.autosave.json` into the launch folder
+  (removing Welcome's dead `"Launch folder"` recovery row), saving an unrooted
+  CLI showcase carries its open map, parked maps, prefab drafts and scripts
+  into a chosen project folder, and relative **Open Scene** / **Save Scene As**
+  paths resolve against the open project (or working folder).
+  `patina-studio --project` now refuses non-empty non-project folders like
+  `patina-mcp --project`, copying the bundled Meadowbrook template only into a
+  new or empty destination, opening existing or manifestless `*.scene.json`
+  projects (including mixed-case `.Scene.Json` suffixes across Studio,
+  manifests, upgrades and `patina-mcp`, with a **Project upgrade** offer when
+  files or a missing manifest need upgrading; `patina-mcp --project` without
+  `--scene` opens `project_upgrade` until `default_scene` is present or
+  `--scene` is supplied), and opening **Project upgrade** alone for mapless
+  upgradeable or interrupted folders.
 
 - Rust callers can use `engine_core::editor_camera3d::default_pose` and
   `engine_scene::viewport::geometry3d` to project a point, construct a

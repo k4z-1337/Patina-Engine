@@ -170,6 +170,20 @@ pub enum PendingDestructiveAction {
     },
     /// Replace current scene with crash-recovery `.autosave.json`.
     RecoverAutosave,
+    /// Open an existing project folder (or open the project directory chooser when `path` is `None`).
+    #[cfg(not(target_family = "wasm"))]
+    OpenProject {
+        /// Optional resolved project folder path.
+        path: Option<String>,
+    },
+    /// Open the New Project dialog (optionally pre-selecting a bundled `Template` or `Sample`).
+    #[cfg(not(target_family = "wasm"))]
+    NewProject {
+        /// Optional bundled template to preselect.
+        template: Option<engine_scene::project::Template>,
+        /// Optional built-in starter sample to preselect.
+        sample: Option<engine_scene::starter::maps::Sample>,
+    },
     /// Close the Patina Studio desktop window.
     CloseWindow,
 }
@@ -238,6 +252,19 @@ pub(crate) enum UnrootedSaveFollowUp {
     ContinuePending(PendingDestructiveAction),
     /// Close the tab whose dirty-close prompt requested `Save`.
     CloseTab(usize),
+}
+
+/// Queued project chooser modal to open on the next UI frame after saving or discarding an unrooted session.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum QueuedProjectPicker {
+    /// Open existing project chooser (`create = false`).
+    Open,
+    /// Open New Project chooser (`create = true`), optionally pre-selecting a template or sample.
+    Create {
+        template: Option<engine_scene::project::Template>,
+        sample: Option<engine_scene::starter::maps::Sample>,
+    },
 }
 
 mod camera;
@@ -1255,6 +1282,12 @@ pub struct StudioState {
     /// recovery files.
     #[cfg(not(target_family = "wasm"))]
     pub draft_autosave_timer_secs: f32,
+    /// Seconds accumulated while dirty in an unrooted session toward the one-shot autosave skip notice.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) unrooted_autosave_timer_secs: f32,
+    /// Whether this unrooted session has already logged that crash-recovery autosave awaits a project folder.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) logged_unrooted_autosave_skip: bool,
     /// The open map's recovery copy as last judged ([`StudioState::autosave_recovery`]), with
     /// what was on disk when it was judged.
     #[cfg(not(target_family = "wasm"))]
@@ -1376,6 +1409,9 @@ pub struct StudioState {
     /// Queued request to open `new_project::Panel` in current-session save mode on the next UI frame.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) pending_unrooted_save: Option<UnrootedSaveFollowUp>,
+    /// Queued request to open `new_project::Panel` in Open or Create mode after saving/discarding an unrooted session.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) pending_project_picker: Option<QueuedProjectPicker>,
     /// Set to `true` when window close is confirmed (clean or after Save/Discard).
     pub should_exit_app: bool,
     /// Material files open in the Material Editor, with their unapplied text and unsaved
@@ -1498,6 +1534,10 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             draft_autosave_timer_secs: 0.0,
             #[cfg(not(target_family = "wasm"))]
+            unrooted_autosave_timer_secs: 0.0,
+            #[cfg(not(target_family = "wasm"))]
+            logged_unrooted_autosave_skip: false,
+            #[cfg(not(target_family = "wasm"))]
             recovery_offer: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             upgrade_offer: None,
@@ -1574,6 +1614,8 @@ impl StudioState {
             entered_unrooted_workspace: false,
             #[cfg(not(target_family = "wasm"))]
             pending_unrooted_save: None,
+            #[cfg(not(target_family = "wasm"))]
+            pending_project_picker: None,
             should_exit_app: false,
             #[cfg(not(target_family = "wasm"))]
             material_drafts: Default::default(),
@@ -1680,6 +1722,38 @@ impl StudioState {
                 .map_err(|e| SceneSdkError::Io(format!("Cannot resolve working folder: {e}")))?,
         };
         Ok(lexical_clean_non_symlink_parents(&base.join(trimmed)))
+    }
+
+    /// Resolves a Recent Projects path: already-absolute paths stay as written (preserving
+    /// symlink tests), while relative paths always resolve against `std::env::current_dir()`,
+    /// never `self.files.project_root`.
+    #[cfg(not(target_family = "wasm"))]
+    fn resolve_cwd_path(raw: &Path) -> Result<PathBuf, SceneSdkError> {
+        let trimmed = Path::new(
+            raw.to_str()
+                .map_or_else(|| raw.as_os_str(), |s| s.trim().as_ref()),
+        );
+        if trimmed.as_os_str().is_empty() {
+            return Ok(PathBuf::new());
+        }
+        if trimmed.is_absolute() {
+            return Ok(trimmed.to_path_buf());
+        }
+        let cwd = std::env::current_dir()
+            .map_err(|e| SceneSdkError::Io(format!("Cannot resolve working folder: {e}")))?;
+        Ok(lexical_clean_non_symlink_parents(&cwd.join(trimmed)))
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn resolve_unrooted_input_path(&self, raw: String) -> Result<String, SceneSdkError> {
+        if !self.has_open_workspace() && !raw.trim().is_empty() {
+            Ok(self
+                .resolve_user_scene_path(Path::new(&raw))?
+                .display()
+                .to_string())
+        } else {
+            Ok(raw)
+        }
     }
 
     /// The companion starter scripts a built-in `Sample` map references, matching MCP's
@@ -1854,6 +1928,12 @@ impl StudioState {
         self.modal = Some(modal);
     }
 
+    /// Clears `self.modal` when handing focus directly into `new_project::Panel`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn dismiss_modal_for_picker(&mut self) {
+        self.modal = None;
+    }
+
     /// Cancels any open modal dialog without modifying `doc`, `undo`, `selected_entity`, or `scene_path`.
     pub fn cancel_modal(&mut self) {
         if let Some(prev) = self.modal.take() {
@@ -1864,13 +1944,24 @@ impl StudioState {
                 LogLevel::Info,
                 "Dialog cancelled — authoring scene preserved.",
             );
+            if self.should_return_to_welcome() {
+                self.open_modal(StudioModal::StartScreen);
+            }
         }
     }
 
     /// Records or promotes `path` in `recent_projects` (`studio-workspace.md` §1).
     pub fn record_recent_project(&mut self, name: impl Into<String>, path: impl Into<String>) {
         let name = name.into();
-        let path = path.into().replace('\\', "/");
+        let raw_path = path.into();
+        #[cfg(not(target_family = "wasm"))]
+        let path = Self::resolve_cwd_path(Path::new(&raw_path))
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or(raw_path, |p| p.display().to_string())
+            .replace('\\', "/");
+        #[cfg(target_family = "wasm")]
+        let path = raw_path.replace('\\', "/");
         self.recent_projects
             .retain(|r| r.path.replace('\\', "/") != path);
         self.recent_projects.insert(
@@ -1909,22 +2000,35 @@ impl StudioState {
         new_path: impl Into<String>,
     ) -> Result<(), SceneSdkError> {
         let new_path_str = new_path.into().trim().to_owned();
-        let p = Path::new(&new_path_str);
-        if !p.exists() {
+        let resolved = Self::resolve_cwd_path(Path::new(&new_path_str))
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+        if resolved.as_os_str().is_empty() || !resolved.exists() {
             let msg = format!("Cannot locate `{new_path_str}`: file or folder does not exist.");
             self.last_error_banner = Some(msg.clone());
             return Err(SceneSdkError::Io(msg));
         }
+        let stored = if Path::new(&new_path_str).is_absolute() {
+            new_path_str.replace('\\', "/")
+        } else {
+            resolved.display().to_string().replace('\\', "/")
+        };
         if let Some(entry) = self.recent_projects.get_mut(index) {
-            entry.path = new_path_str.replace('\\', "/");
+            entry.path.clone_from(&stored);
             entry.opened_label = "Relocated".to_owned();
             entry.is_missing = false;
         }
         self.locating_recent_index = None;
-        if p.is_dir() {
-            self.open_project_directory(p)
+        if resolved.is_dir() {
+            if !self.has_open_workspace() && self.has_any_unsaved_changes() {
+                self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                    pending: PendingDestructiveAction::OpenProject { path: Some(stored) },
+                });
+                Ok(())
+            } else {
+                self.open_project_directory(&resolved)
+            }
         } else {
-            self.request_open_scene(new_path_str)
+            self.request_open_scene(stored)
         }
     }
 
@@ -1949,15 +2053,21 @@ impl StudioState {
     ) -> Result<(), SceneSdkError> {
         use std::io::ErrorKind;
 
-        let resolved = self.resolve_user_scene_path(Path::new(&path))?;
+        let resolved = Self::resolve_cwd_path(Path::new(&path))
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
         let recorded = resolved.as_path();
+        let scene_arg = if Path::new(path.trim()).is_absolute() {
+            path.clone()
+        } else {
+            resolved.display().to_string().replace('\\', "/")
+        };
         match recorded.metadata() {
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
                 // Open Scene can activate a parked map or prompt to save a new import
                 // before its first write. Use the same map identity it will use.
                 let key = self.written_map_key(&self.in_project_spelling(recorded));
                 if key == self.current_map_path() || self.parked_maps.contains_key(&key) {
-                    return self.request_open_scene(path);
+                    return self.request_open_scene(scene_arg);
                 }
                 if let Some(entry) = row.and_then(|i| self.recent_projects.get_mut(i))
                     && entry.path == path
@@ -1970,7 +2080,15 @@ impl StudioState {
             }
             Ok(metadata) if metadata.is_dir() => {}
             // Other metadata errors don't establish that the entry is missing.
-            _ => return self.request_open_scene(path),
+            _ => return self.request_open_scene(scene_arg),
+        }
+        if !self.has_open_workspace() && self.has_any_unsaved_changes() {
+            self.modal = Some(StudioModal::UnsavedChangesPrompt {
+                pending: PendingDestructiveAction::OpenProject {
+                    path: Some(scene_arg),
+                },
+            });
+            return Ok(());
         }
         self.cancel_modal();
         // Marks the banner so that what the open writes there is told from what was showing: a
@@ -1999,15 +2117,21 @@ impl StudioState {
         let path_str = path.into();
         let clean_level = level.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         if self.has_any_unsaved_changes() {
+            let resolved_path = self
+                .resolve_unrooted_input_path(path_str)
+                .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
                 pending: PendingDestructiveAction::ImportLdtk {
-                    path: path_str,
+                    path: resolved_path,
                     level: clean_level,
                 },
             });
             Ok(())
         } else {
-            self.import_ldtk_from(Path::new(path_str.trim()), clean_level.as_deref())
+            let resolved = self
+                .resolve_user_scene_path(Path::new(path_str.trim()))
+                .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+            self.import_ldtk_from(&resolved, clean_level.as_deref())
         }
     }
 
@@ -2084,7 +2208,9 @@ impl StudioState {
         self.last_error_banner = None;
         self.first_steps.note_opened();
         self.refresh_validation();
-        self.record_recent_project(title.clone(), self.scene_path.display().to_string());
+        if Self::path_has_storage_root(self.files.project_root.as_deref(), &self.scene_path) {
+            self.record_recent_project(title.clone(), self.scene_path.display().to_string());
+        }
         self.log(
             LogLevel::Info,
             format!(
@@ -2266,8 +2392,13 @@ impl StudioState {
     pub fn request_open_scene(&mut self, path: impl Into<String>) -> Result<(), SceneSdkError> {
         let path_str = path.into();
         if self.has_any_unsaved_changes() {
+            let resolved_path = self
+                .resolve_unrooted_input_path(path_str)
+                .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
             self.modal = Some(StudioModal::UnsavedChangesPrompt {
-                pending: PendingDestructiveAction::OpenScene { path: path_str },
+                pending: PendingDestructiveAction::OpenScene {
+                    path: resolved_path,
+                },
             });
             Ok(())
         } else {
@@ -2328,8 +2459,26 @@ impl StudioState {
             return self.install_recovery(recovered);
         }
         if !self.has_open_workspace() && pending != PendingDestructiveAction::RecoverAutosave {
+            let normalized = match pending {
+                PendingDestructiveAction::OpenScene { path } => {
+                    PendingDestructiveAction::OpenScene {
+                        path: self
+                            .resolve_unrooted_input_path(path)
+                            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?,
+                    }
+                }
+                PendingDestructiveAction::ImportLdtk { path, level } => {
+                    PendingDestructiveAction::ImportLdtk {
+                        path: self
+                            .resolve_unrooted_input_path(path)
+                            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?,
+                        level,
+                    }
+                }
+                other => other,
+            };
             self.modal = None;
-            self.pending_unrooted_save = Some(UnrootedSaveFollowUp::ContinuePending(pending));
+            self.pending_unrooted_save = Some(UnrootedSaveFollowUp::ContinuePending(normalized));
             return Ok(());
         }
         if pending != PendingDestructiveAction::CloseWindow {
@@ -2363,7 +2512,12 @@ impl StudioState {
         let _generation = if matches!(
             pending,
             PendingDestructiveAction::CloseWindow | PendingDestructiveAction::RecoverAutosave
-        ) {
+        ) || (!self.has_open_workspace()
+            && matches!(
+                pending,
+                PendingDestructiveAction::OpenProject { .. }
+                    | PendingDestructiveAction::NewProject { .. }
+            )) {
             None
         } else {
             self.check_shared_lease(true)?;
@@ -2378,29 +2532,42 @@ impl StudioState {
         }
         #[cfg(not(target_family = "wasm"))]
         if let PendingDestructiveAction::ImportLdtk { path, level } = &pending {
-            self.import_ldtk_from(Path::new(path.trim()), level.as_deref())?;
+            let resolved = self
+                .resolve_user_scene_path(Path::new(path.trim()))
+                .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+            self.import_ldtk_from(&resolved, level.as_deref())?;
             self.scripts.discard_dirty_drafts();
             #[cfg(not(target_family = "wasm"))]
             for d in self.loop_drafts.values_mut() {
                 d.discard();
             }
             self.prefab_drafts.discard_all();
+            self.parked_maps.retain(|_, m| !m.dirty());
             self.modal = None;
             return Ok(());
         }
-        let replacing = matches!(
+        #[cfg(not(target_family = "wasm"))]
+        let leaving_project = matches!(
             pending,
-            PendingDestructiveAction::NewScene { .. }
-                | PendingDestructiveAction::OpenSample
-                | PendingDestructiveAction::OpenTrialTemplate
-                | PendingDestructiveAction::OpenApproachTemplate
-                | PendingDestructiveAction::OpenSupplyTemplate
-                | PendingDestructiveAction::OpenRosterTemplate
-                | PendingDestructiveAction::OpenDigestTemplate
-                | PendingDestructiveAction::OpenErrandTemplate
-                | PendingDestructiveAction::OpenPracticeTrialTemplate
-                | PendingDestructiveAction::ImportLdtk { .. }
+            PendingDestructiveAction::OpenProject { .. }
+                | PendingDestructiveAction::NewProject { .. }
         );
+        #[cfg(target_family = "wasm")]
+        let leaving_project = false;
+        let replacing = leaving_project
+            || matches!(
+                pending,
+                PendingDestructiveAction::NewScene { .. }
+                    | PendingDestructiveAction::OpenSample
+                    | PendingDestructiveAction::OpenTrialTemplate
+                    | PendingDestructiveAction::OpenApproachTemplate
+                    | PendingDestructiveAction::OpenSupplyTemplate
+                    | PendingDestructiveAction::OpenRosterTemplate
+                    | PendingDestructiveAction::OpenDigestTemplate
+                    | PendingDestructiveAction::OpenErrandTemplate
+                    | PendingDestructiveAction::OpenPracticeTrialTemplate
+                    | PendingDestructiveAction::ImportLdtk { .. }
+            );
         if replacing {
             self.scripts.discard_dirty_drafts();
             #[cfg(not(target_family = "wasm"))]
@@ -2408,6 +2575,12 @@ impl StudioState {
                 d.discard();
             }
             self.prefab_drafts.discard_all();
+            self.parked_maps.retain(|_, m| !m.dirty());
+            #[cfg(not(target_family = "wasm"))]
+            self.discard_unsaved_drafts();
+            if leaving_project {
+                self.reset_document_history(true);
+            }
         }
         self.execute_pending_destructive_action(pending)?;
         self.modal = None;
@@ -2469,7 +2642,10 @@ impl StudioState {
             PendingDestructiveAction::ImportLdtk { path, level } => {
                 #[cfg(not(target_family = "wasm"))]
                 {
-                    self.import_ldtk_from(Path::new(path.trim()), level.as_deref())
+                    let resolved = self
+                        .resolve_user_scene_path(Path::new(path.trim()))
+                        .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+                    self.import_ldtk_from(&resolved, level.as_deref())
                 }
                 #[cfg(target_family = "wasm")]
                 {
@@ -2486,6 +2662,21 @@ impl StudioState {
                 {
                     Ok(())
                 }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            PendingDestructiveAction::OpenProject { path } => {
+                if let Some(dir) = path {
+                    self.open_project_directory(Path::new(dir.trim()))
+                } else {
+                    self.pending_project_picker = Some(QueuedProjectPicker::Open);
+                    Ok(())
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            PendingDestructiveAction::NewProject { template, sample } => {
+                self.pending_project_picker =
+                    Some(QueuedProjectPicker::Create { template, sample });
+                Ok(())
             }
             PendingDestructiveAction::CloseWindow => {
                 self.modal = None;
@@ -4349,7 +4540,9 @@ impl StudioState {
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
     #[cfg(not(target_family = "wasm"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
-        let resolved = self.resolve_user_scene_path(path)?;
+        let resolved = self
+            .resolve_user_scene_path(path)
+            .inspect_err(|err| self.last_error_banner = Some(err.to_string()))?;
         let path = resolved.as_path();
         if !Self::path_has_storage_root(self.files.project_root.as_deref(), path) {
             let err = SceneSdkError::Io(
@@ -4423,6 +4616,8 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        self.unrooted_autosave_timer_secs = 0.0;
+        self.logged_unrooted_autosave_skip = false;
         if let Err(script_err) = scripts {
             self.log(
                 LogLevel::Info,
@@ -4454,10 +4649,14 @@ impl StudioState {
         path: &Path,
         discard_edits: bool,
     ) -> Result<(), SceneSdkError> {
-        let resolved = self.resolve_user_scene_path(path)?;
+        let resolved = self
+            .resolve_user_scene_path(path)
+            .inspect_err(|err| self.last_error_banner = Some(err.to_string()))?;
         let path = resolved.as_path();
         let root = self.scene_read_root(path);
         let read = self.checked_project_read(&root)?;
+        engine_scene::project::refuse_newer_project(&root)
+            .inspect_err(|err| self.last_error_banner = Some(err.to_string()))?;
         self.load_scene(path, discard_edits)?;
         self.remember_generation(&root, read.as_ref());
         self.dismiss_upgrade_recovery();
@@ -4594,7 +4793,10 @@ impl StudioState {
         }
         // A crash can leave the manifest absent. Look as far up as the ordinary loose
         // scene resolver, stopping at the first project, including one in recovery.
-        for dir in path.ancestors().skip(1).take(4) {
+        let max_ancestors = usize::try_from(crate::MAX_PROJECT_SCAN_DEPTH)
+            .unwrap_or(32)
+            .saturating_add(2);
+        for dir in path.ancestors().skip(1).take(max_ancestors) {
             if dir.join(engine_upgrade::fs::UPGRADE_DIR).is_dir()
                 || dir.join(engine_scene::project::MANIFEST).exists()
             {
@@ -4766,6 +4968,10 @@ impl StudioState {
         self.scripts.active_script = referenced_scripts.first().cloned();
         self.scripts.owner_entity = None;
         self.scene_path = path.to_path_buf();
+        if Self::path_has_storage_root(self.files.project_root.as_deref(), path) {
+            self.unrooted_autosave_timer_secs = 0.0;
+            self.logged_unrooted_autosave_skip = false;
+        }
         self.play_pair = Default::default();
         self.reset_map_history(true);
         self.secondary_selection.clear();
@@ -4952,6 +5158,17 @@ impl StudioState {
         self.autosave_clock = None;
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn has_unrooted_dirty_work(&self) -> bool {
+        let root = self.files.project_root.as_deref();
+        (!Self::path_has_storage_root(root, &self.scene_path) && self.active_map_dirty())
+            || (root.is_none() && self.has_dirty_drafts())
+            || self
+                .parked_maps
+                .values()
+                .any(|m| !Self::path_has_storage_root(root, &m.scene_path) && m.dirty())
+    }
+
     /// When an autosave next falls due on the wall clock, for the window to wake then; `None`
     /// when nothing unsaved is waiting, autosave is paused, or the clock has not started.
     #[cfg(not(target_family = "wasm"))]
@@ -4963,9 +5180,11 @@ impl StudioState {
         let root = self.files.project_root.as_deref();
         let drafts = root.is_some() && self.has_dirty_drafts();
         let active = Self::path_has_storage_root(root, &self.scene_path) && self.undo.is_dirty();
+        let unrooted = !self.logged_unrooted_autosave_skip && self.has_unrooted_dirty_work();
         let longest = [
             (active, self.autosave_timer_secs),
             (drafts, self.draft_autosave_timer_secs),
+            (unrooted, self.unrooted_autosave_timer_secs),
         ]
         .into_iter()
         .chain(self.parked_maps.values().map(|map| {
@@ -5046,6 +5265,15 @@ impl StudioState {
             *timer = 0.0;
             true
         };
+        let unrooted_dirty = self.has_unrooted_dirty_work();
+        let unrooted_notice_due = !self.logged_unrooted_autosave_skip
+            && due(&mut self.unrooted_autosave_timer_secs, unrooted_dirty);
+        if unrooted_notice_due {
+            self.logged_unrooted_autosave_skip = true;
+            let msg = "Autosave skipped: create or open a project folder (Ctrl+S) to enable crash-recovery autosaves.";
+            log::info!("{msg}");
+            self.log(LogLevel::Info, msg);
+        }
         let root = self.files.project_root.as_deref();
         let mut parked = Vec::new();
         for (key, map) in &mut self.parked_maps {
@@ -5058,7 +5286,10 @@ impl StudioState {
             }
         }
         let dirty_drafts = self.has_dirty_drafts();
-        let drafts = due(&mut self.draft_autosave_timer_secs, dirty_drafts) && root.is_some();
+        let drafts = due(
+            &mut self.draft_autosave_timer_secs,
+            root.is_some() && dirty_drafts,
+        );
         let can_save_active = Self::path_has_storage_root(root, &self.scene_path);
         let active = due(
             &mut self.autosave_timer_secs,
@@ -7835,6 +8066,8 @@ end
             })?;
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        self.unrooted_autosave_timer_secs = 0.0;
+        self.logged_unrooted_autosave_skip = false;
         Ok(())
     }
 
@@ -8110,17 +8343,20 @@ end
     }
 
     /// Copies the bundled `Template::Meadowbrook` project (`patina.project.json`,
-    /// `scenes/meadowbrook.scene.json`, `behaviors/guide.pscript` and its starter assets)
+    /// `scenes/meadowbrook.scene.json`, and `behaviors/guide.pscript`)
     /// into a new or empty `project_dir` via `ProjectDraft::copy_template` and opens it.
     #[cfg(not(target_family = "wasm"))]
     pub fn bootstrap_and_open_sample_project(
         &mut self,
         project_dir: &Path,
     ) -> Result<(), SceneSdkError> {
-        let _generation = self.checked_project_read(project_dir)?;
+        let clean_root = clean_absolute_project_root(project_dir)
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+        let _generation = self.checked_project_read(&clean_root)?;
         self.check_shared_lease(true)?;
         engine_scene::project::check_destination(project_dir)
-            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+            .map_err(|e| SceneSdkError::Io(e.to_string()))
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
         let mut draft = engine_scene::project::ProjectDraft::default();
         draft
             .copy_template(
@@ -8129,9 +8365,13 @@ end
                 false,
                 engine_scene::actor::STUDIO,
             )
-            .map_err(SceneSdkError::Io)?;
-        draft.persist(1, project_dir).map_err(SceneSdkError::Io)?;
-        self.open_project_directory(project_dir)
+            .map_err(SceneSdkError::Io)
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+        draft
+            .persist(1, &clean_root)
+            .map_err(SceneSdkError::Io)
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+        self.open_project_directory(&clean_root)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -8164,12 +8404,17 @@ end
         project_dir: &Path,
         explicit_scene: Option<&Path>,
     ) -> Result<(), SceneSdkError> {
+        let display_proj = project_dir;
+        let project_dir_buf = clean_absolute_project_root(project_dir)
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
+        let project_dir = project_dir_buf.as_path();
         let read = self.project_read(project_dir)?;
         let changed = self
             .generation_changed(project_dir, read.as_ref())
             .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
         // A newer Patina's project is refused plainly, before anything is read or opened.
-        engine_scene::project::refuse_newer_project(project_dir)?;
+        engine_scene::project::refuse_newer_project(project_dir)
+            .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
         let manifest = crate::project_files::read_project_manifest(project_dir).and_then(|txt| {
             serde_json::from_str::<engine_script::ScriptProjectManifest>(&txt).ok()
         });
@@ -8184,97 +8429,31 @@ end
             .and_then(|rel| engine_scene::project::default_scene_in(project_dir, rel));
 
         let scene_to_open = if let Some(req) = explicit_scene {
-            let candidate = if req.is_relative() {
-                lexical_clean_non_symlink_parents(&project_dir.join(req))
-            } else {
-                req.to_path_buf()
-            };
-            let real_proj = project_dir.canonicalize().map_err(|e| {
-                let msg = format!("{}: {e}", project_dir.display());
-                self.last_error_banner = Some(msg.clone());
-                SceneSdkError::Io(msg)
-            })?;
-            let outside = !candidate.starts_with(project_dir)
-                || candidate
-                    .canonicalize()
-                    .ok()
-                    .is_some_and(|real| !real.starts_with(&real_proj))
-                || candidate
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|real_parent| !real_parent.starts_with(&real_proj));
-            if outside {
-                let msg = format!(
-                    "Scene `{}` is outside project `{}`.",
-                    req.display(),
-                    project_dir.display()
-                );
-                self.last_error_banner = Some(msg.clone());
-                return Err(SceneSdkError::Io(msg));
-            }
-            candidate
+            resolve_scene_inside_project(project_dir, req, req, display_proj)
+                .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?
         } else if let Some(ms) = manifest_scene {
             ms
         } else if default_scene.exists() {
             default_scene
+        } else if let Some(found) = discover_any_project_scene(project_dir) {
+            found
+        } else if manifest
+            .as_ref()
+            .and_then(|m| m.default_scene.as_deref())
+            .is_none()
+            && engine_sprite::upgrade::offers_upgrade(project_dir)
+        {
+            self.upgrade_recovery_root = Some(project_dir.to_owned());
+            self.refresh_project_upgrade_offer();
+            self.upgrade_prompt = true;
+            let msg = format!(
+                "{}: this older Patina project has files to upgrade and no scene file to open yet.",
+                project_dir.display()
+            );
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
         } else {
-            // Pick first `*.scene.json` under `Maps/` or `scenes/` (preserving exact on-disk casing!),
-            // then fall back to any confined regular `*.scene.json` inside the project folder.
-            let mut found = None;
-            if let Ok(top) = std::fs::read_dir(project_dir) {
-                let mut subdirs: Vec<PathBuf> = top
-                    .flatten()
-                    .filter(|e| {
-                        e.file_type()
-                            .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-                    })
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                            matches!(n.to_ascii_lowercase().as_str(), "maps" | "scenes")
-                        })
-                    })
-                    .collect();
-                subdirs.sort();
-                for sub in subdirs {
-                    if let Ok(rd) = std::fs::read_dir(&sub) {
-                        let mut scenes: Vec<PathBuf> = rd
-                            .flatten()
-                            .filter(|e| {
-                                e.file_type()
-                                    .is_ok_and(|ft| ft.is_file() && !ft.is_symlink())
-                            })
-                            .map(|e| e.path())
-                            .filter(|p| engine_scene::project_path::has_scene_json_ext(p))
-                            .collect();
-                        scenes.sort();
-                        if let Some(first) = scenes.into_iter().next() {
-                            found = Some(first);
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(found) = found.or_else(|| discover_any_project_scene(project_dir)) {
-                found
-            } else if manifest
-                .as_ref()
-                .and_then(|m| m.default_scene.as_deref())
-                .is_none()
-                && engine_sprite::upgrade::offers_upgrade(project_dir)
-            {
-                self.upgrade_recovery_root = Some(project_dir.to_owned());
-                self.refresh_project_upgrade_offer();
-                self.upgrade_prompt = true;
-                let msg = format!(
-                    "{}: this older Patina project has files to upgrade and no scene file to open yet.",
-                    project_dir.display()
-                );
-                self.last_error_banner = Some(msg.clone());
-                return Err(SceneSdkError::Io(msg));
-            } else {
-                default_scene
-            }
+            default_scene
         };
 
         let rel_scene = scene_to_open
@@ -8410,21 +8589,28 @@ end
         );
         self.upgrade_recovery_root = None;
         self.cold_welcome_active = false;
+        self.unrooted_autosave_timer_secs = 0.0;
+        self.logged_unrooted_autosave_skip = false;
         self.refresh_project_upgrade_offer();
         self.first_steps.note_opened();
         Ok(())
     }
 
-    /// Saves the current unrooted session (`doc`, `undo`, `parked_maps`, and held scripts) into a
-    /// newly staged project folder `root`, adopting `root` as `files.project_root` without
-    /// discarding in-memory edits or undo history, then executes `follow_up`.
+    /// Saves the current unrooted session (`doc`, `undo`, `parked_maps`, `prefab_drafts`,
+    /// `loop_drafts`, and held scripts) into a newly staged project folder `root`, adopting
+    /// `root` as `files.project_root` without discarding in-memory edits or undo history.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn save_current_session_into_staged_project(
         &mut self,
         root: &Path,
         draft: &engine_scene::project::ProjectDraft,
-        follow_up: UnrootedSaveFollowUp,
     ) -> Result<(), String> {
+        use std::io::Write as _;
+
+        engine_scene::project::check_destination(root).map_err(|e| e.to_string())?;
+        let root_buf = clean_absolute_project_root(root).map_err(|e| e.to_string())?;
+        let root = root_buf.as_path();
+
         let project_name = draft
             .project(false)
             .map(|p| p.name.clone())
@@ -8445,14 +8631,13 @@ end
         } else {
             engine_scene::project::FIRST_SCENE.to_owned()
         };
-        self.apply_map_animators().map_err(|e| e.to_string())?;
-        draft.persist(draft.revision(), root)?;
-        if active_rel != engine_scene::project::FIRST_SCENE
-            && !self
-                .parked_maps
-                .contains_key(engine_scene::project::FIRST_SCENE)
-        {
-            let _ = std::fs::remove_file(root.join(engine_scene::project::FIRST_SCENE));
+
+        self.guard_animator_saves().map_err(|e| e.to_string())?;
+        let unsaved_prefabs = self.prefab_drafts.unsaved();
+        for rel in &unsaved_prefabs {
+            self.prefab_drafts
+                .save(root, rel, None, &self.registry, true)
+                .map_err(|e| e.message)?;
         }
         let manifest_json = serde_json::to_string_pretty(&serde_json::json!({
             "name": project_name,
@@ -8461,8 +8646,20 @@ end
             "include_sample_assets": self.place_offers_starter,
         }))
         .map_err(|e| e.to_string())?;
-        std::fs::write(root.join(engine_scene::project::MANIFEST), manifest_json)
-            .map_err(|e| format!("Failed writing project manifest: {e}"))?;
+
+        let dirty_animator_tabs: Vec<String> = self
+            .parked_maps
+            .iter()
+            .filter(|(_, tab)| tab.animator_drafts.is_dirty())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in dirty_animator_tabs {
+            self.with_map_document(&key, Self::apply_map_animators)
+                .map_err(|e| format!("{key}: {e}"))?;
+        }
+        self.apply_map_animators().map_err(|e| e.to_string())?;
+
+        draft.persist(draft.revision(), root)?;
 
         let active_target = root.join(&active_rel);
         self.known_maps
@@ -8471,6 +8668,7 @@ end
 
         let mut required_scripts = self.referenced_scripts(&self.doc);
         let parked_keys: Vec<String> = self.parked_maps.keys().cloned().collect();
+        let mut saved_parked: Vec<(String, PathBuf)> = Vec::new();
         for key in parked_keys {
             if engine_scene::project_path::validate_rel(&key).is_ok()
                 && engine_scene::project_path::has_scene_json_suffix(&key)
@@ -8481,9 +8679,21 @@ end
                 self.known_maps
                     .save(&parked_doc, &target)
                     .map_err(|e| e.to_string())?;
-                if let Some(tab) = self.parked_maps.get_mut(&key) {
-                    tab.scene_path = target;
-                    tab.undo.mark_saved();
+                saved_parked.push((key, target));
+            }
+        }
+        for rel in &unsaved_prefabs {
+            if let Some(pd) = self.prefab_drafts.get(rel)
+                && let Some(asset) = pd
+                    .value()
+                    .components
+                    .get("patina.behavior")
+                    .and_then(|v| v.get("asset"))
+                    .and_then(Value::as_str)
+            {
+                let norm = asset.replace('\\', "/");
+                if engine_scene::project_path::validate_rel(&norm).is_ok() {
+                    required_scripts.push(norm);
                 }
             }
         }
@@ -8494,17 +8704,71 @@ end
                 required_scripts.push(rel_path.clone());
             }
         }
-        self.scripts
-            .save_all_drafts_under(root, &required_scripts, true, true)?;
-        for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
-            draft.save().map_err(|e| e.to_string())?;
-        }
 
-        let read = engine_upgrade::fs::project_read_if_present(root)
-            .map_err(|e| format!("{}: {}", root.display(), crate::project_upgrade::message(e)))?;
+        let prefab_snapshot = self.prefab_drafts.clone();
+        let script_snapshot = self.scripts.drafts.documents.clone();
+        let loop_snapshot = self.loop_drafts.clone();
+        let write_rest: Result<Option<engine_upgrade::fs::ProjectRead>, String> = (|| {
+            for rel in &unsaved_prefabs {
+                self.prefab_drafts
+                    .save(root, rel, None, &self.registry, false)
+                    .map_err(|e| e.message)?;
+            }
+            self.scripts
+                .save_all_drafts_under(root, &required_scripts, true, true)?;
+            for draft in self.loop_drafts.values_mut().filter(|d| d.dirty()) {
+                draft.save().map_err(|e| e.to_string())?;
+            }
+            if active_rel != engine_scene::project::FIRST_SCENE
+                && !self
+                    .parked_maps
+                    .contains_key(engine_scene::project::FIRST_SCENE)
+            {
+                match std::fs::remove_file(root.join(engine_scene::project::FIRST_SCENE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed removing unused `{}`: {e}",
+                            engine_scene::project::FIRST_SCENE
+                        ));
+                    }
+                }
+            }
+            engine_scene::document::write_replacement(
+                &root.join(engine_scene::project::MANIFEST),
+                |file| file.write_all(manifest_json.as_bytes()),
+            )
+            .map_err(|e| format!("Failed writing project manifest: {e}"))?;
+            engine_upgrade::fs::project_read_if_present(root)
+                .map_err(|e| format!("{}: {}", root.display(), crate::project_upgrade::message(e)))
+        })();
+        let read = match write_rest {
+            Ok(read) => read,
+            Err(err) => {
+                self.prefab_drafts = prefab_snapshot;
+                self.scripts.drafts.documents = script_snapshot;
+                self.loop_drafts = loop_snapshot;
+                return Err(err);
+            }
+        };
+
+        for (key, target) in saved_parked {
+            if let Some(tab) = self.parked_maps.get_mut(&key) {
+                tab.scene_path = target;
+                tab.undo.mark_saved();
+            }
+        }
         let prior_tabs = self.files.open_tabs.clone();
         let prior_active = self.files.active_tab;
         self.files.scan_project_directory(root, &active_rel);
+        if self.place_offers_starter {
+            for (k, v) in ProjectExplorerState::new_with_sample().entries {
+                if !matches!(v.kind, ProjectItemKind::MapScene | ProjectItemKind::Script) {
+                    self.files.entries.entry(k).or_insert(v);
+                }
+            }
+        }
         self.files.project_name = project_name;
         if !prior_tabs.is_empty() {
             self.files.open_tabs = prior_tabs;
@@ -8515,11 +8779,19 @@ end
         }
         let _ = self.scripts.load_project_manifest_from(root);
         self.load_project_prefabs_under(root);
+        for rel in &unsaved_prefabs {
+            if let Some(pd) = self.prefab_drafts.get(rel) {
+                self.prefabs.register_project_draft(rel, pd.saved().clone());
+            }
+        }
         self.remember_generation(root, read.as_ref());
         self.scene_path = active_target;
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        self.unrooted_autosave_timer_secs = 0.0;
+        self.logged_unrooted_autosave_skip = false;
+        self.pending_unrooted_save = None;
         self.cold_welcome_active = false;
         self.modal = None;
         self.last_error_banner = None;
@@ -8532,18 +8804,30 @@ end
             LogLevel::Info,
             format!("Saved session into project `{}`.", root.display()),
         );
+        Ok(())
+    }
+
+    /// Runs the follow-up action after `save_current_session_into_staged_project` has already
+    /// succeeded and `new_project::Panel` has closed, surfacing any follow-up error onto
+    /// `last_error_banner` without trapping the user inside the project creation modal.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn finish_unrooted_save_follow_up(&mut self, follow_up: UnrootedSaveFollowUp) {
         match follow_up {
             UnrootedSaveFollowUp::StayOpen => {}
             UnrootedSaveFollowUp::ContinuePending(pending) => {
-                self.execute_pending_destructive_action(pending)
-                    .map_err(|e| e.to_string())?;
+                if let Err(err) = self.execute_pending_destructive_action(pending) {
+                    let msg = err.to_string();
+                    if self.last_error_banner.is_none() {
+                        self.last_error_banner = Some(msg.clone());
+                    }
+                    self.log(LogLevel::Error, msg);
+                }
             }
             UnrootedSaveFollowUp::CloseTab(tab_index) => {
                 self.files.pending_close_dirty_tab = None;
                 self.remove_tab_unchecked(tab_index);
             }
         }
-        Ok(())
     }
 
     // ---------------- Undoable Project File Explorer Actions (`studio-project-files.md` §3) ----------------
@@ -8778,7 +9062,7 @@ pub(crate) const BEYOND_CELLS: &str = "This point is beyond the map's cells: the
 /// either does not (it does not exist, or cannot be read). An empty path is the working folder.
 /// Two mounts of one folder (a bind mount) resolve apart, so they count as different.
 #[cfg(not(target_family = "wasm"))]
-fn same_folder(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     let resolve = |p: &Path| {
         let p = if p.as_os_str().is_empty() {
             Path::new(".")
@@ -8794,7 +9078,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn lexical_clean_non_symlink_parents(path: &Path) -> PathBuf {
+pub(crate) fn lexical_clean_non_symlink_parents(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -8818,22 +9102,106 @@ fn lexical_clean_non_symlink_parents(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn discover_any_project_scene(project_dir: &Path) -> Option<PathBuf> {
-    fn walk(
-        root: &Path,
-        dir: &Path,
-        depth: u32,
-        preferred: &mut Vec<PathBuf>,
-        other: &mut Vec<PathBuf>,
-    ) {
-        if depth > crate::MAX_PROJECT_SCAN_DEPTH {
-            return;
+pub(crate) fn clean_absolute_project_root(raw: &Path) -> Result<PathBuf, SceneSdkError> {
+    let trimmed = Path::new(
+        raw.to_str()
+            .map_or_else(|| raw.as_os_str(), |s| s.trim().as_ref()),
+    );
+    if trimmed.as_os_str().is_empty() {
+        return Err(SceneSdkError::Io(
+            "Choose a named project directory.".to_owned(),
+        ));
+    }
+    if trimmed.is_absolute() {
+        return Ok(trimmed.to_path_buf());
+    }
+    let cwd = std::env::current_dir()
+        .map_err(|e| SceneSdkError::Io(format!("Cannot resolve working folder: {e}")))?;
+    Ok(lexical_clean_non_symlink_parents(&cwd.join(trimmed)))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn resolve_scene_inside_project(
+    project_dir: &Path,
+    requested_scene: &Path,
+    display_scene: &Path,
+    display_proj: &Path,
+) -> Result<PathBuf, SceneSdkError> {
+    use std::path::Component;
+    debug_assert!(project_dir.is_absolute());
+    let real_proj = project_dir
+        .canonicalize()
+        .map_err(|e| SceneSdkError::Io(format!("{}: {e}", display_proj.display())))?;
+    let candidate = if requested_scene.is_relative() {
+        lexical_clean_non_symlink_parents(&project_dir.join(requested_scene))
+    } else {
+        lexical_clean_non_symlink_parents(requested_scene)
+    };
+    let outside_err = || {
+        SceneSdkError::Io(format!(
+            "Scene `{}` is outside project `{}`.",
+            display_scene.display(),
+            display_proj.display()
+        ))
+    };
+    let real_parent = candidate
+        .parent()
+        .and_then(|p| p.canonicalize().ok().or_else(|| folder_once_created(p)));
+    if let Some(ref rp) = real_parent {
+        if !rp.starts_with(&real_proj) {
+            return Err(outside_err());
         }
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
+    } else if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        || (!candidate.starts_with(project_dir) && !candidate.starts_with(&real_proj))
+    {
+        return Err(outside_err());
+    }
+    if let Ok(real_file) = candidate.canonicalize()
+        && !real_file.starts_with(&real_proj)
+    {
+        return Err(outside_err());
+    }
+    if !candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+        && candidate.starts_with(project_dir)
+    {
+        Ok(candidate)
+    } else if let (Some(rp), Some(name)) = (real_parent, candidate.file_name())
+        && let Ok(rel_dir) = rp.strip_prefix(&real_proj)
+    {
+        let base = if rel_dir.as_os_str().is_empty() {
+            project_dir.to_path_buf()
+        } else {
+            project_dir.join(rel_dir)
         };
-        let mut subdirs = Vec::new();
+        Ok(base.join(name))
+    } else {
+        Err(outside_err())
+    }
+}
+
+/// Named policy cap on directory entries inspected during fallback project scene discovery.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const MAX_SCENE_DISCOVERY_ENTRIES: u64 = 16_384;
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn discover_any_project_scene(project_dir: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+
+    fn read_sorted_dir_entries(
+        dir: &Path,
+        remaining: &mut u64,
+    ) -> Option<Vec<(PathBuf, std::fs::FileType, String)>> {
+        let rd = std::fs::read_dir(dir).ok()?;
+        let mut out = Vec::new();
         for entry in rd.flatten() {
+            if *remaining == 0 {
+                break;
+            }
+            *remaining -= 1;
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -8847,54 +9215,79 @@ pub(crate) fn discover_any_project_scene(project_dir: &Path) -> Option<PathBuf> 
             if name_str.starts_with('.') {
                 continue;
             }
-            let path = entry.path();
-            if ft.is_dir() {
-                if depth == 0
-                    && (name_str.eq_ignore_ascii_case("target")
-                        || name_str.eq_ignore_ascii_case("exports"))
-                {
-                    continue;
-                }
-                subdirs.push(path);
-            } else if ft.is_file() && engine_scene::project_path::has_scene_json_ext(&path) {
-                let in_maps_or_scenes = path
-                    .strip_prefix(root)
-                    .ok()
-                    .and_then(|rel| rel.components().next())
-                    .and_then(|c| c.as_os_str().to_str())
-                    .is_some_and(|top| {
-                        top.eq_ignore_ascii_case("maps") || top.eq_ignore_ascii_case("scenes")
-                    });
-                if in_maps_or_scenes {
-                    preferred.push(path);
-                } else {
-                    other.push(path);
-                }
-            }
+            out.push((entry.path(), ft, name_str.to_owned()));
         }
-        subdirs.sort();
-        for sub in subdirs {
-            walk(root, &sub, depth.saturating_add(1), preferred, other);
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(out)
+    }
+
+    let mut remaining = MAX_SCENE_DISCOVERY_ENTRIES;
+    let top_entries = read_sorted_dir_entries(project_dir, &mut remaining)?;
+    let mut preferred_queue: VecDeque<(PathBuf, u32)> = VecDeque::new();
+    let mut other_queue: VecDeque<(PathBuf, u32)> = VecDeque::new();
+    let mut root_scenes: Vec<PathBuf> = Vec::new();
+
+    for (path, ft, name_str) in top_entries {
+        if ft.is_dir() {
+            if name_str.eq_ignore_ascii_case("target") || name_str.eq_ignore_ascii_case("exports") {
+                continue;
+            }
+            if name_str.eq_ignore_ascii_case("maps") || name_str.eq_ignore_ascii_case("scenes") {
+                preferred_queue.push_back((path, 1));
+            } else {
+                other_queue.push_back((path, 1));
+            }
+        } else if ft.is_file() && engine_scene::project_path::has_scene_json_ext(&path) {
+            root_scenes.push(path);
         }
     }
 
-    let mut preferred = Vec::new();
-    let mut other = Vec::new();
-    walk(project_dir, project_dir, 0, &mut preferred, &mut other);
-    preferred.sort();
-    if let Some(first) = preferred.into_iter().next() {
-        return Some(first);
+    while let Some((dir, depth)) = preferred_queue.pop_front() {
+        if depth > crate::MAX_PROJECT_SCAN_DEPTH || remaining == 0 {
+            continue;
+        }
+        let Some(entries) = read_sorted_dir_entries(&dir, &mut remaining) else {
+            continue;
+        };
+        for (path, ft, _) in &entries {
+            if ft.is_file() && engine_scene::project_path::has_scene_json_ext(path) {
+                return Some(path.clone());
+            }
+        }
+        if depth < crate::MAX_PROJECT_SCAN_DEPTH {
+            for (path, ft, _) in entries {
+                if ft.is_dir() {
+                    preferred_queue.push_back((path, depth.saturating_add(1)));
+                }
+            }
+        }
     }
-    other.sort_by(|a, b| {
-        let depth_a = a
-            .strip_prefix(project_dir)
-            .map_or(usize::MAX, |p| p.components().count());
-        let depth_b = b
-            .strip_prefix(project_dir)
-            .map_or(usize::MAX, |p| p.components().count());
-        depth_a.cmp(&depth_b).then_with(|| a.cmp(b))
-    });
-    other.into_iter().next()
+
+    if let Some(first_root_scene) = root_scenes.into_iter().next() {
+        return Some(first_root_scene);
+    }
+
+    while let Some((dir, depth)) = other_queue.pop_front() {
+        if depth > crate::MAX_PROJECT_SCAN_DEPTH || remaining == 0 {
+            continue;
+        }
+        let Some(entries) = read_sorted_dir_entries(&dir, &mut remaining) else {
+            continue;
+        };
+        for (path, ft, _) in &entries {
+            if ft.is_file() && engine_scene::project_path::has_scene_json_ext(path) {
+                return Some(path.clone());
+            }
+        }
+        if depth < crate::MAX_PROJECT_SCAN_DEPTH {
+            for (path, ft, _) in entries {
+                if ft.is_dir() {
+                    other_queue.push_back((path, depth.saturating_add(1)));
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

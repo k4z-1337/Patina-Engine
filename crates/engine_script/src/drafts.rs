@@ -62,15 +62,7 @@ pub fn sample_companion_scripts(
         .into_iter()
         .filter_map(|kind| {
             let path = kind.default_asset_path();
-            doc.entities
-                .values()
-                .any(|rec| {
-                    rec.components
-                        .get("patina.behavior")
-                        .and_then(|v| v.get("asset"))
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|s| s.replace('\\', "/") == path)
-                })
+            (!engine_scene::drafts::script_reference_targets(&doc, path).is_empty())
                 .then_some((path, kind.template_source()))
         })
         .collect()

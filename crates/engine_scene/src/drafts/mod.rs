@@ -10,8 +10,25 @@
 //! that holds them; one process cannot read another's.
 #![forbid(unsafe_code)]
 
+use crate::SceneDocument;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
+
+/// Entities in `doc` whose own `patina.behavior.asset` is `old`: what a rename re-points
+/// and what starter companion-script selection inspects.
+pub fn script_reference_targets(doc: &SceneDocument, old: &str) -> Vec<u64> {
+    doc.entities
+        .iter()
+        .filter(|(_, rec)| {
+            rec.components
+                .get("patina.behavior")
+                .and_then(|v| v.get("asset"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.replace('\\', "/") == old)
+        })
+        .map(|(eid, _)| eid.0)
+        .collect()
+}
 
 #[cfg(all(not(target_family = "wasm"), feature = "material-authoring"))]
 mod material;

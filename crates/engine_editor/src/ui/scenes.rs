@@ -116,6 +116,7 @@ pub(super) fn draw(
     let offer_project = rows.len() == 1 || studio.files.project_root.is_none();
     let mut open = None;
     let mut command = None;
+    let mut open_project = false;
     Frame::NONE.fill(p.bg_panel).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
@@ -205,15 +206,37 @@ pub(super) fn draw(
             );
             paint_focus_ring(ui, &link, theme);
             if link.clicked() {
-                state
-                    .new_project
-                    .begin_from_welcome(false, studio.should_return_to_welcome());
+                open_project = true;
             }
         }
     });
-    if let Some(action) = command {
+    if open_project {
+        if !studio.has_open_workspace() && studio.has_any_unsaved_changes() {
+            studio.open_modal(crate::state::StudioModal::UnsavedChangesPrompt {
+                pending: crate::state::PendingDestructiveAction::OpenProject { path: None },
+            });
+        } else {
+            state
+                .new_project
+                .begin_from_welcome(false, studio.should_return_to_welcome());
+        }
+    } else if let Some(action) = command {
         state.focused_before_modal = ui.ctx().memory(|m| m.focused());
-        studio.execute_command_action(action);
+        if studio.should_return_to_welcome() {
+            match action {
+                CommandAction::OpenSceneModal => {
+                    studio.dismiss_modal_for_picker();
+                    state.new_project.begin_from_welcome(false, true);
+                }
+                CommandAction::NewBlankScene => {
+                    studio.dismiss_modal_for_picker();
+                    state.new_project.begin_blank_from_welcome(true);
+                }
+                other => studio.execute_command_action(other),
+            }
+        } else {
+            studio.execute_command_action(action);
+        }
     } else if let Some(path) = open {
         // This route also owns the missing-file preview and restores parked
         // documents with their selection, camera, held drafts and undo stack.

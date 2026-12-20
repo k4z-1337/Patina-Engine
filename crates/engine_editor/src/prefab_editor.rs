@@ -165,8 +165,13 @@ pub(crate) fn draw_tab(
                 .add_enabled(dirty, egui::Button::new("Save prefab"))
                 .clicked()
             {
-                studio.last_error_banner =
-                    studio.save_prefab_draft(path).err().map(|e| e.to_string());
+                if !studio.has_open_workspace() {
+                    studio.pending_unrooted_save =
+                        Some(crate::state::UnrootedSaveFollowUp::StayOpen);
+                } else {
+                    studio.last_error_banner =
+                        studio.save_prefab_draft(path).err().map(|e| e.to_string());
+                }
             }
             if ui
                 .button("Reload")

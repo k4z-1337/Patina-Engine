@@ -1770,20 +1770,7 @@ pub fn script_dependents(
     deps
 }
 
-/// Entities in `doc` whose own `patina.behavior.asset` is `old`: what a rename re-points.
-pub fn script_reference_targets(doc: &SceneDocument, old: &str) -> Vec<u64> {
-    doc.entities
-        .iter()
-        .filter(|(_, rec)| {
-            rec.components
-                .get("patina.behavior")
-                .and_then(|v| v.get("asset"))
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.replace('\\', "/") == old)
-        })
-        .map(|(eid, _)| eid.0)
-        .collect()
-}
+pub use crate::drafts::script_reference_targets;
 
 /// Point every `patina.behavior.asset` in `doc` that is `old` (only `restrict`'s entities, when
 /// given) at `new`, as scene edits on `undo` sharing `gesture`, so they undo as one step and

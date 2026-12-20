@@ -800,6 +800,20 @@ impl Panel {
     ) -> Result<(), String> {
         let recovering = |s: &StudioState| s.upgrade_prompt && s.upgrade_recovery_root.is_some();
         let pending = recovering(studio);
+        if recent.is_none() && !studio.has_open_workspace() && studio.has_any_unsaved_changes() {
+            let clean = crate::state::clean_absolute_project_root(Path::new(self.directory.trim()))
+                .map_err(|e| e.to_string())?;
+            if !clean.is_dir() {
+                return Err(format!("{}: directory does not exist.", clean.display()));
+            }
+            self.open = false;
+            studio.open_modal(crate::state::StudioModal::UnsavedChangesPrompt {
+                pending: crate::state::PendingDestructiveAction::OpenProject {
+                    path: Some(clean.display().to_string()),
+                },
+            });
+            return Ok(());
+        }
         let result = match recent {
             Some((index, path)) => studio.open_recent_project_entry(path, Some(index)),
             None => studio.open_project_directory(Path::new(self.directory.trim())),
@@ -807,7 +821,7 @@ impl Panel {
         // File > Open project can run on Welcome. Reopening the held folder
         // reuses its documents and leaves the start screen for us to dismiss.
         if result.is_ok() && matches!(studio.modal, Some(crate::state::StudioModal::StartScreen)) {
-            studio.cancel_modal();
+            studio.dismiss_modal_for_picker();
         }
         // An interrupted upgrade opens a separate recovery window. Release
         // the modal so Restore and Not now can receive keyboard and mouse input.
@@ -826,12 +840,20 @@ impl Panel {
         }
         let root = Path::new(self.directory.trim());
         if staged {
-            if let Some(follow_up) = self.save_current.clone() {
-                studio.save_current_session_into_staged_project(root, &self.draft, follow_up)?;
-                self.save_current = None;
-            } else {
-                studio.open_staged_project(root, &self.draft)?;
+            if self.save_current.is_some() {
+                studio.save_current_session_into_staged_project(root, &self.draft)?;
+                let follow_up = self.save_current.take();
+                studio.pending_unrooted_save = None;
+                self.open = false;
+                self.browsing = None;
+                self.error = None;
+                self.finish_open(studio);
+                if let Some(follow_up) = follow_up {
+                    studio.finish_unrooted_save_follow_up(follow_up);
+                }
+                return Ok(());
             }
+            studio.open_staged_project(root, &self.draft)?;
         } else {
             check_destination(root).map_err(|e| e.to_string())?;
             if let Some(template) = self.template {
@@ -878,78 +900,6 @@ impl Panel {
             }
         }
         Ok(())
-    }
-}
-
-/// Drives the real `New project` panel through `egui` + AccessKit (`Start with` -> `sample`,
-/// directory text entry, `Stage project`, `Save and open project`) for Studio-vs-MCP parity tests.
-#[doc(hidden)]
-pub fn create_sample_project_through_panel(
-    studio: &mut StudioState,
-    sample: Sample,
-    destination: &Path,
-) {
-    let ctx = egui::Context::default();
-    ctx.enable_accesskit();
-    crate::theme::install_studio_fonts(&ctx);
-    crate::theme::apply_studio_theme(&ctx, studio.theme);
-    let mut panel = Panel::default();
-    panel.begin(true);
-    let mut time = 0.0_f64;
-    let mut step = |studio: &mut StudioState, events: Vec<egui::Event>| -> Vec<(String, Rect)> {
-        time += 1.0 / 60.0;
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
-            time: Some(time),
-            events,
-            ..Default::default()
-        };
-        let c = ctx.clone();
-        let mut out = c.run_ui(input, |ui| panel.show(ui.ctx(), studio));
-        out.textures_delta.clear();
-        out.platform_output
-            .accesskit_update
-            .map(|u| {
-                u.nodes
-                    .iter()
-                    .filter_map(|(_, n)| {
-                        let b = n.bounds()?;
-                        Some((
-                            n.label().unwrap_or_default().to_owned(),
-                            Rect::from_min_max(
-                                egui::pos2(b.x0 as f32, b.y0 as f32),
-                                egui::pos2(b.x1 as f32, b.y1 as f32),
-                            ),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    for _ in 0..3 {
-        let _ = step(studio, Vec::new());
-    }
-    let _ = step(
-        studio,
-        vec![egui::Event::Text(destination.display().to_string())],
-    );
-    let mut nodes = step(studio, Vec::new());
-    for label in [sample.title(), "Stage project", "Save and open project"] {
-        let pos = nodes
-            .iter()
-            .find(|(l, _)| l == label)
-            .unwrap_or_else(|| panic!("missing button {label:?} in {nodes:?}"))
-            .1
-            .center();
-        let press = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let _ = step(studio, vec![egui::Event::PointerMoved(pos), press(true)]);
-        let _ = step(studio, vec![press(false)]);
-        nodes = step(studio, Vec::new());
     }
 }
 
@@ -1048,8 +998,12 @@ impl StudioState {
                     .into(),
             );
         }
-        draft.persist(draft.revision(), root)?;
-        self.open_project_directory(root).map_err(|e| e.to_string())
+        check_destination(root).map_err(|e| e.to_string())?;
+        let clean_root =
+            crate::state::clean_absolute_project_root(root).map_err(|e| e.to_string())?;
+        draft.persist(draft.revision(), &clean_root)?;
+        self.open_project_directory(&clean_root)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -1578,6 +1532,33 @@ mod tests {
         );
     }
 
+    fn collect_project_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with(".patina-") && name_str.ends_with(".lock") {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(root, root, &mut files);
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
+    }
+
     #[test]
     fn new_project_panel_offers_and_stages_every_sample_matching_mcp() {
         let temp = tempfile::tempdir().unwrap();
@@ -1607,13 +1588,212 @@ mod tests {
                 )
                 .unwrap();
             draft.persist(1, &agent_dir).unwrap();
-            for rel in draft.sample_files().unwrap() {
-                assert_eq!(
-                    std::fs::read(studio_dir.join(rel)).unwrap(),
-                    std::fs::read(agent_dir.join(rel)).unwrap(),
-                    "{sample:?} {rel}"
-                );
-            }
+            assert_eq!(
+                collect_project_tree(&studio_dir),
+                collect_project_tree(&agent_dir),
+                "{sample:?}: full project tree must match MCP byte-for-byte with zero extra files"
+            );
         }
+    }
+
+    #[test]
+    fn unrooted_prefab_edits_and_queued_follow_ups_persist_cleanly_and_release_picker() {
+        use crate::state::{PendingDestructiveAction, StudioModal, UnrootedSaveFollowUp};
+        use engine_scene::drafts::PrefabOp;
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Item A + N1 + N8: Unrooted `--trial-template` prefab draft edit saved on `CloseTab`
+        // (`Save & Close`), removing unused `scenes/main.scene.json` (`FIRST_SCENE`).
+        let mut trial = StudioState::new_with_sample();
+        trial.entered_unrooted_workspace = true;
+        trial.open_trial_template_scene();
+        assert!(trial.files.project_root.is_none());
+        trial.open_project_file("prefabs/guide_ranger.prefab.json");
+        let prefab_tab_idx = trial
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == "prefabs/guide_ranger.prefab.json")
+            .expect("prefab tab opened");
+        trial
+            .edit_prefab(
+                "prefabs/guide_ranger.prefab.json",
+                PrefabOp::DisplayName("Saved Trial Ranger".into()),
+                None,
+            )
+            .unwrap();
+        assert!(trial.prefab_drafts.any_dirty());
+        assert!(trial.has_any_unsaved_changes());
+
+        trial.pending_unrooted_save = Some(UnrootedSaveFollowUp::CloseTab(prefab_tab_idx));
+        let trial_root = temp.path().join("saved_trial_prefab");
+        let mut win = Window::new(
+            |_, ctx, studio, ui| {
+                crate::theme::apply_studio_theme(ctx, studio.theme);
+                if let Some(follow_up) = studio.pending_unrooted_save.take() {
+                    let welcome = studio.should_return_to_welcome();
+                    ui.new_project
+                        .begin_save_current_session(studio, follow_up, welcome);
+                }
+                ui.new_project.show(ctx, studio);
+            },
+            vec2(1024.0, 640.0),
+        );
+        win.wait(&mut trial, 3);
+        win.frame(
+            &mut trial,
+            vec![egui::Event::Text(trial_root.display().to_string())],
+        );
+        win.click(&mut trial, "Stage project");
+        win.click(&mut trial, "Save and open project");
+
+        assert_eq!(
+            trial.files.project_root.as_deref(),
+            Some(trial_root.as_path())
+        );
+        assert!(!trial.has_any_unsaved_changes());
+        assert!(
+            !trial
+                .files
+                .open_tabs
+                .iter()
+                .any(|t| t.canonical_path() == "prefabs/guide_ranger.prefab.json"),
+            "CloseTab follow-up closes the prefab tab after persisting its edits"
+        );
+        let saved_prefab =
+            std::fs::read_to_string(trial_root.join("prefabs/guide_ranger.prefab.json")).unwrap();
+        assert!(
+            saved_prefab.contains("Saved Trial Ranger"),
+            "{saved_prefab}"
+        );
+        assert!(
+            !trial_root.join("scenes/main.scene.json").exists(),
+            "unused FIRST_SCENE removed when saving scenes/trial_courtyard.scene.json"
+        );
+
+        // 2. Item B: Queued relative `OpenScene` resolves against `cwd` (before adopting new root),
+        // and a failing `OpenScene` follow-up still closes `new_project::Panel`, clears `save_current`,
+        // and surfaces the error on `last_error_banner`!
+        let cwd_holder = tempfile::Builder::new()
+            .prefix("patina_rel_followup_")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let rel_holder = cwd_holder.path().file_name().unwrap();
+        let rel_external_scene = Path::new(rel_holder).join("external_cave.scene.json");
+        let external_doc = engine_scene::SceneDocument::new_template("External Cave", 32);
+        std::fs::write(
+            cwd_holder.path().join("external_cave.scene.json"),
+            external_doc.to_json_pretty().unwrap(),
+        )
+        .unwrap();
+
+        let mut unrooted = StudioState::new_with_sample();
+        unrooted.entered_unrooted_workspace = true;
+        unrooted
+            .paint_specific_tile_at("Ground", glam::IVec2::new(1, 1), 4, None)
+            .unwrap();
+        unrooted
+            .request_open_scene(rel_external_scene.display().to_string())
+            .unwrap();
+        unrooted.confirm_save_and_continue().unwrap();
+        let saved_for_open = temp.path().join("saved_before_rel_open");
+        win.wait(&mut unrooted, 3);
+        win.frame(
+            &mut unrooted,
+            vec![egui::Event::Text(saved_for_open.display().to_string())],
+        );
+        win.click(&mut unrooted, "Stage project");
+        win.click(&mut unrooted, "Save and open project");
+        assert_eq!(unrooted.doc.name, "External Cave");
+        assert!(
+            saved_for_open
+                .join("scenes/meadowbrook_sample.scene.json")
+                .is_file()
+        );
+
+        let mut failing_followup = StudioState::new_with_sample();
+        failing_followup.entered_unrooted_workspace = true;
+        failing_followup
+            .paint_specific_tile_at("Ground", glam::IVec2::new(2, 2), 5, None)
+            .unwrap();
+        failing_followup
+            .request_open_scene("definitely_missing_followup.scene.json")
+            .unwrap();
+        failing_followup.confirm_save_and_continue().unwrap();
+        let saved_despite_fail = temp.path().join("saved_despite_missing_followup");
+        let mut panel_win = Window::new(
+            |_, ctx, studio, ui| {
+                crate::theme::apply_studio_theme(ctx, studio.theme);
+                if let Some(follow_up) = studio.pending_unrooted_save.take() {
+                    ui.new_project
+                        .begin_save_current_session(studio, follow_up, false);
+                }
+                ui.new_project.show(ctx, studio);
+            },
+            vec2(1024.0, 640.0),
+        );
+        panel_win.wait(&mut failing_followup, 3);
+        panel_win.frame(
+            &mut failing_followup,
+            vec![egui::Event::Text(saved_despite_fail.display().to_string())],
+        );
+        panel_win.click(&mut failing_followup, "Stage project");
+        panel_win.click(&mut failing_followup, "Save and open project");
+        assert!(
+            !panel_win.ui_state().new_project.is_open()
+                && panel_win.ui_state().new_project.save_current.is_none(),
+            "new_project::Panel must close and clear save_current once the project save succeeds"
+        );
+        assert_eq!(
+            failing_followup.files.project_root.as_deref(),
+            Some(saved_despite_fail.as_path())
+        );
+        assert!(!failing_followup.has_any_unsaved_changes());
+        assert!(
+            failing_followup
+                .last_error_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("definitely_missing_followup.scene.json")),
+            "follow-up error surfaced on last_error_banner: {:?}",
+            failing_followup.last_error_banner
+        );
+
+        // 3. Nit N2: Dirty unrooted session `OpenProject` follow-up saves into chosen folder first,
+        // then switches cleanly to the requested existing project!
+        let target_proj = temp.path().join("other_existing_proj");
+        let mut seed_studio = StudioState::new_with_sample();
+        seed_studio
+            .bootstrap_and_open_sample_project(&target_proj)
+            .unwrap();
+
+        let mut switch_proj = StudioState::new_with_sample();
+        switch_proj.entered_unrooted_workspace = true;
+        switch_proj
+            .paint_specific_tile_at("Ground", glam::IVec2::new(0, 1), 6, None)
+            .unwrap();
+        switch_proj.open_modal(StudioModal::UnsavedChangesPrompt {
+            pending: PendingDestructiveAction::OpenProject {
+                path: Some(target_proj.display().to_string()),
+            },
+        });
+        switch_proj.confirm_save_and_continue().unwrap();
+        let saved_before_switch = temp.path().join("saved_before_open_project");
+        win.wait(&mut switch_proj, 3);
+        win.frame(
+            &mut switch_proj,
+            vec![egui::Event::Text(saved_before_switch.display().to_string())],
+        );
+        win.click(&mut switch_proj, "Stage project");
+        win.click(&mut switch_proj, "Save and open project");
+        assert_eq!(
+            switch_proj.files.project_root.as_deref(),
+            Some(target_proj.as_path())
+        );
+        assert!(
+            saved_before_switch
+                .join("scenes/meadowbrook_sample.scene.json")
+                .is_file()
+        );
     }
 }

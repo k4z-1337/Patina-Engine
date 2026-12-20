@@ -133,7 +133,9 @@ pub fn fallback_scene(files: &[String]) -> (Option<String>, usize) {
                 .filter(|f| {
                     f.strip_prefix(*d)
                         .and_then(|r| r.strip_prefix('/'))
-                        .is_some_and(|name| !name.contains('/') && name.ends_with(".scene.json"))
+                        .is_some_and(|name| {
+                            !name.contains('/') && crate::project_path::has_scene_json_suffix(name)
+                        })
                 })
                 .collect();
             in_dir.sort();
@@ -203,7 +205,7 @@ impl Format for SceneFormat {
     }
     /// Any case, as Studio's project scan lists maps.
     fn owns(&self, path: &str) -> bool {
-        path.to_ascii_lowercase().ends_with(".scene.json")
+        crate::project_path::has_scene_json_suffix(path)
     }
     /// A map without `schema_version` reads as version 1, as the map reader has always read it.
     fn version_of(&self, doc: &Value) -> Result<u32, String> {

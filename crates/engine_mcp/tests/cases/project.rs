@@ -670,12 +670,22 @@ fn cold_mcp_and_studio_refuse_nonempty_destinations_and_stage_recipe_samples_ide
 
     let studio_root = parent.path().join("studio_trial");
     let sample = engine_scene::starter::maps::Sample::TrialCourtyard;
+    let mut draft = engine_scene::project::ProjectDraft::default();
+    draft
+        .create_sample(
+            0,
+            sample,
+            engine_editor::StudioState::sample_project_scripts(sample),
+            false,
+            "rust",
+        )
+        .unwrap();
     let mut studio = engine_editor::StudioState::new_with_sample();
-    engine_editor::ui::create_sample_project_through_panel(&mut studio, sample, &studio_root);
+    studio.open_staged_project(&studio_root, &draft).unwrap();
     assert_eq!(
         tree(&studio_root),
         files,
-        "Studio New project panel and MCP publish byte-for-byte identical starter recipe projects"
+        "Studio staged project and MCP publish byte-for-byte identical starter recipe projects"
     );
     assert_eq!(
         studio.files.project_root.as_deref(),
@@ -684,5 +694,90 @@ fn cold_mcp_and_studio_refuse_nonempty_destinations_and_stage_recipe_samples_ide
     assert_eq!(
         studio.scene_path,
         studio_root.join("scenes/trial_courtyard.scene.json")
+    );
+}
+
+#[test]
+fn mixed_case_scene_suffixes_and_manifestless_nested_scenes_work_across_mcp_and_studio() {
+    let base = tempfile::tempdir().unwrap();
+    let seed = engine_scene::SceneDocument::new_template("Case Town", 32)
+        .to_json_pretty()
+        .unwrap();
+
+    // 1. Item H: Mixed-case `scenes/Town.Scene.Json` in a manifestless folder is discovered by
+    // `project_upgrade` (`fallback_scene`), recorded in `patina.project.json`, and opened by both
+    // `patina-mcp` (via `default_scene` and via `--scene`) and Studio!
+    let mixed_dir = base.path().join("mixed_case");
+    std::fs::create_dir_all(mixed_dir.join("scenes")).unwrap();
+    std::fs::write(mixed_dir.join("scenes/Town.Scene.Json"), &seed).unwrap();
+
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_project_directory(&mixed_dir).unwrap();
+    assert_eq!(studio.scene_path, mixed_dir.join("scenes/Town.Scene.Json"));
+    assert!(
+        studio.project_upgrade_offer().is_some(),
+        "manifestless mixed-case project offers manifest 0->1 upgrade in Studio"
+    );
+    drop(studio);
+
+    let mut up = cold(&mixed_dir, true);
+    let plan = up.call("project_upgrade", json!({"operation": "dry_run"}), true);
+    let plan_id = plan["plan"]["plan_id"].as_str().unwrap().to_owned();
+    let applied = up.call(
+        "project_upgrade",
+        json!({"operation": "apply", "plan_id": plan_id}),
+        true,
+    );
+    assert_eq!(
+        (applied["workspace"].as_str(), applied["scene"].as_str()),
+        (Some("scene"), Some("scenes/Town.Scene.Json"))
+    );
+    let mut change = String::new();
+    up.output.read_line(&mut change).unwrap();
+    let info = up.call("session_info", json!({}), true);
+    assert_eq!(info["scene"], "scenes/Town.Scene.Json");
+    drop(up);
+
+    let mut explicit =
+        super::Client::launch(super::command(&mixed_dir, "scenes/Town.Scene.Json", false));
+    assert_eq!(
+        explicit.call("session_info", json!({}), true)["scene"],
+        "scenes/Town.Scene.Json"
+    );
+    drop(explicit);
+
+    // 2. Item I: Manifestless nested `scenes/act1/opening.scene.json` starts `patina-mcp --project`
+    // in upgrade-only mode (and opens directly when `--scene scenes/act1/opening.scene.json` is passed),
+    // while Studio opens the discovered nested map editable with a `Project upgrade` offer.
+    let nested_dir = base.path().join("nested_manifestless");
+    std::fs::create_dir_all(nested_dir.join("scenes/act1")).unwrap();
+    std::fs::write(nested_dir.join("scenes/act1/opening.scene.json"), &seed).unwrap();
+
+    let mut studio_nested = engine_editor::StudioState::new_with_sample();
+    studio_nested.open_project_directory(&nested_dir).unwrap();
+    assert_eq!(
+        studio_nested.scene_path,
+        nested_dir.join("scenes/act1/opening.scene.json")
+    );
+    assert!(studio_nested.project_upgrade_offer().is_some());
+    drop(studio_nested);
+
+    let mut mcp_upgrade = cold(&nested_dir, false);
+    assert_eq!(tools(&mut mcp_upgrade), ["project_upgrade", "docs_search"]);
+    let upgrade_refusal = mcp_upgrade.rpc(
+        "tools/call",
+        json!({"name": "scene_summary", "arguments": {}}),
+    );
+    assert_eq!(upgrade_refusal["error"]["message"], "Unknown tool name");
+    drop(mcp_upgrade);
+
+    let mut mcp_explicit = super::Client::launch(super::command(
+        &nested_dir,
+        "scenes/act1/opening.scene.json",
+        false,
+    ));
+    assert_eq!(
+        mcp_explicit.call("session_info", json!({}), true)["scene"],
+        "scenes/act1/opening.scene.json"
     );
 }

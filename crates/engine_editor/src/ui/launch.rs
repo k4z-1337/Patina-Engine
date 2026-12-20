@@ -37,13 +37,27 @@ enum Action {
 impl Action {
     fn run(self, studio: &mut StudioState, state: &mut StudioUiInteraction) {
         let cold = !studio.has_open_workspace();
+        let unrooted_clean = cold && !studio.has_any_unsaved_changes();
+        let unrooted_dirty = cold && studio.has_any_unsaved_changes();
         let return_welcome = studio.should_return_to_welcome();
         match self {
             Self::Open | Self::Create => {
-                studio.cancel_modal();
-                state
-                    .new_project
-                    .begin_from_welcome(matches!(self, Self::Create), return_welcome);
+                if unrooted_dirty {
+                    let pending = if matches!(self, Self::Create) {
+                        crate::state::PendingDestructiveAction::NewProject {
+                            template: None,
+                            sample: None,
+                        }
+                    } else {
+                        crate::state::PendingDestructiveAction::OpenProject { path: None }
+                    };
+                    studio.open_modal(StudioModal::UnsavedChangesPrompt { pending });
+                } else {
+                    studio.dismiss_modal_for_picker();
+                    state
+                        .new_project
+                        .begin_from_welcome(matches!(self, Self::Create), return_welcome);
+                }
             }
             Self::Recent(index) => {
                 let path = studio.recent_projects[index].path.clone();
@@ -64,19 +78,28 @@ impl Action {
             // A template opens as the person's own copy, in a folder they choose, through the
             // same creation draft MCP's project_create stages; the bundled copy is never opened.
             Self::Meadowbrook | Self::Crossing => {
-                studio.cancel_modal();
-                state.new_project.begin_template_from_welcome(
-                    if matches!(self, Self::Meadowbrook) {
-                        Template::Meadowbrook
-                    } else {
-                        Template::FireflyCrossing
-                    },
-                    return_welcome,
-                );
+                let template = if matches!(self, Self::Meadowbrook) {
+                    Template::Meadowbrook
+                } else {
+                    Template::FireflyCrossing
+                };
+                if unrooted_dirty {
+                    studio.open_modal(StudioModal::UnsavedChangesPrompt {
+                        pending: crate::state::PendingDestructiveAction::NewProject {
+                            template: Some(template),
+                            sample: None,
+                        },
+                    });
+                } else {
+                    studio.dismiss_modal_for_picker();
+                    state
+                        .new_project
+                        .begin_template_from_welcome(template, return_welcome);
+                }
             }
             Self::Tour => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state.new_project.begin_sample(
                         Sample::MeadowbrookSample,
                         Some(AfterOpen::ControlsHelp),
@@ -90,8 +113,8 @@ impl Action {
                 }
             }
             Self::Adventure => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::MeadowbrookSample, None, return_welcome);
@@ -100,8 +123,8 @@ impl Action {
                 }
             }
             Self::Trial => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::TrialCourtyard, None, return_welcome);
@@ -110,8 +133,8 @@ impl Action {
                 }
             }
             Self::Road => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::ApproachRoad, None, return_welcome);
@@ -120,8 +143,8 @@ impl Action {
                 }
             }
             Self::Supply => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::SupplyWaystation, None, return_welcome);
@@ -130,8 +153,8 @@ impl Action {
                 }
             }
             Self::Roster => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::RosterGate, None, return_welcome);
@@ -140,8 +163,8 @@ impl Action {
                 }
             }
             Self::Digest => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::ReconnectDigest, None, return_welcome);
@@ -150,8 +173,8 @@ impl Action {
                 }
             }
             Self::Errand => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::ErrandNoticeBoard, None, return_welcome);
@@ -160,8 +183,8 @@ impl Action {
                 }
             }
             Self::Practice => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_sample(Sample::PracticeTrial, None, return_welcome);
@@ -170,16 +193,16 @@ impl Action {
                 }
             }
             Self::Blank => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state.new_project.begin_blank_from_welcome(return_welcome);
                 } else {
                     studio.execute_command_action(CommandAction::NewBlankScene);
                 }
             }
             Self::Import => {
-                if cold {
-                    studio.cancel_modal();
+                if return_welcome || unrooted_clean {
+                    studio.dismiss_modal_for_picker();
                     state
                         .new_project
                         .begin_for_ldtk_from_welcome(return_welcome);
@@ -276,7 +299,10 @@ pub(super) fn draw(
                 footer_actions(ui, studio, false, &mut action);
             });
         });
-    if !ui_state.new_project.is_open() && !studio.command_palette_open {
+    if matches!(studio.modal, Some(StudioModal::StartScreen))
+        && !ui_state.new_project.is_open()
+        && !studio.command_palette_open
+    {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F1)) {
             action = Some(Action::Help);
         }
@@ -1546,6 +1572,16 @@ mod tests {
         window.key(&mut studio, Key::F1, Modifiers::NONE);
         window.wait(&mut studio, 2);
         assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+        // Item C: While cold ControlsHelp is open, the map workspace behind it (such as the
+        // Scenes panel's `Open scene file` / `Create new scene` buttons) is NOT rendered, and
+        // `cancel_modal()` on any modal while `should_return_to_welcome()` returns to `StartScreen`.
+        assert_eq!(window.ui_state().drawn_surface, Some("start"));
+        assert!(
+            window
+                .rects_where(|l, _, _| l == "Create new scene" || l == "Open scene file")
+                .is_empty(),
+            "workspace Scenes buttons must not be live behind cold ControlsHelp"
+        );
         window.key(&mut studio, Key::O, Modifiers::COMMAND);
         window.wait(&mut studio, 2);
         window.rect_where("open project from help", |l, value, _| {
@@ -1554,5 +1590,87 @@ mod tests {
         window.click(&mut studio, "Cancel");
         window.wait(&mut studio, 2);
         assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+
+        studio.open_modal(StudioModal::NewScene {
+            name: "Cold Escape Attempt".into(),
+            tile_size: 32,
+            refused: None,
+        });
+        studio.cancel_modal();
+        assert_eq!(
+            studio.modal,
+            Some(StudioModal::StartScreen),
+            "cancelling NewScene while cold_welcome_active must restore StartScreen"
+        );
+
+        // Item E + Nit N3: A relative RecentProjectEntry resolves against `cwd` even when another
+        // project `/w/B` is currently open, and a dirty unrooted session logs its autosave skip
+        // notice once on `tick_autosave(61.0)` without repeating on subsequent ticks.
+        let mut unrooted_dirty = StudioState::new_with_sample();
+        unrooted_dirty.entered_unrooted_workspace = true;
+        unrooted_dirty
+            .paint_tile_at(glam::IVec2::new(2, 0), None)
+            .unwrap();
+        unrooted_dirty.tick_autosave(61.0);
+        let skip_logs = unrooted_dirty
+            .console
+            .iter()
+            .filter(|e| {
+                e.text
+                    .contains("Autosave skipped: create or open a project folder")
+            })
+            .count();
+        assert_eq!(skip_logs, 1, "unrooted autosave skip logged once");
+        unrooted_dirty.tick_autosave(61.0);
+        let skip_logs_after = unrooted_dirty
+            .console
+            .iter()
+            .filter(|e| {
+                e.text
+                    .contains("Autosave skipped: create or open a project folder")
+            })
+            .count();
+        assert_eq!(skip_logs_after, 1, "unrooted autosave skip must not spam");
+
+        let cwd_recent_holder = tempfile::Builder::new()
+            .prefix("patina_recent_cwd_")
+            .tempdir_in(std::env::current_dir().unwrap())
+            .unwrap();
+        let rel_recent_a = Path::new(cwd_recent_holder.path().file_name().unwrap())
+            .join("proj_a")
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let abs_recent_a = cwd_recent_holder.path().join("proj_a");
+        let other_open_b = tempfile::tempdir().unwrap();
+        let proj_b = other_open_b.path().join("proj_b");
+        let mut recent_studio = StudioState::new_with_sample();
+        recent_studio
+            .bootstrap_and_open_sample_project(&abs_recent_a)
+            .unwrap();
+        recent_studio
+            .bootstrap_and_open_sample_project(&proj_b)
+            .unwrap();
+        assert_eq!(
+            recent_studio.files.project_root.as_deref(),
+            Some(proj_b.as_path())
+        );
+        // Simulate a legacy/relative entry `"patina_recent_cwd_.../proj_a"` stored in `recent_projects`:
+        recent_studio.recent_projects.insert(
+            0,
+            crate::RecentProjectEntry {
+                name: "Proj A".into(),
+                path: rel_recent_a.clone(),
+                opened_label: "Earlier".into(),
+                is_missing: false,
+            },
+        );
+        recent_studio
+            .open_recent_project_entry(rel_recent_a, Some(0))
+            .expect("relative RecentProjectEntry must resolve against cwd, not open project_root");
+        assert_eq!(
+            recent_studio.files.project_root.as_deref(),
+            Some(abs_recent_a.as_path())
+        );
     }
 }

@@ -30,6 +30,7 @@ fn project_components() -> engine_scene::ComponentRegistry {
 
 /// Whether `root` holds a project with something to upgrade or an interrupted upgrade to restore.
 /// Missing, empty, non-project, and already-current folders return `false`.
+#[cfg(not(target_family = "wasm"))]
 pub fn offers_upgrade(root: &std::path::Path) -> bool {
     let Ok(registry) = project_registry() else {
         return false;

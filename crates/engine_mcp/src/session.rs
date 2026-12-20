@@ -646,7 +646,7 @@ impl MapPaths {
             || !relative
                 .file_name()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.ends_with(".scene.json"))
+                .is_some_and(engine_scene::project_path::has_scene_json_suffix)
         {
             return Err("scene must be a relative *.scene.json inside the project".into());
         }
