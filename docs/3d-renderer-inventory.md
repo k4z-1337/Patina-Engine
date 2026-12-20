@@ -31,17 +31,18 @@ The standalone comparison path (B) uses `engine_gpu_3d` over `engine_gpu`.
 
 | Recorded evidence | Consequence |
 |---|---|
-| The paired comparison captured 184 of 192 entries on Mesa Vulkan and GL and Chromium SwiftShader WebGPU and WebGL2. Flat and grid were the two rankable scenes. On each API, A and B matched byte for byte for those scenes. | Compare like scenes on the same API. Lit, fog and clear remain diagnostic. |
-| On all four APIs A kept the 65th ordinary box and the winning light in the 48-light tie. B lost the box and both tie lights. | Preserve both guard scenes. Do not bring over B’s 64-object prefix or its light selection. |
+| The paired comparison captured 184 of 192 entries on Mesa Vulkan and GL and Chromium SwiftShader WebGPU and WebGL2. Flat and grid were the two rankable scenes. For each of those scenes the offscreen images matched byte for byte between A and B on each API. | Compare like scenes on the same API. Lit, fog and clear remain diagnostic. |
+| On all four APIs A showed box 65 and a red centre at (86, 70) in the 48-light case. B omitted the box and returned black at both light probes. The run had no per-light ID readback. | Preserve both guard scenes. Do not bring over B’s 64-object prefix or its light selection. |
 | CPU and elapsed time favoured different paths. Browser cadence and software adapters limit the comparison. | A single instanced grid draw is a possible future experiment only. Pair the same 1,024 centres, visibility, setup, pixels and recovery first. Integrated GPU, RTX 5080, DX12 and Windows measurements remain open. |
 
-The eight missing entries were A’s two WebGPU sky cases, WebGL2 recovery
-for both clients, one transparent WebGPU grid presentation per client and
-two B grid device losses. On the M7 branch, `e354dfeb` grouped both shifts
+Eight entries were unavailable or failed. A lost two WebGPU sky cases.
+Neither client completed WebGL2 recovery. Each had one transparent WebGPU
+grid presentation despite a valid offscreen image. B also lost the device
+twice on that grid. On the M7 branch, `e354dfeb` grouped both shifts
 in [sky3d.wgsl](../crates/engine_render/src/mesh3d/sky3d.wgsl#L120) for
 Chromium’s Tint compiler. The First Light checks at `82289975` exercised
-the sky on both browser backends. The original comparison still has eight
-missing entries.
+the sky on both browser backends. The historical comparison counts
+remain unchanged.
 
 The [3D build plan](build-plan.md#conditional-3d-sequence) sets the
 capability boundaries. The tables classify all 45 Rust files under both
@@ -162,7 +163,7 @@ and the device-backed buffer can be evaluated separately.
 | [`feature.rs`](../crates/engine_gpu/src/feature.rs) | cut-candidate | `capabilities`, `error`, `pass_plan` | Standalone feature registry and plan compilation. Preserve subset and diagnostic tests before retiring it. |
 | [`pass_plan.rs`](../crates/engine_gpu/src/pass_plan.rs) | cut-candidate | `capabilities`, `types` | Separate pass declarations and resource validation. Preserve rejection cases and plan fixtures. |
 | [`resource_table.rs`](../crates/engine_gpu/src/resource_table.rs) | cut-candidate | `capabilities`, `device`, `error`, `handle`, `types` | Device-specific binding arrays, bounded tables and compatibility batches. Retain pixel and retirement tests. |
-| [`ring.rs`](../crates/engine_gpu/src/ring.rs) | cut-candidate | `device`, `error`, `handle`, `types` | Standalone staging integration. Retain the allocator’s alignment, retirement and large-offset tests. |
+| [`ring.rs`](../crates/engine_gpu/src/ring.rs) | cut-candidate | `device`, `error`, `handle`, `types` | Standalone staging integration. Retain the allocator’s alignment, frame partition cycling and large-offset tests. |
 
 The device calls back into capture and profiling. The profiler reads ring
 and resource-table statistics, and shader validation uses capture’s digest
@@ -228,7 +229,7 @@ Counts below are literal Rust `#[test]` declarations at the audited revision.
 Features, target and GPU availability determine which run. In both crates
 `tests/common/mod.rs` supplies backend parsing, with eight cases each in
 `tests/expected_backend_reader.rs`. Preserve `PATINA_EXPECT_GPU_BACKEND`
-precedence over `WGPU_BACKEND` and fail a run on the wrong adapter.
+precedence over `WGPU_BACKEND` and fail a run on the wrong backend.
 
 ### Device fixtures
 

@@ -11333,8 +11333,9 @@ source files under `src/`, 12 contain capability candidates, 25 stay
 for reference and eight contain infrastructure to review for removal
 after 3D-1. No performance port or removal is approved by this inventory.
 
-The comparison matched flat and grid images per API, but the standalone
-path lost box 65 and both tie lights. Hardware measurements remain open.
+Offscreen images for flat and grid matched per API. The standalone
+path omitted box 65 and returned black at both tie-light probes.
+Hardware measurements remain open.
 The audit checked module coverage, dependencies, SDK packaging rules,
 fixture references and document links without running builds. Preserve
 the three browser examples, the comparison revisions and the SDK checks
