@@ -144,15 +144,32 @@ All notable changes to the engine repository are documented in this file.
 
 - Reflected fields can use three new kinds:
   - `BoundedVec2` and `Vec3`, each with optional inclusive bounds that apply to every axis;
-  - `Quat`, a unit `[x, y, z, w]`. Its norm must be within 1e-4 of 1, checked before and after rounding to `f32`. It is never normalized and its sign is kept.
+  - `Quat`, a unit `[x, y, z, w]`. Its squared norm `((x*x + y*y) + z*z) + w*w`, summed in `f64` in that order, must be within 1e-4 of 1, checked as sent and again after rounding each component to `f32`. It is never normalized and its sign is kept.
   - `schema_describe` and the inspector show all three.
   - Exhaustive matches on `FieldKind` need the new arms.
-- Refused numeric fields return `SceneSdkError::FieldInvalid`. It carries the component, field, axis, the value sent and a stable `detail.code`:
+- Refused numeric fields, and edits of creation-only properties, return `SceneSdkError::FieldInvalid`. It carries the component, field, axis, the value sent and a stable `detail.code`:
   - `out_of_range`. Float range violations now arrive this way instead of as `ValidationFailed`, with the same message.
   - `f32_overflow`, `non_finite` and `quat_not_unit`.
   - MCP `invalid_edit`, `prefab_field_invalid` and `scene_validate` report the same code.
   - Exhaustive matches on `SceneSdkError` need the `FieldInvalid` arm.
   - `FieldRefusal` and `FieldLocation` are `#[non_exhaustive]`: read their fields, do not build them. `FieldRefusal.cause` holds the stored field's own refusal when `entities.move` names an entity whose data a field check refuses.
+  - `scene_space_immutable` and `prefab_space_immutable` refuse any change to a creation-only property; `FieldDetail::is_creation_only` tells them apart from refusals of the value itself.
+- The quaternion unit check uses the squared norm, not the norm. `FieldDetail::QuatNotUnit` and `rotation::RotationError::QuatNotUnit` carry `squared_norm` instead of `norm`, and `rotation::check_unit_quat` returns the squared norm. Over MCP, `detail` carries `squared_norm` and the `x-patina-quat` schema key is `squared_norm_tolerance` instead of `unit_tolerance`. `FIELD_SCHEMA_VERSION` stays 1 and `build_id` changes.
+  - A quaternion whose squared norm is more than 1e-4 from 1 (a norm more than about 5e-5 from 1) was accepted before. Validation, Play, preview, prefab save, export and `rotation::euler_yxz_deg_from_quat` now refuse it with `quat_not_unit`. The file still opens and is never rewritten.
+- `FieldSpec` has a new member, `edit: EditPolicy` (`registry::EditPolicy::{Editable, CreationOnly(FieldDetail)}`), and a constant `FieldSpec::BASE`: an untyped (`Json`), editable field with empty name, label, tooltip and category, no step, not hidden, default `null`. Every built-in field spec now ends with `..FieldSpec::BASE`. Game code that writes `FieldSpec` literals must add `edit`, or better, end the literal with `..FieldSpec::BASE` so later members need no change:
+
+  ```rust
+  FieldSpec { name: "speed", label: "Speed", tooltip: "", category: "Movement",
+      default_value: || json!(1.0), step: Some(0.1), hidden: false,
+      kind: FieldKind::Float { min: Some(0.0), max: None }, ..FieldSpec::BASE }
+  ```
+
+  Every registered field is editable, so schemas and discovery are unchanged by this alone.
+- A scene's `space` (`2d` or `3d`) is creation-only. Every `scene.property.set` or `scene.property.remove` of `space`, including one that changes nothing, is refused by the shared command bus in Studio and over MCP alike, previewed or applied. Over MCP the refusal is `invalid_edit` with `detail.code` `scene_space_immutable`, `path` `edits[i].scene.properties.space`, `got` the value sent (`null` for a remove) and `expected` the property's schema with `readOnly` and `x-patina-creation-only`. Nothing changes and no history is recorded. The refusal comes from the property's edit policy, not its name.
+  - Maps that already store a `space` property still open and validate unchanged. Earlier builds let any value be written there; it can no longer be changed or removed by an edit.
+  - `metadata::SPACE` and `metadata::PREFAB_SPACE` describe the scene and prefab `space`, from `document::Space`. `SPACE` is listed in the new `metadata::RESERVED` rather than `metadata::FIELDS`, so `scene_properties`, `docs_search` and Studio's Add list do not offer it before the scene format that stores it.
+  - MCP `schema::spec` publishes `readOnly` and `x-patina-creation-only` for a creation-only scene property. The field-schema vocabulary gains the `creation_only` form, which `docs_search` finds as `edit_policy`. `schema_describe` shows a component field's kind schema alone, because component edits do not enforce a creation-only policy yet.
+- LDtk import (`file.import_ldtk` over MCP, Studio's Import LDtk, `SceneDocument::from_ldtk_json` and `all_from_ldtk_json`) refuses a level field that sets a creation-only scene property, today `space`, to a value its spec does not allow, such as `"interior"`, `null` or a number. The new `SceneSdkError::LdtkPropertyInvalid` (code `ldtk_property_invalid`) names the level, field, expected schema and value; nothing is written. `"2d"` and `"3d"` import as before. `SceneDocument::reimport_ldtk_json` keeps the space a scene already has when the source no longer names it, and refuses a source that changes or newly adds it with `scene_space_immutable`. Exhaustive matches on `SceneSdkError` need the new arm.
 - MCP replies around field refusals change:
   - `invalid_edit` for a `Float` range refusal takes its `hint` from `detail`. The message is unchanged.
   - A `prefab_edit` save refused at a field has `path` `/components/<component>/<field>`, with `/<k>` for an axis, instead of `component`. Its `hint` is the detail's, then the Unset advice Studio shows.
