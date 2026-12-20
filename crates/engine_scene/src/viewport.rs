@@ -194,6 +194,9 @@ impl EditorCommand<Settings> for ViewEdit {
         if self.studio.comment_paused.is_some() {
             return "Change Studio comment pause";
         }
+        if self.studio.active_tab.is_some() {
+            return "Focus Studio map tab";
+        }
         if self.studio.layers_only() {
             return "Change Studio layers";
         }
@@ -285,6 +288,42 @@ impl Viewport {
     /// The label of the change Undo would revert next, for menus and history reads.
     pub fn undo_label(&self) -> Option<&str> {
         self.history.entries().next_back().map(|entry| entry.label)
+    }
+
+    /// The ID of the entry Undo (`true`) or Redo (`false`) would move next.
+    #[must_use]
+    pub fn next_entry_id(&self, undo: bool) -> Option<u64> {
+        if undo {
+            self.history.next_undo_id()
+        } else {
+            self.history.next_redo_id()
+        }
+    }
+
+    /// Whether `ops` is an `active_tab: true` edit or a Redo of one, so a host holding this map
+    /// in another tab can preflight and focus its tab.
+    #[must_use]
+    pub fn activates_tab(&mut self, ops: &[ViewportOp]) -> bool {
+        match ops {
+            [ViewportOp::Studio { controls }] => {
+                controls.tab_only() && controls.active_tab == Some(true)
+            }
+            [ViewportOp::Redo {}] => self
+                .history
+                .next_command_copy::<ViewEdit>(false)
+                .is_some_and(|edit| edit.studio.tab_only() && edit.studio.active_tab == Some(true)),
+            _ => false,
+        }
+    }
+
+    /// Whether `ops` is an Undo of an `active_tab: true` edit.
+    #[must_use]
+    pub fn deactivates_tab(&mut self, ops: &[ViewportOp]) -> bool {
+        matches!(ops, [ViewportOp::Undo {}])
+            && self
+                .history
+                .next_command_copy::<ViewEdit>(true)
+                .is_some_and(|edit| edit.studio.tab_only() && edit.studio.active_tab == Some(false))
     }
 
     /// Starts an empty history over the current settings, for when the map's layer list
@@ -438,9 +477,6 @@ impl Viewport {
                                 (mode != self.settings.diagnostics_mode).then_some(mode);
                         }
                         ViewportOp::Studio { controls } => {
-                            if current.is_none() {
-                                return Err(unavailable());
-                            }
                             if controls.is_empty() {
                                 return Err(invalid_batch("empty Studio change"));
                             }
@@ -453,6 +489,23 @@ impl Viewport {
                                 && (ops.len() != 1 || !controls.pause_only())
                             {
                                 return Err(invalid_batch("send a comment pause change by itself"));
+                            }
+                            if controls.active_tab.is_some()
+                                && (ops.len() != 1 || !controls.tab_only())
+                            {
+                                return Err(invalid_batch("send an active_tab change by itself"));
+                            }
+                            if controls.active_tab == Some(false) {
+                                return Err(ViewError {
+                                    code: "invalid_view_batch",
+                                    path: "ops[0].controls.active_tab",
+                                    expected: "true".into(),
+                                    got: "false".into(),
+                                    hint: "Set active_tab to true to focus this map's tab, or use viewport.undo to return.",
+                                });
+                            }
+                            if current.is_none() {
+                                return Err(unavailable());
                             }
                             edit.studio.overlay(controls);
                         }

@@ -622,6 +622,8 @@ enum Disk {
         animators: Vec<UnsavedDraft>,
         /// A save landed during the current lend.
         saved: bool,
+        /// An authored playtest or isolated debugger session ran and stopped during the current lend.
+        played: bool,
     },
 }
 
@@ -777,6 +779,7 @@ impl Session {
                 lent: false,
                 animators: Vec::new(),
                 saved: false,
+                played: false,
             },
             &generation,
             permissions,
@@ -948,6 +951,20 @@ impl Session {
         match &mut self.disk {
             Disk::Lent { saved, .. } => std::mem::take(saved),
             Disk::Baseline { .. } => false,
+        }
+    }
+
+    /// Whether an authored playtest or isolated debugger session stopped since the last ask.
+    pub(crate) fn take_played(&mut self) -> bool {
+        match &mut self.disk {
+            Disk::Lent { played, .. } => std::mem::take(played),
+            Disk::Baseline { .. } => false,
+        }
+    }
+
+    fn note_played(&mut self) {
+        if let Disk::Lent { played, .. } = &mut self.disk {
+            *played = true;
         }
     }
 
@@ -1373,6 +1390,9 @@ impl Session {
                 data_root: &data_root,
             };
             let result = crate::debugger::call_session(&mut self.debugger, &ctx, args)?;
+            if result["stopped"] == true {
+                self.note_played();
+            }
             self.record("debug_session", "Isolated debugger control", tier);
             return Ok(result);
         }
@@ -1896,6 +1916,12 @@ impl Session {
                         },
                     )
                     .and_then(|report| self.record_play_cost(report, profile));
+                if result
+                    .as_ref()
+                    .is_ok_and(|report| report["scenario"] == "journey")
+                {
+                    self.note_played();
+                }
                 let label = match &result {
                     Ok(report) => format!(
                         "{} run {}",

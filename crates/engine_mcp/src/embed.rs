@@ -230,6 +230,7 @@ pub struct OpenedMap {
 }
 
 /// Validated arguments supplied by the session. The owner provides the center.
+#[derive(Clone, Copy)]
 pub struct ViewEdit<'a> {
     /// The authenticated connection's own execution grant, including the host ceiling.
     pub allow_execution: bool,
@@ -335,6 +336,16 @@ pub trait LentFiles {
         None
     }
 
+    /// The host's session-wide First steps checklist (`FirstSteps::wire`), read as `viewport`'s
+    /// `display.first_steps` even before the first frame or while the shared map is parked.
+    fn studio_first_steps(&self) -> Option<Value> {
+        None
+    }
+
+    /// An agent ran and stopped Play on the hosted map (`playtest_bot_run` journey or
+    /// `debug_session` stop).
+    fn note_played(&mut self) {}
+
     /// Return the original absolute spelling of a held target, including aliases.
     fn held_map(&self, _path: &Path) -> Option<std::path::PathBuf> {
         None
@@ -436,6 +447,8 @@ pub struct PumpReport {
     pub revision_after: u64,
     /// An agent saved the map.
     pub saved: bool,
+    /// An agent ran and stopped Play on the map (`playtest_bot_run` journey or `debug_session` stop).
+    pub played: bool,
     /// Each committed loop save and its new saved baseline, in request order.
     pub loop_saves: Vec<(String, u64, [u64; 2])>,
     /// Each committed loop reload and its new saved baseline, in request order.
@@ -669,6 +682,9 @@ impl EmbeddedHost {
                 let mut lent = lender.lend();
                 self.drain(&mut lent, &mut report, start, budget, max, true)
             };
+            if report.played {
+                lender.note_played();
+            }
             let Some((event, kind)) = call else {
                 break;
             };
@@ -765,6 +781,10 @@ impl EmbeddedHost {
                     });
                 }
             }
+            if self.host.session_mut().is_some_and(Session::take_played) {
+                report.played = true;
+                lender.note_played();
+            }
             report.answered = report.answered.saturating_add(1);
         }
         let lent = lender.lend();
@@ -828,6 +848,7 @@ impl EmbeddedHost {
                 }
             };
             report.saved |= host.session_mut().is_some_and(Session::take_saved);
+            report.played |= host.session_mut().is_some_and(Session::take_played);
             call
         })
     }

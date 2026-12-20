@@ -11583,3 +11583,12 @@ and 15 `--test rotation` cases. The default 2D `sprites.wasm` matched
 explicit coordinate diagnostics and inline camera constructors when
 checking this baseline. Earlier variants shifted compiler-generated
 function names even with identical code and data.
+
+## Studio first-steps and tab-focus parity
+
+- **Shared checklist reads and tab activation (`F2-P1`):**
+  - Studio-hosted `viewport` reads now always populate `display.first_steps` alongside `display.studio`, so an agent reading a newly opened background map tab (`project_file_edit` `new_scene` + `open`) or reading before Studio's first frame still observes the live session-wide seven-step checklist while `display.studio` and `studio_controls` remain `null` until that tab is active and drawn. Standalone `patina-mcp` sessions keep `display: null` (`F2-P3` `OUTPUT_DOCS` / `TOOL_DOCS` updated explicitly).
+  - `StudioControls` / `StudioPatch` add `active_tab: bool` on the shared viewport command bus (`+0 B` on `Surface::Legacy` `tools/list`). Sending `viewport.studio` `{"active_tab": true}` focuses a parked or background map tab in Studio (with dry-run preview, writer permission, lease and `document_busy` Play/gesture guards), and both Studio's `View -> Undo view change` and MCP `viewport.undo` / `viewport.redo` restore the previous open tab.
+- **MCP Play paths on the shared checklist (`F2-P2`):**
+  - Completing a passing authored `playtest_bot_run` `journey` or stopping an active `debug_session` (`"stopped": true`) on a Studio-shared map now records `Step::Play` on Studio's shared `FirstSteps` checklist (flushed within the same host pump so an immediate `viewport {}` read and Studio's drawn `First steps` card both show `Play and stop` complete). Built-in synthetic `playtest_bot_run` fixture scenarios and failing or idle runs leave `Step::Play` untouched.
+- **Verification (`agy-f2-checklist-and-tabs`):** All three new regression tests (`controls_tests`, `first_steps_tests`, `tests/journey.rs`) failed on `bb8896c7` before the fix and passed with it, alongside `engine_scene` (100 lib, 13 viewport), `engine_editor` (436 lib, 120 integration), `engine_mcp` (52 lib, 79 stdio including `tool_docs` `+0 B` legacy `tools/list` budget), `tools/distribution` (53), strict native and `wasm32` Clippy, `tools/share_verify/workspace.py` on Vulkan and OpenGL, and a live Xvfb Studio + `patina-mcp` end-to-end check.

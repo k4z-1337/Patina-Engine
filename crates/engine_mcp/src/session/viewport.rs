@@ -336,6 +336,7 @@ impl Session {
         // A preview only changes the proposed status.
         if let Some(host) = files {
             display["studio"] = host.studio_interface().unwrap_or(Value::Null);
+            display["first_steps"] = host.studio_first_steps().unwrap_or(Value::Null);
         }
         let scene = self.scene_path();
         let view_revision = status.revision.to_string();
@@ -362,6 +363,9 @@ impl Session {
                 }
                 Some([ViewportOp::Studio { controls }]) if controls.comment_paused.is_some() => {
                     "Studio comment pause"
+                }
+                Some([ViewportOp::Studio { controls }]) if controls.active_tab.is_some() => {
+                    "Studio map tab"
                 }
                 Some([ViewportOp::Studio { controls }]) if controls.layers_only() => {
                     "Studio layers"

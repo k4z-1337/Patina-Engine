@@ -126,6 +126,7 @@ controls! {
     bounds: bool => flag(),
     camera_frame: bool => flag(),
     zoom: Zoom => Zoom::schema(),
+    active_tab: bool => flag(),
     playing: bool => flag(),
     comment_paused: bool => flag(),
     hidden_layers: LayerSet => LayerSet::schema(),
@@ -135,6 +136,16 @@ controls! {
 impl StudioPatch {
     pub(super) const fn needs_execution(&self) -> bool {
         self.playing.is_some() || self.comment_paused.is_some()
+    }
+
+    /// Focusing the map's tab switches the active tab and is always a separate command.
+    pub fn tab_only(&self) -> bool {
+        self.active_tab.is_some()
+            && Self {
+                active_tab: None,
+                ..*self
+            }
+            .is_empty()
     }
 
     pub(super) fn pause_only(&self) -> bool {

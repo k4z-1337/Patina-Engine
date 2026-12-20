@@ -94,7 +94,9 @@ impl Step {
             Self::Edit => "transaction_apply component.set of any other field",
             Self::Undo => "undo or redo",
             Self::Save => "scene_save",
-            Self::Play => "viewport viewport.studio controls playing true, then playing false",
+            Self::Play => {
+                "viewport viewport.studio controls playing true then false, playtest_bot_run journey, or debug_session start then stop"
+            }
         }
     }
 }

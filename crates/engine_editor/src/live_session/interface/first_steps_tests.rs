@@ -401,3 +401,75 @@ fn an_agents_paint_and_undo_and_a_persons_place_edit_save_and_play_share_the_che
     agent.close(s);
     s.stop_sharing();
 }
+
+#[test]
+fn debug_session_stop_completes_the_play_step_in_both_doors() {
+    let project = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let sessions = private.path().join("s");
+    let root = project.path();
+    let mut seed = StudioState::new_with_sample();
+    seed.bootstrap_and_open_sample_project(root).unwrap();
+    drop(seed);
+    let mut studio = StudioState::new_with_sample();
+    let s = &mut studio;
+    s.open_project_directory(root).unwrap();
+    s.start_sharing(Some(&sessions), Arc::new(|| {})).unwrap();
+    let mut agent = Client::with_grants(s, &sessions, "debugger", true, true);
+    let mut w = studio_window();
+    w.wait(s, 3);
+    w.click(s, "First steps, 1 of 7 done");
+
+    // A built-in synthetic fixture scenario, an idle stop, and an unfinished debug run
+    // keep the project's Play step incomplete.
+    call(
+        &mut agent,
+        s,
+        "playtest_bot_run",
+        json!({"scenario": "trigger-corridor"}),
+    );
+    let idle = call(&mut agent, s, "debug_session", json!({"op": "stop"}));
+    assert_eq!(idle["stopped"], false);
+    call(&mut agent, s, "debug_session", json!({"op": "start"}));
+    call(
+        &mut agent,
+        s,
+        "debug_session",
+        json!({"op": "step", "ticks": 5, "movement": [1.0, 0.0]}),
+    );
+    let mid = agent.read(s);
+    assert!(!agent_done(&mid["display"]["first_steps"], Step::Play));
+    person_sees(&mut w, s, Step::Play, false);
+
+    // Stopping the active debug run completes Step::Play immediately on display.first_steps
+    // even before the next Studio UI frame, and updates the person's drawn First steps card.
+    let stopped = call(&mut agent, s, "debug_session", json!({"op": "stop"}));
+    assert_eq!(stopped["stopped"], true);
+    let immediate = agent.read(s);
+    assert!(
+        agent_done(&immediate["display"]["first_steps"], Step::Play),
+        "{immediate}"
+    );
+    assert_eq!(immediate["display"]["first_steps"]["completed"], 2);
+    person_sees(&mut w, s, Step::Play, true);
+    w.rect_where("chip", |l, _, _| l == "First steps, 2 of 7 done");
+    let shown = agent_reads(&mut agent, s, &w, super::FIRST);
+    assert!(agent_done(&shown, Step::Play));
+
+    let docs = call(
+        &mut agent,
+        s,
+        "docs_search",
+        json!({"query": "first_steps"}),
+    );
+    let text = docs.to_string();
+    assert!(
+        text.contains("display.first_steps")
+            && text.contains("playtest_bot_run")
+            && text.contains("debug_session"),
+        "{docs}"
+    );
+
+    agent.close(s);
+    s.stop_sharing();
+}

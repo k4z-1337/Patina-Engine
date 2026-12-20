@@ -867,6 +867,14 @@ impl LentFiles for SharedMap<'_, '_> {
         Some(display.interface(self.studio, &self.activity))
     }
 
+    fn studio_first_steps(&self) -> Option<Value> {
+        Some(self.studio.first_steps.wire())
+    }
+
+    fn note_played(&mut self) {
+        self.studio.first_steps.note_played();
+    }
+
     fn held_map(&self, path: &Path) -> Option<PathBuf> {
         let held = std::iter::once(&self.studio.scene_path)
             .chain(self.studio.parked_maps.values().map(|tab| &tab.scene_path))
@@ -975,11 +983,15 @@ impl LentFiles for SharedMap<'_, '_> {
                     )
                 })?
             };
-            return Ok(OpenedMap {
+            let opened = OpenedMap {
                 origin: history.origin(),
                 revision,
                 dirty,
-            });
+            };
+            if !dry_run {
+                studio.first_steps.note_opened();
+            }
+            return Ok(opened);
         }
 
         // A new map joins the tab bar in the background. Never load into a
@@ -1021,6 +1033,7 @@ impl LentFiles for SharedMap<'_, '_> {
             rel_path: target.relative.to_owned(),
         });
         studio.parked_maps.insert(target.relative.to_owned(), tab);
+        studio.first_steps.note_opened();
         Ok(opened)
     }
 

@@ -183,3 +183,171 @@ fn partial_run_observes_only_reached_checks_and_refuses_stale_inputs() {
         Value::Bool(false)
     );
 }
+
+#[test]
+fn authored_playtest_journey_completes_the_shared_studio_first_steps_play_step() {
+    use engine_scene::first_steps::Step;
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        sync::{Arc, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    assert!(
+        Path::new(env!("CARGO_BIN_EXE_patina-studio")).is_file(),
+        "Cargo builds patina-studio before engine_editor integration tests"
+    );
+    let project = quest();
+    let private = tempfile::tempdir().unwrap();
+    let sessions = private.path().join("s");
+    let root = project.path().canonicalize().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&root).unwrap();
+    assert!(studio.first_steps().done(Step::Open));
+    assert!(!studio.first_steps().done(Step::Play));
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+
+    let session_dir = sessions.clone();
+    let shared_root = root.clone();
+    let (stdin, mut input) = io::pipe().unwrap();
+    let (output, stdout) = io::pipe().unwrap();
+    let bridge = thread::spawn(move || {
+        let grant = engine_session::Request {
+            write: true,
+            execute: true,
+            scene: None,
+        };
+        let (stream, _) = engine_session::attach_in(&session_dir, &shared_root, &grant)
+            .unwrap()
+            .unwrap();
+        engine_mcp::bridge(stream, BufReader::new(stdin), stdout).unwrap();
+    });
+    let (send, replies) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if send
+                .send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut id = 0_u32;
+    let mut rpc = |studio: &mut StudioState,
+                   input: &mut io::PipeWriter,
+                   method: &str,
+                   params: Value|
+     -> Value {
+        id += 1;
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(reply) = replies.try_recv() {
+                assert_eq!(reply["id"], id, "{reply}");
+                return reply["result"].clone();
+            }
+            assert!(Instant::now() < deadline, "shared session timed out");
+            assert!(!studio.pump_shared_session().unwrap().closed);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    let init = rpc(
+        &mut studio,
+        &mut input,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "journey-checklist", "version": "1"}
+        }),
+    );
+    assert_eq!(init["protocolVersion"], "2025-11-25");
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    input.flush().unwrap();
+
+    let rev = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({"name": "history_list", "arguments": {}}),
+    )["structuredContent"]["revision"]
+        .clone();
+
+    // A failing journey returns an error and does not tick Step::Play.
+    let failed = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {
+                "expected_revision": rev,
+                "journey": {
+                    "seed": "0",
+                    "steps": [{"op": "check", "name": "wrong", "cell": [99, 99]}]
+                }
+            }
+        }),
+    );
+    assert_eq!(failed["isError"], true, "{failed}");
+    assert!(!studio.first_steps().done(Step::Play));
+
+    // A passing authored journey completes Step::Play in Studio and on display.first_steps.
+    let passed = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {
+                "expected_revision": rev,
+                "journey": {
+                    "seed": "0",
+                    "steps": [
+                        {"op": "check", "name": "start", "cell": [2, 3]},
+                        {"op": "advance", "ticks": 5, "movement": [-1, 0]}
+                    ]
+                }
+            }
+        }),
+    );
+    assert_eq!(passed["isError"], false, "{passed}");
+    assert_eq!(passed["structuredContent"]["scenario"], "journey");
+    assert!(studio.first_steps().done(Step::Play));
+
+    let view = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({"name": "viewport", "arguments": {}}),
+    )["structuredContent"]
+        .clone();
+    assert_eq!(view["display"]["first_steps"]["completed"], 2, "{view}");
+
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(bridge.is_finished() && reader.is_finished()) {
+        assert!(Instant::now() < deadline);
+        studio.pump_shared_session();
+        thread::sleep(Duration::from_millis(1));
+    }
+    bridge.join().unwrap();
+    reader.join().unwrap();
+    studio.stop_sharing();
+}
