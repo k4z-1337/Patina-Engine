@@ -802,6 +802,51 @@ fn wide_fields_of_view_preserve_rotated_ray_endpoints() {
 }
 
 #[test]
+fn a_rolled_orthographic_view_keeps_its_top_left_corner_after_cancellation() {
+    // At the top left, the two large lateral terms nearly cancel in
+    // world X and Z. Rounding the angles can hide the depth error.
+    let camera = View3d {
+        pose: EditorPose3d {
+            position_m: [0.; 3],
+            rotation_xyzw: [
+                -0.193_196_026_932_625_94,
+                0.330_336_047_963_546_2,
+                -0.466_416_468_417_343_24,
+                0.797_501_767_134_322_5,
+            ],
+        },
+        lens: Lens3d::Orthographic { vertical_size: 20. },
+        near: 0.1,
+        far: 250.,
+        aperture: Aperture3d {
+            origin: DVec2::ZERO,
+            size: DVec2::new(1920., 1080.),
+            raster: [1920, 1080],
+        },
+    };
+    for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+        let ray = v.screen_to_ray(DVec2::ZERO).unwrap().unwrap();
+        let end = ray.point_at(ray.length_m());
+        let step = ray.direction() * 1e-7;
+        for (location, point) in [
+            ("near", ray.origin_m()),
+            ("inside near", ray.origin_m() + step),
+            ("inside far", end - step),
+            ("far", end),
+        ] {
+            let projected = v.world_to_screen(point).unwrap();
+            assert!(
+                projected.is_some_and(|p| p.abs_diff_eq(DVec2::ZERO, 1e-8)),
+                "{v:?}, {location} {point}, expected the top left, got {projected:?}"
+            );
+        }
+        for point in [ray.origin_m() - step, end + step] {
+            assert_eq!(v.world_to_screen(point).unwrap(), None);
+        }
+    }
+}
+
+#[test]
 fn wide_rasters_preserve_rotated_ray_endpoints_in_both_lenses() {
     // Roll mixes X into Y, yaw mixes X into depth. The last two rotations
     // map Z onto X exactly and almost exactly at f64 precision.
@@ -825,13 +870,8 @@ fn wide_rasters_preserve_rotated_ray_endpoints_in_both_lenses() {
     }
 }
 
-#[test]
-fn an_axis_permutation_preserves_tiny_depth_beside_a_large_offset() {
-    // Both camera precisions can represent this near distance. The last
-    // bit disappears if the rotation adds it to the lateral coordinate.
-    let step = 2_f64.powi(-33);
-    let camera = View3d {
-        near: 2_f64.powi(-10) + step,
+fn wide_orthographic_camera(rotation_xyzw: [f64; 4]) -> View3d {
+    View3d {
         lens: Lens3d::Orthographic {
             vertical_size: 2048.,
         },
@@ -839,7 +879,33 @@ fn an_axis_permutation_preserves_tiny_depth_beside_a_large_offset() {
             raster: [4093, 1],
             ..aperture()
         },
-        ..rotated_camera([0.5; 4])
+        ..rotated_camera(rotation_xyzw)
+    }
+}
+
+#[test]
+fn a_quarter_turn_keeps_the_long_axis_out_of_the_ray_origin_depth() {
+    // A 90° yaw maps (x, 0, -near) to (-near, 0, -x). Computing the
+    // diagonal as 1 - 2h² would move the origin in X by over 1e-10 m.
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let camera = wide_orthographic_camera([0., h, 0., h]);
+    for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+        let ray = v.screen_to_ray(screen(0.875, 0.5)).unwrap().unwrap();
+        let origin = ray.origin_m();
+        assert!((origin.x + v.near).abs() < 1e-12, "{v:?}, {origin}");
+        assert_eq!(origin.y, 0.);
+        assert!((origin.z + 3_143_424.).abs() < 1e-8);
+    }
+}
+
+#[test]
+fn an_axis_permutation_preserves_tiny_depth_beside_a_large_offset() {
+    // Both camera precisions can represent this near distance. The last
+    // bit disappears if the rotation adds it to the lateral coordinate.
+    let step = 2_f64.powi(-33);
+    let camera = View3d {
+        near: 2_f64.powi(-10) + step,
+        ..wide_orthographic_camera([0.5; 4])
     };
     let pixel = screen(0.875, 0.5);
     // The rotation sends local (x, y, z) to world (z, x, y).

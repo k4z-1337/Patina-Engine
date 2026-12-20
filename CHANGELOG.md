@@ -74,10 +74,12 @@ All notable changes to the engine repository are documented in this file.
   `engine_scene::viewport::geometry3d` to project a point, construct a
   clipped ray and pick the nearest oriented box. These functions leave
   scene and viewport state unchanged. `View3d::displayed` rounds the
-  camera inputs to renderer precision. Projecting a ray endpoint back
-  onto a rotated view now preserves corners that could disappear at
-  wide fields of view or high raster aspect ratios. The right and
-  bottom edges remain outside the image.
+  camera inputs to renderer precision. Rotated views now account for
+  rounding in both directions when projecting ray endpoints back to the
+  screen. This fixes missing corners in wide-angle and ultrawide views.
+  A large lateral offset combined with a tiny near distance or a narrow
+  clip interval can still hide an endpoint. The right and bottom edges
+  remain outside the image.
 
 - For perspective cameras, `Projection3d::matrix` and
   `Projection3d::near_far` now keep the supplied far plane whenever it

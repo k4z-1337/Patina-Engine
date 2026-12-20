@@ -11474,7 +11474,6 @@ sections match. The default `scene` and `script` features link
 `engine_scene`, and Codex's bisection puts the first change at C1.4a's
 `3d2713d7`, which edited its `ldtk`, `metadata` and `registry` modules
 (#5057, #5059, #5061).
-Compare later slices against `7fef8bec`.
 
 ## 3D renderer inventory
 
@@ -11613,8 +11612,21 @@ raster. A 2048 m orthographic view now preserves a depth of
 `2^-10 + 2^-33` m beside a lateral offset of 3,143,424 m. The test
 also rejects points `2^-33` m outside each plane.
 
+In a rolled 1920 × 1080 orthographic view, two large terms nearly
+cancel when constructing the ray. By the time it is projected back,
+the small world coordinates hide that source of error. The bound now
+includes both rotations. The top-left corner failed on native and WASI
+before this change and passes on both. The quarter-turn test checks
+the ray origin directly, before projection can mask any error.
+
+Keep the depth cap so that a large lateral offset cannot widen a short
+clip interval enough to include distant points. At extreme offsets the
+cap can still exclude a valid endpoint. This happens in a 2048 m high
+orthographic view with a 4093:1 raster and rotation `[0, 0.6, 0, 0.8]`
+when the near distance is 1 mm or the clip planes are 1 mm apart.
+
 Run `cargo test --locked -p engine_scene --lib viewport::geometry3d`
-and repeat with `--target wasm32-wasip1` under Wasmtime. All 35 geometry
+and repeat with `--target wasm32-wasip1` under Wasmtime. All 37 geometry
 cases passed on both targets, as did 13 `--test viewport` and 15
 `--test rotation` cases. The `game_projection` suite passed seven cases
 on native and five on WASI. In a separate native run of the two signed
@@ -11622,7 +11634,7 @@ near-unit tests, removing each normalization step failed its own test
 and left the other passing.
 
 For this branch and later comparisons, use clean `caa5f7e9` as the
-default 2D `sprites.wasm` reference (#5255). This branch matched all 19
+default 2D `sprites.wasm` reference (#5255). `060d757c` matched all 19
 sections and all 6,407,034 bytes (SHA-256
 `777970a92257464cc9a84c1c8b096a0d489fd3f5d907fd2ffb87e750e8ffe9a5`).
 Preserve the explicit coordinate diagnostics and inline camera
