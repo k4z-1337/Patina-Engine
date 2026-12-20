@@ -239,9 +239,31 @@ pub fn new_behavior_path(
     let stem = file_stem_for(name, "behavior")?;
     Ok(match place {
         BehaviorPlace::Scripts => format!("behaviors/{stem}.pscript"),
-        BehaviorPlace::Library(folder) => format!("{folder}/{stem}.pscript"),
+        BehaviorPlace::Library(folder) | BehaviorPlace::Folder(folder) => {
+            format!("{folder}/{stem}.pscript")
+        }
         BehaviorPlace::NewLibrary(library) => {
             let library = file_stem_for(library, "library")?;
+            let reserved = crate::project_files::BUILT_IN_LIBRARY
+                .rsplit('/')
+                .next()
+                .unwrap_or_default();
+            if library == reserved {
+                return Err(SceneSdkError::Io(format!(
+                    "`{reserved}` is where Patina's built-in behaviors are listed. Give the \
+                     library another name."
+                )));
+            }
+            if let Some(existing) = files.libraries().into_iter().find(|l| {
+                l.rsplit('/')
+                    .next()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&library))
+            }) {
+                return Err(SceneSdkError::Io(format!(
+                    "The library `{existing}` already exists. Choose it under In:, or give \
+                     the new library another name."
+                )));
+            }
             // Beside the libraries the project has, however it spells the folder.
             let known = files.libraries();
             let top = known
@@ -307,6 +329,13 @@ pub fn check_create_script<H: ProjectFileHost + ?Sized>(
 ) -> Result<(), SceneSdkError> {
     check_rel(host, norm)?;
     check_script_name(host, norm)?;
+    let built_in = format!("{}/", crate::project_files::BUILT_IN_LIBRARY);
+    if norm
+        .get(..built_in.len())
+        .is_some_and(|top| top.eq_ignore_ascii_case(&built_in))
+    {
+        return Err(refuse(host, BUILT_IN_READ_ONLY.to_owned()));
+    }
     if host.files().entries.contains_key(norm) {
         return Err(refuse(
             host,

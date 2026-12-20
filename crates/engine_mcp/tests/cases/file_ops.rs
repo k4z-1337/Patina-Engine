@@ -465,6 +465,30 @@ fn libraries_and_templates_over_mcp_match_studio() {
             .contains("Copy one into the project"),
         "{refusal}"
     );
+    // Nothing may be created where the built-in behaviors are listed.
+    args = json!({"op":"create","path":format!("{built_in}/mine"),"expected_revision":rev.to_string(),"dry_run":true});
+    let refusal = c.call("project_file_edit", args, false);
+    assert!(
+        refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("Copy one into the project"),
+        "{refusal}"
+    );
+    // `template` is also `sample`'s map id, so the advertised schema keeps it a string.
+    let tools = c.rpc("tools/list", json!({}));
+    let edit_tool = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "project_file_edit")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        edit_tool["inputSchema"]["properties"]["template"],
+        json!({"type":"string"}),
+        "{edit_tool}"
+    );
     args = json!({"op":"create","path":"x","template":"dragon","expected_revision":rev.to_string(),"dry_run":true});
     let refusal = c.call("project_file_edit", args, false);
     assert_eq!(refusal["code"], "invalid_arguments");

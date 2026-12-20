@@ -409,20 +409,19 @@ impl FileIntent {
 /// Where a new behavior made from the folder `folder`'s menu goes: the project's scripts, or
 /// the library the folder is.
 fn folder_place(studio: &StudioState, folder: &str) -> Option<BehaviorPlace> {
-    if folder == "Scripts" || folder.starts_with("Scripts/") {
+    if folder == "Scripts" {
         return Some(BehaviorPlace::Scripts);
     }
     if folder == "Libraries" {
         return Some(BehaviorPlace::NewLibrary(String::new()));
     }
-    let name = folder.strip_prefix("Libraries/")?;
-    let name = name.split('/').next()?;
-    studio
-        .files
-        .libraries()
-        .into_iter()
-        .find(|l| l.rsplit('/').next() == Some(name))
-        .map(BehaviorPlace::Library)
+    // The folder itself, wherever it is: a library's own folder, or one inside it or Scripts.
+    let dir = studio.files.folder_dir(folder)?;
+    Some(if studio.files.libraries().contains(&dir) {
+        BehaviorPlace::Library(dir)
+    } else {
+        BehaviorPlace::Folder(dir)
+    })
 }
 
 fn folder_menu(ui: &mut Ui, place: BehaviorPlace, action: &mut Option<FileIntent>) {
@@ -949,7 +948,7 @@ fn draw_new_behavior(
     let libraries = studio.files.libraries();
     let chosen = BehaviorTemplateKind::from_slug(&template)
         .unwrap_or(BehaviorTemplateKind::TalkingCharacter);
-    let path = engine_scene::file_ops::new_behavior_path(&studio.files, &name, &place);
+    let shown = engine_scene::file_ops::new_behavior_path(&studio.files, &name, &place);
     Frame::NONE
         .fill(p.bg_raised)
         .corner_radius(5.)
@@ -999,6 +998,7 @@ fn draw_new_behavior(
                 BehaviorPlace::Library(folder) => {
                     format!("Library {}", folder.rsplit('/').next().unwrap_or(folder))
                 }
+                BehaviorPlace::Folder(dir) => format!("Folder {dir}"),
                 BehaviorPlace::NewLibrary(_) => "A new library".to_owned(),
             };
             egui::ComboBox::from_id_salt("patina_files_new_behavior_place")
@@ -1006,6 +1006,9 @@ fn draw_new_behavior(
                 .selected_text(format!("In: {}", where_label(&place)))
                 .show_ui(ui, |ui| {
                     let mut choices = vec![BehaviorPlace::Scripts];
+                    if let BehaviorPlace::Folder(_) = &place {
+                        choices.push(place.clone());
+                    }
                     choices.extend(libraries.iter().cloned().map(BehaviorPlace::Library));
                     choices.push(BehaviorPlace::NewLibrary(String::new()));
                     for choice in choices {
@@ -1037,7 +1040,7 @@ fn draw_new_behavior(
                     .size(12.)
                     .color(p.text_secondary),
             );
-            match &path {
+            match &shown {
                 Ok(path) => ui.label(
                     RichText::new(format!("Creates {path}"))
                         .size(12.)
@@ -1055,17 +1058,25 @@ fn draw_new_behavior(
                 ui.spacing_mut().button_padding.x = 6.;
                 confirm |= ui
                     .add_enabled(
-                        path.is_ok(),
+                        shown.is_ok(),
                         egui::Button::new(RichText::new("Create").size(13.).color(p.accent_text)),
                     )
                     .clicked();
                 cancel = ui.button(RichText::new("Cancel").size(13.)).clicked();
             });
         });
+    // From what the boxes hold now: a key typed with Enter in one frame counts.
+    let chosen = BehaviorTemplateKind::from_slug(&template).unwrap_or(chosen);
     let created = confirm
-        && path
-            .as_ref()
-            .is_ok_and(|path| studio.create_project_script_from(path, chosen).is_ok());
+        && match engine_scene::file_ops::new_behavior_path(&studio.files, &name, &place)
+            .and_then(|path| studio.create_project_script_from(&path, chosen))
+        {
+            Ok(_) => true,
+            Err(error) => {
+                report(studio, &error);
+                false
+            }
+        };
     if cancel || created {
         studio.files.pending_file_dialog = None;
         studio.files.request_tree_focus = cancel;
@@ -1481,6 +1492,38 @@ mod browser_tests {
         ));
         studio.files.set_filter(String::new());
         assert_eq!(studio.files.selected_row_key, before);
+    }
+
+    /// A folder's **New behavior here…** puts the behavior in that very folder: the project's
+    /// scripts, a library, or a folder inside either.
+    #[test]
+    fn a_folder_menu_creates_in_that_folder() {
+        let mut studio = StudioState::new_with_sample();
+        for path in [
+            "behaviors/ai/brain.pscript",
+            "libraries/village/greeter.pscript",
+            "libraries/village/npc/a.pscript",
+        ] {
+            studio.files.register_script_entry(path, false);
+        }
+        let place = |folder: &str| folder_place(&studio, folder);
+        assert_eq!(place("Scripts"), Some(BehaviorPlace::Scripts));
+        assert_eq!(
+            place("Scripts/ai"),
+            Some(BehaviorPlace::Folder("behaviors/ai".into()))
+        );
+        assert_eq!(
+            place("Libraries/village"),
+            Some(BehaviorPlace::Library("libraries/village".into()))
+        );
+        assert_eq!(
+            place("Libraries/village/npc"),
+            Some(BehaviorPlace::Folder("libraries/village/npc".into()))
+        );
+        assert_eq!(
+            place("Libraries"),
+            Some(BehaviorPlace::NewLibrary(String::new()))
+        );
     }
 
     /// What a person types in the new behavior card goes to a project path, beside the
@@ -2827,8 +2870,21 @@ fn built_in_behaviors(ui: &mut Ui, studio: &mut StudioState) {
                 });
             }
         });
-    if let Some(kind) = copy {
-        let _ = studio.copy_built_in_behavior(kind);
+    if let Some(kind) = copy
+        && let Err(error) = studio.copy_built_in_behavior(kind)
+    {
+        report(studio, &error);
+    }
+}
+
+/// Shows why a create was refused, unless the refusal already said so.
+fn report(studio: &mut StudioState, error: &engine_scene::SceneSdkError) {
+    if studio.last_error_banner.is_none() {
+        let words = match error {
+            engine_scene::SceneSdkError::Io(words) => words.clone(),
+            other => other.to_string(),
+        };
+        studio.last_error_banner = Some(words);
     }
 }
 

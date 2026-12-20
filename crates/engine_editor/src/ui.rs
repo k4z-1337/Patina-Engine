@@ -9219,7 +9219,30 @@ pub(crate) mod place_browser_tests {
         );
         assert_eq!(studio.scripts.active_script.as_deref(), Some(copy));
 
-        for path in [copy, second, first] {
+        // A name typed with Enter in one frame is the name used.
+        panel.click(&mut studio, "Create a behavior or library");
+        panel.click(&mut studio, "New behavior…");
+        panel.frame(
+            &mut studio,
+            vec![
+                egui::Event::Text("Inn".into()),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let inn = "behaviors/inn.pscript";
+        assert!(
+            root.join(inn).exists(),
+            "{:?}",
+            studio.files.pending_file_dialog
+        );
+
+        for path in [inn, copy, second, first] {
             studio.undo_file_operation().unwrap();
             assert!(!root.join(path).exists(), "{path}");
             assert!(!studio.files.entries.contains_key(path), "{path}");

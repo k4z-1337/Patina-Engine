@@ -729,14 +729,6 @@ pub fn tools() -> Vec<Tool> {
             }
             "scene_validate" => t.input = crate::validate::input_schema(),
             "debug_pins" => crate::debugger::extend_pins_schema(&mut t.input),
-            // The single-page list keeps its budget; legacy clients may still send it.
-            "project_file_edit" => {
-                let ids: Vec<_> = engine_script::cards::BehaviorTemplateKind::ALL
-                    .iter()
-                    .map(|t| t.slug())
-                    .collect();
-                t.input["properties"]["template"] = json!({"enum": ids});
-            }
             "playtest_bot_run" => {
                 let scenario = t.input.take();
                 t.input = json!({"type":"object","oneOf":[scenario,engine_playtest::journey::request_schema()]});
