@@ -11494,3 +11494,35 @@ at `3d2713d7` stayed identical to that base.
 Since the landing, CI and `tools/verify_local.py` lint `engine_assets` with
 `mesh3d` natively and for `wasm32-unknown-unknown`, and run its library
 tests natively and on `wasm32-wasip1`.
+
+## Static GLB admission
+
+On `codex-3d1-s2-glb` after syncing to `ecb08895`, use
+`engine_mesh::gltf_loader::decode_authored_glb` for a static, self-contained
+glTF 2.0 mesh. The result preserves source indices and reports ignored
+optional features by path. Resolve each primitive through
+`document.mesh_material_indices[mesh][submesh.material_slot]`.
+Use `GltfError::authored_refusal()` for policy errors. Existing parser,
+PNG and geometry errors retain their typed variants.
+
+Call `check_glb_file_bytes` before allocation and on the running stream
+length. The whole file limit is 160 MiB, including padding. The existing
+16 MiB JSON, 128 MiB buffer, 32 MiB compressed PNG and 128 MiB decoded
+image totals still apply. The generic `load_glb_from_bytes` path remains
+separate. No project format or editor operation changes.
+
+All 59 `engine_mesh` tests passed on native and on `wasm32-wasip1` under
+Wasmtime, including 22 authored GLB cases. A separate full-size input
+probe on both targets admitted 167,772,160 bytes and refused one extra
+byte even with the smaller header. The generic loader's 15 fresh WASI
+memory cases passed with the harness's Node 24 runner. The largest
+instance reached 508,231,680 bytes. Use the pinned runner for that
+harness. The default Node 20 process exited with signal 11.
+The default `sprites.wasm` matched `7fef8bec` in all 19 sections and
+all 6,407,034 bytes.
+
+Studio and MCP import, asset registration and rendered output remain
+separate work. The decoded material retains a
+negative normal scale or a mask cutoff above one. The existing GPU uniform
+conversion clamps those values, so the decoder alone cannot establish
+visual fidelity for them.
