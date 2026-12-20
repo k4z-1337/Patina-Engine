@@ -23,7 +23,7 @@ const MAX_PAGE: usize = 512;
 pub(super) fn scan(root: &Path, active_rel: &str) -> ProjectExplorerState {
     let mut files = ProjectExplorerState::new_with_sample();
     if !engine_scene::project::include_sample_assets(root) {
-        files.entries.clear();
+        files.drop_sample_entries();
     }
     files.scan_project_directory(root, active_rel);
     files
@@ -57,6 +57,8 @@ struct Edit {
     path: Option<String>,
     new_name: Option<String>,
     folder: Option<String>,
+    /// `create`'s starting template: a `behavior_templates` id from `project_files`.
+    template: Option<String>,
 }
 
 impl Edit {
@@ -82,6 +84,7 @@ impl Edit {
             path: None,
             new_name: None,
             folder: None,
+            template: None,
         })
     }
 
@@ -95,6 +98,45 @@ impl Edit {
     }
 }
 
+/// The behaviors that come with Patina, as Studio's Built-in behaviors page and **+ New** card
+/// offer them: `create` starts from the one whose `id` it is given as `template`.
+fn behavior_templates() -> Vec<Value> {
+    engine_script::cards::BehaviorTemplateKind::ALL
+        .iter()
+        .map(|t| json!({"id": t.slug(), "label": t.label(), "summary": t.summary()}))
+        .collect()
+}
+
+/// The template `create` starts from: `template` (Talking character when absent).
+fn template_for(a: &Edit) -> Result<engine_script::cards::BehaviorTemplateKind, Value> {
+    if a.template.is_some() && !matches!(a.op, Op::Create) {
+        return Err(failure(
+            "invalid_arguments",
+            "Only create starts from a template.",
+            "template",
+            "Leave template out, or send it with op create.",
+        ));
+    }
+    let Some(slug) = &a.template else {
+        return Ok(engine_script::cards::BehaviorTemplateKind::TalkingCharacter);
+    };
+    engine_script::cards::BehaviorTemplateKind::from_slug(slug).ok_or_else(|| {
+        let ids: Vec<_> = engine_script::cards::BehaviorTemplateKind::ALL
+            .iter()
+            .map(|t| t.slug())
+            .collect();
+        let mut error = failure(
+            "invalid_arguments",
+            format!("No behavior template is called `{slug}`."),
+            "template",
+            "Use an id from project_files.behavior_templates.",
+        );
+        error["expected"] = json!(ids);
+        error["actual"] = json!(slug);
+        error
+    })
+}
+
 fn kind_name(kind: ProjectItemKind) -> &'static str {
     match kind {
         ProjectItemKind::Folder => "folder",
@@ -103,7 +145,6 @@ fn kind_name(kind: ProjectItemKind) -> &'static str {
         ProjectItemKind::Sprite => "sprite",
         ProjectItemKind::Sound => "sound",
         ProjectItemKind::Prefab => "prefab",
-        ProjectItemKind::EditableLibrary => "library",
         ProjectItemKind::InstalledLibrary => "installed_library",
     }
 }
@@ -612,6 +653,7 @@ impl Session {
             .collect();
         Ok(json!({
             "map_creation": engine_scene::ComponentRegistry::map_creation_schema(),
+            "behavior_templates": behavior_templates(),
             "entries": entries,
             "next_after": next_after,
             "scan_notes": notes,
@@ -841,6 +883,7 @@ fn file_action<H: ProjectFileHost + ?Sized>(
     a: &Edit,
     open_map: &str,
 ) -> Result<(&'static str, Value), Value> {
+    let template = template_for(a)?;
     Ok(match a.op {
         Op::Map(ref command) => maps::create(host, command, a.dry_run)?,
         Op::Create => {
@@ -848,13 +891,14 @@ fn file_action<H: ProjectFileHost + ?Sized>(
             let norm = file_ops::new_script_path(path).map_err(|e| refusal(&e, "path"))?;
             if a.dry_run {
                 file_ops::check_create_script(host, &norm).map_err(|e| refusal(&e, "path"))?;
-                ("Create script", json!({"path": norm}))
             } else {
-                let source = engine_script::TALKING_CHARACTER_TEMPLATE;
-                let norm =
-                    file_ops::create_script(host, path, source).map_err(|e| refusal(&e, "path"))?;
-                ("Create script", json!({"path": norm}))
+                let source = template.template_source();
+                file_ops::create_script(host, path, source).map_err(|e| refusal(&e, "path"))?;
             }
+            (
+                "Create script",
+                json!({"path": norm, "template": template.slug()}),
+            )
         }
         Op::Rename | Op::Move => {
             let path = required(a.path.as_ref(), "path")?;

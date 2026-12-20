@@ -9076,6 +9076,115 @@ pub(crate) mod place_browser_tests {
         )
     }
 
+    /// #5343: from Files alone, a person makes a library with its first behavior from a chosen
+    /// template, adds a behavior to it from its folder's menu, opens the Built-in behaviors,
+    /// reads why they are locked and copies one into the project; Undo File Action takes each
+    /// back.
+    #[test]
+    fn files_makes_libraries_and_behaviors_and_copies_a_built_in() {
+        use crate::script_workspace::BehaviorTemplateKind;
+        let project = meadowbrook();
+        let root = project.path();
+        let mut studio = StudioState::new_with_sample();
+        studio.open_project_directory(root).unwrap();
+        let mut panel = Window::files();
+        panel.frame(&mut studio, Vec::new());
+
+        panel.click(&mut studio, "Create a behavior or library");
+        panel.click(&mut studio, "New library…");
+        // The card asks for the library's name, then its first behavior's; the behavior's box
+        // has the focus.
+        panel.type_text(&mut studio, "Shop Keeper");
+        let boxes = panel.rects_where(|_, _, text_input| text_input);
+        panel.click_at(&mut studio, boxes[0].center(), egui::PointerButton::Primary);
+        panel.type_text(&mut studio, "Village");
+        let shown = panel
+            .rect_where("template picker", |_, v, _| {
+                v == Some("Start from: Talking character")
+            })
+            .center();
+        panel.click_at(&mut studio, shown, egui::PointerButton::Primary);
+        let choice = panel
+            .rect_where("template choice", |l, v, _| {
+                l == BehaviorTemplateKind::SupplyCounter.label()
+                    || v == Some(BehaviorTemplateKind::SupplyCounter.label())
+            })
+            .center();
+        panel.click_at(&mut studio, choice, egui::PointerButton::Primary);
+        panel.wait(&mut studio, 1);
+        assert!(
+            panel
+                .nodes
+                .iter()
+                .any(|n| n.1.as_deref() == Some("Creates libraries/village/shop_keeper.pscript")),
+            "{:?}",
+            panel.nodes
+        );
+        panel.click(&mut studio, "Create");
+        let first = "libraries/village/shop_keeper.pscript";
+        assert_eq!(
+            std::fs::read_to_string(root.join(first)).unwrap(),
+            BehaviorTemplateKind::SupplyCounter.template_source()
+        );
+        assert!(studio.files.pending_file_dialog.is_none());
+        assert_eq!(studio.scripts.active_script.as_deref(), Some(first));
+        assert_eq!(studio.files.libraries(), ["libraries/village"]);
+        assert_eq!(
+            studio.files.entries[first].parent_folder,
+            "Libraries/village"
+        );
+
+        // The library's folder row offers a behavior in it.
+        panel.frame(&mut studio, Vec::new());
+        let row = panel
+            .rect_where("village row", |l, _, _| l.starts_with("village ("))
+            .center();
+        panel.click_at(&mut studio, row, egui::PointerButton::Secondary);
+        panel.click(&mut studio, "New behavior here…");
+        panel.type_text(&mut studio, "Baker");
+        // Frames pass, as they do between a person's key presses and clicks.
+        panel.wait(&mut studio, 3);
+        panel.click(&mut studio, "Create");
+        let second = "libraries/village/baker.pscript";
+        assert_eq!(
+            std::fs::read_to_string(root.join(second)).unwrap(),
+            BehaviorTemplateKind::TalkingCharacter.template_source()
+        );
+
+        // A project opened again lists its library from disk.
+        let mut reopened = StudioState::new_with_sample();
+        reopened.open_project_directory(root).unwrap();
+        assert_eq!(reopened.files.libraries(), ["libraries/village"]);
+        assert!(reopened.files.entries.contains_key(second));
+
+        // The built-in behaviors say why they are locked and copy one in.
+        studio.open_project_file(engine_scene::project_files::BUILT_IN_LIBRARY);
+        let mut window = studio_window();
+        window.wait(&mut studio, 2);
+        assert!(
+            window.nodes.iter().any(|n| n.1.as_deref().is_some_and(
+                |v| v.contains("locked so that updating Patina never changes your game")
+            )),
+            "{:?}",
+            window.nodes
+        );
+        window.click(&mut studio, "Copy Talking character to project");
+        // `guide.pscript` is the sample's own; the copy takes the next free name.
+        let copy = "behaviors/guide_2.pscript";
+        assert_eq!(
+            std::fs::read_to_string(root.join(copy)).unwrap(),
+            BehaviorTemplateKind::TalkingCharacter.template_source()
+        );
+        assert_eq!(studio.scripts.active_script.as_deref(), Some(copy));
+
+        for path in [copy, second, first] {
+            studio.undo_file_operation().unwrap();
+            assert!(!root.join(path).exists(), "{path}");
+            assert!(!studio.files.entries.contains_key(path), "{path}");
+        }
+        assert!(studio.files.libraries().is_empty());
+    }
+
     #[test]
     fn closing_in_the_paste_frame_preserves_the_edit_until_explicit_discard() {
         use egui::{

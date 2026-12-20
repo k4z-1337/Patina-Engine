@@ -47,6 +47,30 @@ impl BehaviorTemplateKind {
         Self::EmptyScript,
     ];
 
+    /// Stable name agents and files use for this template (`"talking_character"`).
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::TalkingCharacter => "talking_character",
+            Self::StewardTrial => "steward_trial",
+            Self::MilestoneLedger => "milestone_ledger",
+            Self::ApproachAnchor => "approach_anchor",
+            Self::ApproachSignpost => "approach_signpost",
+            Self::SupplyCounter => "supply_counter",
+            Self::RestWaystation => "rest_waystation",
+            Self::RosterGate => "roster_gate",
+            Self::ReconnectDigest => "reconnect_digest",
+            Self::ErrandNoticeBoard => "errand_notice_board",
+            Self::PracticeTrial => "practice_trial",
+            Self::ToggleMarker => "toggle_marker",
+            Self::EmptyScript => "empty_script",
+        }
+    }
+
+    /// The template named `slug`, if there is one.
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.slug() == slug)
+    }
+
     /// Human-friendly picker title.
     pub const fn label(self) -> &'static str {
         match self {
@@ -125,5 +149,22 @@ impl BehaviorTemplateKind {
             Self::ToggleMarker => super::TOGGLE_MARKER_TEMPLATE,
             Self::EmptyScript => super::EMPTY_SCRIPT_TEMPLATE,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BehaviorTemplateKind;
+
+    /// Agents name templates by slug (MCP `project_file_edit` `create`'s `template`): each is
+    /// its own, and names its template back.
+    #[test]
+    fn every_template_has_its_own_slug() {
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in BehaviorTemplateKind::ALL {
+            assert!(seen.insert(kind.slug()), "{}", kind.slug());
+            assert_eq!(BehaviorTemplateKind::from_slug(kind.slug()), Some(kind));
+        }
+        assert_eq!(BehaviorTemplateKind::from_slug("Talking character"), None);
     }
 }

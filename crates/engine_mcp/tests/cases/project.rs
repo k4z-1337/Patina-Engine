@@ -115,9 +115,13 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     studio.open_staged_project(&studio_root, &draft).unwrap();
     assert!(studio.doc.entities.is_empty());
     assert_eq!(studio.files.project_name, "Paper town");
+    // Every project lists the built-in behaviors, to copy one in; nothing else is listed.
     assert_eq!(
         studio.files.entries.keys().collect::<Vec<_>>(),
-        ["scenes/main.scene.json"]
+        [
+            engine_scene::project_files::BUILT_IN_LIBRARY,
+            "scenes/main.scene.json"
+        ]
     );
     // The starter prefabs resolve, as in every project, but Place offers none of them here.
     assert!(!studio.place_offers_starter);
@@ -134,7 +138,7 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     }
     studio.open_project_directory(&root).unwrap();
     assert_eq!(studio.doc.tile_size, 12);
-    assert_eq!(studio.files.entries.len(), 1);
+    assert_eq!(studio.files.entries.len(), 2);
     studio.open_sample_scene();
     assert!(studio.prefabs.get("npc.ranger").is_some());
     assert!(studio.place_offers_starter, "the person picked the sample");
