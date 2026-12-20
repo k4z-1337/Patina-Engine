@@ -1172,7 +1172,8 @@ mod tests {
             window.rect_where("typed name", |_, v, _| v == Some("Untitled Project"));
             window.click(&mut studio, template.title());
             copy_summary(&mut window);
-            // Unsaved work is refused before anything is copied.
+            // Unsaved work in a warm session is refused before anything is copied.
+            studio.cold_welcome_active = false;
             let at = glam::IVec2::ZERO;
             let old = studio.doc.layer("Ground").unwrap().get_tile(at);
             let other = if old == 3 { 1 } else { 3 };
@@ -1671,6 +1672,81 @@ mod tests {
         assert_eq!(
             recent_studio.files.project_root.as_deref(),
             Some(abs_recent_a.as_path())
+        );
+
+        // #5159 Important 1 & 2: While cold Welcome is active, the title-bar `Map` menu and
+        // `guard_map_edit` / `set_scene_property` refuse mutating the hidden placeholder map, and
+        // clicking a Recent project row on cold Welcome opens the project and dismisses StartScreen.
+        let mut cold_recent = StudioState::new_with_sample();
+        cold_recent.recent_projects = vec![crate::RecentProjectEntry {
+            name: "Cold Recent".into(),
+            path: abs_recent_a.display().to_string(),
+            opened_label: "Just now".into(),
+            is_missing: false,
+        }];
+        cold_recent.open_modal(StudioModal::StartScreen);
+        assert!(cold_recent.should_return_to_welcome());
+
+        let cold_edit_err = cold_recent
+            .set_scene_property(
+                "game_projection",
+                Some(serde_json::json!("isometric_2_to_1")),
+            )
+            .expect_err("guard_map_edit must refuse map edits while cold Welcome is active");
+        assert!(
+            cold_edit_err
+                .to_string()
+                .contains("Open or create a project before"),
+            "{cold_edit_err}"
+        );
+        assert!(!cold_recent.has_any_unsaved_changes());
+        assert_eq!(cold_recent.undo.undo_len(), 0);
+        cold_recent.last_error_banner = None;
+
+        let draw_full: crate::ui::place_browser_tests::DrawPanel = |ui, _, studio, state| {
+            draw_studio_ui(
+                ui,
+                studio,
+                state,
+                TextureId::default(),
+                TextureId::default(),
+                0.,
+            );
+        };
+        let mut cold_map_win = Window::new(draw_full, vec2(1440., 900.));
+        cold_map_win.wait(&mut cold_recent, 2);
+        cold_map_win.click(&mut cold_recent, "Map");
+        cold_map_win.wait(&mut cold_recent, 1);
+        cold_map_win.click(&mut cold_recent, "Game · Diamond isometric");
+        cold_map_win.wait(&mut cold_recent, 1);
+        assert_eq!(
+            cold_recent.game_projection(),
+            engine_scene::viewport::GridProjection::Orthogonal,
+            "disabled Map menu on cold Welcome must not mutate hidden placeholder map"
+        );
+        assert!(!cold_recent.has_any_unsaved_changes());
+
+        let mut cold_recent_win = Window::new(draw_full, vec2(1440., 900.));
+        cold_recent_win.wait(&mut cold_recent, 2);
+        let recent_btn = format!(
+            "Open recent project Cold Recent ({})",
+            abs_recent_a.display()
+        );
+        cold_recent_win.click(&mut cold_recent, &recent_btn);
+        cold_recent_win.wait(&mut cold_recent, 2);
+        assert_eq!(
+            cold_recent.files.project_root.as_deref(),
+            Some(abs_recent_a.as_path())
+        );
+        assert_eq!(
+            cold_recent.modal, None,
+            "clicking a Recent row on cold Welcome must dismiss StartScreen"
+        );
+        assert!(!cold_recent.should_return_to_welcome());
+        assert_ne!(
+            cold_recent_win.ui_state().drawn_surface,
+            Some("start"),
+            "opened project workspace must draw instead of StartScreen"
         );
     }
 }

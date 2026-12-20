@@ -1183,27 +1183,31 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
         });
 
         ui.menu_button("Map", |ui| {
-            if ui.button("Fit Map in Viewport  (Home)").clicked() {
-                studio.execute_command_action(CommandAction::ResetCameraView);
-                ui.close();
-            }
-            ui.separator();
-            draw_game_projection_menu(ui, studio);
-            ui.separator();
-            draw_projection_menu(ui, studio);
-            ui.separator();
-            if ui.button("Edit Ground Layer  (Alt+1)").clicked() {
-                studio.execute_command_action(CommandAction::SelectLayerGround);
-                ui.close();
-            }
-            if ui.button("Edit Decor Layer  (Alt+2)").clicked() {
-                studio.execute_command_action(CommandAction::SelectLayerDecor);
-                ui.close();
-            }
-            if ui.button("Edit Collision Layer  (Alt+3)").clicked() {
-                studio.execute_command_action(CommandAction::SelectLayerCollision);
-                ui.close();
-            }
+            let cold_welcome = studio.should_return_to_welcome()
+                || (ui_state.new_project.is_open() && !studio.has_open_workspace());
+            ui.add_enabled_ui(!cold_welcome, |ui| {
+                if ui.button("Fit Map in Viewport  (Home)").clicked() {
+                    studio.execute_command_action(CommandAction::ResetCameraView);
+                    ui.close();
+                }
+                ui.separator();
+                draw_game_projection_menu(ui, studio);
+                ui.separator();
+                draw_projection_menu(ui, studio);
+                ui.separator();
+                if ui.button("Edit Ground Layer  (Alt+1)").clicked() {
+                    studio.execute_command_action(CommandAction::SelectLayerGround);
+                    ui.close();
+                }
+                if ui.button("Edit Decor Layer  (Alt+2)").clicked() {
+                    studio.execute_command_action(CommandAction::SelectLayerDecor);
+                    ui.close();
+                }
+                if ui.button("Edit Collision Layer  (Alt+3)").clicked() {
+                    studio.execute_command_action(CommandAction::SelectLayerCollision);
+                    ui.close();
+                }
+            });
         });
 
         ui.menu_button("Help", |ui| {

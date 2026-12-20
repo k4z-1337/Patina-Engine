@@ -22,9 +22,9 @@ All notable changes to the engine repository are documented in this file.
   projects (including mixed-case `.Scene.Json` suffixes across Studio,
   manifests, upgrades and `patina-mcp`, with a **Project upgrade** offer when
   files or a missing manifest need upgrading; `patina-mcp --project` without
-  `--scene` opens `project_upgrade` until `default_scene` is present or
-  `--scene` is supplied), and opening **Project upgrade** alone for mapless
-  upgradeable or interrupted folders.
+  `--scene` opens `project_upgrade` when there is something to upgrade, and
+  otherwise asks for `--scene` when `default_scene` is absent), and opening
+  **Project upgrade** alone for mapless upgradeable or interrupted folders.
 
 - Rust callers can use `engine_core::editor_camera3d::default_pose` and
   `engine_scene::viewport::geometry3d` to project a point, construct a

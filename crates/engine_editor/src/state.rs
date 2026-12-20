@@ -2090,7 +2090,12 @@ impl StudioState {
             });
             return Ok(());
         }
-        self.cancel_modal();
+        let return_to_welcome = self.should_return_to_welcome();
+        if return_to_welcome {
+            self.dismiss_modal_for_picker();
+        } else {
+            self.cancel_modal();
+        }
         // Marks the banner so that what the open writes there is told from what was showing: a
         // refusal writes its own words (the dialog's path leaves them), a fresh open clears it,
         // and a reopen or a failure leaves it as it was. (Nothing in the open reads the banner.)
@@ -2103,6 +2108,9 @@ impl StudioState {
                 Err(err) => Some(err.to_string()),
                 Ok(()) => showing,
             };
+        }
+        if opened.is_err() && return_to_welcome && !self.upgrade_prompt {
+            self.open_modal(StudioModal::StartScreen);
         }
         opened
     }
@@ -2542,7 +2550,6 @@ impl StudioState {
                 d.discard();
             }
             self.prefab_drafts.discard_all();
-            self.parked_maps.retain(|_, m| !m.dirty());
             self.modal = None;
             return Ok(());
         }
@@ -2575,10 +2582,10 @@ impl StudioState {
                 d.discard();
             }
             self.prefab_drafts.discard_all();
-            self.parked_maps.retain(|_, m| !m.dirty());
             #[cfg(not(target_family = "wasm"))]
             self.discard_unsaved_drafts();
             if leaving_project {
+                self.parked_maps.clear();
                 self.reset_document_history(true);
             }
         }
@@ -3570,6 +3577,11 @@ impl StudioState {
     /// Check before staging an edit (including creating a script for a new behavior).
     /// A rejected drag or keyboard action also needs a visible reason.
     pub(crate) fn guard_map_edit(&mut self, action: &str) -> Result<(), SceneSdkError> {
+        if self.should_return_to_welcome() {
+            let msg = format!("Open or create a project before '{action}'.");
+            self.last_error_banner = Some(msg.clone());
+            return Err(SceneSdkError::Io(msg));
+        }
         self.guard_not_playing(action)?;
         #[cfg(not(target_family = "wasm"))]
         self.check_active_lease(None, false)?;
@@ -8475,6 +8487,10 @@ end
             });
             self.scripts.surface = WorkspaceSurface::Map;
             self.dismiss_upgrade_recovery();
+            self.cold_welcome_active = false;
+            if matches!(self.modal, Some(StudioModal::StartScreen)) {
+                self.modal = None;
+            }
             return Ok(());
         }
         if self.has_any_unsaved_changes() {
@@ -8589,6 +8605,9 @@ end
         );
         self.upgrade_recovery_root = None;
         self.cold_welcome_active = false;
+        if matches!(self.modal, Some(StudioModal::StartScreen)) {
+            self.modal = None;
+        }
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         self.refresh_project_upgrade_offer();
