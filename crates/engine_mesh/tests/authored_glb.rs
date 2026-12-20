@@ -632,28 +632,24 @@ fn source_lengths_are_checked_before_narrowing_including_the_header_and_actual_b
         let error = check_glb_file_bytes(n).unwrap_err();
         let detail = error.authored_refusal().unwrap();
         assert_eq!(detail.code, "glb_file_too_large");
-        assert_eq!(detail.path, "byteLength");
+        assert_eq!(detail.path, "file");
         assert_eq!(detail.expected, "at most 160 MiB");
         assert_eq!(detail.got, n.to_string());
     }
     let mut bytes = glb(&model());
     bytes.extend_from_slice(&[0; 4]);
     assert!(decode_glb_bytes(&bytes).is_ok());
-    assert!(matches!(
-        decode_authored_glb(&bytes),
-        Err(GltfError::InvalidGlbHeader(_))
-    ));
+    refused_bytes(&bytes, "glb_length_mismatch", "header.length");
     bytes[8..12].copy_from_slice(&u32::try_from(CAP).unwrap().to_le_bytes());
+    refused_bytes(&bytes, "glb_length_mismatch", "header.length");
     assert!(matches!(
-        decode_authored_glb(&bytes),
+        decode_glb_bytes(&bytes),
         Err(GltfError::InvalidGlbHeader(_))
     ));
     bytes[8..12].copy_from_slice(&u32::try_from(CAP + 1).unwrap().to_le_bytes());
     for source in [&bytes[..12], &bytes] {
-        let error = decode_authored_glb(source).unwrap_err();
+        let error = refused_bytes(source, "glb_file_too_large", "header.length");
         let detail = error.authored_refusal().unwrap();
-        assert_eq!(detail.code, "glb_file_too_large");
-        assert_eq!(detail.path, "byteLength");
         assert_eq!(detail.got, (CAP + 1).to_string());
         assert!(matches!(
             decode_glb_bytes(source),
@@ -662,17 +658,43 @@ fn source_lengths_are_checked_before_narrowing_including_the_header_and_actual_b
     }
 }
 
+#[test]
+#[ignore = "allocates 160 MiB + 1 to prove the received-byte limit on a real slice"]
+fn received_size_limit_precedes_a_smaller_declared_length() {
+    let received = MAX_GLB_FILE_BYTES.checked_add(1).unwrap();
+    let mut bytes = glb(&model());
+    let end_of_bin = bytes.len();
+    // Keep the valid, much smaller header length as the backing slice grows.
+    bytes.resize(usize::try_from(received).unwrap(), 0);
+    let cap = usize::try_from(MAX_GLB_FILE_BYTES).unwrap();
+    refused_bytes(&bytes[..cap], "glb_length_mismatch", "header.length");
+    let error = refused_bytes(&bytes, "glb_file_too_large", "file");
+    assert_eq!(error.authored_refusal().unwrap().got, received.to_string());
+    decode_glb_bytes(&bytes).unwrap();
+
+    // Use the same allocation to prove that the limit itself is inclusive.
+    // An opaque chunk fills the file without exceeding the smaller BIN limit.
+    let exact = &mut bytes[..cap];
+    update_file_length(exact);
+    let (header, payload) = exact[end_of_bin..].split_at_mut(8);
+    header[..4].copy_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    header[4..].copy_from_slice(b"XTRA");
+    let result = decode_authored_glb(exact).unwrap();
+    assert_eq!(result.document.meshes.len(), 1);
+    assert_eq!(result.diagnostics.len(), 1);
+    assert_eq!(result.diagnostics[0].path, "chunks[2]");
+}
+
+const EXTRA_CHUNK: &[u8] = b"\x04\0\0\0XTRAdata";
+
 fn update_file_length(bytes: &mut [u8]) {
     let len = u32::try_from(bytes.len()).unwrap();
     bytes[8..12].copy_from_slice(&len.to_le_bytes());
 }
 
-fn only_authored_rejects_framing(bytes: &[u8]) {
+fn only_authored_rejects_framing(bytes: &[u8], code: &str, path: &str) {
     decode_glb_bytes(bytes).unwrap();
-    assert!(matches!(
-        decode_authored_glb(bytes),
-        Err(GltfError::InvalidGlbHeader(_))
-    ));
+    refused_bytes(bytes, code, path);
 }
 
 #[test]
@@ -681,16 +703,19 @@ fn authored_chunks_require_aligned_complete_headers_and_unique_ordered_payloads(
     let bin = original.len().checked_sub(8 + 36).unwrap();
     assert_eq!(&original[bin..][..8], b"\x24\0\0\0BIN\0");
     // A complete, aligned unknown chunk is allowed after the core chunks.
-    let extra = b"\x04\0\0\0XTRAdata";
     let mut extended = original.clone();
-    extended.extend_from_slice(extra);
+    extended.extend_from_slice(EXTRA_CHUNK);
     update_file_length(&mut extended);
-    decode_authored_glb(&extended).unwrap();
-    for offset in [12, bin] {
+    let notices = decode_authored_glb(&extended).unwrap().diagnostics;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].code, "ignored_gltf_feature");
+    assert_eq!(notices[0].path, "chunks[2]");
+    assert_eq!(notices[0].feature, "GLB chunk 0x41525458");
+    for (offset, path) in [(12, "chunks[0]"), (bin, "chunks[2]")] {
         let mut invalid = original.clone();
-        invalid.splice(offset..offset, extra.iter().copied());
+        invalid.splice(offset..offset, EXTRA_CHUNK.iter().copied());
         update_file_length(&mut invalid);
-        only_authored_rejects_framing(&invalid);
+        only_authored_rejects_framing(&invalid, "glb_chunk_layout", path);
     }
     for tail in [
         &original[12..bin],                  // duplicate JSON
@@ -701,7 +726,7 @@ fn authored_chunks_require_aligned_complete_headers_and_unique_ordered_payloads(
         let mut invalid = original.clone();
         invalid.extend_from_slice(tail);
         update_file_length(&mut invalid);
-        only_authored_rejects_framing(&invalid);
+        only_authored_rejects_framing(&invalid, "glb_chunk_layout", "chunks[2]");
     }
     // Corrupt magic, version, or either chunk length. The aligned u32 lengths
     // overflow a 32-bit cursor or exceed the actual file.
@@ -730,7 +755,7 @@ fn authored_bin_allows_only_zero_padding_to_the_next_word() {
         bytes.extend_from_slice(&[0; 4]);
         update_file_length(&mut bytes);
         if logical == 36 {
-            only_authored_rejects_framing(&bytes);
+            only_authored_rejects_framing(&bytes, "glb_bin_padding", "chunks[1].padding");
         } else {
             // Unused bytes inside buffer.byteLength are payload and may be nonzero.
             let data = &mut bytes[bin..][8..];
@@ -738,7 +763,7 @@ fn authored_bin_allows_only_zero_padding_to_the_next_word() {
             data[36..logical].fill(255);
             decode_authored_glb(&bytes).unwrap();
             *bytes.last_mut().unwrap() = 1;
-            only_authored_rejects_framing(&bytes);
+            only_authored_rejects_framing(&bytes, "glb_bin_padding", "chunks[1].padding");
         }
     }
 }
@@ -773,12 +798,56 @@ fn ignored_feature_diagnostics_are_complete_through_8192_and_never_truncated() {
             .any(|d| d.path == "nodes[128].extensions.EXT_mark_63" && d.feature == "EXT_mark_63")
     );
 
-    doc["extensions"] = json!({"EXT_mark_00":{}});
+    // Unknown GLB chunks and optional JSON features share one diagnostic budget.
+    let mut combined = glb(&doc);
+    combined.extend_from_slice(EXTRA_CHUNK);
+    update_file_length(&mut combined);
+    refused_bytes(&combined, "gltf_diagnostics_limit", "diagnostics[8192]");
+    doc["nodes"][128]["extensions"]
+        .as_object_mut()
+        .unwrap()
+        .remove("EXT_mark_63")
+        .unwrap();
+    let mut combined = glb(&doc);
+    combined.extend_from_slice(EXTRA_CHUNK);
+    update_file_length(&mut combined);
+    let mixed = decode_authored_glb(&combined).unwrap().diagnostics;
+    assert_eq!(mixed.len(), 8192);
+    assert!(mixed.iter().any(|d| d.path == "chunks[2]"));
+
+    doc["extensions"] = json!({"EXT_mark_00":{}, "EXT_mark_01":{}});
     let bytes = glb(&doc);
     decode_glb_bytes(&bytes).unwrap();
-    assert!(matches!(decode_authored_glb(&bytes),
-        Err(GltfError::LimitExceeded(reason)) if reason.contains("too many ignored glTF features")
-    ));
+    refused_bytes(&bytes, "gltf_diagnostics_limit", "diagnostics[8192]");
+}
+
+#[test]
+fn authored_name_limit_counts_utf8_bytes_and_reports_the_containing_object() {
+    let mut doc = model();
+    let valid = "X".repeat(128);
+    let over = format!("{}é", "X".repeat(127));
+    doc["extensionsUsed"] = json!([valid.as_str(), "KHR_materials_unlit"]);
+    let result = decode_authored_glb(&glb(&doc)).unwrap();
+    assert_eq!(result.diagnostics[0].path, "extensionsUsed[0]");
+    doc["extensionsUsed"][0] = json!(over.as_str());
+    let error = refused(&doc, "gltf_name_too_long", "extensionsUsed[0]");
+    assert_eq!(error.authored_refusal().unwrap().got, "129 bytes");
+    let mut doc = model();
+    doc["extensionsRequired"][0] = json!(over.as_str());
+    refused(&doc, "gltf_name_too_long", "extensionsRequired[0]");
+    let mut doc = model();
+    doc["asset"]["minVersion"] = json!(over.as_str());
+    refused(&doc, "gltf_name_too_long", "asset.minVersion");
+    let mut doc = model();
+    doc[over.as_str()] = json!({});
+    refused(&doc, "gltf_name_too_long", "json");
+
+    let mut doc = model();
+    doc["extensionsUsed"] = json!([valid.as_str(), "KHR_materials_unlit"]);
+    doc["nodes"][0]["extensions"][valid.as_str()] = json!({});
+    decode_authored_glb(&glb(&doc)).unwrap();
+    doc["nodes"][0]["extensions"][over.as_str()] = json!({});
+    refused(&doc, "gltf_name_too_long", "nodes[0].extensions");
 }
 
 #[test]
@@ -801,11 +870,18 @@ fn tighter_streaming_preflight_still_runs_before_the_authored_policy() {
         Err(GltfError::LimitExceeded(_))
     ));
     doc = model();
-    doc["extensionsUsed"] = Value::Array(vec![json!("EXT_x"); 513]);
-    assert!(matches!(
-        decode_authored_glb(&glb(&doc)),
-        Err(GltfError::LimitExceeded(_))
-    ));
+    // The existing supported unlit name counts towards the list limit too.
+    doc["extensionsUsed"]
+        .as_array_mut()
+        .unwrap()
+        .extend((1..512_u32).map(|i| json!(format!("EXT_mark_{i}"))));
+    let result = decode_authored_glb(&glb(&doc)).unwrap();
+    assert_eq!(result.diagnostics.len(), 511);
+    doc["extensionsUsed"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("EXT_mark_512"));
+    refused(&doc, "gltf_extension_limit", "extensionsUsed[512]");
 }
 
 #[test]
@@ -891,4 +967,176 @@ fn authored_transforms_preserve_mirrored_and_zero_scale_trs_and_valid_matrices()
         node.world_matrix.transform_point3(Vec3::ONE),
         Vec3::new(4., 8., 11.)
     );
+}
+
+// Insert literal members into the JSON object so ordering and duplicate keys
+// survive serialization. The triangle BIN and its offsets stay unchanged.
+fn with_sampler_members(mut doc: Value, members: &str) -> Vec<u8> {
+    doc.as_object_mut().unwrap().remove("textures");
+    let mut bytes = glb(&doc);
+    assert_eq!(bytes[20], b'{');
+    let mut extra = format!("{members},").into_bytes();
+    while !extra.len().is_multiple_of(4) {
+        extra.push(b' ');
+    }
+    let json_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap())
+        .checked_add(u32::try_from(extra.len()).unwrap())
+        .unwrap();
+    bytes.splice(21..21, extra);
+    bytes[12..16].copy_from_slice(&json_size.to_le_bytes());
+    update_file_length(&mut bytes);
+    bytes
+}
+
+#[test]
+fn sampler_diagnostics_follow_explicit_texture_references_in_either_table_order() {
+    let mut doc = textured_model();
+    let material = &mut doc["materials"][1];
+    material["normalTexture"]["index"] = json!(1);
+    material["emissiveTexture"]["index"] = json!(2);
+    material["occlusionTexture"]["index"] = json!(3);
+    // Texture 0 serves two material slots. Textures 0 and 2 share sampler 1.
+    // Texture 1 explicitly selects a default sampler, texture 3 omits it.
+    let textures = r#""textures":[{"source":0,"sampler":1},{"sampler":0,"source":0},
+        {"source":0,"sampler":1},{"source":0}]"#;
+    let samplers = r#""samplers":[{},
+        {"magFilter":9728,"minFilter":9987,"wrapS":33071,"wrapT":33648},
+        {"wrapS":10497}]"#;
+    for members in [
+        format!("{samplers},{textures}"),
+        format!("{textures},{samplers}"),
+    ] {
+        let bytes = with_sampler_members(doc.clone(), &members);
+        let result = decode_authored_glb(&bytes).unwrap();
+        let mut observed = result
+            .diagnostics
+            .iter()
+            .map(|d| {
+                assert_eq!(d.code, "ignored_gltf_feature");
+                (d.path.as_str(), d.feature.as_str())
+            })
+            .collect::<Vec<_>>();
+        observed.sort_unstable();
+        assert_eq!(
+            observed,
+            [
+                ("textures[0].sampler", "samplers[1]"),
+                ("textures[1].sampler", "samplers[0]"),
+                ("textures[2].sampler", "samplers[1]"),
+            ]
+        );
+        let generic = decode_glb_bytes(&bytes).unwrap();
+        assert_eq!(result.document.images[0].rgba8, generic.images[0].rgba8);
+        assert_eq!(result.document.materials[1].normal_image, Some(0));
+    }
+}
+
+#[test]
+fn authored_sampler_references_require_one_existing_unsigned_index() {
+    let mut doc = textured_model();
+    doc["textures"][0]["sampler"] = json!(0);
+    let check = |bytes: &[u8]| {
+        refused_bytes(bytes, "gltf_sampler_index", "textures[0].sampler");
+        decode_glb_bytes(bytes).unwrap();
+    };
+    check(&glb(&doc));
+    doc["samplers"] = json!([]);
+    check(&glb(&doc));
+    doc["samplers"] = json!([{}]);
+    for bad in [
+        json!(1),
+        json!(1_u64 << 32),
+        json!(u64::MAX),
+        Value::Null,
+        json!(-1),
+        json!(0.5),
+    ] {
+        doc["textures"][0]["sampler"] = bad;
+        check(&glb(&doc));
+    }
+    // Both indices resolve individually. Duplicating the field is the error.
+    check(&with_sampler_members(
+        textured_model(),
+        r#""textures":[{"source":0,"sampler":0,"sampler":1}],"samplers":[{},{}]"#,
+    ));
+}
+
+#[test]
+fn null_node_transform_fields_cannot_silently_select_the_identity() {
+    let mut doc = model();
+    doc["nodes"][0] = json!({"mesh":0});
+    let identity = decode_authored_glb(&glb(&doc)).unwrap().document;
+    for field in ["matrix", "translation", "rotation", "scale"] {
+        let mut invalid = doc.clone();
+        invalid["nodes"][0][field] = Value::Null;
+        refused(
+            &invalid,
+            "gltf_invalid_transform",
+            &format!("nodes[0].{field}"),
+        );
+        let generic = decode_glb_bytes(&glb(&invalid)).unwrap();
+        assert_eq!(
+            generic.nodes[0].local_matrix,
+            identity.nodes[0].local_matrix
+        );
+    }
+}
+
+#[test]
+fn missing_geometry_distinguishes_an_empty_scene_table_from_implicit_roots() {
+    let mut doc = model();
+    doc.as_object_mut().unwrap().remove("scene");
+    doc["scenes"] = json!([]);
+    refused(&doc, "gltf_missing_geometry", "scenes");
+    assert!(decode_glb_bytes(&glb(&doc)).unwrap().scene_roots.is_empty());
+
+    doc.as_object_mut().unwrap().remove("scenes");
+    let implicit = decode_authored_glb(&glb(&doc)).unwrap().document;
+    assert_eq!(implicit.scene_roots, [1]);
+    doc["nodes"][0].as_object_mut().unwrap().remove("mesh");
+    refused(&doc, "gltf_missing_geometry", "nodes");
+    assert_eq!(decode_glb_bytes(&glb(&doc)).unwrap().scene_roots, [1]);
+}
+
+#[test]
+fn explicit_null_material_factors_are_distinct_from_omissions() {
+    for field in [
+        "pbrMetallicRoughness.baseColorFactor",
+        "pbrMetallicRoughness.metallicFactor",
+        "pbrMetallicRoughness.roughnessFactor",
+        "emissiveFactor",
+        "normalTexture.scale",
+        "occlusionTexture.strength",
+        "alphaCutoff",
+    ] {
+        let mut doc = textured_model();
+        let mut value = &mut doc["materials"][1];
+        for key in field.split('.') {
+            value = &mut value[key];
+        }
+        *value = Value::Null;
+        let err = refused(
+            &doc,
+            "gltf_material_factor",
+            &format!("materials[1].{field}"),
+        );
+        assert_eq!(err.authored_refusal().unwrap().got, "null");
+        decode_glb_bytes(&glb(&doc)).unwrap();
+    }
+}
+
+#[test]
+fn negative_and_fractional_texture_coordinates_cannot_select_set_zero() {
+    let mut doc = textured_model();
+    for slot in TEXTURE_SLOTS {
+        let pointer = format!("/materials/1/{slot}/texCoord");
+        let path = format!("materials[1].{}.texCoord", slot.replace('/', "."));
+        for bad in [json!(-1), json!(0.5)] {
+            *doc.pointer_mut(&pointer).unwrap() = bad;
+            let err = refused(&doc, "unsupported_gltf_texcoord", &path);
+            assert!(matches!(err, GltfError::UnsupportedTexCoord(_)));
+            decode_glb_bytes(&glb(&doc)).unwrap();
+        }
+        *doc.pointer_mut(&pointer).unwrap() = json!(0);
+    }
 }

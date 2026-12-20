@@ -6,8 +6,11 @@ All notable changes to the engine repository are documented in this file.
 
 - Rust callers can use `engine_mesh::gltf_loader::decode_authored_glb` to
   check a self-contained static glTF 2.0 binary and get a decoded document
-  plus diagnostics for ignored features. Call `check_glb_file_bytes` before
-  allocating a file buffer and while streaming. The 160 MiB file cap includes
+  plus diagnostics for ignored features. Each explicit texture sampler must
+  reference an existing entry. The decoder reports the reference and skips
+  its filter and wrap modes. It also reports unknown GLB chunks.
+  Call `check_glb_file_bytes` before allocating a file buffer and while
+  streaming. The 160 MiB file cap includes
   padding. Smaller limits on JSON, buffers, geometry and embedded PNGs apply.
   The generic GLB loader keeps its existing defaults.
   **Rust API compatibility.** Exhaustive matches on `GltfError` must handle

@@ -3,9 +3,9 @@
 //! about metadata it does not use. This module never fetches a resource.
 
 use super::{
-    DecodedGltfDocument, GltfError, GltfNode, LIMIT_ERR_TAG, MODE_TRIANGLES, MeshAsset,
-    RawGltfRoot, RawNode, Vertex3d, decode_glb, map_serde_gltf_error, sanitize_str_for_error,
-    table_slot,
+    DecodedGltfDocument, GLB_CHUNK_BIN, GLB_CHUNK_JSON, GltfError, GltfNode, MODE_TRIANGLES,
+    MeshAsset, RawGltfRoot, RawNode, Vertex3d, decode_glb, map_serde_gltf_error,
+    sanitize_str_for_error, table_slot,
 };
 use glam::Mat4;
 use serde::Serialize;
@@ -41,9 +41,9 @@ pub struct AuthoredGlb {
 pub struct GltfDiagnostic {
     /// Stable `ignored_gltf_feature` code.
     pub code: &'static str,
-    /// Location in the GLB's JSON chunk.
+    /// Location in the GLB container or its JSON chunk.
     pub path: String,
-    /// An extension name or ignored core feature.
+    /// Extension name, referenced sampler, chunk type or ignored core feature.
     pub feature: String,
 }
 
@@ -93,22 +93,68 @@ fn refuse(
 /// Check an advertised file size before allocating or reading a source. A caller
 /// streaming bytes must check its running total too, even without an advertised size.
 pub fn check_glb_file_bytes(advertised: u64) -> Result<(), GltfError> {
-    if advertised > MAX_GLB_FILE_BYTES {
+    check_size("file", advertised)
+}
+
+fn check_size(path: &'static str, bytes: u64) -> Result<(), GltfError> {
+    if bytes > MAX_GLB_FILE_BYTES {
         return Err(refuse(
             "glb_file_too_large",
-            "byteLength",
+            path,
             "at most 160 MiB",
-            advertised.to_string(),
+            bytes.to_string(),
             "Split the asset or export a smaller self-contained GLB.",
         ));
     }
     Ok(())
 }
 
+fn byte_length(bytes: &[u8]) -> Result<u64, GltfError> {
+    u64::try_from(bytes.len()).map_err(|_| {
+        refuse(
+            "glb_file_too_large",
+            "file",
+            "at most 160 MiB",
+            "more than u64::MAX bytes",
+            "Split the asset or export a smaller self-contained GLB.",
+        )
+    })
+}
+
 pub(super) fn check_received(bytes: &[u8]) -> Result<(), GltfError> {
-    let received = u64::try_from(bytes.len())
-        .map_err(|_| GltfError::LimitExceeded("GLB length exceeds u64".into()))?;
-    check_glb_file_bytes(received)
+    check_glb_file_bytes(byte_length(bytes)?)
+}
+
+pub(super) fn check_declared_length(bytes: &[u8], declared: u32) -> Result<(), GltfError> {
+    let received = byte_length(bytes)?;
+    check_size("header.length", u64::from(declared))?;
+    if u64::from(declared) != received {
+        return Err(refuse(
+            "glb_length_mismatch",
+            "header.length",
+            "the exact file size",
+            format!("{declared} declared, {received} received"),
+            "Export the complete GLB without trailing data.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_padding(padding: &[u8]) -> Result<(), GltfError> {
+    if padding.len() > 3 || padding.iter().any(|&byte| byte != 0) {
+        return Err(refuse(
+            "glb_bin_padding",
+            "chunks[1].padding",
+            "at most three zero bytes",
+            if padding.len() > 3 {
+                format!("{} padding bytes", byte_length(padding)?)
+            } else {
+                "nonzero padding".to_owned()
+            },
+            "Zero-pad the BIN payload to the next four-byte boundary.",
+        ));
+    }
+    Ok(())
 }
 
 /// Validate and decode a single self-contained glTF 2.0 binary mesh source.
@@ -120,12 +166,14 @@ pub(super) fn check_received(bytes: &[u8]) -> Result<(), GltfError> {
 /// and quaternions must have squared length within 0.0001 of one. Express
 /// singular scales directly in TRS since matrix decomposition requires
 /// nonzero axes. Use [`check_glb_file_bytes`] before reading the input.
+/// Explicit samplers are checked but their filter and wrap modes are not
+/// applied. Each reference and each unknown chunk appears in the diagnostics.
 pub fn decode_authored_glb(bytes: &[u8]) -> Result<AuthoredGlb, GltfError> {
-    let mut diagnostics = Vec::new();
-    let (document, _) = decode_glb(bytes, Some(&mut diagnostics))?;
+    let mut state = Policy::default();
+    let (document, _) = decode_glb(bytes, Some(&mut state))?;
     Ok(AuthoredGlb {
         document,
-        diagnostics,
+        diagnostics: state.diagnostics,
     })
 }
 
@@ -220,6 +268,19 @@ pub(super) fn check_mesh(index: usize, mesh: &MeshAsset) -> Result<(), GltfError
         ));
     }
     Ok(())
+}
+
+#[test]
+fn invalid_generated_geometry_identifies_the_source_mesh() {
+    // A corrupt generated tangent cannot be injected through a source GLB
+    // because the source check rejects nonfinite input earlier.
+    let mut mesh = crate::box_mesh(glam::Vec3::ONE);
+    mesh.vertices[0].tangent[0] = f32::NAN;
+    let error = check_mesh(3, &mesh).unwrap_err();
+    let refusal = error.authored_refusal().unwrap();
+    assert_eq!(refusal.code, "gltf_invalid_geometry");
+    assert_eq!(refusal.path, "meshes[3]");
+    assert!(!refusal.got.is_empty() && !refusal.expected.is_empty() && !refusal.hint.is_empty());
 }
 
 fn invalid_transform(path: String, got: &'static str) -> GltfError {
@@ -446,7 +507,7 @@ fn check_texture(raw: &RawGltfRoot, path: &str, index: Option<u64>) -> Result<()
 pub(super) fn preflight(
     raw: &RawGltfRoot,
     json: &[u8],
-    diagnostics: &mut Vec<GltfDiagnostic>,
+    state: &mut Policy,
 ) -> Result<(), GltfError> {
     let version = raw.asset.as_ref().and_then(|a| a.version.as_deref());
     if version != Some("2.0") {
@@ -458,6 +519,15 @@ pub(super) fn preflight(
                 .map(sanitize_str_for_error)
                 .unwrap_or_else(|| "missing".into()),
             "Export binary glTF 2.0.",
+        ));
+    }
+    if raw.scenes.as_ref().is_some_and(Vec::is_empty) {
+        return Err(refuse(
+            "gltf_missing_geometry",
+            "scenes",
+            "a scene with a reachable mesh",
+            "an empty array",
+            "Export a scene or omit scenes to use all root nodes.",
         ));
     }
     for (index, buffer) in raw.buffers.iter().enumerate() {
@@ -511,42 +581,79 @@ pub(super) fn preflight(
 
     // The typed reader has checked JSON depth and every core collection cap. Visit
     // ignored features, material values and texture selectors without a JSON tree.
-    let mut state = Policy::default();
     let mut decoder = serde_json::Deserializer::from_slice(json);
     let checked = Walk {
-        state: &mut state,
+        state,
         raw,
         path: "",
         kind: Kind::Root,
         list: false,
     }
     .deserialize(&mut decoder);
-    if let Some(error) = state.refusal {
+    if let Some(error) = state.refusal.take() {
         return Err(error);
     }
-    checked.map_err(map_serde_gltf_error)?;
-    *diagnostics = state.diagnostics;
-    Ok(())
+    checked.map_err(map_serde_gltf_error)
 }
 
 #[derive(Default)]
-struct Policy {
+pub(super) struct Policy {
+    next_chunk: u32,
     diagnostics: Vec<GltfDiagnostic>,
     // Preserve structured errors without tunnelling user-supplied strings through serde.
     refusal: Option<GltfError>,
 }
 
 impl Policy {
+    pub(super) fn chunk_layout(&self, got: impl Into<String>) -> GltfError {
+        refuse(
+            "glb_chunk_layout",
+            format!("chunks[{}]", self.next_chunk),
+            "aligned chunks, JSON first and optional BIN second",
+            got,
+            "Re-export complete, four-byte aligned GLB chunks.",
+        )
+    }
+
+    pub(super) fn chunk(&mut self, kind: u32, length: u32) -> Result<(), GltfError> {
+        if !length.is_multiple_of(4)
+            || (self.next_chunk == 0) != (kind == GLB_CHUNK_JSON)
+            || (kind == GLB_CHUNK_BIN && self.next_chunk != 1)
+        {
+            return Err(self.chunk_layout(format!("type 0x{kind:08X}, length {length}")));
+        }
+        if !matches!(kind, GLB_CHUNK_JSON | GLB_CHUNK_BIN) {
+            self.record(
+                format!("chunks[{}]", self.next_chunk),
+                &format!("GLB chunk 0x{kind:08X}"),
+            )?;
+        }
+        self.next_chunk = self
+            .next_chunk
+            .checked_add(1)
+            .ok_or_else(|| self.chunk_layout("too many chunks"))?;
+        Ok(())
+    }
+
     fn stop<E: de::Error>(&mut self, error: GltfError) -> E {
         self.refusal = Some(error);
         E::custom("unsupported authored GLB")
     }
 
     fn ignored<E: de::Error>(&mut self, path: String, feature: &str) -> Result<(), E> {
-        if !u32::try_from(self.diagnostics.len()).is_ok_and(|n| n < MAX_DIAGNOSTICS) {
-            return Err(E::custom(format_args!(
-                "{LIMIT_ERR_TAG}too many ignored glTF features"
-            )));
+        self.record(path, feature).map_err(|error| self.stop(error))
+    }
+
+    // Container and JSON diagnostics draw from one budget.
+    fn record(&mut self, path: String, feature: &str) -> Result<(), GltfError> {
+        if slot(self.diagnostics.len())? >= MAX_DIAGNOSTICS {
+            return Err(refuse(
+                "gltf_diagnostics_limit",
+                format!("diagnostics[{MAX_DIAGNOSTICS}]"),
+                "at most 8192 ignored features",
+                "an additional ignored feature",
+                "Remove unused chunks or metadata before exporting.",
+            ));
         }
         self.diagnostics.push(GltfDiagnostic {
             code: "ignored_gltf_feature",
@@ -559,7 +666,25 @@ impl Policy {
 
 // Bound names before retaining them as diagnostic fields. Other values such as
 // extras, URI bodies, binary arrays and unknown extensions are skipped wholesale.
-struct Name(String);
+enum Name {
+    Valid(String),
+    TooLong(u64),
+}
+
+impl Name {
+    fn checked<E: de::Error>(self, state: &mut Policy, path: &str) -> Result<String, E> {
+        match self {
+            Self::Valid(name) => Ok(name),
+            Self::TooLong(len) => Err(state.stop(refuse(
+                "gltf_name_too_long",
+                if path.is_empty() { "json" } else { path },
+                "at most 128 UTF-8 bytes",
+                format!("{len} bytes"),
+                "Shorten the field, version or extension name.",
+            ))),
+        }
+    }
+}
 
 impl<'de> Deserialize<'de> for Name {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -570,12 +695,12 @@ impl<'de> Deserialize<'de> for Name {
                 f.write_str("a glTF field or extension name")
             }
             fn visit_str<E: de::Error>(self, name: &str) -> Result<Self::Value, E> {
-                if !u64::try_from(name.len()).is_ok_and(|n| n <= MAX_EXTENSION_NAME_BYTES) {
-                    return Err(E::custom(format_args!(
-                        "{LIMIT_ERR_TAG}glTF name exceeds {MAX_EXTENSION_NAME_BYTES} bytes"
-                    )));
+                let len = u64::try_from(name.len())
+                    .map_err(|_| E::custom("glTF name length exceeds u64"))?;
+                if len > MAX_EXTENSION_NAME_BYTES {
+                    return Ok(Name::TooLong(len));
                 }
-                Ok(Name(name.to_owned()))
+                Ok(Name::Valid(name.to_owned()))
             }
         }
         d.deserialize_str(Bounded)
@@ -591,6 +716,7 @@ enum Kind {
     Primitive,
     Material,
     Pbr,
+    TextureEntry,
     Texture,
     NormalTexture,
     OcclusionTexture,
@@ -632,14 +758,22 @@ impl<'de> Visitor<'de> for Walk<'_> {
         loop {
             let path = format!("{}[{index}]", self.path);
             if matches!(self.kind, Kind::Required | Kind::Used) {
-                let Some(Name(name)) = seq.next_element()? else {
-                    break;
-                };
                 if index >= MAX_EXTENSION_NAMES {
-                    return Err(de::Error::custom(format_args!(
-                        "{LIMIT_ERR_TAG}too many glTF extension names"
+                    if seq.next_element::<IgnoredAny>()?.is_none() {
+                        break;
+                    }
+                    return Err(self.state.stop(refuse(
+                        "gltf_extension_limit",
+                        path,
+                        "at most 512 extension names",
+                        "additional entry",
+                        "Reduce the number of listed extensions.",
                     )));
                 }
+                let Some(name) = seq.next_element::<Name>()? else {
+                    break;
+                };
+                let name = name.checked(self.state, &path)?;
                 if name != UNLIT {
                     if self.kind == Kind::Required {
                         return Err(self.state.stop(refuse(
@@ -675,7 +809,9 @@ impl<'de> Visitor<'de> for Walk<'_> {
         use Kind::*;
         let texture = matches!(self.kind, Texture | NormalTexture | OcclusionTexture);
         let mut index = None;
-        while let Some(Name(key)) = map.next_key()? {
+        let mut seen_sampler = false;
+        while let Some(key) = map.next_key::<Name>()? {
+            let key = key.checked(self.state, self.path)?;
             let field = || {
                 if self.path.is_empty() {
                     key.clone()
@@ -701,14 +837,44 @@ impl<'de> Visitor<'de> for Walk<'_> {
                     map.next_value::<IgnoredAny>()?;
                     continue;
                 }
-                (Node, "rotation") => {
-                    if !unit(map.next_value::<[f64; 4]>()?) {
-                        return Err(self.state.stop(invalid_transform(
-                            field(),
-                            "source quaternion is not unit length",
-                        )));
+                (Node, "matrix" | "translation" | "scale") => {
+                    // The typed pass has checked array shapes but treats null as absent.
+                    if map.next_value::<Option<IgnoredAny>>()?.is_none() {
+                        return Err(self.state.stop(invalid_transform(field(), "null")));
                     }
                     continue;
+                }
+                (Node, "rotation") => {
+                    let got = match map.next_value::<Option<[f64; 4]>>()? {
+                        Some(q) if unit(q) => continue,
+                        Some(_) => "source quaternion is not unit length",
+                        None => "null",
+                    };
+                    return Err(self.state.stop(invalid_transform(field(), got)));
+                }
+                (TextureEntry, "sampler") => {
+                    let count = self.raw.samplers.len();
+                    let got = if seen_sampler {
+                        "duplicate sampler".into()
+                    } else {
+                        match map.next_value::<Option<u64>>() {
+                            Ok(Some(index)) if table_slot(index, count).is_some() => {
+                                seen_sampler = true;
+                                self.state.ignored(field(), &format!("samplers[{index}]"))?;
+                                continue;
+                            }
+                            Ok(Some(index)) => index.to_string(),
+                            Ok(None) => "null".into(),
+                            Err(_) => "not an unsigned integer".into(),
+                        }
+                    };
+                    return Err(self.state.stop(refuse(
+                        "gltf_sampler_index",
+                        field(),
+                        "one index into samplers",
+                        got,
+                        "Select an existing sampler or omit the field.",
+                    )));
                 }
                 (Primitive, "material") => {
                     let material = map.next_value::<Option<u64>>()?;
@@ -811,9 +977,10 @@ impl<'de> Visitor<'de> for Walk<'_> {
                 (Root, "nodes") => (Node, true),
                 (Root, "meshes") => (Mesh, true),
                 (Root, "materials") => (Material, true),
+                (Root, "textures") => (TextureEntry, true),
                 (Root, "asset") => (Asset, false),
                 (Asset, "minVersion") => {
-                    let Name(version) = map.next_value()?;
+                    let version = map.next_value::<Name>()?.checked(self.state, &field())?;
                     if version != "2.0" {
                         return Err(self.state.stop(refuse(
                             "gltf_version",
@@ -827,8 +994,7 @@ impl<'de> Visitor<'de> for Walk<'_> {
                 }
                 (
                     Root,
-                    "scenes" | "buffers" | "bufferViews" | "accessors" | "images" | "textures"
-                    | "samplers",
+                    "scenes" | "buffers" | "bufferViews" | "accessors" | "images" | "samplers",
                 ) => (Other, true),
                 (Mesh, "primitives") => (Primitive, true),
                 (Material, "pbrMetallicRoughness") => (Pbr, false),

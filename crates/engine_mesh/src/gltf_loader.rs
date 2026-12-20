@@ -623,6 +623,9 @@ struct RawGltfRoot {
     accessors: Vec<RawAccessor>,
     images: Vec<RawImage>,
     textures: Vec<RawTexture>,
+    // The generic loader ignores sampler settings. Retain the bounded table
+    // length with zero-sized rows for order-independent reference validation.
+    samplers: Vec<IgnoredAny>,
     materials: Vec<RawMaterial>,
     meshes: Vec<RawMesh>,
     nodes: Vec<RawNode>,
@@ -1254,7 +1257,7 @@ impl<'de> Visitor<'de> for &mut ParseBudget {
         let mut accessors: Option<Vec<RawAccessor>> = None;
         let mut images: Option<Vec<RawImage>> = None;
         let mut textures: Option<Vec<RawTexture>> = None;
-        let mut seen_samplers = false;
+        let mut samplers = None;
         let mut materials: Option<Vec<RawMaterial>> = None;
         let mut meshes: Option<Vec<RawMesh>> = None;
         let mut nodes: Option<Vec<RawNode>> = None;
@@ -1325,14 +1328,13 @@ impl<'de> Visitor<'de> for &mut ParseBudget {
                     ))?);
                 }
                 RootField::Samplers => {
-                    if seen_samplers {
+                    if samplers.is_some() {
                         return Err(de::Error::duplicate_field("samplers"));
                     }
-                    seen_samplers = true;
-                    let _: Vec<IgnoredAny> = map.next_value_seed(BoundedSeqSeed::new(
+                    samplers = Some(map.next_value_seed(BoundedSeqSeed::new(
                         MAX_GLTF_SAMPLERS,
                         "samplers.len()",
-                    ))?;
+                    ))?);
                 }
                 RootField::Materials => {
                     if materials.is_some() {
@@ -1370,6 +1372,7 @@ impl<'de> Visitor<'de> for &mut ParseBudget {
             accessors: accessors.unwrap_or_default(),
             images: images.unwrap_or_default(),
             textures: textures.unwrap_or_default(),
+            samplers: samplers.unwrap_or_default(),
             materials: materials.unwrap_or_default(),
             meshes: meshes.unwrap_or_default(),
             nodes: nodes.unwrap_or_default(),
@@ -1496,9 +1499,9 @@ pub fn decode_glb_bytes_with_stats(
 
 fn decode_glb(
     bytes: &[u8],
-    diagnostics: Option<&mut Vec<GltfDiagnostic>>,
+    mut policy: Option<&mut authored::Policy>,
 ) -> Result<(DecodedGltfDocument, GltfDecodeStats), GltfError> {
-    let authored = diagnostics.is_some();
+    let authored = policy.is_some();
     if authored {
         authored::check_received(bytes)?;
     }
@@ -1524,12 +1527,11 @@ fn decode_glb(
     }
     let declared_len_u32 = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
     if authored {
-        check_glb_file_bytes(u64::from(declared_len_u32))?;
+        authored::check_declared_length(bytes, declared_len_u32)?;
     }
     let declared_len = usize::try_from(declared_len_u32)
         .map_err(|_| GltfError::InvalidGlbHeader("GLB declared length overflows usize".into()))?;
-    if declared_len > bytes.len() || declared_len < 20 || (authored && declared_len != bytes.len())
-    {
+    if declared_len > bytes.len() || declared_len < 20 {
         return Err(GltfError::InvalidGlbHeader(format!(
             "declared length {declared_len} invalid for {} available bytes",
             bytes.len()
@@ -1539,7 +1541,6 @@ fn decode_glb(
     let mut cursor = 12usize;
     let mut json_chunk: Option<&[u8]> = None;
     let mut bin_chunk: Option<&[u8]> = None;
-    let mut previous_chunk = None;
 
     while cursor.saturating_add(8) <= declared_len {
         let chunk_len_u32 = u32::from_le_bytes([
@@ -1556,16 +1557,6 @@ fn decode_glb(
             bytes[cursor + 6],
             bytes[cursor + 7],
         ]);
-        if authored
-            && (!chunk_len.is_multiple_of(4)
-                || (previous_chunk.is_none() != (chunk_type == GLB_CHUNK_JSON))
-                || (chunk_type == GLB_CHUNK_BIN && previous_chunk != Some(GLB_CHUNK_JSON)))
-        {
-            return Err(GltfError::InvalidGlbHeader(
-                "expected aligned chunks with JSON first and the optional BIN second".into(),
-            ));
-        }
-        previous_chunk = Some(chunk_type);
         cursor += 8;
         let end = cursor
             .checked_add(chunk_len)
@@ -1575,6 +1566,9 @@ fn decode_glb(
                 "chunk end {end} exceeds GLB declared length {declared_len}"
             )));
         }
+        if let Some(state) = policy.as_deref_mut() {
+            state.chunk(chunk_type, chunk_len_u32)?;
+        }
         match chunk_type {
             GLB_CHUNK_JSON if json_chunk.is_none() => json_chunk = Some(&bytes[cursor..end]),
             GLB_CHUNK_BIN if bin_chunk.is_none() => bin_chunk = Some(&bytes[cursor..end]),
@@ -1583,8 +1577,10 @@ fn decode_glb(
         cursor = end;
     }
 
-    if authored && cursor != declared_len {
-        return Err(GltfError::InvalidGlbHeader("truncated chunk header".into()));
+    if let Some(state) = policy.as_deref()
+        && cursor != declared_len
+    {
+        return Err(state.chunk_layout("truncated chunk header"));
     }
     let json_bytes = json_chunk
         .ok_or_else(|| GltfError::InvalidGlbHeader("missing required JSON chunk".into()))?;
@@ -1610,8 +1606,8 @@ fn decode_glb(
         .deserialize(&mut deserializer)
         .map_err(map_serde_gltf_error)?;
     deserializer.end().map_err(map_serde_gltf_error)?;
-    if let Some(diagnostics) = diagnostics {
-        authored::preflight(&raw, json_bytes, diagnostics)?;
+    if let Some(state) = policy {
+        authored::preflight(&raw, json_bytes, state)?;
     }
     parse_gltf_document(raw, bin_chunk, authored)
 }
@@ -1759,12 +1755,8 @@ fn parse_gltf_document<'a>(
                     bin.len()
                 )));
             }
-            let padding = &bin[declared_len..];
-            if authored && (padding.len() > 3 || padding.iter().any(|&byte| byte != 0)) {
-                return Err(GltfError::InvalidGlbHeader(
-                    "BIN padding after buffers[0].byteLength must be at most three zero bytes"
-                        .into(),
-                ));
+            if authored {
+                authored::check_padding(&bin[declared_len..])?;
             }
             BufferBacking::Borrowed(&bin[..declared_len])
         } else {
