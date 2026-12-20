@@ -46,6 +46,8 @@ pub enum BehaviorPlace {
     Scripts,
     /// A library the project has, by its folder ([`ProjectExplorerState::libraries`]).
     Library(String),
+    /// Another folder of scripts, project-relative (`"behaviors/ai"`, `"libraries/village/npc"`).
+    Folder(String),
     /// A new library, by the name typed for it.
     NewLibrary(String),
 }
@@ -606,17 +608,7 @@ impl ProjectExplorerState {
                 || "Libraries".to_owned(),
                 |(dir, _)| format!("Libraries/{dir}"),
             );
-            if !self.folders.contains(&folder) {
-                // Beside the other libraries, whatever folders were found before it.
-                let after = self
-                    .folders
-                    .iter()
-                    .rposition(|f| f == "Libraries" || f.starts_with("Libraries/"))
-                    .map_or(self.folders.len(), |i| i + 1);
-                self.folders.insert(after, folder.clone());
-                self.expanded_folders.insert("Libraries".to_owned());
-                self.expanded_folders.insert(folder.clone());
-            }
+            self.add_library_folder(&folder);
             folder
         } else if matches!(
             parent_dir,
@@ -650,6 +642,63 @@ impl ProjectExplorerState {
                 is_missing,
             },
         );
+    }
+
+    /// Lists the library folder `folder` (`"Libraries/village/npc"`) and every folder above it,
+    /// keeping the libraries right after `Libraries` in tree order, so a folder in a library
+    /// always comes under that library's own row.
+    fn add_library_folder(&mut self, folder: &str) {
+        if folder == "Libraries" || self.folders.iter().any(|f| f == folder) {
+            return;
+        }
+        let mut libraries: Vec<String> = Vec::new();
+        self.folders.retain(|f| {
+            let library = f.starts_with("Libraries/");
+            if library {
+                libraries.push(f.clone());
+            }
+            !library
+        });
+        let mut at = folder;
+        loop {
+            if !libraries.iter().any(|f| f == at) {
+                libraries.push(at.to_owned());
+                self.expanded_folders.insert(at.to_owned());
+            }
+            match at.rsplit_once('/') {
+                Some((up, _)) if up != "Libraries" => at = up,
+                _ => break,
+            }
+        }
+        // Segment by segment, so `village/npc` stays under `village` before `village-2`.
+        libraries.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        let start = self
+            .folders
+            .iter()
+            .position(|f| f == "Libraries")
+            .map_or(self.folders.len(), |i| i + 1);
+        self.folders.splice(start..start, libraries);
+        self.expanded_folders.insert("Libraries".to_owned());
+    }
+
+    /// The project folder that the Files folder `folder` (`"Scripts/ai"`,
+    /// `"Libraries/village/npc"`) shows, found from a file listed in it or below it.
+    pub fn folder_dir(&self, folder: &str) -> Option<String> {
+        let below = format!("{folder}/");
+        self.entries
+            .values()
+            .filter(|e| e.kind == ProjectItemKind::Script)
+            .find_map(|e| {
+                let suffix = if e.parent_folder == folder {
+                    ""
+                } else if e.parent_folder.starts_with(&below) {
+                    e.parent_folder.get(folder.len()..)?
+                } else {
+                    return None;
+                };
+                let (dir, _) = e.rel_path.rsplit_once('/')?;
+                dir.strip_suffix(suffix).map(str::to_owned)
+            })
     }
 
     /// Drops the sample sprites, sounds and prefabs of a project without the samples. The
@@ -815,8 +864,28 @@ impl ProjectExplorerState {
                 folder_children.clone()
             };
 
-            // A library is its scripts: one whose last script left the project is gone too.
-            if (filtering || folder.starts_with("Libraries/")) && matching_children.is_empty() {
+            if folder.starts_with("Libraries/") {
+                // A library is its scripts: one whose last script left the project is gone too.
+                let below = format!("{folder}/");
+                if !self
+                    .entries
+                    .values()
+                    .any(|e| e.parent_folder == *folder || e.parent_folder.starts_with(&below))
+                {
+                    continue;
+                }
+                // A folder in a library shows only while the folders above it are open.
+                let mut up = folder.as_str();
+                let mut shut = false;
+                while let Some((parent, _)) = up.rsplit_once('/') {
+                    shut |= !self.expanded_folders.contains(parent);
+                    up = parent;
+                }
+                if shut && !filtering {
+                    continue;
+                }
+            }
+            if filtering && matching_children.is_empty() {
                 continue;
             }
 
@@ -1109,20 +1178,31 @@ impl ProjectExplorerState {
                     "Not a regular file or folder (a pipe, socket or device); skipped.".to_owned(),
                 );
             } else if file_type.is_dir() {
+                // A library may use any name, `source` or `art` too: it holds only scripts.
+                let in_library = path
+                    .strip_prefix(root)
+                    .ok()
+                    .and_then(|rel| rel.components().next())
+                    .is_some_and(|top| {
+                        top.as_os_str()
+                            .to_str()
+                            .is_some_and(|t| t.eq_ignore_ascii_case(LIBRARIES))
+                    });
                 let skip_raw = path.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
                     let nl = n.to_ascii_lowercase();
                     nl.starts_with('.')
-                        || matches!(
-                            nl.as_str(),
-                            "art"
-                                | "art-tests"
-                                | "source"
-                                | "mannequin"
-                                | "masks"
-                                | "candidates"
-                                | "rejected"
-                                | "hd"
-                        )
+                        || !in_library
+                            && matches!(
+                                nl.as_str(),
+                                "art"
+                                    | "art-tests"
+                                    | "source"
+                                    | "mannequin"
+                                    | "masks"
+                                    | "candidates"
+                                    | "rejected"
+                                    | "hd"
+                            )
                 });
                 if !skip_raw {
                     self.scan_subdir_recursive(root, &path, depth.saturating_add(1));

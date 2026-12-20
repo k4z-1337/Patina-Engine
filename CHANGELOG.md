@@ -20,8 +20,10 @@ All notable changes to the engine repository are documented in this file.
     The `village-behaviors` placeholder is gone.
   - Over MCP, `project_file_edit` `create` takes `template`, an id from the new
     `project_files.behavior_templates`. An unknown id is refused with
-    `invalid_arguments` and the ids that are allowed. The single-page tool list is
-    unchanged.
+    `invalid_arguments` and the ids that are allowed. The tool list is unchanged:
+    `template` was already a string field of `project_file_edit`.
+  - A new library cannot take an existing library's name or `built_in`, and nothing
+    can be created under `libraries/built_in/`.
   - **Rust API compatibility.** `ProjectItemKind::EditableLibrary` is removed.
     `PendingFileDialog` has a new `NewBehavior` variant.
 
