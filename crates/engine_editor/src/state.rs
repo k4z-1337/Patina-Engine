@@ -253,6 +253,8 @@ pub(crate) enum UnrootedSaveFollowUp {
     ContinuePending(PendingDestructiveAction),
     /// Close the tab whose dirty-close prompt requested `Save`.
     CloseTab(usize),
+    /// Share the saved map with agents: the person chose **Save and share…** in the MCP menu.
+    Share,
 }
 
 /// Queued project chooser modal to open on the next UI frame after saving or discarding an unrooted session.
@@ -9046,6 +9048,13 @@ end
             UnrootedSaveFollowUp::CloseTab(tab_index) => {
                 self.files.pending_close_dirty_tab = None;
                 self.remove_tab_unchecked(tab_index);
+            }
+            UnrootedSaveFollowUp::Share => {
+                if self.sharing.is_none() {
+                    self.toggle_sharing();
+                }
+                // Connecting an agent is the next step, and the menu has its setup.
+                self.show_mcp_menu();
             }
         }
     }

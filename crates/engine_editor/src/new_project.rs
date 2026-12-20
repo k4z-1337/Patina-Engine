@@ -26,6 +26,8 @@ type PickResult = Result<Option<String>, String>;
 pub(super) enum AfterOpen {
     ControlsHelp,
     ImportLdtk,
+    /// The MCP menu, where the opened project's scene can be shared.
+    McpMenu,
 }
 
 #[derive(Default)]
@@ -115,6 +117,16 @@ impl Panel {
     pub(super) fn begin_from_welcome(&mut self, create: bool, return_to_welcome: bool) {
         self.begin(create);
         self.return_to_welcome = return_to_welcome;
+    }
+
+    /// Open project, from the MCP menu: it says why a project is needed, and returns there.
+    pub(super) fn begin_open_to_share(&mut self) {
+        self.begin(false);
+        self.after_open = Some(AfterOpen::McpMenu);
+    }
+
+    fn saving_to_share(&self) -> bool {
+        self.save_current == Some(crate::state::UnrootedSaveFollowUp::Share)
     }
 
     /// New project with `template` chosen: the person picks a folder for their own copy.
@@ -225,6 +237,7 @@ impl Panel {
             Some(AfterOpen::ImportLdtk) => {
                 studio.execute_command_action(crate::state::CommandAction::ImportLdtkModal);
             }
+            Some(AfterOpen::McpMenu) => studio.show_mcp_menu(),
             None => {}
         }
     }
@@ -308,19 +321,38 @@ impl Panel {
         let (title, guidance, primary): (&str, Cow<'static, str>, &str) = if !self.create {
             (
                 "Open project",
-                "Choose a folder containing patina.project.json, scenes or Maps.".into(),
+                if self.after_open == Some(AfterOpen::McpMenu) {
+                    "Agents join Studio through a project folder. Choose the project whose scene you want to share: a folder containing patina.project.json, scenes or Maps."
+                        .into()
+                } else {
+                    "Choose a folder containing patina.project.json, scenes or Maps.".into()
+                },
                 "Open project",
             )
         } else if staged {
             (
                 "New project",
-                if self.save_current.is_some() {
+                if self.saving_to_share() {
+                    "Review the staged project. Saving it also shares this map with agents on this computer."
+                        .into()
+                } else if self.save_current.is_some() {
                     "Review the staged project. Undo creation to change its name or folder.".into()
                 } else {
                     "Review the staged project. Undo creation to change its name, tile size or start."
                         .into()
                 },
-                "Save and open project",
+                if self.saving_to_share() {
+                    "Save and share project"
+                } else {
+                    "Save and open project"
+                },
+            )
+        } else if self.saving_to_share() {
+            (
+                "New project",
+                "Agents join Studio through a project folder, and this map is not in one yet. Choose an empty folder or type a new folder name to save your map and edits there, then share it."
+                    .into(),
+                "Stage project",
             )
         } else if self.save_current.is_some() {
             (

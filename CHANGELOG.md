@@ -4,6 +4,13 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Studio's **MCP** menu explains itself when no project is open. Agents join through
+  a project folder, so a sample offers **Save and share…**, which saves it, with
+  your edits and undo history, into a folder you choose and then shares it. Play
+  keeps running. **Open project…** is still there, its dialog now says why it
+  appeared, and it returns to the menu. Share Map with Agents in the Command
+  Palette, and **Share with agents** in the Undo history, open the same menu
+  instead of an error when no project is open.
 - Studio's Console now says "An agent edited prefab" when an agent opens and
   edits a prefab between the same two frames; it showed only the open before.
 - Live Studio Play stepping, unsaved playtest journey staging, and debugger

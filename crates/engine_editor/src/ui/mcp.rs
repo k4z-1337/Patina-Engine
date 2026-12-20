@@ -2,7 +2,7 @@
 //! The client discovers the host by project. Never copy its record, socket or token.
 use super::{StudioState, StudioUiInteraction};
 use crate::{
-    state::CommandAction,
+    state::{CommandAction, UnrootedSaveFollowUp},
     theme::{PatinaPalette, paint_focus_ring, palette_for, semibold},
 };
 use egui::{
@@ -95,7 +95,13 @@ pub(super) fn draw(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiIn
         .show(|ui| {
             state.visible_panels.push("mcp");
             ui.set_width(width);
-            ui.set_height(height.min(if running { 572. } else { 424. }));
+            ui.set_height(height.min(if running {
+                572.
+            } else if studio.files.project_root.is_some() {
+                424.
+            } else {
+                190.
+            }));
             ui.spacing_mut().item_spacing = vec2(8., 7.);
             ui.spacing_mut().interact_size.y = 28.;
             ScrollArea::vertical()
@@ -139,10 +145,15 @@ fn menu(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) 
     let origin = studio.shared_history().origin();
     let parked = shared && origin != studio.undo.origin();
     let has_project = studio.files.project_root.is_some();
+    // A sample or other map held only in Studio can become a project in one step. A map
+    // opened from its own file already has a home, so it needs the project that holds it.
+    let can_save = !studio.has_open_workspace();
     let action = if shared {
         "Stop sharing"
     } else if has_project {
         "Share scene"
+    } else if can_save {
+        "Save and share…"
     } else {
         "Open project…"
     };
@@ -171,18 +182,44 @@ fn menu(ui: &mut Ui, studio: &mut StudioState, state: &mut StudioUiInteraction) 
     if clicked {
         if has_project || shared {
             studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
+        } else if can_save {
+            studio.pending_unrooted_save = Some(UnrootedSaveFollowUp::Share);
         } else {
-            state.new_project.begin(false);
+            state.new_project.begin_open_to_share();
         }
         ui.close();
         return;
     }
     if !has_project && !shared {
+        let name = &studio.doc.name;
+        if !can_save {
+            note(
+                ui,
+                &format!(
+                    "{name} was opened on its own, outside a project. Agents on this computer join Studio through a project folder, so open the project whose scene you want to share."
+                ),
+                p,
+            );
+            return;
+        }
         note(
             ui,
-            "Open a project and save a scene in it to share with agents on this computer.",
+            &format!(
+                "{name} is open in Studio but is not saved in a project folder yet. Agents on this computer join Studio through that folder."
+            ),
             p,
         );
+        note(
+            ui,
+            "Save and share puts this map in a folder you choose, with your edits, then shares it. To share a different game, open its project.",
+            p,
+        );
+        let open = ui.button("Open project…");
+        paint_focus_ring(ui, &open, theme);
+        if open.clicked() {
+            state.new_project.begin_open_to_share();
+            ui.close();
+        }
         return;
     }
     let label = if parked {
@@ -672,6 +709,159 @@ mod tests {
         window.wait(&mut studio, 2);
         window.rect_where("Open project", |label, _, _| label == "Open project…");
         assert!(studio.sharing_activity().is_none());
+    }
+
+    /// The whole of Studio, as a person sees it.
+    fn studio_window() -> Window {
+        Window::new(
+            |ui, ctx, studio, state| {
+                if ctx.cumulative_pass_nr() == 0 {
+                    crate::theme::install_studio_fonts(ctx);
+                    crate::theme::apply_studio_theme(ctx, studio.theme);
+                }
+                super::super::draw_studio_ui(
+                    ui,
+                    studio,
+                    state,
+                    egui::TextureId::default(),
+                    egui::TextureId::default(),
+                    0.,
+                );
+            },
+            vec2(1280., 800.),
+        )
+    }
+
+    fn says(window: &Window, words: &str) -> bool {
+        !window
+            .rects_where(|label, value, _| {
+                label.contains(words) || value.is_some_and(|v| v.contains(words))
+            })
+            .is_empty()
+    }
+
+    #[test]
+    fn a_playing_sample_explains_the_project_then_saves_and_shares_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let root = home.path().join("MyMeadow");
+        let mut studio = StudioState::new_with_sample();
+        studio.session_dir = Some(sessions.path().join("s"));
+        let cell = glam::IVec2::new(1, 1);
+        let was = studio.doc.layer("Ground").unwrap().get_tile(cell);
+        let painted = if was == 4 { 2 } else { 4 };
+        studio
+            .paint_specific_tile_at("Ground", cell, painted, None)
+            .unwrap();
+        studio.start_play().unwrap();
+        let mut window = studio_window();
+        window.wait(&mut studio, 3);
+        window.click(&mut studio, "MCP off");
+        window.wait(&mut studio, 2);
+        assert!(says(&window, "is not saved in a project folder yet"));
+
+        // Looking for another project: its dialog says why, and Cancel changes nothing.
+        window.click(&mut studio, "Open project…");
+        window.wait(&mut studio, 2);
+        assert_eq!(
+            window.ui_state().new_project.modal_name(),
+            Some("open_project")
+        );
+        assert!(says(
+            &window,
+            "Choose the project whose scene you want to share"
+        ));
+        window.key(&mut studio, egui::Key::Escape, egui::Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert!(!window.ui_state().new_project.is_open());
+
+        window.click(&mut studio, "MCP off");
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "Save and share…");
+        window.wait(&mut studio, 3);
+        assert!(says(&window, "this map is not in one yet"));
+        window.frame(
+            &mut studio,
+            vec![egui::Event::Text(root.display().to_string())],
+        );
+        window.click(&mut studio, "Stage project");
+        assert!(!root.exists() && studio.sharing_status().is_none());
+        assert!(says(&window, "Saving it also shares this map"));
+        window.click(&mut studio, "Save and share project");
+        window.wait(&mut studio, 2);
+
+        assert_eq!(studio.last_error_banner, None);
+        let map = studio.sharing_status().expect("shared").map;
+        let saved = engine_scene::SceneDocument::from_json(
+            &std::fs::read_to_string(root.join(&map)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.layer("Ground").unwrap().get_tile(cell), painted);
+        assert!(studio.pie.is_some(), "Play goes on");
+        // The menu is open on the setup an agent needs.
+        assert!(studio.workspace.mcp);
+        window.rect_where("copy setup", |label, _, _| label == "Copy server JSON");
+        window.key(&mut studio, egui::Key::Escape, egui::Modifiers::NONE);
+        studio.stop_play();
+        studio.undo().unwrap().unwrap();
+        assert_eq!(studio.doc.layer("Ground").unwrap().get_tile(cell), was);
+    }
+
+    #[test]
+    fn the_palettes_share_without_a_project_opens_the_explanation() {
+        let mut studio = StudioState::new_with_sample();
+        let mut window = studio_window();
+        window.wait(&mut studio, 3);
+        studio.execute_command_action(CommandAction::ToggleSharingWithAgents);
+        window.wait(&mut studio, 2);
+        assert!(studio.workspace.mcp && studio.sharing_status().is_none());
+        assert_eq!(studio.last_error_banner, None);
+        assert!(says(&window, "is not saved in a project folder yet"));
+        window.key(&mut studio, egui::Key::Escape, egui::Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert!(!studio.workspace.mcp);
+
+        // The History panel's button too: the press that opens the menu does not close it.
+        window.click(&mut studio, "History");
+        window.wait(&mut studio, 2);
+        window.click(&mut studio, "Share with agents");
+        window.wait(&mut studio, 2);
+        assert!(studio.workspace.mcp && studio.sharing_status().is_none());
+        assert!(says(&window, "is not saved in a project folder yet"));
+    }
+
+    #[test]
+    fn a_map_opened_on_its_own_asks_for_the_project_that_holds_it() {
+        let project = tempfile::tempdir().unwrap();
+        let mut made = StudioState::new_with_sample();
+        made.bootstrap_and_open_sample_project(project.path())
+            .unwrap();
+        let mut studio = StudioState::new_with_sample();
+        studio.scene_path = project.path().join("loose.scene.json");
+        studio.doc.save_to_path(&studio.scene_path).unwrap();
+        assert!(studio.files.project_root.is_none() && studio.has_open_workspace());
+        let mut window = studio_window();
+        window.wait(&mut studio, 3);
+        window.click(&mut studio, "MCP off");
+        window.wait(&mut studio, 2);
+        assert!(says(&window, "was opened on its own, outside a project"));
+        assert!(!says(&window, "Save and share"));
+        window.click(&mut studio, "Open project…");
+        window.wait(&mut studio, 2);
+        window.frame(
+            &mut studio,
+            vec![egui::Event::Text(project.path().display().to_string())],
+        );
+        window.click(&mut studio, "Open project");
+        window.wait(&mut studio, 2);
+        // Back at the menu, one press from sharing. Nothing is shared without it.
+        assert!(
+            studio.files.project_root.is_some(),
+            "{:?}",
+            studio.last_error_banner
+        );
+        assert!(studio.workspace.mcp && studio.sharing_status().is_none());
+        window.rect_where("share", |label, _, _| label == "Share scene");
     }
 
     #[test]

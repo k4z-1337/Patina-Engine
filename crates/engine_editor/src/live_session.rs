@@ -96,7 +96,7 @@ impl StudioState {
             return refused(self, words);
         }
         let Some(folder) = &self.files.project_root else {
-            let words = "Open a project before sharing a map with agents.".to_owned();
+            let words = "Agents join Studio through a project folder, and this map is not in one. Save it as a project, or open a project, then share it.".to_owned();
             return refused(self, words);
         };
         let root = match folder.canonicalize() {
@@ -192,18 +192,29 @@ impl StudioState {
 
     /// The Command Palette's "Share Map with Agents / Stop Sharing": stops sharing when Studio
     /// shares, else shares the open map in the user's session folder. A refusal is on the
-    /// banner and in the Console.
+    /// banner and in the Console. With no project open it opens the MCP menu, which says why
+    /// one is needed and offers to save the map as one.
     pub fn toggle_sharing(&mut self) {
         // A share whose map Studio no longer holds has already ended: the command shares the
         // map open now.
         self.end_sharing_if_map_gone();
         if self.sharing.is_some() {
             self.stop_sharing();
+        } else if self.files.project_root.is_none() {
+            self.show_mcp_menu();
         } else {
             let wake = self.session_wake.clone().unwrap_or_else(|| Arc::new(|| {}));
             let dir = self.session_dir.clone();
             let _ = self.start_sharing(dir.as_deref(), wake);
         }
+    }
+
+    /// Opens the toolbar's MCP menu.
+    pub(crate) fn show_mcp_menu(&mut self) {
+        self.set_workspace(engine_scene::viewport::studio::StudioPatch {
+            mcp: Some(true),
+            ..Default::default()
+        });
     }
 
     /// Stops sharing: connected agents are told the session has gone, and the project's

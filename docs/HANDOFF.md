@@ -1,6 +1,6 @@
 # Patina handoff
 
-**Branch** `agy-f1-play-parity` (branched from `main` `caa5f7e9`). [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `claude-mcp-from-sample-rebased` (rebased onto `main` `5eb4417c`). [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
@@ -34,6 +34,13 @@ use the same commands for selection, editing, validation, dry-run and
 undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
 reviewing images and frame budgets. Weather and the showcase wait.
+
+**MCP from a sample with no project, on `claude-mcp-from-sample-rebased`, rebased onto main `5eb4417c` (#5341), not merged.** Matthew pressed MCP while playing the Meadowbrook sample and got Open project with no reason given.
+- **Why a project is needed.** An agent finds Studio by its project folder, and sharing takes that folder's writer lock. A map held only in memory has neither, so sharing does not attach to it directly.
+- **Save and share.** With such a map open the MCP menu says this and offers **Save and share…** (`UnrootedSaveFollowUp::Share`): the existing save-as-project dialog, with the reason in its text, then `toggle_sharing`, then the menu again with the agent setup. Edits, undo history and a running Play are kept. Nothing is written or shared before **Save and share project**.
+- **Open project.** From the menu its dialog says why it appeared, and opening a project returns to the menu without sharing (`AfterOpen::McpMenu`). A map opened from its own file outside a project gets only this choice.
+- **Other doors.** The Command Palette's and the Undo history's share actions open the same menu when no project is open. `--share` still reports the refusal, with the reason. An agent's own door is unchanged: `patina-mcp --stdio --project DIR` needs no Studio, and no agent can be connected to a Studio that does not share yet.
+- **Known limit.** Opening another project while the sample has unsaved edits goes through the unsaved-changes prompt, and does not return to the MCP menu afterwards.
 
 **Prefab Console line race (#5385, #5387), branch `claude-prefab-pump-log`.** Hosted CI on main `862301ba` failed once in `studio_session::the_person_and_an_agent_share_unsaved_prefab_drafts`: when an agent's `prefab_read` and `prefab_edit` were served in one Studio pump, `after_foreign_prefabs` logged only "An agent opened prefab" and dropped "An agent edited prefab". A newly opened draft that is already dirty now logs both, as loop points already did; a draft whose unsaved edits came back from a crash-recovery copy (`PrefabDraft::has_recovery_copy`) still logs only the open. Two `live_session::prefab_tests` cover it without thread timing.
 
