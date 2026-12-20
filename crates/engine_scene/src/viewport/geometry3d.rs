@@ -9,7 +9,7 @@
     clippy::cast_lossless
 )]
 
-use glam::{DQuat, DVec2, DVec3};
+use glam::{DMat3, DQuat, DVec2, DVec3};
 
 use super::ViewError;
 use crate::{
@@ -366,6 +366,21 @@ impl View3d {
 }
 
 impl DisplayedView3d {
+    // Form the axes before applying them in either direction. Rotating a
+    // vector directly with a quaternion can add a tiny depth to a large
+    // lateral coordinate and lose it, even for an exact axis permutation.
+    fn basis(&self) -> DMat3 {
+        let mut basis = DMat3::from_quat(self.rotation);
+        // Use paired squares instead of 1 - 2(y² + z²) and its permutations.
+        // Equal pairs cancel exactly even when the rounded norm differs
+        // from one. A residual here would mix the long axis into depth.
+        let [xx, yy, zz, ww] = self.rotation.to_array().map(|v| v * v);
+        basis.x_axis.x = (ww + xx) - (yy + zz);
+        basis.y_axis.y = (ww + yy) - (xx + zz);
+        basis.z_axis.z = (ww + zz) - (xx + yy);
+        basis
+    }
+
     fn half_at(&self, depth: f64) -> DVec2 {
         if self.perspective {
             self.unit * depth
@@ -378,15 +393,24 @@ impl DisplayedView3d {
     /// to it. The right and bottom edges and points outside the frustum do not.
     pub fn world_to_screen(&self, point_m: DVec3) -> Result<Option<DVec2>, ViewError> {
         finite_xyz("point_m", point_m)?;
-        let local = self.rotation.conjugate() * (point_m - self.eye);
+        // Invert the actual rounded axes. Their transpose can leak a
+        // lateral coordinate into depth when two axes are almost exactly
+        // aligned with world axes. A unit quaternion keeps det close to 1.
+        let inverse = self.basis().inverse();
+        let offset = point_m - self.eye;
+        let local = inverse * offset;
         finite_xyz("point_m", local)?;
         let depth = -local.z;
         // Subtracting the eye from a world-space ray endpoint can lose
-        // low bits (10 - (10 - 0.1) < 0.1). Allow roundoff at the scale
-        // of this depth and eye only. Keep the screen edges half-open.
-        let scale = self.eye.abs().max_element().max(depth.abs());
+        // low bits (10 - (10 - 0.1) < 0.1). Rotation can also recover
+        // a small depth from large lateral terms. Sum the absolute terms
+        // of each dot product before cancellation, scaling first to avoid
+        // overflow. Cap the extra depth error by both depth and clip span.
         const RELATIVE_ERROR: f64 = 16. * f64::EPSILON;
-        let roundoff = RELATIVE_ERROR * scale;
+        let baseline = RELATIVE_ERROR * self.eye.abs().max_element().max(depth.abs());
+        let rotated = inverse.abs() * (offset.abs() * RELATIVE_ERROR);
+        let limit = f64::EPSILON.sqrt() * depth.abs().min(self.far - self.near);
+        let roundoff = baseline.max(rotated.z.min(limit));
         if self.near - depth > roundoff || depth - self.far > roundoff {
             return Ok(None);
         }
@@ -401,7 +425,8 @@ impl DisplayedView3d {
         } else {
             0.
         };
-        let error = DVec2::splat(roundoff) + half * (RELATIVE_ERROR + depth_error);
+        let error =
+            rotated.truncate().max(DVec2::splat(baseline)) + half * (RELATIVE_ERROR + depth_error);
         let error = error.min(half * f64::EPSILON.sqrt());
         if plane.cmplt(-half - error).any() || plane.cmpge(half - error).any() {
             return Ok(None);
@@ -430,9 +455,10 @@ impl DisplayedView3d {
         } else {
             DVec3::NEG_Z
         };
-        let origin = self.eye + self.rotation * start;
+        let basis = self.basis();
+        let origin = self.eye + basis * start;
         let length = forward.length() * (self.far - self.near);
-        PickRay3d::new(origin, self.rotation * forward, length).map(Some)
+        PickRay3d::new(origin, basis * forward, length).map(Some)
     }
 }
 

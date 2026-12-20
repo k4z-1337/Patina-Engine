@@ -11596,23 +11596,40 @@ for reversed planes.
 A rendered picking comparison remains open. No navigation, camera
 command, Studio or MCP integration, or project format change is included.
 
-Before Studio or MCP calls this, settle the follow-ups from review (#5164).
-Very wide lenses (about 175 degrees and above) can report a far-plane ray
-end as off-screen, because the reprojection tolerance ignores lateral
-distance. Overflow inside derived coordinates is reported as a non-finite
-input. Pick-box errors carry the entity only inside `got`. One refused box,
-such as a mirrored scale, fails the whole `closest` call. A box that holds
-the camera always wins at distance 0. No test yet uses a near-unit,
-non-identity quaternion.
+Before Studio or MCP calls this, settle the remaining review items
+(#5164, 2–5). Overflow inside derived coordinates is reported as a
+non-finite input. Pick-box errors carry the entity only inside `got`.
+One refused box, such as a mirrored scale, fails the whole `closest`
+call. A box containing the near-plane ray origin scores zero and can
+hide a farther target.
+
+On `codex-3d1-ray-roundtrip`, both projection directions use the same
+camera axes. Per-axis roundoff accounts for cancellation in a rotated
+view. The extra depth allowance is limited by depth and clip span.
+The screen edges keep their original relative limit. Before the fix,
+the upper left corner disappeared at the far endpoint with the default
+tilt and a 179° lens, and at the near endpoint with roll and a 4093:1
+raster. A 2048 m orthographic view now preserves a depth of
+`2^-10 + 2^-33` m beside a lateral offset of 3,143,424 m. The test
+also rejects points `2^-33` m outside each plane.
 
 Run `cargo test --locked -p engine_scene --lib viewport::geometry3d`
-and repeat with `--target wasm32-wasip1` under Wasmtime. All 28 geometry
-cases passed on each target, as did the 13 existing `--test viewport`
-and 15 `--test rotation` cases. The default 2D `sprites.wasm` matched
-`7fef8bec` in all 19 sections and all 6,407,034 bytes. Preserve the
-explicit coordinate diagnostics and inline camera constructors when
-checking this baseline. Earlier variants shifted compiler-generated
-function names even with identical code and data.
+and repeat with `--target wasm32-wasip1` under Wasmtime. All 35 geometry
+cases passed on both targets, as did 13 `--test viewport` and 15
+`--test rotation` cases. The `game_projection` suite passed seven cases
+on native and five on WASI. In a separate native run of the two signed
+near-unit tests, removing each normalization step failed its own test
+and left the other passing.
+
+For this branch and later comparisons, use clean `caa5f7e9` as the
+default 2D `sprites.wasm` reference (#5255). This branch matched all 19
+sections and all 6,407,034 bytes (SHA-256
+`777970a92257464cc9a84c1c8b096a0d489fd3f5d907fd2ffb87e750e8ffe9a5`).
+Preserve the explicit coordinate diagnostics and inline camera
+constructors. The original geometry slice matched `7fef8bec` exactly,
+as did `636054c4`. At `37df2381`, 56 numeric function-name suffixes
+increased by two, accounting for all 70 changed bytes. All 8,046
+function bodies and the data section stayed identical.
 
 ## Studio first-steps and tab-focus parity, on main since Slice 1 (`27ee8a7b`)
 
