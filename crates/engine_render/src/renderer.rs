@@ -228,7 +228,7 @@ pub struct Renderer {
     #[cfg(feature = "mesh3d")]
     mesh3d: Option<crate::mesh3d::Mesh3dState>,
     #[cfg(feature = "mesh3d")]
-    msaa4_support: crate::Msaa4Support,
+    native_camera: NativeCameraState,
     lifecycle_reader: EventReader<WindowLifecycleEvent>,
     image_reader: EventReader<AssetEvent<ImageAsset>>,
     palette_reader: EventReader<AssetEvent<PaletteAsset>>,
@@ -267,7 +267,7 @@ impl Renderer {
             timer: crate::gpu_timing::FrameTimer::new(&gpu.device),
             device_lost: gpu.watch_loss(),
             #[cfg(feature = "mesh3d")]
-            msaa4_support: crate::msaa4_support(&gpu.adapter, &gpu.device),
+            native_camera: NativeCameraState::new(&gpu),
             gpu,
             surface,
             scene,
@@ -622,7 +622,7 @@ impl Renderer {
                 &layout,
                 resolution,
                 self.gpu.max_texture_dimension(),
-                self.msaa4_support,
+                self.native_camera.msaa4,
             ) {
                 Ok(plan) => Some(plan),
                 Err(error) => return self.reject_native_frame(error, output_format),
@@ -876,13 +876,10 @@ impl Renderer {
         self.sprites
             .prepare_masks(&self.gpu, &view, sprite_masks, assets, mask_graded);
         #[cfg(feature = "mesh3d")]
+        let post_size = self.look.post.target().map(PostTarget::size);
+        #[cfg(feature = "mesh3d")]
         if let Some(scene) = scene3d.filter(|_| native_3d)
-            && (!use_post
-                || self
-                    .look
-                    .post
-                    .target()
-                    .is_none_or(|post| post.size() != output_size))
+            && (!use_post || post_size != Some(output_size))
         {
             return self.reject_native_frame(
                 crate::mesh3d::NativeTargetError {
@@ -896,15 +893,18 @@ impl Renderer {
             );
         }
         #[cfg(feature = "mesh3d")]
-        Self::prepare_scene3d(
-            &mut self.mesh3d,
-            &self.gpu,
-            self.scene.current(),
-            scene3d,
-            native_plan,
-            viewport.clear_color,
-            assets,
-        );
+        {
+            self.native_camera.last_error = None;
+            Self::prepare_scene3d(
+                &mut self.mesh3d,
+                &self.gpu,
+                self.scene.current(),
+                scene3d,
+                native_plan,
+                viewport.clear_color,
+                assets,
+            );
+        }
         #[cfg(feature = "mesh3d")]
         if self.mesh3d_stats().limit_error.is_some() {
             self.look.stats = Default::default();
@@ -1478,6 +1478,24 @@ fn encode_world_2d_overlay_pass_split(
     draws + sprites.draw_batches(&mut pass, split..usize::MAX)
 }
 
+// A target can fail before the first mesh pass exists. Keep the last
+// rejection on this renderer, even for that first attempted frame.
+#[cfg(feature = "mesh3d")]
+struct NativeCameraState {
+    msaa4: crate::Msaa4Support,
+    last_error: Option<&'static str>,
+}
+
+#[cfg(feature = "mesh3d")]
+impl NativeCameraState {
+    fn new(gpu: &GpuContext) -> Self {
+        Self {
+            msaa4: crate::msaa4_support(&gpu.adapter, &gpu.device),
+            last_error: None,
+        }
+    }
+}
+
 #[cfg(feature = "mesh3d")]
 impl Renderer {
     fn draw_sprite_overlay(&mut self, encoder: &mut wgpu::CommandEncoder, native: bool) -> u32 {
@@ -1526,7 +1544,11 @@ impl Renderer {
             state.reset_inactive_frame(&self.gpu.device);
         }
         self.look.stats = Default::default();
-        log::error!("{error}");
+        // Resolution may vary while resizing or even contain NaN. The
+        // diagnostic code is stable and each frame still returns its details.
+        if self.native_camera.last_error.replace(error.code) != Some(error.code) {
+            log::error!("{error}");
+        }
         RenderFrameStats {
             backend: Some(self.gpu.backend()),
             output_size: error.output,
@@ -1667,7 +1689,7 @@ impl Renderer {
     /// Four-sample support for the native 3D route on the current device.
     #[cfg(feature = "mesh3d")]
     pub fn msaa4_support(&self) -> crate::Msaa4Support {
-        self.msaa4_support
+        self.native_camera.msaa4
     }
 
     /// Per-frame 3D counters of the last frame (`default` when 3D was inactive).

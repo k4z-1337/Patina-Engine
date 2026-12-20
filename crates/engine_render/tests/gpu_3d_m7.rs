@@ -642,6 +642,73 @@ fn gpu_m7_only_explicit_halos_reach_the_native_sprite_overlay() {
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_native_refusals_log_once_per_reason_and_keep_current_frame_errors() {
+    // This integration binary installs one logger. Capture only the errors
+    // emitted directly by this thread so other GPU tests can run alongside.
+    thread_local! {
+        static ERRORS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    struct Refusals;
+    impl log::Log for Refusals {
+        fn enabled(&self, meta: &log::Metadata<'_>) -> bool {
+            meta.level() == log::Level::Error && meta.target() == "engine_render::renderer"
+        }
+        fn log(&self, record: &log::Record<'_>) {
+            if self.enabled(record.metadata()) {
+                ERRORS.with_borrow_mut(|errors| errors.push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+    log::set_logger(&Refusals).unwrap();
+    log::set_max_level(log::LevelFilter::Error);
+
+    let mut f = Fixture::new(AssetServer::new(""));
+    let cam = f.world.spawn((camera(native(1., 1)), Transform::IDENTITY));
+    let before = f.frame();
+    let refuse = |f: &mut Fixture, scale: f32, samples, code: &str, first: bool| {
+        f.world.get::<&mut Camera3d>(cam).unwrap().resolution = native(scale, samples);
+        let result = f.draw();
+        assert!(!result.rendered);
+        assert_eq!(result.draw_calls, 0);
+        let err = result.native_target_error.unwrap();
+        assert_eq!(err.code, code);
+        let RenderResolution3d::Native {
+            scale_factor,
+            msaa_samples,
+        } = err.resolution
+        else {
+            panic!("native request missing from {err}");
+        };
+        assert_eq!(scale_factor.to_bits(), scale.to_bits());
+        assert_eq!(msaa_samples, samples);
+        let messages = ERRORS.with_borrow_mut(std::mem::take);
+        if first {
+            assert_eq!(messages, [err.to_string()]);
+        } else {
+            assert!(messages.is_empty(), "repeated refusal: {messages:?}");
+        }
+    };
+
+    let samples = "msaa_samples_invalid";
+    let scale = "native_scale_invalid";
+    refuse(&mut f, 1., 2, samples, true);
+    refuse(&mut f, 1., 8, samples, false);
+    refuse(&mut f, f32::NAN, 1, scale, true);
+    refuse(&mut f, f32::NAN, 1, scale, false);
+    refuse(&mut f, 1., 2, samples, true);
+    assert!(f.read(&f.out) == before);
+    f.world.get::<&mut Camera3d>(cam).unwrap().resolution = native(1., 1);
+    assert!(f.frame() == before);
+    refuse(&mut f, 1., 2, samples, true);
+    f.world.get::<&mut Camera3d>(cam).unwrap().active = false;
+    assert!(f.draw().rendered);
+    f.world.get::<&mut Camera3d>(cam).unwrap().active = true;
+    refuse(&mut f, 1., 2, samples, true);
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m7_oversized_scale_preserves_output_and_recovers_on_resize_or_deactivation() {
     let mut f = Fixture::new(AssetServer::new(""));
     let cam = f.world.spawn((camera(native(1.0, 1)), Transform::IDENTITY));

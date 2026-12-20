@@ -171,6 +171,19 @@ pub struct Mesh3dFrameStats {
     pub atmosphere_ubo_writes: u32,
 }
 
+impl Mesh3dFrameStats {
+    /// Keep the full error for this frame. A changing instance count alone
+    /// should not log another line while the same resource stays over budget.
+    fn record_limit_error(
+        &mut self,
+        previous: Option<Mesh3dLimitError>,
+        error: Mesh3dLimitError,
+    ) -> bool {
+        self.limit_error = Some(error);
+        previous.is_none_or(|last| last.resource != error.resource)
+    }
+}
+
 /// Alias exposing 3D frame & directional shadow statistics (`ADR-0010` Milestone `M4`).
 pub type RenderStats3d = Mesh3dFrameStats;
 
@@ -1168,10 +1181,12 @@ impl Mesh3dState {
         match self.try_prepare_frame(gpu, extracted, aperture, viewport_clear, assets, stats) {
             Ok(frame) => self.stats = frame,
             Err(error) => {
+                let previous = self.stats.limit_error;
                 self.reset_inactive_frame(&gpu.device);
                 self.batches.clear();
-                self.stats.limit_error = Some(error);
-                log::error!("{error}");
+                if self.stats.record_limit_error(previous, error) {
+                    log::error!("{error}");
+                }
             }
         }
         self.stats
@@ -2379,6 +2394,42 @@ mod tests {
     use glam::Vec4;
 
     use super::*;
+
+    #[test]
+    fn limit_error_logs_on_resource_changes_and_retains_each_request() {
+        let bytes = Mesh3dLimitError {
+            resource: "instance_buffer_bytes",
+            requested: Some(80),
+            maximum: 64,
+        };
+        let overflow = Mesh3dLimitError {
+            resource: "instances",
+            requested: None,
+            maximum: u64::from(u32::MAX),
+        };
+        let mut previous = None;
+        for (error, report) in [
+            (bytes, true),
+            (bytes, false),
+            (
+                Mesh3dLimitError {
+                    requested: Some(96),
+                    ..bytes
+                },
+                false,
+            ),
+            (overflow, true),
+            (overflow, false),
+            (bytes, true),
+        ] {
+            let mut frame = Mesh3dFrameStats::default();
+            assert_eq!(frame.record_limit_error(previous, error), report);
+            assert_eq!(frame.limit_error, Some(error));
+            previous = frame.limit_error;
+        }
+        let mut recovered = Mesh3dFrameStats::default();
+        assert!(recovered.record_limit_error(None, bytes));
+    }
 
     #[test]
     fn uniform_sizes_are_16_byte_webgl2_aligned() {

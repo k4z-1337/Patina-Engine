@@ -11356,4 +11356,9 @@ otherwise. The native path now composites and grades the image before
 applying the transition inside the aperture. The half-fade test failed on
 the reviewed renderer. With the fix, Mesa Vulkan and GL passed the half
 fade, a held cover with and without sprites, wipe alignment, flash
-preferences, bar and UI checks. Further review remains open.
+preferences, bar and UI checks at `750f0740`.
+
+Native target errors log once per uninterrupted error code. A mesh limit
+logs again when the resource changes. Each rejected frame still reports
+its current request, even during a resize. The M7 GPU test checks the
+actual log records, recovery and deactivation. Review remains open.
