@@ -2,6 +2,7 @@ use super::*;
 use std::f64::consts::{FRAC_PI_2, PI};
 
 const IDENTITY: [f64; 4] = [0., 0., 0., 1.];
+const YAW: [f64; 4] = [0., 0.6, 0., 0.8];
 
 fn aperture() -> Aperture3d {
     // Intentionally stretched, with a fractional origin in the display.
@@ -364,16 +365,20 @@ fn centre_ray_endpoints_reproject_on_both_clip_planes_for_both_lenses() {
     }
 }
 
-#[test]
-fn oriented_slab_uses_local_extents_and_includes_parallel_faces_inside_and_flat_hits() {
-    let rotated = PickBox3d {
+fn scaled_off_centre_box(rotation_xyzw: [f64; 4]) -> PickBox3d {
+    PickBox3d {
         // Local (x,y,z) axes cycle to (z,x,y) after scaling.
-        rotation_xyzw: [0.5; 4],
+        rotation_xyzw,
         scale: DVec3::new(3., 0.25, 2.),
         local_min: DVec3::new(1., -1., -0.5),
         local_max: DVec3::new(2., 1., 0.5),
         ..cube(7)
-    };
+    }
+}
+
+#[test]
+fn oriented_slab_uses_local_extents_and_includes_parallel_faces_inside_and_flat_hits() {
+    let rotated = scaled_off_centre_box([0.5; 4]);
     let ray = |x, y, z| PickRay3d::new(DVec3::new(x, y, z), DVec3::NEG_Z, 10.).unwrap();
     let hit = ray(0.5, 4.5, 9.).closest(&[rotated]).unwrap().unwrap();
     assert_eq!(hit.distance_m, 8.75);
@@ -397,6 +402,18 @@ fn oriented_slab_uses_local_extents_and_includes_parallel_faces_inside_and_flat_
             .distance_m,
         10.
     );
+}
+
+#[test]
+fn near_unit_box_rotation_keeps_the_scaled_hit_in_world_metres() {
+    // Construct the ray independently of the camera's rotation.
+    let ray = PickRay3d::new(DVec3::new(0.5, 4.5, 9.), DVec3::NEG_Z, 10.).unwrap();
+    for sign in [-1., 1.] {
+        let item = scaled_off_centre_box([sign * 0.50002; 4]);
+        let hit = ray.closest(&[item]).unwrap().unwrap();
+        assert!((hit.distance_m - 8.75).abs() < 1e-10);
+        near(hit.point_m, DVec3::new(0.5, 4.5, 0.25));
+    }
 }
 
 #[test]
@@ -715,23 +732,178 @@ fn translated_view_includes_its_top_left_corner_after_reprojection() {
     }
 }
 
+fn check_rotated_rays(camera: View3d) {
+    for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+        let forward = v.rotation * DVec3::NEG_Z;
+        for pixel in [
+            screen(0., 0.),
+            screen(0.375, 0.),
+            screen(0., 0.875),
+            screen(0.125, 0.5),
+            screen(0.875, 0.5),
+            screen(0.875, 1. - 1e-6),
+            screen(1. - 1e-6, 0.875),
+        ] {
+            let ray = v.screen_to_ray(pixel).unwrap().unwrap();
+            for t in [0., 0.5 * ray.length_m(), ray.length_m()] {
+                let projected = v.world_to_screen(ray.point_at(t)).unwrap();
+                assert!(
+                    projected.is_some_and(|p| p.abs_diff_eq(pixel, 1e-8)),
+                    "{v:?}, t={t}, expected {pixel}, got {projected:?}"
+                );
+            }
+            let before = ray.origin_m() - forward * 1e-6;
+            let beyond = ray.point_at(ray.length_m()) + forward * 1e-6;
+            assert_eq!(v.world_to_screen(before).unwrap(), None);
+            assert_eq!(v.world_to_screen(beyond).unwrap(), None);
+        }
+        assert_eq!(v.world_to_screen(v.eye - forward).unwrap(), None);
+        // At depth one, the right and bottom edges are excluded in both lenses.
+        // Rotate unit vectors independently. Applying the quaternion to
+        // the entire corner can already move the test point inside.
+        let right = (v.rotation * DVec3::X) * v.unit.x;
+        let down = (v.rotation * DVec3::NEG_Y) * v.unit.y;
+        for edge in [right + 0.75 * down, down + 0.75 * right] {
+            let point = v.eye + forward + edge;
+            assert_eq!(v.world_to_screen(point).unwrap(), None, "{v:?}, {point}");
+        }
+    }
+}
+
 #[test]
 fn default_tilted_eye_reprojects_left_and_top_edge_rays_through_both_lenses() {
     let camera = View3d::new(EditorPose3d::default(), aperture());
     for lens in [camera.lens, Lens3d::Orthographic { vertical_size: 7. }] {
-        let camera = View3d { lens, ..camera };
-        for view in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
-            for pixel in [screen(0., 0.), screen(0.375, 0.), screen(0., 0.875)] {
-                let ray = view.screen_to_ray(pixel).unwrap().unwrap();
-                for t in [0., 0.5 * ray.length_m(), ray.length_m()] {
-                    let point = ray.origin_m() + ray.direction() * t;
-                    let projected = view.world_to_screen(point).unwrap();
-                    assert!(
-                        projected.is_some_and(|p| p.abs_diff_eq(pixel, 1e-8)),
-                        "{lens:?}, t={t}, expected {pixel}, got {projected:?}"
-                    );
-                }
+        check_rotated_rays(View3d { lens, ..camera });
+    }
+}
+
+fn rotated_camera(rotation_xyzw: [f64; 4]) -> View3d {
+    View3d::new(
+        EditorPose3d {
+            position_m: [0.; 3],
+            rotation_xyzw,
+        },
+        aperture(),
+    )
+}
+
+#[test]
+fn wide_fields_of_view_preserve_rotated_ray_endpoints() {
+    let tilted = View3d::new(EditorPose3d::default(), aperture());
+    for camera in [tilted, rotated_camera(YAW)] {
+        for fov_y_radians in [179_f64.to_radians(), 175_f64.to_radians(), PI - 0.01] {
+            check_rotated_rays(View3d {
+                lens: Lens3d::Perspective { fov_y_radians },
+                ..camera
+            });
+        }
+    }
+}
+
+#[test]
+fn wide_rasters_preserve_rotated_ray_endpoints_in_both_lenses() {
+    // Roll mixes X into Y, yaw mixes X into depth. The last two rotations
+    // map Z onto X exactly and almost exactly at f64 precision.
+    for rotation in [
+        [0., 0., 0.6, 0.8],
+        YAW,
+        [0.5; 4],
+        [0.7, 0.1, 0.7, 0.1],
+        [0.7, 0.1, 0.7, 0.100_000_000_000_000_06],
+    ] {
+        for lens in [view().lens, Lens3d::Orthographic { vertical_size: 8. }] {
+            check_rotated_rays(View3d {
+                lens,
+                aperture: Aperture3d {
+                    raster: [4093, 1],
+                    ..aperture()
+                },
+                ..rotated_camera(rotation)
+            });
+        }
+    }
+}
+
+#[test]
+fn an_axis_permutation_preserves_tiny_depth_beside_a_large_offset() {
+    // Both camera precisions can represent this near distance. The last
+    // bit disappears if the rotation adds it to the lateral coordinate.
+    let step = 2_f64.powi(-33);
+    let camera = View3d {
+        near: 2_f64.powi(-10) + step,
+        lens: Lens3d::Orthographic {
+            vertical_size: 2048.,
+        },
+        aperture: Aperture3d {
+            raster: [4093, 1],
+            ..aperture()
+        },
+        ..rotated_camera([0.5; 4])
+    };
+    let pixel = screen(0.875, 0.5);
+    // The rotation sends local (x, y, z) to world (z, x, y).
+    let point = |depth: f64| DVec3::new(-depth, 3_143_424., 0.);
+    for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+        assert_eq!(v.near, camera.near);
+        let ray = v.screen_to_ray(pixel).unwrap().unwrap();
+        assert_eq!(ray.origin_m(), point(v.near));
+        assert_eq!(ray.point_at(ray.length_m()), point(v.far));
+        for depth in [v.near, v.far] {
+            assert_eq!(v.world_to_screen(point(depth)).unwrap(), Some(pixel));
+        }
+        for depth in [v.near - step, v.far + step] {
+            assert_eq!(v.world_to_screen(point(depth)).unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn lateral_extent_alone_cannot_widen_the_depth_or_edge_tolerance() {
+    let ortho = View3d {
+        lens: Lens3d::Orthographic {
+            vertical_size: 1e16,
+        },
+        ..view()
+    };
+    let wide = View3d {
+        aperture: Aperture3d {
+            raster: [1_048_576, 1],
+            ..aperture()
+        },
+        ..view()
+    };
+    for rotation in [IDENTITY, [0., 0., 0.6, 0.8]] {
+        let mut camera = ortho;
+        camera.pose.rotation_xyzw = rotation;
+        for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+            for z in [9. + 1e-9, -10. - 1e-9] {
+                assert_eq!(v.world_to_screen(DVec3::new(1e15, 0., z)).unwrap(), None);
             }
+        }
+    }
+    for v in [wide.analytical().unwrap(), wide.displayed().unwrap()] {
+        let pixel = screen(1. - 1e-10, 0.5);
+        let ray = v.screen_to_ray(pixel).unwrap().unwrap();
+        let point = v.world_to_screen(ray.origin_m()).unwrap().unwrap();
+        assert!(point.abs_diff_eq(pixel, 1e-10));
+    }
+}
+
+#[test]
+fn a_large_rotated_offset_cannot_swallow_a_short_clip_interval() {
+    let camera = View3d {
+        lens: Lens3d::Orthographic {
+            vertical_size: 1e12,
+        },
+        near: 10_000.,
+        far: 10_000.001,
+        ..rotated_camera(YAW)
+    };
+    for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+        for depth in [v.near - 1e-5, v.far + 1e-5] {
+            let point = v.rotation * DVec3::new(1e10, 0., -depth);
+            assert_eq!(v.world_to_screen(point).unwrap(), None);
         }
     }
 }
@@ -806,6 +978,38 @@ fn displayed_aspect_uses_the_visible_destination_before_native_resolution_scalin
     assert_eq!(rounded.origin_m().x, 0.5 * f64::from(853_f32 / 479.));
     // A half-scale target rounds to 427 × 240. Its aspect would shift the pick.
     assert_ne!(rounded.origin_m().x, 0.5 * f64::from(427_f32 / 240.));
+}
+
+#[test]
+fn near_unit_camera_rotation_preserves_ray_origins_and_signed_inputs() {
+    // The off-axis orthographic origin exposes an accidental scale even
+    // when normalizing the final ray direction would hide it.
+    for sign in [-1., 1.] {
+        let pose = EditorPose3d {
+            position_m: [3., -2., 5.],
+            rotation_xyzw: [sign * 0.50002; 4],
+        };
+        let camera = View3d { pose, ..view() };
+        let ortho = View3d {
+            lens: Lens3d::Orthographic { vertical_size: 8. },
+            ..camera
+        };
+        let pixel = screen(0.75, 0.25);
+        for v in [ortho.analytical().unwrap(), ortho.displayed().unwrap()] {
+            let ray = v.screen_to_ray(pixel).unwrap().unwrap();
+            near(ray.origin_m(), DVec3::new(2., 2., 7.));
+            near(ray.direction(), DVec3::NEG_X);
+            let point = v.world_to_screen(DVec3::new(-7., 2., 7.)).unwrap().unwrap();
+            assert!(point.abs_diff_eq(pixel, 1e-10));
+        }
+        for v in [camera.analytical().unwrap(), camera.displayed().unwrap()] {
+            let ray = v.screen_to_ray(screen(0.5, 0.5)).unwrap().unwrap();
+            near(ray.origin_m(), DVec3::new(2., -2., 5.));
+        }
+        assert_eq!(camera.pose, pose);
+        let rounded = if sign < 0. { -0.50002_f32 } else { 0.50002_f32 };
+        assert_eq!(pose.as_f32().unwrap().1, [rounded; 4]);
+    }
 }
 
 #[test]
