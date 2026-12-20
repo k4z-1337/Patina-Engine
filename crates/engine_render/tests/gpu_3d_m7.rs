@@ -472,6 +472,131 @@ fn gpu_m7_overlay_then_grade_then_bloom_then_one_pixel_ui() {
 
 #[test]
 #[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_native_transition_covers_the_graded_frame_once_and_leaves_ui_and_bars_alone() {
+    use engine_render::{ScreenTransition, TransitionDirection, TransitionKind};
+    use std::time::Duration;
+
+    let mut assets = AssetServer::new("");
+    let sprite = assets.insert(ImageAsset::solid(8, 8, [255, 0, 0, 255]));
+    let ui_color = [109, 19, 221, 255];
+    let ui = assets.insert(ImageAsset::solid(1, 1, ui_color));
+    // Force green to 120 so a transition before the LUT cannot pass. Even
+    // values in the graded image and cover make the halfway bytes exact.
+    let lut = assets.insert(grade_lut_from_fn(2, |[r, _, b]| {
+        [r.min(240), 120, b.min(240)]
+    }));
+    let mut f = Fixture::new(assets);
+    f.world.spawn((camera(native(1., 1)), Transform::IDENTITY));
+    f.res.insert(LookSettings {
+        grade: GradeSettings {
+            enabled: true,
+            lut: Some(lut),
+            ..GradeSettings::default()
+        },
+        ..LookSettings::default()
+    });
+    f.extracted.insert(ExtractedUi {
+        quads: vec![UiQuad::new(
+            ui,
+            SpriteRect::new(0, 0, 1, 1),
+            IVec2::new(66, 47),
+        )],
+        scale: Some(1),
+    });
+    for overlay in [false, true] {
+        if overlay {
+            f.world.spawn((
+                Sprite::new(sprite.clone()).with_pivot(Vec2::ZERO),
+                Transform::from_xy(-4., -4.),
+                RenderLayer::ACTORS,
+            ));
+        }
+        let plain = f.frame();
+        assert_eq!(pixel(&plain, 8, 17), [0, 120, 240, 255]);
+        if overlay {
+            assert_eq!(pixel(&plain, 72, 53), [240, 120, 0, 255]);
+        }
+        let mut fade = ScreenTransition::new(
+            TransitionKind::Fade,
+            Color::from_rgba8(42, 82, 162, 255),
+            TransitionDirection::Cover,
+            Duration::from_secs(1),
+        );
+        fade.advance(Duration::from_millis(500));
+        f.res.insert(fade);
+        let half = f.frame();
+        assert_eq!(pixel(&half, 8, 17), [21, 101, 201, 255]);
+        if overlay {
+            assert_eq!(pixel(&half, 72, 53), [141, 101, 81, 255]);
+        }
+        f.res
+            .get_mut::<ScreenTransition>()
+            .unwrap()
+            .advance(Duration::from_millis(500));
+        let covered = f.frame(); // Also checks every bar pixel.
+        for y in 17..89 {
+            for x in 8..136 {
+                let expected = if (x, y) == (66, 47) {
+                    ui_color
+                } else {
+                    [42, 82, 162, 255]
+                };
+                assert_eq!(
+                    pixel(&covered, x, y),
+                    expected,
+                    "cover at ({x},{y}), overlay={overlay}"
+                );
+            }
+        }
+        assert!(f.frame() == covered, "completed Cover did not hold");
+        f.res.remove::<ScreenTransition>();
+        assert!(f.frame() == plain, "transition leaked into next frame");
+    }
+
+    // Cover 33 of the 128 aperture pixels starting at x=8. The boundary
+    // at x=41 is inside a 2× sprite texel and depends on the bar offset.
+    let mut wipe = ScreenTransition::new(
+        TransitionKind::Wipe,
+        Color::BLACK,
+        TransitionDirection::Cover,
+        Duration::from_secs(1),
+    );
+    wipe.advance(Duration::from_nanos(257_812_500)); // 33/128 of a second
+    f.res.insert(wipe);
+    let wiped = f.frame();
+    assert_eq!(pixel(&wiped, 40, 53), BLACK);
+    assert_eq!(pixel(&wiped, 41, 53), [0, 120, 240, 255]);
+    f.res.remove::<ScreenTransition>();
+
+    let plain = f.frame();
+    let flash = || {
+        ScreenTransition::new(
+            TransitionKind::Flash,
+            Color::WHITE,
+            TransitionDirection::Reveal,
+            Duration::from_secs(1),
+        )
+    };
+    f.res.insert(engine_core::EffectPreferences {
+        flash: false,
+        ..Default::default()
+    });
+    f.res.insert(flash());
+    assert!(f.frame() == plain);
+    f.res.remove::<engine_core::EffectPreferences>();
+    f.res.get_mut::<ViewportConfig>().unwrap().reduced_motion = true;
+    f.res.insert(flash());
+    assert!(f.frame() == plain);
+    f.res.get_mut::<ViewportConfig>().unwrap().reduced_motion = false;
+    f.res.insert(flash());
+    let flashed = f.frame();
+    assert_eq!(pixel(&flashed, 8, 17), [255; 4]);
+    assert_eq!(pixel(&flashed, 72, 53), [255; 4]);
+    assert_eq!(pixel(&flashed, 66, 47), ui_color);
+}
+
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
 fn gpu_m7_only_explicit_halos_reach_the_native_sprite_overlay() {
     use engine_render::{LightGlow, LookQuality, PointLight2d};
 

@@ -24,11 +24,11 @@ pub enum RenderPhase {
     Opaque3d,
     /// Sprites and tiles into the `SceneTarget`; casters' shadows are resolved between receiver and caster batches.
     World2d,
-    /// Low-resolution 3D-LUT colour grade of the `SceneTarget` (`LookSettings::grade`).
+    /// Grade the scene. Native 3D first composites sprites over the resolved 3D image.
     LightingAndGrade,
-    /// Low-resolution screen transition before the upscale.
+    /// Transition on the graded scene or the graded native 3D aperture.
     Transition,
-    /// Integer nearest upscale to the output with the sub-pixel camera shift.
+    /// Integer nearest upscale with the sub-pixel camera shift. Native 3D is already at output size.
     CompositeUpscale,
     /// Native-resolution post stack, step 1: additive 2D point lights into the `PostTarget`.
     PostLights,
@@ -91,7 +91,7 @@ impl RenderPhase {
         }
     }
 
-    /// Resolution the phase works at.
+    /// Resolution for the pixel-art route. Native 3D grades and transitions at output resolution.
     pub const fn resolution(self) -> PhaseResolution {
         match self {
             Self::Opaque3d | Self::World2d | Self::LightingAndGrade | Self::Transition => {
@@ -109,16 +109,17 @@ impl RenderPhase {
     }
 
     /// Resolution for a selected 3D camera. The overlay still uses a pixel canvas.
-    /// Native grading runs during [`Self::CompositeUpscale`] after the overlay.
+    /// Native grading and transitions operate on the combined output aperture.
     #[cfg(feature = "mesh3d")]
     pub const fn resolution_for_camera(
         self,
         resolution: engine_mesh::RenderResolution3d,
     ) -> PhaseResolution {
         match (self, resolution) {
-            (Self::Opaque3d, engine_mesh::RenderResolution3d::Native { .. }) => {
-                PhaseResolution::Native
-            }
+            (
+                Self::Opaque3d | Self::LightingAndGrade | Self::Transition,
+                engine_mesh::RenderResolution3d::Native { .. },
+            ) => PhaseResolution::Native,
             _ => self.resolution(),
         }
     }
@@ -221,6 +222,27 @@ mod tests {
         );
         assert!(RenderPhase::LightingAndGrade.is_implemented());
         assert_eq!(RenderPhase::LightingAndGrade.name(), "lighting_and_grade");
+    }
+
+    #[cfg(feature = "mesh3d")]
+    #[test]
+    fn native_camera_grades_and_transitions_the_combined_image() {
+        use engine_mesh::RenderResolution3d;
+
+        let native = RenderResolution3d::Native {
+            scale_factor: 0.5,
+            msaa_samples: 4,
+        };
+        for phase in RenderPhase::ORDERED {
+            let pixel = RenderResolution3d::PixelArtSceneTarget;
+            assert_eq!(phase.resolution_for_camera(pixel), phase.resolution());
+            let expected = match phase {
+                RenderPhase::World2d => PhaseResolution::Internal,
+                RenderPhase::Ui => PhaseResolution::Ui,
+                _ => PhaseResolution::Native,
+            };
+            assert_eq!(phase.resolution_for_camera(native), expected, "{phase:?}");
+        }
     }
 
     #[cfg(feature = "mesh3d")]

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use engine_assets::{AssetEvent, AssetServer, ImageAsset, PaletteAsset};
-use engine_core::{Color, EventReader, RenderLayer, Resources, ViewportConfig};
+use engine_core::{Color, EffectPreferences, EventReader, RenderLayer, Resources, ViewportConfig};
 use engine_platform::{WindowLifecycleEvent, WindowResource};
 use glam::{IVec2, UVec2};
 
@@ -1023,11 +1023,9 @@ impl Renderer {
                     }
                 }
                 #[cfg(feature = "mesh3d")]
-                RenderPhase::LightingAndGrade if native_3d => {}
-                #[cfg(feature = "mesh3d")]
-                RenderPhase::Transition if native_3d && sprite_stats.drawn == 0 => {}
-                #[cfg(feature = "mesh3d")]
-                RenderPhase::CompositeUpscale if native_3d => {
+                RenderPhase::LightingAndGrade if native_3d => {
+                    // The transition needs the complete graded image, even
+                    // when there is no sprite layer to composite.
                     if sprite_stats.drawn > 0
                         && let Some(post) = self.look.post.target()
                     {
@@ -1039,6 +1037,8 @@ impl Renderer {
                     }
                     draw_calls += self.look.encode_native_grade(&mut encoder);
                 }
+                #[cfg(feature = "mesh3d")]
+                RenderPhase::CompositeUpscale if native_3d => {}
                 RenderPhase::Opaque3d => {
                     if let Some(maps) = &self.look.occlusion {
                         draw_calls += maps.encode(
@@ -1176,13 +1176,13 @@ impl Renderer {
                 }
                 RenderPhase::Transition => {
                     let flash_enabled = !viewport.reduced_motion
-                        && res
-                            .get::<engine_core::EffectPreferences>()
-                            .is_none_or(|p| p.flash);
+                        && res.get::<EffectPreferences>().is_none_or(|p| p.flash);
                     draw_calls += self.post_registry.transition(
                         &self.gpu,
                         &mut encoder,
                         self.scene.current(),
+                        #[cfg(feature = "mesh3d")]
+                        native_3d.then_some(&self.look.post),
                         res.get::<crate::ScreenTransition>(),
                         flash_enabled,
                     );

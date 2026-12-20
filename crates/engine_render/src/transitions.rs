@@ -1,4 +1,5 @@
-//! Screen transitions run in scene texels before compositing. UI stays legible during a cut.
+//! Screen transitions run after grading, in scene texels for pixel art and
+//! in output pixels inside the native 3D aperture. UI stays legible during a cut.
 
 use engine_core::{Color, web_time::Instant};
 use std::time::Duration;
