@@ -13,6 +13,7 @@ use engine_core::{Entity, Transform};
 use engine_ecs::Name;
 use engine_net::{LoopbackTransport, NetEvent, Transport};
 use engine_scene::command_bus::SceneEdit;
+use engine_scene::document::Space;
 use engine_scene::first_steps::FirstSteps;
 use engine_scene::starter::maps;
 #[cfg(not(target_family = "wasm"))]
@@ -4001,7 +4002,7 @@ impl StudioState {
                     .doc
                     .entity(entity_id)
                     .and_then(|rec| rec.components.get(component_id));
-                desc.check_set(field_name, stored, &new_value)
+                desc.check_set(Space::TwoD, field_name, stored, &new_value)
             });
             if let Err(err) = policy.and_then(|()| {
                 self.registry
@@ -4054,7 +4055,7 @@ impl StudioState {
                 for (cid, patch) in ent_overrides.iter() {
                     let dst = merged_comps
                         .entry(cid.clone())
-                        .or_insert_with(|| (desc.default_json)());
+                        .or_insert_with(|| desc.default_for(Space::TwoD));
                     if let (Some(d), Some(p)) = (dst.as_object_mut(), patch.as_object()) {
                         for (k, v) in p {
                             d.insert(k.clone(), v.clone());

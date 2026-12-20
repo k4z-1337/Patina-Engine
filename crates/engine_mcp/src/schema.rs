@@ -1,5 +1,8 @@
 use engine_scene::{
-    ComponentDescriptor, FieldKind, FieldSpec, command_bus::MAX_BATCH_EDITS, registry::EditPolicy,
+    ComponentDescriptor, FieldKind, FieldSpec,
+    command_bus::MAX_BATCH_EDITS,
+    document::Space,
+    registry::{EditPolicy, Spaces},
 };
 use serde_json::{Value, json};
 
@@ -94,24 +97,52 @@ pub fn spec(f: &FieldSpec) -> Value {
     }
 }
 
+/// Adds `space` (`2d` or `3d`) to `out`, a published component or field used in only one
+/// space. One used in both has no such key.
+pub fn mark_space(out: &mut Value, spaces: Spaces) {
+    if spaces != Spaces::Any {
+        out["space"] = json!(spaces);
+    }
+}
+
+/// Adds where `component`'s field `name` is used to `out`, its published form: `space`
+/// ([`mark_space`]), and `schema_3d` when its schema in a 3D document is another one.
+pub fn mark_field_spaces(out: &mut Value, component: &ComponentDescriptor, name: &str) {
+    mark_space(out, component.spaces_of(name));
+    if component.kinds_3d.iter().any(|(listed, _)| *listed == name)
+        && let Some((f, kind)) = component.effective_field(Space::ThreeD, name)
+    {
+        out["schema_3d"] = field_spec(component, &FieldSpec { kind, ..*f });
+    }
+}
+
+/// [`spec`], marked [`creation_only`] when all of `component` is.
+fn field_spec(component: &ComponentDescriptor, f: &FieldSpec) -> Value {
+    match component.edit {
+        EditPolicy::Editable => spec(f),
+        EditPolicy::CreationOnly(_) => creation_only(field(f.kind)),
+    }
+}
+
 /// A component's published schema. A creation-only field is marked as [`spec`] marks it; a
-/// creation-only component is marked itself, with all its fields.
+/// creation-only component is marked itself, with all its fields. A component or field used in
+/// only one space has `space`, and a field whose kind differs in a 3D document has `schema_3d`.
 pub fn describe(descriptor: &ComponentDescriptor) -> Value {
     let fields: Vec<_> = descriptor
         .fields
         .iter()
         .map(|f| {
-            let schema = match descriptor.edit {
-                EditPolicy::Editable => spec(f),
-                EditPolicy::CreationOnly(_) => creation_only(field(f.kind)),
-            };
-            json!({
+            let mut out = json!({
                 "key": f.name, "label": f.label, "description": f.tooltip,
-                "category": f.category, "default": (f.default_value)(), "schema": schema,
-            })
+                "category": f.category, "default": (f.default_value)(),
+                "schema": field_spec(descriptor, f),
+            });
+            mark_field_spaces(&mut out, descriptor, f.name);
+            out
         })
         .collect();
-    let out = json!({"component":descriptor.stable_id,"label":descriptor.display_name,"category":descriptor.category,"fields":fields});
+    let mut out = json!({"component":descriptor.stable_id,"label":descriptor.display_name,"category":descriptor.category,"fields":fields});
+    mark_space(&mut out, descriptor.spaces);
     match descriptor.edit {
         EditPolicy::Editable => out,
         EditPolicy::CreationOnly(_) => creation_only(out),
@@ -284,6 +315,16 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "A schema match for a built-in edit policy (creation_only): description, schema (the keywords the policy adds to a field's schema, and to a creation-only component in schema_describe: readOnly and x-patina-creation-only) and schema_version, the vocabulary version hashed into build.",
     ),
     (
+        "docs_search",
+        "used_in",
+        "A schema match for a coordinate space, 2d or 3d: description, schema (the space key schema_describe, scene_properties and docs_search add to a component or field used only in documents of that space) and schema_version, the vocabulary version hashed into build.",
+    ),
+    (
+        "transaction_apply",
+        "expected.space",
+        "On invalid_edit with detail.code space_unsupported: the component, or the field, is used only in documents of that space (2d or 3d), and this document is in another. No value is accepted, so expected is {space} instead of the field's schema and alternatives is empty. For a whole component path is edits[i].<component>, or edits[i].components.<component> for entity.spawn, and field is absent. component.remove always clears a stored one, with its whole component.",
+    ),
+    (
         "transaction_apply",
         "expected.readOnly",
         "On invalid_edit with detail.code scene_space_immutable: the edit sets or removes the scene property space, which is chosen when the scene is created and never changed by an edit (creation-only). Every set or remove is refused, including one that changes nothing. path is edits[i].scene.properties.space, got the value sent (null for a remove), and expected the field's schema with readOnly true and x-patina-creation-only true. Nothing changed. To work in another space, create a new scene. On field_creation_only, the edit sets a component field that is chosen when the entity is created, or removes a component that stores one: path is edits[i].<component>.<field>. On component_creation_only or overlay_role_immutable, the whole component is chosen then, so component.set and component.remove are refused; for a remove path is edits[i].<component> and field is absent. Choose these values in entity.spawn's components; entity.delete is allowed. Only a stored value that is itself invalid may be repaired with component.set. alternatives is empty.",
@@ -291,22 +332,22 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "transaction_apply",
         "detail",
-        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized) or scene_space_immutable, field_creation_only, component_creation_only or overlay_role_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
+        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized), space_unsupported (space, the document's, and supported, the one it is used in; see expected.space) or scene_space_immutable, field_creation_only, component_creation_only or overlay_role_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
     ),
     (
         "scene_export",
         "refusal",
-        "On an issue a field's typed check caused: an object with component, field, axis (the array item, when a vector), detail (code out_of_range, f32_overflow, non_finite or quat_not_unit, with its parameters, as transaction_apply's detail), got (the JSON refused) and hint. Absent otherwise. code, path, entity, expected, got and message keep their meaning.",
+        "On an issue a field's typed check caused: an object with component, field, axis (the array item, when a vector), detail (code out_of_range, f32_overflow, non_finite, quat_not_unit or space_unsupported, with its parameters, as transaction_apply's detail; field is empty when space_unsupported refuses the whole component), got (the JSON refused) and hint. Absent otherwise. code, path, entity, expected, got and message keep their meaning.",
     ),
     (
         "debug_session",
         "refusal",
-        "On debug_session_error from start when Play refuses a scene value for a typed reason: the same object as scene_export's refusal, with entity, the decimal ID validation names for it (a prefab instance included). Fix the value with component.set or prefab_edit, then start again.",
+        "On debug_session_error from start when Play refuses a scene value for a typed reason: the same object as scene_export's refusal, with entity, the decimal ID validation names for it (a prefab instance included). Fix the value with component.set or prefab_edit, or for space_unsupported remove the component, then start again.",
     ),
     (
         "prefab_edit",
         "expected",
-        "On prefab_field_invalid with detail (codes as transaction_apply's detail): an object, the field's schema, with component, field, axis and path value[k] for a field edit or /components/<component>/<field>/<k> for a save, unset_field or remove_component; got is the JSON at path, or null for unset_field, add_component and remove_component. For a creation-only field or component (detail.code field_creation_only, component_creation_only or overlay_role_immutable) expected has readOnly and x-patina-creation-only true; when add_component or remove_component is refused for the whole component, path is /components/<component> and field is absent. Without detail: a string. actual stays the refused value as a string.",
+        "On prefab_field_invalid with detail (codes as transaction_apply's detail): an object, the field's schema, with component, field, axis and path value[k] for a field edit or /components/<component>/<field>/<k> for a save, unset_field or remove_component; got is the JSON at path, or null for unset_field, add_component and remove_component. For a creation-only field or component (detail.code field_creation_only, component_creation_only or overlay_role_immutable) expected has readOnly and x-patina-creation-only true; when add_component or remove_component is refused for the whole component, path is /components/<component> and field is absent. For detail.code space_unsupported expected is {space}, the space it is used in; when the whole component is refused, field is absent and path is value for a field edit or /components/<component> for add_component or a save, and remove_component clears it. Without detail: a string. actual stays the refused value as a string.",
     ),
 ];
 
@@ -484,7 +525,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "schema_describe",
-        "List registered components or return the authoritative Inspector field schemas of one component. readOnly and x-patina-creation-only on a field's schema, or on the component itself, mean entity.spawn chooses it and no later edit changes it.",
+        "List registered components or return the authoritative Inspector field schemas of one component. readOnly and x-patina-creation-only on a field's schema, or on the component itself, mean entity.spawn chooses it and no later edit changes it. space on a field, or on the component, is the only document space (2d or 3d) that uses it. schema_3d is the field's schema in a 3d document when it differs from schema.",
     ),
     (
         "docs_search",

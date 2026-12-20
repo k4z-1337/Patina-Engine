@@ -3,6 +3,8 @@
 use crate::StudioState;
 use crate::project_files::{OpenTabKind, ProjectItemKind};
 use engine_scene::SceneSdkError;
+#[cfg(not(target_family = "wasm"))]
+use engine_scene::document::Space;
 use engine_scene::drafts::{PrefabDraftError, PrefabOp};
 
 impl StudioState {
@@ -248,7 +250,7 @@ pub(crate) fn draw_tab(
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.strong(desc.display_name);
-                        let refused = desc.check_remove(obj).err();
+                        let refused = desc.check_remove(Space::TwoD, obj).err();
                         let remove = ui.add_enabled(refused.is_none(), egui::Button::new("Remove"));
                         if remove.clicked() {
                             edits.push((PrefabOp::RemoveComponent(id.clone()), None));
@@ -266,21 +268,28 @@ pub(crate) fn draw_tab(
                             None,
                         )
                     };
-                    if let Some(fields) = obj.as_object() {
-                        for name in fields.keys().filter(|name| desc.field(name).is_none()) {
+                    // Why a 2D prefab cannot use the component or a field stored in it.
+                    if let Err(e) = desc.check_space(Space::TwoD) {
+                        ui.colored_label(ui.visuals().warn_fg_color, e.to_string());
+                    } else if let Some(fields) = obj.as_object() {
+                        for (name, value) in fields
+                            .iter()
+                            .filter(|(name, _)| desc.effective_field(Space::TwoD, name).is_none())
+                        {
                             ui.horizontal(|ui| {
-                                ui.colored_label(
-                                    ui.visuals().warn_fg_color,
-                                    format!("Unknown field {name:?}"),
-                                );
+                                let why = match desc.validate_field_in(Space::TwoD, name, value) {
+                                    Err(e) if desc.field(name).is_some() => e.to_string(),
+                                    _ => format!("Unknown field {name:?}"),
+                                };
+                                ui.colored_label(ui.visuals().warn_fg_color, why);
                                 if ui.small_button("Unset").clicked() {
                                     edits.push(unset(name));
                                 }
                             });
                         }
                     }
-                    for field in desc.fields.iter().filter(|f| !f.hidden) {
-                        let locked = desc.creation_only(field.name, Some(obj));
+                    for field in desc.fields_in(Space::TwoD).filter(|f| !f.hidden) {
+                        let locked = desc.creation_only(Space::TwoD, field.name, Some(obj));
                         ui.push_id(field.name, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(field.label);
@@ -306,7 +315,7 @@ pub(crate) fn draw_tab(
                                 ui,
                                 SceneEntityId(0),
                                 &desc,
-                                field,
+                                &field,
                                 Some(obj),
                                 &current,
                                 ui_state,
@@ -332,7 +341,7 @@ pub(crate) fn draw_tab(
             ui.menu_button("Add component", |ui| {
                 for desc in studio.registry.iter() {
                     if !value.components.contains_key(desc.stable_id)
-                        && desc.check_add().is_ok()
+                        && desc.check_add(Space::TwoD).is_ok()
                         && ui.button(desc.display_name).clicked()
                     {
                         edits.push((PrefabOp::AddComponent(desc.stable_id.to_owned()), None));
@@ -415,6 +424,53 @@ mod tests {
         let badge = value(&studio, PATH).components["game.badge"].clone();
         assert_eq!(badge["team"], 71);
         assert_ne!(badge["rank"], 35, "the same drag edits an editable field");
+    }
+
+    /// The tab of a 2D prefab neither adds a component nor shows a field only 3D documents use,
+    /// and says why a stored one is not used beside its Unset or Remove.
+    #[test]
+    fn the_prefab_tab_hides_what_only_3d_uses_and_clears_a_stored_one() {
+        use crate::ui::{place_browser_tests::Window, viewport_tests::three_d_only};
+        const PATH: &str = "prefabs/wing.prefab.json";
+        let mut studio = StudioState::new_with_sample();
+        for desc in three_d_only() {
+            studio.registry.register(desc);
+        }
+        let prefab = PrefabDocument::new("game.wing", "Kite prefab", "Game")
+            .with_component("game.beacon", json!({"span": 5}))
+            .with_component("game.wing", json!({"lift": 2}));
+        studio.prefab_drafts.hold(PATH, prefab, true);
+        let mut window = Window::new(
+            |ui, _, studio, state| draw_tab(ui, studio, state, PATH),
+            egui::vec2(700.0, 900.0),
+        );
+        window.wait(&mut studio, 2);
+        let shown = |window: &Window, text: &str| {
+            !window
+                .rects_where(|l, v, _| l == text || v == Some(text))
+                .is_empty()
+        };
+        let unused = "it is used only in 3d documents, and this one is 2d";
+        assert!(shown(
+            &window,
+            &format!("Invalid edit of `game.beacon`: {unused}")
+        ));
+        assert!(shown(
+            &window,
+            &format!("Invalid value for `game.wing.lift`: {unused}")
+        ));
+        assert!(shown(&window, "Span"), "the field a 2D prefab uses");
+        assert!(!shown(&window, "Lift"));
+        window.click(&mut studio, "Unset");
+        assert_eq!(value(&studio, PATH).components["game.wing"], json!({}));
+        for _ in 0..2 {
+            window.click(&mut studio, "Remove");
+        }
+        assert!(value(&studio, PATH).components.is_empty());
+        window.click(&mut studio, "Add component");
+        window.wait(&mut studio, 1);
+        assert!(shown(&window, "Wing"));
+        assert!(!shown(&window, "Beacon"));
     }
 
     /// An invalid creation-only value is not changed by being shown; Apply repairs it once.

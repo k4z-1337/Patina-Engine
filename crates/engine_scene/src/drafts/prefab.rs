@@ -5,6 +5,7 @@
 //! stale revision, can preview it as a dry run, and records one undo entry per edit (or per
 //! gesture, for Studio's drags). [`PrefabDrafts::save`] writes a draft only over the file it
 //! was read from. Drafts are in-memory state of the process that holds them.
+use crate::document::Space;
 use crate::registry::FieldRefusal;
 use crate::{ComponentRegistry, PrefabDocument, SceneSdkError};
 use serde_json::Value;
@@ -314,9 +315,10 @@ fn known_component<'r>(
     })
 }
 
-/// The refusal of an edit of a creation-only field or component
-/// ([`crate::registry::EditPolicy`]), at the argument `at`, with the value sent, if any.
-fn creation_only(e: SceneSdkError, at: &'static str, sent: Option<&Value>) -> PrefabDraftError {
+/// The refusal of an edit no value could make acceptable: of a creation-only field or component
+/// ([`crate::registry::EditPolicy`]), or of a component a 2D prefab does not use
+/// ([`crate::ComponentDescriptor::spaces`]). At the argument `at`, with the value sent, if any.
+fn not_editable(e: SceneSdkError, at: &'static str, sent: Option<&Value>) -> PrefabDraftError {
     PrefabDraftError {
         actual: sent.map(Value::to_string),
         ..PrefabDraftError::new(
@@ -365,26 +367,23 @@ fn changed(
             value,
         } => {
             let desc = known_component(registry, doc, &component)?;
-            let spec = desc.field(&field).ok_or_else(|| PrefabDraftError {
-                expected: Some(
-                    desc.fields
-                        .iter()
-                        .map(|f| f.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                        .into(),
-                ),
-                actual: Some(field.clone()),
-                ..PrefabDraftError::new(
-                    "prefab_field_unknown",
-                    format!("`{component}` has no field `{field}`."),
-                    "field",
-                    "Name one of the component's fields (schema_describe lists them).",
-                )
-            })?;
-            desc.check_set(&field, doc.components.get(&component), &value)
-                .map_err(|e| creation_only(e, "value", Some(&value)))?;
-            spec.validate(&component, &value).map_err(|e| {
+            // A component this prefab does not use is refused as a whole below.
+            if desc.field(&field).is_none() && desc.check_space(Space::TwoD).is_ok() {
+                let fields: Vec<_> = desc.fields_in(Space::TwoD).map(|f| f.name).collect();
+                return Err(PrefabDraftError {
+                    expected: Some(fields.join(", ").into()),
+                    actual: Some(field.clone()),
+                    ..PrefabDraftError::new(
+                        "prefab_field_unknown",
+                        format!("`{component}` has no field `{field}`."),
+                        "field",
+                        "Name one of the component's fields (schema_describe lists them).",
+                    )
+                });
+            }
+            desc.check_set(Space::TwoD, &field, doc.components.get(&component), &value)
+                .map_err(|e| not_editable(e, "value", Some(&value)))?;
+            desc.validate_field_in(Space::TwoD, &field, &value).map_err(|e| {
                 PrefabDraftError {
                     actual: Some(value.to_string()),
                     ..PrefabDraftError::new(
@@ -402,8 +401,13 @@ fn changed(
             // Validate the component, not the key. An unrecognised key is
             // exactly what can prevent saving this prefab.
             let desc = known_component(registry, doc, &component)?;
-            desc.check_set(&field, doc.components.get(&component), &Value::Null)
-                .map_err(|e| creation_only(e, "field", None))?;
+            desc.check_set(
+                Space::TwoD,
+                &field,
+                doc.components.get(&component),
+                &Value::Null,
+            )
+            .map_err(|e| not_editable(e, "field", None))?;
             component_fields(&mut out, &component)?.remove(&field);
         }
         PrefabOp::AddComponent(id) => {
@@ -423,14 +427,14 @@ fn changed(
                     "Edit its fields instead.",
                 ));
             }
-            desc.check_add()
-                .map_err(|e| creation_only(e, "component", None))?;
-            out.components.insert(id, desc.added_object());
+            desc.check_add(Space::TwoD)
+                .map_err(|e| not_editable(e, "component", None))?;
+            out.components.insert(id, desc.added_object(Space::TwoD));
         }
         PrefabOp::RemoveComponent(id) => {
             let desc = known_component(registry, doc, &id)?;
-            desc.check_remove(&doc.components[&id])
-                .map_err(|e| creation_only(e, "component", None))?;
+            desc.check_remove(Space::TwoD, &doc.components[&id])
+                .map_err(|e| not_editable(e, "component", None))?;
             out.components.remove(&id);
         }
         PrefabOp::Undo | PrefabOp::Redo => unreachable!("handled by apply"),
@@ -945,11 +949,17 @@ mod disk {
             for (id, fields) in &draft.value.components {
                 if let Some(desc) = registry.get(id) {
                     desc.validate_object(fields).map_err(|e| {
+                        // A refusal of the whole component names no field.
+                        let whole = e.field_refusal().is_some_and(|r| r.field.is_empty());
                         PrefabDraftError::new(
                             "prefab_field_invalid",
                             e.to_string(),
                             "component",
-                            "Fix the value or use Unset (unset_field) on the named field before saving.",
+                            if whole {
+                                "Use Remove (remove_component) on the named component before saving."
+                            } else {
+                                "Fix the value or use Unset (unset_field) on the named field before saving."
+                            },
                         )
                         .with_refusal(e)
                     })?;

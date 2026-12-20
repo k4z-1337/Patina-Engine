@@ -4,6 +4,7 @@ use engine_scene::{
     UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
     drafts::UnsavedDraft,
+    registry::FieldDetail,
     tier::Tier,
 };
 use engine_sprite::project::export::ExportIssue;
@@ -111,7 +112,8 @@ fn tile_refusal(
 /// `[k]` for an axis where the caller's path form takes it), the component, field and `axis`,
 /// the `detail` (its stable code and parameters), the field's schema as `expected`, the raw
 /// JSON the agent sent at that path as `got`, and the detail's repair hint. For an edit of a
-/// creation-only field, `expected` is marked [`schema::creation_only`].
+/// creation-only field, `expected` is marked [`schema::creation_only`]; for a component or field
+/// the document's space does not use, it is the `space` that does.
 pub(crate) fn field_invalid(
     error: &mut Value,
     refusal: &engine_scene::registry::FieldRefusal,
@@ -129,7 +131,7 @@ pub(crate) fn field_invalid(
     }
     error["detail"] = json!(refusal.detail);
     error["expected"] = refused_schema(refusal);
-    if refusal.detail.is_creation_only() {
+    if refusal.detail.refuses_any_value() {
         // No value is accepted, so the schema's enum or bounds are not alternatives.
         error["alternatives"] = json!([]);
     }
@@ -137,8 +139,12 @@ pub(crate) fn field_invalid(
     error["hint"] = json!(refusal.detail.hint());
 }
 
-/// The schema of the field `refusal` is about, marked when its edit policy refused the edit.
+/// The schema of the field `refusal` is about, marked when its edit policy refused the edit, or
+/// the `space` it is used in when the document is in another.
 fn refused_schema(refusal: &engine_scene::registry::FieldRefusal) -> Value {
+    if let FieldDetail::SpaceUnsupported { supported, .. } = refusal.detail {
+        return json!({"space": supported});
+    }
     let schema = schema::field(refusal.kind);
     if refusal.detail.is_creation_only() {
         schema::creation_only(schema)
@@ -181,6 +187,12 @@ fn spawn_refusal(
     let at = source.field_location()?;
     let (mut path, value) = if at.component == "engine.transform" && at.field == "xy" {
         ("position".to_owned(), &sent["position"])
+    } else if at.field.is_empty() {
+        // A refusal of the whole component.
+        (
+            format!("components.{}", at.component),
+            &sent["components"][at.component],
+        )
     } else {
         (
             format!("components.{}.{}", at.component, at.field),
@@ -1718,9 +1730,16 @@ impl Session {
             }
             "scene_properties" => {
                 let _: Empty = arguments(args)?;
-                let fields: Vec<_> = engine_scene::metadata::FIELDS
+                let properties = engine_scene::metadata::PROPERTIES;
+                let fields: Vec<_> = properties
+                    .fields
                     .iter()
-                    .map(|f| json!({"key":f.name,"description":f.tooltip,"schema":schema::spec(f)}))
+                    .map(|f| {
+                        let mut out =
+                            json!({"key":f.name,"description":f.tooltip,"schema":schema::spec(f)});
+                        schema::mark_field_spaces(&mut out, &properties, f.name);
+                        out
+                    })
                     .collect();
                 Ok(
                     json!({"properties":self.doc.properties,"fields":fields,"revision":self.history.revision().to_string()}),

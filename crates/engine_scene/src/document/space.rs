@@ -11,3 +11,13 @@ pub enum Space {
     #[serde(rename = "3d")]
     ThreeD,
 }
+
+impl std::fmt::Display for Space {
+    /// As serialized: `2d` or `3d`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TwoD => "2d",
+            Self::ThreeD => "3d",
+        })
+    }
+}

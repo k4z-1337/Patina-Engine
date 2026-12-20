@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::{
     ComponentRegistry, EditorCommand, FieldKind, PrefabRegistry, SceneDocument, SceneEntityId,
-    SceneSdkError, project_path,
+    SceneSdkError, document::Space, project_path,
 };
 
 /// The command's label, as Studio's undo history, its Problems list and MCP's audit show it.
@@ -116,7 +116,9 @@ pub fn plan(
                 if !path.contains('\\') {
                     continue;
                 }
-                match slash_form(path) {
+                // No edit may set a field a 2D map does not use, so the fix leaves it.
+                let used = desc.effective_field(Space::TwoD, spec.name).is_some();
+                match slash_form(path).filter(|_| used) {
                     Some(to) => out.fixes.push(AssetPathFix {
                         entity: id,
                         component: component.clone(),
@@ -132,6 +134,12 @@ pub fn plan(
                         reason: project_path::validate_rel(&path.replace('\\', "/"))
                             .err()
                             .map(|why| format!("with `/` it is still refused: {why}"))
+                            .or_else(|| {
+                                (!used).then(|| {
+                                    "a 2d map does not use this field; remove the component instead"
+                                        .to_owned()
+                                })
+                            })
                             .unwrap_or_default(),
                     }),
                 }
@@ -159,15 +167,25 @@ pub fn plan(
                 if own || !path.contains('\\') || !is_asset_field(registry, component, field) {
                     continue;
                 }
+                let used = registry
+                    .get(component)
+                    .is_some_and(|d| d.effective_field(Space::TwoD, field).is_some());
                 out.left.push(AssetPathLeft {
                     entity: id,
                     component: component.clone(),
                     field: field.clone(),
                     path: path.to_owned(),
-                    reason: format!(
-                        "it comes from prefab `{prefab}`; change it in the prefab, or give this \
-                         entity its own value"
-                    ),
+                    reason: if used {
+                        format!(
+                            "it comes from prefab `{prefab}`; change it in the prefab, or give \
+                             this entity its own value"
+                        )
+                    } else {
+                        format!(
+                            "it comes from prefab `{prefab}`, and a 2d map does not use this \
+                             field; remove it from the prefab instead"
+                        )
+                    },
                 });
             }
         }
@@ -226,7 +244,7 @@ impl EditorCommand for UseSlashInAssetPathsCommand {
             } else {
                 format!(
                     "None of this map's {} asset path(s) with `\\` can be fixed this way: {}. \
-                     Change them by hand.",
+                     Deal with them by hand.",
                     plan.left.len(),
                     describe_left(&plan.left)
                 )

@@ -983,3 +983,128 @@ fn the_inspector_repairs_an_invalid_creation_only_value_only_on_apply() {
     studio.undo().unwrap();
     assert_eq!(studio.doc, before);
 }
+
+/// `game.wing`, whose `lift` only 3D documents use beside its `span`, and `game.beacon`, which
+/// only 3D documents use.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn three_d_only() -> [engine_scene::ComponentDescriptor; 2] {
+    use engine_scene::registry::Spaces;
+    const SPAN: FieldSpec = FieldSpec {
+        name: "span",
+        label: "Span",
+        kind: FieldKind::Int {
+            min: None,
+            max: None,
+        },
+        default_value: || json!(0),
+        ..FieldSpec::BASE
+    };
+    static FIELDS: &[FieldSpec] = &[
+        SPAN,
+        FieldSpec {
+            name: "lift",
+            label: "Lift",
+            ..SPAN
+        },
+    ];
+    let wing = engine_scene::ComponentDescriptor {
+        stable_id: "game.wing",
+        display_name: "Wing",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"span": 0}),
+        apply_to_entity: |_, _, _| Ok(()),
+        field_spaces: &[("lift", Spaces::ThreeD)],
+        ..engine_scene::ComponentDescriptor::BASE
+    };
+    let beacon = engine_scene::ComponentDescriptor {
+        stable_id: "game.beacon",
+        display_name: "Beacon",
+        spaces: Spaces::ThreeD,
+        field_spaces: &[],
+        ..wing
+    };
+    [wing, beacon]
+}
+
+/// The Inspector of a 2D map offers no field only 3D documents use. It says why a stored one is
+/// not used, and its Remove is the shared, undoable `component.remove`.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_inspector_hides_3d_only_fields_and_removes_a_stored_3d_only_component() {
+    const WHY: &str =
+        "Invalid edit of `game.beacon`: it is used only in 3d documents, and this one is 2d";
+    const LIFT: &str =
+        "Invalid value for `game.wing.lift`: it is used only in 3d documents, and this one is 2d";
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Wing", 32);
+    for desc in three_d_only() {
+        studio.registry.register(desc);
+    }
+    let id = studio.selected_entity.unwrap();
+    let store = |studio: &mut StudioState, component: &str, value: Value| {
+        let own = &mut studio.doc.entities.get_mut(&id).unwrap().components;
+        own.insert(component.to_owned(), value);
+    };
+    store(&mut studio, "game.wing", json!({"span": 71}));
+    let mut window = Window::new(
+        |ui, _, studio, state| {
+            draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+        },
+        vec2(420., 2400.),
+    );
+    window.wait(&mut studio, 2);
+    let shown = |window: &Window, text: &str| {
+        !window
+            .rects_where(|l, v, _| l == text || v == Some(text))
+            .is_empty()
+    };
+    assert!(shown(&window, "Span"));
+    assert!(!shown(&window, "Lift"));
+    assert!(!shown(&window, "Remove component"));
+
+    store(&mut studio, "game.beacon", json!({"span": 5}));
+    let before = studio.doc.clone();
+    let listed = |studio: &StudioState| {
+        let only_3d = |m: &str| m.contains("it is used only in 3d documents");
+        studio.problems.iter().any(|p| only_3d(&p.message))
+    };
+    studio.refresh_validation();
+    assert!(listed(&studio));
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, WHY));
+    assert_eq!(studio.doc, before, "showing it changes nothing");
+    window.click(&mut studio, "Remove component");
+    assert!(!listed(&studio), "Problems follows the repair");
+    let own = &studio.doc.entities[&id].components;
+    assert!(!own.contains_key("game.beacon") && own.contains_key("game.wing"));
+    window.wait(&mut studio, 1);
+    assert!(!shown(&window, WHY));
+    studio.undo().unwrap();
+    assert_eq!(studio.doc, before);
+
+    // A stored field of the other space is explained too.
+    studio
+        .doc
+        .entities
+        .get_mut(&id)
+        .unwrap()
+        .components
+        .remove("game.beacon");
+    store(&mut studio, "game.wing", json!({"span": 71, "lift": 2}));
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, LIFT));
+    assert!(!shown(&window, "Lift"));
+    assert!(shown(&window, "Remove component"));
+
+    // So is one its prefab holds, beside the entity's own value, but that is removed there.
+    studio.prefabs.register(
+        engine_scene::PrefabDocument::new("game.wing", "Wing", "Game")
+            .with_component("game.wing", json!({"lift": 2})),
+    );
+    studio.doc.entities.get_mut(&id).unwrap().prefab = Some("game.wing".into());
+    store(&mut studio, "game.wing", json!({"span": 71}));
+    window.wait(&mut studio, 2);
+    assert!(shown(&window, LIFT));
+    assert!(!shown(&window, "Remove component"));
+}

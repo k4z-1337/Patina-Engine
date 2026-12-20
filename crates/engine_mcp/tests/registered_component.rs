@@ -3,7 +3,7 @@ use engine_mcp::Permissions;
 use engine_scene::{
     ComponentDescriptor, ComponentRegistry, EntityRecord, FieldKind, FieldSpec, PrefabDocument,
     SceneDocument,
-    registry::{EditPolicy, FieldDetail},
+    registry::{EditPolicy, FieldDetail, Spaces},
 };
 use serde_json::{Value, json};
 use std::path::Path;
@@ -1317,4 +1317,176 @@ fn badge_descriptor() -> ComponentDescriptor {
         apply_to_entity: |_, _, _| Ok(()),
         ..ComponentDescriptor::BASE
     }
+}
+
+/// A game component with a field only 3D documents use and one with a 3D kind, and a component
+/// only 3D documents use, over MCP with no MCP code of their own: discovery says where each is
+/// used, a 2D map and prefab refuse them by path and code, validation reports a stored one, and
+/// removing it repairs the map and can be undone.
+#[test]
+fn what_only_3d_documents_use_is_marked_refused_reported_and_removable_in_a_2d_map() {
+    const PATH: &str = "prefabs/guard.prefab.json";
+    let registry = || {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        registry.register(ComponentDescriptor {
+            field_spaces: &[("velocity", Spaces::ThreeD)],
+            kinds_3d: &[(
+                "offset",
+                FieldKind::BoundedVec2 {
+                    min: Some(-1.0),
+                    max: Some(1.0),
+                },
+            )],
+            ..flight_descriptor()
+        });
+        registry.register(ComponentDescriptor {
+            stable_id: "fixture.beacon",
+            spaces: Spaces::ThreeD,
+            ..charges_descriptor()
+        });
+        registry
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let scene = Path::new("scenes/map.scene.json");
+    for dir in ["scenes", "prefabs"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let mut doc = SceneDocument::new_template("Sky", 16);
+    let id = doc.allocate_entity_id();
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            extra: Default::default(),
+            id,
+            prefab: None,
+            components: [("fixture.beacon".to_owned(), json!({"remaining": 3}))]
+                .into_iter()
+                .collect(),
+        },
+    );
+    doc.save_to_path(&root.join(scene)).unwrap();
+    let entity = id.0.to_string();
+    let guard = PrefabDocument::new("game.guard", "Guard", "Game");
+    std::fs::write(root.join(PATH), guard.to_json_pretty().unwrap()).unwrap();
+    std::fs::write(
+        root.join("patina.project.json"),
+        r#"{"default_scene":"scenes/map.scene.json","format_version":1}"#,
+    )
+    .unwrap();
+    let apply = |rev: &str, dry_run: bool, edit: Value| {
+        (
+            "transaction_apply",
+            json!({"label":"Edit","expected_revision":rev,"dry_run":dry_run,"edits":[edit]}),
+        )
+    };
+    let set = |component: &str, field: &str, value: Value| json!({"op":"component.set","entity":entity,"component":component,"field":field,"value":value});
+    let spawn = |components: Value| json!({"op":"entity.spawn","position":[0.0,0.0],"components":components});
+    let remove = json!({"op":"component.remove","entity":entity,"component":"fixture.beacon"});
+    let velocity = json!([1.0, 0.0, 0.0]);
+    let _drafts = PREFAB_DRAFTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let draft = next_prefab_revision(root, scene, registry(), PATH);
+    let calls = [
+        ("schema_describe", json!({"component":"fixture.flight"})),
+        ("schema_describe", json!({"component":"fixture.beacon"})),
+        ("docs_search", json!({"query":"3d","kind":"schema"})),
+        ("docs_search", json!({"query":"Glider velocity"})),
+        ("scene_validate", json!({})),
+        apply(
+            "0",
+            true,
+            set("fixture.flight", "velocity", velocity.clone()),
+        ),
+        apply(
+            "0",
+            false,
+            set("fixture.flight", "velocity", velocity.clone()),
+        ),
+        apply("0", false, set("fixture.beacon", "remaining", json!(2))),
+        apply(
+            "0",
+            false,
+            spawn(json!({"fixture.flight":{"velocity":velocity}})),
+        ),
+        apply("0", false, spawn(json!({"fixture.beacon":{"remaining":2}}))),
+        ("prefab_read", json!({"path":PATH})),
+        (
+            "prefab_edit",
+            json!({"path":PATH,"expected_revision":draft(1),"dry_run":false,"op":"add_component","component":"fixture.beacon"}),
+        ),
+        apply("0", true, remove.clone()),
+        apply("0", false, remove),
+        ("scene_validate", json!({})),
+        ("undo", json!({"expected_revision":"1"})),
+        ("entity_get", json!({"entity":entity})),
+    ];
+    let replies = session(root, scene, registry(), &calls);
+    let data = |i: usize| &replies[i].1;
+    let fields = data(0)["fields"].as_array().unwrap();
+    assert!(data(0).get("space").is_none(), "{}", data(0));
+    let vec2 = |axis: Value| json!({"type":"array","items":axis,"minItems":2,"maxItems":2});
+    assert_eq!(fields[0]["key"], "offset");
+    assert_eq!(
+        fields[0]["schema_3d"],
+        vec2(json!({"type":"number","minimum":-1.0,"maximum":1.0}))
+    );
+    assert!(fields[0].get("space").is_none(), "{}", fields[0]);
+    assert_eq!(fields[1]["key"], "velocity");
+    assert_eq!(fields[1]["space"], "3d", "{}", fields[1]);
+    assert!(fields[1].get("schema_3d").is_none(), "{}", fields[1]);
+    assert!(fields[2].get("space").is_none() && fields[2].get("schema_3d").is_none());
+    assert_eq!(data(1)["space"], "3d", "{}", data(1));
+    assert_eq!(data(1)["fields"][0]["space"], "3d", "{}", data(1));
+    let hits = |i: usize| data(i)["matches"].as_array().unwrap();
+    let first = &hits(2)[0];
+    assert_eq!(first["used_in"], "3d", "{}", data(2));
+    assert_eq!(first["schema"], json!({"space":"3d"}), "{}", data(2));
+    let hit = |m: &&Value| m["component"] == "fixture.flight" && m["field"] == "velocity";
+    assert_eq!(hits(3).iter().find(hit).unwrap()["space"], "3d");
+    let reported = |i: usize| {
+        let problems = data(i)["problems"].as_array().unwrap();
+        problems
+            .iter()
+            .any(|p| p["entity"] == entity.as_str() && p["code"] == "space_unsupported")
+    };
+    assert!(reported(4), "{}", data(4));
+    for (i, path, field, got) in [
+        (5, "edits[0].fixture.flight.velocity", "velocity", &velocity),
+        (6, "edits[0].fixture.flight.velocity", "velocity", &velocity),
+        (7, "edits[0].fixture.beacon", "", &json!(2)),
+        (
+            8,
+            "edits[0].components.fixture.flight.velocity",
+            "velocity",
+            &velocity,
+        ),
+        (
+            9,
+            "edits[0].components.fixture.beacon",
+            "",
+            &json!({"remaining":2}),
+        ),
+        (11, "/components/fixture.beacon", "", &Value::Null),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{i}: {d}");
+        let detail = json!({"code":"space_unsupported","space":"2d","supported":"3d"});
+        assert_eq!(d["detail"], detail, "{i}: {d}");
+        assert_eq!(d["path"], path, "{i}: {d}");
+        assert_eq!(d.get("field").is_none(), field.is_empty(), "{i}: {d}");
+        assert_eq!(d["expected"], json!({"space":"3d"}), "{i}: {d}");
+        assert_eq!(d["alternatives"], json!([]), "{i}: {d}");
+        assert_eq!(&d["got"], got, "{i}: {d}");
+        let hint = d["hint"].as_str().unwrap();
+        assert!(hint.contains("remove it if it is stored"), "{i}: {d}");
+        assert_eq!(d["mutated"], false, "{i}: {d}");
+    }
+    for i in [12, 13, 15] {
+        assert!(!replies[i].0, "{i}: {}", data(i));
+    }
+    assert!(!reported(14), "{}", data(14));
+    let restored = &data(16)["components"]["fixture.beacon"];
+    assert_eq!(*restored, json!({"remaining":3}), "{}", data(16));
 }

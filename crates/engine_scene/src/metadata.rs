@@ -1,6 +1,6 @@
 //! Registered scene-document properties shared by the streaming runtime and scene authoring.
 use crate::{
-    FieldKind, FieldSpec, SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError,
+    ComponentDescriptor, FieldKind, FieldSpec, SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError,
     document::Space,
     registry::{EditPolicy, FieldDetail, FieldRefusal, JsonField},
     viewport::GridProjection,
@@ -90,6 +90,18 @@ pub const FIELDS: &[FieldSpec] = &[
     crate::net::PROPERTY,
 ];
 
+/// [`FIELDS`] described as a component's fields are, so the spaces a scene property is used in
+/// ([`ComponentDescriptor::field_spaces`], [`ComponentDescriptor::kinds_3d`]) are declared,
+/// published and checked the same way. It is not a registered component, and a scene may hold
+/// other properties too.
+pub const PROPERTIES: ComponentDescriptor = ComponentDescriptor {
+    stable_id: "scene.properties",
+    display_name: "Scene properties",
+    category: "Scene",
+    fields: FIELDS,
+    ..ComponentDescriptor::BASE
+};
+
 /// The names of [`Space`]'s variants as serialized, in declaration order.
 const SPACE_NAMES: &[&str] = &["2d", "3d"];
 
@@ -140,7 +152,20 @@ pub(crate) fn creation_only() -> impl Iterator<Item = (&'static FieldSpec, Field
         })
 }
 
+/// [`validate_in`] for a 2D scene.
+///
+/// # Errors
+/// As [`validate_in`].
 pub fn validate(field: &str, value: Option<&Value>) -> Result<(), SceneSdkError> {
+    validate_in(Space::TwoD, field, value)
+}
+
+/// Checks a property's name and its value, if any, in a scene in `space`. A property
+/// [`FIELDS`] does not list takes any value; removing one is always allowed here.
+///
+/// # Errors
+/// For an empty name, or as [`ComponentDescriptor::validate_field_in`].
+pub fn validate_in(space: Space, field: &str, value: Option<&Value>) -> Result<(), SceneSdkError> {
     if field.trim().is_empty() {
         return Err(SceneSdkError::ValidationFailed {
             component: "scene.properties".into(),
@@ -149,9 +174,9 @@ pub fn validate(field: &str, value: Option<&Value>) -> Result<(), SceneSdkError>
         });
     }
     if let Some(value) = value
-        && let Some(spec) = FIELDS.iter().find(|spec| spec.name == field)
+        && PROPERTIES.field(field).is_some()
     {
-        spec.validate("scene.properties", value)?;
+        PROPERTIES.validate_field_in(space, field, value)?;
     }
     Ok(())
 }

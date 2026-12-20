@@ -7,7 +7,7 @@ use crate::{
 };
 use engine_scene::{
     ComponentRegistry, FieldKind, FieldSpec, PrefabRegistry,
-    registry::{EditPolicy, FieldDetail},
+    registry::{EditPolicy, FieldDetail, Spaces},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -113,17 +113,15 @@ fn skills() -> Vec<Value> {
 fn fields(registry: &ComponentRegistry) -> Vec<Value> {
     registry
         .iter()
-        .map(|c| (c.stable_id, c.display_name, c.fields))
-        .chain([(
-            "scene.properties",
-            "Scene properties",
-            engine_scene::metadata::FIELDS,
-        )])
-        .flat_map(|(id, label, fields)| {
-            fields.iter().map(move |field| {
-                json!({
-                    "component":id,"label":label,"field":field.name,"description":field.tooltip
-                })
+        .chain([&engine_scene::metadata::PROPERTIES])
+        .flat_map(|c| {
+            c.fields.iter().map(move |field| {
+                let mut hit = json!({
+                    "component":c.stable_id,"label":c.display_name,"field":field.name,
+                    "description":field.tooltip
+                });
+                schema::mark_space(&mut hit, c.spaces_of(field.name));
+                hit
             })
         })
         .collect()
@@ -236,6 +234,28 @@ fn policy_schema(edit: EditPolicy) -> Value {
     })
 }
 
+/// Each set of spaces that adds keys to a component or field, as [`CANONICAL_POLICIES`] does
+/// for edit policies. `Any` adds none.
+pub(super) const CANONICAL_SPACES: &[(&str, &str, Spaces)] = &[
+    (
+        "2d",
+        "Used in 2d documents only: space is 2d on the component and each of its fields, or on a field alone when only that field is limited. A 3d document refuses it with detail code space_unsupported; component.remove always clears a stored one, with its whole component.",
+        Spaces::TwoD,
+    ),
+    (
+        "3d",
+        "Used in 3d documents only: space is 3d on the component and each of its fields, or on a field alone when only that field is limited. A 2d document refuses it with detail code space_unsupported; component.remove always clears a stored one, with its whole component. A field used in both spaces whose values differ in a 3d document gives that document's schema as schema_3d.",
+        Spaces::ThreeD,
+    ),
+];
+
+/// The keys `spaces` adds.
+fn space_schema(spaces: Spaces) -> Value {
+    let mut out = json!({});
+    schema::mark_space(&mut out, spaces);
+    out
+}
+
 /// The vocabulary fingerprint for a given version and set of kinds. Pure, so
 /// tests can change one input and watch the digest change.
 pub(super) fn vocabulary(version: u32, kinds: &[CanonicalKind]) -> Value {
@@ -247,7 +267,11 @@ pub(super) fn vocabulary(version: u32, kinds: &[CanonicalKind]) -> Value {
         .iter()
         .map(|&(name, description, edit)| json!([name, description, policy_schema(edit)]))
         .collect::<Vec<_>>();
-    json!([version, kinds, policies])
+    let spaces = CANONICAL_SPACES
+        .iter()
+        .map(|&(name, description, spaces)| json!([name, description, space_schema(spaces)]))
+        .collect::<Vec<_>>();
+    json!([version, kinds, policies, spaces])
 }
 
 pub(super) fn field_vocabulary() -> Value {
@@ -280,6 +304,19 @@ fn policy_entries() -> Vec<Value> {
         .collect()
 }
 
+/// The searchable form of the spaces, under `kind: "schema"`.
+fn space_entries() -> Vec<Value> {
+    CANONICAL_SPACES
+        .iter()
+        .map(|&(name, description, spaces)| {
+            json!({
+                "used_in":name,"description":description,"schema":space_schema(spaces),
+                "schema_version":FIELD_SCHEMA_VERSION
+            })
+        })
+        .collect()
+}
+
 /// Also include the reflected field schemas, the exact F1 vocabulary and the
 /// field-kind vocabulary. Extra components registered by a game are searched
 /// from the live registry and never change the fingerprint.
@@ -291,10 +328,7 @@ pub(super) fn fingerprint_with(vocabulary: Value) -> Value {
     let mut registry = ComponentRegistry::with_engine_defaults();
     engine_scene::starter::register_starter_pack(&mut registry, &mut PrefabRegistry::new());
     let components = registry.iter().map(schema::describe).collect::<Vec<_>>();
-    let properties = engine_scene::metadata::FIELDS
-        .iter()
-        .map(|field| json!([field.name, field.tooltip, schema::spec(field)]))
-        .collect::<Vec<_>>();
+    let properties = schema::describe(&engine_scene::metadata::PROPERTIES);
     json!([components, properties, manual(), skills(), vocabulary])
 }
 
@@ -339,6 +373,11 @@ pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> 
                 .iter()
                 .any(|&k| contains(hit, k, &needle))
         }));
+        hits.extend(space_entries().into_iter().filter(|hit| {
+            ["used_in", "description"]
+                .iter()
+                .any(|&k| contains(hit, k, &needle))
+        }));
     }
     if include("script") {
         hits.extend(manual().into_iter().filter(|hit| {
@@ -362,6 +401,7 @@ pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> 
             "field",
             "field_kind",
             "edit_policy",
+            "used_in",
             "script",
             "tool",
             "output",

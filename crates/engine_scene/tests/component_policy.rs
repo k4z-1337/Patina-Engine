@@ -2,14 +2,16 @@
 //! is created (`entity.spawn`) and no edit changes them afterwards: the shared command bus
 //! refuses every set, and every remove that would drop one, through Studio's interactive edit
 //! and through transactions (MCP), dry run and commit alike. The refusal comes from the
-//! registered descriptor's edit policy, never from a name. Pure; runs on native and on
+//! registered descriptor's edit policy, never from a name. A component or field used only in
+//! the other coordinate space is refused the same way, and can always be removed. Pure; runs on native and on
 //! `wasm32-wasip1` under Wasmtime.
 
 use engine_scene::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, PrefabDocument, PrefabRegistry,
     SceneDocument, SceneEntityId, SceneSdkError, UndoStack,
     command_bus::{SceneEdit, SceneTransaction, TransactionError},
-    registry::{EditPolicy, FieldDetail, ResolvedRefusal},
+    document::Space,
+    registry::{EditPolicy, FieldDetail, ResolvedRefusal, Spaces},
 };
 use serde_json::{Value, json};
 
@@ -84,7 +86,95 @@ fn registry() -> ComponentRegistry {
     let mut registry = ComponentRegistry::with_engine_defaults();
     registry.register(locked());
     registry.register(marker());
+    registry.register(flight());
+    registry.register(beacon());
     registry
+}
+
+const FLIGHT: &str = "game.flight";
+const BEACON: &str = "game.beacon";
+const ANY_NUMBER: FieldKind = FieldKind::Float {
+    min: None,
+    max: None,
+};
+
+/// A component used in both spaces: `speed` in both, `heading_deg` in 2D only, `heading` in 3D
+/// only, `offset` in both but bounded in 3D, and `wing`, 3D only and creation-only.
+fn flight() -> ComponentDescriptor {
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "speed",
+            kind: ANY_NUMBER,
+            default_value: || json!(1.0),
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "heading_deg",
+            kind: ANY_NUMBER,
+            default_value: || json!(0.0),
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "heading",
+            kind: FieldKind::Quat,
+            default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "offset",
+            kind: FieldKind::Vec2,
+            default_value: || json!([0.0, 0.0]),
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "wing",
+            kind: FieldKind::String,
+            default_value: || json!("glider"),
+            edit: EditPolicy::CreationOnly(FieldDetail::FieldCreationOnly),
+            ..FieldSpec::BASE
+        },
+    ];
+    ComponentDescriptor {
+        stable_id: FLIGHT,
+        display_name: "Flight",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"speed": 1.0, "heading_deg": 0.0, "offset": [0.0, 0.0]}),
+        apply_to_entity: |_, _, _| Ok(()),
+        field_spaces: &[
+            ("heading_deg", Spaces::TwoD),
+            ("heading", Spaces::ThreeD),
+            ("wing", Spaces::ThreeD),
+        ],
+        kinds_3d: &[(
+            "offset",
+            FieldKind::BoundedVec2 {
+                min: Some(-10.0),
+                max: Some(10.0),
+            },
+        )],
+        ..ComponentDescriptor::BASE
+    }
+}
+
+/// A component used in 3D only.
+fn beacon() -> ComponentDescriptor {
+    static FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "range",
+        kind: ANY_NUMBER,
+        default_value: || json!(5.0),
+        ..FieldSpec::BASE
+    }];
+    ComponentDescriptor {
+        stable_id: BEACON,
+        display_name: "Beacon",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"range": 5.0}),
+        apply_to_entity: |_, _, _| Ok(()),
+        spaces: Spaces::ThreeD,
+        ..ComponentDescriptor::BASE
+    }
 }
 
 struct Map {
@@ -579,5 +669,257 @@ fn the_cross_field_check_sees_the_complete_object_and_names_a_field() {
         locked()
             .validate_resolved_object(&json!({"team": 3}))
             .is_ok()
+    );
+}
+
+#[test]
+fn each_space_uses_its_own_fields_kinds_and_defaults() {
+    let (two, three) = (Space::TwoD, Space::ThreeD);
+    let flight = flight();
+    let names = |space| flight.fields_in(space).map(|f| f.name).collect::<Vec<_>>();
+    assert_eq!(names(two), ["speed", "heading_deg", "offset"]);
+    assert_eq!(names(three), ["speed", "heading", "offset", "wing"]);
+    let kind = |space, name| flight.effective_field(space, name).map(|(_, kind)| kind);
+    let bounded = FieldKind::BoundedVec2 {
+        min: Some(-10.0),
+        max: Some(10.0),
+    };
+    assert_eq!(kind(two, "offset"), Some(FieldKind::Vec2));
+    assert_eq!(kind(three, "offset"), Some(bounded));
+    assert_eq!(flight.fields_in(three).nth(2).unwrap().kind, bounded);
+    // Without an entry of its own, a field has one kind in both.
+    assert_eq!(kind(three, "speed"), kind(two, "speed"));
+    assert_eq!(kind(two, "heading"), None);
+    assert_eq!(kind(three, "missing"), None);
+
+    let defaults = [
+        (
+            two,
+            json!({"speed": 1.0, "heading_deg": 0.0, "offset": [0.0, 0.0]}),
+        ),
+        (
+            three,
+            json!({"speed": 1.0, "offset": [0.0, 0.0], "heading": [0.0, 0.0, 0.0, 1.0], "wing": "glider"}),
+        ),
+    ];
+    for (space, want) in defaults {
+        assert_eq!(flight.default_for(space), want, "{space}");
+        flight.validate_object_in(space, &want).unwrap();
+        let other = if space == two { three } else { two };
+        assert!(flight.validate_object_in(other, &want).is_err(), "{space}");
+    }
+    // The forms without a space are the 2D ones.
+    let far = json!({"offset": [50.0, 0.0]});
+    assert!(flight.validate_object(&far).is_ok());
+    let refused = flight.validate_object_in(three, &far).unwrap_err();
+    assert_eq!(
+        refused.field_refusal().unwrap().detail.code(),
+        "out_of_range"
+    );
+    assert_eq!(refused.field_refusal().unwrap().kind, bounded);
+    let registry = registry();
+    let beacon = json!(2.0);
+    assert!(
+        registry
+            .validate_property(BEACON, "range", &beacon)
+            .is_err()
+    );
+    registry
+        .validate_property_in(three, BEACON, "range", &beacon)
+        .unwrap();
+    assert!(matches!(
+        registry.validate_property_in(three, BEACON, "missing", &beacon),
+        Err(SceneSdkError::UnknownField { .. })
+    ));
+}
+
+/// Nothing built in names a space yet, so a 2D document's defaults are the ones it had.
+#[test]
+fn built_in_components_and_scene_properties_are_used_in_both_spaces() {
+    let properties = engine_scene::metadata::PROPERTIES;
+    for desc in ComponentRegistry::with_engine_defaults()
+        .iter()
+        .chain([&properties])
+    {
+        let id = desc.stable_id;
+        assert_eq!(desc.spaces, Spaces::Any, "{id}");
+        assert!(
+            desc.field_spaces.is_empty() && desc.kinds_3d.is_empty(),
+            "{id}"
+        );
+        for space in [Space::TwoD, Space::ThreeD] {
+            assert_eq!(desc.default_for(space), (desc.default_json)(), "{id}");
+        }
+    }
+}
+
+#[test]
+fn a_2d_map_refuses_what_only_3d_uses_on_both_doors() {
+    let mut map = Map::new();
+    let id = map.spawn(None, json!({FLIGHT: {"speed": 2.0}}));
+    let code = "space_unsupported";
+    let heading = json!([0.0, 0.0, 0.0, 1.0]);
+    map.refused(
+        &set(id, FLIGHT, "heading", heading),
+        FLIGHT,
+        "heading",
+        code,
+    );
+    // Where the field is used is decided before its creation-only policy and its kind.
+    map.refused(&set(id, FLIGHT, "wing", json!(7)), FLIGHT, "wing", code);
+    map.refused(&set(id, BEACON, "range", json!(2.0)), BEACON, "", code);
+    for components in [
+        json!({BEACON: {}}),
+        json!({FLIGHT: {"heading": [0.0, 0.0, 0.0, 1.0]}}),
+    ] {
+        let before = map.doc.clone();
+        let spawn = SceneEdit::SpawnEntity {
+            position: [0.0, 0.0],
+            name: None,
+            prefab: None,
+            components: serde_json::from_value(components).unwrap(),
+        };
+        for dry_run in [true, false] {
+            let error = map.run(std::slice::from_ref(&spawn), dry_run).unwrap_err();
+            let TransactionError::InvalidEdit { index: 0, source } = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(source.field_refusal().unwrap().detail.code(), code);
+        }
+        assert!(map.studio(&spawn).is_err());
+        assert_eq!(map.doc, before);
+    }
+    // A field both use keeps its 2D kind, with no bounds.
+    map.run(&[set(id, FLIGHT, "offset", json!([50.0, 0.0]))], false)
+        .unwrap();
+}
+
+/// A file changed outside Patina can hold what its space does not use. It stays until it is
+/// removed, which is always allowed, creation-only or not.
+#[test]
+fn a_stored_component_the_map_does_not_use_can_be_removed_and_restored() {
+    let mut map = Map::new();
+    let id = map.spawn(None, json!({}));
+    let stored = [
+        (BEACON, json!({"range": 3.0})),
+        (FLIGHT, json!({"speed": 2.0, "wing": "kite"})),
+    ];
+    for (component, value) in &stored {
+        let own = &mut map.doc.entities.get_mut(&id).unwrap().components;
+        own.insert((*component).to_owned(), value.clone());
+    }
+    let desc = map.registry.get(BEACON).unwrap();
+    let refused = desc.validate_object(&stored[0].1).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "Invalid edit of `game.beacon`: it is used only in 3d documents, and this one is 2d"
+    );
+    for (component, value) in stored {
+        map.run(&[remove(id, component)], true).unwrap();
+        map.run(&[remove(id, component)], false).unwrap();
+        assert!(!map.doc.entities[&id].components.contains_key(component));
+        map.undo();
+        assert_eq!(map.doc.entities[&id].components[component], value);
+        map.redo();
+        assert!(!map.doc.entities[&id].components.contains_key(component));
+    }
+    // A stored field of the other space is cleared even beside a fixed creation-only value,
+    // which alone still holds the component.
+    const MIXED: &str = "game.mixed";
+    map.registry.register(ComponentDescriptor {
+        stable_id: MIXED,
+        field_spaces: &[("heading", Spaces::ThreeD)],
+        ..flight()
+    });
+    let fixed = json!({"wing": "kite"});
+    let mixed = json!({"wing": "kite", "heading": [0.0, 0.0, 0.0, 1.0]});
+    let store = |map: &mut Map, value: &Value| {
+        let own = &mut map.doc.entities.get_mut(&id).unwrap().components;
+        own.insert(MIXED.to_owned(), value.clone());
+    };
+    store(&mut map, &fixed);
+    map.refused(&remove(id, MIXED), MIXED, "wing", "field_creation_only");
+    store(&mut map, &mixed);
+    map.run(&[remove(id, MIXED)], false).unwrap();
+    assert!(!map.doc.entities[&id].components.contains_key(MIXED));
+    map.undo();
+    assert_eq!(map.doc.entities[&id].components[MIXED], mixed);
+    let desc = map.registry.get(MIXED).unwrap();
+    assert!(desc.check_remove(Space::ThreeD, &mixed).is_err());
+    // A refused edit names the kind the field has in that space.
+    let fixed_offset = ComponentDescriptor {
+        edit: EditPolicy::CreationOnly(FieldDetail::ComponentCreationOnly),
+        ..flight()
+    };
+    for space in [Space::TwoD, Space::ThreeD] {
+        let refused = fixed_offset
+            .check_set(space, "offset", None, &json!([1.0, 1.0]))
+            .unwrap_err();
+        let (_, kind) = fixed_offset.effective_field(space, "offset").unwrap();
+        assert_eq!(refused.field_refusal().unwrap().kind, kind);
+    }
+
+    // A creation-only component of the other space too.
+    let role = ComponentDescriptor {
+        edit: EditPolicy::CreationOnly(FieldDetail::OverlayRoleImmutable),
+        ..beacon()
+    };
+    let own = json!({"range": 1.0});
+    assert!(role.check_remove(Space::TwoD, &own).is_ok());
+    assert!(role.check_remove(Space::ThreeD, &own).is_err());
+    let code = |space| {
+        let refused = role.check_add(space).unwrap_err();
+        refused.field_refusal().unwrap().detail.code()
+    };
+    assert_eq!(code(Space::TwoD), "space_unsupported");
+    assert_eq!(code(Space::ThreeD), "overlay_role_immutable");
+}
+
+#[cfg(feature = "project-files")]
+#[test]
+fn a_prefab_draft_refuses_what_only_3d_uses_and_removes_a_stored_one() {
+    use engine_scene::drafts::{PrefabDrafts, PrefabOp};
+    const PATH: &str = "guard.prefab.json";
+    let registry = registry();
+    let mut prefab = PrefabDocument::new("game.guard", "Guard", "Game");
+    prefab.components = serde_json::from_value(json!({
+        FLIGHT: {"speed": 2.0, "heading": [0.0, 0.0, 0.0, 1.0]}, BEACON: {"range": 3.0}
+    }))
+    .unwrap();
+    let mut drafts = PrefabDrafts::new();
+    drafts.hold(PATH, prefab, true);
+    let mut edit = |op: PrefabOp| drafts.apply(PATH, None, op, &registry, None, false);
+    let field = |component: &str, field: &str, value: Value| PrefabOp::Field {
+        component: component.into(),
+        field: field.into(),
+        value,
+    };
+    for op in [
+        field(FLIGHT, "wing", json!("kite")),
+        field(BEACON, "range", json!(1.0)),
+        field(BEACON, "rnage", json!(1.0)),
+    ] {
+        let e = edit(op.clone()).unwrap_err();
+        assert_eq!(
+            (e.code, e.field),
+            ("prefab_field_invalid", "value"),
+            "{op:?}"
+        );
+        assert_eq!(e.refusal.unwrap().detail.code(), "space_unsupported");
+    }
+    edit(PrefabOp::UnsetField {
+        component: FLIGHT.into(),
+        field: "heading".into(),
+    })
+    .expect("a stored field the prefab does not use can be unset");
+    edit(PrefabOp::RemoveComponent(BEACON.into())).expect("and a component removed");
+    let e = edit(PrefabOp::AddComponent(BEACON.into())).unwrap_err();
+    assert_eq!((e.code, e.field), ("prefab_field_invalid", "component"));
+    assert_eq!(e.refusal.unwrap().detail.code(), "space_unsupported");
+    edit(PrefabOp::RemoveComponent(FLIGHT.into())).unwrap();
+    edit(PrefabOp::AddComponent(FLIGHT.into())).unwrap();
+    assert_eq!(
+        drafts.get(PATH).unwrap().value().components[FLIGHT],
+        json!({"speed": 1.0, "heading_deg": 0.0, "offset": [0.0, 0.0]})
     );
 }

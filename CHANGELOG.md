@@ -74,6 +74,28 @@ All notable changes to the engine repository are documented in this file.
     several fields, run by `ComponentDescriptor::validate_resolved_object`. No edit,
     Play or export calls it yet. End `ComponentDescriptor` literals with
     `..ComponentDescriptor::BASE`.
+- A component, or one of its fields, can be declared for 2D documents only or 3D
+  documents only, and a field used in both can have its own kind in 3D. Every
+  map and prefab is 2D today, so what only 3D uses is refused in Studio and over
+  MCP alike. No built-in component declares this yet.
+  - Over MCP `schema_describe`, `scene_properties` and `docs_search` add `space`
+    (`2d` or `3d`) to a component or field used in one space. `schema_describe`
+    and `scene_properties` add `schema_3d` to a field whose 3D kind differs.
+  - Using one in the wrong space is `invalid_edit` (`prefab_field_invalid` in
+    `prefab_edit`) with `detail.code` `space_unsupported`, `expected` naming the
+    space and an empty `alternatives`. A map that already holds one opens, and
+    `scene_validate` reports it. `component.remove` always clears it, with its whole
+    component.
+  - Studio's Inspector and prefab tab leave such fields out. They say why a stored
+    one is not used, next to **Remove component**, **Remove** or **Unset**.
+  - **Rust API compatibility.** `ComponentDescriptor` has three new members,
+    `spaces`, `field_spaces` and `kinds_3d`, which `..ComponentDescriptor::BASE`
+    fills in. `ComponentRegistry::register` panics when the last two name a field
+    the component does not declare once, or contradict `spaces`.
+    `creation_only`, `check_set`, `check_add` and `check_remove` now take the
+    document's `Space` first. `validate_object`, `validate_property` and
+    `validate_resolved_object` judge a 2D document; their `_in` forms take the
+    space.
 - Studio-hosted `viewport` reads now report `display.first_steps` whenever
   Studio shares a map, including before the first frame and while the map is
   parked in a background tab (`display.studio` and `studio_controls` remain

@@ -2,7 +2,7 @@
 //! An absent entity ID binds the target to the entity carrying the clip.
 use crate::{
     ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, InstantiatedScene, SceneEntityId,
-    registry::JsonField,
+    document::Space, registry::JsonField,
 };
 use engine_core::{
     Color, World,
@@ -189,11 +189,14 @@ impl SceneTweens {
         bind_spans(&mut clip, &mut |target, from, to| {
             let id = *target.entity.get_or_insert(owner);
             let (desc, entity) = binding(target, id, registry, map)?;
-            let field = desc
-                .field(&target.field)
-                .ok_or_else(|| format!("unknown field {}.{}", target.component, target.field))?;
+            let Some((_, kind)) = desc.effective_field(Space::TwoD, &target.field) else {
+                return Err(format!(
+                    "unknown field {}.{}",
+                    target.component, target.field
+                ));
+            };
             let expected = matches!(
-                (field.kind, from),
+                (kind, from),
                 (FieldKind::Float { .. }, FieldValue::Scalar(_))
                     | (FieldKind::Vec2, FieldValue::Vector(_))
                     | (FieldKind::Color, FieldValue::Rgba(_))
@@ -207,12 +210,12 @@ impl SceneTweens {
             (desc.serialize_entity)(world, entity)
                 .ok_or_else(|| format!("entity {} lacks component {}", id.0, target.component))?;
             for value in [from, to] {
-                field
-                    .validate(
-                        desc.stable_id,
-                        &serde_json::to_value(value).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
+                desc.validate_field_in(
+                    Space::TwoD,
+                    &target.field,
+                    &serde_json::to_value(value).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
             }
             Ok(())
         })?;

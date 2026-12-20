@@ -594,6 +594,7 @@ mod tests {
     fn a_creation_only_component_field_and_component_publish_their_keywords() {
         use engine_scene::{
             ComponentDescriptor, FieldSpec,
+            document::Space,
             registry::{EditPolicy, FieldDetail},
         };
         const HEADING: FieldSpec = FieldSpec {
@@ -633,8 +634,16 @@ mod tests {
         assert_eq!(marker["x-patina-creation-only"], true);
         assert_eq!(marker["fields"][0]["schema"], marked);
         assert_eq!(marker["fields"][1]["schema"], marked);
-        assert!(locked.check_set("heading", None, &json!(1.0)).is_err());
-        assert!(locked.check_set("speed", None, &json!(1.0)).is_ok());
+        assert!(
+            locked
+                .check_set(Space::TwoD, "heading", None, &json!(1.0))
+                .is_err()
+        );
+        assert!(
+            locked
+                .check_set(Space::TwoD, "speed", None, &json!(1.0))
+                .is_ok()
+        );
         let mut registry = ComponentRegistry::new();
         registry.register(locked);
         assert!(
@@ -663,6 +672,9 @@ mod tests {
         r#"["json","Any JSON value.",{}]"#,
         r#"],["#,
         r#"["creation_only","Chosen when the document or entity is created (entity.spawn may set it) and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema, or on the component when all of it is. Every later set or remove is refused with invalid_edit (prefab_field_invalid in prefab_edit) and a detail code such as scene_space_immutable or field_creation_only.",{"readOnly":true,"x-patina-creation-only":true}]"#,
+        r#"],["#,
+        r#"["2d","Used in 2d documents only: space is 2d on the component and each of its fields, or on a field alone when only that field is limited. A 3d document refuses it with detail code space_unsupported; component.remove always clears a stored one, with its whole component.",{"space":"2d"}],"#,
+        r#"["3d","Used in 3d documents only: space is 3d on the component and each of its fields, or on a field alone when only that field is limited. A 2d document refuses it with detail code space_unsupported; component.remove always clears a stored one, with its whole component. A field used in both spaces whose values differ in a 3d document gives that document's schema as schema_3d.",{"space":"3d"}]"#,
         r#"]]"#,
     );
 }
