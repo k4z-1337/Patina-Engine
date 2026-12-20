@@ -139,6 +139,41 @@ fn share_on_launch(
     Ok(())
 }
 
+fn directory_holds_existing_project(proj_dir: &Path) -> bool {
+    if proj_dir.as_os_str().is_empty() {
+        return false;
+    }
+    if std::fs::symlink_metadata(proj_dir.join(engine_scene::project::MANIFEST)).is_ok() {
+        return true;
+    }
+    let Ok(top) = std::fs::read_dir(proj_dir) else {
+        return false;
+    };
+    for entry in top.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let is_map_dir = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("maps") || n.eq_ignore_ascii_case("scenes"));
+        if is_map_dir
+            && std::fs::read_dir(&path).is_ok_and(|rd| {
+                rd.flatten().any(|f| {
+                    f.path()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".scene.json")
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn initial_studio(
     options: &StudioLaunchOptions,
     reduced_motion: Option<bool>,
@@ -148,9 +183,7 @@ fn initial_studio(
     studio.recent_projects.clear();
     studio.play_reduced_motion = reduced_motion;
     if let Some(ref proj_dir) = options.initial_project {
-        let has_existing_project = proj_dir.join("patina.project.json").exists()
-            || proj_dir.join("Maps").is_dir()
-            || proj_dir.join("scenes").is_dir();
+        let has_existing_project = directory_holds_existing_project(proj_dir);
         let res = if has_existing_project {
             studio.open_project_directory(proj_dir)
         } else {
@@ -177,17 +210,38 @@ fn initial_studio(
         || options.screenshot_game_frame_path.is_some()
         || options.start_in_play_mode
         || options.headless;
-    if let Some(ref path) = options.initial_scene
-        && let Err(error) = studio.open_scene_from(path)
-    {
-        if studio.upgrade_recovery_root.is_some() {
-            return Ok(studio);
-        }
-        if require_requested_map {
-            return Err(format!(
-                "Failed to open requested scene {}: {error}",
-                path.display()
-            ));
+    if let Some(ref path) = options.initial_scene {
+        let resolved = if options.initial_project.is_none() && path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.clone())
+        } else {
+            path.clone()
+        };
+        match studio.open_scene_from(&resolved) {
+            Ok(()) if options.initial_project.is_none() => {
+                let root = crate::script_workspace::ScriptWorkspaceState::project_root_for_scene(
+                    &resolved,
+                );
+                if directory_holds_existing_project(&root) {
+                    let _ = studio.open_project_directory(&root);
+                    let _ = studio.open_scene_from(&resolved);
+                } else if root.is_dir() {
+                    studio.files.project_root = Some(root);
+                }
+            }
+            Ok(()) => {}
+            Err(error) => {
+                if studio.upgrade_recovery_root.is_some() {
+                    return Ok(studio);
+                }
+                if require_requested_map {
+                    return Err(format!(
+                        "Failed to open requested scene {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
         }
     }
     if let Some(ref ldtk_path) = options.initial_ldtk
@@ -320,10 +374,10 @@ pub fn run_patina_studio(options: StudioLaunchOptions) -> Result<(), String> {
         });
         if owns_temp {
             let _ = std::fs::remove_dir_all(&proj_dir);
+            studio
+                .bootstrap_and_open_sample_project(&proj_dir)
+                .map_err(|e| format!("Failed to bootstrap sample project: {e}"))?;
         }
-        studio
-            .bootstrap_and_open_sample_project(&proj_dir)
-            .map_err(|e| format!("Failed to bootstrap sample project: {e}"))?;
         studio.selected_tile_id = 3;
         studio
             .paint_tile_at(IVec2::new(-2, 1), None)
@@ -2488,6 +2542,88 @@ mod size_tests {
         assert_eq!(headless_extent(1000.0, 1.5, 320), Ok(1500));
         for bad in [f64::INFINITY, f64::NAN, -5.0, 0.0, 1e12] {
             assert!(headless_extent(bad, 1.0, 320).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn studio_project_flag_refuses_nonempty_and_linked_destinations_like_mcp() {
+        let parent = tempfile::tempdir().unwrap();
+
+        let occupied = parent.path().join("occupied");
+        std::fs::create_dir(&occupied).unwrap();
+        let sentinel = occupied.join("notes.txt");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+        let err = match initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(occupied.clone()),
+                ..Default::default()
+            },
+            None,
+        ) {
+            Ok(_) => panic!("non-empty non-project folder must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("Choose a new or empty project directory."),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep me");
+        assert!(!occupied.join("patina.project.json").exists());
+        assert!(!occupied.join("scenes").exists());
+
+        let empty_scenes = parent.path().join("empty_scenes");
+        std::fs::create_dir_all(empty_scenes.join("scenes")).unwrap();
+        let err = match initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(empty_scenes.clone()),
+                ..Default::default()
+            },
+            None,
+        ) {
+            Ok(_) => panic!("folder with empty scenes/ and no maps/manifest must be refused"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("Choose a new or empty project directory."),
+            "{err}"
+        );
+        assert!(!empty_scenes.join("patina.project.json").exists());
+
+        let dotdot = parent.path().join("nested").join("..").join("fresh_dotdot");
+        let err = match initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(dotdot),
+                ..Default::default()
+            },
+            None,
+        ) {
+            Ok(_) => panic!("path with .. must be refused by check_destination"),
+            Err(err) => err,
+        };
+        assert!(err.contains("Choose a named project directory."), "{err}");
+        assert!(!parent.path().join("fresh_dotdot").exists());
+
+        #[cfg(unix)]
+        {
+            let target = parent.path().join("real_empty");
+            std::fs::create_dir(&target).unwrap();
+            let alias = parent.path().join("linked_empty");
+            std::os::unix::fs::symlink(&target, &alias).unwrap();
+            let err = match initial_studio(
+                &StudioLaunchOptions {
+                    initial_project: Some(alias),
+                    ..Default::default()
+                },
+                None,
+            ) {
+                Ok(_) => panic!("symlink destination must be refused by check_destination"),
+                Err(err) => err,
+            };
+            assert!(
+                err.contains("Choose a new or empty project directory."),
+                "{err}"
+            );
+            assert!(std::fs::read_dir(&target).unwrap().next().is_none());
         }
     }
 }

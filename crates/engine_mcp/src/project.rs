@@ -265,21 +265,31 @@ impl Host {
                     expected_revision,
                     project,
                     template,
+                    sample,
                     dry_run,
                 } = arguments(args)?;
                 let one = |got: &str| {
                     failure(
                         "invalid_arguments",
-                        format!("project_create takes either project or template; got {got}."),
+                        format!(
+                            "project_create takes one of project, template or sample; got {got}."
+                        ),
                         "project",
-                        "Send project for a new map, or template (meadowbrook or firefly_crossing) to copy a bundled example.",
+                        "Send project for a new map, template (meadowbrook or firefly_crossing) to copy a bundled example, or sample for a built-in starter or recipe project.",
                     )
                 };
-                let start = match (project, template) {
-                    (Some(p), None) => Ok(p),
-                    (None, Some(t)) => Err(t),
-                    (Some(_), Some(_)) => return Err(one("both")),
-                    (None, None) => return Err(one("neither")),
+                enum StartChoice {
+                    Project(EmptyProject),
+                    Template(project::Template),
+                    Sample(engine_scene::starter::maps::Sample),
+                }
+                let start = match (project, template, sample) {
+                    (Some(p), None, None) => StartChoice::Project(p),
+                    (None, Some(t), None) => StartChoice::Template(t),
+                    (None, None, Some(s)) => StartChoice::Sample(s),
+                    (None, None, None) => return Err(one("neither")),
+                    (Some(_), Some(_), Some(_)) => return Err(one("all three")),
+                    _ => return Err(one("both")),
                 };
                 if !dry_run && !writable {
                     return Err(denied());
@@ -294,8 +304,19 @@ impl Host {
                 })?;
                 let expected = revision(&expected_revision)?;
                 match start {
-                    Ok(project) => draft.create(expected, project, dry_run, &self.actor),
-                    Err(template) => draft.copy_template(expected, template, dry_run, &self.actor),
+                    StartChoice::Project(project) => {
+                        draft.create(expected, project, dry_run, &self.actor)
+                    }
+                    StartChoice::Template(template) => {
+                        draft.copy_template(expected, template, dry_run, &self.actor)
+                    }
+                    StartChoice::Sample(sample) => draft.create_sample(
+                        expected,
+                        sample,
+                        sample_scripts(sample),
+                        dry_run,
+                        &self.actor,
+                    ),
                 }
                 .map_err(fail)
             }
@@ -645,13 +666,33 @@ fn manual_schema() -> Value {
 #[serde(deny_unknown_fields)]
 struct Create {
     expected_revision: String,
-    /// A new project's settings, or
+    /// A new project's settings,
     #[serde(default)]
     project: Option<EmptyProject>,
-    /// a bundled template to copy unchanged: exactly one of the two.
+    /// a bundled template to copy unchanged, or
     #[serde(default)]
     template: Option<project::Template>,
+    /// a built-in starter or recipe sample project: exactly one of the three.
+    #[serde(default)]
+    sample: Option<engine_scene::starter::maps::Sample>,
     dry_run: bool,
+}
+
+fn sample_scripts(
+    sample: engine_scene::starter::maps::Sample,
+) -> Vec<(&'static str, &'static str)> {
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    let mut prefabs = engine_scene::PrefabRegistry::new();
+    engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+    let doc = sample.build(&registry, &prefabs);
+    engine_script::cards::BehaviorTemplateKind::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let path = kind.default_asset_path();
+            (!engine_scene::file_ops::script_reference_targets(&doc, path).is_empty())
+                .then_some((path, kind.template_source()))
+        })
+        .collect()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -696,13 +737,14 @@ pub(crate) fn cold_tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_create",
-            description: "Preview or stage a new 2D project in the owner-selected directory. Send project for a new map: start playable gives a first game, the starter player spawn and Studio's starter tiles and characters; the default, empty, has neither. Or send template (meadowbrook or firefly_crossing) instead to stage your own copy of a bundled example, as Studio's Welcome does: persist writes the template's files unchanged into this directory and opens its map, and the bundled template is never opened or written.",
+            description: "Preview or stage a new 2D project in the owner-selected directory. Send project for a new map: start playable gives a first game, the starter player spawn and Studio's starter tiles and characters; the default, empty, has neither. Send template (meadowbrook or firefly_crossing) instead to stage your own copy of a bundled example, leaving the bundled template untouched. Or send sample to stage a built-in starter or recipe project with its companion scripts, as Studio's Welcome does.",
             access: Access::PreviewOrWrite,
             input: json!({"type":"object","properties":{"expected_revision":rev,
                 "project":EmptyProject::schema(),"template":project::Template::schema(),
+                "sample":engine_scene::starter::maps::Sample::schema(),
                 "dry_run":{"type":"boolean"}},
                 "required":["expected_revision", "dry_run"],
-                "oneOf":[{"required":["project"]},{"required":["template"]}],
+                "oneOf":[{"required":["project"]},{"required":["template"]},{"required":["sample"]}],
                 "additionalProperties":false}),
         },
         Tool {

@@ -140,6 +140,18 @@ class ReleaseTests(unittest.TestCase):
         batches = [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", guide, re.S)]
         self.assertIn([bundle.STARTER_PREVIEW], batches)
 
+    def test_quickstart_opens_a_copied_starter_directory_not_bundled_templates(self):
+        guide = (bundle.HERE / "QUICKSTART.md").read_text(encoding="utf-8")
+        for line in guide.splitlines():
+            if "--verify-replay" in line:
+                continue
+            if "patina-studio" in line or "patina-mcp" in line:
+                self.assertNotRegex(
+                    line,
+                    r"--project\s+templates/",
+                    f"QUICKSTART points --project directly at bundled templates/: {line}",
+                )
+
     def test_quickstart_uses_installed_tool_paths(self):
         guide = (bundle.HERE / "QUICKSTART.md").read_text(encoding="utf-8")
         for name in ("patina-build", "patina-mcp", "patina-proxy-fit", "patina-save", "patina-debug-capture"):

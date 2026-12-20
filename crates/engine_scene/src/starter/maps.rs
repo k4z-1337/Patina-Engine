@@ -119,9 +119,41 @@ impl Sample {
         }
     }
 
+    /// The human-readable title of this starter or recipe map.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::MeadowbrookSample => "Meadowbrook Sample",
+            Self::TrialCourtyard => "Trial Courtyard",
+            Self::ApproachRoad => "Approach Road",
+            Self::SupplyWaystation => "Supply Waystation",
+            Self::RosterGate => "Roster Gate",
+            Self::ReconnectDigest => "Reconnect Digest",
+            Self::ErrandNoticeBoard => "Errand Notice Board",
+            Self::PracticeTrial => "Practice Trial",
+        }
+    }
+
+    /// The project-relative path Studio and MCP use when creating this sample.
+    pub const fn scene(self) -> &'static str {
+        match self {
+            Self::MeadowbrookSample => "scenes/meadowbrook_sample.scene.json",
+            Self::TrialCourtyard => "scenes/trial_courtyard.scene.json",
+            Self::ApproachRoad => "scenes/approach_road.scene.json",
+            Self::SupplyWaystation => "scenes/supply_waystation.scene.json",
+            Self::RosterGate => "scenes/roster_gate.scene.json",
+            Self::ReconnectDigest => "scenes/reconnect_digest.scene.json",
+            Self::ErrandNoticeBoard => "scenes/errand_notice_board.scene.json",
+            Self::PracticeTrial => "scenes/practice_trial.scene.json",
+        }
+    }
+
     /// The project-relative path Studio uses when creating this sample.
     pub fn target(self) -> String {
-        format!("scenes/{}.scene.json", self.slug())
+        self.scene().to_owned()
+    }
+
+    pub fn schema() -> serde_json::Value {
+        serde_json::json!({"enum": Self::ALL.map(Self::slug)})
     }
 
     /// Build the map with the engine defaults and [`super::register_starter_pack`].
@@ -169,7 +201,9 @@ mod tests {
         let mut targets = std::collections::BTreeSet::new();
         for sample in Sample::ALL {
             let doc = sample.build(&registry, &prefabs);
+            assert_eq!(sample.title(), doc.name);
             assert_eq!(sample.slug(), map_slug(&doc.name));
+            assert_eq!(sample.scene(), new_scene_target(&doc.name));
             assert_eq!(sample.target(), new_scene_target(&doc.name));
             assert!(targets.insert(sample.target()));
             let wire = serde_json::to_value(sample).unwrap();

@@ -104,6 +104,7 @@ pub struct StudioUiInteraction {
     pub request_map_keyboard_focus: bool,
     /// Whether the `16`-variant grid in `Tiles` is expanded in compact mode.
     pub variants_expanded_compact: bool,
+    pub(super) return_to_start_screen: bool,
     export_panel: export_panel::Panel,
     destruction: destruction_panel::Panel,
     new_project: new_project::Panel,
@@ -412,6 +413,9 @@ fn draw_studio_ui_frame(
     }
     // Whichever drawer tab shows: a running Verify replay reports, or stops for another
     // project's pins.
+    if studio.has_open_workspace() {
+        ui_state.return_to_start_screen = false;
+    }
     ui_state.comments.tick(&ctx, studio);
     // During Play too: editors such as materials stay editable while the game runs.
     #[cfg(not(target_family = "wasm"))]
@@ -550,8 +554,19 @@ fn handle_global_shortcuts(
     if esc {
         if studio.command_palette_open {
             set_command_palette(studio, false);
+        } else if matches!(studio.modal, Some(StudioModal::StartScreen)) {
+            if studio.has_open_workspace() {
+                studio.cancel_modal();
+            }
         } else if studio.modal.is_some() {
+            let reopen_start = matches!(studio.modal, Some(StudioModal::ControlsHelp))
+                && ui_state.return_to_start_screen
+                && !studio.has_open_workspace();
             studio.cancel_modal();
+            if reopen_start {
+                ui_state.return_to_start_screen = false;
+                studio.open_modal(StudioModal::StartScreen);
+            }
         } else if studio.pie.is_some() {
             studio.execute_command_action(CommandAction::TogglePlayStop);
         } else if studio.focus_map_view {
@@ -563,7 +578,12 @@ fn handle_global_shortcuts(
     // While any modal is open, only allow F1 to close ControlsHelp itself — never let F1/F5/Ctrl+P bypass UnsavedChangesPrompt (`#195`)!
     if studio.modal.is_some() {
         if f1 && matches!(studio.modal, Some(StudioModal::ControlsHelp)) {
+            let reopen_start = ui_state.return_to_start_screen && !studio.has_open_workspace();
             studio.cancel_modal();
+            if reopen_start {
+                ui_state.return_to_start_screen = false;
+                studio.open_modal(StudioModal::StartScreen);
+            }
         }
         return;
     }
@@ -634,13 +654,27 @@ fn handle_global_shortcuts(
 
     if studio.scripts.surface == WorkspaceSurface::Script {
         let wants_kb = ctx.egui_wants_keyboard_input();
+        let unrooted = !studio.has_open_workspace();
+        let mut open_project_picker = false;
         ctx.input(|i| {
             if i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::S) {
-                studio.execute_command_action(CommandAction::SaveAll);
+                if unrooted {
+                    open_project_picker = true;
+                } else {
+                    studio.execute_command_action(CommandAction::SaveAll);
+                }
             } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
-                studio.execute_command_action(CommandAction::SaveSceneAsModal);
+                if unrooted {
+                    open_project_picker = true;
+                } else {
+                    studio.execute_command_action(CommandAction::SaveSceneAsModal);
+                }
             } else if i.modifiers.command && i.key_pressed(Key::S) {
-                studio.execute_command_action(CommandAction::SaveScene);
+                if unrooted {
+                    open_project_picker = true;
+                } else {
+                    studio.execute_command_action(CommandAction::SaveScene);
+                }
             } else if !wants_kb {
                 if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
                     let _ = studio.redo_script();
@@ -651,6 +685,9 @@ fn handle_global_shortcuts(
                 }
             }
         });
+        if open_project_picker {
+            ui_state.new_project.begin(true);
+        }
         return;
     }
 
@@ -660,17 +697,35 @@ fn handle_global_shortcuts(
         ctx.memory(|m| m.focused() == Some(Id::unique("patina_files_tree_keyboard_host")));
     let wants_text_kb = ctx.egui_wants_keyboard_input();
 
+    let unrooted = !studio.has_open_workspace();
+    let mut open_project_picker = false;
     ctx.input(|i| {
         if i.modifiers.command && i.modifiers.alt && i.key_pressed(Key::S) {
-            studio.execute_command_action(CommandAction::SaveAll);
+            if unrooted {
+                open_project_picker = true;
+            } else {
+                studio.execute_command_action(CommandAction::SaveAll);
+            }
         } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::S) {
-            studio.execute_command_action(CommandAction::SaveSceneAsModal);
+            if unrooted {
+                open_project_picker = true;
+            } else {
+                studio.execute_command_action(CommandAction::SaveSceneAsModal);
+            }
         } else if i.modifiers.command && i.key_pressed(Key::S) {
-            studio.execute_command_action(CommandAction::SaveScene);
+            if unrooted {
+                open_project_picker = true;
+            } else {
+                studio.execute_command_action(CommandAction::SaveScene);
+            }
         } else if i.modifiers.command && i.key_pressed(Key::O) {
             studio.execute_command_action(CommandAction::OpenSceneModal);
         } else if i.modifiers.command && i.key_pressed(Key::N) {
-            studio.execute_command_action(CommandAction::NewBlankScene);
+            if unrooted {
+                open_project_picker = true;
+            } else {
+                studio.execute_command_action(CommandAction::NewBlankScene);
+            }
         } else if !(wants_text_kb && !map_canvas_focused) && !files_tree_focused {
             if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::Z) {
                 studio.execute_command_action(CommandAction::Redo);
@@ -744,6 +799,9 @@ fn handle_global_shortcuts(
             }
         }
     });
+    if open_project_picker {
+        ui_state.new_project.begin(true);
+    }
 }
 
 // ---------------- Row 1: Title & Menu Bar (`bg_app`) ----------------
@@ -760,27 +818,48 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
     let p = palette_for(studio.theme);
     MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
+            let cold_welcome = matches!(studio.modal, Some(StudioModal::StartScreen))
+                && !studio.has_open_workspace();
+            let unrooted = !studio.has_open_workspace();
             if ui.button("New project…").clicked() {
-                ui_state.new_project.begin(true);
+                if cold_welcome {
+                    studio.cancel_modal();
+                }
+                ui_state.new_project.begin_from_welcome(true, cold_welcome);
                 ui.close();
             }
             if ui.button("Open project directory…").clicked() {
-                ui_state.new_project.begin(false);
+                if cold_welcome {
+                    studio.cancel_modal();
+                }
+                ui_state.new_project.begin_from_welcome(false, cold_welcome);
                 ui.close();
             }
-            if ui.button("Project upgrade…").clicked() {
+            if ui
+                .add_enabled(!unrooted, egui::Button::new("Project upgrade…"))
+                .clicked()
+            {
                 ui_state.project_upgrade.open(studio);
                 ui.close();
             }
-            if ui.button("2D materials…").clicked() {
+            if ui
+                .add_enabled(!unrooted, egui::Button::new("2D materials…"))
+                .clicked()
+            {
                 ui_state.materials.open = true;
                 ui.close();
             }
-            if ui.button("Export game…").clicked() {
+            if ui
+                .add_enabled(!unrooted, egui::Button::new("Export game…"))
+                .clicked()
+            {
                 ui_state.export_panel.open();
                 ui.close();
             }
-            if ui.button("Import sprite…").clicked() {
+            if ui
+                .add_enabled(!unrooted, egui::Button::new("Import sprite…"))
+                .clicked()
+            {
                 ui_state.sprite_import.open = true;
                 ui.close();
             }
@@ -790,32 +869,79 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Open Sample Scene").clicked() {
-                studio.request_open_sample();
+                if unrooted {
+                    studio.cancel_modal();
+                    ui_state.new_project.begin_sample(
+                        engine_scene::starter::maps::Sample::MeadowbrookSample,
+                        None,
+                        cold_welcome,
+                    );
+                } else {
+                    studio.request_open_sample();
+                }
                 ui.close();
             }
             if ui.button("New from Template...  (Ctrl+N)").clicked() {
-                studio.execute_command_action(CommandAction::NewBlankScene);
+                if unrooted {
+                    studio.cancel_modal();
+                    ui_state.new_project.begin_blank_from_welcome(cold_welcome);
+                } else {
+                    studio.execute_command_action(CommandAction::NewBlankScene);
+                }
                 ui.close();
             }
-            if ui.button("Open Scene File...  (Ctrl+O)").clicked() {
+            if ui
+                .add_enabled(
+                    !cold_welcome,
+                    egui::Button::new("Open Scene File...  (Ctrl+O)"),
+                )
+                .clicked()
+            {
                 studio.execute_command_action(CommandAction::OpenSceneModal);
                 ui.close();
             }
             if ui.button("Import LDtk Level...  (Ctrl+Shift+I)").clicked() {
-                studio.execute_command_action(CommandAction::ImportLdtkModal);
+                if unrooted {
+                    studio.cancel_modal();
+                    ui_state
+                        .new_project
+                        .begin_for_ldtk_from_welcome(cold_welcome);
+                } else {
+                    studio.execute_command_action(CommandAction::ImportLdtkModal);
+                }
                 ui.close();
             }
             ui.separator();
             if ui.button("Save Active Document  (Ctrl+S)").clicked() {
-                studio.execute_command_action(CommandAction::SaveScene);
+                if unrooted {
+                    studio.cancel_modal();
+                    ui_state.new_project.begin_from_welcome(true, cold_welcome);
+                } else {
+                    studio.execute_command_action(CommandAction::SaveScene);
+                }
                 ui.close();
             }
             if ui.button("Save All  (Ctrl+Alt+S)").clicked() {
-                studio.execute_command_action(CommandAction::SaveAll);
+                if unrooted {
+                    studio.cancel_modal();
+                    ui_state.new_project.begin_from_welcome(true, cold_welcome);
+                } else {
+                    studio.execute_command_action(CommandAction::SaveAll);
+                }
                 ui.close();
             }
-            if ui.button("Save Scene As...  (Ctrl+Shift+S)").clicked() {
-                studio.execute_command_action(CommandAction::SaveSceneAsModal);
+            if ui
+                .add_enabled(
+                    !cold_welcome,
+                    egui::Button::new("Save Scene As...  (Ctrl+Shift+S)"),
+                )
+                .clicked()
+            {
+                if unrooted {
+                    ui_state.new_project.begin(true);
+                } else {
+                    studio.execute_command_action(CommandAction::SaveSceneAsModal);
+                }
                 ui.close();
             }
             match studio.autosave_recovery() {
@@ -878,7 +1004,15 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 focus_files(ui.ctx(), studio, CommandAction::FindProjectFile);
                 ui.close();
             }
-            if ui.button("Command Palette...  (Ctrl+P)").clicked() {
+            let cold_welcome = matches!(studio.modal, Some(StudioModal::StartScreen))
+                && !studio.has_open_workspace();
+            if ui
+                .add_enabled(
+                    !cold_welcome,
+                    egui::Button::new("Command Palette...  (Ctrl+P)"),
+                )
+                .clicked()
+            {
                 set_command_palette(studio, true);
                 ui.close();
             }
@@ -997,6 +1131,11 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
                 ui.close();
             }
             if ui.button("Controls & Quick Tour  (F1)").clicked() {
+                if matches!(studio.modal, Some(StudioModal::StartScreen))
+                    && !studio.has_open_workspace()
+                {
+                    ui_state.return_to_start_screen = true;
+                }
                 ui_state.focused_before_modal = ui.ctx().memory(|m| m.focused());
                 studio.open_modal(StudioModal::ControlsHelp);
                 ui.close();
@@ -4047,7 +4186,12 @@ fn draw_active_modal(
                         });
                     }
 
-                    if let Ok(entries) = std::fs::read_dir("scenes") {
+                    if let Some(entries) = studio
+                        .files
+                        .project_root
+                        .as_ref()
+                        .and_then(|root| std::fs::read_dir(root.join("scenes")).ok())
+                    {
                         ui.add_space(4.0);
                         ui.label(RichText::new("Discovered scenes:").small());
                         for e in entries.flatten() {
@@ -4282,7 +4426,13 @@ fn draw_active_modal(
                     let cl_r = ui.button("Close (Esc)");
                     paint_focus_ring(ui, &cl_r, studio.theme);
                     if cl_r.clicked() {
+                        let reopen_start =
+                            ui_state.return_to_start_screen && !studio.has_open_workspace();
                         studio.cancel_modal();
+                        if reopen_start {
+                            ui_state.return_to_start_screen = false;
+                            studio.open_modal(StudioModal::StartScreen);
+                        }
                     }
                 });
         }

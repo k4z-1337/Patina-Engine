@@ -121,11 +121,23 @@ impl MaterialEditor {
         if !self.open {
             return;
         }
-        let root = studio.files.project_root.clone().unwrap_or_else(|| {
-            crate::script_workspace::ScriptWorkspaceState::project_root_for_scene(
-                &studio.scene_path,
-            )
-        });
+        let Some(root) = studio.files.project_root.clone().or_else(|| {
+            studio.scene_path.is_absolute().then(|| {
+                crate::script_workspace::ScriptWorkspaceState::project_root_for_scene(
+                    &studio.scene_path,
+                )
+            })
+        }) else {
+            let mut visible = true;
+            egui::Window::new("2D materials")
+                .open(&mut visible)
+                .default_width(480.)
+                .show(ctx, |ui| {
+                    ui.label("Create or open a project folder before editing 2D materials.");
+                });
+            self.open = visible;
+            return;
+        };
         if self.root.as_ref() != Some(&root) {
             self.root = Some(root.clone());
             self.selected.clear();

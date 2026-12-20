@@ -1603,6 +1603,45 @@ impl StudioState {
         self.console.push(ConsoleEntry { level, text });
     }
 
+    /// Whether an authoring project folder or an explicit disk scene is open. Cold startup
+    /// (`new_with_sample`) has neither until the person chooses or creates a project folder.
+    pub fn has_open_workspace(&self) -> bool {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.files.project_root.is_some()
+                || self.loaded_generation.is_some()
+                || self.scene_path.is_absolute()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            true
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn path_has_storage_root(project_root: Option<&Path>, path: &Path) -> bool {
+        project_root.is_some() || path.is_absolute()
+    }
+
+    /// The companion starter scripts a built-in `Sample` map references, matching MCP's
+    /// cold `project_create` (`sample`) and `project_file_edit` (`MapCreation::Sample`).
+    pub fn sample_project_scripts(
+        sample: engine_scene::starter::maps::Sample,
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        let mut prefabs = PrefabRegistry::new();
+        engine_scene::starter::register_starter_pack(&mut registry, &mut prefabs);
+        let doc = sample.build(&registry, &prefabs);
+        BehaviorTemplateKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let path = kind.default_asset_path();
+                (!engine_scene::file_ops::script_reference_targets(&doc, path).is_empty())
+                    .then_some((path, kind.template_source()))
+            })
+            .collect()
+    }
+
     /// Re-evaluates `BuiltInSceneValidator` + all registered `SceneValidator`s against `self.doc`,
     /// plus desktop external sprite/prop asset resolution checks so missing assets never fail silently.
     pub fn refresh_validation(&mut self) {
@@ -3002,7 +3041,11 @@ impl StudioState {
     /// banner. Nothing is written either way.
     #[cfg(not(target_family = "wasm"))]
     fn ensure_new_map_target_free(&mut self, rel: &str) -> Result<(), SceneSdkError> {
-        maps::ensure_new_map_target_free(&self.project_target(rel), rel).inspect_err(|err| {
+        let target = self.project_target(rel);
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), &target) {
+            return Ok(());
+        }
+        maps::ensure_new_map_target_free(&target, rel).inspect_err(|err| {
             self.last_error_banner = Some(err.to_string());
             self.log(LogLevel::Error, err.to_string());
         })
@@ -4194,6 +4237,13 @@ impl StudioState {
     /// On failure, surfaces `last_error_banner` and keeps any open `SaveSceneAs` modal open (`#195`)!
     #[cfg(not(target_family = "wasm"))]
     pub fn save_scene_to(&mut self, path: &Path) -> Result<(), SceneSdkError> {
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), path) {
+            let err = SceneSdkError::Io(
+                "Create or open a project folder before saving this map.".to_owned(),
+            );
+            self.last_error_banner = Some(err.to_string());
+            return Err(err);
+        }
         // Spelled before the write, with the folders it makes judged as they will resolve.
         let spelled = self.save_as_spelling(path);
         self.check_active_lease(Some(&spelled), false)?;
@@ -4628,6 +4678,9 @@ impl StudioState {
     /// reason stays shown. The copy is never written or removed.
     #[cfg(not(target_family = "wasm"))]
     pub fn autosave_recovery(&self) -> Option<Result<(), String>> {
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), &self.scene_path) {
+            return None;
+        }
         let copy = engine_scene::document::autosave_path_for(&self.scene_path);
         let stamp = match std::fs::symlink_metadata(&copy) {
             Ok(meta) => Some(RecoveryStamp::of(copy, &meta)),
@@ -4789,17 +4842,20 @@ impl StudioState {
         if self.autosave_paused() {
             return None;
         }
-        let drafts = self.files.project_root.is_some() && self.has_dirty_drafts();
+        let root = self.files.project_root.as_deref();
+        let drafts = root.is_some() && self.has_dirty_drafts();
+        let active = Self::path_has_storage_root(root, &self.scene_path) && self.undo.is_dirty();
         let longest = [
-            (self.undo.is_dirty(), self.autosave_timer_secs),
+            (active, self.autosave_timer_secs),
             (drafts, self.draft_autosave_timer_secs),
         ]
         .into_iter()
-        .chain(
-            self.parked_maps
-                .values()
-                .map(|map| (map.undo.is_dirty(), map.autosave_timer_secs)),
-        )
+        .chain(self.parked_maps.values().map(|map| {
+            (
+                Self::path_has_storage_root(root, &map.scene_path) && map.undo.is_dirty(),
+                map.autosave_timer_secs,
+            )
+        }))
         .filter(|(dirty, _)| *dirty)
         .map(|(_, secs)| secs.max(0.0))
         .reduce(f32::max)?;
@@ -4872,16 +4928,24 @@ impl StudioState {
             *timer = 0.0;
             true
         };
+        let root = self.files.project_root.as_deref();
         let mut parked = Vec::new();
         for (key, map) in &mut self.parked_maps {
-            if due(&mut map.autosave_timer_secs, map.undo.is_dirty()) {
+            let can_save = Self::path_has_storage_root(root, &map.scene_path);
+            if due(
+                &mut map.autosave_timer_secs,
+                can_save && map.undo.is_dirty(),
+            ) {
                 parked.push(key.clone());
             }
         }
         let dirty_drafts = self.has_dirty_drafts();
-        let drafts = due(&mut self.draft_autosave_timer_secs, dirty_drafts)
-            && self.files.project_root.is_some();
-        let active = due(&mut self.autosave_timer_secs, self.undo.is_dirty());
+        let drafts = due(&mut self.draft_autosave_timer_secs, dirty_drafts) && root.is_some();
+        let can_save_active = Self::path_has_storage_root(root, &self.scene_path);
+        let active = due(
+            &mut self.autosave_timer_secs,
+            can_save_active && self.undo.is_dirty(),
+        );
         if !active && !drafts && parked.is_empty() {
             return;
         }
@@ -6235,6 +6299,9 @@ impl StudioState {
     /// it ([`ScriptDocument::expect_file_under`]).
     #[cfg(not(target_family = "wasm"))]
     fn expect_script_file(&mut self, rel: &str) {
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), &self.scene_path) {
+            return;
+        }
         let root = self
             .files
             .project_root
@@ -7624,6 +7691,11 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_map_document(&mut self) -> Result<(), SceneSdkError> {
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), &self.scene_path) {
+            return Err(SceneSdkError::Io(
+                "Create or open a project folder before saving this map.".to_owned(),
+            ));
+        }
         self.apply_map_animators()?;
         self.known_maps
             .save(&self.doc, &self.scene_path)
@@ -7690,6 +7762,14 @@ end
                 self.with_map_document(rel_path, Self::save_map_document)
             }
             OpenTabKind::Script { rel_path } => {
+                if !Self::path_has_storage_root(
+                    self.files.project_root.as_deref(),
+                    &self.scene_path,
+                ) {
+                    return Err(SceneSdkError::Io(
+                        "Create or open a project folder before saving scripts.".to_owned(),
+                    ));
+                }
                 let root = self.files.project_root.clone().unwrap_or_else(|| {
                     ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
                 });
@@ -7720,6 +7800,11 @@ end
 
     #[cfg(not(target_family = "wasm"))]
     fn save_all_documents(&mut self) -> Result<(), SceneSdkError> {
+        if !Self::path_has_storage_root(self.files.project_root.as_deref(), &self.scene_path) {
+            return Err(SceneSdkError::Io(
+                "Create or open a project folder before saving.".to_owned(),
+            ));
+        }
         let _generation = self.active_project_read()?;
         self.guard_animator_saves()?;
         let active = self.current_map_path();
@@ -7900,30 +7985,18 @@ end
     ) -> Result<(), SceneSdkError> {
         let _generation = self.checked_project_read(project_dir)?;
         self.check_shared_lease(true)?;
-        let scenes_dir = project_dir.join("scenes");
-        let behaviors_dir = project_dir.join("behaviors");
-        std::fs::create_dir_all(&scenes_dir).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-        std::fs::create_dir_all(&behaviors_dir).map_err(|e| SceneSdkError::Io(e.to_string()))?;
-
-        let scene_file = scenes_dir.join("meadowbrook.scene.json");
-        if !scene_file.exists() {
-            let mut seed = StudioState::new_with_sample();
-            if let Some(rowan_id) = seed.selected_entity {
-                let _ = seed.attach_behavior_template(
-                    rowan_id,
-                    BehaviorTemplateKind::TalkingCharacter,
-                    true,
-                );
-            }
-            seed.save_scene_to(&scene_file)?;
-            // A new sample project is current: it gets the manifest upgrading a Preview 1
-            // Meadowbrook project writes, never left looking like an older project.
-            let manifest = project_dir.join(engine_scene::project::MANIFEST);
-            if !manifest.exists() {
-                std::fs::write(&manifest, engine_scene::project::sample_manifest_text())
-                    .map_err(|e| SceneSdkError::Io(e.to_string()))?;
-            }
-        }
+        engine_scene::project::check_destination(project_dir)
+            .map_err(|e| SceneSdkError::Io(e.to_string()))?;
+        let mut draft = engine_scene::project::ProjectDraft::default();
+        draft
+            .copy_template(
+                0,
+                engine_scene::project::Template::Meadowbrook,
+                false,
+                engine_scene::actor::STUDIO,
+            )
+            .map_err(SceneSdkError::Io)?;
+        draft.persist(1, project_dir).map_err(SceneSdkError::Io)?;
         self.open_project_directory(project_dir)
     }
 

@@ -551,3 +551,116 @@ fn a_project_from_a_newer_patina_is_refused_with_or_without_a_scene() {
         map
     );
 }
+
+#[test]
+fn cold_mcp_and_studio_refuse_nonempty_destinations_and_stage_recipe_samples_identically() {
+    let parent = tempfile::tempdir().unwrap();
+    let occupied = parent.path().join("occupied");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("notes.txt"), b"keep").unwrap();
+
+    let mut mcp_cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+    mcp_cmd
+        .arg("--stdio")
+        .arg("--project")
+        .arg(&occupied)
+        .arg("--write");
+    let mcp_out = mcp_cmd.stdin(Stdio::null()).output().unwrap();
+    let mcp_err = String::from_utf8_lossy(&mcp_out.stderr);
+    assert!(!mcp_out.status.success());
+    assert!(
+        mcp_err.contains("Choose a new or empty project directory."),
+        "{mcp_err}"
+    );
+
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    let studio_err = studio
+        .bootstrap_and_open_sample_project(&occupied)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        studio_err.contains("Choose a new or empty project directory."),
+        "{studio_err}"
+    );
+    assert_eq!(
+        tree(&occupied),
+        vec![("notes.txt".into(), b"keep".to_vec())]
+    );
+
+    let mcp_root = parent.path().join("mcp_trial");
+    let mut c = cold(&mcp_root, true);
+    let hits = c.call("docs_search", json!({"query": "sample"}), true);
+    assert!(hits.to_string().contains("project_create"), "{hits}");
+    let args = |rev: &str, dry_run| json!({"expected_revision": rev, "sample": "trial_courtyard", "dry_run": dry_run});
+    let preview = c.call("project_create", args("0", true), true);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["scene"], "scenes/trial_courtyard.scene.json");
+    assert_eq!(
+        c.call("project_info", json!({}), true)["sample"],
+        Value::Null
+    );
+    c.call("project_create", args("0", false), true);
+    let undone = c.call(
+        "project_history",
+        json!({"expected_revision": "1", "operation": "undo"}),
+        true,
+    );
+    assert_eq!(undone["sample"], Value::Null);
+    let redone = c.call(
+        "project_history",
+        json!({"expected_revision": "2", "operation": "redo"}),
+        true,
+    );
+    assert_eq!(redone["sample"]["sample"], "trial_courtyard");
+    assert!(!mcp_root.exists());
+    let opened = c.call(
+        "project_history",
+        json!({"expected_revision": "3", "operation": "persist"}),
+        true,
+    );
+    assert_eq!(opened["scene"], "scenes/trial_courtyard.scene.json");
+    let mut change = String::new();
+    c.output.read_line(&mut change).unwrap();
+    assert_eq!(c.call("scene_validate", json!({}), true)["errors"], 0);
+    drop(c);
+
+    let files = tree(&mcp_root);
+    let names: Vec<_> = files.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "behaviors/milestone_ledger.pscript",
+            "behaviors/steward_trial.pscript",
+            "patina.project.json",
+            "scenes/trial_courtyard.scene.json",
+        ]
+    );
+
+    let studio_root = parent.path().join("studio_trial");
+    let sample = engine_scene::starter::maps::Sample::TrialCourtyard;
+    let mut draft = ProjectDraft::default();
+    draft
+        .create_sample(
+            0,
+            sample,
+            engine_editor::StudioState::sample_project_scripts(sample),
+            false,
+            "rust",
+        )
+        .unwrap();
+    let mut studio = engine_editor::StudioState::new_with_sample();
+    studio.open_staged_project(&studio_root, &draft).unwrap();
+    assert_eq!(
+        tree(&studio_root),
+        files,
+        "Studio and MCP publish byte-for-byte identical starter recipe projects"
+    );
+    assert_eq!(
+        studio.files.project_root.as_deref(),
+        Some(studio_root.as_path())
+    );
+    assert_eq!(
+        studio.scene_path,
+        studio_root.join("scenes/trial_courtyard.scene.json")
+    );
+}

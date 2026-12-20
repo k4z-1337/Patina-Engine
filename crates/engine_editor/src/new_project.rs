@@ -13,12 +13,20 @@ use engine_scene::{
         EmptyProject, FIRST_SCENE, MANIFEST, ProjectDraft, ProjectHistory, ProjectStart, Template,
         check_destination,
     },
+    starter::maps::Sample,
 };
+use std::borrow::Cow;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::{path::Path, process::Command};
 
 /// The chosen folder, cancellation, or a failure the user can act on.
 type PickResult = Result<Option<String>, String>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AfterOpen {
+    ControlsHelp,
+    ImportLdtk,
+}
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -31,6 +39,10 @@ pub(super) struct Panel {
     start: ProjectStart,
     /// A bundled template to copy instead of a new map: Welcome's template rows choose one.
     template: Option<Template>,
+    /// A built-in starter or recipe sample to create in the chosen folder.
+    sample: Option<Sample>,
+    after_open: Option<AfterOpen>,
+    return_to_welcome: bool,
     draft: ProjectDraft,
     error: Option<String>,
     // A manual edit made while the native chooser is open takes precedence.
@@ -98,10 +110,72 @@ impl Panel {
         };
     }
 
+    pub(super) fn begin_from_welcome(&mut self, create: bool, return_to_welcome: bool) {
+        self.begin(create);
+        self.return_to_welcome = return_to_welcome;
+    }
+
     /// New project with `template` chosen: the person picks a folder for their own copy.
     pub(super) fn begin_template(&mut self, template: Template) {
         self.begin(true);
         self.template = Some(template);
+    }
+
+    pub(super) fn begin_template_from_welcome(
+        &mut self,
+        template: Template,
+        return_to_welcome: bool,
+    ) {
+        self.begin_template(template);
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    /// New project with a built-in starter or recipe `sample` chosen.
+    pub(super) fn begin_sample(
+        &mut self,
+        sample: Sample,
+        after_open: Option<AfterOpen>,
+        return_to_welcome: bool,
+    ) {
+        self.begin(true);
+        self.tile_size = 32;
+        self.sample = Some(sample);
+        self.after_open = after_open;
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    pub(super) fn begin_blank_from_welcome(&mut self, return_to_welcome: bool) {
+        self.begin(true);
+        self.tile_size = 32;
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    pub(super) fn begin_for_ldtk_from_welcome(&mut self, return_to_welcome: bool) {
+        self.begin(true);
+        self.tile_size = 32;
+        self.after_open = Some(AfterOpen::ImportLdtk);
+        self.return_to_welcome = return_to_welcome;
+    }
+
+    fn cancel(&mut self, studio: &mut StudioState) {
+        let reopen_welcome = self.return_to_welcome && !studio.has_open_workspace();
+        self.open = false;
+        self.browsing = None;
+        if reopen_welcome {
+            studio.open_modal(crate::state::StudioModal::StartScreen);
+        }
+    }
+
+    fn finish_open(&mut self, studio: &mut StudioState) {
+        match self.after_open.take() {
+            Some(AfterOpen::ControlsHelp) => {
+                studio.open_modal(crate::state::StudioModal::ControlsHelp);
+            }
+            Some(AfterOpen::ImportLdtk) => {
+                studio.execute_command_action(crate::state::CommandAction::ImportLdtkModal);
+            }
+            None => {}
+        }
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -121,8 +195,7 @@ impl Panel {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-            self.open = false;
-            self.browsing = None;
+            self.cancel(studio);
             return;
         }
         if self.poll_browse() {
@@ -175,17 +248,19 @@ impl Panel {
         let theme = studio.theme;
         let p = palette_for(theme);
         let info = self.draft.inspect();
-        let staged = !info["project"].is_null() || !info["template"].is_null();
-        let (title, guidance, primary) = if !self.create {
+        let staged =
+            !info["project"].is_null() || !info["template"].is_null() || !info["sample"].is_null();
+        let (title, guidance, primary): (&str, Cow<'static, str>, &str) = if !self.create {
             (
                 "Open project",
-                "Choose a folder containing patina.project.json, scenes or Maps.",
+                "Choose a folder containing patina.project.json, scenes or Maps.".into(),
                 "Open project",
             )
         } else if staged {
             (
                 "New project",
-                "Review the staged project. Undo creation to change its name, tile size or start.",
+                "Review the staged project. Undo creation to change its name, tile size or start."
+                    .into(),
                 "Save and open project",
             )
         } else if let Some(template) = self.template {
@@ -193,18 +268,29 @@ impl Panel {
                 "New project",
                 match template {
                     Template::Meadowbrook => {
-                        "Choose an empty folder for your own copy of Meadowbrook."
+                        "Choose an empty folder for your own copy of Meadowbrook.".into()
                     }
                     Template::FireflyCrossing => {
-                        "Choose an empty folder for your own copy of Firefly Crossing."
+                        "Choose an empty folder for your own copy of Firefly Crossing.".into()
                     }
                 },
+                "Stage project",
+            )
+        } else if let Some(sample) = self.sample {
+            (
+                "New project",
+                format!(
+                    "Choose an empty folder for your own {} project.",
+                    sample.title()
+                )
+                .into(),
                 "Stage project",
             )
         } else {
             (
                 "New project",
-                "Choose an empty folder or type a new folder name inside an existing directory.",
+                "Choose an empty folder or type a new folder name inside an existing directory."
+                    .into(),
                 "Stage project",
             )
         };
@@ -217,7 +303,7 @@ impl Panel {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 ui.label(semibold(title, 24.0).color(p.text_primary));
-                ui.label(RichText::new(guidance).color(p.text_secondary));
+                ui.label(RichText::new(guidance.as_ref()).color(p.text_secondary));
             });
         });
         ui.add_space(9.0);
@@ -257,7 +343,7 @@ impl Panel {
             let cancel = ui.add(Button::new("Cancel").min_size(vec2(90.0, 40.0)));
             paint_focus_ring(ui, &cancel, theme);
             if cancel.on_hover_text("Cancel (Esc)").clicked() {
-                self.open = false;
+                self.cancel(studio);
             }
         });
 
@@ -331,13 +417,19 @@ impl Panel {
         let tile_width = 170.0;
         let wide = ui.available_width() >= 480.0;
         let template = self.template;
-        // A template's copy keeps its own name and tile size: shown, read-only, without
+        let sample = self.sample;
+        let fixed_preset = template.is_some() || sample.is_some();
+        // A template or sample keeps its own name and tile size: shown, read-only, without
         // replacing what the person typed for a new map.
-        let (mut template_name, mut template_tile) = template
-            .map(|t| (t.title().to_owned(), t.tile_size()))
-            .unwrap_or_default();
+        let (mut preset_name, mut preset_tile) = if let Some(t) = template {
+            (t.title().to_owned(), t.tile_size())
+        } else if let Some(s) = sample {
+            (s.title().to_owned(), 32)
+        } else {
+            Default::default()
+        };
         ui.add_enabled_ui(!staged, |ui| {
-            ui.add_enabled_ui(template.is_none(), |ui| {
+            ui.add_enabled_ui(!fixed_preset, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let width = if wide {
                         ui.available_width() - tile_width - ui.spacing().item_spacing.x
@@ -350,8 +442,8 @@ impl Panel {
                         |ui| {
                             let label =
                                 ui.label(semibold("Project name", 15.0).color(p.text_primary));
-                            let shown = if template.is_some() {
-                                &mut template_name
+                            let shown = if fixed_preset {
+                                &mut preset_name
                             } else {
                                 &mut self.name
                             };
@@ -373,8 +465,8 @@ impl Panel {
                     ui.vertical(|ui| {
                         let label =
                             ui.label(semibold("Tile size (pixels)", 15.0).color(p.text_primary));
-                        let shown = if template.is_some() {
-                            &mut template_tile
+                        let shown = if fixed_preset {
+                            &mut preset_tile
                         } else {
                             &mut self.tile_size
                         };
@@ -406,7 +498,8 @@ impl Panel {
                         "No player and no starter art. Import your own sprites and tiles.",
                     ),
                 ] {
-                    let chosen = self.template.is_none() && self.start == start;
+                    let chosen =
+                        self.template.is_none() && self.sample.is_none() && self.start == start;
                     let choice = ui
                         .add(Button::selectable(chosen, text).min_size(vec2(150.0, 36.0)))
                         .on_hover_text(hint);
@@ -414,6 +507,7 @@ impl Panel {
                     if choice.clicked() {
                         self.start = start;
                         self.template = None;
+                        self.sample = None;
                         self.error = None;
                     }
                 }
@@ -429,8 +523,20 @@ impl Panel {
                     paint_focus_ring(ui, &button, theme);
                     if button.clicked() {
                         self.template = Some(choice);
+                        self.sample = None;
                         self.error = None;
                     }
+                }
+                if let Some(chosen_sample) = self.sample {
+                    let button = ui
+                        .add(
+                            Button::selectable(true, chosen_sample.title())
+                                .min_size(vec2(150.0, 36.0)),
+                        )
+                        .on_hover_text(
+                            "Your own starter or recipe project, with its map and companion scripts.",
+                        );
+                    paint_focus_ring(ui, &button, theme);
                 }
             });
         });
@@ -466,6 +572,35 @@ impl Panel {
                             "Ready to save. The template's files will be copied into the folder above. The bundled template is never changed."
                         } else {
                             "Staging is reversible. Files are copied only when you save."
+                        })
+                        .color(p.text_secondary),
+                    );
+                    return;
+                }
+                if let Some(sample) = self.sample {
+                    ui.label(
+                        semibold(
+                            format!("{} · 32 px tiles · starter project", sample.title()),
+                            16.0,
+                        )
+                        .color(p.accent_text),
+                    );
+                    let mut files: Vec<&str> = StudioState::sample_project_scripts(sample)
+                        .into_iter()
+                        .map(|(f, _)| f)
+                        .collect();
+                    files.push(sample.scene());
+                    files.push(MANIFEST);
+                    ui.label(
+                        RichText::new(files.join("   ·   "))
+                            .monospace()
+                            .color(p.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(if staged {
+                            "Ready to save. The project's files will be created in the folder above."
+                        } else {
+                            "Staging is reversible. Files are created only when you save."
                         })
                         .color(p.text_secondary),
                     );
@@ -547,6 +682,9 @@ impl Panel {
         // the modal so Restore and Not now can receive keyboard and mouse input.
         if result.is_ok() || (!pending && recovering(studio)) {
             self.open = false;
+            if result.is_ok() {
+                self.finish_open(studio);
+            }
         }
         result.map_err(|e| e.to_string())
     }
@@ -565,6 +703,16 @@ impl Panel {
                     .copy_template(self.draft.revision(), template, false, STUDIO)?;
                 return Ok(());
             }
+            if let Some(sample) = self.sample {
+                self.draft.create_sample(
+                    self.draft.revision(),
+                    sample,
+                    StudioState::sample_project_scripts(sample),
+                    false,
+                    STUDIO,
+                )?;
+                return Ok(());
+            }
             self.draft.create(
                 self.draft.revision(),
                 EmptyProject {
@@ -578,6 +726,7 @@ impl Panel {
             return Ok(());
         }
         self.open = false;
+        self.finish_open(studio);
         Ok(())
     }
 
@@ -585,6 +734,7 @@ impl Panel {
         self.draft.history(self.draft.revision(), op, STUDIO)?;
         if matches!(op, ProjectHistory::Redo) {
             self.template = self.draft.template();
+            self.sample = self.draft.sample();
             if let Some(project) = self.draft.project(false) {
                 self.name = project.name.clone();
                 self.tile_size = project.tile_size;

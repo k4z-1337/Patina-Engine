@@ -13,10 +13,8 @@ fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     // A desktop launch should offer the installed projects. An explicit
     // scene, project or scripted run keeps its original startup behavior.
-    let mut opts = engine_editor::runner::StudioLaunchOptions {
-        show_start_screen: args.peek().is_none(),
-        ..Default::default()
-    };
+    let mut opts = engine_editor::runner::StudioLaunchOptions::default();
+    let mut has_showcase_flag = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -75,27 +73,90 @@ fn main() -> std::process::ExitCode {
                 }
             }
             "--iso" => opts.start_isometric = true,
-            "--demo-e1" => opts.apply_demo_e1 = true,
-            "--trial-template" => opts.start_trial_template = true,
-            "--trial-cards" => opts.start_trial_cards_demo = true,
-            "--approach-template" => opts.start_approach_template = true,
-            "--approach-cards" => opts.start_approach_cards_demo = true,
-            "--supply-template" => opts.start_supply_template = true,
-            "--supply-cards" => opts.start_supply_cards_demo = true,
-            "--roster-template" => opts.start_roster_template = true,
-            "--roster-cards" => opts.start_roster_cards_demo = true,
-            "--digest-template" => opts.start_digest_template = true,
-            "--digest-cards" => opts.start_digest_cards_demo = true,
-            "--digest-banner" => opts.start_digest_banner_demo = true,
-            "--errand-template" => opts.start_errand_template = true,
-            "--errand-cards" => opts.start_errand_cards_demo = true,
-            "--practice-trial-template" => opts.start_practice_trial_template = true,
-            "--practice-trial-cards" => opts.start_practice_trial_cards_demo = true,
-            "--script-cards" => opts.start_script_cards_demo = true,
-            "--script-text" => opts.start_script_text_demo = true,
-            "--script-broken-play" => opts.start_script_broken_play_demo = true,
-            "--files-demo" => opts.start_files_demo = true,
-            "--files-split-demo" => opts.start_files_split_demo = true,
+            "--demo-e1" => {
+                opts.apply_demo_e1 = true;
+                has_showcase_flag = true;
+            }
+            "--trial-template" => {
+                opts.start_trial_template = true;
+                has_showcase_flag = true;
+            }
+            "--trial-cards" => {
+                opts.start_trial_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--approach-template" => {
+                opts.start_approach_template = true;
+                has_showcase_flag = true;
+            }
+            "--approach-cards" => {
+                opts.start_approach_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--supply-template" => {
+                opts.start_supply_template = true;
+                has_showcase_flag = true;
+            }
+            "--supply-cards" => {
+                opts.start_supply_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--roster-template" => {
+                opts.start_roster_template = true;
+                has_showcase_flag = true;
+            }
+            "--roster-cards" => {
+                opts.start_roster_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--digest-template" => {
+                opts.start_digest_template = true;
+                has_showcase_flag = true;
+            }
+            "--digest-cards" => {
+                opts.start_digest_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--digest-banner" => {
+                opts.start_digest_banner_demo = true;
+                has_showcase_flag = true;
+            }
+            "--errand-template" => {
+                opts.start_errand_template = true;
+                has_showcase_flag = true;
+            }
+            "--errand-cards" => {
+                opts.start_errand_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--practice-trial-template" => {
+                opts.start_practice_trial_template = true;
+                has_showcase_flag = true;
+            }
+            "--practice-trial-cards" => {
+                opts.start_practice_trial_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--script-cards" => {
+                opts.start_script_cards_demo = true;
+                has_showcase_flag = true;
+            }
+            "--script-text" => {
+                opts.start_script_text_demo = true;
+                has_showcase_flag = true;
+            }
+            "--script-broken-play" => {
+                opts.start_script_broken_play_demo = true;
+                has_showcase_flag = true;
+            }
+            "--files-demo" => {
+                opts.start_files_demo = true;
+                has_showcase_flag = true;
+            }
+            "--files-split-demo" => {
+                opts.start_files_split_demo = true;
+                has_showcase_flag = true;
+            }
             "--keyboard-accept" => opts.run_keyboard_acceptance = true,
             "--files-keyboard-accept" => opts.run_files_keyboard_acceptance = true,
             "--play" => opts.start_in_play_mode = true,
@@ -157,6 +218,20 @@ fn main() -> std::process::ExitCode {
 
     if journey {
         return engine_editor::journey::run_stdin(opts.initial_project.as_deref());
+    }
+    if !opts.show_start_screen
+        && opts.initial_project.is_none()
+        && opts.initial_scene.is_none()
+        && opts.initial_ldtk.is_none()
+        && !opts.headless
+        && opts.screenshot_path.is_none()
+        && opts.screenshot_game_frame_path.is_none()
+        && !opts.run_keyboard_acceptance
+        && !opts.run_files_keyboard_acceptance
+        && !opts.start_in_play_mode
+        && !has_showcase_flag
+    {
+        opts.show_start_screen = true;
     }
     if let Some(pin) = verify_pin {
         match engine_editor::replay::verify_studio_pin_with_options(

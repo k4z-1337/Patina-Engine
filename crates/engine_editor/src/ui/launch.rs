@@ -2,8 +2,9 @@
 //! and template commands, including their checks for unsaved work.
 
 use super::*;
+use crate::ui::new_project::AfterOpen;
 use egui::{Align2, Button, FontId, Response, ScrollArea, TextureId, UiBuilder};
-use engine_scene::project::Template;
+use engine_scene::{project::Template, starter::maps::Sample};
 use std::path::Path;
 
 #[derive(Clone, Copy)]
@@ -33,10 +34,13 @@ enum Action {
 
 impl Action {
     fn run(self, studio: &mut StudioState, state: &mut StudioUiInteraction) {
+        let cold = !studio.has_open_workspace();
         match self {
             Self::Open | Self::Create => {
                 studio.cancel_modal();
-                state.new_project.begin(matches!(self, Self::Create));
+                state
+                    .new_project
+                    .begin_from_welcome(matches!(self, Self::Create), cold);
             }
             Self::Recent(index) => {
                 let path = studio.recent_projects[index].path.clone();
@@ -58,32 +62,117 @@ impl Action {
             // same creation draft MCP's project_create stages; the bundled copy is never opened.
             Self::Meadowbrook | Self::Crossing => {
                 studio.cancel_modal();
-                state
-                    .new_project
-                    .begin_template(if matches!(self, Self::Meadowbrook) {
+                state.new_project.begin_template_from_welcome(
+                    if matches!(self, Self::Meadowbrook) {
                         Template::Meadowbrook
                     } else {
                         Template::FireflyCrossing
-                    });
+                    },
+                    cold,
+                );
             }
             Self::Tour => {
-                studio.request_open_sample();
-                if studio.modal.is_none() {
-                    studio.open_modal(StudioModal::ControlsHelp);
+                if cold {
+                    studio.cancel_modal();
+                    state.new_project.begin_sample(
+                        Sample::MeadowbrookSample,
+                        Some(AfterOpen::ControlsHelp),
+                        true,
+                    );
+                } else {
+                    studio.request_open_sample();
+                    if studio.modal.is_none() {
+                        studio.open_modal(StudioModal::ControlsHelp);
+                    }
                 }
             }
-            Self::Adventure => studio.request_open_sample(),
-            Self::Trial => studio.request_open_trial_template(),
-            Self::Road => studio.request_open_approach_template(),
-            Self::Supply => studio.request_open_supply_template(),
-            Self::Roster => studio.request_open_roster_template(),
-            Self::Digest => studio.request_open_digest_template(),
-            Self::Blank => studio.execute_command_action(CommandAction::NewBlankScene),
-            Self::Import => studio.execute_command_action(CommandAction::ImportLdtkModal),
-            Self::Help => studio.open_modal(StudioModal::ControlsHelp),
+            Self::Adventure => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::MeadowbrookSample, None, true);
+                } else {
+                    studio.request_open_sample();
+                }
+            }
+            Self::Trial => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::TrialCourtyard, None, true);
+                } else {
+                    studio.request_open_trial_template();
+                }
+            }
+            Self::Road => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::ApproachRoad, None, true);
+                } else {
+                    studio.request_open_approach_template();
+                }
+            }
+            Self::Supply => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::SupplyWaystation, None, true);
+                } else {
+                    studio.request_open_supply_template();
+                }
+            }
+            Self::Roster => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::RosterGate, None, true);
+                } else {
+                    studio.request_open_roster_template();
+                }
+            }
+            Self::Digest => {
+                if cold {
+                    studio.cancel_modal();
+                    state
+                        .new_project
+                        .begin_sample(Sample::ReconnectDigest, None, true);
+                } else {
+                    studio.request_open_digest_template();
+                }
+            }
+            Self::Blank => {
+                if cold {
+                    studio.cancel_modal();
+                    state.new_project.begin_blank_from_welcome(true);
+                } else {
+                    studio.execute_command_action(CommandAction::NewBlankScene);
+                }
+            }
+            Self::Import => {
+                if cold {
+                    studio.cancel_modal();
+                    state.new_project.begin_for_ldtk_from_welcome(true);
+                } else {
+                    studio.execute_command_action(CommandAction::ImportLdtkModal);
+                }
+            }
+            Self::Help => {
+                state.return_to_start_screen = cold;
+                studio.open_modal(StudioModal::ControlsHelp);
+            }
             Self::Theme => studio.execute_command_action(CommandAction::ToggleTheme),
             Self::Mode => studio.execute_command_action(CommandAction::ToggleUiMode),
-            Self::Back => studio.cancel_modal(),
+            Self::Back => {
+                if !cold {
+                    studio.cancel_modal();
+                }
+            }
         }
     }
 }
@@ -294,18 +383,21 @@ fn activated(ui: &Ui, response: &Response, theme: StudioTheme) -> bool {
 fn footer_actions(ui: &mut Ui, studio: &StudioState, stacked: bool, action: &mut Option<Action>) {
     let theme = studio.theme;
     let p = palette_for(theme);
-    let back = ui.add(
-        Button::new(semibold("Keep current map  ·  Esc", 14.0).color(p.accent_text)).frame(false),
-    );
-    back.widget_info(|| {
-        WidgetInfo::labeled(
-            Role::Button,
-            true,
-            "Close Start Screen and keep current map",
-        )
-    });
-    if activated(ui, &back, theme) {
-        *action = Some(Action::Back);
+    if studio.has_open_workspace() {
+        let back = ui.add(
+            Button::new(semibold("Keep current map  ·  Esc", 14.0).color(p.accent_text))
+                .frame(false),
+        );
+        back.widget_info(|| {
+            WidgetInfo::labeled(
+                Role::Button,
+                true,
+                "Close Start Screen and keep current map",
+            )
+        });
+        if activated(ui, &back, theme) {
+            *action = Some(Action::Back);
+        }
     }
     let options = |ui: &mut Ui| {
         let help = ui.add(Button::new("Controls  ·  F1").frame(false));
@@ -1175,7 +1267,154 @@ mod tests {
             let import = "Import LDtk level — Import .ldtk layers & entities";
             assert!(body.contains(button(&window, import).center()));
             window.click(&mut studio, import);
-            assert!(matches!(studio.modal, Some(StudioModal::ImportLdtk { .. })));
+            window.wait(&mut studio, 2);
+            assert!(
+                studio.modal.is_none(),
+                "hands over to New project folder picker"
+            );
+            window.rect_where("new project", |l, _, _| l == "New project");
+        }
+    }
+
+    #[test]
+    fn cold_welcome_entries_and_escape_require_a_project_folder_and_never_write_to_cwd() {
+        let (mut window, mut studio, _) = welcome(vec2(1440., 900.));
+        window.key(&mut studio, Key::Escape, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(
+            studio.modal,
+            Some(StudioModal::StartScreen),
+            "Escape on cold Welcome must not drop into a rootless CWD session"
+        );
+        assert!(studio.files.project_root.is_none());
+
+        let mut unrooted = StudioState::new_with_sample();
+        unrooted
+            .paint_tile_at(glam::IVec2::new(0, 0), None)
+            .unwrap();
+        assert!(
+            unrooted.save_scene().is_err(),
+            "unrooted default scene_path must never write into launch CWD"
+        );
+        unrooted.tick_autosave(61.0);
+        assert!(
+            !std::path::Path::new("scenes/meadowbrook_sample.scene.json.autosave.json").exists(),
+            "autosave must never write into launch CWD when project_root is None"
+        );
+
+        for (slug, filter, row, expected_scene, opens_tour) in [
+            (
+                "tour",
+                "",
+                "Open Meadowbrook sample with Quick Tour",
+                "scenes/meadowbrook_sample.scene.json",
+                true,
+            ),
+            (
+                "adventure",
+                "",
+                "Top-down adventure — Player, cottage & starter tiles",
+                "scenes/meadowbrook_sample.scene.json",
+                false,
+            ),
+            (
+                "trial",
+                "",
+                "Gated 3v3 trial — Steward, ledger & 5 guard rules",
+                "scenes/trial_courtyard.scene.json",
+                false,
+            ),
+            (
+                "road",
+                "",
+                "Approach road — Seen gate & 3-line signpost",
+                "scenes/approach_road.scene.json",
+                false,
+            ),
+            (
+                "supply",
+                "",
+                "Supply counter — Coin-checked shop & free rest",
+                "scenes/supply_waystation.scene.json",
+                false,
+            ),
+            (
+                "roster",
+                "Roster",
+                "Party / Roster gate — Squad swap, pages & inspect",
+                "scenes/roster_gate.scene.json",
+                false,
+            ),
+            (
+                "digest",
+                "Reconnect digest",
+                "Reconnect digest — While You Were Away & resume",
+                "scenes/reconnect_digest.scene.json",
+                false,
+            ),
+            (
+                "tutorial",
+                "Paint your first path",
+                "Paint your first path — Tiles",
+                "scenes/meadowbrook_sample.scene.json",
+                true,
+            ),
+            (
+                "blank",
+                "Empty map",
+                "Empty map — Blank 20 x 12 starter grid",
+                "scenes/main.scene.json",
+                false,
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join(format!("chosen_{slug}"));
+            let (mut window, mut studio, _) = welcome(vec2(1440., 900.));
+            if !filter.is_empty() {
+                studio.start_search_query = filter.into();
+                window.wait(&mut studio, 2);
+            }
+            window.click(&mut studio, row);
+            window.wait(&mut studio, 2);
+            assert!(
+                studio.files.project_root.is_none(),
+                "{slug}: no project opened before choosing a folder"
+            );
+            // Cancelling folder selection on cold start returns to Welcome, never an unrooted workspace.
+            if slug == "tour" {
+                window.key(&mut studio, Key::Escape, Modifiers::NONE);
+                window.wait(&mut studio, 2);
+                assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+                window.click(&mut studio, row);
+                window.wait(&mut studio, 2);
+            }
+            // Must be in New project folder selection, not already dropped into an unrooted scene!
+            window.frame(&mut studio, vec![Event::Text(root.display().to_string())]);
+            window.click(&mut studio, "Stage project");
+            assert!(
+                !root.exists(),
+                "{slug}: staging is memory-only until Save and open project"
+            );
+            window.click(&mut studio, "Save and open project");
+            assert_eq!(
+                studio.files.project_root.as_deref(),
+                Some(root.as_path()),
+                "{slug}: opened with real project_root"
+            );
+            assert!(
+                root.join("patina.project.json").is_file(),
+                "{slug}: manifest written in chosen folder"
+            );
+            assert_eq!(
+                studio.scene_path,
+                root.join(expected_scene),
+                "{slug}: scene rooted in chosen folder"
+            );
+            if opens_tour {
+                assert_eq!(studio.modal, Some(StudioModal::ControlsHelp));
+            } else {
+                assert_eq!(studio.modal, None);
+            }
         }
     }
 }

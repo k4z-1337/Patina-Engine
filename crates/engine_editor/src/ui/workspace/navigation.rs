@@ -327,7 +327,7 @@ mod tests {
         // A compact and a wide window, each with the minimum tree rows visible.
         for (size, min_rows) in [(vec2(800., 640.), 4), (vec2(1440., 900.), 8)] {
             let mut s = StudioState::new_with_sample();
-            s.bootstrap_and_open_sample_project(project.path()).unwrap();
+            s.open_project_directory(project.path()).unwrap();
             assert!(
                 s.files
                     .entries

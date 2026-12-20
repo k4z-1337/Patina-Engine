@@ -8,10 +8,10 @@ For a diamond map, copy `templates/FireflyCrossing` and run `./patina-studio --p
 
 You can also start Studio with no arguments and choose Meadowbrook or Firefly Crossing on the Welcome screen. Studio asks for a new or empty folder and copies the template there, leaving `templates/` unchanged.
 
-Copy `templates/Meadowbrook` to a working directory. From the extracted bundle folder run the command below, replacing the project path with your copy. On Windows PowerShell use `.\patina-studio.exe` in place of `./patina-studio`.
+Copy `templates/Meadowbrook` to a working directory such as `MyMeadowbrook`. From the extracted bundle folder run the command below with your copy's path. On Windows PowerShell use `.\patina-studio.exe` in place of `./patina-studio`.
 
 ```sh
-./patina-studio --project templates/Meadowbrook
+./patina-studio --project MyMeadowbrook
 ```
 
 Select **Play** in Studio to explore the map. Stop play mode to edit the map and its talking character. The scene and the character’s script live in `scenes/` and `behaviors/` inside the project. The following command replays the three-second walk and conversation against an unmodified starter.
@@ -46,9 +46,9 @@ rustup target add wasm32-unknown-unknown
 
 Open the local URL printed by the server. Publish the generated `sdk/target/web-dist/overworld/` directory on any static web server. If you configure a different Cargo target directory, look for `web-dist/overworld/` there.
 
-On Windows PowerShell, use `.\tools\patina-mcp.exe` for the MCP commands below. For local automation, start the bundled stdio MCP server with `./tools/patina-mcp --stdio --project templates/Meadowbrook --scene scenes/meadowbrook.scene.json`. Supply `--write` for an authoring session that can save edits.
+On Windows PowerShell, use `.\tools\patina-mcp.exe` for the MCP commands below. For local automation, start the bundled stdio MCP server on your copy with `./tools/patina-mcp --stdio --project MyMeadowbrook --scene scenes/meadowbrook.scene.json`. Supply `--write` for an authoring session that can save edits.
 
-To check the starter’s web export without writing files, run `./tools/patina-mcp --batch --project templates/Meadowbrook` from the bundle folder with this JSON on standard input. The plan lists the script, tile layers and player availability.
+To check the starter’s web export without writing files, run `./tools/patina-mcp --batch --project MyMeadowbrook` from the bundle folder with this JSON on standard input. The plan lists the script, tile layers and player availability.
 
 ```json
 [{"name":"scene_export","arguments":{"expected_revision":"0","target":"web","dry_run":true}}]

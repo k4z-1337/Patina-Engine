@@ -354,7 +354,14 @@ fn t104_every_example_scrolls_into_view_with_a_crisp_icon_and_aligned_text() {
                 "{recents:?} vs {examples:?}"
             );
             let search = first.visible("Search examples");
-            let footer = first.visible("Keep current map  ·  Esc");
+            assert!(
+                !first
+                    .labels
+                    .iter()
+                    .any(|(s, _, _)| s == "Keep current map  ·  Esc"),
+                "cold launch without a project must not offer Keep current map · Esc"
+            );
+            let footer = first.visible("Controls  ·  F1");
             let meadow = first
                 .labels
                 .iter()
@@ -447,9 +454,9 @@ fn t105_launch_filters_reset_scroll_and_open_the_requested_action() {
         assert_eq!(launcher.studio.start_search_query, "LDtk");
         assert!(!filtered.labels.iter().any(|(s, r, _)| s == "Meadowbrook" && r.left()>screen.visible("Examples").left()));
         launcher.click(filtered.visible("Import LDtk level").center());
-        assert!(matches!(
-            launcher.studio.modal,
-            Some(StudioModal::ImportLdtk { .. })
-        ));
+        let picker = launcher.frame(vec![]);
+        assert!(launcher.studio.modal.is_none());
+        assert!(launcher.studio.files.project_root.is_none());
+        picker.visible("New project");
     }
 }
