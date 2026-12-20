@@ -21,4 +21,5 @@ pub const PROPERTY: FieldSpec = FieldSpec {
                 .validate()
         },
     }),
+    ..FieldSpec::BASE
 };

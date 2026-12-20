@@ -31,6 +31,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 kind: FieldKind::Asset {
                     kind: "proxy_sidecar",
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "object",
@@ -41,6 +42,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::String,
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"sidecar": "", "object": ""}),

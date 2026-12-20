@@ -472,6 +472,18 @@ pub enum FieldKind {
     ValidatedJson(&'static JsonField),
 }
 
+/// Whether a field's value may change once its document exists. Published in the field's
+/// schema and fingerprint; the shared command bus enforces it from the spec, never by comparing
+/// field names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EditPolicy {
+    /// Set, changed and removed by any edit that passes validation.
+    Editable,
+    /// Chosen when the document is created and never changed by an edit afterwards: every set or
+    /// remove is refused as [`SceneSdkError::FieldInvalid`] with this detail.
+    CreationOnly(FieldDetail),
+}
+
 /// Inspector and validation metadata for one component field.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldSpec {
@@ -491,9 +503,27 @@ pub struct FieldSpec {
     pub hidden: bool,
     /// Type and constraint specification.
     pub kind: FieldKind,
+    /// Whether edits may change the value after creation ([`EditPolicy`]).
+    pub edit: EditPolicy,
 }
 
 impl FieldSpec {
+    /// The defaults a field spec literal fills in with `..FieldSpec::BASE`: an untyped
+    /// (`Json`) editable field with no name, label, tooltip, category, step or default. Every
+    /// literal names its own `name` and `kind` and ends with `..FieldSpec::BASE`, so adding a
+    /// member to `FieldSpec` never touches it.
+    pub const BASE: FieldSpec = FieldSpec {
+        name: "",
+        label: "",
+        tooltip: "",
+        category: "",
+        default_value: || Value::Null,
+        step: None,
+        hidden: false,
+        kind: FieldKind::Json,
+        edit: EditPolicy::Editable,
+    };
+
     /// Validates `val` against this `FieldSpec`'s type, range, and enum constraints.
     pub fn validate(&self, component_id: &str, val: &Value) -> Result<(), SceneSdkError> {
         let invalid = |reason: String| SceneSdkError::ValidationFailed {
@@ -900,6 +930,7 @@ static NAME_FIELDS: &[FieldSpec] = &[FieldSpec {
     step: None,
     hidden: false,
     kind: FieldKind::String,
+    ..FieldSpec::BASE
 }];
 
 fn builtin_name_descriptor() -> ComponentDescriptor {
@@ -937,6 +968,7 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
         step: Some(1.0),
         hidden: false,
         kind: FieldKind::Vec2,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "z",
@@ -950,6 +982,7 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
             min: Some(-10_000.0),
             max: Some(10_000.0),
         },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "rotation_deg",
@@ -963,6 +996,7 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
             min: Some(-360.0),
             max: Some(360.0),
         },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "scale_xy",
@@ -973,6 +1007,7 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
         step: Some(0.25),
         hidden: false,
         kind: FieldKind::Vec2,
+        ..FieldSpec::BASE
     },
 ];
 
@@ -1052,6 +1087,7 @@ static VISIBILITY_FIELDS: &[FieldSpec] = &[FieldSpec {
     step: None,
     hidden: false,
     kind: FieldKind::Bool,
+    ..FieldSpec::BASE
 }];
 
 fn builtin_visibility_descriptor() -> ComponentDescriptor {
@@ -1091,6 +1127,7 @@ mod field_kind_tests {
             step: None,
             hidden: false,
             kind,
+            ..FieldSpec::BASE
         }
     }
 

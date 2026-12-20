@@ -26,6 +26,7 @@ pub const PROPERTY: FieldSpec = FieldSpec {
         schema: || serde_json::from_str(include_str!("schema.json")).expect("autotile schema"),
         validate: |v| bindings(v).map(|_| ()),
     }),
+    ..FieldSpec::BASE
 };
 pub(crate) fn error(reason: impl Into<String>) -> SceneSdkError {
     SceneSdkError::ValidationFailed {

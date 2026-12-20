@@ -25,6 +25,7 @@ const fn field(
         default_value,
         step,
         hidden: false,
+        ..FieldSpec::BASE
     }
 }
 const fn float(min: Option<f64>, max: Option<f64>) -> FieldKind {

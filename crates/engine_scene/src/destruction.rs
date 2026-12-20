@@ -83,6 +83,7 @@ static FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Enum(PRESETS),
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "material",
@@ -93,6 +94,7 @@ static FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Enum(MATERIALS),
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "structure",
@@ -105,6 +107,7 @@ static FIELDS: &[FieldSpec] = &[
         kind: FieldKind::Asset {
             kind: "destruction_structure",
         },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "recipe",
@@ -115,6 +118,7 @@ static FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::ValidatedJson(&RECIPE),
+        ..FieldSpec::BASE
     },
 ];
 

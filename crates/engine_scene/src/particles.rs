@@ -36,6 +36,7 @@ const fn field(
         default_value,
         step,
         hidden: false,
+        ..FieldSpec::BASE
     }
 }
 

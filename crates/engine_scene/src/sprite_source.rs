@@ -78,6 +78,7 @@ const FIELDS: &[FieldSpec] = &[
                     .ok_or_else(|| "expected a project-relative sprite asset".into())
             },
         }),
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "sheet",
@@ -88,6 +89,7 @@ const FIELDS: &[FieldSpec] = &[
         hidden: false,
         default_value: || json!("merged"),
         kind: FieldKind::ValidatedJson(&KEY),
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "clip",
@@ -98,6 +100,7 @@ const FIELDS: &[FieldSpec] = &[
         hidden: false,
         default_value: || json!("default"),
         kind: FieldKind::ValidatedJson(&KEY),
+        ..FieldSpec::BASE
     },
 ];
 pub fn descriptor() -> ComponentDescriptor {
@@ -150,6 +153,7 @@ pub fn tile_descriptor() -> ComponentDescriptor {
                         .ok_or_else(|| "expected a native Aseprite asset path".into())
                 },
             }),
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "frame",
@@ -163,6 +167,7 @@ pub fn tile_descriptor() -> ComponentDescriptor {
                 min: Some(0),
                 max: Some(65534),
             },
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "include_hidden",
@@ -173,6 +178,7 @@ pub fn tile_descriptor() -> ComponentDescriptor {
             hidden: false,
             default_value: || json!(false),
             kind: FieldKind::Bool,
+            ..FieldSpec::BASE
         },
     ];
     ComponentDescriptor {

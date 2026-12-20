@@ -23,6 +23,7 @@ pub const SCENE_ID: FieldSpec = FieldSpec {
                 .ok_or_else(|| "expected a nonempty scene ID string".to_owned())
         },
     }),
+    ..FieldSpec::BASE
 };
 
 const ORTHOGONAL: &str = "orthogonal";
@@ -38,6 +39,7 @@ pub const GAME_PROJECTION: FieldSpec = FieldSpec {
     step: None,
     hidden: false,
     kind: FieldKind::Enum(&[ORTHOGONAL, ISOMETRIC]),
+    ..FieldSpec::BASE
 };
 
 /// The v2 reader always played top down. Do not reinterpret a custom property with the

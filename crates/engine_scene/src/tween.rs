@@ -144,6 +144,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
             step: None,
             hidden: false,
             kind: FieldKind::ValidatedJson(&CLIPS),
+            ..FieldSpec::BASE
         }],
         default_json: || json!({"clips":{}}),
         serialize_entity: |world, entity| {

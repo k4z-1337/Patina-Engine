@@ -175,6 +175,7 @@ pub(super) fn descriptor() -> ComponentDescriptor {
                     min: Some(30.),
                     max: Some(4800.),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "jump_speed",
@@ -188,6 +189,7 @@ pub(super) fn descriptor() -> ComponentDescriptor {
                     min: Some(30.),
                     max: Some(1200.),
                 },
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!(Platformer::default()),

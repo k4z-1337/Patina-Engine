@@ -31,6 +31,7 @@ pub fn descriptor() -> ComponentDescriptor {
                 },
                 validate: |v| parse(v).map(|_| ()),
             }),
+            ..FieldSpec::BASE
         }],
         default_json: || json!({"definition":default_brain()}),
         serialize_entity: |world, id| Some(json!({"definition":&*world.get::<&Brain>(id).ok()?})),

@@ -34,6 +34,7 @@ pub fn descriptor() -> ComponentDescriptor {
                 },
                 validate: |v| parse(v)?.validate(),
             }),
+            ..FieldSpec::BASE
         }],
         default_json: || json!({"definition":default_definition()}),
         serialize_entity: |world, id| {

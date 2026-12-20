@@ -29,6 +29,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::String,
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "args",
@@ -39,6 +40,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::ValidatedJson(&ARGS),
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"key":"message","args":{}}),

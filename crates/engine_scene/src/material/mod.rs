@@ -49,6 +49,7 @@ pub fn descriptor() -> ComponentDescriptor {
                         _ => Err("expected a project-relative .material.json path".into()),
                     },
                 }),
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "overrides",
@@ -72,6 +73,7 @@ pub fn descriptor() -> ComponentDescriptor {
                         Ok(())
                     },
                 }),
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"material":"","overrides":{}}),
@@ -105,6 +107,7 @@ pub fn tile_filter_descriptor() -> ComponentDescriptor {
                 hidden: false,
                 default_value: || json!(TileFilterTarget::default()),
                 kind: FieldKind::Enum(&["entity", "painted_map"]),
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "layer",
@@ -115,6 +118,7 @@ pub fn tile_filter_descriptor() -> ComponentDescriptor {
                 hidden: false,
                 default_value: || json!(""),
                 kind: FieldKind::String,
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "tile_id",
@@ -128,6 +132,7 @@ pub fn tile_filter_descriptor() -> ComponentDescriptor {
                     min: Some(-1),
                     max: Some(i32::MAX as i64),
                 },
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!(TileSurfaceFilter::default()),

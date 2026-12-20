@@ -132,6 +132,7 @@ mod tests {
             step: None,
             hidden: false,
             kind: FieldKind::String,
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "walk_speed",
@@ -145,6 +146,7 @@ mod tests {
                 min: Some(0.0),
                 max: Some(12.0),
             },
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "patrol_mode",
@@ -155,6 +157,7 @@ mod tests {
             step: None,
             hidden: false,
             kind: FieldKind::Enum(&["idle", "loop", "ping_pong"]),
+            ..FieldSpec::BASE
         },
     ];
 

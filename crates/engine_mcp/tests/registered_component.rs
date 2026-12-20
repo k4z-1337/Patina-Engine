@@ -22,6 +22,7 @@ fn charges_descriptor() -> ComponentDescriptor {
             min: Some(0),
             max: Some(12),
         },
+        ..FieldSpec::BASE
     }];
     ComponentDescriptor {
         stable_id: "fixture.charges",
@@ -227,6 +228,7 @@ fn flight_descriptor() -> ComponentDescriptor {
                 min: Some(-100.0),
                 max: Some(100.0),
             },
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "velocity",
@@ -240,6 +242,7 @@ fn flight_descriptor() -> ComponentDescriptor {
                 min: Some(-50.0),
                 max: Some(50.0),
             },
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "heading",
@@ -250,6 +253,7 @@ fn flight_descriptor() -> ComponentDescriptor {
             step: None,
             hidden: false,
             kind: FieldKind::Quat,
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "drift",
@@ -260,6 +264,7 @@ fn flight_descriptor() -> ComponentDescriptor {
             step: None,
             hidden: false,
             kind: FieldKind::Vec2,
+            ..FieldSpec::BASE
         },
         FieldSpec {
             name: "gust",
@@ -273,6 +278,7 @@ fn flight_descriptor() -> ComponentDescriptor {
                 min: None,
                 max: None,
             },
+            ..FieldSpec::BASE
         },
     ];
     ComponentDescriptor {

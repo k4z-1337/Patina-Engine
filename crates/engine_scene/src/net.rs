@@ -35,6 +35,7 @@ pub const PROPERTY: FieldSpec = FieldSpec {
                 .validate()
         },
     }),
+    ..FieldSpec::BASE
 };
 
 #[cfg(test)]

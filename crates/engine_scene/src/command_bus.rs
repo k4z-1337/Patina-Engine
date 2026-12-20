@@ -1295,6 +1295,7 @@ mod tests {
             step: None,
             hidden: false,
             kind: FieldKind::Quat,
+            ..FieldSpec::BASE
         }];
         let mut registry = ComponentRegistry::with_engine_defaults();
         registry.register(ComponentDescriptor {

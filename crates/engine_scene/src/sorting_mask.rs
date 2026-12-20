@@ -93,6 +93,7 @@ pub(crate) fn render_layer_descriptor() -> ComponentDescriptor {
                 min: Some(I16_MIN),
                 max: Some(I16_MAX),
             },
+            ..FieldSpec::BASE
         }],
         default_json: || json!({"layer": 0}),
         serialize_entity: |world, id| {
@@ -126,6 +127,7 @@ pub(crate) fn ysort_descriptor() -> ComponentDescriptor {
                     min: Some(-1_000_000.0),
                     max: Some(1_000_000.0),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "elevation",
@@ -139,6 +141,7 @@ pub(crate) fn ysort_descriptor() -> ComponentDescriptor {
                     min: Some(-32_768.0),
                     max: Some(32_767.0),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "z_bias",
@@ -152,6 +155,7 @@ pub(crate) fn ysort_descriptor() -> ComponentDescriptor {
                     min: Some(I16_MIN),
                     max: Some(I16_MAX),
                 },
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"foot_offset_y": 0.0, "elevation": 0.0, "z_bias": 0}),
@@ -192,6 +196,7 @@ pub(crate) fn sorting_group_descriptor() -> ComponentDescriptor {
                     min: Some(I16_MIN),
                     max: Some(I16_MAX),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "order",
@@ -205,6 +210,7 @@ pub(crate) fn sorting_group_descriptor() -> ComponentDescriptor {
                     min: Some(I16_MIN),
                     max: Some(I16_MAX),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "group_id",
@@ -218,6 +224,7 @@ pub(crate) fn sorting_group_descriptor() -> ComponentDescriptor {
                     min: Some(0),
                     max: Some(U32_MAX),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "sort_at_root",
@@ -228,6 +235,7 @@ pub(crate) fn sorting_group_descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::Bool,
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"layer": 0, "order": 0, "group_id": 0, "sort_at_root": true}),
@@ -270,6 +278,7 @@ pub(crate) fn sprite_mask_descriptor() -> ComponentDescriptor {
                     min: Some(0.0),
                     max: Some(1.0),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "channel",
@@ -283,6 +292,7 @@ pub(crate) fn sprite_mask_descriptor() -> ComponentDescriptor {
                     min: Some(0),
                     max: Some(MAX_CHANNEL_I64),
                 },
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "enabled",
@@ -293,6 +303,7 @@ pub(crate) fn sprite_mask_descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::Bool,
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "draw_sprite",
@@ -303,6 +314,7 @@ pub(crate) fn sprite_mask_descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::Bool,
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"alpha_cutoff": 0.5, "channel": 0, "enabled": true, "draw_sprite": false}),
@@ -346,6 +358,7 @@ pub(crate) fn sprite_mask_interaction_descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::Enum(MASK_MODES),
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "channel",
@@ -359,6 +372,7 @@ pub(crate) fn sprite_mask_interaction_descriptor() -> ComponentDescriptor {
                     min: Some(0),
                     max: Some(MAX_CHANNEL_I64),
                 },
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"mode": "none", "channel": 0}),

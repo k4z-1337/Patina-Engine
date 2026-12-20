@@ -29,6 +29,7 @@ const BODY_FIELD: FieldSpec = FieldSpec {
                 .validate()
         },
     }),
+    ..FieldSpec::BASE
 };
 const JOINT_FIELD: FieldSpec = FieldSpec {
     name: "settings",
@@ -47,6 +48,7 @@ const JOINT_FIELD: FieldSpec = FieldSpec {
                 .validate()
         },
     }),
+    ..FieldSpec::BASE
 };
 /// The `engine.rigid_body_2d` component.
 pub fn body() -> ComponentDescriptor {

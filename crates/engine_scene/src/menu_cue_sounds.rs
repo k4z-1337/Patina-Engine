@@ -34,6 +34,7 @@ pub const PROPERTY: FieldSpec = FieldSpec {
         },
         validate: |v| parse(v).map(|_| ()),
     }),
+    ..FieldSpec::BASE
 };
 
 fn parse(value: &Value) -> Result<BTreeMap<String, String>, String> {

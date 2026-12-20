@@ -35,6 +35,7 @@ static NPC_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "walk_speed",
@@ -48,6 +49,7 @@ static NPC_FIELDS: &[FieldSpec] = &[
             min: Some(0.0),
             max: Some(10.0),
         },
+        ..FieldSpec::BASE
     },
 ];
 

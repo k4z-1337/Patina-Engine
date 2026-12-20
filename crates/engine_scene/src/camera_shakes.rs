@@ -28,6 +28,7 @@ pub const PROPERTY: FieldSpec = FieldSpec {
         },
         validate: |v: &Value| parse(v).map(|_| ()),
     }),
+    ..FieldSpec::BASE
 };
 
 fn parse(v: &Value) -> Result<ShakeProfile, String> {

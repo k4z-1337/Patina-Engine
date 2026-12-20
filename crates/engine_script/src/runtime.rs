@@ -2225,6 +2225,7 @@ static PATINA_BEHAVIOR_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Asset { kind: "pscript" },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "params",
@@ -2235,6 +2236,7 @@ static PATINA_BEHAVIOR_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::ValidatedJson(&PATINA_BEHAVIOR_PARAMS),
+        ..FieldSpec::BASE
     },
 ];
 

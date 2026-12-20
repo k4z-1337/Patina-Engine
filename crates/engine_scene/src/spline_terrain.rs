@@ -26,6 +26,7 @@ const SETTINGS_FIELD: FieldSpec = FieldSpec {
                 .validate()
         },
     }),
+    ..FieldSpec::BASE
 };
 
 pub fn descriptor() -> ComponentDescriptor {

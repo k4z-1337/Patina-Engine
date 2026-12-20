@@ -216,6 +216,7 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "walk_speed",
@@ -229,6 +230,7 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
             min: Some(0.0),
             max: Some(12.0),
         },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "patrol_mode",
@@ -239,6 +241,7 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Enum(&["idle", "loop", "ping_pong"]),
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "patrol_span_tiles",
@@ -252,6 +255,7 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
             min: Some(1),
             max: Some(12),
         },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "greeting",
@@ -262,6 +266,7 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Text,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "look",
@@ -272,6 +277,7 @@ static SAMPLE_NPC_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Enum(NPC_LOOKS),
+        ..FieldSpec::BASE
     },
 ];
 
@@ -298,6 +304,7 @@ static PLAYER_SPAWN_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "move_speed",
@@ -311,6 +318,7 @@ static PLAYER_SPAWN_FIELDS: &[FieldSpec] = &[
             min: Some(0.5),
             max: Some(16.0),
         },
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "tint",
@@ -321,6 +329,7 @@ static PLAYER_SPAWN_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Color,
+        ..FieldSpec::BASE
     },
 ];
 
@@ -351,6 +360,7 @@ static SAMPLE_PROP_FIELDS: &[FieldSpec] = &[
             "waystone",
             "portal_pad",
         ]),
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "solid",
@@ -361,6 +371,7 @@ static SAMPLE_PROP_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Bool,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "caption",
@@ -371,6 +382,7 @@ static SAMPLE_PROP_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
 ];
 

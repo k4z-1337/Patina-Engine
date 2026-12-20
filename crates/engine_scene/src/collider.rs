@@ -19,6 +19,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 step: Some(1.),
                 hidden: false,
                 kind: FieldKind::Vec2,
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "size",
@@ -29,6 +30,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 step: Some(1.),
                 hidden: false,
                 kind: FieldKind::Vec2,
+                ..FieldSpec::BASE
             },
             FieldSpec {
                 name: "sensor",
@@ -39,6 +41,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 step: None,
                 hidden: false,
                 kind: FieldKind::Bool,
+                ..FieldSpec::BASE
             },
         ],
         default_json: || json!({"offset":[0,0],"size":[16,16],"sensor":false}),

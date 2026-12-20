@@ -86,6 +86,7 @@ pub const PROPERTY: FieldSpec = FieldSpec {
             def.validate()
         },
     }),
+    ..FieldSpec::BASE
 };
 
 /// Owned source used to build a GPU-free grid or replace individual 16×16 dirty chunks.

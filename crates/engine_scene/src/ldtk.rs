@@ -97,6 +97,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "iid",
@@ -107,6 +108,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: true,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "layer",
@@ -117,6 +119,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: true,
         kind: FieldKind::String,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "grid",
@@ -127,6 +130,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: Some(1.0),
         hidden: false,
         kind: FieldKind::IVec2,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "pivot",
@@ -137,6 +141,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: Some(0.25),
         hidden: false,
         kind: FieldKind::Vec2,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "size",
@@ -147,6 +152,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: Some(1.0),
         hidden: false,
         kind: FieldKind::IVec2,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "tags",
@@ -157,6 +163,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: true,
         kind: FieldKind::Json,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "tile",
@@ -167,6 +174,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: true,
         kind: FieldKind::Json,
+        ..FieldSpec::BASE
     },
     FieldSpec {
         name: "fields",
@@ -177,6 +185,7 @@ static LDTK_ENTITY_FIELDS: &[FieldSpec] = &[
         step: None,
         hidden: false,
         kind: FieldKind::Json,
+        ..FieldSpec::BASE
     },
 ];
 
