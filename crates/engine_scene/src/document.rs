@@ -19,6 +19,9 @@ use crate::upgrade::{TILE_FILTER, add_tile_target};
 
 mod numbers;
 mod save;
+pub(crate) mod space;
+
+pub use space::Space;
 
 /// Current `*.scene.json` schema version. Version 3 adds the optional game projection.
 pub const SCENE_SCHEMA_VERSION: u32 = 3;
