@@ -430,8 +430,8 @@ pub enum AudioFormat {
 }
 
 /// The `<track>.meta.json` sidecar version this build writes, and the newest Studio and MCP
-/// edit. A sidecar with no `version` is version 0, the same keys from before versions were
-/// recorded; the shared project upgrade records the version ([`upgrade`]).
+/// edit. A sidecar without `version` is version 0. The shared project upgrade
+/// records the version when the `upgrade` feature is enabled.
 pub const AUDIO_LOOP_META_VERSION: u32 = 1;
 
 fn unversioned(v: &u64) -> bool {
@@ -1607,6 +1607,11 @@ fn new_bounded_png_decoder(
     decoder.set_ignore_text_chunk(true);
     Ok(decoder)
 }
+
+#[cfg(feature = "mesh3d")]
+mod cache_scope;
+#[cfg(feature = "mesh3d")]
+pub use cache_scope::AssetCacheScope;
 
 #[cfg(test)]
 mod tests {

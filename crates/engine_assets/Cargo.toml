@@ -10,6 +10,8 @@ description = "Typed asset handles, async native/web loader, manifests, per-area
 workspace = true
 
 [features]
+# Server membership for the authored mesh and material caches.
+mesh3d = []
 glyph-atlas = []
 # The audio loop sidecar format in the shared project upgrade registry (authoring tools only).
 upgrade = ["dep:engine_upgrade"]

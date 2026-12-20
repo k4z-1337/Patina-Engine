@@ -76,6 +76,9 @@ jobs:
           cargo clippy --locked -p engine_mesh -p engine_render -p engine --features "engine/mesh3d,engine_render/mesh3d" --all-targets -- -D warnings
           cargo clippy --locked -p engine_mesh -p engine_render -p engine --features "engine/mesh3d,engine_render/mesh3d" --lib --examples --target wasm32-unknown-unknown -- -D warnings
           cargo test --locked -p engine --features mesh3d --example first_light_3d
+          cargo clippy --locked -p engine_assets --features mesh3d --all-targets -- -D warnings
+          cargo clippy --locked -p engine_assets --features mesh3d --lib --target wasm32-unknown-unknown -- -D warnings
+          cargo test --locked -p engine_assets --features mesh3d --lib
 
       - name: Check localized UI, dialogue and sample catalogs
         run: |
@@ -470,6 +473,7 @@ jobs:
           cargo test --locked -p engine_destruction_2d --features ecs --target wasm32-wasip1 --test runtime --test runtime_save --test blast
           cargo test --locked -p engine_destruction_3d --target wasm32-wasip1
           cargo test --locked -p engine_physics_rapier3d --features solver --target wasm32-wasip1 --test gate --test mass
+          cargo test --locked -p engine_assets --features mesh3d --target wasm32-wasip1 --lib
           cargo test --locked -p engine_core --features animator --test animator
           cargo test --locked -p engine_core --features animator --target wasm32-wasip1 --test animator
           cargo test --locked -p engine_script --target wasm32-wasip1 --lib --tests

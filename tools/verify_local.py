@@ -37,6 +37,9 @@ LINUX = (
     "cargo clippy --locked -p engine_mesh -p engine_render -p engine --features \"engine/mesh3d,engine_render/mesh3d\" --all-targets -- -D warnings",
     "cargo clippy --locked -p engine_mesh -p engine_render -p engine --features \"engine/mesh3d,engine_render/mesh3d\" --lib --examples --target wasm32-unknown-unknown -- -D warnings",
     "cargo test --locked -p engine --features mesh3d --example first_light_3d",
+    "cargo clippy --locked -p engine_assets --features mesh3d --all-targets -- -D warnings",
+    "cargo clippy --locked -p engine_assets --features mesh3d --lib --target wasm32-unknown-unknown -- -D warnings",
+    "cargo test --locked -p engine_assets --features mesh3d --lib",
     "cargo test --locked -p engine_text -p engine_ui --features engine_ui/i18n",
     "cargo test --locked -p engine --features i18n --example ui_audio",
     "cargo check --locked -p engine --features i18n --example ui_audio --target wasm32-unknown-unknown",
@@ -165,6 +168,9 @@ class Gate:
         runner = self.env.get("CARGO_TARGET_WASM32_WASIP1_RUNNER") or shutil.which("wasmtime")
         self.run("cargo", "test", "--locked", "-p", "engine_upgrade", "--lib", "--test", "owner_outputs",
                  "--target", "wasm32-wasip1", RUSTFLAGS="-D warnings",
+                 CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
+        self.run("cargo", "test", "--locked", "-p", "engine_assets", "--features", "mesh3d",
+                 "--target", "wasm32-wasip1", "--lib", RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
         self.run("cargo", "test", "--locked", "-p", "engine_scene", "--features", "materials",
                  "--target", "wasm32-wasip1", "--test", "storage_baseline", RUSTFLAGS="-D warnings",
