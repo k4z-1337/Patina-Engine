@@ -11560,11 +11560,21 @@ The ray starts on the near plane and ends on the far plane. Distances
 are metres along the ray. `closest` checks the supplied boxes, including
 flat bounds, and breaks exact ties by the lower numeric entity ID.
 
-The geometry preserves the narrowed 0.004 m and 0.005 m clip endpoints.
-The perspective renderer can move the far endpoint one f32 step farther.
-That renderer decision and a rendered picking comparison remain separate.
-No navigation, camera command, Studio or MCP integration, or project
-format change is included.
+On `codex-3d1-clip-planes`, the perspective matrix uses the clip
+distances from `Projection3d::near_far`. The minimum near distance is
+0.0001 m. A larger far distance is preserved even when a Rust caller
+supplies a gap under 1 mm. `View3d` still checks the 1 mm minimum in f64
+before narrowing.
+
+Run `cargo test --locked -p engine_mesh --lib projection::tests` natively
+and with `--target wasm32-wasip1` under Wasmtime. All six cases passed
+on both targets. For 0.004 m and 0.005 m, the regression first caught
+the widened far plane, then caught a second rounding error in the
+matrix after `near_far` alone was fixed. It also checks the fallback
+for reversed planes.
+
+A rendered picking comparison remains open. No navigation, camera
+command, Studio or MCP integration, or project format change is included.
 
 Before Studio or MCP calls this, settle the follow-ups from review (#5164).
 Very wide lenses (about 175 degrees and above) can report a far-plane ray

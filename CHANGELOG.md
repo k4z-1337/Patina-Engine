@@ -8,8 +8,13 @@ All notable changes to the engine repository are documented in this file.
   `engine_scene::viewport::geometry3d` to project a point, construct a
   clipped ray and pick the nearest oriented box. These functions leave
   scene and viewport state unchanged. `View3d::displayed` rounds the
-  camera inputs to renderer precision. The renderer can still widen
-  a narrow perspective clip interval.
+  camera inputs to renderer precision.
+
+- For perspective cameras, `Projection3d::matrix` and
+  `Projection3d::near_far` now keep the supplied far plane whenever it
+  exceeds the effective near plane. This preserves gaps under 1 mm in
+  f32, including those caused by rounding a valid 1 mm interval.
+  `View3d` still requires at least 1 mm before rounding.
 
 - Rust callers can use `engine_mesh::gltf_loader::decode_authored_glb` to
   check a self-contained static glTF 2.0 binary and get a decoded document
