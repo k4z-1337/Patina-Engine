@@ -467,6 +467,9 @@ mod localized_stdio;
 #[path = "cases/scene_identity.rs"]
 mod scene_identity;
 
+#[path = "cases/scene_space.rs"]
+mod scene_space;
+
 #[path = "cases/playtest_stdio.rs"]
 mod playtest_stdio;
 

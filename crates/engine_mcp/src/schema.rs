@@ -1,4 +1,6 @@
-use engine_scene::{ComponentDescriptor, FieldKind, command_bus::MAX_BATCH_EDITS};
+use engine_scene::{
+    ComponentDescriptor, FieldKind, FieldSpec, command_bus::MAX_BATCH_EDITS, registry::EditPolicy,
+};
 use serde_json::{Value, json};
 
 /// An object schema. An empty `required` is left out, as JSON Schema reads it the same.
@@ -72,6 +74,25 @@ pub fn field(kind: FieldKind) -> Value {
         FieldKind::ValidatedJson(spec) => (spec.schema)(),
     }
 }
+/// `schema` marked creation-only: `readOnly` and `x-patina-creation-only`, so an agent knows
+/// no edit may set or remove the value ([`EditPolicy::CreationOnly`]).
+#[must_use]
+pub fn creation_only(mut schema: Value) -> Value {
+    schema["readOnly"] = json!(true);
+    schema["x-patina-creation-only"] = json!(true);
+    schema
+}
+
+/// The published schema of a field: its kind's schema ([`field`]), marked [`creation_only`]
+/// when its edit policy is. An editable field's schema is exactly its kind's.
+#[must_use]
+pub fn spec(f: &FieldSpec) -> Value {
+    match f.edit {
+        EditPolicy::Editable => field(f.kind),
+        EditPolicy::CreationOnly(_) => creation_only(field(f.kind)),
+    }
+}
+
 pub fn describe(descriptor: &ComponentDescriptor) -> Value {
     let fields: Vec<_> = descriptor
         .fields
@@ -79,7 +100,7 @@ pub fn describe(descriptor: &ComponentDescriptor) -> Value {
         .map(|f| {
             json!({
                 "key": f.name, "label": f.label, "description": f.tooltip,
-                "category": f.category, "default": (f.default_value)(), "schema": field(f.kind),
+                "category": f.category, "default": (f.default_value)(), "schema": spec(f),
             })
         })
         .collect();
@@ -242,9 +263,19 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "A schema match for a built-in field kind (float, float_bounded, int, bool, vec2, vec2_bounded, vec3, quat, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
     ),
     (
+        "docs_search",
+        "edit_policy",
+        "A schema match for a built-in edit policy (creation_only): description, schema (the keywords the policy adds to a field's schema: readOnly and x-patina-creation-only) and schema_version, the vocabulary version hashed into build.",
+    ),
+    (
+        "transaction_apply",
+        "expected.readOnly",
+        "On invalid_edit with detail.code scene_space_immutable: the edit sets or removes the scene property space, which is chosen when the scene is created and never changed by an edit (creation-only). Every set or remove is refused, including one that changes nothing. path is edits[i].scene.properties.space, got the value sent (null for a remove), and expected the field's schema with readOnly true and x-patina-creation-only true. Nothing changed. To work in another space, create a new scene.",
+    ),
+    (
         "transaction_apply",
         "detail",
-        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32) or quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
+        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized) or scene_space_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
     ),
     (
         "scene_export",

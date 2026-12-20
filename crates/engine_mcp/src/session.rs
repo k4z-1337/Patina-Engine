@@ -110,7 +110,8 @@ fn tile_refusal(
 /// Points `error` at a typed field refusal ([`SceneSdkError::FieldInvalid`]): `path` (with
 /// `[k]` for an axis where the caller's path form takes it), the component, field and `axis`,
 /// the `detail` (its stable code and parameters), the field's schema as `expected`, the raw
-/// JSON the agent sent at that path as `got`, and the detail's repair hint.
+/// JSON the agent sent at that path as `got`, and the detail's repair hint. For an edit of a
+/// creation-only field, `expected` is marked [`schema::creation_only`].
 pub(crate) fn field_invalid(
     error: &mut Value,
     refusal: &engine_scene::registry::FieldRefusal,
@@ -124,7 +125,11 @@ pub(crate) fn field_invalid(
         error["axis"] = json!(axis);
     }
     error["detail"] = json!(refusal.detail);
-    error["expected"] = schema::field(refusal.kind);
+    error["expected"] = if refusal.detail.is_creation_only() {
+        schema::creation_only(schema::field(refusal.kind))
+    } else {
+        schema::field(refusal.kind)
+    };
     error["got"] = got;
     error["hint"] = json!(refusal.detail.hint());
 }
@@ -1657,7 +1662,10 @@ impl Session {
             }
             "scene_properties" => {
                 let _: Empty = arguments(args)?;
-                let fields:Vec<_>=engine_scene::metadata::FIELDS.iter().map(|f|json!({"key":f.name,"description":f.tooltip,"schema":schema::field(f.kind)})).collect();
+                let fields: Vec<_> = engine_scene::metadata::FIELDS
+                    .iter()
+                    .map(|f| json!({"key":f.name,"description":f.tooltip,"schema":schema::spec(f)}))
+                    .collect();
                 Ok(
                     json!({"properties":self.doc.properties,"fields":fields,"revision":self.history.revision().to_string()}),
                 )

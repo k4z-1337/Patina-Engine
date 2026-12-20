@@ -551,6 +551,42 @@ mod tests {
         assert_eq!(vocabulary.to_string(), VOCABULARY_V1);
     }
 
+    /// An editable field publishes exactly its kind's schema, so no registered or published
+    /// field's bytes moved with the edit policy; a creation-only spec adds readOnly and
+    /// x-patina-creation-only, and the vocabulary's form is those keywords alone.
+    #[test]
+    fn only_a_creation_only_spec_adds_schema_keywords() {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        engine_scene::starter::register_starter_pack(&mut registry, &mut PrefabRegistry::new());
+        for field in registry
+            .iter()
+            .flat_map(|c| c.fields)
+            .chain(engine_scene::metadata::FIELDS)
+        {
+            assert_eq!(
+                schema::spec(field),
+                schema::field(field.kind),
+                "{}",
+                field.name
+            );
+        }
+        for space in [
+            engine_scene::metadata::SPACE,
+            engine_scene::metadata::PREFAB_SPACE,
+        ] {
+            assert_eq!(
+                schema::spec(&space),
+                json!({"type":"string","enum":["2d","3d"],"readOnly":true,"x-patina-creation-only":true})
+            );
+        }
+        let policies = &docs::field_vocabulary()[2];
+        assert_eq!(policies[0][0], "creation_only");
+        assert_eq!(
+            policies[0][2],
+            json!({"readOnly":true,"x-patina-creation-only":true})
+        );
+    }
+
     const VOCABULARY_V1: &str = concat!(
         r#"[1,["#,
         r#"["float","Number with no bounds.",{"type":"number"}],"#,
@@ -568,6 +604,8 @@ mod tests {
         r#"["enum","One name from the listed values.",{"enum":["a"],"type":"string"}],"#,
         r#"["asset","Project asset path. x-patina-asset names the asset family.",{"type":"string","x-patina-asset":"image"}],"#,
         r#"["json","Any JSON value.",{}]"#,
+        r#"],["#,
+        r#"["creation_only","Chosen when the document is created and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema. Every set or remove is refused with invalid_edit and a detail code such as scene_space_immutable.",{"readOnly":true,"x-patina-creation-only":true}]"#,
         r#"]]"#,
     );
 }

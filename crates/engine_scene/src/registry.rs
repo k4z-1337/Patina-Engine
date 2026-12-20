@@ -21,9 +21,10 @@ pub enum SceneSdkError {
         /// Property name.
         field: String,
     },
-    /// A numeric property value was refused for a typed reason: out of range, not representable
-    /// as `f32`, not finite, or not a unit quaternion ([`FieldRefusal`], [`FieldDetail`]). Its
-    /// message is the one [`Self::ValidationFailed`] gave for the same refusal before.
+    /// A property value was refused for a typed reason: out of range, not representable as
+    /// `f32`, not finite, not a unit quaternion, or an edit of a creation-only field such as a
+    /// scene's `space` ([`FieldRefusal`], [`FieldDetail`]). For a numeric refusal its message
+    /// is the one [`Self::ValidationFailed`] gave for the same refusal before.
     #[error("{0}")]
     FieldInvalid(Box<FieldRefusal>),
     /// Property value violated its `FieldSpec` type, range, or enum constraint.
@@ -241,7 +242,7 @@ pub struct FieldLocation<'a> {
     pub index: Option<u32>,
 }
 
-/// Why a numeric field value was refused. Each variant has a stable [`Self::code`]; parameters
+/// Why a field value or edit was refused. Each variant has a stable [`Self::code`]; parameters
 /// are fixed-width. Serialized with the code as its `code` key. New codes may be added.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -272,6 +273,13 @@ pub enum FieldDetail {
         /// Whether only the `f32`-rounded components failed.
         after_f32: bool,
     },
+    /// A scene's `space` is chosen when the scene is created; no edit sets or removes it
+    /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::SPACE`]).
+    SceneSpaceImmutable,
+    /// A prefab's `space` is chosen when the prefab is created; no edit changes it
+    /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::PREFAB_SPACE`]). Defined for the
+    /// prefab format that stores a space; nothing raises it yet.
+    PrefabSpaceImmutable,
 }
 
 impl FieldDetail {
@@ -283,7 +291,16 @@ impl FieldDetail {
             Self::F32Overflow => "f32_overflow",
             Self::NonFinite => "non_finite",
             Self::QuatNotUnit { .. } => "quat_not_unit",
+            Self::SceneSpaceImmutable => "scene_space_immutable",
+            Self::PrefabSpaceImmutable => "prefab_space_immutable",
         }
+    }
+
+    /// Whether this refuses any change to a creation-only field ([`EditPolicy::CreationOnly`]),
+    /// whatever value was sent, rather than refusing the value itself.
+    #[must_use]
+    pub const fn is_creation_only(&self) -> bool {
+        matches!(self, Self::SceneSpaceImmutable | Self::PrefabSpaceImmutable)
     }
 
     /// What to change to make the value accepted.
@@ -301,6 +318,12 @@ impl FieldDetail {
             }
             Self::QuatNotUnit { .. } => {
                 "Send a unit quaternion [x, y, z, w] whose squared norm x²+y²+z²+w² is within 0.0001 of 1, as sent and once rounded to f32; Patina does not normalize it for you."
+            }
+            Self::SceneSpaceImmutable => {
+                "Leave properties.space as it is: a scene's space is chosen when the scene is created. To work in another space, create a new scene."
+            }
+            Self::PrefabSpaceImmutable => {
+                "Leave the prefab's space as it is: a prefab's space is chosen when the prefab is created. To use another space, create a new prefab."
             }
         }
     }
@@ -335,6 +358,12 @@ impl FieldDetail {
                     ""
                 }
             ),
+            Self::SceneSpaceImmutable => {
+                "a scene's space is chosen when it is created and cannot be changed".to_owned()
+            }
+            Self::PrefabSpaceImmutable => {
+                "a prefab's space is chosen when it is created and cannot be changed".to_owned()
+            }
         }
     }
 }
@@ -480,7 +509,10 @@ pub enum EditPolicy {
     /// Set, changed and removed by any edit that passes validation.
     Editable,
     /// Chosen when the document is created and never changed by an edit afterwards: every set or
-    /// remove is refused as [`SceneSdkError::FieldInvalid`] with this detail.
+    /// remove is refused as [`SceneSdkError::FieldInvalid`] with this detail, including one that
+    /// changes nothing. The shared command bus enforces it on scene properties
+    /// ([`crate::metadata::FIELDS`] and [`crate::metadata::RESERVED`]); no component field uses
+    /// it yet.
     CreationOnly(FieldDetail),
 }
 
@@ -1379,6 +1411,67 @@ mod field_kind_tests {
         assert_eq!(legacy.field_location().unwrap().field, "f");
         assert!(legacy.field_refusal().is_none());
         assert!(SceneSdkError::UnknownEntity(1).field_location().is_none());
+    }
+
+    /// A creation-only detail serializes as its bare code. No registered component field and
+    /// no published scene property is creation-only yet (component fields get the policy with
+    /// the descriptor sweep, C1.4b); the reserved `space` specs are, and `FieldSpec::BASE`
+    /// stays editable.
+    #[test]
+    fn creation_only_details_serialize_and_no_registered_field_is_creation_only() {
+        for (detail, code) in [
+            (FieldDetail::SceneSpaceImmutable, "scene_space_immutable"),
+            (FieldDetail::PrefabSpaceImmutable, "prefab_space_immutable"),
+        ] {
+            assert_eq!(serde_json::to_value(detail).unwrap(), json!({"code": code}));
+            assert_eq!(detail.code(), code);
+            assert!(detail.is_creation_only());
+            assert!(detail.hint().contains("create a new"), "{code}");
+        }
+        for detail in [
+            FieldDetail::OutOfRange {
+                min: None,
+                max: None,
+            },
+            FieldDetail::F32Overflow,
+            FieldDetail::NonFinite,
+            FieldDetail::QuatNotUnit {
+                squared_norm: 2.0,
+                tolerance: 1e-4,
+                after_f32: false,
+            },
+        ] {
+            assert!(!detail.is_creation_only(), "{detail:?}");
+        }
+        assert_eq!(FieldSpec::BASE.edit, EditPolicy::Editable);
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        crate::starter::register_starter_pack(&mut registry, &mut crate::PrefabRegistry::new());
+        for c in registry.iter() {
+            for field in c.fields {
+                assert_eq!(
+                    field.edit,
+                    EditPolicy::Editable,
+                    "{}.{}",
+                    c.stable_id,
+                    field.name
+                );
+            }
+        }
+        for field in crate::metadata::FIELDS {
+            assert_eq!(
+                field.edit,
+                EditPolicy::Editable,
+                "scene.properties.{}",
+                field.name
+            );
+        }
+        for field in crate::metadata::RESERVED {
+            assert!(
+                matches!(field.edit, EditPolicy::CreationOnly(d) if d.is_creation_only()),
+                "{}",
+                field.name
+            );
+        }
     }
 
     /// The constructed `f32-overflow-v3` fixture (a map at `xy` 1e39, a prefab at -1e39) still

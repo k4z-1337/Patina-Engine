@@ -5,7 +5,10 @@ use crate::{
     schema,
     session::{ToolResult, failure},
 };
-use engine_scene::{ComponentRegistry, FieldKind, PrefabRegistry};
+use engine_scene::{
+    ComponentRegistry, FieldKind, FieldSpec, PrefabRegistry,
+    registry::{EditPolicy, FieldDetail},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -214,6 +217,25 @@ pub(super) const CANONICAL_KINDS: &[CanonicalKind] = &[
     ("json", "Any JSON value.", FieldKind::Json),
 ];
 
+/// A named, described edit policy, published as keywords on a field's schema.
+pub(super) type CanonicalPolicy = (&'static str, &'static str, EditPolicy);
+
+/// Each edit policy that adds schema keywords, so the build fingerprint covers
+/// the form even while no published field uses it. `Editable` adds none.
+pub(super) const CANONICAL_POLICIES: &[CanonicalPolicy] = &[(
+    "creation_only",
+    "Chosen when the document is created and never changed by an edit afterwards: readOnly is true and x-patina-creation-only marks it on the field's schema. Every set or remove is refused with invalid_edit and a detail code such as scene_space_immutable.",
+    EditPolicy::CreationOnly(FieldDetail::SceneSpaceImmutable),
+)];
+
+/// The keywords `edit` adds, on an untyped field.
+fn policy_schema(edit: EditPolicy) -> Value {
+    schema::spec(&FieldSpec {
+        edit,
+        ..FieldSpec::BASE
+    })
+}
+
 /// The vocabulary fingerprint for a given version and set of kinds. Pure, so
 /// tests can change one input and watch the digest change.
 pub(super) fn vocabulary(version: u32, kinds: &[CanonicalKind]) -> Value {
@@ -221,7 +243,11 @@ pub(super) fn vocabulary(version: u32, kinds: &[CanonicalKind]) -> Value {
         .iter()
         .map(|&(name, description, kind)| json!([name, description, schema::field(kind)]))
         .collect::<Vec<_>>();
-    json!([version, kinds])
+    let policies = CANONICAL_POLICIES
+        .iter()
+        .map(|&(name, description, edit)| json!([name, description, policy_schema(edit)]))
+        .collect::<Vec<_>>();
+    json!([version, kinds, policies])
 }
 
 pub(super) fn field_vocabulary() -> Value {
@@ -241,6 +267,19 @@ fn kind_entries() -> Vec<Value> {
         .collect()
 }
 
+/// The searchable form of the edit policies, under `kind: "schema"`.
+fn policy_entries() -> Vec<Value> {
+    CANONICAL_POLICIES
+        .iter()
+        .map(|&(name, description, edit)| {
+            json!({
+                "edit_policy":name,"description":description,"schema":policy_schema(edit),
+                "schema_version":FIELD_SCHEMA_VERSION
+            })
+        })
+        .collect()
+}
+
 /// Also include the reflected field schemas, the exact F1 vocabulary and the
 /// field-kind vocabulary. Extra components registered by a game are searched
 /// from the live registry and never change the fingerprint.
@@ -254,7 +293,7 @@ pub(super) fn fingerprint_with(vocabulary: Value) -> Value {
     let components = registry.iter().map(schema::describe).collect::<Vec<_>>();
     let properties = engine_scene::metadata::FIELDS
         .iter()
-        .map(|field| json!([field.name, field.tooltip, schema::field(field.kind)]))
+        .map(|field| json!([field.name, field.tooltip, schema::spec(field)]))
         .collect::<Vec<_>>();
     json!([components, properties, manual(), skills(), vocabulary])
 }
@@ -295,6 +334,11 @@ pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> 
                 .iter()
                 .any(|&k| contains(hit, k, &needle))
         }));
+        hits.extend(policy_entries().into_iter().filter(|hit| {
+            ["edit_policy", "description"]
+                .iter()
+                .any(|&k| contains(hit, k, &needle))
+        }));
     }
     if include("script") {
         hits.extend(manual().into_iter().filter(|hit| {
@@ -317,6 +361,7 @@ pub(crate) fn docs(registry: &ComponentRegistry, archive: bool, args: Value) -> 
             "component",
             "field",
             "field_kind",
+            "edit_policy",
             "script",
             "tool",
             "output",

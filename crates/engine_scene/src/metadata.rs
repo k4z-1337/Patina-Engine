@@ -1,6 +1,8 @@
 //! Registered scene-document properties shared by the streaming runtime and scene authoring.
 use crate::{
-    FieldKind, FieldSpec, SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError, registry::JsonField,
+    FieldKind, FieldSpec, SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError,
+    document::Space,
+    registry::{EditPolicy, FieldDetail, FieldRefusal, JsonField},
     viewport::GridProjection,
 };
 use serde_json::{Value, json};
@@ -88,6 +90,42 @@ pub const FIELDS: &[FieldSpec] = &[
     crate::net::PROPERTY,
 ];
 
+/// The names of [`Space`]'s variants as serialized, in declaration order.
+const SPACE_NAMES: &[&str] = &["2d", "3d"];
+
+/// The scene's coordinate space ([`Space`]): chosen when the scene is created and never changed
+/// by an edit ([`EditPolicy::CreationOnly`]). An absent property is `2d`.
+pub const SPACE: FieldSpec = FieldSpec {
+    name: "space",
+    label: "Space",
+    category: "Map",
+    tooltip: "The coordinate space the scene was created in: 2d or 3d. Chosen when the scene is created; it cannot be changed afterwards.",
+    default_value: || json!(Space::default()),
+    kind: FieldKind::Enum(SPACE_NAMES),
+    edit: EditPolicy::CreationOnly(FieldDetail::SceneSpaceImmutable),
+    ..FieldSpec::BASE
+};
+
+/// A prefab's coordinate space ([`Space`]), its root `space` key: chosen when the prefab is
+/// created and never changed ([`EditPolicy::CreationOnly`]). Defined for the prefab format that
+/// stores it; no prefab edit writes root keys today.
+pub const PREFAB_SPACE: FieldSpec = FieldSpec {
+    name: "space",
+    label: "Space",
+    category: "Prefab",
+    tooltip: "The coordinate space the prefab was created in: 2d or 3d. Chosen when the prefab is created; it cannot be changed afterwards.",
+    default_value: || json!(Space::default()),
+    kind: FieldKind::Enum(SPACE_NAMES),
+    edit: EditPolicy::CreationOnly(FieldDetail::PrefabSpaceImmutable),
+    ..FieldSpec::BASE
+};
+
+/// Scene properties the engine owns that are not yet published in [`FIELDS`]: their edit
+/// policy is enforced on every edit, but they are not offered as properties to add and do not
+/// appear in discovery. S2 moves [`SPACE`] into [`FIELDS`] with the scene format (v4) that
+/// stores it.
+pub const RESERVED: &[FieldSpec] = &[SPACE];
+
 pub fn validate(field: &str, value: Option<&Value>) -> Result<(), SceneSdkError> {
     if field.trim().is_empty() {
         return Err(SceneSdkError::ValidationFailed {
@@ -114,12 +152,30 @@ impl SceneDocument {
         )
     }
 
-    /// Validate the authored value and any layer references against this document.
+    /// Validate the authored value and any layer references against this document. A field
+    /// whose spec is [`EditPolicy::CreationOnly`] refuses every set and remove, including one
+    /// that changes nothing; a stored value still validates ([`validate`]).
     pub(crate) fn validate_property_edit(
         &self,
         field: &str,
         value: Option<&Value>,
     ) -> Result<(), SceneSdkError> {
+        if let Some(spec) = FIELDS
+            .iter()
+            .chain(RESERVED)
+            .find(|spec| spec.name == field)
+            && let EditPolicy::CreationOnly(detail) = spec.edit
+        {
+            return Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+                component: "scene.properties".into(),
+                field: spec.name.into(),
+                index: None,
+                kind: spec.kind,
+                detail,
+                got: value.cloned().unwrap_or(Value::Null),
+                cause: None,
+            })));
+        }
         #[cfg(feature = "nav")]
         if field == crate::navigation::PROPERTY.name
             && let Some(value) = value

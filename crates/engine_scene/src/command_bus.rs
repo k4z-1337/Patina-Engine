@@ -1399,6 +1399,83 @@ mod tests {
         history.undo(&mut doc, &registry, &prefabs).unwrap();
         assert_eq!(doc, original);
     }
+
+    /// Both doors share the bus, so both refuse every set and remove of the scene's
+    /// creation-only `space` (`metadata::SPACE`) with the same typed detail, as edit 2 of a
+    /// transaction (dry run and commit) and as Studio's interactive edit, whatever the stored
+    /// space; nothing changes and no history is recorded. Runs in CI under Wasmtime with
+    /// `--lib command_bus`.
+    #[test]
+    fn studio_and_transactions_refuse_every_space_edit() {
+        let registry = ComponentRegistry::with_engine_defaults();
+        let prefabs = PrefabRegistry::new();
+        let set = |value: Value| SceneEdit::SetSceneProperty {
+            field: "space".into(),
+            value,
+        };
+        let remove = SceneEdit::RemoveSceneProperty {
+            field: "space".into(),
+        };
+        for stored in [None, Some("2d"), Some("3d")] {
+            let mut original = SceneDocument::new_template("Space", 16);
+            if let Some(space) = stored {
+                original.properties.insert("space".into(), json!(space));
+            }
+            for (edit, got) in [
+                (set(json!("2d")), json!("2d")),
+                (set(json!("3d")), json!("3d")),
+                (set(Value::Null), Value::Null),
+                (remove.clone(), Value::Null),
+            ] {
+                let refused = |error: &SceneSdkError, door: &str| {
+                    let SceneSdkError::FieldInvalid(r) = error else {
+                        panic!("{door} {edit:?} on {stored:?}: {error:?}");
+                    };
+                    assert_eq!(
+                        (r.component.as_str(), r.field.as_str(), r.index, &r.got),
+                        ("scene.properties", "space", None, &got),
+                        "{door}"
+                    );
+                    assert_eq!(
+                        serde_json::to_value(r.detail).unwrap(),
+                        json!({"code": "scene_space_immutable"}),
+                        "{door}"
+                    );
+                };
+                let mut doc = original.clone();
+                let mut history = UndoStack::new();
+                let edits = [
+                    SceneEdit::SetSceneProperty {
+                        field: "plugin.scene".into(),
+                        value: json!(true),
+                    },
+                    edit.clone(),
+                ];
+                for dry_run in [true, false] {
+                    let tx = SceneTransaction {
+                        expected_revision: 0,
+                        label: "Change space",
+                        edits: &edits,
+                    };
+                    match tx.run(&mut doc, &mut history, &registry, &prefabs, dry_run) {
+                        Err(TransactionError::InvalidEdit { index: 1, source }) => {
+                            refused(&source, "MCP");
+                        }
+                        other => panic!(
+                            "MCP {edit:?} on {stored:?} dry_run {dry_run}: {:?}",
+                            other.map(|_| ())
+                        ),
+                    }
+                }
+                let error = edit
+                    .execute(&mut history, &mut doc, &registry, &prefabs, None)
+                    .expect_err("Studio");
+                refused(&error, "Studio");
+                assert_eq!(doc, original);
+                assert_eq!((history.revision(), history.undo_len()), (0, 0));
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "sprite-source"))]
