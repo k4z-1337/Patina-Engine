@@ -423,6 +423,12 @@ pub trait Lender: LentFiles {
         Vec::new()
     }
 
+    /// Whether this live editing session itself wrote the shared map's `.autosave.json`
+    /// recovery sidecar (as opposed to an unreviewed crash-recovery copy present before open).
+    fn shared_map_autosave_owned(&self) -> bool {
+        false
+    }
+
     /// Pin the paused Play moment the person sees, between lends, as the program's own pin
     /// door does: the receipt (or, for a dry run, the plan) as `debug_pins` returns it, or a
     /// structured refusal. A host without Play refuses `studio_play_unavailable`.
@@ -787,9 +793,11 @@ impl EmbeddedHost {
                     // Read every map while the program has them all, then lend
                     // the hosted map again for the other shared draft stores.
                     let animators = lender.unsaved_animators();
+                    let autosave_owned = lender.shared_map_autosave_owned();
                     with_lent(&mut self.host, &mut lender.lend(), |host| {
                         if let Some(session) = host.session_mut() {
                             session.lend_animators(animators);
+                            session.lent_autosave_owned = autosave_owned;
                         }
                         self.hub.handle(event, host);
                     });

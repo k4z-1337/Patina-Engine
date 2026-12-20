@@ -23,6 +23,21 @@ pub fn content_digest(
     registry: &ComponentRegistry,
     prefabs: &PrefabRegistry,
 ) -> Result<String, Value> {
+    content_digest_for_doc(root, scene, doc, registry, prefabs, true, None)
+}
+
+/// Identify the held or saved map document together with the project manifest, resolved prefabs,
+/// scripts and source assets, optionally checking the on-disk baseline SHA-256 and whether the
+/// saved file on disk must equal `doc`.
+pub fn content_digest_for_doc(
+    root: &Path,
+    scene: &Path,
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    require_saved_match: bool,
+    expected_baseline: Option<&str>,
+) -> Result<String, Value> {
     let stale = |why: &str| {
         issue(
             "journey_content",
@@ -37,8 +52,13 @@ pub fn content_digest(
     let path = engine_scene::project::default_scene_in(root, &rel)
         .ok_or_else(|| stale("missing or outside project"))?;
     let text = crate::session::read_scene(&path).map_err(|e| stale(&e.to_string()))?;
+    if let Some(expected) = expected_baseline
+        && engine_core::digest::sha256_hex(text.as_bytes()) != expected
+    {
+        return Err(stale("scene differs on disk"));
+    }
     let saved = SceneDocument::from_json(&text).map_err(|e| stale(&e.to_string()))?;
-    if &saved != doc {
+    if require_saved_match && &saved != doc {
         return Err(stale("scene differs on disk"));
     }
     let manifest =

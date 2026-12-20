@@ -41,6 +41,8 @@ struct World<'a> {
     root: &'a Path,
     scene: &'a str,
     content: String,
+    staged: Option<engine_scene::SceneDocument>,
+    expected_baseline: Option<&'a str>,
     primary: Option<StudioState>,
     /// Independently started and never restored. This is an oracle only.
     uninterrupted: Option<StudioState>,
@@ -50,15 +52,38 @@ struct World<'a> {
 impl<'a> World<'a> {
     fn start(root: &'a Path, request: &'a Launch) -> Result<Self, Value> {
         let scene = request.scene.as_str();
+        let staged = request
+            .staged_scene
+            .as_deref()
+            .map(engine_scene::document::load_staged_map)
+            .transpose()
+            .map_err(unavailable)?;
+        let expected_baseline = request.expected_baseline.as_deref();
         let saving = request
             .journey
             .steps
             .iter()
             .any(|s| matches!(s, Step::Save {}));
-        let (studio, content) =
-            game::open(root, scene, request.expected_content.as_deref(), saving)?;
+        let (studio, content) = game::open(
+            root,
+            scene,
+            request.expected_content.as_deref(),
+            saving,
+            staged.as_ref(),
+            expected_baseline,
+        )?;
         let uninterrupted = if saving {
-            Some(game::open(root, scene, Some(&content), true)?.0)
+            Some(
+                game::open(
+                    root,
+                    scene,
+                    Some(&content),
+                    true,
+                    staged.as_ref(),
+                    expected_baseline,
+                )?
+                .0,
+            )
         } else {
             None
         };
@@ -66,6 +91,8 @@ impl<'a> World<'a> {
             root,
             scene,
             content,
+            staged,
+            expected_baseline,
             primary: Some(studio),
             uninterrupted,
             saved: None,
@@ -151,18 +178,43 @@ impl<'a> World<'a> {
                     .saved
                     .take()
                     .ok_or_else(|| slot::failure("no saved slot"))?;
-                let (mut fresh, _) = game::open(self.root, self.scene, Some(&self.content), true)?;
+                let (mut fresh, _) = game::open(
+                    self.root,
+                    self.scene,
+                    Some(&self.content),
+                    true,
+                    self.staged.as_ref(),
+                    self.expected_baseline,
+                )?;
                 fresh.restore_journey(dir.path(), self.scene, &self.content, &digest)?;
                 self.primary = Some(fresh);
             }
             Step::Restart {} => {
                 let saving = self.uninterrupted.is_some();
                 drop(self.primary.take());
-                self.primary =
-                    Some(game::open(self.root, self.scene, Some(&self.content), saving)?.0);
+                self.primary = Some(
+                    game::open(
+                        self.root,
+                        self.scene,
+                        Some(&self.content),
+                        saving,
+                        self.staged.as_ref(),
+                        self.expected_baseline,
+                    )?
+                    .0,
+                );
                 if saving {
-                    self.uninterrupted =
-                        Some(game::open(self.root, self.scene, Some(&self.content), true)?.0);
+                    self.uninterrupted = Some(
+                        game::open(
+                            self.root,
+                            self.scene,
+                            Some(&self.content),
+                            true,
+                            self.staged.as_ref(),
+                            self.expected_baseline,
+                        )?
+                        .0,
+                    );
                 }
             }
             _ => return Err(unavailable("invalid lifecycle operation")),
@@ -271,7 +323,13 @@ pub fn run(root: &Path, request: Launch) -> Result<Value, Value> {
         .as_ref()
         .or(world.uninterrupted.as_ref())
         .ok_or_else(|| unavailable("no world to verify"))?;
-    if final_world.journey_content(&root, &request.scene)? != world.content {
+    if final_world.journey_content_checked(
+        &root,
+        &request.scene,
+        world.staged.is_some(),
+        world.expected_baseline,
+    )? != world.content
+    {
         return Err(unavailable("project changed while playing"));
     }
     let last = trace.last().ok_or_else(|| unavailable("no trajectory"))?;

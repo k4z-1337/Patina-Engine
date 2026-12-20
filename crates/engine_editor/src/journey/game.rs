@@ -9,7 +9,11 @@ use glam::Vec2;
 use serde_json::{Value, json};
 use std::path::Path;
 
-fn checked_path(root: &Path, scene: &str) -> Result<std::path::PathBuf, Value> {
+fn checked_path(
+    root: &Path,
+    scene: &str,
+    check_recovery: bool,
+) -> Result<std::path::PathBuf, Value> {
     if !engine_scene::project_path::has_scene_json_suffix(scene)
         || engine_scene::project_path::plain_rel(Path::new(scene)).as_deref() != Some(scene)
     {
@@ -17,9 +21,10 @@ fn checked_path(root: &Path, scene: &str) -> Result<std::path::PathBuf, Value> {
     }
     let path = project::default_scene_in(root, scene)
         .ok_or_else(|| unavailable("missing scene or outside project"))?;
-    if engine_scene::document::autosave_path_for(&path)
-        .try_exists()
-        .map_err(unavailable)?
+    if check_recovery
+        && engine_scene::document::autosave_path_for(&path)
+            .try_exists()
+            .map_err(unavailable)?
     {
         return Err(issue(
             "journey_unsaved",
@@ -39,6 +44,8 @@ pub(super) fn open(
     scene: &str,
     expected: Option<&str>,
     saving: bool,
+    staged: Option<&engine_scene::SceneDocument>,
+    expected_baseline: Option<&str>,
 ) -> Result<(StudioState, String), Value> {
     let manifest = project::read_manifest_value(root)
         .map_err(unavailable)?
@@ -49,20 +56,25 @@ pub(super) fn open(
     let default = manifest
         .default_scene
         .ok_or_else(|| unavailable("missing project default_scene"))?;
-    let initial = checked_path(root, &default)?;
-    let path = checked_path(root, scene)?;
+    let initial = checked_path(root, &default, false)?;
+    let path = checked_path(root, scene, staged.is_none())?;
     let mut studio = StudioState::new_with_sample();
     studio.open_project_directory(root).map_err(unavailable)?;
     if studio.scene_path != initial {
         return Err(unavailable("Studio did not open the manifest's scene"));
     }
-    if initial != path {
+    if let Some(staged) = staged {
+        studio
+            .install_staged_journey_scene(&path, staged.clone())
+            .map_err(unavailable)?;
+    } else if initial != path {
         studio.open_scene_from(&path).map_err(unavailable)?;
     }
     if studio.scene_path != path || studio.has_any_unsaved_changes() {
         return Err(unavailable("wrong map or recovered drafts"));
     }
-    let content = studio.journey_content(root, scene)?;
+    let content =
+        studio.journey_content_checked(root, scene, staged.is_some(), expected_baseline)?;
     if let Some(expected) = expected
         && expected != content
     {
@@ -86,13 +98,21 @@ pub(super) fn open(
 }
 
 impl StudioState {
-    pub(super) fn journey_content(&self, root: &Path, scene: &str) -> Result<String, Value> {
-        engine_mcp::content_digest(
+    pub(super) fn journey_content_checked(
+        &self,
+        root: &Path,
+        scene: &str,
+        staged: bool,
+        expected_baseline: Option<&str>,
+    ) -> Result<String, Value> {
+        engine_mcp::content_digest_for_doc(
             root,
             Path::new(scene),
             &self.doc,
             &self.registry,
             &self.prefabs,
+            !staged,
+            expected_baseline,
         )
     }
 

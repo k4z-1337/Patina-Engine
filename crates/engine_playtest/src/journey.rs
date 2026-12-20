@@ -307,6 +307,10 @@ pub struct Launch {
     pub through_step: Option<String>,
     #[serde(default)]
     pub expected_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_scene: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_baseline: Option<String>,
 }
 
 pub fn journey_schema() -> Value {

@@ -16,7 +16,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const MAX_SCENE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_SCENE_BYTES: u64 = 32 * 1024 * 1024;
 const AUDIT_LIMIT: usize = 128;
 const RETRY_LIMIT: usize = 16;
 
@@ -600,6 +600,8 @@ pub struct Session {
     retained: Option<Box<document::Retained>>,
     /// Snapshot for session_info only. Cleared when handing the map back.
     pub(crate) lent_map_drafts: bool,
+    /// Whether the lending program itself wrote the shared map's live `.autosave.json` copy.
+    pub(crate) lent_autosave_owned: bool,
     /// Only the current session_info request, never the active tab's display.
     pub(crate) lent_activity: Option<crate::embed::HostActivity>,
     /// Open-tab check for one loop reload. A map-only lender cannot confirm this.
@@ -870,6 +872,7 @@ impl Session {
             binding: None,
             opened_target: None,
             lent_map_drafts: false,
+            lent_autosave_owned: false,
             lent_activity: None,
             lent_loop_tab: None,
             lent_pin_root: None,
@@ -892,6 +895,7 @@ impl Session {
         };
         // Also runs when a malformed or interrupted request never consumed its snapshot.
         self.lent_map_drafts = false;
+        self.lent_autosave_owned = false;
         self.lent_activity = None;
         self.lent_loop_tab = None;
         self.lent_pin_root = None;
@@ -1916,7 +1920,10 @@ impl Session {
             }
             "transaction_apply" => self.transaction(args),
             "playtest_bot_run" => {
-                let unsaved = args.get("scenario").is_none() && self.play_inputs_pending();
+                let authored = args.get("scenario").is_none();
+                let unsaved = authored && self.non_scene_play_inputs_pending();
+                let autosave_owned = self.lent_autosave_owned;
+                let baseline_sha256 = authored.then(|| self.play_baseline_sha256());
                 let profile = args["profile"] == true;
                 let result = self
                     .playtest
@@ -1930,6 +1937,8 @@ impl Session {
                             prefabs: &self.prefabs,
                             history: &self.history,
                             unsaved,
+                            autosave_owned,
+                            baseline_sha256,
                         },
                     )
                     .and_then(|report| self.record_play_cost(report, profile));
@@ -2026,11 +2035,12 @@ impl Session {
             _ => Err(failure("unknown_tool", name, "name", "Use tools/list.")),
         }
     }
-    // A newly opened Studio cannot see unsaved imports or scripts. Refuse
-    // the run instead of silently testing yesterday's copy of the project.
-    fn play_inputs_pending(&self) -> bool {
+    // A newly opened Studio cannot see unsaved imports, scripts, prefabs, loops or unapplied
+    // animators. In-memory scene edits on the open map are staged outside the project so
+    // `playtest_bot_run` tests unsaved map edits without writing to project files, while
+    // unreviewed cold crash-recovery copies and external baseline edits are still refused.
+    pub(super) fn non_scene_play_inputs_pending(&self) -> bool {
         self.lent_map_drafts
-            || self.history.is_dirty()
             || !self.materials.unsaved().is_empty()
             || !self.sprites.unsaved().is_empty()
             || !self.scripts.unsaved().is_empty()
@@ -2039,7 +2049,53 @@ impl Session {
                 .next()
                 .is_some()
             || matches!(&self.disk, Disk::Lent { animators, .. } if !animators.is_empty())
-            || !self.recovery().is_null()
+            || self.unreviewed_map_recovery()
+    }
+
+    fn unreviewed_map_recovery(&self) -> bool {
+        let recovery = self.recovery();
+        if recovery.is_null() {
+            return false;
+        }
+        if recovery["offered"] != true {
+            return true;
+        }
+        let recovered_in_history = self.history.is_dirty()
+            && self
+                .history
+                .entries()
+                .any(|e| e.label == engine_scene::RecoverMapCommand::LABEL);
+        !(recovered_in_history || self.lent_autosave_owned)
+    }
+
+    pub(super) fn play_baseline_sha256(&self) -> Result<String, Value> {
+        let stale = |why: &str| {
+            engine_playtest::journey::issue(
+                "journey_content",
+                "scene",
+                "the current saved project",
+                why,
+                "Save any drafts and reopen the matching scene before playing.",
+            )
+        };
+        let rel = engine_scene::project_path::plain_rel(&self.relative)
+            .ok_or_else(|| stale("invalid project path"))?;
+        let path = engine_scene::project::default_scene_in(&self.root, &rel)
+            .ok_or_else(|| stale("missing or outside project"))?;
+        if !self.opened_unchanged() || path.canonicalize().ok().as_ref() != Some(&self.path) {
+            return Err(stale("scene differs on disk"));
+        }
+        let text = read_scene(&path).map_err(|e| stale(&e.to_string()))?;
+        match &self.disk {
+            Disk::Baseline { bytes, .. } if text != *bytes => {
+                return Err(stale("scene differs on disk"));
+            }
+            Disk::Lent { known, .. } if !known.matches_bytes(&path, text.as_bytes()) => {
+                return Err(stale("scene differs on disk"));
+            }
+            _ => {}
+        }
+        Ok(engine_core::digest::sha256_hex(text.as_bytes()))
     }
 
     fn transaction(&mut self, args: Value) -> ToolResult {

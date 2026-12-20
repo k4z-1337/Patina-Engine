@@ -102,16 +102,19 @@ impl Session {
         if cost["revision"].as_str() != Some(revision.as_str())
             || cost["scene"] != self.scene_path()
             || cost["build"] != crate::discovery::build_id()
-            || self.play_inputs_pending()
+            || self.non_scene_play_inputs_pending()
         {
             return None;
         }
-        let digest = crate::playtest::content_digest(
+        let baseline = self.play_baseline_sha256().ok()?;
+        let digest = crate::playtest::content_digest_for_doc(
             &self.root,
             &self.relative,
             &self.doc,
             &self.registry,
             &self.prefabs,
+            !self.history.is_dirty(),
+            Some(&baseline),
         )
         .ok()?;
         (cost["content_digest"] == digest).then_some(cost)

@@ -1098,7 +1098,9 @@ pub(crate) struct MapTabState {
     cursor_tile: IVec2,
     active_layer: String,
     pending_fit_to_map: bool,
-    autosave_timer_secs: f32,
+    pub(crate) autosave_timer_secs: f32,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) autosave_owned: bool,
     problems: Vec<ValidationProblem>,
     script_owner: Option<SceneEntityId>,
 }
@@ -1138,6 +1140,7 @@ impl MapTabState {
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
             autosave_timer_secs: 0.0,
+            autosave_owned: false,
             problems: Vec::new(),
             script_owner: None,
         }
@@ -1166,6 +1169,8 @@ impl MapTabState {
             &mut self.autosave_timer_secs,
             &mut active.autosave_timer_secs,
         );
+        #[cfg(not(target_family = "wasm"))]
+        swap(&mut self.autosave_owned, &mut active.autosave_owned);
         swap(&mut self.problems, &mut active.problems);
         swap(&mut self.script_owner, &mut active.scripts.owner_entity);
     }
@@ -1274,6 +1279,9 @@ pub struct StudioState {
     pub scene_path: PathBuf,
     /// Accumulated dirty seconds toward the 60s crash-recovery autosave.
     pub autosave_timer_secs: f32,
+    /// Whether this live session itself wrote the active map's `.autosave.json` sidecar.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) autosave_owned: bool,
     /// When the autosave clocks last advanced on the wall clock ([`Self::tick_autosave_at`]).
     /// `None` before the first tick and while Play runs.
     #[cfg(not(target_family = "wasm"))]
@@ -1465,6 +1473,7 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         {
             self.animator_drafts = Default::default();
+            self.autosave_owned = false;
         }
     }
 
@@ -1529,6 +1538,8 @@ impl StudioState {
             #[cfg(not(target_family = "wasm"))]
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
+            #[cfg(not(target_family = "wasm"))]
+            autosave_owned: false,
             #[cfg(not(target_family = "wasm"))]
             autosave_clock: None,
             #[cfg(not(target_family = "wasm"))]
@@ -4602,6 +4613,13 @@ impl StudioState {
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
         if let Err(err) = self.known_maps.save(&self.doc, path) {
+            if path == self.scene_path
+                && err
+                    .to_string()
+                    .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
+            {
+                self.autosave_owned = true;
+            }
             let msg = format!("Failed to save `{}`: {err}", path.display());
             self.last_error_banner = Some(msg.clone());
             self.log(LogLevel::Error, msg);
@@ -4647,6 +4665,7 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        self.autosave_owned = false;
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         if let Err(script_err) = scripts {
@@ -5045,6 +5064,25 @@ impl StudioState {
         self.first_steps.note_opened();
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn install_staged_journey_scene(
+        &mut self,
+        path: &Path,
+        staged: SceneDocument,
+    ) -> Result<(), SceneSdkError> {
+        engine_scene::document::check_tile_chunks(&staged)?;
+        let old_path = self.current_map_path();
+        let spelled = self.in_project_spelling(path);
+        let key = self.written_map_key(&spelled);
+        self.install_loaded_scene(path, staged);
+        self.scene_path = spelled;
+        self.retarget_map_tab(&old_path);
+        self.files
+            .open_or_focus_tab(OpenTabKind::MapScene { rel_path: key });
+        self.scripts.surface = WorkspaceSurface::Map;
+        Ok(())
+    }
+
     /// Whether the open map's crash-recovery `.autosave.json` is offered: there is one, and
     /// recovering it would be accepted ([`StudioState::autosave_recovery`]).
     #[cfg(not(target_family = "wasm"))]
@@ -5366,12 +5404,17 @@ impl StudioState {
             }
         };
         for key in parked {
-            let map = &self.parked_maps[&key];
+            let Some(map) = self.parked_maps.get_mut(&key) else {
+                continue;
+            };
             let (level, note) = match map.doc.write_autosave(&map.scene_path) {
-                Ok(p) => (
-                    LogLevel::Info,
-                    format!("Autosaved recovery snapshot to `{}`.", p.display()),
-                ),
+                Ok(p) => {
+                    map.autosave_owned = true;
+                    (
+                        LogLevel::Info,
+                        format!("Autosaved recovery snapshot to `{}`.", p.display()),
+                    )
+                }
                 Err(e) => (
                     LogLevel::Warn,
                     format!("Autosave of `{}` skipped: {e}", map.scene_path.display()),
@@ -5384,10 +5427,13 @@ impl StudioState {
         }
         if active {
             match self.doc.write_autosave(&self.scene_path) {
-                Ok(p) => self.log(
-                    LogLevel::Info,
-                    format!("Autosaved recovery snapshot to `{}`.", p.display()),
-                ),
+                Ok(p) => {
+                    self.autosave_owned = true;
+                    self.log(
+                        LogLevel::Info,
+                        format!("Autosaved recovery snapshot to `{}`.", p.display()),
+                    );
+                }
                 Err(e) => self.log(LogLevel::Warn, format!("Autosave skipped: {e}")),
             }
         }
@@ -8185,16 +8231,21 @@ end
             ));
         }
         self.apply_map_animators()?;
-        self.known_maps
-            .save(&self.doc, &self.scene_path)
-            .map_err(|err| {
-                SceneSdkError::Io(format!(
-                    "Failed saving map `{}`: {err}",
-                    self.scene_path.display()
-                ))
-            })?;
+        if let Err(err) = self.known_maps.save(&self.doc, &self.scene_path) {
+            if err
+                .to_string()
+                .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
+            {
+                self.autosave_owned = true;
+            }
+            return Err(SceneSdkError::Io(format!(
+                "Failed saving map `{}`: {err}",
+                self.scene_path.display()
+            )));
+        }
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        self.autosave_owned = false;
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         Ok(())
@@ -8925,6 +8976,7 @@ end
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
+        self.autosave_owned = false;
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         self.pending_unrooted_save = None;

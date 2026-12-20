@@ -370,3 +370,426 @@ fn authored_playtest_journey_completes_the_shared_studio_first_steps_play_step()
     reader.join().unwrap();
     studio.stop_sharing();
 }
+
+fn snapshot_tree(
+    root: &Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                out.insert(rel, (fs::read(&path).unwrap(), meta.modified().unwrap()));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn staged_scene_runs_across_save_close_reopen_and_restart_without_project_writes() {
+    let project = quest();
+    let map_path = project.path().join(MAP);
+    let clean_doc = engine_scene::SceneDocument::load_from_path(&map_path).unwrap();
+
+    // Write an obstructing wall on disk so any un-staged `game::open` call would fail at `guide`.
+    let mut blocked_disk = clean_doc.clone();
+    blocked_disk
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Collision")
+        .unwrap()
+        .set_tile(glam::IVec2::new(1, 3), 1)
+        .unwrap();
+    blocked_disk.save_to_path(&map_path).unwrap();
+    let disk_bytes = fs::read(&map_path).unwrap();
+    let baseline_sha = engine_core::digest::sha256_hex(&disk_bytes);
+
+    let disk_run = run(project.path(), launch()).unwrap();
+    assert_eq!(disk_run["passed"], false);
+    assert_eq!(disk_run["failed_checkpoint"], "guide");
+
+    let stage_dir = tempfile::tempdir().unwrap();
+    let staged_path = stage_dir.path().join("staged.scene.json");
+    fs::write(&staged_path, clean_doc.to_json_pretty().unwrap()).unwrap();
+
+    let before = snapshot_tree(project.path());
+    let mut request = launch();
+    request.staged_scene = Some(staged_path);
+    request.expected_baseline = Some(baseline_sha);
+    let staged_run = run(project.path(), request).unwrap();
+    assert_eq!(staged_run["passed"], true, "{staged_run}");
+    assert_eq!(staged_run["checkpoints"][4]["passed"], true);
+    assert_eq!(staged_run["checkpoints"][5]["tick"], "0");
+    assert_eq!(snapshot_tree(project.path()), before);
+}
+
+#[test]
+fn shared_studio_unsaved_edits_autosave_parked_tabs_and_recovery_guards_hold() {
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        sync::{Arc, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let project = quest();
+    let second = "scenes/second.scene.json";
+    fs::copy(project.path().join(MAP), project.path().join(second)).unwrap();
+
+    let private = tempfile::tempdir().unwrap();
+    let sessions = private.path().join("s");
+    let root = project.path().canonicalize().unwrap();
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(&root).unwrap();
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+
+    let session_dir = sessions.clone();
+    let shared_root = root.clone();
+    let (stdin, mut input) = io::pipe().unwrap();
+    let (output, stdout) = io::pipe().unwrap();
+    let bridge = thread::spawn(move || {
+        let grant = engine_session::Request {
+            write: true,
+            execute: true,
+            scene: None,
+        };
+        let (stream, _) = engine_session::attach_in(&session_dir, &shared_root, &grant)
+            .unwrap()
+            .unwrap();
+        engine_mcp::bridge(stream, BufReader::new(stdin), stdout).unwrap();
+    });
+    let (send, replies) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            if send
+                .send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut id = 0_u32;
+    let mut rpc = |studio: &mut StudioState,
+                   input: &mut io::PipeWriter,
+                   method: &str,
+                   params: Value|
+     -> Value {
+        id += 1;
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(reply) = replies.try_recv() {
+                assert_eq!(reply["id"], id, "{reply}");
+                return reply["result"].clone();
+            }
+            assert!(Instant::now() < deadline, "shared session timed out");
+            assert!(!studio.pump_shared_session().unwrap().closed);
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    rpc(
+        &mut studio,
+        &mut input,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "journey-dirty-share", "version": "1"}
+        }),
+    );
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+    )
+    .unwrap();
+    input.flush().unwrap();
+
+    let rev0 = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({"name": "history_list", "arguments": {}}),
+    )["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Unsaved obstructing wall on the shared active map fails the west-walk checkpoint.
+    let block = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "transaction_apply",
+            "arguments": {
+                "expected_revision": rev0,
+                "dry_run": false,
+                "label": "Block west walk",
+                "edits": [{"op": "tile.paint", "layer": "Collision", "cell": [1, 3], "tile": 1}]
+            }
+        }),
+    )["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let walk = json!({
+        "seed": "0",
+        "steps": [
+            {"op": "check", "name": "start", "cell": [2, 3]},
+            {"op": "advance", "ticks": 31, "movement": [-1, 0]},
+            {"op": "check", "name": "bridge", "cell": [-5, 3]}
+        ]
+    });
+    let blocked_run = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {"expected_revision": block, "journey": walk}
+        }),
+    );
+    assert_eq!(blocked_run["isError"], true, "{blocked_run}");
+    assert_eq!(
+        blocked_run["structuredContent"]["code"],
+        "journey_checkpoint"
+    );
+
+    // 2. Studio's 60s Edit-mode autosave writes `<MAP>.autosave.json`, then a post-autosave edit
+    // clears the wall while `.autosave.json` still holds the blocked version: Play uses live `doc`.
+    studio.tick_autosave(61.0);
+    assert!(
+        engine_scene::document::autosave_path_for(&root.join(MAP)).is_file(),
+        "Studio autosave wrote recovery sidecar"
+    );
+    let unblock = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "transaction_apply",
+            "arguments": {
+                "expected_revision": block,
+                "dry_run": false,
+                "label": "Clear west walk",
+                "edits": [
+                    {"op": "tile.paint", "layer": "Collision", "cell": [1, 3], "tile": 0},
+                    {"op": "tile.paint", "layer": "Ground", "cell": [20, 20], "tile": 3}
+                ]
+            }
+        }),
+    )["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let live_run = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {"expected_revision": unblock, "journey": walk}
+        }),
+    );
+    assert_eq!(live_run["isError"], false, "{live_run}");
+
+    // 3. Switch the shared session to `second` while Studio keeps `MAP` (the default_scene, dirty
+    // and autosaved) focused in the tab bar, so `second` is a parked dirty shared tab.
+    // Wait: `project_file_edit` `open` requires outgoing edits saved first — let's test parked
+    // shared map directly by focusing `MAP` in Studio after switching to `second`!
+    let saved_map = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({"name": "scene_save", "arguments": {"expected_revision": unblock}}),
+    );
+    assert_eq!(saved_map["isError"], false, "{saved_map}");
+    let switched = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "project_file_edit",
+            "arguments": {"op": "open", "path": second, "expected_revision": unblock, "dry_run": false}
+        }),
+    );
+    assert_eq!(switched["isError"], false, "{switched}");
+    let second_rev0 = switched["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Dirty + autosave `MAP` in Studio while `second` is the parked shared map!
+    studio.open_project_file(MAP);
+    studio
+        .paint_tile_at(glam::IVec2::new(21, 21), None)
+        .unwrap();
+    studio.tick_autosave(61.0);
+    assert!(engine_scene::document::autosave_path_for(&root.join(MAP)).is_file());
+
+    let second_rev1 = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "transaction_apply",
+            "arguments": {
+                "expected_revision": second_rev0,
+                "dry_run": false,
+                "label": "Paint parked shared map",
+                "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [22, 22], "tile": 3}]
+            }
+        }),
+    )["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    studio.tick_autosave(0.0);
+    studio.tick_autosave(61.0);
+    assert!(engine_scene::document::autosave_path_for(&root.join(second)).is_file());
+
+    let parked_play = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {"expected_revision": second_rev1, "journey": walk}
+        }),
+    );
+    assert_eq!(parked_play["isError"], false, "{parked_play}");
+
+    // 4. Unsaved non-scene script draft still refuses `journey_unsaved`, and discarding it restores Play.
+    let script_rev = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({"name": "script_read", "arguments": {"path": GUIDE}}),
+    )["structuredContent"]["draft"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let script_edited = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "script_edit",
+            "arguments": {
+                "op": "text",
+                "path": GUIDE,
+                "dry_run": false,
+                "expected_revision": script_rev,
+                "text": QUEST.replace("Listen for the bell.", "Wait here.")
+            }
+        }),
+    )["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let script_dirty_play = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {"expected_revision": second_rev1, "journey": walk}
+        }),
+    );
+    assert_eq!(script_dirty_play["isError"], true, "{script_dirty_play}");
+    assert_eq!(
+        script_dirty_play["structuredContent"]["code"],
+        "journey_unsaved"
+    );
+    let script_saved = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "script_edit",
+            "arguments": {
+                "op": "text",
+                "path": GUIDE,
+                "dry_run": false,
+                "expected_revision": script_edited,
+                "text": QUEST
+            }
+        }),
+    )["structuredContent"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        rpc(
+            &mut studio,
+            &mut input,
+            "tools/call",
+            json!({
+                "name": "script_edit",
+                "arguments": {
+                    "op": "save",
+                    "path": GUIDE,
+                    "dry_run": false,
+                    "expected_revision": script_saved
+                }
+            }),
+        )["isError"],
+        false
+    );
+
+    // 5. External modification of `second` on disk while dirty refuses `journey_content`.
+    let second_disk = root.join(second);
+    let mut disk_doc = engine_scene::SceneDocument::load_from_path(&second_disk).unwrap();
+    disk_doc
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(23, 23), 4)
+        .unwrap();
+    disk_doc.save_to_path(&second_disk).unwrap();
+    let stale_disk = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {"expected_revision": second_rev1, "journey": walk}
+        }),
+    );
+    assert_eq!(stale_disk["isError"], true, "{stale_disk}");
+    assert_eq!(stale_disk["structuredContent"]["code"], "journey_content");
+
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(bridge.is_finished() && reader.is_finished()) {
+        assert!(Instant::now() < deadline);
+        studio.pump_shared_session();
+        thread::sleep(Duration::from_millis(1));
+    }
+    bridge.join().unwrap();
+    reader.join().unwrap();
+    studio.stop_sharing();
+}

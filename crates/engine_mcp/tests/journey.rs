@@ -236,10 +236,56 @@ fn revision_permission_and_drafts_are_checked_before_launch() {
         host.call(PLAY, journey(), false)["code"],
         "revision_conflict"
     );
+    // Non-scene drafts still refuse pre-launch with journey_unsaved even when the map is dirty.
+    let path = "behaviors/guide.pscript";
+    let script = host.call("script_read", json!({"path": path}), true);
+    let source = fs::read_to_string(host.project.path().join(path)).unwrap();
+    host.call(
+        "script_edit",
+        json!({
+            "op": "text",
+            "path": path,
+            "dry_run": false,
+            "expected_revision": script["draft"]["revision"],
+            "text": source.replace("Welcome to Meadowbrook!", "Hold on!")
+        }),
+        true,
+    );
     let mut current = journey();
     current["expected_revision"] = json!("1");
     assert_eq!(host.call(PLAY, current, false)["code"], "journey_unsaved");
     assert_eq!(host.call("session_info", json!({}), true)["dirty"], true);
+
+    // An unreviewed cold crash-recovery `.autosave.json` refuses both before and after edits.
+    let mut unrecovered = Host::open(true);
+    let map_path = unrecovered.project.path().join(MAP);
+    let cold_doc = engine_scene::SceneDocument::load_from_path(&map_path).unwrap();
+    cold_doc.write_autosave(&map_path).unwrap();
+    assert_eq!(
+        unrecovered.call(PLAY, journey(), false)["code"],
+        "journey_unsaved"
+    );
+    unrecovered.call("transaction_apply", obstruction(false), true);
+    let mut dirty_unrecovered = journey();
+    dirty_unrecovered["expected_revision"] = json!("1");
+    assert_eq!(
+        unrecovered.call(PLAY, dirty_unrecovered, false)["code"],
+        "journey_unsaved"
+    );
+
+    // External on-disk modification of the open map while `history.is_dirty()` refuses pre-launch.
+    let mut external = Host::open(true);
+    external.call("transaction_apply", obstruction(false), true);
+    let disk_path = external.project.path().join(MAP);
+    let mut disk_text = fs::read_to_string(&disk_path).unwrap();
+    disk_text.push('\n');
+    fs::write(&disk_path, disk_text).unwrap();
+    let mut dirty_external = journey();
+    dirty_external["expected_revision"] = json!("1");
+    assert_eq!(
+        external.call(PLAY, dirty_external, false)["code"],
+        "journey_content"
+    );
 }
 
 #[test]
@@ -462,4 +508,150 @@ fn an_external_prefab_shadow_cannot_reuse_held_content() {
     assert_eq!(refused["code"], "journey_content");
     assert!(refused["got"].as_str().unwrap().contains("player.spawn"));
     assert_eq!(host.call("session_info", json!({}), true)["revision"], "0");
+}
+
+fn snapshot_project_tree(
+    root: &Path,
+) -> std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<std::path::PathBuf, (Vec<u8>, std::time::SystemTime)>,
+    ) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                walk(base, &path, out);
+            } else {
+                let rel = path.strip_prefix(base).unwrap().to_path_buf();
+                out.insert(rel, (fs::read(&path).unwrap(), meta.modified().unwrap()));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn unsaved_scene_edits_and_recovered_maps_play_profile_replay_and_bisect_without_project_writes() {
+    let Some(exe) = std::env::var_os("PATINA_STUDIO_BIN") else {
+        return;
+    };
+    assert!(Path::new(&exe).is_file());
+
+    let mut host = Host::open(true);
+    let before = snapshot_project_tree(host.project.path());
+
+    let mut first = journey();
+    first["profile"] = json!(true);
+    let good = host.call(PLAY, first, true);
+    host.verify_cost(&good);
+
+    // Apply an unsaved obstruction edit without `scene_save`.
+    let edit = host.call("transaction_apply", obstruction(false), true);
+    assert_eq!(host.call("session_info", json!({}), true)["dirty"], true);
+    assert_eq!(
+        host.budget("1", 1)["problems"][0]["code"],
+        "budget.profile_missing"
+    );
+    assert_eq!(
+        host.call(
+            PLAY,
+            json!({"expected_revision": "1", "replay": "1"}),
+            false
+        )["code"],
+        "journey_content"
+    );
+
+    let bad = host.call(
+        PLAY,
+        json!({"expected_revision": "1", "replay": "1", "compare": true}),
+        false,
+    );
+    assert_eq!(bad["code"], "journey_checkpoint");
+    assert_eq!(bad["failed_checkpoint"], "bridge");
+    assert_eq!(bad["run_id"], "2");
+    assert_eq!(bad["transaction"]["entry"], edit["entry"]);
+    assert_eq!(bad["first_divergent_step"], "3");
+
+    let partial = host.call(
+        PLAY,
+        json!({"expected_revision": "1", "replay": "1", "compare": true, "through_step": "3"}),
+        true,
+    );
+    assert_eq!(partial["complete"], false);
+    assert_eq!(partial["state_digest"], bad["difference"]["got"]);
+
+    // Undo the wall and apply a non-blocking unsaved Ground edit, then profile and budget-check.
+    host.call("undo", json!({"expected_revision": "1"}), true);
+    host.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "2",
+            "dry_run": false,
+            "label": "Paint meadow path",
+            "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [20, 20], "tile": 3}]
+        }),
+        true,
+    );
+    let mut dirty_profiled = journey();
+    dirty_profiled["expected_revision"] = json!("3");
+    dirty_profiled["profile"] = json!(true);
+    let dirty_good = host.call(PLAY, dirty_profiled, true);
+    assert_eq!(dirty_good["run_id"], "4");
+    host.verify_cost(&dirty_good);
+    assert_eq!(host.call("session_info", json!({}), true)["dirty"], true);
+
+    // Undo the Ground paint back to baseline content and run strict replay + bisect.
+    host.call("undo", json!({"expected_revision": "3"}), true);
+    let restored = host.call(
+        PLAY,
+        json!({"expected_revision": "4", "replay": "1", "profile": true}),
+        true,
+    );
+    assert_eq!(restored["run_id"], "5");
+    assert_eq!(restored["content_digest"], good["content_digest"]);
+    let bisected = host.call(
+        PLAY,
+        json!({"expected_revision": "4", "bisect": ["1", "2", "5"], "compare": true}),
+        true,
+    );
+    assert_eq!(bisected["transitions"][0]["kind"], "regression");
+    assert_eq!(bisected["transitions"][1]["kind"], "repair");
+
+    // Zero project files, bytes or timestamps changed across all unsaved journey runs.
+    assert_eq!(snapshot_project_tree(host.project.path()), before);
+
+    // A cold crash-recovery `.autosave.json` plays once explicitly accepted via `scene_recover`.
+    let mut recovered_host = Host::open(true);
+    let map_path = recovered_host.project.path().join(MAP);
+    let mut crash_doc = engine_scene::SceneDocument::load_from_path(&map_path).unwrap();
+    crash_doc
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(20, 20), 3)
+        .unwrap();
+    crash_doc.write_autosave(&map_path).unwrap();
+    assert_eq!(
+        recovered_host.call(PLAY, journey(), false)["code"],
+        "journey_unsaved"
+    );
+    recovered_host.call(
+        "scene_recover",
+        json!({"expected_revision": "0", "dry_run": false}),
+        true,
+    );
+    let mut after_recover = journey();
+    after_recover["expected_revision"] = json!("1");
+    let played = recovered_host.call(PLAY, after_recover, true);
+    assert_eq!(played["passed"], true);
+    assert_eq!(
+        recovered_host.call("session_info", json!({}), true)["dirty"],
+        true
+    );
 }

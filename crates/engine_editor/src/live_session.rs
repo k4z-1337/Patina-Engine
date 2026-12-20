@@ -544,7 +544,7 @@ impl StudioState {
         if active {
             sharing.host.note_gesture_changes(&mut self.undo, &report);
         }
-        self.after_foreign_change(&report, active);
+        self.after_foreign_change(&report, active, origin);
         self.after_foreign_scripts(&scripts);
         self.after_foreign_prefabs(&prefabs);
         self.after_foreign_loops(loops, &report);
@@ -764,7 +764,7 @@ impl StudioState {
     /// Brings Studio up to date with what agents changed in a pump: a recovered map is adopted,
     /// a selection that no longer exists is cleared, validation catches up, a stale Undo History
     /// prompt is dropped, and the Console names each change and who made it.
-    fn after_foreign_change(&mut self, report: &PumpReport, active: bool) {
+    fn after_foreign_change(&mut self, report: &PumpReport, active: bool, origin: u64) {
         if report.foreign.is_empty() && !report.saved {
             return;
         }
@@ -816,7 +816,16 @@ impl StudioState {
             self.drop_stale_history_prompt();
             if report.saved {
                 self.autosave_timer_secs = 0.0;
+                self.autosave_owned = false;
             }
+        } else if report.saved
+            && let Some(tab) = self
+                .parked_maps
+                .values_mut()
+                .find(|t| t.undo.origin() == origin)
+        {
+            tab.autosave_timer_secs = 0.0;
+            tab.autosave_owned = false;
         }
         if report.saved {
             lines.push("An agent saved the shared map.".to_owned());
@@ -1171,6 +1180,17 @@ impl Lender for SharedMap<'_, '_> {
 
     fn pin_data_root(&self) -> Option<PathBuf> {
         Some(self.studio.pin_data_root())
+    }
+
+    fn shared_map_autosave_owned(&self) -> bool {
+        let s = &*self.studio;
+        if s.undo.origin() == self.origin {
+            return s.autosave_owned;
+        }
+        s.parked_maps
+            .values()
+            .find(|t| t.undo.origin() == self.origin)
+            .is_some_and(|t| t.autosave_owned)
     }
 
     fn lend(&mut self) -> LentMap<'_> {

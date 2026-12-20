@@ -1,4 +1,4 @@
-use super::{Captures, arguments, content_digest, journey_build_id, studio};
+use super::{Captures, arguments, content_digest_for_doc, journey_build_id, studio};
 use crate::session::{conflict, decimal};
 use engine_playtest::journey::{Journey, Launch, MAX_RUNS, Sample, first_divergence, issue};
 use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, UndoStack};
@@ -14,6 +14,8 @@ pub(crate) struct Context<'a> {
     pub prefabs: &'a PrefabRegistry,
     pub history: &'a UndoStack,
     pub unsaved: bool,
+    pub autosave_owned: bool,
+    pub baseline_sha256: Option<Result<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -173,16 +175,25 @@ impl Captures {
         if let Some(limit) = &req.through_step {
             decimal(limit, "through_step")?;
         }
-        if ctx.unsaved || ctx.history.is_dirty() {
+        if ctx.unsaved {
             return Err(issue(
                 "journey_unsaved",
                 "scene",
-                "saved Play inputs",
-                "unsaved or recovery work",
-                "Review recovery and save the project, scene, scripts and prefabs before playing.",
+                "saved project, scripts and prefabs",
+                "unsaved drafts or unreviewed recovery",
+                "Review recovery and save non-scene drafts, scripts and prefabs before playing.",
             ));
         }
-        let content = content_digest(ctx.root, ctx.scene, ctx.doc, ctx.registry, ctx.prefabs)?;
+        let baseline_sha256 = ctx.baseline_sha256.transpose()?;
+        let content = content_digest_for_doc(
+            ctx.root,
+            ctx.scene,
+            ctx.doc,
+            ctx.registry,
+            ctx.prefabs,
+            !ctx.history.is_dirty(),
+            baseline_sha256.as_deref(),
+        )?;
         let build = journey_build_id();
         if let Some(previous) = baseline
             && !req.compare
@@ -199,6 +210,10 @@ impl Captures {
             .checked_add(1)
             .ok_or_else(|| invalid("session run IDs exhausted"))?;
         let input = journey.input_digest()?;
+        let stage_scene = ctx.history.is_dirty() || ctx.autosave_owned;
+        let staged = stage_scene
+            .then(|| studio::StagedSceneDir::create(ctx.doc))
+            .transpose()?;
         let launch = Launch {
             scene,
             revision: req.expected_revision,
@@ -206,8 +221,11 @@ impl Captures {
             profile: req.profile,
             through_step: req.through_step,
             expected_content: Some(content.clone()),
+            staged_scene: staged.as_ref().map(|s| s.path().to_path_buf()),
+            expected_baseline: baseline_sha256,
         };
         let mut result = studio::execute(ctx.root, &launch)?;
+        drop(staged);
         let malformed = || {
             issue(
                 "journey_reply",

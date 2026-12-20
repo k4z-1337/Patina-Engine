@@ -28,7 +28,7 @@ mod timeline;
 mod upgrade;
 mod validate;
 
-pub use playtest::{content_digest, journey_build_id};
+pub use playtest::{content_digest, content_digest_for_doc, journey_build_id};
 pub use shared::{attach as attach_shared, bridge, host_session};
 
 use engine_scene::ComponentRegistry;

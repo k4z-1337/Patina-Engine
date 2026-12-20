@@ -983,6 +983,20 @@ pub fn load_map(path: &Path) -> Result<SceneDocument, SceneSdkError> {
     Ok(doc)
 }
 
+/// A staged map snapshot read from `path` for an isolated journey child: regular-file-only,
+/// bounded by [`MAX_MAP_RECOVERY_BYTES`] (`read_regular_text`), parsed with
+/// [`SceneDocument::from_json`] (restoring exact float values and terrain displays), and checked
+/// with [`check_tile_chunks`].
+#[cfg(not(target_family = "wasm"))]
+pub fn load_staged_map(path: &Path) -> Result<SceneDocument, SceneSdkError> {
+    let text = read_regular_text(path, MAX_MAP_RECOVERY_BYTES)
+        .map_err(SceneSdkError::Io)?
+        .ok_or_else(|| SceneSdkError::Io("staged scene file is missing".to_owned()))?;
+    let doc = SceneDocument::from_json(&text)?;
+    check_tile_chunks(&doc)?;
+    Ok(doc)
+}
+
 /// The words a host's map save is refused with when the map's file changed after the host
 /// read or last wrote it: MCP's `scene_save` (`external_change`) and Studio's saves both say it.
 pub const MAP_CHANGED_ON_DISK: &str = "changed since opening or saving";

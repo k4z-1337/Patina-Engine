@@ -3,12 +3,90 @@ use engine_playtest::journey::{Launch, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, issue
 use serde_json::Value;
 use std::{
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 const STUDIO_TIMEOUT: Duration = Duration::from_secs(90);
+
+pub(super) struct StagedSceneDir {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl StagedSceneDir {
+    pub(super) fn create(doc: &engine_scene::SceneDocument) -> Result<Self, Value> {
+        let unavailable = |why: String| {
+            issue(
+                "journey_studio",
+                "staged_scene",
+                "temporary staging file outside the project",
+                why,
+                "Check temporary directory permissions and free disk space.",
+            )
+        };
+        let text = doc
+            .to_json_pretty()
+            .map_err(|e| unavailable(e.to_string()))?;
+        let len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        engine_scene::document::check_map_save_size(&text, crate::session::MAX_SCENE_BYTES)
+            .map_err(|e| {
+                issue(
+                    "journey_too_large",
+                    "scene",
+                    crate::session::MAX_SCENE_BYTES.to_string(),
+                    len.to_string(),
+                    &e.to_string(),
+                )
+            })?;
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).map_err(|e| unavailable(e.to_string()))?;
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("patina-journey-scene-{hex}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .create(&dir)
+                .map_err(|e| unavailable(e.to_string()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&dir).map_err(|e| unavailable(e.to_string()))?;
+        }
+        let file = dir.join("staged.scene.json");
+        let guard = Self {
+            dir,
+            file: file.clone(),
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut handle = opts.open(&file).map_err(|e| unavailable(e.to_string()))?;
+        handle
+            .write_all(text.as_bytes())
+            .and_then(|()| handle.sync_all())
+            .map_err(|e| unavailable(e.to_string()))?;
+        Ok(guard)
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.file
+    }
+}
+
+impl Drop for StagedSceneDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 pub(super) fn execute(root: &Path, request: &Launch) -> Result<Value, Value> {
     let unavailable = |why: String| {

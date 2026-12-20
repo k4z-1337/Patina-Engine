@@ -431,7 +431,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "playtest_bot_run",
-        "Run a registered fixed-tick 2D playtest scene. town-gate-closed reproduces the first failed crossing of a jammed gate. With execute permission, pass expected_revision and a journey of named checks and ordered inputs. A journey may request up to four captures, a crop and an entity. Use through_step to stop early, replay with the run ID, or bisect earlier runs. Request profile for timing evidence.",
+        "Run a registered fixed-tick 2D playtest scene. town-gate-closed reproduces the first failed crossing of a jammed gate. With execute permission, pass expected_revision and a journey of named checks and ordered inputs; unsaved in-memory scene edits on the open map are staged outside the project without writing to project files, while unsaved non-scene drafts or unreviewed crash recovery return journey_unsaved. A journey may request up to four captures, a crop and an entity. Use through_step to stop early, replay with the run ID, or bisect earlier runs. Request profile for timing evidence.",
     ),
     (
         "project_file_edit",
