@@ -467,6 +467,42 @@ fn bounds_must_fit_finite_f32_even_when_an_earlier_box_hits() {
 }
 
 #[test]
+fn strict_box_queries_keep_the_first_rejection_and_the_full_numeric_id() {
+    let ray = view().screen_to_ray(screen(0.5, 0.5)).unwrap().unwrap();
+    let valid = cube(1);
+    let mirrored = PickBox3d {
+        scale: DVec3::new(1., -1., 1.),
+        ..cube(u64::MAX)
+    };
+    let distant = PickBox3d {
+        position_m: DVec3::X * 10_001.,
+        ..cube(2)
+    };
+    for order in [[valid, mirrored, distant], [mirrored, valid, distant]] {
+        let failure = ray.closest_detailed(&order).unwrap_err();
+        assert_eq!(failure.entity, mirrored.entity);
+        assert_eq!(failure.error.code, "out_of_range");
+        assert_eq!(failure.error.path, "scale[1]");
+        assert_eq!(failure.error.got, "-1");
+        let legacy = ray.closest(&order).unwrap_err();
+        assert_eq!(legacy.got, "entity 18446744073709551615: -1");
+        assert_eq!(legacy.code, failure.error.code);
+        assert_eq!(legacy.path, failure.error.path);
+        assert_eq!(legacy.expected, failure.error.expected);
+        assert_eq!(legacy.hint, failure.error.hint);
+    }
+    let failure = ray.closest_detailed(&[distant, mirrored]).unwrap_err();
+    assert_eq!(failure.entity, distant.entity);
+    assert_eq!(failure.error.path, "position_m[0]");
+    assert_eq!(failure.error.got, "10001");
+    assert_eq!(
+        ray.closest_detailed(&[valid]).unwrap(),
+        ray.closest(&[valid]).unwrap()
+    );
+    assert_eq!(ray.closest_detailed(&[]).unwrap(), None);
+}
+
+#[test]
 fn axis_and_plane_intersections_are_clipped_and_reject_nearly_parallel_rays() {
     let anchor = DVec3::new(2., 0., 0.);
     let toward = |x| PickRay3d::new(DVec3::Z * 6., DVec3::new(x, 0., -6.), 20.).unwrap();
@@ -674,16 +710,94 @@ fn finite_direction_magnitude_does_not_change_ray_plane_or_axis_distances() {
 fn overflowing_anchor_offsets_report_structured_errors_instead_of_misses() {
     let ray = PickRay3d::new(DVec3::NEG_X * f64::MAX, DVec3::Y, 4.).unwrap();
     let anchor = DVec3::new(f64::MAX, 2., 0.);
-    for error in [
-        ray.plane_hit(anchor, DVec3::Y).unwrap_err(),
-        ray.axis_parameter(anchor, DVec3::X).unwrap_err(),
+    for (error, path) in [
+        (
+            ray.plane_hit(anchor, DVec3::Y).unwrap_err(),
+            "plane_offset_m",
+        ),
+        (
+            ray.axis_parameter(anchor, DVec3::X).unwrap_err(),
+            "axis_offset_m",
+        ),
     ] {
-        assert_eq!(error.code, "non_finite");
-        assert!(!error.path.is_empty());
+        assert_eq!((error.code, error.path), ("geometry_overflow", path));
+        assert_eq!(error.got, "[inf, 2, 0]");
         assert!(!error.expected.is_empty());
-        assert!(!error.got.is_empty());
         assert!(!error.hint.is_empty());
     }
+    let bad = ray.plane_hit(DVec3::NAN, DVec3::Y).unwrap_err();
+    assert_eq!((bad.code, bad.path), ("non_finite", "point_m"));
+    assert_eq!(ray.plane_hit(anchor, DVec3::Z).unwrap(), None);
+    assert_eq!(ray.axis_parameter(anchor, DVec3::Y).unwrap(), None);
+}
+
+#[test]
+fn overflowing_distances_are_distinct_from_bad_directions_and_misses() {
+    let ray = |dir| PickRay3d::new(DVec3::ZERO, dir, 2.).unwrap();
+    let oblique = DVec3::new(1., 2., 0.);
+    let plane = ray(DVec3::X)
+        .plane_hit(DVec3::Y * f64::MAX, oblique)
+        .unwrap_err();
+    let along_ray = ray(oblique)
+        .axis_parameter(DVec3::X * f64::MAX, DVec3::Y)
+        .unwrap_err();
+    // The closest point on the ray is in range at t=1. Only the final
+    // signed coordinate along the handle overflows.
+    let along_axis = ray(DVec3::Z)
+        .axis_parameter(DVec3::new(f64::MAX, f64::MAX, 1.), DVec3::X + DVec3::Y)
+        .unwrap_err();
+    for (error, path, got) in [
+        (plane, "plane_distance_m", "inf"),
+        (along_ray, "axis_ray_distance_m", "inf"),
+        (along_axis, "axis_parameter_m", "-inf"),
+    ] {
+        assert_eq!((error.code, error.path), ("geometry_overflow", path));
+        assert_eq!(error.got, got);
+    }
+    let bad = ray(DVec3::X)
+        .axis_parameter(DVec3::Y, DVec3::ZERO)
+        .unwrap_err();
+    assert_eq!((bad.code, bad.path), ("invalid_direction", "axis"));
+    assert_eq!(
+        ray(DVec3::X).plane_hit(DVec3::X * 3., oblique).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn overflowing_rotations_name_the_derived_coordinates() {
+    let rotation_xyzw = [0., 0., 0.6, 0.8];
+    let camera = View3d::new(
+        EditorPose3d {
+            position_m: [0.; 3],
+            rotation_xyzw,
+        },
+        aperture(),
+    );
+    let point = DVec3::new(f64::MAX, f64::MAX, 0.);
+    let local = camera.world_to_screen(point).unwrap_err();
+    assert_eq!(
+        (local.code, local.path),
+        ("geometry_overflow", "local_point_m")
+    );
+    assert!(local.got.contains("inf"));
+
+    let ray = PickRay3d::new(point, DVec3::Z, 1.).unwrap();
+    let item = PickBox3d {
+        rotation_xyzw,
+        ..cube(u64::MAX)
+    };
+    let error = ray.closest(&[item]).unwrap_err();
+    assert_eq!(
+        (error.code, error.path),
+        ("geometry_overflow", "local_origin_m")
+    );
+    assert!(error.got.starts_with("entity 18446744073709551615: "));
+    let failure = ray.closest_detailed(&[item]).unwrap_err();
+    assert_eq!(failure.entity, item.entity);
+    assert_eq!(failure.error.path, "local_origin_m");
+    assert_eq!(failure.error.code, "geometry_overflow");
+    assert_eq!(failure.error.got, local.got);
 }
 
 #[test]

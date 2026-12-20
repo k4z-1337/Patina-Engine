@@ -11596,19 +11596,23 @@ for reversed planes.
 A rendered picking comparison remains open. No navigation, camera
 command, Studio or MCP integration, or project format change is included.
 
-Before Studio or MCP calls this, settle the follow-ups from review (#5164).
-Very wide lenses (about 175 degrees and above) can report a far-plane ray
-end as off-screen, because the reprojection tolerance ignores lateral
-distance. Overflow inside derived coordinates is reported as a non-finite
-input. Pick-box errors carry the entity only inside `got`. One refused box,
-such as a mirrored scale, fails the whole `closest` call. A box that holds
-the camera always wins at distance 0. No test yet uses a near-unit,
-non-identity quaternion.
+On `codex-3d1-pick-diagnostics`, an overflow with finite inputs reports
+`geometry_overflow` at the derived coordinate, offset or distance.
+An invalid input coordinate still reports `non_finite` at the input.
+`PickRay3d::closest_detailed` returns a `PickError3d` with the full
+`SceneEntityId` and an unprefixed `ViewError`, including when the local
+ray origin overflows. Both strict calls return the first error in input
+order, even after a hit. `closest` keeps the entity prefix in `got`.
+
+Handling rejected boxes and boxes that contain the near-plane origin
+is the next step on this branch. Rotated-ray precision and near-unit
+rotation tests are separate work on `codex-3d1-ray-roundtrip`.
 
 Run `cargo test --locked -p engine_scene --lib viewport::geometry3d`
-and repeat with `--target wasm32-wasip1` under Wasmtime. All 28 geometry
-cases passed on each target, as did the 13 existing `--test viewport`
-and 15 `--test rotation` cases. The default 2D `sprites.wasm` matched
+and repeat with `--target wasm32-wasip1` under Wasmtime. All 31 geometry
+cases passed on both targets with the new diagnostics.
+On the original geometry commit, 13 `--test viewport` and 15
+`--test rotation` cases passed. The default 2D `sprites.wasm` matched
 `7fef8bec` in all 19 sections and all 6,407,034 bytes. Preserve the
 explicit coordinate diagnostics and inline camera constructors when
 checking this baseline. Earlier variants shifted compiler-generated

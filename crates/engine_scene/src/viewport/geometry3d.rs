@@ -60,6 +60,33 @@ fn finite_xyz(path: &'static str, v: DVec3) -> Result<(), ViewError> {
     )
 }
 
+// The caller already supplied finite inputs. Point at the calculation
+// that failed, so a client can distinguish it from an invalid coordinate.
+fn finite_result(
+    path: &'static str,
+    valid: bool,
+    got: impl std::fmt::Display,
+) -> Result<(), ViewError> {
+    if !valid {
+        return Err(error(
+            "geometry_overflow",
+            path,
+            "a finite result in metres",
+            got.to_string(),
+            "Move the origin closer or reduce the coordinate range.",
+        ));
+    }
+    Ok(())
+}
+
+fn finite_result_xyz(path: &'static str, v: DVec3) -> Result<(), ViewError> {
+    finite_result(
+        path,
+        v.is_finite(),
+        format_args!("[{}, {}, {}]", v.x, v.y, v.z),
+    )
+}
+
 fn bounded(path: &'static str, v: f64, lo: f64, hi: f64) -> Result<f32, ViewError> {
     finite(path, v.is_finite(), v)?;
     if !(lo..=hi).contains(&v) {
@@ -379,7 +406,7 @@ impl DisplayedView3d {
     pub fn world_to_screen(&self, point_m: DVec3) -> Result<Option<DVec2>, ViewError> {
         finite_xyz("point_m", point_m)?;
         let local = self.rotation.conjugate() * (point_m - self.eye);
-        finite_xyz("point_m", local)?;
+        finite_result_xyz("local_point_m", local)?;
         let depth = -local.z;
         // Subtracting the eye from a world-space ray endpoint can lose
         // low bits (10 - (10 - 0.1) < 0.1). Allow roundoff at the scale
@@ -450,43 +477,37 @@ pub struct PickBox3d {
 
 impl PickBox3d {
     fn basis(&self) -> Result<DQuat, ViewError> {
-        let check = || {
-            for (path, value) in ["scale[0]", "scale[1]", "scale[2]"]
-                .into_iter()
-                .zip(self.scale.to_array())
-            {
-                bounded(path, value, 0.001, 10_000.)?;
-            }
-            if !self.local_min.cmple(self.local_max).all()
-                || f32_of(self.local_min.abs().max_element()).is_none()
-                || f32_of(self.local_max.abs().max_element()).is_none()
-            {
-                return Err(error(
-                    "invalid_local_bounds",
-                    "local_bounds",
-                    "ordered finite f32 corners",
-                    format!(
-                        "[{}, {}, {}]..[{}, {}, {}]",
-                        self.local_min.x,
-                        self.local_min.y,
-                        self.local_min.z,
-                        self.local_max.x,
-                        self.local_max.y,
-                        self.local_max.z
-                    ),
-                    "Recompute the mesh's local bounds.",
-                ));
-            }
-            EditorPose3d {
-                position_m: self.position_m.to_array(),
-                rotation_xyzw: self.rotation_xyzw,
-            }
-            .basis()
-        };
-        check().map_err(|mut e| {
-            e.got = format!("entity {}: {}", self.entity.0, e.got);
-            e
-        })
+        for (path, value) in ["scale[0]", "scale[1]", "scale[2]"]
+            .into_iter()
+            .zip(self.scale.to_array())
+        {
+            bounded(path, value, 0.001, 10_000.)?;
+        }
+        if !self.local_min.cmple(self.local_max).all()
+            || f32_of(self.local_min.abs().max_element()).is_none()
+            || f32_of(self.local_max.abs().max_element()).is_none()
+        {
+            return Err(error(
+                "invalid_local_bounds",
+                "local_bounds",
+                "ordered finite f32 corners",
+                format!(
+                    "[{}, {}, {}]..[{}, {}, {}]",
+                    self.local_min.x,
+                    self.local_min.y,
+                    self.local_min.z,
+                    self.local_max.x,
+                    self.local_max.y,
+                    self.local_max.z
+                ),
+                "Recompute the mesh's local bounds.",
+            ));
+        }
+        EditorPose3d {
+            position_m: self.position_m.to_array(),
+            rotation_xyzw: self.rotation_xyzw,
+        }
+        .basis()
     }
 }
 
@@ -505,6 +526,15 @@ pub struct Hit3d {
     pub entity: SceneEntityId,
     pub distance_m: f64,
     pub point_m: DVec3,
+}
+
+/// A rejected box. The ID is separate from the offending value in `error.got`.
+#[derive(Debug, thiserror::Error)]
+#[error("entity {}: {error}", .entity.0)]
+pub struct PickError3d {
+    pub entity: SceneEntityId,
+    #[source]
+    pub error: ViewError,
 }
 
 fn direction(path: &'static str, vector: DVec3) -> Result<DVec3, ViewError> {
@@ -581,9 +611,9 @@ impl PickRay3d {
             return Ok(None);
         }
         let offset = point_m - self.origin_m;
-        finite_xyz("point_m", offset)?;
+        finite_result_xyz("plane_offset_m", offset)?;
         let t = n.dot(offset) / denom;
-        finite("plane_hit", t.is_finite(), t)?;
+        finite_result("plane_distance_m", t.is_finite(), t)?;
         Ok(self.on_segment(t).map(|t| self.point_at(t)))
     }
 
@@ -601,21 +631,21 @@ impl PickRay3d {
             return Ok(None);
         }
         let offset = point_m - self.origin_m;
-        finite_xyz("point_m", offset)?;
+        finite_result_xyz("axis_offset_m", offset)?;
         let t = transverse.dot(unit.cross(offset)) / denom;
-        finite("axis_parameter", t.is_finite(), t)?;
+        finite_result("axis_ray_distance_m", t.is_finite(), t)?;
         let Some(t) = self.on_segment(t) else {
             return Ok(None);
         };
         let distance = (self.direction * t - offset).dot(unit);
-        finite("axis_parameter", distance.is_finite(), distance)?;
+        finite_result("axis_parameter_m", distance.is_finite(), distance)?;
         Ok(Some(distance))
     }
 
     fn entry(self, item: &PickBox3d) -> Result<Option<f64>, ViewError> {
         let inverse = item.basis()?.conjugate();
         let origin = inverse * (self.origin_m - item.position_m);
-        finite_xyz("origin_m", origin)?;
+        finite_result_xyz("local_origin_m", origin)?;
         let delta = inverse * self.direction;
         // Positive scales preserve ordering. Scale the bounds once, keeping
         // the ray in metres. Dividing both ray terms by scale can turn a
@@ -648,10 +678,26 @@ impl PickRay3d {
 
     /// Pick the nearest eligible box supplied by the caller. Touching a face
     /// counts, including at the origin. Equal distances prefer the lower ID.
+    /// The first invalid box fails the entire query, even after a hit.
+    /// Use [`Self::closest_detailed`] to get its ID separately.
     pub fn closest(self, boxes: &[PickBox3d]) -> Result<Option<Hit3d>, ViewError> {
+        self.closest_detailed(boxes).map_err(|failure| {
+            // Keep the original ViewError signature and entity prefix.
+            let mut error = failure.error;
+            error.got = format!("entity {}: {}", failure.entity.0, error.got);
+            error
+        })
+    }
+
+    /// The same strict query as [`Self::closest`], with a typed ID on failure.
+    pub fn closest_detailed(self, boxes: &[PickBox3d]) -> Result<Option<Hit3d>, PickError3d> {
         let mut best: Option<Hit3d> = None;
         for item in boxes {
-            if let Some(distance_m) = self.entry(item)?
+            let entry = self.entry(item).map_err(|error| PickError3d {
+                entity: item.entity,
+                error,
+            })?;
+            if let Some(distance_m) = entry
                 && best.is_none_or(|old| {
                     distance_m < old.distance_m
                         || (distance_m == old.distance_m && item.entity < old.entity)
