@@ -815,6 +815,10 @@ impl ProjectExplorerState {
             .iter()
             .map(|tab| {
                 let p = tab.canonical_path();
+                // It has no file: the tab says what it is, as its row does.
+                if p == BUILT_IN_LIBRARY {
+                    return "Built-in behaviors".to_owned();
+                }
                 let base = p.rsplit('/').next().unwrap_or(p);
                 if basename_counts.get(base).copied().unwrap_or(0) > 1 {
                     // Include immediate parent folder to disambiguate!

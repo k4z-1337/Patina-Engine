@@ -9201,6 +9201,11 @@ pub(crate) mod place_browser_tests {
 
         // The built-in behaviors say why they are locked and copy one in.
         studio.open_project_file(engine_scene::project_files::BUILT_IN_LIBRARY);
+        let at = studio.files.active_tab;
+        assert_eq!(
+            studio.files.disambiguated_tab_titles()[at],
+            "Built-in behaviors"
+        );
         let mut window = studio_window();
         window.wait(&mut studio, 2);
         assert!(
