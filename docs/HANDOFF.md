@@ -27,8 +27,8 @@ check and physical GPU coverage remain separate and unverified here.
 **Next.** Main has no 3D project format or Studio and MCP authoring
 loop yet. Review the shared scene and prefab upgrades separately. Since C1.4a the
 registry enforces the scene's creation-only space and the unit-quaternion
-check, and since C1.4b creation-only component fields and components (on branch
-`claude-c1-4b-creation-only`, item 430). Both Studio and MCP must
+check, and since C1.4b creation-only component fields and components (on main
+at `d0d39012`, item 430). Both Studio and MCP must
 use the same commands for selection, editing, validation, dry-run and
 undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
@@ -11171,10 +11171,10 @@ Notes for `claude-c1-space-policy`:
 - **Tighter quaternion check.** No built-in component uses `Quat`, and game `Quat` fields exist only since `7f4ef126`, unreleased. A stored quaternion whose squared norm is in (1e-4, about 2e-4] from 1 used to be accepted; it still opens and is not rewritten, but validation, Play, preview, prefab save and export refuse it with `quat_not_unit`.
 - **`space` on v3 maps.** Any `properties.space` used to be writable and removable through the bus and now is not. Existing files still open. A stray value already stored in a v3 map stays locked and `scene_validate` does not flag it (Peter #4889 Q5, accepted); S2 reports it as `legacy_space_conflict` (#4576 #20).
 - **For S2 and later work.** New `FieldSpec` literals end with `..FieldSpec::BASE`. S2 moves `SPACE` from `RESERVED` into `FIELDS` with scene v4. `PREFAB_SPACE` is defined for S2's prefab save and nothing raises it yet. At rebase Codex takes his `document/space.rs`, drops his `field == "space"` hunk in `metadata.rs`, and adapts `tests/space_immutable.rs` to `FieldInvalid` with `FieldDetail::SceneSpaceImmutable`.
-- **C1.4b.** Done on branch `claude-c1-4b-creation-only`; see its notes below.
+- **C1.4b.** Landed in main at `d0d39012`; see its notes below.
 - **Tests.** `tests/space_policy.rs` (both doors × stored {absent, `2d`, `3d`} × {set `2d`, set `3d`, set null, remove}, previewed and applied), `command_bus::tests::studio_and_transactions_check_a_quaternion_by_its_squared_norm` and `…refuse_every_space_edit` (CI Wasmtime coverage through `--lib command_bus`, now 9 tests), `ldtk::tests::ldtk_checks_a_creation_only_property_at_import_and_reimport_keeps_it`, stdio `scene_space::` and `create_map::ldtk_level_fields_cannot_lock_in_a_creation_only_property_on_either_door`, and the discovery spec tests. `tests/space_policy.rs` is not in CI's wasip1 list (ci.yml unchanged, #4637 item 5); it passes locally under Wasmtime.
 
-Notes for `claude-c1-4b-creation-only` (C1.4b, on its branch, not merged):
+Notes for `claude-c1-4b-creation-only` (C1.4b, landed in main at `d0d39012` through PR #4 after 34 of 34 hosted checks):
 - **What it enforces.** `ComponentDescriptor` gains `edit` (`EditPolicy`) and `validate_resolved`, and ends every literal with `..ComponentDescriptor::BASE`. `check_set`, `check_add` and `check_remove` decide from the descriptor, never from a name. `component.set`, `component.remove`, `entities.move`, the prefab draft edits and Studio's Inspector in Play call them. `entity.spawn` chooses the values; delete, undo and redo are unaffected.
 - **Removal.** `component.remove` is refused only while the entity's own object stores a creation-only field. Spawning then setting the field in one transaction is refused: put the value in the spawn.
 - **Prefabs.** `add_component` leaves creation-only fields out, and `EntityRecord::resolve_components` fills a missing one from the component's defaults. Nothing built in is creation-only, so resolved output is unchanged.
