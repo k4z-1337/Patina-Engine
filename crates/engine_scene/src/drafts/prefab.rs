@@ -86,6 +86,13 @@ impl PrefabDraft {
         self.reload_revision == Some(self.revision)
     }
 
+    /// Whether a crash-recovery copy of the draft's unsaved edits exists: read back when it
+    /// opened, or written by autosave since.
+    #[cfg(not(target_family = "wasm"))]
+    pub const fn has_recovery_copy(&self) -> bool {
+        self.recovery.is_some()
+    }
+
     /// The prefab with its edits.
     pub const fn value(&self) -> &PrefabDocument {
         &self.value

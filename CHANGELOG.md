@@ -4,6 +4,8 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Studio's Console now says "An agent edited prefab" when an agent opens and
+  edits a prefab between the same two frames; it showed only the open before.
 - Live Studio Play stepping, unsaved playtest journey staging, and debugger
   spawn/speed parity over MCP (Slice 2, `F1-P1`):
   - `viewport` gains `{"play": {...}}` (`+0 B` on legacy single-page

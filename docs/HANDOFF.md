@@ -35,6 +35,8 @@ undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
 reviewing images and frame budgets. Weather and the showcase wait.
 
+**Prefab Console line race (#5385, #5387), branch `claude-prefab-pump-log`.** Hosted CI on main `862301ba` failed once in `studio_session::the_person_and_an_agent_share_unsaved_prefab_drafts`: when an agent's `prefab_read` and `prefab_edit` were served in one Studio pump, `after_foreign_prefabs` logged only "An agent opened prefab" and dropped "An agent edited prefab". A newly opened draft that is already dirty now logs both, as loop points already did; a draft whose unsaved edits came back from a crash-recovery copy (`PrefabDraft::has_recovery_copy`) still logs only the open. Two `live_session::prefab_tests` cover it without thread timing.
+
 **Hosted apt repair (#5368), branch `claude-ci-apt-microsoft-403`.** The Patina download run on `b2d51800` failed before any build: the GitHub `ubuntu-24.04` image ships a `packages.microsoft.com` apt source that returned 403, so `apt-get update` exited 100. Every Linux step that runs `apt-get update` (release, CI, Browser 2D, 2D performance, render bench package) now first deletes any apt source naming `packages.microsoft.com`; Patina installs nothing from it. The `grep` is guarded with `|| true` because release and render bench steps run under `bash -eo pipefail`, where a runner image without that source would otherwise fail the step. Package lists and step order are unchanged. Proof is the next hosted download run on main.
 
 **Studio cold-start project root, unrooted save and CLI destination parity, on main since T-315 (`2fd7c54e`).**

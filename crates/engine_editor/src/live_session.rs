@@ -652,6 +652,15 @@ impl StudioState {
                 // Revisions are unique: one held before under another path is a moved draft.
                 if !before.values().any(|(old, ..)| old == rev) {
                     lines.push(format!("An agent opened prefab `{rel}`."));
+                    // The agent's edit can land in the pump that opened the draft. Edits read
+                    // back from a crash-recovery copy are not the agent's.
+                    if self
+                        .prefab_drafts
+                        .get(rel)
+                        .is_some_and(|d| d.dirty() && !d.has_recovery_copy())
+                    {
+                        lines.push(format!("An agent edited prefab `{rel}`."));
+                    }
                 }
                 continue;
             };
@@ -1518,6 +1527,104 @@ mod loop_tests {
         assert_eq!(
             log_new_loop(draft),
             ["An agent recovered loop points for `bell.wav`."]
+        );
+    }
+}
+
+#[cfg(test)]
+mod prefab_tests {
+    use super::*;
+    use engine_scene::{
+        PrefabDocument, PrefabRegistry,
+        drafts::{PrefabDrafts, PrefabOp},
+    };
+
+    const CRATE: &str = "prefabs/crate.prefab.json";
+
+    fn crate_prefab(studio: &StudioState) -> PrefabDocument {
+        let collider = studio.registry.get("engine.collider2d").unwrap();
+        PrefabDocument::new("prop.crate", "Crate", "Props")
+            .with_component("engine.collider2d", (collider.default_json)())
+    }
+
+    fn sensor(drafts: &mut PrefabDrafts, studio: &StudioState) {
+        let op = PrefabOp::Field {
+            component: "engine.collider2d".into(),
+            field: "sensor".into(),
+            value: json!(true),
+        };
+        drafts
+            .apply(CRATE, None, op, &studio.registry, None, false)
+            .unwrap();
+    }
+
+    /// The Console lines for prefab drafts that appeared in one pump, as `drafts` holds them.
+    fn log_new_prefabs(
+        studio: &mut StudioState,
+        open: impl FnOnce(&mut PrefabDrafts, &StudioState),
+    ) -> Vec<String> {
+        let mut drafts = PrefabDrafts::new();
+        open(&mut drafts, studio);
+        studio.prefab_drafts = drafts;
+        studio.console.clear();
+        studio.after_foreign_prefabs(&BTreeMap::new());
+        std::mem::take(&mut studio.console)
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect()
+    }
+
+    /// An agent that opens and edits a prefab in one pump is shown doing both, however its
+    /// requests fell between Studio's frames.
+    #[test]
+    fn prefab_opened_and_edited_in_one_pump_logs_both() {
+        let mut studio = StudioState::new_with_sample();
+        let opened = log_new_prefabs(&mut studio, |drafts, studio| {
+            drafts.hold(CRATE, crate_prefab(studio), false);
+        });
+        assert_eq!(
+            opened,
+            ["An agent opened prefab `prefabs/crate.prefab.json`."]
+        );
+        let edited = log_new_prefabs(&mut studio, |drafts, studio| {
+            drafts.hold(CRATE, crate_prefab(studio), false);
+            sensor(drafts, studio);
+        });
+        assert_eq!(
+            edited,
+            [
+                "An agent opened prefab `prefabs/crate.prefab.json`.",
+                "An agent edited prefab `prefabs/crate.prefab.json`.",
+            ]
+        );
+    }
+
+    /// Unsaved edits read back from a crash-recovery copy are not called the agent's.
+    #[test]
+    fn prefab_opened_from_recovery_is_not_an_agent_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut studio = StudioState::new_with_sample();
+        let file = root.join(CRATE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        crate_prefab(&studio).save_to_path(&file).unwrap();
+        let mut previous = PrefabDrafts::new();
+        previous
+            .open(root, CRATE, &PrefabRegistry::new(), "prop.crate")
+            .unwrap();
+        sensor(&mut previous, &studio);
+        assert!(previous.write_recovery_under(root).is_empty());
+
+        let lines = log_new_prefabs(&mut studio, |drafts, _| {
+            let opened = drafts
+                .open(root, CRATE, &PrefabRegistry::new(), "prop.crate")
+                .unwrap();
+            assert!(opened.recovered);
+            assert!(drafts.get(CRATE).unwrap().dirty());
+        });
+        assert_eq!(
+            lines,
+            ["An agent opened prefab `prefabs/crate.prefab.json`."]
         );
     }
 }
