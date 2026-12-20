@@ -10861,23 +10861,30 @@ fn menu_answer_pair_in_studio_play() {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[test]
 fn lexical_clean_non_symlink_parents_absorbs_root_parents_and_preserves_non_dirs() {
-    let holder = tempfile::tempdir().unwrap();
-    let real_sub = holder.path().join("sub");
+    let holder_dir = tempfile::tempdir().unwrap();
+    // The temporary folder can sit under a symlink (macOS `/var` -> `private/var`), which the
+    // cleaner rightly keeps `..` after, so climb from its real path. Windows keeps the path as
+    // given: `canonicalize` there returns a verbatim `\\?\` path, where `/` is no separator.
+    #[cfg(unix)]
+    let holder = holder_dir.path().canonicalize().unwrap();
+    #[cfg(not(unix))]
+    let holder = holder_dir.path().to_path_buf();
+    let real_sub = holder.join("sub");
     std::fs::create_dir_all(&real_sub).unwrap();
-    let reg_file = holder.path().join("map.scene.json");
+    let reg_file = holder.join("map.scene.json");
     std::fs::write(&reg_file, b"{}").unwrap();
 
     // Popping a real existing directory cleans lexically; non-dirs (regular files and missing
     // folders) keep `..` so OS ENOTDIR / ENOENT and `folder_once_created` behave identically.
     assert_eq!(
         lexical_clean_non_symlink_parents(&real_sub.join("../scenes/copy.scene.json")),
-        holder.path().join("scenes/copy.scene.json")
+        holder.join("scenes/copy.scene.json")
     );
     assert_eq!(
         lexical_clean_non_symlink_parents(&reg_file.join("../other.scene.json")),
         reg_file.join("../other.scene.json")
     );
-    let missing_sub = holder.path().join("missing_dir");
+    let missing_sub = holder.join("missing_dir");
     assert_eq!(
         lexical_clean_non_symlink_parents(&missing_sub.join("../other.scene.json")),
         missing_sub.join("../other.scene.json")
@@ -10901,13 +10908,15 @@ fn lexical_clean_non_symlink_parents_absorbs_root_parents_and_preserves_non_dirs
             lexical_clean_non_symlink_parents(Path::new("/../../../tmp/copy.scene.json")),
             PathBuf::from("/tmp/copy.scene.json")
         );
+        // Two more `..` than the real folder is deep, so the last two are dropped at the root.
+        let climb = "../".repeat(real_sub.components().count() + 2);
         assert_eq!(
             lexical_clean_non_symlink_parents(
-                &real_sub.join("../../../../../../../../../../tmp/copy.scene.json"),
+                &real_sub.join(format!("{climb}tmp/copy.scene.json"))
             ),
             PathBuf::from("/tmp/copy.scene.json")
         );
-        let link = holder.path().join("alias");
+        let link = holder.join("alias");
         std::os::unix::fs::symlink(&real_sub, &link).unwrap();
         assert_eq!(
             lexical_clean_non_symlink_parents(&link.join("../other.scene.json")),
