@@ -553,6 +553,19 @@ impl BloomChain {
     pub(crate) fn allocations(&self) -> u64 {
         self.allocations
     }
+
+    /// The bind group holds the previous colour view alive even while
+    /// bloom is disabled. A new surface has a different target generation.
+    #[cfg(feature = "mesh3d")]
+    pub(crate) fn retain_source(&mut self, generation: u64) {
+        if self
+            .post_src_bg
+            .as_ref()
+            .is_some_and(|(id, _)| *id != generation)
+        {
+            self.post_src_bg = None;
+        }
+    }
 }
 
 #[cfg(feature = "mesh3d")]

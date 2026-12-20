@@ -622,6 +622,10 @@ impl PostStack {
 
         #[cfg(feature = "mesh3d")]
         {
+            // Native frames keep the post target active even without bloom.
+            if let Some(chain) = self.bloom.as_mut() {
+                chain.retain_source(core.target.generation());
+            }
             self.native_3d = f.native_3d;
             if f.native_3d && has_lights {
                 self.overlay

@@ -158,6 +158,63 @@ impl Fixture {
     }
 }
 
+#[test]
+#[cfg_attr(not(engine_gpu_tests), ignore = "needs a GPU: set ENGINE_GPU_TESTS=1")]
+fn gpu_m7_resize_releases_the_bloom_source_even_when_bloom_is_disabled() {
+    let mut f = Fixture::new(AssetServer::new(""));
+    f.world.spawn((camera(native(1., 1)), Transform::IDENTITY));
+    let look = LookSettings {
+        bloom: BloomSettings {
+            enabled: true,
+            levels: 1,
+            threshold: 0.5,
+            intensity: 0.25,
+            ..BloomSettings::default()
+        },
+        ..LookSettings::default()
+    };
+    // Count only host-held bind groups, independent of outstanding GPU work.
+    // The fixture owns its own instance. Change only the bars, keeping the
+    // same scene, aperture, upscale, render scale and shader paths.
+    let bindings = |f: &Fixture| {
+        f.renderer
+            .gpu()
+            .instance
+            .generate_report()
+            .unwrap()
+            .hub
+            .bind_groups
+            .num_kept_from_user
+    };
+    let smaller = UVec2::new(139, 95);
+    for size in [smaller, OUTPUT] {
+        f.res.insert(look.clone());
+        assert!(f.draw().rendered);
+        assert_eq!(f.renderer.look_stats().bloom_levels, 1);
+        f.res.remove::<LookSettings>();
+        assert!(f.draw().rendered);
+        assert_eq!(f.renderer.look_stats().bloom_levels, 0);
+        let cached = bindings(&f);
+        let old = f.renderer.post_target().unwrap().generation();
+
+        f.out = target(&f.renderer, size);
+        let resized = f.draw();
+        assert!(resized.rendered && resized.native_target_error.is_none());
+        assert_eq!(resized.output_size, size);
+        assert_ne!(old, f.renderer.post_target().unwrap().generation());
+        assert_eq!(f.renderer.look_stats().bloom_levels, 0);
+        assert_eq!(
+            bindings(&f) + 1,
+            cached,
+            "superseded bloom input still bound"
+        );
+        let dark = f.read(&f.out);
+        assert!(f.draw().rendered);
+        assert_eq!(f.read(&f.out), dark);
+        assert_eq!(bindings(&f) + 1, cached);
+    }
+}
+
 fn pixel(image: &[u8], x: u32, y: u32) -> [u8; 4] {
     assert!(x < OUTPUT.x && y < OUTPUT.y);
     let pos = usize::try_from((y * OUTPUT.x + x) * 4).unwrap();
