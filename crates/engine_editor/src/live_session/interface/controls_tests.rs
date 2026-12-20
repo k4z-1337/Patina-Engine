@@ -951,3 +951,681 @@ fn an_agent_lease_never_locks_the_person_out_of_local_view_controls() {
         writer.close(studio);
     });
 }
+
+#[test]
+fn new_scene_and_document_open_keep_first_steps_and_activate_tab_with_undo() {
+    const SECOND: &str = "scenes/second.scene.json";
+    const GUIDE: &str = "behaviors/guide.pscript";
+    hosted(false, |studio, sessions| {
+        let mut writer = Client::connect(studio, sessions, "artist", true);
+        super::publish(studio, FIRST);
+        let initial = writer.read(studio);
+        assert_eq!(initial["studio_controls"]["active_tab"], true);
+        assert_eq!(
+            initial["display"]["first_steps"],
+            initial["display"]["studio"]["first_steps"]
+        );
+        assert_eq!(
+            initial["studio_controls_schema"]["properties"]["active_tab"]["type"],
+            "boolean"
+        );
+
+        let created = writer.rpc(
+            studio,
+            "tools/call",
+            json!({
+                "name": "project_file_edit",
+                "arguments": {
+                    "op": "new_scene",
+                    "new_name": "Second",
+                    "tile_size": 32,
+                    "expected_revision": initial["revision"],
+                    "dry_run": false
+                }
+            }),
+        );
+        assert_eq!(created["isError"], false, "{created}");
+        let opened = writer.rpc(
+            studio,
+            "tools/call",
+            json!({
+                "name": "project_file_edit",
+                "arguments": {
+                    "op": "open",
+                    "path": SECOND,
+                    "expected_revision": initial["revision"],
+                    "dry_run": false
+                }
+            }),
+        );
+        assert_eq!(opened["isError"], false, "{opened}");
+        assert_eq!(studio.current_map_path(), MAIN);
+        let mut viewer = Client::connect(studio, sessions, "viewer", false);
+
+        // While the newly opened map is parked in a background tab, display.studio and
+        // studio_controls are null, while display.first_steps stays readable.
+        let parked = viewer.read(studio);
+        absent(&parked, SECOND);
+        assert_eq!(parked["studio_controls"], Value::Null);
+        assert_eq!(parked["display"]["first_steps"]["version"], 1);
+        assert_eq!(parked["display"]["first_steps"]["completed"], 1);
+        assert_eq!(parked["display"]["first_steps"]["total"], 7);
+
+        let bad_false = writer.viewport(
+            studio,
+            request(&parked, controls(json!({"active_tab": false})), false),
+            false,
+        );
+        assert_eq!(bad_false["code"], "invalid_view_batch", "{bad_false}");
+        assert_eq!(bad_false["path"], "ops[0].controls.active_tab");
+        assert_eq!(bad_false["mutated"], false);
+
+        let bad_mixed = writer.viewport(
+            studio,
+            request(
+                &parked,
+                controls(json!({"active_tab": true, "theme": "light"})),
+                false,
+            ),
+            false,
+        );
+        assert_eq!(bad_mixed["code"], "invalid_view_batch", "{bad_mixed}");
+        assert_eq!(bad_mixed["mutated"], false);
+
+        let unavailable = writer.viewport(
+            studio,
+            request(&parked, controls(json!({"theme": "light"})), false),
+            false,
+        );
+        assert_eq!(unavailable["code"], "studio_unavailable", "{unavailable}");
+
+        studio.start_play().unwrap();
+        for dry_run in [true, false] {
+            let busy = writer.viewport(
+                studio,
+                request(&parked, controls(json!({"active_tab": true})), dry_run),
+                false,
+            );
+            assert_eq!(busy["code"], "document_busy", "{busy}");
+            assert_eq!(busy["mutated"], false);
+        }
+        studio.stop_play();
+
+        let preview = viewer.viewport(
+            studio,
+            request(&parked, controls(json!({"active_tab": true})), true),
+            true,
+        );
+        assert_eq!(preview["studio_controls"]["active_tab"], true);
+        assert_eq!(preview["view_revision"], "0");
+        assert_eq!(studio.current_map_path(), MAIN);
+        assert_eq!(
+            viewer.viewport(
+                studio,
+                request(&parked, controls(json!({"active_tab": true})), false),
+                false
+            )["code"],
+            "permission_denied"
+        );
+
+        let focused = writer.viewport(
+            studio,
+            request(&parked, controls(json!({"active_tab": true})), false),
+            true,
+        );
+        assert_eq!(focused["studio_controls"]["active_tab"], true);
+        assert_eq!(focused["view_revision"], "1");
+        assert_eq!(focused["can_undo"], true);
+        assert_eq!(studio.current_map_path(), SECOND);
+
+        super::publish(studio, FIRST + 1);
+        let live = viewer.read(studio);
+        assert_eq!(live["display"]["studio"]["project"]["path"], SECOND);
+        assert_eq!(live["display"]["studio"]["workspace"]["active_tab"], SECOND);
+        assert_eq!(
+            live["display"]["studio"]["first_steps"],
+            live["display"]["first_steps"]
+        );
+
+        // Studio's own View -> Undo view change returns to the previous tab too.
+        studio
+            .apply_viewport(&[engine_scene::viewport::ViewportOp::Undo {}], 1, false)
+            .unwrap();
+        assert_eq!(studio.current_map_path(), MAIN);
+        let back_to_main = viewer.read(studio);
+        absent(&back_to_main, SECOND);
+        assert_eq!(back_to_main["studio_controls"], Value::Null);
+        assert_eq!(back_to_main["view_revision"], "2");
+        assert_eq!(back_to_main["can_redo"], true);
+
+        let redone = writer.viewport(
+            studio,
+            request(&back_to_main, json!({"op": "viewport.redo"}), false),
+            true,
+        );
+        assert_eq!(redone["studio_controls"]["active_tab"], true);
+        assert_eq!(redone["view_revision"], "3");
+        assert_eq!(studio.current_map_path(), SECOND);
+
+        // Focusing the active map over a Script tab and undoing restores the Script tab,
+        // then undoing again returns to MAIN.
+        studio.open_project_file(GUIDE);
+        assert_eq!(studio.current_map_path(), SECOND);
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            GUIDE
+        );
+        let behind_script = viewer.read(studio);
+        assert_eq!(behind_script["studio_controls"]["active_tab"], false);
+        let over_script = writer.viewport(
+            studio,
+            request(&behind_script, controls(json!({"active_tab": true})), false),
+            true,
+        );
+        assert_eq!(over_script["studio_controls"]["active_tab"], true);
+        assert_eq!(over_script["view_revision"], "4");
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            SECOND
+        );
+
+        let back_to_script = writer.viewport(
+            studio,
+            request(&over_script, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(back_to_script["tab_restored"], true);
+        assert_eq!(back_to_script["studio_controls"]["active_tab"], false);
+        assert_eq!(back_to_script["view_revision"], "5");
+        assert_eq!(studio.current_map_path(), SECOND);
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            GUIDE
+        );
+        let after_undo_read = viewer.read(studio);
+        assert_eq!(after_undo_read["studio_controls"]["active_tab"], false);
+
+        let parked_again = writer.viewport(
+            studio,
+            request(&after_undo_read, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(parked_again["tab_restored"], true);
+        assert_eq!(parked_again["studio_controls"], Value::Null);
+        assert_eq!(parked_again["view_revision"], "6");
+        assert_eq!(parked_again["can_redo"], true);
+        assert_eq!(studio.current_map_path(), MAIN);
+
+        let log = actions(&mut viewer, studio);
+        assert_eq!(log[0]["label"], "Studio map tab");
+        assert_eq!(log[0]["tier"], "write");
+        viewer.close(studio);
+        writer.close(studio);
+    });
+}
+
+#[test]
+fn closed_or_discarded_tab_returns_never_block_view_undo_and_previews_stay_side_effect_free() {
+    const GUIDE: &str = "behaviors/guide.pscript";
+    hosted(false, |studio, sessions| {
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        super::publish(studio, FIRST);
+        let before = viewer.read(studio);
+        assert_eq!(before["studio_controls"]["grid"], true);
+        assert_eq!(before["studio_controls"]["active_tab"], true);
+
+        // 1. Finding 2: Record an older grid view change, focus MAIN over GUIDE, then close GUIDE.
+        // Undoing the tab-focus entry reports tab_restored: false (previous_tab_closed) without
+        // moving focus or blocking the older grid view change behind it.
+        let grid_off = writer.viewport(
+            studio,
+            request(&before, controls(json!({"grid": false})), false),
+            true,
+        );
+        assert_eq!(grid_off["studio_controls"]["grid"], false);
+        assert_eq!(grid_off["view_revision"], "1");
+
+        studio.open_project_file(GUIDE);
+        let covered = viewer.read(studio);
+        assert_eq!(covered["studio_controls"]["active_tab"], false);
+        let refocused = writer.viewport(
+            studio,
+            request(&covered, controls(json!({"active_tab": true})), false),
+            true,
+        );
+        assert_eq!(refocused["studio_controls"]["active_tab"], true);
+        assert_eq!(refocused["view_revision"], "2");
+
+        let guide_idx = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == GUIDE)
+            .expect("GUIDE tab open");
+        studio.request_close_tab(guide_idx);
+        assert!(
+            !studio
+                .files
+                .open_tabs
+                .iter()
+                .any(|t| t.canonical_path() == GUIDE)
+        );
+
+        let preview_closed = viewer.viewport(
+            studio,
+            request(&refocused, json!({"op": "viewport.undo"}), true),
+            true,
+        );
+        assert_eq!(preview_closed["tab_restored"], false);
+        assert_eq!(preview_closed["tab_return_reason"], "previous_tab_closed");
+        assert!(
+            preview_closed["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("would undo")),
+            "{preview_closed}"
+        );
+        assert_eq!(preview_closed["studio_controls"]["active_tab"], true);
+        assert_eq!(preview_closed["view_revision"], "2");
+
+        let undone_closed = writer.viewport(
+            studio,
+            request(&refocused, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(undone_closed["tab_restored"], false);
+        assert_eq!(undone_closed["tab_return_reason"], "previous_tab_closed");
+        assert!(
+            undone_closed["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("was undone")),
+            "{undone_closed}"
+        );
+        assert_eq!(undone_closed["studio_controls"]["active_tab"], true);
+        assert_eq!(undone_closed["view_revision"], "3");
+        assert_eq!(undone_closed["can_undo"], true);
+
+        let undone_grid = writer.viewport(
+            studio,
+            request(&undone_closed, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(undone_grid["tab_restored"], Value::Null);
+        assert_eq!(undone_grid["studio_controls"]["grid"], true);
+        assert_eq!(undone_grid["view_revision"], "4");
+        assert!(studio.camera().show_grid);
+
+        // 2. Finding 3 + N2 + N4 + N5: Side-effect-free dry-run preview and switch-then-execute
+        // atomicity on studio_tab_switch_failed, plus docs_search coverage.
+        studio.open_project_file(GUIDE);
+        let covered_again = viewer.read(studio);
+        assert_eq!(covered_again["studio_controls"]["active_tab"], false);
+        let focused_again = writer.viewport(
+            studio,
+            request(&covered_again, controls(json!({"active_tab": true})), false),
+            true,
+        );
+        assert_eq!(focused_again["view_revision"], "5");
+
+        // Evict the held draft so GUIDE is an unheld valid script on disk.
+        assert!(studio.scripts.drafts.documents.remove(GUIDE).is_some());
+        studio.last_error_banner = None;
+        let console_len = studio.console.len();
+
+        let preview_unheld = viewer.viewport(
+            studio,
+            request(&focused_again, json!({"op": "viewport.undo"}), true),
+            true,
+        );
+        assert_eq!(preview_unheld["tab_restored"], true);
+        assert_eq!(preview_unheld["studio_controls"]["active_tab"], false);
+        assert!(
+            !studio.scripts.drafts.documents.contains_key(GUIDE),
+            "dry_run preview must not hold_loaded an unheld script draft"
+        );
+        assert_eq!(studio.last_error_banner, None);
+        assert_eq!(studio.console.len(), console_len);
+
+        // Corrupt GUIDE on disk with non-UTF-8 bytes while unheld: both preview and commit must
+        // refuse with studio_tab_switch_failed without mutating banner, logs, drafts, or view_revision.
+        let guide_disk = studio.files.project_root.as_ref().unwrap().join(GUIDE);
+        let good_bytes = std::fs::read(&guide_disk).unwrap();
+        std::fs::write(&guide_disk, [0xff_u8, 0xfe, 0xfd]).unwrap();
+
+        for (is_preview, client) in [(true, &mut viewer), (false, &mut writer)] {
+            let refused = client.viewport(
+                studio,
+                request(&focused_again, json!({"op": "viewport.undo"}), is_preview),
+                false,
+            );
+            assert_eq!(refused["code"], "studio_tab_switch_failed", "{refused}");
+            assert!(
+                refused["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("or close that tab to undo without switching")),
+                "{refused}"
+            );
+            assert_eq!(refused["mutated"], false);
+            assert_eq!(studio.view_revision(), 5);
+            assert!(studio.active_map_tab_focused());
+            assert!(!studio.scripts.drafts.documents.contains_key(GUIDE));
+            assert_eq!(studio.last_error_banner, None);
+            assert_eq!(studio.console.len(), console_len);
+        }
+
+        // Restore GUIDE on disk: commit now switches to GUIDE and advances view_revision.
+        std::fs::write(guide_disk, good_bytes).unwrap();
+        let switched = writer.viewport(
+            studio,
+            request(&focused_again, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(switched["tab_restored"], true);
+        assert_eq!(switched["studio_controls"]["active_tab"], false);
+        assert_eq!(switched["view_revision"], "6");
+        assert!(studio.scripts.drafts.documents.contains_key(GUIDE));
+
+        let switch_docs = viewer.rpc(
+            studio,
+            "tools/call",
+            json!({"name": "docs_search", "arguments": {"query": "studio_tab_switch_failed"}}),
+        );
+        assert_eq!(switch_docs["isError"], false, "{switch_docs}");
+        assert!(
+            switch_docs["structuredContent"]["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| {
+                    h["tool"] == "viewport"
+                        && h["details"]
+                            .as_str()
+                            .is_some_and(|d| d.contains("tab_restored"))
+                }),
+            "{switch_docs}"
+        );
+        let steps_docs = viewer.rpc(
+            studio,
+            "tools/call",
+            json!({
+                "name": "docs_search",
+                "arguments": {"query": "passing authored playtest_bot_run"}
+            }),
+        );
+        assert_eq!(steps_docs["isError"], false, "{steps_docs}");
+        assert!(
+            !steps_docs["structuredContent"]["matches"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{steps_docs}"
+        );
+
+        viewer.close(studio);
+        writer.close(studio);
+
+        // 3. Nit N1: Discarding map edits resets undo.origin() while preserving MapView.tab_returns.
+        let origin_before = studio.undo.origin();
+        studio
+            .apply_viewport(&[engine_scene::viewport::ViewportOp::Redo {}], 6, false)
+            .unwrap();
+        assert!(studio.active_map_tab_focused());
+        studio
+            .paint_specific_tile_at("Ground", glam::IVec2::new(2, 2), 3, None)
+            .unwrap();
+        assert!(studio.active_map_dirty());
+        studio.discard_map_document().unwrap();
+        assert_ne!(studio.undo.origin(), origin_before);
+        studio.stop_sharing();
+        studio
+            .start_sharing(Some(sessions), std::sync::Arc::new(|| {}))
+            .unwrap();
+
+        let mut after_discard_writer = Client::connect(studio, sessions, "after-discard", true);
+        let after_discard_view = after_discard_writer.read(studio);
+        let restored_after_discard = after_discard_writer.viewport(
+            studio,
+            request(&after_discard_view, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(restored_after_discard["tab_restored"], true);
+        assert_eq!(
+            restored_after_discard["studio_controls"]["active_tab"],
+            false
+        );
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            GUIDE
+        );
+
+        // 4. Renamed open return tab follows the file move, and an unrecorded return (such as
+        // full-screen Script surface opened without a separate tab) reports no_previous_tab.
+        const SCRATCH_SCRIPT: &str = "behaviors/scratch.pscript";
+        std::fs::write(
+            studio
+                .files
+                .project_root
+                .as_ref()
+                .unwrap()
+                .join(SCRATCH_SCRIPT),
+            b"fn on_interact() {}\n",
+        )
+        .unwrap();
+        studio.open_project_file(SCRATCH_SCRIPT);
+        let before_rename = after_discard_writer.read(studio);
+        let focused_for_rename = after_discard_writer.viewport(
+            studio,
+            request(&before_rename, controls(json!({"active_tab": true})), false),
+            true,
+        );
+        assert_eq!(focused_for_rename["studio_controls"]["active_tab"], true);
+        let renamed = after_discard_writer.rpc(
+            studio,
+            "tools/call",
+            json!({
+                "name": "project_file_edit",
+                "arguments": {
+                    "op": "rename",
+                    "path": SCRATCH_SCRIPT,
+                    "new_name": "elder.pscript",
+                    "expected_revision": focused_for_rename["revision"],
+                    "dry_run": false
+                }
+            }),
+        );
+        assert_eq!(renamed["isError"], false, "{renamed}");
+        let post_rename_view = after_discard_writer.read(studio);
+        let back_to_renamed = after_discard_writer.viewport(
+            studio,
+            request(&post_rename_view, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(back_to_renamed["tab_restored"], true);
+        assert_eq!(back_to_renamed["studio_controls"]["active_tab"], false);
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            "behaviors/elder.pscript"
+        );
+
+        // #5177 Nit 1 & Nit 4: If the person manually clicks MAIN and then runs Redo while MAIN
+        // is already focused, the stale elder.pscript return record on that entry ID is cleared,
+        // so the next Undo does not jump back to elder.pscript and Studio's own Undo logs a notice.
+        let map_idx = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == MAIN)
+            .unwrap();
+        studio.activate_open_tab(map_idx);
+        let already_focused = after_discard_writer.read(studio);
+        assert_eq!(already_focused["studio_controls"]["active_tab"], true);
+        let redone_in_place = after_discard_writer.viewport(
+            studio,
+            request(&already_focused, json!({"op": "viewport.redo"}), false),
+            true,
+        );
+        assert_eq!(redone_in_place["studio_controls"]["active_tab"], true);
+        let preview_no_prev = after_discard_writer.viewport(
+            studio,
+            request(&redone_in_place, json!({"op": "viewport.undo"}), true),
+            true,
+        );
+        assert_eq!(preview_no_prev["tab_restored"], false);
+        assert_eq!(preview_no_prev["tab_return_reason"], "no_previous_tab");
+        assert!(
+            preview_no_prev["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("would undo")),
+            "{preview_no_prev}"
+        );
+        let rev_before_local_undo = studio.view_revision();
+        studio
+            .apply_viewport(
+                &[engine_scene::viewport::ViewportOp::Undo {}],
+                rev_before_local_undo,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            studio.files.open_tabs[studio.files.active_tab].canonical_path(),
+            MAIN
+        );
+        assert!(
+            studio
+                .console
+                .last()
+                .is_some_and(|e| e.text.contains("No previous Studio tab was recorded")),
+            "{:?}",
+            studio.console.last()
+        );
+
+        // #5177 Nit 3 & Nit 7: Pure-preview refusal on the map branch (an unparked return MapScene
+        // tab whose file on disk is corrupt) stays side-effect-free, names closing the tab in its
+        // hint, and closing that tab unblocks Studio's own Undo with a closed-tab console notice.
+        const BROKEN_MAP: &str = "scenes/broken_return.scene.json";
+        let pre_broken = after_discard_writer.read(studio);
+        let made_broken = after_discard_writer.rpc(
+            studio,
+            "tools/call",
+            json!({
+                "name": "project_file_edit",
+                "arguments": {
+                    "op": "new_scene",
+                    "new_name": "Broken Return",
+                    "tile_size": 32,
+                    "expected_revision": pre_broken["revision"],
+                    "dry_run": false
+                }
+            }),
+        );
+        assert_eq!(made_broken["isError"], false, "{made_broken}");
+        studio.open_project_file(BROKEN_MAP);
+        assert_eq!(studio.current_map_path(), BROKEN_MAP);
+        let parked_behind_broken = after_discard_writer.read(studio);
+        let focused_from_broken = after_discard_writer.viewport(
+            studio,
+            request(
+                &parked_behind_broken,
+                controls(json!({"active_tab": true})),
+                false,
+            ),
+            true,
+        );
+        assert_eq!(studio.current_map_path(), MAIN);
+        assert!(studio.parked_maps.remove(BROKEN_MAP).is_some());
+        let broken_disk = studio.files.project_root.as_ref().unwrap().join(BROKEN_MAP);
+        std::fs::write(broken_disk, b"{ not valid scene json").unwrap();
+        studio.last_error_banner = None;
+        let map_console_len = studio.console.len();
+        let rev_at_broken = studio.view_revision();
+        for dry_run in [true, false] {
+            let map_refused = after_discard_writer.viewport(
+                studio,
+                request(
+                    &focused_from_broken,
+                    json!({"op": "viewport.undo"}),
+                    dry_run,
+                ),
+                false,
+            );
+            assert_eq!(
+                map_refused["code"], "studio_tab_switch_failed",
+                "{map_refused}"
+            );
+            assert!(
+                map_refused["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("or close that tab to undo without switching")),
+                "{map_refused}"
+            );
+            assert_eq!(studio.view_revision(), rev_at_broken);
+            assert_eq!(studio.last_error_banner, None);
+            assert_eq!(studio.console.len(), map_console_len);
+            assert!(!studio.parked_maps.contains_key(BROKEN_MAP));
+        }
+        let broken_idx = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == BROKEN_MAP)
+            .unwrap();
+        studio.request_close_tab(broken_idx);
+        studio
+            .apply_viewport(
+                &[engine_scene::viewport::ViewportOp::Undo {}],
+                rev_at_broken,
+                false,
+            )
+            .unwrap();
+        assert!(
+            studio
+                .console
+                .last()
+                .is_some_and(|e| e.text.contains("Previous Studio tab was closed")),
+            "{:?}",
+            studio.console.last()
+        );
+
+        // Focus MAIN, close the script tabs so only MAIN's tab remains, then enter full-screen
+        // Script surface without a separate Script tab: active_tab reads false, active_tab: true
+        // returns to Map without recording a self-tab return, and viewport.undo reports no_previous_tab.
+        let map_idx = studio
+            .files
+            .open_tabs
+            .iter()
+            .position(|t| t.canonical_path() == MAIN)
+            .unwrap();
+        studio.activate_open_tab(map_idx);
+        for script_tab in [GUIDE, "behaviors/elder.pscript"] {
+            let idx = studio
+                .files
+                .open_tabs
+                .iter()
+                .position(|t| t.canonical_path() == script_tab)
+                .unwrap();
+            studio.request_close_tab(idx);
+        }
+        studio.scripts.surface = crate::script_workspace::WorkspaceSurface::Script;
+        let surface_covered = after_discard_writer.read(studio);
+        assert_eq!(surface_covered["studio_controls"]["active_tab"], false);
+        let surface_focused = after_discard_writer.viewport(
+            studio,
+            request(
+                &surface_covered,
+                controls(json!({"active_tab": true})),
+                false,
+            ),
+            true,
+        );
+        assert_eq!(surface_focused["studio_controls"]["active_tab"], true);
+        let undone_missing = after_discard_writer.viewport(
+            studio,
+            request(&surface_focused, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(undone_missing["tab_restored"], false);
+        assert_eq!(undone_missing["tab_return_reason"], "no_previous_tab");
+        assert!(undone_missing["hint"].as_str().is_some());
+        assert_eq!(undone_missing["studio_controls"]["active_tab"], true);
+        after_discard_writer.close(studio);
+    });
+}

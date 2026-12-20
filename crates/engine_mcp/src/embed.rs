@@ -230,6 +230,7 @@ pub struct OpenedMap {
 }
 
 /// Validated arguments supplied by the session. The owner provides the center.
+#[derive(Clone, Copy)]
 pub struct ViewEdit<'a> {
     /// The authenticated connection's own execution grant, including the host ceiling.
     pub allow_execution: bool,
@@ -251,6 +252,17 @@ impl<'a> ViewEdit<'a> {
     }
 }
 
+/// Outcome of restoring the previous Studio tab when undoing a map-tab focus change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabReturn {
+    /// Studio switched back to the previous open tab.
+    Restored,
+    /// The previous tab was closed since the map was focused; the view entry was undone without switching tabs.
+    Closed,
+    /// No previous tab was recorded for this view entry; the view entry was undone without switching tabs.
+    Missing,
+}
+
 /// The held map's own history and the result of a read, preview or commit.
 /// Only the projected status is hypothetical in a preview.
 pub struct LentView<'a> {
@@ -269,6 +281,8 @@ pub struct LentView<'a> {
     pub playing: bool,
     /// The view's eyes and locks; `None` from a host without them.
     pub layers: Option<LentLayers>,
+    /// Outcome of restoring the previous Studio tab when undoing an `active_tab: true` edit.
+    pub tab_return: Option<TabReturn>,
 }
 
 /// The layer eyes and locks a program holds in the view of the map it lends, read as
@@ -334,6 +348,16 @@ pub trait LentFiles {
     fn studio_interface(&self) -> Option<Value> {
         None
     }
+
+    /// The host's session-wide First steps checklist (`FirstSteps::wire`), read as `viewport`'s
+    /// `display.first_steps` even before the first frame or while the shared map is parked.
+    fn studio_first_steps(&self) -> Option<Value> {
+        None
+    }
+
+    /// An agent ran and stopped Play on the hosted map (`playtest_bot_run` journey or
+    /// `debug_session` stop).
+    fn note_played(&mut self) {}
 
     /// Return the original absolute spelling of a held target, including aliases.
     fn held_map(&self, _path: &Path) -> Option<std::path::PathBuf> {
@@ -436,6 +460,8 @@ pub struct PumpReport {
     pub revision_after: u64,
     /// An agent saved the map.
     pub saved: bool,
+    /// An agent ran and stopped Play on the map (`playtest_bot_run` journey or `debug_session` stop).
+    pub played: bool,
     /// Each committed loop save and its new saved baseline, in request order.
     pub loop_saves: Vec<(String, u64, [u64; 2])>,
     /// Each committed loop reload and its new saved baseline, in request order.
@@ -665,10 +691,14 @@ impl EmbeddedHost {
         };
         let before = report.revision_before;
         loop {
+            let before_played = report.played;
             let call = {
                 let mut lent = lender.lend();
                 self.drain(&mut lent, &mut report, start, budget, max, true)
             };
+            if !before_played && report.played {
+                lender.note_played();
+            }
             let Some((event, kind)) = call else {
                 break;
             };
@@ -765,6 +795,12 @@ impl EmbeddedHost {
                     });
                 }
             }
+            if self.host.session_mut().is_some_and(Session::take_played) {
+                if !report.played {
+                    lender.note_played();
+                }
+                report.played = true;
+            }
             report.answered = report.answered.saturating_add(1);
         }
         let lent = lender.lend();
@@ -828,6 +864,7 @@ impl EmbeddedHost {
                 }
             };
             report.saved |= host.session_mut().is_some_and(Session::take_saved);
+            report.played |= host.session_mut().is_some_and(Session::take_played);
             call
         })
     }

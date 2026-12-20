@@ -1,7 +1,7 @@
 //! Standalone map views have no renderer, camera input or display. A hosted
 //! session cannot substitute a headless view for the one its lender displays.
 use super::{Disk, Session, ToolResult, decimal, failure};
-use crate::embed::{LentFiles, LentLayers, ViewEdit};
+use crate::embed::{LentFiles, LentLayers, TabReturn, ViewEdit};
 use engine_scene::{
     ComponentRegistry,
     viewport::{
@@ -246,7 +246,7 @@ impl Session {
         };
         let before = request.as_ref().map(|edit| edit.expected_revision);
         let mut hit = Value::Null;
-        let (viewport, status, center, mut display, game_projection, tile_size, layers) =
+        let (viewport, status, center, mut display, game_projection, tile_size, layers, tab_return) =
             match (&mut self.disk, &mut files) {
                 (Disk::Baseline { viewport, .. }, None) => {
                     let projection = self.doc.game_projection().map_err(super::scene_error)?;
@@ -281,6 +281,7 @@ impl Session {
                         projection,
                         self.doc.tile_size,
                         layer_rows(&self.doc, shown_layers(&status, None)),
+                        None,
                     )
                 }
                 (Disk::Lent { lent: false, .. }, Some(host)) => {
@@ -317,6 +318,7 @@ impl Session {
                         view.game_projection,
                         view.document.tile_size,
                         layers,
+                        view.tab_return,
                     )
                 }
                 _ => return Err(unavailable()),
@@ -336,6 +338,7 @@ impl Session {
         // A preview only changes the proposed status.
         if let Some(host) = files {
             display["studio"] = host.studio_interface().unwrap_or(Value::Null);
+            display["first_steps"] = host.studio_first_steps().unwrap_or(Value::Null);
         }
         let scene = self.scene_path();
         let view_revision = status.revision.to_string();
@@ -363,6 +366,9 @@ impl Session {
                 Some([ViewportOp::Studio { controls }]) if controls.comment_paused.is_some() => {
                     "Studio comment pause"
                 }
+                Some([ViewportOp::Studio { controls }]) if controls.active_tab.is_some() => {
+                    "Studio map tab"
+                }
                 Some([ViewportOp::Studio { controls }]) if controls.layers_only() => {
                     "Studio layers"
                 }
@@ -389,6 +395,32 @@ impl Session {
             "ops_schema":ComponentRegistry::viewport_ops_schema()});
         if pick.is_some() {
             result["pick"] = hit;
+        }
+        if let Some(tab_return) = tab_return {
+            let is_dry_run = parsed.as_ref().is_some_and(|e| e.dry_run);
+            match tab_return {
+                TabReturn::Restored => {
+                    result["tab_restored"] = json!(true);
+                }
+                TabReturn::Closed => {
+                    result["tab_restored"] = json!(false);
+                    result["tab_return_reason"] = json!("previous_tab_closed");
+                    result["hint"] = json!(if is_dry_run {
+                        "The previous Studio tab was closed; this view entry would undo without changing tabs."
+                    } else {
+                        "The previous Studio tab was closed; this view entry was undone without changing tabs."
+                    });
+                }
+                TabReturn::Missing => {
+                    result["tab_restored"] = json!(false);
+                    result["tab_return_reason"] = json!("no_previous_tab");
+                    result["hint"] = json!(if is_dry_run {
+                        "No previous Studio tab was recorded for this view entry; it would undo without changing tabs."
+                    } else {
+                        "No previous Studio tab was recorded for this view entry; it was undone without changing tabs."
+                    });
+                }
+            }
         }
         Ok(result)
     }

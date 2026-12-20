@@ -1,6 +1,6 @@
 //! One viewport history and one unshaken logical center travel with each map.
 //! A snapshot is refreshed on a successful change. It never feeds the next projection.
-use super::{GridProjection, StudioState, ViewportCamera};
+use super::{GridProjection, LogLevel, StudioState, ViewportCamera};
 use engine_scene::SceneDocument;
 use engine_scene::viewport::{
     DiagnosticsMode, LayerSet, ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp,
@@ -16,6 +16,26 @@ pub(crate) struct LayerFlags {
     pub(crate) locked: LayerSet,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalTabReturn {
+    Restored,
+    Closed,
+    Missing,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl From<LocalTabReturn> for engine_mcp::embed::TabReturn {
+    fn from(value: LocalTabReturn) -> Self {
+        match value {
+            LocalTabReturn::Restored => Self::Restored,
+            LocalTabReturn::Closed => Self::Closed,
+            LocalTabReturn::Missing => Self::Missing,
+        }
+    }
+}
+
+const MAX_TAB_RETURNS: usize = 4096;
+
 #[derive(Default)]
 pub(super) struct MapView {
     pub(super) camera: ViewportCamera,
@@ -28,6 +48,9 @@ pub(super) struct MapView {
     pub(super) layers: LayerFlags,
     /// The layer names, in scene order, that `layers` indexes.
     basis: Vec<Box<str>>,
+    /// Return tab keyed by this view history's own entry ID, so document `Discard` resetting
+    /// `undo.origin()` preserves tab returns and maps never collide.
+    tab_returns: std::collections::BTreeMap<u64, crate::project_files::OpenTabKind>,
 }
 
 impl MapView {
@@ -39,6 +62,35 @@ impl MapView {
         }
     }
 
+    pub(super) fn remember_tab_return(
+        &mut self,
+        entry: u64,
+        tab: crate::project_files::OpenTabKind,
+    ) {
+        if !self.tab_returns.contains_key(&entry)
+            && self.tab_returns.len() >= MAX_TAB_RETURNS
+            && let Some(&oldest) = self.tab_returns.keys().next()
+        {
+            self.tab_returns.remove(&oldest);
+        }
+        self.tab_returns.insert(entry, tab);
+    }
+
+    pub(super) fn rename_tab_returns(&mut self, old: &str, new: &str) {
+        for tab in self.tab_returns.values_mut() {
+            match tab {
+                crate::project_files::OpenTabKind::MapScene { rel_path }
+                | crate::project_files::OpenTabKind::Script { rel_path }
+                | crate::project_files::OpenTabKind::AssetPreview { rel_path, .. }
+                    if rel_path == old =>
+                {
+                    new.clone_into(rel_path);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn reset(&mut self, projection: GridProjection, doc: &SceneDocument) {
         self.history = Viewport::new(projection);
         self.logical = Vec2::ZERO;
@@ -46,6 +98,7 @@ impl MapView {
         self.camera.center_world = Vec2::ZERO;
         self.layers = LayerFlags::default();
         self.basis = layer_names(doc).map(Box::from).collect();
+        self.tab_returns.clear();
     }
 
     /// Keeps eyes, locks and view history when `doc` has the layer list they index. Otherwise
@@ -58,6 +111,7 @@ impl MapView {
         self.layers = LayerFlags::default();
         self.history.restart_history();
         self.basis = layer_names(doc).map(Box::from).collect();
+        self.tab_returns.clear();
         true
     }
 
@@ -202,7 +256,7 @@ impl StudioState {
                 hint: "Finish or cancel the gesture before changing the view.",
             });
         }
-        self.apply_desktop(
+        let (status, tab_return) = self.apply_desktop(
             ViewRequest {
                 ops,
                 expected_revision,
@@ -211,15 +265,45 @@ impl StudioState {
                 dry_run,
             },
             true,
-        )
+        )?;
+        if !dry_run {
+            match tab_return {
+                Some(LocalTabReturn::Closed) => self.log(
+                    LogLevel::Info,
+                    "Previous Studio tab was closed; view change undone without switching tabs.",
+                ),
+                Some(LocalTabReturn::Missing) => self.log(
+                    LogLevel::Info,
+                    "No previous Studio tab was recorded; view change undone without switching tabs.",
+                ),
+                Some(LocalTabReturn::Restored) | None => {}
+            }
+        }
+        Ok(status)
     }
 
     fn apply_desktop(
         &mut self,
         request: ViewRequest<'_>,
         allow_execution: bool,
-    ) -> Result<ViewStatus, ViewError> {
-        let current = self.controls();
+    ) -> Result<(ViewStatus, Option<LocalTabReturn>), ViewError> {
+        let raw_current = self.controls();
+        let deactivating_tab = self.view.history.deactivates_tab(request.ops);
+        let activating_tab = self.view.history.activates_tab(request.ops)
+            && (!self.active_map_tab_focused() || matches!(request.ops, [ViewportOp::Redo {}]));
+        let current = if deactivating_tab {
+            engine_scene::viewport::studio::StudioControls {
+                active_tab: true,
+                ..raw_current
+            }
+        } else if activating_tab {
+            engine_scene::viewport::studio::StudioControls {
+                active_tab: false,
+                ..raw_current
+            }
+        } else {
+            raw_current
+        };
         // Preflight the complete batch, including the next inverse. A rejected
         // Play request must not consume a revision or change the live session.
         let proposed = self.view.history.execute_hosted(
@@ -235,6 +319,140 @@ impl StudioState {
         let next = proposed.studio_controls.unwrap_or(current);
         // Eyes and locks index this map's tile layers, for every door and stored inverse.
         engine_scene::viewport::layers::check_controls(&self.doc, &current, &next)?;
+        if deactivating_tab {
+            if self.studio_busy_for_tab_switch() {
+                return Err(tab_switch_busy_error());
+            }
+            let entry_id = self.view.history.next_entry_id(true);
+            let return_tab = entry_id.and_then(|id| self.view.tab_returns.get(&id).cloned());
+            if let Some(prev_tab) = return_tab.as_ref()
+                && let Some(tab_index) = self
+                    .files
+                    .open_tabs
+                    .iter()
+                    .position(|t| t.canonical_path() == prev_tab.canonical_path())
+            {
+                let live_tab = self.files.open_tabs[tab_index].clone();
+                self.preflight_tab_target(&live_tab, true)?;
+                let parks_current = matches!(
+                    &live_tab,
+                    crate::project_files::OpenTabKind::MapScene { rel_path }
+                        if *rel_path != self.current_map_path()
+                );
+                if request.dry_run {
+                    let mut preview = proposed;
+                    if parks_current {
+                        preview.studio_controls = None;
+                    }
+                    return Ok((preview, Some(LocalTabReturn::Restored)));
+                }
+                let outgoing_map = self.current_map_path();
+                self.try_activate_open_tab(tab_index)?;
+                if parks_current {
+                    let parked =
+                        self.parked_maps
+                            .get_mut(&outgoing_map)
+                            .ok_or_else(|| ViewError {
+                                code: "studio_tab_switch_failed",
+                                path: "ops",
+                                expected: "the parked map view history".into(),
+                                got: outgoing_map.clone(),
+                                hint: "Read viewport again.",
+                            })?;
+                    let mut status = parked.view.history.execute_hosted(
+                        ViewRequest {
+                            logical_center: parked.view.logical,
+                            ..request
+                        },
+                        &self.registry,
+                        &self.prefabs,
+                        current,
+                        allow_execution,
+                    )?;
+                    parked.view.display(status, Vec2::ZERO);
+                    status.studio_controls = None;
+                    return Ok((status, Some(LocalTabReturn::Restored)));
+                }
+                let mut status = self.view.history.execute_hosted(
+                    ViewRequest {
+                        logical_center: self.view.logical,
+                        ..request
+                    },
+                    &self.registry,
+                    &self.prefabs,
+                    current,
+                    allow_execution,
+                )?;
+                self.view.display(status, self.camera_shake());
+                status.studio_controls = Some(self.controls());
+                return Ok((status, Some(LocalTabReturn::Restored)));
+            }
+            let outcome = if return_tab.is_some() {
+                LocalTabReturn::Closed
+            } else {
+                LocalTabReturn::Missing
+            };
+            if request.dry_run {
+                let mut preview = proposed;
+                preview.studio_controls = Some(self.controls());
+                return Ok((preview, Some(outcome)));
+            }
+            let mut status = self.view.history.execute_hosted(
+                ViewRequest {
+                    logical_center: self.view.logical,
+                    ..request
+                },
+                &self.registry,
+                &self.prefabs,
+                current,
+                allow_execution,
+            )?;
+            self.view.display(status, self.camera_shake());
+            status.studio_controls = Some(self.controls());
+            return Ok((status, Some(outcome)));
+        }
+        if !current.active_tab && next.active_tab {
+            if self.studio_busy_for_tab_switch() {
+                return Err(tab_switch_busy_error());
+            }
+            let previous_tab = self.files.open_tabs.get(self.files.active_tab).cloned();
+            if request.dry_run {
+                return Ok((proposed, None));
+            }
+            let redo_id = matches!(request.ops, [ViewportOp::Redo {}])
+                .then(|| self.view.history.next_entry_id(false))
+                .flatten();
+            let mut status = self.view.history.execute_hosted(
+                ViewRequest {
+                    logical_center: self.view.logical,
+                    ..request
+                },
+                &self.registry,
+                &self.prefabs,
+                current,
+                allow_execution,
+            )?;
+            let entry_id = redo_id.or_else(|| self.view.history.next_entry_id(true));
+            let map_rel = self.current_map_path();
+            if !self.files.entries.contains_key(&map_rel) {
+                self.files.register_map_entry(&map_rel);
+            }
+            let self_tab = crate::project_files::OpenTabKind::MapScene { rel_path: map_rel };
+            self.files.open_or_focus_tab(self_tab.clone());
+            self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+            self.restore_focus_after_stop = false;
+            if let Some(id) = entry_id {
+                match previous_tab {
+                    Some(prev) if prev != self_tab => self.view.remember_tab_return(id, prev),
+                    _ => {
+                        self.view.tab_returns.remove(&id);
+                    }
+                }
+            }
+            status.studio_controls = Some(self.controls());
+            self.view.display(status, self.camera_shake());
+            return Ok((status, None));
+        }
         let focus_files = current.files_focus != next.files_focus
             || request.ops.iter().any(|op| matches!(op, ViewportOp::Studio { controls } if controls.files_focus.is_some()));
         if focus_files && current.playing {
@@ -259,7 +477,7 @@ impl StudioState {
             self.apply_play_target(next.playing, request.dry_run)?;
         }
         if request.dry_run {
-            return Ok(proposed);
+            return Ok((proposed, None));
         }
         let mut status = self.view.history.execute_hosted(
             ViewRequest {
@@ -277,7 +495,7 @@ impl StudioState {
         }
         status.studio_controls = Some(self.controls());
         self.view.display(status, self.camera_shake());
-        Ok(status)
+        Ok((status, None))
     }
 
     /// Select diagnostics through the active map's guarded view history.
@@ -297,6 +515,113 @@ impl StudioState {
             false,
         )
     }
+
+    /// Side-effect-free preflight for tab switches: validates generation, map readability, or
+    /// unheld script readability without loading drafts, running validation, or mutating
+    /// `last_error_banner` / `console_logs`.
+    fn preflight_tab_target(
+        &self,
+        target: &crate::project_files::OpenTabKind,
+        for_undo: bool,
+    ) -> Result<(), ViewError> {
+        let map_hint = if for_undo {
+            "Reopen or upgrade the project in Studio and retry, or close that tab to undo without switching."
+        } else {
+            "Reopen or upgrade the project in Studio and retry."
+        };
+        let script_hint = if for_undo {
+            "Restore or fix the script file in Studio before returning to its tab, or close that tab to undo without switching."
+        } else {
+            "Restore or fix the script file in Studio before returning to its tab."
+        };
+        match target {
+            crate::project_files::OpenTabKind::MapScene { rel_path } => {
+                if *rel_path != self.current_map_path() {
+                    #[cfg(target_family = "wasm")]
+                    if !self.parked_maps.contains_key(rel_path) {
+                        return Err(ViewError {
+                            code: "studio_tab_switch_failed",
+                            path: "ops",
+                            expected: "an openable project map tab".into(),
+                            got: format!("Map {rel_path} is unavailable"),
+                            hint: map_hint,
+                        });
+                    }
+                    #[cfg(not(target_family = "wasm"))]
+                    {
+                        let root = self.files.project_root.clone().unwrap_or_else(|| {
+                            self.scene_read_root(std::path::Path::new(rel_path))
+                        });
+                        let _generation =
+                            self.quiet_project_read(&root).map_err(|err| ViewError {
+                                code: "studio_tab_switch_failed",
+                                path: "ops",
+                                expected: "an openable project map tab".into(),
+                                got: err.to_string(),
+                                hint: map_hint,
+                            })?;
+                        if !self.parked_maps.contains_key(rel_path) {
+                            let path = self.files.project_root.as_ref().map_or_else(
+                                || std::path::PathBuf::from(rel_path),
+                                |r| r.join(rel_path),
+                            );
+                            engine_scene::document::load_map(&path).map_err(|err| ViewError {
+                                code: "studio_tab_switch_failed",
+                                path: "ops",
+                                expected: "an openable project map tab".into(),
+                                got: err.to_string(),
+                                hint: map_hint,
+                            })?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            crate::project_files::OpenTabKind::Script { rel_path } => {
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let _generation = self.project_generation_guard().map_err(|err| ViewError {
+                        code: "studio_tab_switch_failed",
+                        path: "ops",
+                        expected: "a readable project script tab".into(),
+                        got: err.to_string(),
+                        hint: script_hint,
+                    })?;
+                    if !self.scripts.drafts.documents.contains_key(rel_path) {
+                        let root = self.files.project_root.clone().unwrap_or_else(|| {
+                            crate::ScriptWorkspaceState::project_root_for_scene(&self.scene_path)
+                        });
+                        if let Err(refusal) =
+                            engine_sprite::project_checks::open_script(&root, rel_path)
+                            && refusal.code != engine_sprite::project_checks::SCRIPT_FILE_MISSING
+                        {
+                            return Err(ViewError {
+                                code: "studio_tab_switch_failed",
+                                path: "ops",
+                                expected: "a readable project script tab".into(),
+                                got: refusal.message,
+                                hint: script_hint,
+                            });
+                        }
+                    }
+                }
+                #[cfg(target_family = "wasm")]
+                let _ = (rel_path, script_hint);
+                Ok(())
+            }
+            crate::project_files::OpenTabKind::AssetPreview { .. } => Ok(()),
+        }
+    }
+}
+
+fn tab_switch_busy_error() -> ViewError {
+    ViewError {
+        code: "document_busy",
+        path: "ops",
+        expected: "an idle Studio editing workspace".into(),
+        got: "Studio is playing or editing a map".into(),
+        hint: "Stop Play and finish the current gesture before switching tabs.",
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -308,16 +633,194 @@ impl StudioState {
         origin: u64,
         edit: Option<engine_mcp::embed::ViewEdit<'_>>,
     ) -> Result<engine_mcp::embed::LentView<'_>, ViewError> {
+        let missing_origin = || ViewError {
+            code: "viewport_unavailable",
+            path: "origin",
+            expected: "the shared map still open".into(),
+            got: origin.to_string(),
+            hint: "Reconnect to the map Studio is sharing.",
+        };
         if self.undo.origin() == origin {
             // A backstop, as on tab activation: eyes and locks index this list's layers.
             self.sync_layers();
             self.follow_game_projection();
-            let status = if let Some(edit) = edit {
+            let (status, tab_return) = if let Some(edit) = edit {
                 let allow_execution = edit.allow_execution;
-                self.apply_desktop(edit.request(self.view.logical), allow_execution)?
+                let (s, tr) =
+                    self.apply_desktop(edit.request(self.view.logical), allow_execution)?;
+                (s, tr.map(Into::into))
             } else {
-                self.view_status()?
+                (self.view_status()?, None)
             };
+            if self.undo.origin() == origin {
+                return Ok(engine_mcp::embed::LentView {
+                    document: &self.doc,
+                    game_projection: self.game_projection(),
+                    history: &self.view.history,
+                    status,
+                    logical_center: self.view.logical,
+                    display_center: self.view.camera.center_world,
+                    shake: self.camera_shake(),
+                    zoom: self.view.camera.scale(),
+                    scale: self.view.camera.effective_px_scale(),
+                    playing: self.pie.is_some(),
+                    layers: Some(self.view.lent_layers()),
+                    tab_return,
+                });
+            }
+            let tab = self
+                .parked_maps
+                .values()
+                .find(|tab| tab.undo.origin() == origin)
+                .ok_or_else(missing_origin)?;
+            return Ok(engine_mcp::embed::LentView {
+                document: &tab.doc,
+                game_projection: tab.doc.game_projection().unwrap_or_default(),
+                history: &tab.view.history,
+                status,
+                logical_center: tab.view.logical,
+                display_center: tab.view.camera.center_world,
+                shake: Vec2::ZERO,
+                zoom: tab.view.camera.scale(),
+                scale: tab.view.camera.effective_px_scale(),
+                playing: false,
+                layers: Some(tab.view.lent_layers()),
+                tab_return,
+            });
+        }
+        // Eyes and locks of a parked map index its own layer list too.
+        self.sync_parked_layers(origin);
+        let activates_parked = if let Some(edit) = &edit {
+            let tab = self
+                .parked_maps
+                .values_mut()
+                .find(|tab| tab.undo.origin() == origin)
+                .ok_or_else(missing_origin)?;
+            tab.view.history.activates_tab(edit.ops)
+        } else {
+            false
+        };
+        if activates_parked && let Some(edit) = edit {
+            if self.studio_busy_for_tab_switch() {
+                return Err(tab_switch_busy_error());
+            }
+            let mut base_controls = self.controls();
+            let (target_rel, current, projection, proposed) = {
+                let (rel_key, tab) = self
+                    .parked_maps
+                    .iter_mut()
+                    .find(|(_, tab)| tab.undo.origin() == origin)
+                    .ok_or_else(missing_origin)?;
+                let projection = tab.doc.game_projection().unwrap_or_default();
+                tab.view.follow(projection, Vec2::ZERO)?;
+                base_controls.active_tab = false;
+                base_controls.grid = tab.view.camera.show_grid;
+                base_controls.collision = tab.view.camera.show_collision;
+                base_controls.bounds = tab.view.camera.show_bounds;
+                base_controls.camera_frame = tab.view.camera.show_camera_frame;
+                base_controls.zoom = super::workspace::zoom_at(tab.view.camera.zoom_index);
+                base_controls.hidden_layers = tab.view.layers.hidden;
+                base_controls.locked_layers = tab.view.layers.locked;
+                let proposed = tab.view.history.execute_hosted(
+                    ViewRequest {
+                        dry_run: true,
+                        ..edit.request(tab.view.logical)
+                    },
+                    &self.registry,
+                    &self.prefabs,
+                    base_controls,
+                    edit.allow_execution,
+                )?;
+                (rel_key.clone(), base_controls, projection, proposed)
+            };
+            self.preflight_tab_target(
+                &crate::project_files::OpenTabKind::MapScene {
+                    rel_path: target_rel.clone(),
+                },
+                false,
+            )?;
+            if edit.dry_run {
+                let tab = self
+                    .parked_maps
+                    .get(&target_rel)
+                    .ok_or_else(missing_origin)?;
+                return Ok(engine_mcp::embed::LentView {
+                    document: &tab.doc,
+                    game_projection: projection,
+                    history: &tab.view.history,
+                    status: proposed,
+                    logical_center: tab.view.logical,
+                    display_center: tab.view.camera.center_world,
+                    shake: Vec2::ZERO,
+                    zoom: tab.view.camera.scale(),
+                    scale: tab.view.camera.effective_px_scale(),
+                    playing: false,
+                    layers: Some(tab.view.lent_layers()),
+                    tab_return: None,
+                });
+            }
+            let outgoing_map = self.current_map_path();
+            if !self.files.open_tabs.iter().any(|t| {
+                matches!(
+                    t,
+                    crate::project_files::OpenTabKind::MapScene { rel_path }
+                        if *rel_path == outgoing_map
+                )
+            }) {
+                if !self.files.entries.contains_key(&outgoing_map) {
+                    self.files.register_map_entry(&outgoing_map);
+                }
+                self.files
+                    .open_tabs
+                    .push(crate::project_files::OpenTabKind::MapScene {
+                        rel_path: outgoing_map.clone(),
+                    });
+            }
+            let previous_tab = self
+                .files
+                .open_tabs
+                .get(self.files.active_tab)
+                .cloned()
+                .unwrap_or(crate::project_files::OpenTabKind::MapScene {
+                    rel_path: outgoing_map,
+                });
+            self.activate_map_document_quiet(&target_rel)
+                .map_err(|err| ViewError {
+                    code: "studio_tab_switch_failed",
+                    path: "ops",
+                    expected: "an openable project map tab".into(),
+                    got: err.to_string(),
+                    hint: "Reopen or upgrade the project in Studio and retry.",
+                })?;
+            if !self.files.entries.contains_key(&target_rel) {
+                self.files.register_map_entry(&target_rel);
+            }
+            let self_tab = crate::project_files::OpenTabKind::MapScene {
+                rel_path: target_rel,
+            };
+            self.files.open_or_focus_tab(self_tab.clone());
+            self.scripts.surface = crate::script_workspace::WorkspaceSurface::Map;
+            self.restore_focus_after_stop = false;
+            self.follow_game_projection();
+            let redo_id = matches!(edit.ops, [ViewportOp::Redo {}])
+                .then(|| self.view.history.next_entry_id(false))
+                .flatten();
+            let mut status = self.view.history.execute_hosted(
+                edit.request(self.view.logical),
+                &self.registry,
+                &self.prefabs,
+                current,
+                edit.allow_execution,
+            )?;
+            if let Some(id) = redo_id.or_else(|| self.view.history.next_entry_id(true)) {
+                if previous_tab != self_tab {
+                    self.view.remember_tab_return(id, previous_tab);
+                } else {
+                    self.view.tab_returns.remove(&id);
+                }
+            }
+            status.studio_controls = Some(self.controls());
+            self.view.display(status, self.camera_shake());
             return Ok(engine_mcp::embed::LentView {
                 document: &self.doc,
                 game_projection: self.game_projection(),
@@ -330,22 +833,15 @@ impl StudioState {
                 scale: self.view.camera.effective_px_scale(),
                 playing: self.pie.is_some(),
                 layers: Some(self.view.lent_layers()),
+                tab_return: None,
             });
         }
-        // Eyes and locks of a parked map index its own layer list too.
-        self.sync_parked_layers(origin);
         let (view, document, game_projection, playing, shake) = {
             let tab = self
                 .parked_maps
                 .values_mut()
                 .find(|tab| tab.undo.origin() == origin)
-                .ok_or_else(|| ViewError {
-                    code: "viewport_unavailable",
-                    path: "origin",
-                    expected: "the shared map still open".into(),
-                    got: origin.to_string(),
-                    hint: "Reconnect to the map Studio is sharing.",
-                })?;
+                .ok_or_else(missing_origin)?;
             let projection = tab.doc.game_projection().unwrap_or_default();
             tab.view.follow(projection, Vec2::ZERO)?;
             (&mut tab.view, &tab.doc, projection, false, Vec2::ZERO)
@@ -371,6 +867,7 @@ impl StudioState {
             scale: view.camera.effective_px_scale(),
             playing,
             layers: Some(view.lent_layers()),
+            tab_return: None,
         })
     }
 

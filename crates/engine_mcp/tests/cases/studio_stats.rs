@@ -154,6 +154,7 @@ impl LentFiles for Display {
             scale: 2.0,
             playing: false,
             layers: None,
+            tab_return: None,
         })
     }
     fn studio_stats(&self) -> Option<Value> {
