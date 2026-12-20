@@ -608,7 +608,13 @@ fn verify_replay_replays_a_studio_play_pin_against_its_own_map() {
     );
     assert_eq!(verified["adapter"], "studio_play_v1", "{verified}");
     let argv = verified["argv"].as_str().unwrap();
-    let scene = root.path().join("scenes/b.scene.json");
+    // The server opens the project at its canonical path, which differs from the temporary
+    // directory's own path where that is a symlink (macOS `/var` is `/private/var`).
+    let scene = root
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("scenes/b.scene.json");
     assert!(
         argv.contains(&format!("--scene {}", scene.display())),
         "{argv}"
