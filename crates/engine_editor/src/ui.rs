@@ -2682,6 +2682,74 @@ pub(crate) fn render_component_field(
     )
 }
 
+/// A rotation as yaw, pitch and roll in degrees above its stored `[x, y, z, w]`, which is what
+/// an edit writes ([`engine_scene::rotation::EulerDraft`], and over MCP
+/// `component.set_euler_yxz_deg`). Returns the quaternion to write. `key` names the field; the draft
+/// is also bound to this `ui`, so another document's tab has its own.
+fn rotation_fields(
+    ui: &mut Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    field: &FieldSpec,
+    current_val: &Value,
+) -> Option<[f64; 4]> {
+    use engine_scene::rotation::EulerDraft;
+    /// The decimals shown. Leaving a field parses its text again, so a smaller change then is
+    /// that rounding and not an edit.
+    const DECIMALS: usize = 3;
+    const ROUNDING: f64 = 0.000_51;
+    let id = ui.make_persistent_id(key);
+    let stored = serde_json::from_value::<[f64; 4]>(current_val.clone()).ok();
+    let held = ui.ctx().data(|d| d.get_temp::<EulerDraft>(id));
+    let read = stored.and_then(|q| match held {
+        Some(mut draft) => draft.follow(q).ok().map(|()| draft),
+        None => EulerDraft::read(q).ok(),
+    });
+    let unturned = || EulerDraft::read([0.0, 0.0, 0.0, 1.0]).expect("a unit quaternion");
+    let mut draft = read.unwrap_or_else(unturned);
+    let shown = draft.angles();
+    let (mut angles, mut edited) = (shown, false);
+    ui.horizontal(|ui| {
+        for ((angle, was), name) in angles
+            .iter_mut()
+            .zip(shown)
+            .zip(["Yaw: ", "Pitch: ", "Roll: "])
+        {
+            let drag = egui::DragValue::new(angle)
+                .prefix(name)
+                .suffix("°")
+                .max_decimals(DECIMALS)
+                .speed(field.step.unwrap_or(1.0));
+            let number = ui.add(drag);
+            if number.lost_focus() && (*angle - was).abs() <= ROUNDING {
+                *angle = was;
+            }
+            edited |= *angle != was;
+        }
+    });
+    // Below the boxes: above them it would move their IDs, and so drop the focus, as soon as
+    // the first key typed mends the value.
+    if read.is_none() {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "This is not a rotation. Enter angles to replace it.",
+            );
+            edited |= ui.button("Set to no turn").clicked();
+        });
+    }
+    let raw = match stored {
+        Some([x, y, z, w]) => format!("Stored: {x:.4}, {y:.4}, {z:.4}, {w:.4}"),
+        None => format!("Stored: {current_val}"),
+    };
+    ui.weak(raw)
+        .on_hover_text("The quaternion the map keeps, as x, y, z, w.");
+    let written = edited.then(|| draft.set(angles).ok()).flatten();
+    if read.is_some() || written.is_some() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, draft));
+    }
+    written
+}
+
 /// A field's value as JSON text, sent only by its Apply button and once the field accepts it.
 fn draft_and_apply(
     ui: &mut Ui,
@@ -2835,11 +2903,21 @@ pub(crate) fn render_field_widget(
                 return Some((json!([x, y]), grp));
             }
         }
-        // Raw axes (a quaternion's xyzw). Not clamped: the bus refuses a bad value.
-        FieldKind::Vec3 { .. } | FieldKind::Quat => {
-            let n = if field.kind == FieldKind::Quat { 4 } else { 3 };
+        FieldKind::Quat => {
+            let key = ("rotation_draft", entity_id.0, comp_id, field.name);
+            if let Some(q) = rotation_fields(ui, key, field, current_val) {
+                let grp = Some(
+                    *ui_state
+                        .active_pointer_group
+                        .get_or_insert_with(alloc_group),
+                );
+                return Some((json!(q), grp));
+            }
+        }
+        // Raw axes. Not clamped: the bus refuses a bad value.
+        FieldKind::Vec3 { .. } => {
             let arr = current_val.as_array();
-            let orig: Vec<f64> = (0..n)
+            let orig: Vec<f64> = (0..3)
                 .map(|i| {
                     arr.and_then(|a| a.get(i))
                         .and_then(Value::as_f64)
@@ -2848,7 +2926,7 @@ pub(crate) fn render_field_widget(
                 .collect();
             let (mut v, mut changed) = (orig.clone(), false);
             ui.horizontal(|ui| {
-                for (c, axis) in v.iter_mut().zip(["X: ", "Y: ", "Z: ", "W: "]) {
+                for (c, axis) in v.iter_mut().zip(["X: ", "Y: ", "Z: "]) {
                     let drag = egui::DragValue::new(c).prefix(axis);
                     changed |= ui.add(drag.speed(field.step.unwrap_or(0.1))).changed();
                 }
@@ -5316,7 +5394,7 @@ pub(crate) mod place_browser_tests {
                 .collect()
         }
 
-        fn click_at(
+        pub(crate) fn click_at(
             &mut self,
             studio: &mut StudioState,
             pos: egui::Pos2,
@@ -5389,7 +5467,7 @@ pub(crate) mod place_browser_tests {
             self.wait(studio, 1);
         }
 
-        fn type_text(&mut self, studio: &mut StudioState, text: &str) {
+        pub(crate) fn type_text(&mut self, studio: &mut StudioState, text: &str) {
             self.frame(studio, vec![egui::Event::Text(text.to_owned())]);
         }
     }

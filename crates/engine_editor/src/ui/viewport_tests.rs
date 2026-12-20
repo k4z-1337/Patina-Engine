@@ -1108,3 +1108,138 @@ fn the_inspector_hides_3d_only_fields_and_removes_a_stored_3d_only_component() {
     assert!(shown(&window, LIFT));
     assert!(!shown(&window, "Remove component"));
 }
+
+/// The Inspector shows a rotation as yaw, pitch and roll in degrees. Typing one writes the
+/// quaternion `component.set_euler_yxz_deg` writes, keeps the angles as typed at a pole, and undoes.
+/// Showing one, or leaving a field unchanged, writes nothing. Another map's entity of the same
+/// ID does not inherit the angles.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_inspector_edits_a_rotation_in_degrees() {
+    use engine_scene::rotation::write_euler_yxz_deg;
+    static FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "heading",
+        label: "Heading",
+        kind: FieldKind::Quat,
+        default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+        ..FieldSpec::BASE
+    }];
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Glide", 32);
+    studio.registry.register(engine_scene::ComponentDescriptor {
+        stable_id: "game.glider",
+        display_name: "Glider",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"heading": [0.0, 0.0, 0.0, 1.0]}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..engine_scene::ComponentDescriptor::BASE
+    });
+    let id = studio.selected_entity.unwrap();
+    let start = write_euler_yxz_deg([0.0, 0.0, 0.0, 1.0], [10.0, 20.0, 30.0]).unwrap();
+    let own = &mut studio.doc.entities.get_mut(&id).unwrap().components;
+    own.insert("game.glider".into(), json!({ "heading": start }));
+    let heading = |studio: &StudioState| -> [f64; 4] {
+        let own = &studio.doc.entities[&id].components;
+        serde_json::from_value(own["game.glider"]["heading"].clone()).unwrap()
+    };
+    let turned = |angles| write_euler_yxz_deg([0.0, 0.0, 0.0, 1.0], angles).unwrap();
+    // The same rotation, whichever sign is stored.
+    let same = |q: [f64; 4], angles: [f64; 3]| {
+        let dot: f64 = q.iter().zip(turned(angles)).map(|(a, b)| a * b).sum();
+        assert!((dot.abs() - 1.0).abs() < 1e-6, "{q:?} is not {angles:?}");
+    };
+    let mut window = Window::new(
+        |ui, _, studio, state| {
+            draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+        },
+        vec2(420., 2400.),
+    );
+    // The number in each degree field, in the order drawn.
+    let shown = |window: &Window| -> [f64; 3] {
+        ["Yaw: ", "Pitch: ", "Roll: "].map(|name| {
+            let angle = std::cell::Cell::new(None);
+            window.rect_where(name, |_, v, _| {
+                let text = v.and_then(|v| v.strip_prefix(name)?.strip_suffix('°'));
+                angle.set(text.map(|t| t.parse().unwrap()));
+                text.is_some()
+            });
+            angle.get().unwrap()
+        })
+    };
+    let near = |got: [f64; 3], want: [f64; 3]| {
+        let off = got.iter().zip(want).any(|(g, w)| (g - w).abs() > 1e-3);
+        assert!(!off, "{got:?}, not {want:?}");
+    };
+    // Types `to` a key at a time into the field `name`, then Enter.
+    let set = |window: &mut Window, studio: &mut StudioState, name: &str, to: &str| {
+        let at = window
+            .rect_where(name, |l, _, _| l.starts_with(name))
+            .center();
+        window.click_at(studio, at, egui::PointerButton::Primary);
+        window.key(studio, egui::Key::A, egui::Modifiers::COMMAND);
+        for key in to.chars() {
+            window.type_text(studio, &key.to_string());
+        }
+        window.key(studio, egui::Key::Enter, egui::Modifiers::NONE);
+        window.wait(studio, 2);
+    };
+    let before = studio.doc.clone();
+    window.wait(&mut studio, 3);
+    near(shown(&window), [10.0, 20.0, 30.0]);
+    assert_eq!(studio.doc, before, "showing it writes nothing");
+    let at = window
+        .rect_where("Yaw", |l, _, _| l.starts_with("Yaw: "))
+        .center();
+    window.click_at(&mut studio, at, egui::PointerButton::Primary);
+    window.key(&mut studio, egui::Key::Enter, egui::Modifiers::NONE);
+    window.wait(&mut studio, 2);
+    assert_eq!(studio.doc, before, "leaving a field writes nothing");
+
+    set(&mut window, &mut studio, "Pitch: ", "90");
+    near(shown(&window), [10.0, 90.0, 30.0]);
+    same(heading(&studio), [10.0, 90.0, 30.0]);
+    set(&mut window, &mut studio, "Roll: ", "45");
+    near(shown(&window), [10.0, 90.0, 45.0]);
+    same(heading(&studio), [10.0, 90.0, 45.0]);
+    while studio.doc != before {
+        studio.undo().unwrap();
+    }
+    window.wait(&mut studio, 2);
+    near(shown(&window), [10.0, 20.0, 30.0]);
+
+    // More decimals than are shown stay as typed.
+    set(&mut window, &mut studio, "Yaw: ", "89.999999");
+    near(shown(&window), [90.0, 20.0, 30.0]);
+    // Past a turn the angles stay as typed here, and are read afresh on another map.
+    set(&mut window, &mut studio, "Yaw: ", "370");
+    near(shown(&window), [370.0, 20.0, 30.0]);
+    studio.scene_path = "scenes/other.scene.json".into();
+    window.wait(&mut studio, 2);
+    near(shown(&window), [10.0, 20.0, 30.0]);
+
+    // A stored value that is not a rotation is named, and angles replace it, no turn too.
+    let mut broken = studio.doc.clone();
+    let own = &mut broken.entities.get_mut(&id).unwrap().components;
+    own.insert(
+        "game.glider".into(),
+        json!({"heading": [0.0, 0.0, 0.0, 0.0]}),
+    );
+    let told = |window: &Window| {
+        let why = |t: &str| t.starts_with("This is not a rotation.");
+        !window
+            .rects_where(|l, v, _| why(l) || v.is_some_and(why))
+            .is_empty()
+    };
+    studio.doc = broken.clone();
+    window.wait(&mut studio, 2);
+    assert!(told(&window));
+    assert_eq!(studio.doc, broken, "showing it writes nothing");
+    set(&mut window, &mut studio, "Yaw: ", "90");
+    assert_eq!(heading(&studio), turned([90.0, 0.0, 0.0]));
+    assert!(!told(&window));
+    studio.doc = broken;
+    window.wait(&mut studio, 2);
+    window.click(&mut studio, "Set to no turn");
+    assert_eq!(heading(&studio), [0.0, 0.0, 0.0, 1.0]);
+}

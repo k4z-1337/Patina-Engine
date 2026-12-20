@@ -112,6 +112,17 @@ pub enum SceneEdit {
         field: String,
         value: Value,
     },
+    /// Turns a rotation field to `[yaw, pitch, roll]` degrees, as Studio's degree fields do
+    /// ([`crate::commands::SetRotationCommand`]). It stores the quaternion.
+    #[serde(rename = "component.set_euler_yxz_deg")]
+    SetRotation {
+        #[serde(with = "entity_string")]
+        entity: SceneEntityId,
+        component: String,
+        field: String,
+        #[serde(rename = "value")]
+        euler_yxz_deg: [f64; 3],
+    },
     /// Rewrites every asset path an entity holds with `\` between folders to its `/` form,
     /// where that form is valid ([`crate::asset_paths`]). Its dry-run `before` is the plan:
     /// the paths it rewrites and the ones it leaves, with why.
@@ -283,6 +294,12 @@ impl SceneEdit {
                 component: c,
                 field: f,
                 ..
+            }
+            | Self::SetRotation {
+                entity: id,
+                component: c,
+                field: f,
+                ..
             } => vec![field(*id, c, f)],
         }
     }
@@ -393,6 +410,17 @@ impl SceneEdit {
                 value.clone(),
                 gesture,
             )),
+            Self::SetRotation {
+                entity,
+                component,
+                field,
+                euler_yxz_deg,
+            } => Box::new(crate::commands::SetRotationCommand::new(
+                *entity,
+                component,
+                field,
+                *euler_yxz_deg,
+            )),
             Self::UseSlashInAssetPaths {} => {
                 Box::new(crate::asset_paths::UseSlashInAssetPathsCommand::default())
             }
@@ -446,6 +474,12 @@ impl SceneEdit {
                 .and_then(|e| e.components.get(component))
                 .cloned(),
             Self::Set {
+                entity,
+                component,
+                field,
+                ..
+            }
+            | Self::SetRotation {
                 entity,
                 component,
                 field,
@@ -1399,6 +1433,136 @@ mod tests {
         );
         history.undo(&mut doc, &registry, &prefabs).unwrap();
         assert_eq!(doc, original);
+    }
+
+    /// `component.set_euler_yxz_deg` writes the quaternion nearest the value the entity has now, its
+    /// prefab's or default one included, alike from Studio and a transaction, undoably. It
+    /// refuses a field that is not a rotation, and it repairs a stored value that is not one.
+    #[test]
+    fn studio_and_transactions_turn_a_rotation_to_the_same_degrees() {
+        use crate::registry::{ComponentDescriptor, FieldKind, FieldSpec};
+        use crate::rotation::write_euler_yxz_deg;
+        static FIELDS: &[FieldSpec] = &[
+            FieldSpec {
+                name: "heading",
+                label: "Heading",
+                default_value: || json!([0.0, 0.0, 0.0, -1.0]),
+                kind: FieldKind::Quat,
+                ..FieldSpec::BASE
+            },
+            FieldSpec {
+                name: "gust",
+                label: "Gust",
+                default_value: || json!([0.0, 0.0, 0.0]),
+                kind: FieldKind::Vec3 {
+                    min: None,
+                    max: None,
+                },
+                ..FieldSpec::BASE
+            },
+        ];
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        registry.register(ComponentDescriptor {
+            stable_id: "fixture.glider",
+            display_name: "Glider",
+            category: "Test",
+            fields: FIELDS,
+            default_json: || json!({"heading": [0.0, 0.0, 0.0, -1.0], "gust": [0.0, 0.0, 0.0]}),
+            apply_to_entity: |_, _, _| Ok(()),
+            ..ComponentDescriptor::BASE
+        });
+        let mut prefabs = PrefabRegistry::new();
+        // Both signs are no turn. The default is the negative one.
+        for (prefab, component) in [
+            ("fixture.kite", json!({"heading": [0.0, 0.0, 0.0, 1.0]})),
+            ("fixture.bare", json!({})),
+        ] {
+            prefabs.register(
+                crate::PrefabDocument::new(prefab, "Kite", "Test")
+                    .with_component("fixture.glider", component),
+            );
+        }
+        let id = SceneEntityId(7);
+        let turn = |field: &str| -> SceneEdit {
+            serde_json::from_value(json!({
+                "op": "component.set_euler_yxz_deg", "entity": "7", "component": "fixture.glider",
+                "field": field, "value": [30, 20, 10],
+            }))
+            .unwrap()
+        };
+        let (plus, minus) = ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, -1.0]);
+        for (prefab, stored, near) in [
+            (None, None, minus),
+            (None, Some(json!(plus)), plus),
+            (Some("fixture.kite"), None, plus),
+            (Some("fixture.kite"), Some(json!(minus)), minus),
+            (Some("fixture.bare"), None, minus),
+            (Some("fixture.gone"), Some(json!(plus)), plus),
+            (None, Some(json!([0.0, 0.0, 0.0, 0.0])), plus),
+            (None, Some(json!("north")), plus),
+        ] {
+            let mut original = SceneDocument::new_template("Glide", 16);
+            original.entities.insert(
+                id,
+                crate::document::EntityRecord {
+                    id,
+                    prefab: prefab.map(Into::into),
+                    components: stored
+                        .iter()
+                        .map(|q| ("fixture.glider".to_owned(), json!({ "heading": q })))
+                        .collect(),
+                    extra: BTreeMap::new(),
+                },
+            );
+            let want = json!(write_euler_yxz_deg(near, [30.0, 20.0, 10.0]).unwrap());
+            assert_eq!(want[3].as_f64().unwrap() > 0.0, near == plus);
+            let read = |doc: &SceneDocument| {
+                doc.entities[&id].components["fixture.glider"]["heading"].clone()
+            };
+
+            let mut doc = original.clone();
+            let mut history = UndoStack::new();
+            turn("heading")
+                .execute(&mut history, &mut doc, &registry, &prefabs, None)
+                .unwrap();
+            assert_eq!(read(&doc), want, "Studio from {prefab:?} {stored:?}");
+            history.undo(&mut doc, &registry, &prefabs).unwrap();
+            assert_eq!(doc, original);
+            history.redo(&mut doc, &registry, &prefabs).unwrap();
+            assert_eq!(read(&doc), want);
+
+            let mut doc = original.clone();
+            let mut history = UndoStack::new();
+            for dry_run in [true, false] {
+                let edits = [turn("heading")];
+                SceneTransaction {
+                    expected_revision: 0,
+                    label: "Turn glider",
+                    edits: &edits,
+                }
+                .run(&mut doc, &mut history, &registry, &prefabs, dry_run)
+                .unwrap();
+                assert_eq!(doc == original, dry_run);
+            }
+            assert_eq!(read(&doc), want, "MCP from {prefab:?} {stored:?}");
+            history.undo(&mut doc, &registry, &prefabs).unwrap();
+            assert_eq!(doc, original);
+
+            for field in ["gust", "altitude"] {
+                let refused = turn(field)
+                    .execute(&mut history, &mut doc, &registry, &prefabs, None)
+                    .unwrap_err();
+                assert!(
+                    matches!(
+                        &refused,
+                        SceneSdkError::ValidationFailed { field: f, .. }
+                        | SceneSdkError::UnknownField { field: f, .. } if f == field
+                    ),
+                    "{refused:?}"
+                );
+                assert_eq!(doc, original);
+            }
+        }
     }
 
     /// Both doors share the bus, so both refuse every set and remove of the scene's

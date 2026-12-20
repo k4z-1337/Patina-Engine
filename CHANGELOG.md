@@ -98,6 +98,17 @@ All notable changes to the engine repository are documented in this file.
     document's `Space` first. `validate_object`, `validate_property` and
     `validate_resolved_object` judge a 2D document; their `_in` forms take the
     space.
+- A component's rotation is edited in degrees. Studio's Inspector and prefab tab
+  show yaw, pitch and roll above the stored quaternion, and keep the angles as
+  typed, at a pole and past a full turn too. Files still hold the quaternion. No
+  built-in component has a rotation of this kind yet.
+  - Over MCP `component.set_euler_yxz_deg`, and `field_euler_yxz_deg` in
+    `prefab_edit`, take `[yaw, pitch, roll]` in degrees as their `value`, applied as
+    yaw about +Y, then pitch about the turned +X, then roll about the turned +Z.
+    They store the same quaternion Studio does. `entity_get`, `prefab_read` and
+    `prefab_edit` return `euler_yxz_deg` for each stored rotation.
+  - **Rust API compatibility.** `SceneEdit` gains `SetRotation` and `PrefabOp` gains
+    `Rotation`, so an exhaustive `match` on either needs a new arm.
 - Studio-hosted `viewport` reads now report `display.first_steps` whenever
   Studio shares a map, including before the first frame and while the map is
   parked in a background tab (`display.studio` and `studio_controls` remain

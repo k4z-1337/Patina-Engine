@@ -231,6 +231,83 @@ pub fn align_hemisphere(new: [f64; 4], stored: [f64; 4]) -> [f64; 4] {
     if dot < 0.0 { new.map(|v| -v) } else { new }
 }
 
+/// The `rotation_xyzw` to write when an edit turns `stored` to `a = [yaw, pitch, roll]` degrees:
+/// [`quat_from_euler_yxz_deg`] in `stored`'s hemisphere ([`align_hemisphere`]), rounded to the
+/// `f32` components a document keeps. Studio's degree fields and the `component.set_euler_yxz_deg`
+/// edit both write this value, so the same angles give the same rotation from either.
+///
+/// A `stored` that is not a unit quaternion does not stop the edit that repairs it: it counts as
+/// no turn, `[0, 0, 0, 1]`.
+///
+/// # Errors
+/// [`RotationError::NonFinite`] for an angle that is not finite.
+pub fn write_euler_yxz_deg(stored: [f64; 4], a: [f64; 3]) -> Result<[f64; 4], RotationError> {
+    let near = match check_unit_quat(stored) {
+        Ok(_) => stored,
+        Err(_) => [0.0, 0.0, 0.0, 1.0],
+    };
+    let q = align_hemisphere(quat_from_euler_yxz_deg(a)?, near);
+    // Each component's magnitude is at most 1 plus a few f64 ulps, so its f32 is finite.
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(q.map(|v| f64::from(v as f32)))
+}
+
+/// The degrees an editor shows for one stored quaternion, kept so the angles a user typed do not
+/// change under them: the stored value has one rotation but many equal triples of angles, and at
+/// a pole the split between yaw and roll is lost.
+///
+/// It is display state. It is never saved, and reading never writes the document.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EulerDraft {
+    stored: [f64; 4],
+    angles: [f64; 3],
+}
+
+impl EulerDraft {
+    /// The canonical angles of `stored` ([`euler_yxz_deg_from_quat`] without a hint).
+    ///
+    /// # Errors
+    /// When `stored` is not a finite unit quaternion.
+    pub fn read(stored: [f64; 4]) -> Result<Self, RotationError> {
+        let angles = euler_yxz_deg_from_quat(stored, None)?;
+        Ok(Self { stored, angles })
+    }
+
+    /// Follows the document, whose value is now `stored`. The value this draft wrote keeps the
+    /// angles as typed. Any other (an undo, another actor's edit) is read with them as the hint,
+    /// so the numbers stay as near as they can. At a pole that keeps the roll shown and puts the
+    /// difference in yaw, so undoing a roll there can show other angles for the same rotation.
+    ///
+    /// # Errors
+    /// When `stored` is not a finite unit quaternion. The draft is unchanged.
+    pub fn follow(&mut self, stored: [f64; 4]) -> Result<(), RotationError> {
+        if stored != self.stored {
+            // Angles past the hint's cap are no guide to the nearest turn.
+            let hint = Some(self.angles).filter(|a| check_hint(*a).is_ok());
+            self.angles = euler_yxz_deg_from_quat(stored, hint)?;
+            self.stored = stored;
+        }
+        Ok(())
+    }
+
+    /// `[yaw, pitch, roll]` in degrees.
+    #[must_use]
+    pub fn angles(&self) -> [f64; 3] {
+        self.angles
+    }
+
+    /// Takes the angles `a` and returns the quaternion to write ([`write_euler_yxz_deg`]). If the
+    /// write is refused, the next [`Self::follow`] returns to the document's value.
+    ///
+    /// # Errors
+    /// [`RotationError::NonFinite`] for an angle that is not finite. The draft is unchanged.
+    pub fn set(&mut self, a: [f64; 3]) -> Result<[f64; 4], RotationError> {
+        self.stored = write_euler_yxz_deg(self.stored, a)?;
+        self.angles = a;
+        Ok(self.stored)
+    }
+}
+
 /// Reads `[yaw, pitch, roll]` degrees from a `rotation_xyzw` quaternion, without changing it.
 ///
 /// The quaternion is checked by [`check_unit_quat`] first, so its squared norm must be within

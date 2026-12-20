@@ -64,16 +64,20 @@ fn count(n: usize) -> String {
 }
 
 /// The held draft as `prefab_read` and `prefab_edit` return it.
-pub(crate) fn draft_json(draft: &PrefabDraft) -> Value {
+pub(crate) fn draft_json(draft: &PrefabDraft, registry: &ComponentRegistry) -> Value {
     let (undo, redo) = draft.history();
-    json!({
+    let mut out = json!({
         "revision": draft.revision().to_string(),
         "saved": !draft.dirty(),
         "new_file": !draft.existed_on_disk(),
         "undo": count(undo),
         "redo": count(redo),
         "definition": draft.value(),
-    })
+    });
+    if let Some(angles) = crate::schema::rotations(registry, &draft.value().components) {
+        out["euler_yxz_deg"] = angles;
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -89,6 +93,7 @@ pub(crate) fn read(
     files: &engine_scene::project_files::ProjectExplorerState,
     root: &Path,
     prefabs: &PrefabRegistry,
+    registry: &ComponentRegistry,
     args: Value,
 ) -> Result<Value, Value> {
     let a: Read = arguments(args)?;
@@ -117,7 +122,7 @@ pub(crate) fn read(
             .recovered;
     }
     let draft = drafts.get(&path).ok_or_else(|| refusal_not_open(&path))?;
-    let mut out = draft_json(draft);
+    let mut out = draft_json(draft, registry);
     out["path"] = json!(path);
     out["recovered"] = json!(recovered);
     Ok(out)
@@ -139,6 +144,7 @@ enum Op {
     Category,
     Thumbnail,
     Field,
+    FieldEulerYxzDeg,
     UnsetField,
     AddComponent,
     RemoveComponent,
@@ -202,6 +208,7 @@ pub(crate) fn edit(
         Op::Category => "category",
         Op::Thumbnail => "thumbnail",
         Op::Field => "field",
+        Op::FieldEulerYxzDeg => "field_euler_yxz_deg",
         Op::UnsetField => "unset_field",
         Op::AddComponent => "add_component",
         Op::RemoveComponent => "remove_component",
@@ -221,7 +228,7 @@ pub(crate) fn edit(
             .reload(root, &rel, expected, a.dry_run)
             .map_err(refusal)?;
         (
-            draft_json(&applied.draft),
+            draft_json(&applied.draft, registry),
             applied.changed,
             applied.changed && !a.dry_run,
         )
@@ -230,7 +237,7 @@ pub(crate) fn edit(
             .save(root, &rel, expected, registry, a.dry_run)
             .map_err(refusal)?;
         let draft = drafts.get(&rel).ok_or_else(|| refusal_not_open(&rel))?;
-        let mut v = draft_json(draft);
+        let mut v = draft_json(draft, registry);
         v["saved_as"] = json!(outcome.as_str());
         let wrote = outcome == SaveOutcome::Written && !a.dry_run;
         (v, wrote, wrote)
@@ -245,6 +252,24 @@ pub(crate) fn edit(
                 field: a.field.clone().ok_or_else(|| missing("field", name))?,
                 value: a.value.clone().ok_or_else(|| missing("value", name))?,
             },
+            Op::FieldEulerYxzDeg => {
+                let value = a.value.clone().ok_or_else(|| missing("value", name))?;
+                let euler_yxz_deg = serde_json::from_value(value.clone()).map_err(|_| {
+                    let mut error = failure(
+                        "prefab_field_invalid",
+                        format!("`{name}` needs three numbers."),
+                        "value",
+                        "Send [yaw, pitch, roll] in degrees.",
+                    );
+                    error["got"] = value;
+                    error
+                })?;
+                PrefabOp::Rotation {
+                    component: component()?,
+                    field: a.field.clone().ok_or_else(|| missing("field", name))?,
+                    euler_yxz_deg,
+                }
+            }
             Op::UnsetField => PrefabOp::UnsetField {
                 component: component()?,
                 field: a.field.clone().ok_or_else(|| missing("field", name))?,
@@ -256,8 +281,15 @@ pub(crate) fn edit(
         };
         let applied = drafts
             .apply(&rel, expected, op, registry, None, a.dry_run)
-            .map_err(refusal)?;
-        (draft_json(&applied.draft), applied.changed, false)
+            .map_err(|e| {
+                let mut error = refusal(e);
+                // Show the angles the agent sent, not the quaternion made from them.
+                if matches!(a.op, Op::FieldEulerYxzDeg) && error["path"] == "value" {
+                    error["got"] = json!(a.value);
+                }
+                error
+            })?;
+        (draft_json(&applied.draft, registry), applied.changed, false)
     };
     result["path"] = json!(rel);
     result["dry_run"] = json!(a.dry_run);
@@ -292,7 +324,7 @@ pub fn tools() -> Vec<Tool> {
                 "path":{"type":"string"},
                 "expected_revision":{"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"},
                 "dry_run":{"type":"boolean"},
-                "op":{"enum":["display_name","category","thumbnail","field","unset_field","add_component","remove_component","undo","redo","reload","save"]},
+                "op":{"enum":["display_name","category","thumbnail","field","field_euler_yxz_deg","unset_field","add_component","remove_component","undo","redo","reload","save"]},
                 "text":{"type":"string"},
                 "component":{"type":"string"},
                 "field":{"type":"string"},
