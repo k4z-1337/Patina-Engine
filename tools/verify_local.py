@@ -172,6 +172,11 @@ class Gate:
         self.run("cargo", "test", "--locked", "-p", "engine_assets", "--features", "mesh3d",
                  "--target", "wasm32-wasip1", "--lib", RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
+        self.run("cargo", "clippy", "--locked", "-p", "engine_mesh", "--all-targets",
+                 "--target", "wasm32-wasip1", "--", "-D", "warnings")
+        self.run("cargo", "test", "--locked", "-p", "engine_mesh", "--target", "wasm32-wasip1",
+                 "--lib", "--tests", RUSTFLAGS="-D warnings",
+                 CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
         self.run("cargo", "test", "--locked", "-p", "engine_scene", "--features", "materials",
                  "--target", "wasm32-wasip1", "--test", "storage_baseline", RUSTFLAGS="-D warnings",
                  CARGO_TARGET_WASM32_WASIP1_RUNNER=runner or str(TARGET / "wasmtime/v51.0.1/wasmtime"))
