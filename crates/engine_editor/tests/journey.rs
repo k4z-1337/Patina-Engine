@@ -420,18 +420,35 @@ fn staged_scene_runs_across_save_close_reopen_and_restart_without_project_writes
     assert_eq!(disk_run["failed_checkpoint"], "guide");
 
     let stage_dir = tempfile::tempdir().unwrap();
-    let staged_path = stage_dir.path().join("staged.scene.json");
+    let stage_subdir = stage_dir.path().join("patina-journey-scene-test");
+    fs::create_dir(&stage_subdir).unwrap();
+    let staged_path = stage_subdir.join("staged.scene.json");
     fs::write(&staged_path, clean_doc.to_json_pretty().unwrap()).unwrap();
 
     let before = snapshot_tree(project.path());
     let mut request = launch();
-    request.staged_scene = Some(staged_path);
-    request.expected_baseline = Some(baseline_sha);
+    request.staged_scene = Some(staged_path.clone());
+    request.expected_baseline = Some(baseline_sha.clone());
     let staged_run = run(project.path(), request).unwrap();
     assert_eq!(staged_run["passed"], true, "{staged_run}");
     assert_eq!(staged_run["checkpoints"][4]["passed"], true);
     assert_eq!(staged_run["checkpoints"][5]["tick"], "0");
+    assert!(!staged_path.exists(), "child unlinks consumed staged map");
+    assert!(
+        !stage_subdir.exists(),
+        "child removes empty staging directory"
+    );
     assert_eq!(snapshot_tree(project.path()), before);
+
+    // Non-staging caller paths outside `patina-journey-scene-*` are never deleted by the child.
+    let kept_path = stage_dir.path().join("caller-owned.scene.json");
+    fs::write(&kept_path, clean_doc.to_json_pretty().unwrap()).unwrap();
+    let mut kept_request = launch();
+    kept_request.staged_scene = Some(kept_path.clone());
+    kept_request.expected_baseline = Some(baseline_sha);
+    let kept_run = run(project.path(), kept_request).unwrap();
+    assert_eq!(kept_run["passed"], true, "{kept_run}");
+    assert!(kept_path.is_file(), "caller-owned path must not be deleted");
 }
 
 #[test]
@@ -443,6 +460,9 @@ fn shared_studio_unsaved_edits_autosave_parked_tabs_and_recovery_guards_hold() {
         time::{Duration, Instant},
     };
 
+    if !knows_studio("shared_studio_unsaved_edits_autosave_parked_tabs_and_recovery_guards_hold") {
+        return;
+    }
     let project = quest();
     let second = "scenes/second.scene.json";
     fs::copy(project.path().join(MAP), project.path().join(second)).unwrap();
@@ -615,6 +635,36 @@ fn shared_studio_unsaved_edits_autosave_parked_tabs_and_recovery_guards_hold() {
         }),
     );
     assert_eq!(live_run["isError"], false, "{live_run}");
+
+    // If another process replaces `<MAP>.autosave.json` with unreviewed bytes, Studio's digest
+    // ownership check refuses `journey_unsaved` until reviewed or saved.
+    let autosave_file = engine_scene::document::autosave_path_for(&root.join(MAP));
+    let studio_autosave_bytes = fs::read(&autosave_file).unwrap();
+    let mut foreign_autosave =
+        engine_scene::SceneDocument::load_from_path(&root.join(MAP)).unwrap();
+    foreign_autosave
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(24, 24), 4)
+        .unwrap();
+    foreign_autosave.write_autosave(&root.join(MAP)).unwrap();
+    let hijacked_autosave = rpc(
+        &mut studio,
+        &mut input,
+        "tools/call",
+        json!({
+            "name": "playtest_bot_run",
+            "arguments": {"expected_revision": unblock, "journey": walk}
+        }),
+    );
+    assert_eq!(hijacked_autosave["isError"], true, "{hijacked_autosave}");
+    assert_eq!(
+        hijacked_autosave["structuredContent"]["code"],
+        "journey_unsaved"
+    );
+    fs::write(&autosave_file, studio_autosave_bytes).unwrap();
 
     // 3. Switch the shared session to `second` while Studio keeps `MAP` (the default_scene, dirty
     // and autosaved) focused in the tab bar, so `second` is a parked dirty shared tab.

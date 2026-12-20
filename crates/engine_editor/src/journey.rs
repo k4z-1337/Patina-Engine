@@ -49,15 +49,49 @@ struct World<'a> {
     saved: Option<(tempfile::TempDir, String)>,
 }
 
+fn remove_consumed_staged_scene(path: &Path, project_root: &Path) {
+    if path.file_name() != Some(std::ffi::OsStr::new("staged.scene.json")) {
+        return;
+    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if !std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_dir()) {
+        return;
+    }
+    let is_staging_name = |dir: &Path| {
+        dir.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("patina-journey-scene-"))
+    };
+    if !is_staging_name(parent) {
+        return;
+    }
+    let (Ok(canonical_parent), Ok(canonical_root)) =
+        (parent.canonicalize(), project_root.canonicalize())
+    else {
+        return;
+    };
+    if !is_staging_name(&canonical_parent) || canonical_parent.starts_with(&canonical_root) {
+        return;
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
 impl<'a> World<'a> {
     fn start(root: &'a Path, request: &'a Launch) -> Result<Self, Value> {
         let scene = request.scene.as_str();
-        let staged = request
-            .staged_scene
-            .as_deref()
-            .map(engine_scene::document::load_staged_map)
-            .transpose()
-            .map_err(unavailable)?;
+        let staged = match request.staged_scene.as_deref() {
+            Some(path) => {
+                let loaded = engine_scene::document::load_staged_map(path);
+                remove_consumed_staged_scene(path, root);
+                Some(loaded.map_err(unavailable)?)
+            }
+            None => None,
+        };
         let expected_baseline = request.expected_baseline.as_deref();
         let saving = request
             .journey

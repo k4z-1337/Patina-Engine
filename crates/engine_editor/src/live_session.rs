@@ -816,7 +816,8 @@ impl StudioState {
             self.drop_stale_history_prompt();
             if report.saved {
                 self.autosave_timer_secs = 0.0;
-                self.autosave_owned = false;
+                self.autosave_owned = None;
+                self.accepted_recovery = None;
             }
         } else if report.saved
             && let Some(tab) = self
@@ -825,7 +826,8 @@ impl StudioState {
                 .find(|t| t.undo.origin() == origin)
         {
             tab.autosave_timer_secs = 0.0;
-            tab.autosave_owned = false;
+            tab.autosave_owned = None;
+            tab.accepted_recovery = None;
         }
         if report.saved {
             lines.push("An agent saved the shared map.".to_owned());
@@ -1193,13 +1195,33 @@ impl Lender for SharedMap<'_, '_> {
 
     fn shared_map_autosave_owned(&self) -> bool {
         let s = &*self.studio;
-        if s.undo.origin() == self.origin {
-            return s.autosave_owned;
-        }
-        s.parked_maps
+        let (path, owned) = if s.undo.origin() == self.origin {
+            (&s.scene_path, s.autosave_owned.as_deref())
+        } else if let Some(t) = s
+            .parked_maps
             .values()
             .find(|t| t.undo.origin() == self.origin)
-            .is_some_and(|t| t.autosave_owned)
+        {
+            (&t.scene_path, t.autosave_owned.as_deref())
+        } else {
+            return false;
+        };
+        owned.is_some_and(|sha| {
+            engine_scene::document::map_recovery_digest(path).as_deref() == Some(sha)
+        })
+    }
+
+    fn shared_map_accepted_recovery(&self) -> Option<(u64, u64, u64, String)> {
+        let s = &*self.studio;
+        let rec = if s.undo.origin() == self.origin {
+            s.accepted_recovery.as_ref()
+        } else {
+            s.parked_maps
+                .values()
+                .find(|t| t.undo.origin() == self.origin)
+                .and_then(|t| t.accepted_recovery.as_ref())
+        }?;
+        Some((self.origin, rec.0, rec.1, rec.2.clone()))
     }
 
     fn lend(&mut self) -> LentMap<'_> {

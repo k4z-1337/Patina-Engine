@@ -1435,4 +1435,86 @@ fn debug_session_matches_studio_player_spawn_selection_and_tile_scaled_speed() {
         (idist - 48.0).abs() < 0.05 && idx > 0.0 && idy < 0.0,
         "iso sprite moved ({idx}, {idy}), dist={idist}"
     );
+    iso_c.call("debug_session", json!({"op": "stop"}), true);
+
+    // Isometric2to1 with only a spriteless kinematic body selects no default actor (matching
+    // Studio Play's hidden Preview Explorer), so omitted-entity steps leave the body unmoved and
+    // verify_replay holds.
+    let no_player_root = tempfile::tempdir().unwrap();
+    let no_player_data = tempfile::tempdir().unwrap();
+    let mut no_player_iso = SceneDocument::new_template("IsoSpritelessPlatform", 32);
+    no_player_iso
+        .properties
+        .insert("game_projection".to_owned(), json!("isometric_2_to_1"));
+    let mut kin_platform = std::collections::BTreeMap::new();
+    kin_platform.insert("engine.transform".to_owned(), json!({"xy": [32.0, 48.0]}));
+    kin_platform.insert(
+        "engine.rigid_body_2d".to_owned(),
+        json!({"settings": {"id": "moving_ledge", "kind": "kinematic"}}),
+    );
+    no_player_iso.entities.insert(
+        SceneEntityId(1),
+        EntityRecord {
+            extra: Default::default(),
+            id: SceneEntityId(1),
+            prefab: None,
+            components: kin_platform,
+        },
+    );
+    no_player_iso.next_entity_id = 2;
+    no_player_iso
+        .save_to_path(&no_player_root.path().join("spriteless.scene.json"))
+        .unwrap();
+
+    let mut np_cmd = command(no_player_root.path(), "spriteless.scene.json", true);
+    np_cmd
+        .arg("--execute")
+        .env("PATINA_DEBUG_DATA_ROOT", no_player_data.path());
+    let mut np_c = Client::launch(np_cmd);
+    np_c.call("debug_session", json!({"op": "start", "hz": 20}), true);
+    let np_step = np_c.call(
+        "debug_session",
+        json!({"op": "step", "ticks": 10, "movement": [1.0, 0.0]}),
+        true,
+    );
+    let np_until = np_c.call(
+        "debug_session",
+        json!({
+            "op": "step_until",
+            "max_ticks": 10,
+            "movement": [1.0, 1.0],
+            "condition": {"kind": "tick", "tick": 15}
+        }),
+        true,
+    );
+    assert_eq!(np_until["matched"], true, "{np_until}");
+    for reply in [&np_step, &np_until] {
+        let e1 = &reply["entities"][0];
+        assert_eq!(e1["entity"], "1");
+        assert_eq!(
+            [
+                e1["position"][0].as_f64().unwrap(),
+                e1["position"][1].as_f64().unwrap()
+            ],
+            [32.0, 48.0],
+            "spriteless kinematic body must not move when entity is omitted: {reply}"
+        );
+    }
+    let np_pin = np_c.call(
+        "debug_pins",
+        json!({
+            "op": "create",
+            "source": "debug_session",
+            "category": "gameplay",
+            "note": "Playerless isometric platform check"
+        }),
+        true,
+    );
+    let np_verified = np_c.call(
+        "debug_pins",
+        json!({"op": "verify_replay", "id": np_pin["id"]}),
+        true,
+    );
+    assert_eq!(np_verified["verified"], true, "{np_verified}");
+    np_c.call("debug_session", json!({"op": "stop"}), true);
 }

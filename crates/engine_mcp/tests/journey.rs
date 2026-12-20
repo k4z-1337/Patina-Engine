@@ -273,13 +273,19 @@ fn revision_permission_and_drafts_are_checked_before_launch() {
         "journey_unsaved"
     );
 
-    // External on-disk modification of the open map while `history.is_dirty()` refuses pre-launch.
+    // Semantic external on-disk modification of the open map while `history.is_dirty()` refuses pre-launch.
     let mut external = Host::open(true);
     external.call("transaction_apply", obstruction(false), true);
     let disk_path = external.project.path().join(MAP);
-    let mut disk_text = fs::read_to_string(&disk_path).unwrap();
-    disk_text.push('\n');
-    fs::write(&disk_path, disk_text).unwrap();
+    let mut disk_doc = engine_scene::SceneDocument::load_from_path(&disk_path).unwrap();
+    disk_doc
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(23, 23), 4)
+        .unwrap();
+    disk_doc.save_to_path(&disk_path).unwrap();
     let mut dirty_external = journey();
     dirty_external["expected_revision"] = json!("1");
     assert_eq!(
@@ -625,7 +631,8 @@ fn unsaved_scene_edits_and_recovered_maps_play_profile_replay_and_bisect_without
     // Zero project files, bytes or timestamps changed across all unsaved journey runs.
     assert_eq!(snapshot_project_tree(host.project.path()), before);
 
-    // A cold crash-recovery `.autosave.json` plays once explicitly accepted via `scene_recover`.
+    // A cold crash-recovery `.autosave.json` plays once explicitly accepted via `scene_recover`,
+    // but any newer external recovery copy (before or after save) or undone recovery is refused.
     let mut recovered_host = Host::open(true);
     let map_path = recovered_host.project.path().join(MAP);
     let mut crash_doc = engine_scene::SceneDocument::load_from_path(&map_path).unwrap();
@@ -648,10 +655,156 @@ fn unsaved_scene_edits_and_recovered_maps_play_profile_replay_and_bisect_without
     );
     let mut after_recover = journey();
     after_recover["expected_revision"] = json!("1");
-    let played = recovered_host.call(PLAY, after_recover, true);
+    let played = recovered_host.call(PLAY, after_recover.clone(), true);
     assert_eq!(played["passed"], true);
     assert_eq!(
         recovered_host.call("session_info", json!({}), true)["dirty"],
         true
     );
+
+    // Overwriting `.autosave.json` before saving invalidates the accepted digest -> `journey_unsaved`.
+    let mut newer_crash = crash_doc.clone();
+    newer_crash
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(21, 20), 3)
+        .unwrap();
+    newer_crash.write_autosave(&map_path).unwrap();
+    assert_eq!(
+        recovered_host.call(PLAY, after_recover, false)["code"],
+        "journey_unsaved"
+    );
+
+    // Restoring the accepted copy, saving, making a new edit, and having another process write a
+    // recovery copy (even with identical bytes) must refuse `journey_unsaved` (#5269 Item 2).
+    crash_doc.write_autosave(&map_path).unwrap();
+    recovered_host.call("scene_save", json!({"expected_revision": "1"}), true);
+    recovered_host.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "1",
+            "dry_run": false,
+            "label": "Post-save meadow edit",
+            "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [22, 20], "tile": 3}]
+        }),
+        true,
+    );
+    newer_crash.write_autosave(&map_path).unwrap();
+    let mut post_save_play = journey();
+    post_save_play["expected_revision"] = json!("2");
+    assert_eq!(
+        recovered_host.call(PLAY, post_save_play.clone(), false)["code"],
+        "journey_unsaved"
+    );
+    crash_doc.write_autosave(&map_path).unwrap();
+    assert_eq!(
+        recovered_host.call(PLAY, post_save_play, false)["code"],
+        "journey_unsaved"
+    );
+
+    // Standalone session with no edits accepts a formatting-only rewrite of the map on disk, as
+    // Studio-hosted sessions do, while still catching semantic external edits.
+    let mut clean_host = Host::open(true);
+    let clean_map = clean_host.project.path().join(MAP);
+    let raw_text = fs::read_to_string(&clean_map).unwrap();
+    let parsed_json: Value = serde_json::from_str(&raw_text).unwrap();
+    let compact_text = format!("{}\n\n", serde_json::to_string(&parsed_json).unwrap());
+    assert_ne!(compact_text, raw_text);
+    fs::write(&clean_map, &compact_text).unwrap();
+    let mut formatted_run = journey();
+    formatted_run["profile"] = json!(true);
+    let played_formatted = clean_host.call(PLAY, formatted_run, true);
+    assert_eq!(played_formatted["passed"], true);
+    clean_host.verify_cost(&played_formatted);
+}
+
+#[test]
+fn recovery_digest_and_formatting_only_rewrite_guards_hold_before_studio_spawn() {
+    // Runs even when `PATINA_STUDIO_BIN` is unset: verifies pre-launch `journey_unsaved` and
+    // `journey_content` vs reaching Studio execution so CI host-only passes prove Session guards.
+    let mut host = Host::open(true);
+    let map_path = host.project.path().join(MAP);
+
+    // 1. Formatting-only rewrite on disk does not fail `journey_content`, whereas a semantic
+    // disk edit does.
+    let raw_text = fs::read_to_string(&map_path).unwrap();
+    let parsed_json: Value = serde_json::from_str(&raw_text).unwrap();
+    let compact_text = format!("{}\n\n", serde_json::to_string(&parsed_json).unwrap());
+    fs::write(&map_path, &compact_text).unwrap();
+    let fmt_attempt = host.rpc("tools/call", json!({"name": PLAY, "arguments": journey()}));
+    assert_ne!(
+        fmt_attempt["structuredContent"]["code"], "journey_content",
+        "{fmt_attempt}"
+    );
+    assert_ne!(
+        fmt_attempt["structuredContent"]["code"], "journey_unsaved",
+        "{fmt_attempt}"
+    );
+
+    let mut semantic_doc = engine_scene::SceneDocument::load_from_path(&map_path).unwrap();
+    semantic_doc
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(19, 20), 4)
+        .unwrap();
+    semantic_doc.save_to_path(&map_path).unwrap();
+    assert_eq!(host.call(PLAY, journey(), false)["code"], "journey_content");
+    fs::write(&map_path, &raw_text).unwrap();
+
+    // 2. `transaction_apply` -> `scene_recover` -> `undo` leaves `history.is_dirty() == true`
+    // while `RecoverMapCommand` is undone, so `.autosave.json` is unreviewed (`journey_unsaved`).
+    host.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "0",
+            "dry_run": false,
+            "label": "Initial edit",
+            "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [18, 20], "tile": 3}]
+        }),
+        true,
+    );
+    let mut crash_doc = engine_scene::SceneDocument::load_from_path(&map_path).unwrap();
+    crash_doc
+        .tile_layers
+        .iter_mut()
+        .find(|l| l.name == "Ground")
+        .unwrap()
+        .set_tile(glam::IVec2::new(20, 20), 3)
+        .unwrap();
+    crash_doc.write_autosave(&map_path).unwrap();
+    host.call(
+        "scene_recover",
+        json!({"expected_revision": "1", "dry_run": false}),
+        true,
+    );
+    host.call("undo", json!({"expected_revision": "2"}), true);
+    assert_eq!(host.call("session_info", json!({}), true)["dirty"], true);
+    let mut undone_req = journey();
+    undone_req["expected_revision"] = json!("3");
+    assert_eq!(
+        host.call(PLAY, undone_req, false)["code"],
+        "journey_unsaved"
+    );
+    host.call("redo", json!({"expected_revision": "3"}), true);
+
+    // 3. `scene_save` -> new edit -> new `.autosave.json` (even identical bytes) refuses `journey_unsaved`.
+    host.call("scene_save", json!({"expected_revision": "4"}), true);
+    host.call(
+        "transaction_apply",
+        json!({
+            "expected_revision": "4",
+            "dry_run": false,
+            "label": "Dirty after save",
+            "edits": [{"op": "tile.paint", "layer": "Ground", "cell": [21, 20], "tile": 3}]
+        }),
+        true,
+    );
+    crash_doc.write_autosave(&map_path).unwrap();
+    let mut req = journey();
+    req["expected_revision"] = json!("5");
+    assert_eq!(host.call(PLAY, req, false)["code"], "journey_unsaved");
 }

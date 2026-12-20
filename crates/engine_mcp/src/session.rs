@@ -602,6 +602,10 @@ pub struct Session {
     pub(crate) lent_map_drafts: bool,
     /// Whether the lending program itself wrote the shared map's live `.autosave.json` copy.
     pub(crate) lent_autosave_owned: bool,
+    /// Accepted crash-recovery receipt lent from Studio for one draft check; cleared on swap.
+    pub(crate) lent_accepted_recovery: Option<AcceptedRecovery>,
+    /// Crash-recovery copies explicitly accepted through `scene_recover`, keyed by map origin.
+    accepted_recoveries: std::collections::BTreeMap<u64, AcceptedRecovery>,
     /// Only the current session_info request, never the active tab's display.
     pub(crate) lent_activity: Option<crate::embed::HostActivity>,
     /// Open-tab check for one loop reload. A map-only lender cannot confirm this.
@@ -615,6 +619,14 @@ pub struct Session {
     /// The lent map's locked tile layers while it is lent ([`crate::embed::LentMap`]); empty
     /// otherwise, and always in a standalone session, which has no Studio view to lock in.
     locked_layers: engine_scene::viewport::LayerSet,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AcceptedRecovery {
+    pub origin: u64,
+    pub save_count: u64,
+    pub entry_id: u64,
+    pub sha256: String,
 }
 
 /// An agent connected to a shared session: its actor and what it was launched to do.
@@ -873,6 +885,8 @@ impl Session {
             opened_target: None,
             lent_map_drafts: false,
             lent_autosave_owned: false,
+            lent_accepted_recovery: None,
+            accepted_recoveries: Default::default(),
             lent_activity: None,
             lent_loop_tab: None,
             lent_pin_root: None,
@@ -896,6 +910,7 @@ impl Session {
         // Also runs when a malformed or interrupted request never consumed its snapshot.
         self.lent_map_drafts = false;
         self.lent_autosave_owned = false;
+        self.lent_accepted_recovery = None;
         self.lent_activity = None;
         self.lent_loop_tab = None;
         self.lent_pin_root = None;
@@ -2060,12 +2075,23 @@ impl Session {
         if recovery["offered"] != true {
             return true;
         }
-        let recovered_in_history = self.history.is_dirty()
-            && self.history.entries().any(|e| {
-                e.label == engine_scene::RecoverMapCommand::LABEL
-                    && e.touched.iter().any(String::is_empty)
-            });
-        !(recovered_in_history || self.lent_autosave_owned)
+        if self.lent_autosave_owned {
+            return false;
+        }
+        let current_sha = engine_scene::document::map_recovery_digest(&self.opened);
+        let matches = |acc: &AcceptedRecovery| {
+            acc.origin == self.history.origin()
+                && acc.save_count == self.history.save_count()
+                && self.history.is_dirty()
+                && self.history.entries().any(|e| e.id == acc.entry_id)
+                && current_sha.as_deref() == Some(acc.sha256.as_str())
+        };
+        let recovered_in_history = self
+            .accepted_recoveries
+            .get(&self.history.origin())
+            .is_some_and(matches)
+            || self.lent_accepted_recovery.as_ref().is_some_and(matches);
+        !recovered_in_history
     }
 
     pub(super) fn play_baseline_sha256(&self) -> Result<String, Value> {
@@ -2087,7 +2113,12 @@ impl Session {
         }
         let text = read_scene(&path).map_err(|e| stale(&e.to_string()))?;
         match &self.disk {
-            Disk::Baseline { bytes, .. } if text != *bytes => {
+            Disk::Baseline { bytes, .. }
+                if !engine_scene::document::KnownMapFiles::same_map_bytes(
+                    text.as_bytes(),
+                    bytes.as_bytes(),
+                ) =>
+            {
                 return Err(stale("scene differs on disk"));
             }
             Disk::Lent { known, .. } if !known.matches_bytes(&path, text.as_bytes()) => {
@@ -2377,7 +2408,7 @@ impl Session {
         if !self.opened_unchanged() {
             return Err(refused(CHANGED_ON_DISK.to_owned()));
         }
-        let recovered = engine_scene::document::recover_map(&self.opened)
+        let (recovered, sha256) = engine_scene::document::recover_map_with_digest(&self.opened)
             .map_err(|e| refused(e.to_string()))?;
         if a.dry_run {
             return Ok(
@@ -2392,6 +2423,18 @@ impl Session {
                 engine_scene::RecoverMapCommand::new(recovered),
             )
             .map_err(scene_error)?;
+        if let Some(entry_id) = self.history.next_undo_id() {
+            let origin = self.history.origin();
+            self.accepted_recoveries.insert(
+                origin,
+                AcceptedRecovery {
+                    origin,
+                    save_count: self.history.save_count(),
+                    entry_id,
+                    sha256,
+                },
+            );
+        }
         self.record(
             "scene_recover",
             engine_scene::RecoverMapCommand::LABEL,
@@ -2476,6 +2519,7 @@ impl Session {
             }
         }
         self.history.mark_saved();
+        self.accepted_recoveries.remove(&self.history.origin());
         self.record("scene_save", "Save scene", Tier::Write);
         Ok(json!({"revision":self.history.revision().to_string(),"dirty":false}))
     }

@@ -381,15 +381,13 @@ impl IsolatedSim {
         if let Some(id) = self.find_scene_entity(|e| world.get::<&PlayerSpawn>(e).is_ok()) {
             return Some(id);
         }
-        if self.fixed_controller(projection)
-            && let Some(id) = self.find_scene_entity(|e| {
+        if self.fixed_controller(projection) {
+            return self.find_scene_entity(|e| {
                 world.get::<&SpriteSource>(e).is_ok()
                     && !world
                         .get::<&RigidBody2d>(e)
                         .is_ok_and(|b| b.kind != BodyKind::Kinematic)
-            })
-        {
-            return Some(id);
+            });
         }
         self.find_scene_entity(|e| {
             world
@@ -412,21 +410,6 @@ impl IsolatedSim {
                     .is_ok_and(|b| b.kind == BodyKind::Kinematic)
             })
         })
-        .or_else(|| {
-            self.find_scene_entity(|e| {
-                world.get::<&SpriteSource>(e).is_ok()
-                    && world.get::<&Destructible>(e).is_err()
-                    && !world
-                        .get::<&RigidBody2d>(e)
-                        .is_ok_and(|b| b.kind != BodyKind::Kinematic)
-            })
-        })
-        .or_else(|| {
-            self.find_scene_entity(|e| {
-                world.get::<&Destructible>(e).is_err() && world.get::<&RigidBody2d>(e).is_err()
-            })
-        })
-        .or_else(|| self.find_scene_entity(|_| true))
     }
 
     /// Studio Play default movement speed (world px/s) when `speed` is omitted.
@@ -467,10 +450,12 @@ impl IsolatedSim {
         if !movement.is_finite() || !input.speed.is_finite() || input.speed < 0.0 {
             return Err("movement and speed must be finite non-negative numbers".into());
         }
-        let projection = self.doc.game_projection().map_err(|e| e.to_string())?;
-        let dir = if projection == GridProjection::Isometric2to1 {
-            projection.logical_direction(movement)
-        } else if movement.length_squared() > 1.0 {
+        let movement = self
+            .doc
+            .game_projection()
+            .map_err(|e| e.to_string())?
+            .logical_direction(movement);
+        let dir = if movement.length_squared() > 1.0 {
             movement.normalize()
         } else {
             movement
@@ -502,7 +487,7 @@ impl IsolatedSim {
             .or_else(|| self.legacy_default_actor());
         if let Some(scene_id) = target_id
             && let Some(&ecs_entity) = self.preview.map.scene_to_ecs.get(&scene_id)
-            && dir.length_squared() > 0.0
+            && movement.length_squared() > 0.0
         {
             let delta = dir * input.speed * dt;
             let pos = self
@@ -1405,9 +1390,15 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
             let speed = a
                 .speed
                 .unwrap_or_else(|| active.sim.default_speed_for(target));
+            let raw_movement = a.movement.unwrap_or([0.0, 0.0]);
+            let movement = if target.is_some() || !Vec2::from_array(raw_movement).is_finite() {
+                raw_movement
+            } else {
+                [0.0, 0.0]
+            };
             let input = DebugStepInput {
                 entity: target.map(|id| id.0),
-                movement: a.movement.unwrap_or([0.0, 0.0]),
+                movement,
                 speed,
                 hit: None,
             };
@@ -1588,9 +1579,15 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
             let speed = a
                 .speed
                 .unwrap_or_else(|| active.sim.default_speed_for(target));
+            let raw_movement = a.movement.unwrap_or([0.0, 0.0]);
+            let movement = if target.is_some() || !Vec2::from_array(raw_movement).is_finite() {
+                raw_movement
+            } else {
+                [0.0, 0.0]
+            };
             let input = DebugStepInput {
                 entity: target.map(|id| id.0),
-                movement: a.movement.unwrap_or([0.0, 0.0]),
+                movement,
                 speed,
                 hit: None,
             };
@@ -3034,5 +3031,111 @@ mod tests {
             let computed = active.sim.default_speed_for(Some(SceneEntityId(2)));
             assert_eq!(computed, expected, "raw move_speed={raw}");
         }
+    }
+
+    #[test]
+    fn isometric_direction_bits_match_two_step_normalization_and_playerless_maps_return_none() {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        let mut prefabs = PrefabRegistry::new();
+        engine_script::register_authoring(&mut registry, &mut prefabs);
+
+        // 1. Isometric2to1 keeps main's two-step `logical_direction` + `length_squared() > 1.0`
+        // normalization so existing isometric pin journals replay bit-for-bit identically.
+        let mut iso = SceneDocument::new_template("IsoBits", 32);
+        iso.properties
+            .insert("game_projection".to_owned(), json!("isometric_2_to_1"));
+        let mut sprite_components = BTreeMap::new();
+        sprite_components.insert("engine.transform".to_owned(), json!({"xy": [0.0, 0.0]}));
+        sprite_components.insert(
+            "engine.sprite_source".to_owned(),
+            json!({"source": "sprites/hero.sprite.json"}),
+        );
+        iso.entities.insert(
+            SceneEntityId(1),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(1),
+                prefab: None,
+                components: sprite_components,
+            },
+        );
+        iso.next_entity_id = 2;
+
+        let raw = Vec2::new(1.6, 1.9);
+        let projected = GridProjection::Isometric2to1.logical_direction(raw);
+        assert!(projected.length_squared() > 1.0);
+        let expected_dir = if projected.length_squared() > 1.0 {
+            projected.normalize()
+        } else {
+            projected
+        };
+        assert_ne!(projected.x.to_bits(), expected_dir.x.to_bits());
+
+        let speed = 8_850_192.0_f32 / 131_072.0_f32;
+        let dt = 1.0_f32 / 16.0_f32;
+        let snap = |d: Vec2| ((d.as_dvec2() * 256.0).round() / 256.0).as_vec2();
+        let one_step_pos = snap(projected * speed * dt);
+        let expected_pos = snap(expected_dir * speed * dt);
+        assert_ne!(one_step_pos.x.to_bits(), expected_pos.x.to_bits());
+
+        let project = tempfile::tempdir().unwrap();
+        let root = Some(project.path());
+        let mut sim = IsolatedSim::new(&iso, &registry, &prefabs, 16, root).unwrap();
+        sim.apply_step(&DebugStepInput {
+            entity: None,
+            movement: [1.6, 1.9],
+            speed,
+            hit: None,
+        })
+        .unwrap();
+        let actual_pos = sim.entity_position(SceneEntityId(1)).unwrap();
+        assert_eq!(actual_pos.x.to_bits(), expected_pos.x.to_bits());
+        assert_eq!(actual_pos.y.to_bits(), expected_pos.y.to_bits());
+
+        // 2. An isometric map with only a spriteless kinematic body has `default_actor() == None`
+        // (matching `StudioState::game_actor`), and an orthogonal map with only a static prop
+        // also has `default_actor() == None` (matching `StudioState::start_play`).
+        let mut spriteless_iso = SceneDocument::new_template("IsoPlatformOnly", 32);
+        spriteless_iso
+            .properties
+            .insert("game_projection".to_owned(), json!("isometric_2_to_1"));
+        let mut kin = BTreeMap::new();
+        kin.insert("engine.transform".to_owned(), json!({"xy": [32.0, 32.0]}));
+        kin.insert(
+            "engine.rigid_body_2d".to_owned(),
+            json!({"settings": {"id": "platform", "kind": "kinematic"}}),
+        );
+        spriteless_iso.entities.insert(
+            SceneEntityId(1),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(1),
+                prefab: None,
+                components: kin,
+            },
+        );
+        spriteless_iso.next_entity_id = 2;
+        let iso_sim = IsolatedSim::new(&spriteless_iso, &registry, &prefabs, 20, root).unwrap();
+        assert_eq!(iso_sim.default_actor(), None);
+
+        let mut static_ortho = SceneDocument::new_template("OrthoPropOnly", 32);
+        let mut prop = BTreeMap::new();
+        prop.insert("engine.transform".to_owned(), json!({"xy": [16.0, 16.0]}));
+        prop.insert(
+            "engine.sprite_source".to_owned(),
+            json!({"source": "sprites/crate.sprite.json"}),
+        );
+        static_ortho.entities.insert(
+            SceneEntityId(1),
+            EntityRecord {
+                extra: Default::default(),
+                id: SceneEntityId(1),
+                prefab: None,
+                components: prop,
+            },
+        );
+        static_ortho.next_entity_id = 2;
+        let ortho_sim = IsolatedSim::new(&static_ortho, &registry, &prefabs, 20, root).unwrap();
+        assert_eq!(ortho_sim.default_actor(), None);
     }
 }

@@ -1100,7 +1100,9 @@ pub(crate) struct MapTabState {
     pending_fit_to_map: bool,
     pub(crate) autosave_timer_secs: f32,
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) autosave_owned: bool,
+    pub(crate) autosave_owned: Option<String>,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) accepted_recovery: Option<(u64, u64, String)>,
     problems: Vec<ValidationProblem>,
     script_owner: Option<SceneEntityId>,
 }
@@ -1140,7 +1142,8 @@ impl MapTabState {
             cursor_tile: IVec2::ZERO,
             pending_fit_to_map: true,
             autosave_timer_secs: 0.0,
-            autosave_owned: false,
+            autosave_owned: None,
+            accepted_recovery: None,
             problems: Vec::new(),
             script_owner: None,
         }
@@ -1171,6 +1174,8 @@ impl MapTabState {
         );
         #[cfg(not(target_family = "wasm"))]
         swap(&mut self.autosave_owned, &mut active.autosave_owned);
+        #[cfg(not(target_family = "wasm"))]
+        swap(&mut self.accepted_recovery, &mut active.accepted_recovery);
         swap(&mut self.problems, &mut active.problems);
         swap(&mut self.script_owner, &mut active.scripts.owner_entity);
     }
@@ -1279,9 +1284,12 @@ pub struct StudioState {
     pub scene_path: PathBuf,
     /// Accumulated dirty seconds toward the 60s crash-recovery autosave.
     pub autosave_timer_secs: f32,
-    /// Whether this live session itself wrote the active map's `.autosave.json` sidecar.
+    /// SHA-256 digest of the `.autosave.json` sidecar written by this live session, if any.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) autosave_owned: bool,
+    pub(crate) autosave_owned: Option<String>,
+    /// `(save_count, entry_id, sha256)` of an explicit crash-recovery copy accepted in Studio.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) accepted_recovery: Option<(u64, u64, String)>,
     /// When the autosave clocks last advanced on the wall clock ([`Self::tick_autosave_at`]).
     /// `None` before the first tick and while Play runs.
     #[cfg(not(target_family = "wasm"))]
@@ -1473,7 +1481,8 @@ impl StudioState {
         #[cfg(not(target_family = "wasm"))]
         {
             self.animator_drafts = Default::default();
-            self.autosave_owned = false;
+            self.autosave_owned = None;
+            self.accepted_recovery = None;
         }
     }
 
@@ -1539,7 +1548,9 @@ impl StudioState {
             scene_path: PathBuf::from("scenes/meadowbrook_sample.scene.json"),
             autosave_timer_secs: 0.0,
             #[cfg(not(target_family = "wasm"))]
-            autosave_owned: false,
+            autosave_owned: None,
+            #[cfg(not(target_family = "wasm"))]
+            accepted_recovery: None,
             #[cfg(not(target_family = "wasm"))]
             autosave_clock: None,
             #[cfg(not(target_family = "wasm"))]
@@ -4618,7 +4629,8 @@ impl StudioState {
                     .to_string()
                     .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
             {
-                self.autosave_owned = true;
+                self.autosave_owned = engine_scene::document::map_recovery_digest(&self.scene_path);
+                self.accepted_recovery = None;
             }
             let msg = format!("Failed to save `{}`: {err}", path.display());
             self.last_error_banner = Some(msg.clone());
@@ -4665,7 +4677,8 @@ impl StudioState {
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
-        self.autosave_owned = false;
+        self.autosave_owned = None;
+        self.accepted_recovery = None;
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         if let Err(script_err) = scripts {
@@ -5140,9 +5153,9 @@ impl StudioState {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn read_recovery(&mut self) -> Result<SceneDocument, SceneSdkError> {
+    fn read_recovery(&mut self) -> Result<(SceneDocument, String), SceneSdkError> {
         // Bounded, and only a regular file: never a folder, a symlink or a FIFO.
-        engine_scene::document::recover_map(&self.scene_path).inspect_err(|err| {
+        engine_scene::document::recover_map_with_digest(&self.scene_path).inspect_err(|err| {
             let message = self.recovery_refusal(err);
             self.last_error_banner = Some(message.clone());
             self.log(LogLevel::Error, message);
@@ -5150,7 +5163,10 @@ impl StudioState {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn install_recovery(&mut self, recovered: SceneDocument) -> Result<(), SceneSdkError> {
+    fn install_recovery(
+        &mut self,
+        (recovered, sha256): (SceneDocument, String),
+    ) -> Result<(), SceneSdkError> {
         if self.pie.is_some() {
             self.stop_play();
         }
@@ -5167,6 +5183,11 @@ impl StudioState {
             self.log(LogLevel::Error, message);
             return Err(err);
         }
+        self.autosave_owned = None;
+        self.accepted_recovery = self
+            .undo
+            .next_undo_id()
+            .map(|entry_id| (self.undo.save_count(), entry_id, sha256));
         self.animator_drafts = Default::default();
         self.adopt_replaced_map();
         self.autosave_timer_secs = 0.0;
@@ -5409,7 +5430,9 @@ impl StudioState {
             };
             let (level, note) = match map.doc.write_autosave(&map.scene_path) {
                 Ok(p) => {
-                    map.autosave_owned = true;
+                    map.autosave_owned =
+                        engine_scene::document::map_recovery_digest(&map.scene_path);
+                    map.accepted_recovery = None;
                     (
                         LogLevel::Info,
                         format!("Autosaved recovery snapshot to `{}`.", p.display()),
@@ -5428,7 +5451,9 @@ impl StudioState {
         if active {
             match self.doc.write_autosave(&self.scene_path) {
                 Ok(p) => {
-                    self.autosave_owned = true;
+                    self.autosave_owned =
+                        engine_scene::document::map_recovery_digest(&self.scene_path);
+                    self.accepted_recovery = None;
                     self.log(
                         LogLevel::Info,
                         format!("Autosaved recovery snapshot to `{}`.", p.display()),
@@ -8236,7 +8261,8 @@ end
                 .to_string()
                 .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
             {
-                self.autosave_owned = true;
+                self.autosave_owned = engine_scene::document::map_recovery_digest(&self.scene_path);
+                self.accepted_recovery = None;
             }
             return Err(SceneSdkError::Io(format!(
                 "Failed saving map `{}`: {err}",
@@ -8245,7 +8271,8 @@ end
         }
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
-        self.autosave_owned = false;
+        self.autosave_owned = None;
+        self.accepted_recovery = None;
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         Ok(())
@@ -8944,6 +8971,9 @@ end
             if let Some(tab) = self.parked_maps.get_mut(&key) {
                 tab.scene_path = target;
                 tab.undo.mark_saved();
+                tab.autosave_timer_secs = 0.0;
+                tab.autosave_owned = None;
+                tab.accepted_recovery = None;
             }
         }
         let prior_tabs = self.files.open_tabs.clone();
@@ -8976,7 +9006,8 @@ end
         self.retarget_map_tab(&old_path);
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
-        self.autosave_owned = false;
+        self.autosave_owned = None;
+        self.accepted_recovery = None;
         self.unrooted_autosave_timer_secs = 0.0;
         self.logged_unrooted_autosave_skip = false;
         self.pending_unrooted_save = None;

@@ -1110,6 +1110,13 @@ impl KnownMapFiles {
             .is_some_and(|known| *known == Self::digest(bytes))
     }
 
+    /// Whether two map-file byte slices represent the same map content under the canonical
+    /// serializer digest (`Self::digest`), treating formatting-only rewrites identically while
+    /// falling back to raw bytes when either slice does not parse.
+    pub fn same_map_bytes(a: &[u8], b: &[u8]) -> bool {
+        Self::digest(a) == Self::digest(b)
+    }
+
     /// Refuses saving over map file `path` when this host read, wrote or picked it and it holds
     /// another map now: another host saved it since (or made it, where there was none). A file
     /// this host does not know, or one that is gone, is not refused.
@@ -1282,7 +1289,31 @@ pub fn clear_map_recovery(scene: &Path) {
 /// [`crate::RecoverMapCommand`].
 #[cfg(not(target_family = "wasm"))]
 pub fn recover_map(scene: &Path) -> Result<SceneDocument, SceneSdkError> {
-    load_map_recovery(scene)?.ok_or_else(|| SceneSdkError::Io("it no longer exists".to_owned()))
+    recover_map_with_digest(scene).map(|(doc, _)| doc)
+}
+
+/// Like [`recover_map`], also returning the SHA-256 hex digest of the exact recovery file bytes
+/// read in that single bounded read (`read_map_recovery`), so a host can distinguish the copy it
+/// recovered from a newer recovery copy written later.
+#[cfg(not(target_family = "wasm"))]
+pub fn recover_map_with_digest(scene: &Path) -> Result<(SceneDocument, String), SceneSdkError> {
+    let text = read_map_recovery(scene)
+        .map_err(SceneSdkError::Io)?
+        .ok_or_else(|| SceneSdkError::Io("it no longer exists".to_owned()))?;
+    let digest = engine_core::digest::sha256_hex(text.as_bytes());
+    let doc = SceneDocument::from_json(&text)?;
+    check_tile_chunks(&doc)?;
+    Ok((doc, digest))
+}
+
+/// The SHA-256 hex digest of map `scene`'s current recovery copy bytes, if a readable regular
+/// recovery file exists there.
+#[cfg(not(target_family = "wasm"))]
+pub fn map_recovery_digest(scene: &Path) -> Option<String> {
+    read_map_recovery(scene)
+        .ok()
+        .flatten()
+        .map(|text| engine_core::digest::sha256_hex(text.as_bytes()))
 }
 
 /// Whether map `scene`'s recovery copy is offered: `None` when there is none, `Ok` when

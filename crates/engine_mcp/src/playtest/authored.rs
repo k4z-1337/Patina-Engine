@@ -212,7 +212,7 @@ impl Captures {
         let input = journey.input_digest()?;
         let stage_scene = ctx.history.is_dirty() || ctx.autosave_owned;
         let staged = stage_scene
-            .then(|| studio::StagedSceneDir::create(ctx.doc))
+            .then(|| studio::StagedSceneDir::create(ctx.root, ctx.doc))
             .transpose()?;
         let launch = Launch {
             scene,

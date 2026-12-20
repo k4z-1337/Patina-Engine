@@ -15,24 +15,38 @@ All notable changes to the engine repository are documented in this file.
     `PlayRecorder` so `debug_pins` (`source: "studio_play"`) pins verify replay,
     and roll back cleanly when Play stops (`playing: false` or `viewport.undo`).
     `display.studio.play` adds `comment_paused` and `game_menu_open`.
-  - `playtest_bot_run` (`journey` and `replay`) and `scene_validate` (`budget`)
-    now run against unsaved in-memory `SceneDocument` edits on the open map by
-    staging a private snapshot outside the project folder with zero writes or
-    timestamp changes in the project, while still refusing unsaved non-scene
-    drafts, unreviewed cold crash-recovery copies (`journey_unsaved`) and
-    external on-disk baseline edits (`journey_content`).
+  - `playtest_bot_run` (`journey` and `replay`) now runs against unsaved
+    in-memory `SceneDocument` edits on the open map by staging a private
+    snapshot outside the project folder with zero writes or timestamp changes in
+    the project (refusing staging if `temp_dir()` resolves inside the project
+    folder and unlinking the staged snapshot in the child as soon as
+    `World::start` loads it), while `scene_validate` (`budget`) accepts the
+    in-memory `play_cost` receipt of an earlier profiled `playtest_bot_run` at
+    the same unsaved revision and content digest without staging or running a
+    process. Unsaved non-scene drafts, unreviewed or replaced crash-recovery
+    copies (`journey_unsaved`, bound by recovery SHA-256 digest and save count),
+    and semantic external on-disk baseline edits (`journey_content`, allowing
+    formatting-only map rewrites on standalone sessions via
+    `KnownMapFiles::same_map_bytes`) are refused.
   - `debug_session` (`IsolatedSim`) matches Studio Play when `entity` or
-    `speed` is omitted during `step` and `step_until`, preferring the lowest
-    `SceneEntityId` with `sample.player_spawn`, scaling `move_speed` by
-    `doc.tile_size` (with non-finite/negative fallback safety and Isometric 2:1
-    directional normalization), and recording resolved actor IDs in new journal
-    frames while keeping older `isolated_preview_v1` journals with `entity: null`
-    replay-compatible.
+    `speed` is omitted during `step` and `step_until`: prefers the lowest
+    `SceneEntityId` with `sample.player_spawn` (falling back under
+    `fixed_controller` to an unbound or kinematic `engine.sprite_source` or
+    `None`, and on orthogonal maps to LDtk `PlayerSpawn`/`Hero`, a
+    `PlayerSpawn`-named entity, a kinematic `engine.rigid_body_2d` or `None`),
+    scales `move_speed` by `doc.tile_size` (`4.5 * tile_size` orthogonal
+    fallback, `96.0 px/s` on isometric maps and LDtk `fixed_controller`
+    actors), preserves `main`'s two-step `GridProjection::logical_direction`
+    plus `length_squared() > 1.0` normalization across both projections so
+    older `isolated_preview_v1` journals replay bit-identically, and leaves
+    authored entities unmoved when `default_actor` is `None`.
   **Rust API compatibility.** `Launch` (`engine_playtest::journey`) gains
   optional serde-defaulted `staged_scene` and `expected_baseline` fields.
-  `LentFiles::step_play` and `Lender::shared_map_autosave_owned` have default
-  implementations, and `engine_mcp` exports `content_digest_for_doc` alongside
-  `content_digest` and `engine_scene::document::load_staged_map`. Project files
+  `LentFiles::step_play`, `Lender::shared_map_autosave_owned` and
+  `Lender::shared_map_accepted_recovery` have default implementations;
+  `engine_scene::document` adds `load_staged_map`, `recover_map_with_digest`,
+  `map_recovery_digest` and `KnownMapFiles::same_map_bytes`; and `engine_mcp`
+  exports `content_digest_for_doc` alongside `content_digest`. Project files
   are unchanged.
 
 - A component field, or a whole component, can be creation-only: chosen when its

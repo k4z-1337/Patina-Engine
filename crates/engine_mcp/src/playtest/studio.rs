@@ -16,16 +16,38 @@ pub(super) struct StagedSceneDir {
 }
 
 impl StagedSceneDir {
-    pub(super) fn create(doc: &engine_scene::SceneDocument) -> Result<Self, Value> {
+    pub(super) fn create(
+        project_root: &Path,
+        doc: &engine_scene::SceneDocument,
+    ) -> Result<Self, Value> {
+        Self::create_in(&std::env::temp_dir(), project_root, doc)
+    }
+
+    fn create_in(
+        temp_root: &Path,
+        project_root: &Path,
+        doc: &engine_scene::SceneDocument,
+    ) -> Result<Self, Value> {
         let unavailable = |why: String| {
             issue(
                 "journey_studio",
                 "staged_scene",
                 "temporary staging file outside the project",
                 why,
-                "Check temporary directory permissions and free disk space.",
+                "Set TMPDIR to a writable temporary directory outside the project folder.",
             )
         };
+        let canonical_temp = temp_root
+            .canonicalize()
+            .map_err(|e| unavailable(e.to_string()))?;
+        let canonical_root = project_root
+            .canonicalize()
+            .map_err(|e| unavailable(e.to_string()))?;
+        if canonical_temp.starts_with(&canonical_root) {
+            return Err(unavailable(
+                "temporary directory is inside the project folder".to_owned(),
+            ));
+        }
         let text = doc
             .to_json_pretty()
             .map_err(|e| unavailable(e.to_string()))?;
@@ -43,7 +65,7 @@ impl StagedSceneDir {
         let mut nonce = [0u8; 16];
         getrandom::getrandom(&mut nonce).map_err(|e| unavailable(e.to_string()))?;
         let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-        let dir = std::env::temp_dir().join(format!("patina-journey-scene-{hex}"));
+        let dir = canonical_temp.join(format!("patina-journey-scene-{hex}"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -173,4 +195,45 @@ pub(super) fn execute(root: &Path, request: &Launch) -> Result<Value, Value> {
         return Err(unavailable(status.to_string()));
     }
     Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_refuses_temp_dir_inside_project_root_without_writing_files() {
+        let project = tempfile::tempdir().unwrap();
+        let in_project_tmp = project.path().join(".tmp");
+        std::fs::create_dir(&in_project_tmp).unwrap();
+        let doc = engine_scene::SceneDocument::new_template("StageGuard", 32);
+
+        let same_root = StagedSceneDir::create_in(project.path(), project.path(), &doc).err();
+        let err = same_root.expect("staging inside project_root must fail");
+        assert_eq!(err["code"], "journey_studio");
+        assert_eq!(err["path"], "staged_scene");
+
+        let sub_dir = StagedSceneDir::create_in(&in_project_tmp, project.path(), &doc).err();
+        let sub_err = sub_dir.expect("staging inside project_root/.tmp must fail");
+        assert_eq!(sub_err["code"], "journey_studio");
+        assert_eq!(sub_err["path"], "staged_scene");
+        assert_eq!(std::fs::read_dir(&in_project_tmp).unwrap().count(), 0);
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let link = outside.path().join("project-tmp-link");
+            std::os::unix::fs::symlink(&in_project_tmp, &link).unwrap();
+            let via_link = StagedSceneDir::create_in(&link, project.path(), &doc).err();
+            assert!(via_link.is_some(), "symlink into project_root must fail");
+            assert_eq!(std::fs::read_dir(&in_project_tmp).unwrap().count(), 0);
+        }
+
+        let external_tmp = tempfile::tempdir().unwrap();
+        let staged = StagedSceneDir::create_in(external_tmp.path(), project.path(), &doc).unwrap();
+        let staged_path = staged.path().to_path_buf();
+        assert!(staged_path.is_file());
+        drop(staged);
+        assert!(!staged_path.exists());
+    }
 }

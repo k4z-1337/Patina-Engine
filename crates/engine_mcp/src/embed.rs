@@ -458,6 +458,13 @@ pub trait Lender: LentFiles {
         false
     }
 
+    /// The `(origin, save_count, entry_id, sha256)` receipt of an explicit crash-recovery copy
+    /// accepted in Studio for the shared map, so `playtest_bot_run` accepts only that exact
+    /// recovered `.autosave.json` before the next save.
+    fn shared_map_accepted_recovery(&self) -> Option<(u64, u64, u64, String)> {
+        None
+    }
+
     /// Pin the paused Play moment the person sees, between lends, as the program's own pin
     /// door does: the receipt (or, for a dry run, the plan) as `debug_pins` returns it, or a
     /// structured refusal. A host without Play refuses `studio_play_unavailable`.
@@ -823,10 +830,20 @@ impl EmbeddedHost {
                     // the hosted map again for the other shared draft stores.
                     let animators = lender.unsaved_animators();
                     let autosave_owned = lender.shared_map_autosave_owned();
+                    let accepted_recovery = lender.shared_map_accepted_recovery();
                     with_lent(&mut self.host, &mut lender.lend(), |host| {
                         if let Some(session) = host.session_mut() {
                             session.lend_animators(animators);
                             session.lent_autosave_owned = autosave_owned;
+                            session.lent_accepted_recovery =
+                                accepted_recovery.map(|(origin, save_count, entry_id, sha256)| {
+                                    crate::session::AcceptedRecovery {
+                                        origin,
+                                        save_count,
+                                        entry_id,
+                                        sha256,
+                                    }
+                                });
                         }
                         self.hub.handle(event, host);
                     });
