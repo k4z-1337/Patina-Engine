@@ -4,6 +4,18 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- On `codex-3d1-authoring`, the Rust `mesh3d` renderer now honours
+  `camera.resolution = RenderResolution3d::Native { scale_factor, msaa_samples }`
+  on a `Camera3d`.
+  Pixel art remains the default. Use a finite scale from 0.25 to 2.0 and
+  request 1 or 4 samples. Unsupported 4× MSAA falls back to 1×. Check
+  `Renderer::mesh3d_stats()` for the actual size, samples and fallback reason.
+  Invalid settings or oversized targets leave the frame undrawn and set
+  `RenderFrameStats::native_target_error`. Rust code constructing
+  `RenderFrameStats` or `Mesh3dFrameStats` with struct literals can use
+  `..Default::default()` for the new fields. No project data changes.
+  Try the resolution, scale, sprite and grade controls in `first_light_3d`.
+
 - The project chooser, scene list, inspector, script tabs and custom title
   bar share a new desktop layout. Open Stats for
   frame measurements and a text export. The MCP menu shows live sharing

@@ -1,10 +1,34 @@
-# Patina 2D handoff
+# Patina handoff
 
-**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `codex-3d1-authoring` based on `main` at `61667f13`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
 ## Current owner and next work
+
+**Native 3D rendering on this branch (20 December).** The `mesh3d` Rust
+renderer now draws `RenderResolution3d::Native` cameras at the requested
+scale. The [First Light controls](../README.md#run-from-source) switch
+resolution and sample count without rebuilding the scene. The overlay,
+grade and bloom share the output aperture. Invalid targets leave the
+output untouched. Pixel art remains the default. The separate
+`engine_gpu_3d` renderer and the published SDK are unchanged.
+
+**Verification.** Follow [the native 3D checks in ADR-0010](adr/0010-phase2-3d-pipeline.md#native-3d-checks).
+Keep both browser receipts, check the actual backend and sample count, and
+compare the feature-off `sprites.wasm` byte for byte with the base. The
+populated 2D round trip checks all five reference digests on the pinned
+driver and restores identical bytes on every adapter. Strict workspace
+Rustdoc now passes with the public links repaired. The downstream game
+check and physical GPU coverage remain separate and unverified here.
+
+**Next.** This branch has no 3D project format or Studio and MCP authoring
+loop yet. Review the shared scene and prefab upgrades separately after the
+registry can enforce space and rotation policy. Both Studio and MCP must
+use the same commands for selection, editing, validation, dry-run and
+undo. Completion requires editing one scene through both clients, playing
+and exporting it on desktop and web, comparing fixed-tick state, and
+reviewing images and frame budgets. Weather and the showcase wait.
 
 **Studio workspace on main (19 December).** Main moved from `d042cb2d` by fast-forward through the Studio workspace (`codex-studio-workspace` at `426ed3d3`), then `claude-studio-gaps` at `27b80e43` and `claude-studio-robustness` at `0551529a` (#4819). The full local gate passed 95/95 on the `0551529a` tree (#4815). The sections below that name a branch record where the work was done. Preview 2 retains the earlier layout. The custom title bar keeps its menus at high display scale, with separate targets for resizing and closing. Open and Recent both hand interrupted projects to recovery. Long scene lists scroll so Files and Objects stay accessible. In a map and script split, Save, Undo and Redo follow the selected document. Inspect collision feedback over imported tiles in Edit. Play and clean Game use authored layer visibility in both projections.
 
