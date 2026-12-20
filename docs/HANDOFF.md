@@ -11632,12 +11632,16 @@ for reversed planes.
 A rendered picking comparison remains open. No navigation, camera
 command, Studio or MCP integration, or project format change is included.
 
-Before Studio or MCP calls this, settle the remaining review items
-(#5164, 2–5). Overflow inside derived coordinates is reported as a
-non-finite input. Pick-box errors carry the entity only inside `got`.
-One refused box, such as a mirrored scale, fails the whole `closest`
-call. A box containing the near-plane ray origin scores zero and can
-hide a farther target.
+On `codex-3d1-pick-diagnostics`, an overflow with finite inputs reports
+`geometry_overflow` at the derived coordinate, offset or distance.
+An invalid input coordinate still reports `non_finite` at the input.
+`PickRay3d::closest_detailed` returns a `PickError3d` with the full
+`SceneEntityId` and an unprefixed `ViewError`, including when the local
+ray origin overflows. Both strict calls return the first error in input
+order, even after a hit. `closest` keeps the entity prefix in `got`.
+
+Handling rejected boxes and boxes that contain the near-plane origin
+is the next step on this branch.
 
 Since the ray round-trip landing (21 December, from
 `codex-3d1-ray-roundtrip` at `0b184879`, reviewed in #5339, landed under

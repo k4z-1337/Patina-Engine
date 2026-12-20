@@ -231,6 +231,12 @@ All notable changes to the engine repository are documented in this file.
   clip interval can still hide an endpoint. The right and bottom edges
   remain outside the image.
 
+- In `engine_scene::viewport::geometry3d`, `PickRay3d::closest_detailed`
+  returns the rejected box's entity ID separately from its `ViewError`.
+  Existing `closest` calls keep their signature and entity prefix.
+  When matching errors, use `geometry_overflow` for a calculation that
+  overflows with finite inputs and `non_finite` for invalid coordinates.
+
 - For perspective cameras, `Projection3d::matrix` and
   `Projection3d::near_far` now keep the supplied far plane whenever it
   exceeds the effective near plane. This preserves gaps under 1 mm in
