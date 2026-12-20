@@ -184,6 +184,25 @@ fn partial_run_observes_only_reached_checks_and_refuses_stale_inputs() {
     );
 }
 
+/// Runs the test named `test` in a child process that is told where Cargo built Studio, and
+/// returns whether this process is that child. `playtest_bot_run` starts Studio as a program of
+/// its own and otherwise looks beside the running executable, but where Cargo puts a test
+/// executable depends on its version.
+fn knows_studio(test: &str) -> bool {
+    const CHILD: &str = "PATINA_JOURNEY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return true;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .env("PATINA_STUDIO_BIN", env!("CARGO_BIN_EXE_patina-studio"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    false
+}
+
 #[test]
 fn authored_playtest_journey_completes_the_shared_studio_first_steps_play_step() {
     use engine_scene::first_steps::Step;
@@ -194,10 +213,10 @@ fn authored_playtest_journey_completes_the_shared_studio_first_steps_play_step()
         time::{Duration, Instant},
     };
 
-    assert!(
-        Path::new(env!("CARGO_BIN_EXE_patina-studio")).is_file(),
-        "Cargo builds patina-studio before engine_editor integration tests"
-    );
+    if !knows_studio("authored_playtest_journey_completes_the_shared_studio_first_steps_play_step")
+    {
+        return;
+    }
     let project = quest();
     let private = tempfile::tempdir().unwrap();
     let sessions = private.path().join("s");
