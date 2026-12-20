@@ -587,6 +587,47 @@ mod tests {
         );
     }
 
+    /// A component field's edit policy is not enforced by `component.set` or the Inspector
+    /// yet (C1.4b), so `schema_describe` publishes a component field's kind alone even when a
+    /// game registers it creation-only: the published schema never claims a refusal the shared
+    /// bus does not make.
+    #[test]
+    fn a_component_field_publishes_no_creation_only_keywords_the_bus_does_not_enforce() {
+        use engine_scene::{
+            ComponentDescriptor, FieldSpec,
+            registry::{EditPolicy, FieldDetail},
+        };
+        static FIELDS: &[FieldSpec] = &[FieldSpec {
+            name: "heading",
+            kind: FieldKind::Float {
+                min: None,
+                max: None,
+            },
+            edit: EditPolicy::CreationOnly(FieldDetail::SceneSpaceImmutable),
+            ..FieldSpec::BASE
+        }];
+        let descriptor = ComponentDescriptor {
+            stable_id: "game.locked",
+            display_name: "Locked",
+            category: "Game",
+            fields: FIELDS,
+            default_json: || json!({"heading": 0.0}),
+            serialize_entity: |_, _| None,
+            apply_to_entity: |_, _, _| Ok(()),
+        };
+        assert_eq!(
+            schema::describe(&descriptor)["fields"][0]["schema"],
+            schema::field(FIELDS[0].kind)
+        );
+        let mut registry = ComponentRegistry::new();
+        registry.register(descriptor);
+        assert!(
+            registry
+                .validate_property("game.locked", "heading", &json!(1.0))
+                .is_ok()
+        );
+    }
+
     const VOCABULARY_V1: &str = concat!(
         r#"[1,["#,
         r#"["float","Number with no bounds.",{"type":"number"}],"#,

@@ -109,6 +109,15 @@ pub enum SceneSdkError {
         /// The value or sum that did not fit.
         value: String,
     },
+    /// An LDtk level field writes a scene property that is chosen when the scene is created and
+    /// never changed by an edit afterwards ([`EditPolicy::CreationOnly`], such as `space`), with
+    /// a value the property does not allow. No edit could repair it after import, so nothing was
+    /// imported; its stable code is [`Self::LDTK_PROPERTY_INVALID`].
+    #[error(
+        "LDtk level `{}`: field `{}` sets the scene's creation-only `{}` property to {}, which it does not allow. Nothing was imported; rename the field in LDtk or give it an allowed value.",
+        .0.level, .0.field, .0.field, .0.got
+    )]
+    LdtkPropertyInvalid(Box<LdtkPropertyRefusal>),
     /// Trash would discard edits that Undo File Action cannot restore.
     #[cfg(feature = "project-files")]
     #[error("Cannot trash `{path}` with unsaved edits. Save or discard the edits first.")]
@@ -195,6 +204,8 @@ impl SceneSdkError {
     pub const MAP_TARGET_EXISTS: &'static str = "scene_target_exists";
     /// Stable code of [`Self::LdtkOutOfRange`].
     pub const LDTK_OUT_OF_RANGE: &'static str = "ldtk_out_of_range";
+    /// Stable code of [`Self::LdtkPropertyInvalid`].
+    pub const LDTK_PROPERTY_INVALID: &'static str = "ldtk_property_invalid";
     /// Stable code of [`Self::LayerLocked`].
     pub const LAYER_LOCKED: &'static str = "layer_locked";
 
@@ -368,6 +379,22 @@ impl FieldDetail {
     }
 }
 
+/// An LDtk level field refused because it writes a creation-only scene property with a value
+/// the property does not allow ([`SceneSdkError::LdtkPropertyInvalid`]). Built only by
+/// `engine_scene`; read its fields, and expect more to be added.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct LdtkPropertyRefusal {
+    /// The level's identifier.
+    pub level: String,
+    /// The level field's identifier, which is the property's name.
+    pub field: String,
+    /// The property's kind, which gives the values it allows.
+    pub kind: FieldKind,
+    /// The value the level field gave.
+    pub got: Value,
+}
+
 /// A field value refused for a typed reason ([`SceneSdkError::FieldInvalid`]). Built only by
 /// `engine_scene`; read its fields, and expect more to be added.
 #[derive(Debug, Clone, PartialEq)]
@@ -511,8 +538,9 @@ pub enum EditPolicy {
     /// Chosen when the document is created and never changed by an edit afterwards: every set or
     /// remove is refused as [`SceneSdkError::FieldInvalid`] with this detail, including one that
     /// changes nothing. The shared command bus enforces it on scene properties
-    /// ([`crate::metadata::FIELDS`] and [`crate::metadata::RESERVED`]); no component field uses
-    /// it yet.
+    /// ([`crate::metadata::FIELDS`] and [`crate::metadata::RESERVED`]). On a component field it
+    /// is neither enforced nor published yet (C1.4b): `component.set` and the Inspector accept
+    /// the edit and `schema_describe` shows the field's kind alone.
     CreationOnly(FieldDetail),
 }
 

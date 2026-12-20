@@ -1,6 +1,6 @@
 //! Map creation saves a new file. Only an explicit Open changes the shared document.
 use super::{Client, StudioState, meadowbrook, rename_references::tree};
-use engine_scene::SceneDocument;
+use engine_scene::{SceneDocument, SceneSdkError};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -313,6 +313,72 @@ fn hostile_ldtk_coordinates_refuse_preview_and_commit_before_writing() {
     }
 }
 
+/// An LDtk level field named like a creation-only scene property (`space`) is chosen at import
+/// and no edit can change it afterwards, so a value the property does not allow is refused on
+/// both doors before anything is written. An allowed value imports, the same on both doors.
+#[test]
+fn ldtk_level_fields_cannot_lock_in_a_creation_only_property_on_either_door() {
+    let dir = project();
+    let root = dir.path();
+    let mut data: Value = serde_json::from_str(LDTK).unwrap();
+    let space = |data: &mut Value, value: Value| {
+        data["levels"][1]["fieldInstances"] =
+            json!([{"__identifier":"space","__type":"String","__value":value}]);
+        fs::write(root.join(SOURCE), data.to_string()).unwrap();
+    };
+    space(&mut data, json!("interior"));
+    let op = json!({"op":"import_ldtk","path":SOURCE,"level":"Canal_Reach"});
+    let mut c = meadowbrook::open(root, true);
+    let disk = tree(root);
+    let listing = files(&mut c);
+    let history = c.call("history_list", json!({}), true);
+    for dry in [true, false] {
+        let error = edit(&mut c, op.clone(), dry, false);
+        assert_eq!(error["code"], "ldtk_property_invalid", "{error}");
+        assert_eq!(error["path"], SOURCE, "{error}");
+        assert_eq!(error["level"], "Canal_Reach", "{error}");
+        assert_eq!(error["field"], "space", "{error}");
+        assert_eq!(error["actual"], "interior", "{error}");
+        assert_eq!(
+            error["expected"],
+            json!({"type":"string","enum":["2d","3d"],"readOnly":true,"x-patina-creation-only":true}),
+            "{error}"
+        );
+        assert!(
+            error["hint"].as_str().unwrap().contains("Rename"),
+            "{error}"
+        );
+        assert_eq!(tree(root), disk);
+        assert_eq!(files(&mut c), listing);
+        assert_eq!(c.call("history_list", json!({}), true), history);
+    }
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let (doc, disk) = (studio.doc.clone(), tree(root));
+    let refused = studio
+        .import_ldtk_from(&root.join(SOURCE), Some("Canal_Reach"))
+        .unwrap_err();
+    assert!(refused.to_string().contains("`space`"), "{refused}");
+    assert!(
+        matches!(&refused, SceneSdkError::LdtkPropertyInvalid(r)
+            if r.level == "Canal_Reach" && r.field == "space" && r.got == "interior"),
+        "{refused:?}"
+    );
+    assert_eq!(studio.doc, doc);
+    assert_eq!(tree(root), disk);
+
+    space(&mut data, json!("2d"));
+    studio
+        .import_ldtk_from(&root.join(SOURCE), Some("Canal_Reach"))
+        .unwrap();
+    assert_eq!(studio.doc.properties["space"], "2d");
+    create(&mut c, root, op, IMPORTED);
+    assert_eq!(
+        SceneDocument::load_from_path(&root.join(IMPORTED)).unwrap(),
+        studio.doc
+    );
+}
+
 #[test]
 fn read_only_clients_can_discover_and_preview_each_creator() {
     let dir = project();
@@ -491,6 +557,7 @@ fn catalog_and_docs_explain_the_commands_and_only_matching_fields_are_accepted()
         "file.import_ldtk",
         "practice_trial",
         "ldtk_out_of_range",
+        "ldtk_property_invalid",
         "companion_script_conflict",
         "recovery_present",
         "rollback_incomplete",

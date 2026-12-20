@@ -126,6 +126,20 @@ pub const PREFAB_SPACE: FieldSpec = FieldSpec {
 /// stores it.
 pub const RESERVED: &[FieldSpec] = &[SPACE];
 
+/// The scene properties chosen when a scene is created and never changed by an edit afterwards
+/// ([`EditPolicy::CreationOnly`]), from [`FIELDS`] and [`RESERVED`], each with the detail its
+/// refusal carries. A creator that copies outside data into properties checks these against
+/// their specs, since no edit can repair one afterwards.
+pub(crate) fn creation_only() -> impl Iterator<Item = (&'static FieldSpec, FieldDetail)> {
+    FIELDS
+        .iter()
+        .chain(RESERVED)
+        .filter_map(|spec| match spec.edit {
+            EditPolicy::CreationOnly(detail) => Some((spec, detail)),
+            EditPolicy::Editable => None,
+        })
+}
+
 pub fn validate(field: &str, value: Option<&Value>) -> Result<(), SceneSdkError> {
     if field.trim().is_empty() {
         return Err(SceneSdkError::ValidationFailed {

@@ -151,6 +151,19 @@ fn refusal(error: &SceneSdkError, path: &str) -> Value {
             out["actual"] = json!(value);
             out
         }
+        SceneSdkError::LdtkPropertyInvalid(refused) => {
+            let mut out = failure(
+                SceneSdkError::LDTK_PROPERTY_INVALID,
+                error,
+                path,
+                "Rename the level field in LDtk, or give it a value expected allows, and retry: no edit can change this property after import.",
+            );
+            out["level"] = json!(refused.level);
+            out["field"] = json!(refused.field);
+            out["expected"] = crate::schema::creation_only(crate::schema::field(refused.kind));
+            out["actual"] = refused.got.clone();
+            out
+        }
         SceneSdkError::ValidationFailed {
             component, reason, ..
         } if component == "project" => failure(

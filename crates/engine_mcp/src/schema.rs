@@ -83,8 +83,10 @@ pub fn creation_only(mut schema: Value) -> Value {
     schema
 }
 
-/// The published schema of a field: its kind's schema ([`field`]), marked [`creation_only`]
-/// when its edit policy is. An editable field's schema is exactly its kind's.
+/// The published schema of a scene property: its kind's schema ([`field`]), marked
+/// [`creation_only`] when its edit policy is, which the shared command bus enforces on scene
+/// properties. An editable field's schema is exactly its kind's. Component fields publish
+/// [`field`] alone ([`describe`]).
 #[must_use]
 pub fn spec(f: &FieldSpec) -> Value {
     match f.edit {
@@ -93,6 +95,9 @@ pub fn spec(f: &FieldSpec) -> Value {
     }
 }
 
+/// A component's published schema. A component field publishes its kind's schema alone
+/// ([`field`]), whatever its edit policy: `component.set` and the Inspector do not enforce a
+/// creation-only component field yet (C1.4b), so the schema does not claim they refuse it.
 pub fn describe(descriptor: &ComponentDescriptor) -> Value {
     let fields: Vec<_> = descriptor
         .fields
@@ -100,7 +105,7 @@ pub fn describe(descriptor: &ComponentDescriptor) -> Value {
         .map(|f| {
             json!({
                 "key": f.name, "label": f.label, "description": f.tooltip,
-                "category": f.category, "default": (f.default_value)(), "schema": spec(f),
+                "category": f.category, "default": (f.default_value)(), "schema": field(f.kind),
             })
         })
         .collect();
@@ -424,7 +429,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "project_file_edit",
-        "Studio's Files-panel operations. Supports dry_run. Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses shared maps (file_is_shared_map), other open maps (file_open_in_studio) and unsaved tabless loops (file_has_unsaved_edits, path, kind). Save or discard with the revision from sound_loop read. Use new_scene (file.new_scene) with new_name and optional tile_size (16 to 256 px, default 32), sample (file.sample) with template from project_files.map_creation, or import_ldtk (file.import_ldtk) with project-relative .ldtk path and optional level identifier. Oversized LDtk coordinates and grids return ldtk_out_of_range. Each creates a saved map without switching. Preview the path first. Existing destinations are refused (scene_target_exists). Matching scripts are reused. Undo removes only unchanged files created together. Use open separately. Inspect path, expected, actual and hint on refusal. companion_script_conflict identifies a different script or draft. document_busy identifies a held document. recovery_present names its recovery copy. invalid_arguments covers an incorrect .ldtk suffix or a parent that is not a real folder. file_changed or file_in_use blocks unsafe undo. After rollback_incomplete inspect all listed paths before retrying.",
+        "Studio's Files-panel operations. Supports dry_run. Use op open (document.open) with a saved project-relative *.scene.json path, expected_revision and dry_run. Readers can preview. Even for a preview of another map you must be the only attached agent. Wait for the open reply before further calls. To switch, release any lease, save outgoing edits and finish Play and gestures. Only a sole attached writer may switch the shared target. Open the previous map again to return. A headless host keeps one return history and refuses a third map. Studio keeps its tabs and focus. Studio's Files-panel operations: create a script, rename, move, Trash (recoverable), Undo File Action. A move re-points every map, prefab and recovery copy. Undo of Trash restores script and prefab edits and their undo history during this session. Trash refuses shared maps (file_is_shared_map), other open maps (file_open_in_studio) and unsaved tabless loops (file_has_unsaved_edits, path, kind). Save or discard with the revision from sound_loop read. Use new_scene (file.new_scene) with new_name and optional tile_size (16 to 256 px, default 32), sample (file.sample) with template from project_files.map_creation, or import_ldtk (file.import_ldtk) with project-relative .ldtk path and optional level identifier. Oversized LDtk coordinates and grids return ldtk_out_of_range. A level field that sets a creation-only scene property (space) to a value it does not allow returns ldtk_property_invalid with field, expected and actual. Each creates a saved map without switching. Preview the path first. Existing destinations are refused (scene_target_exists). Matching scripts are reused. Undo removes only unchanged files created together. Use open separately. Inspect path, expected, actual and hint on refusal. companion_script_conflict identifies a different script or draft. document_busy identifies a held document. recovery_present names its recovery copy. invalid_arguments covers an incorrect .ldtk suffix or a parent that is not a real folder. file_changed or file_in_use blocks unsafe undo. After rollback_incomplete inspect all listed paths before retrying.",
     ),
     (
         "project_upgrade",

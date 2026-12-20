@@ -18,7 +18,9 @@ use serde_json::{Map, Value, json};
 use crate::document::{
     EntityRecord, SCENE_SCHEMA_VERSION, SceneDocument, SceneEntityId, SceneLayerKind, TileLayerDoc,
 };
-use crate::registry::{ComponentDescriptor, FieldKind, FieldSpec, SceneSdkError};
+use crate::registry::{
+    ComponentDescriptor, FieldKind, FieldRefusal, FieldSpec, LdtkPropertyRefusal, SceneSdkError,
+};
 
 /// Game-agnostic LDtk entity metadata component (`"engine.ldtk_entity"`) attached to imported entities.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -459,6 +461,45 @@ fn convert_level_to_scene(
             f.identifier.clone(),
             parse_ldtk_field_json(&f.type_name, &f.value),
         );
+    }
+
+    // A creation-only property (such as `space`) is chosen here and no edit can change it
+    // afterwards: a level field that writes one must give a value its spec allows, and a
+    // reimport keeps the value the scene was created with, refusing a source that changes it.
+    for (spec, detail) in crate::metadata::creation_only() {
+        if let Some(got) = properties.get(spec.name)
+            && spec.validate("scene.properties", got).is_err()
+        {
+            return Err(SceneSdkError::LdtkPropertyInvalid(Box::new(
+                LdtkPropertyRefusal {
+                    level: level.identifier.clone(),
+                    field: spec.name.into(),
+                    kind: spec.kind,
+                    got: got.clone(),
+                },
+            )));
+        }
+        let Some(previous) = existing else { continue };
+        match (
+            previous.properties.get(spec.name),
+            properties.get(spec.name),
+        ) {
+            (Some(kept), None) => {
+                properties.insert(spec.name.into(), kept.clone());
+            }
+            (kept, got) if kept != got => {
+                return Err(SceneSdkError::FieldInvalid(Box::new(FieldRefusal {
+                    component: "scene.properties".into(),
+                    field: spec.name.into(),
+                    index: None,
+                    kind: spec.kind,
+                    detail,
+                    got: got.cloned().unwrap_or(Value::Null),
+                    cause: None,
+                })));
+            }
+            _ => {}
+        }
     }
 
     // Preserve explicitly authored metadata when the LDtk source does not supply that
@@ -1110,6 +1151,64 @@ mod tests {
             Err(SceneSdkError::ValidationFailed { field, .. }) if field == GAME_PROJECTION.name
         ));
         assert!(SceneDocument::all_from_ldtk_json(&source("unknown")).is_err());
+    }
+
+    /// A level field named like a creation-only scene property (`space`) is chosen at import
+    /// and no edit can change it afterwards, so import checks it against the property's spec
+    /// and refuses a value it does not allow, naming the level and field. An allowed value is
+    /// kept, and a reimport keeps it: a source that changes it is refused like an edit.
+    #[test]
+    fn ldtk_checks_a_creation_only_property_at_import_and_reimport_keeps_it() {
+        use crate::{metadata::SPACE, registry::FieldDetail};
+        let source = |value: Value| {
+            let mut raw: Value = serde_json::from_str(SAMPLE_SIGNED_LDTK).unwrap();
+            raw["levels"][0]["fieldInstances"][0] =
+                json!({"__identifier": SPACE.name, "__type":"String", "__value":value});
+            raw.to_string()
+        };
+        for bad in [json!("interior"), json!(null), json!(3)] {
+            let refused = SceneDocument::from_ldtk_json(&source(bad.clone()), None)
+                .expect_err("a level field cannot write a value `space` does not allow");
+            assert!(refused.to_string().contains("space"), "{refused}");
+            assert!(
+                matches!(
+                    &refused,
+                    SceneSdkError::LdtkPropertyInvalid(r)
+                        if r.level == "CanalCrossing" && r.field == SPACE.name
+                            && r.kind == SPACE.kind && r.got == bad
+                ),
+                "{refused:?}"
+            );
+            assert!(matches!(
+                SceneDocument::all_from_ldtk_json(&source(bad)),
+                Err(SceneSdkError::LdtkPropertyInvalid(_))
+            ));
+        }
+
+        let map = SceneDocument::from_ldtk_json(&source(json!("2d")), None).unwrap();
+        assert_eq!(map.properties[SPACE.name], "2d");
+        // The source no longer names it: the reimport keeps the space the scene was created in.
+        let kept = map.reimport_ldtk_json(SAMPLE_SIGNED_LDTK, None).unwrap();
+        assert_eq!(kept.properties[SPACE.name], "2d");
+        assert_eq!(
+            map.reimport_ldtk_json(&source(json!("2d")), None).unwrap(),
+            map
+        );
+        // A source that changes it, or names it for a scene created without it, is refused
+        // the way an edit is.
+        let plain = SceneDocument::from_ldtk_json(SAMPLE_SIGNED_LDTK, None).unwrap();
+        for (scene, got) in [(&map, json!("3d")), (&plain, json!("2d"))] {
+            let refused = scene.reimport_ldtk_json(&source(got.clone()), None);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(SceneSdkError::FieldInvalid(r))
+                        if r.detail == FieldDetail::SceneSpaceImmutable
+                            && r.field == SPACE.name && r.got == got
+                ),
+                "{refused:?}"
+            );
+        }
     }
 
     /// A hostile or corrupt LDtk file with sizes or positions past what `i32` holds is refused
