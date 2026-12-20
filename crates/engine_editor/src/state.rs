@@ -2109,6 +2109,9 @@ impl StudioState {
                 Ok(()) => showing,
             };
         }
+        if opened.is_ok() && return_to_welcome {
+            self.restore_focus_after_modal = true;
+        }
         if opened.is_err() && return_to_welcome && !self.upgrade_prompt {
             self.open_modal(StudioModal::StartScreen);
         }
@@ -9103,21 +9106,23 @@ pub(crate) fn lexical_clean_non_symlink_parents(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                let last_is_normal =
-                    matches!(out.components().next_back(), Some(Component::Normal(_)));
-                let last_is_symlink =
-                    std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_symlink());
-                if last_is_normal && !last_is_symlink {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::RootDir) => {}
+                Some(Component::Normal(_))
+                    if std::fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_dir()) =>
+                {
                     out.pop();
-                } else {
-                    out.push(comp.as_os_str());
                 }
-            }
+                _ => out.push(comp.as_os_str()),
+            },
             other => out.push(other.as_os_str()),
         }
     }
-    out
+    if out.as_os_str().is_empty() && !path.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -10850,5 +10855,83 @@ fn menu_answer_pair_in_studio_play() {
         }
         assert!(!studio.game_menu_open());
         assert_eq!(read(&mut studio), expected);
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn lexical_clean_non_symlink_parents_absorbs_root_parents_and_preserves_non_dirs() {
+    let holder = tempfile::tempdir().unwrap();
+    let real_sub = holder.path().join("sub");
+    std::fs::create_dir_all(&real_sub).unwrap();
+    let reg_file = holder.path().join("map.scene.json");
+    std::fs::write(&reg_file, b"{}").unwrap();
+
+    // Popping a real existing directory cleans lexically; non-dirs (regular files and missing
+    // folders) keep `..` so OS ENOTDIR / ENOENT and `folder_once_created` behave identically.
+    assert_eq!(
+        lexical_clean_non_symlink_parents(&real_sub.join("../scenes/copy.scene.json")),
+        holder.path().join("scenes/copy.scene.json")
+    );
+    assert_eq!(
+        lexical_clean_non_symlink_parents(&reg_file.join("../other.scene.json")),
+        reg_file.join("../other.scene.json")
+    );
+    let missing_sub = holder.path().join("missing_dir");
+    assert_eq!(
+        lexical_clean_non_symlink_parents(&missing_sub.join("../other.scene.json")),
+        missing_sub.join("../other.scene.json")
+    );
+    assert_eq!(
+        lexical_clean_non_symlink_parents(Path::new(".")),
+        PathBuf::from(".")
+    );
+    assert_eq!(
+        lexical_clean_non_symlink_parents(Path::new("../../foo")),
+        PathBuf::from("../../foo")
+    );
+
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            lexical_clean_non_symlink_parents(Path::new("/..")),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            lexical_clean_non_symlink_parents(Path::new("/../../../tmp/copy.scene.json")),
+            PathBuf::from("/tmp/copy.scene.json")
+        );
+        assert_eq!(
+            lexical_clean_non_symlink_parents(
+                &real_sub.join("../../../../../../../../../../tmp/copy.scene.json"),
+            ),
+            PathBuf::from("/tmp/copy.scene.json")
+        );
+        let link = holder.path().join("alias");
+        std::os::unix::fs::symlink(&real_sub, &link).unwrap();
+        assert_eq!(
+            lexical_clean_non_symlink_parents(&link.join("../other.scene.json")),
+            link.join("../other.scene.json")
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            lexical_clean_non_symlink_parents(Path::new(r"C:\..")),
+            PathBuf::from(r"C:\")
+        );
+        assert_eq!(
+            lexical_clean_non_symlink_parents(Path::new(r"C:\..\..\..\foo")),
+            PathBuf::from(r"C:\foo")
+        );
+        assert_eq!(
+            lexical_clean_non_symlink_parents(Path::new(r"\\server\share\..")),
+            PathBuf::from(r"\\server\share\")
+        );
+        assert_eq!(
+            lexical_clean_non_symlink_parents(Path::new("C:..")),
+            PathBuf::from("C:..")
+        );
     }
 }

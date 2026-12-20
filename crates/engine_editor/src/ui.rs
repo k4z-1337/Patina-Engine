@@ -6377,17 +6377,14 @@ pub(crate) mod place_browser_tests {
             );
         }
 
-        // A path not written inside the project folder keeps its spelling, as before, like its
-        // twin through an existing folder's `..`: through a link from outside to the project
-        // folder, and relative to Studio's working folder. Both resolve to the main map's file,
-        // held with unsaved edits, so both are refused in its words and write nothing (item
-        // 324). They used to save over it (the outside link and relative path remain of item
-        // 165).
-        let cwd = std::env::current_dir().unwrap();
-        let ups = "../".repeat(cwd.components().count() - 1);
+        // A path through a link from outside to the project folder keeps its spelling, as
+        // before, while relative Save Scene As paths resolve against the open project folder
+        // (directly or climbing through `..`). All resolve to the main map's file, held with
+        // unsaved edits, so all are refused in its words and write nothing (item 324 / T-315).
         for how in [
             "through a link from outside",
-            "relative to the working folder",
+            "relative to the project folder",
+            "relative climbing through parent",
         ] {
             let mut outcomes = Vec::new();
             for via in ["scenes/../", "newdir/../"] {
@@ -6396,13 +6393,13 @@ pub(crate) mod place_browser_tests {
                 let away = tempfile::tempdir().unwrap();
                 let alias = away.path().join("alias");
                 std::os::unix::fs::symlink(root, &alias).unwrap();
-                let typed = if how == "through a link from outside" {
-                    format!("{}/{via}{MAIN_MAP}", alias.display())
-                } else {
-                    format!(
-                        "{ups}{}/{via}{MAIN_MAP}",
-                        root.display().to_string().trim_start_matches('/')
-                    )
+                let typed = match how {
+                    "through a link from outside" => format!("{}/{via}{MAIN_MAP}", alias.display()),
+                    "relative to the project folder" => format!("{via}{MAIN_MAP}"),
+                    _ => format!(
+                        "../{}/{via}{MAIN_MAP}",
+                        root.file_name().unwrap().to_string_lossy()
+                    ),
                 };
                 let mut studio = map_session_on(root, true, true);
                 // A trailing line break on disk, which a save does not write, tells a write.

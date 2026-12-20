@@ -1927,18 +1927,18 @@ fn a_clean_copy_is_never_saved_over_its_file_once_it_stopped_being_text() {
 }
 
 /// The project's root spelled other ways that a typed Save Scene As path can reach: relative to
-/// the working directory, through a `..` component, through a symlinked folder. Unix only: a
-/// Windows root carries a drive prefix a relative path may not reach.
+/// the open project folder (directly or climbing through `..`), through an absolute `..`
+/// component, or through a symlinked folder. Unix only: `symlink` below is Unix-specific.
 #[cfg(unix)]
 fn root_spellings(root: &Path, holder: &Path) -> Vec<(&'static str, std::path::PathBuf)> {
     let name = root.file_name().unwrap();
-    let mut out = Vec::new();
-    let cwd = std::env::current_dir().unwrap();
-    let up = cwd
-        .components()
-        .skip(1)
-        .fold(std::path::PathBuf::new(), |p, _| p.join(".."));
-    out.push(("relative", up.join(root.strip_prefix("/").unwrap())));
+    let mut out = vec![
+        ("project-relative", std::path::PathBuf::new()),
+        (
+            "project-relative through `..`",
+            std::path::Path::new("..").join(name),
+        ),
+    ];
     let sibling = holder.join("sibling");
     std::fs::create_dir_all(&sibling).unwrap();
     // `holder` is in the root's parent folder, so `holder/sibling/../..` is that folder.
@@ -1953,11 +1953,12 @@ fn root_spellings(root: &Path, holder: &Path) -> Vec<(&'static str, std::path::P
 
 /// Save Scene As to a map under the project's root keeps a clean held script's own file once it
 /// has stopped being UTF-8 text, however the root is spelled in the typed path: relative to the
-/// working directory, through a `..` component, or through a symlinked folder. Each used to
+/// open project folder, through a `..` component, or through a symlinked folder. Each used to
 /// write the held text over it, since the roots were compared as written. The file keeps its
 /// bytes, no other file's length or read-only flag changes but the new map, the held copy stays
 /// clean with its text, no banner is shown, the active script and selection stay, and the map is
-/// saved under the path as typed, as before. MCP, with no held-draft or Save verb, reports the
+/// saved under the project's cleaned absolute path when typed relative (or under the path as
+/// typed when absolute). MCP, with no held-draft or Save verb, reports the
 /// script uncompilable; Studio, judging again, reports nothing uncompilable, as before.
 /// The neighbours under each spelling: a gone file is written, as before. A file another program
 /// changed since Studio read it (HANDOFF item 191) is never written over: a copy with unsaved
@@ -1968,7 +1969,7 @@ fn root_spellings(root: &Path, holder: &Path) -> Vec<(&'static str, std::path::P
 #[cfg(unix)]
 #[test]
 fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
-    for spelling in 0..3 {
+    for spelling in 0..4 {
         let (_p, root) = with_prefabs();
         let holder = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
         let spellings = root_spellings(&root, holder.path());
@@ -2013,7 +2014,11 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
         );
         assert_eq!(others(&root), before, "{how}: nothing else written");
         assert!(copy.is_file(), "{how}: the map saved");
-        assert_eq!(s.scene_path, typed, "{how}: saved under the path as typed");
+        let expected_path = if typed.is_relative() { &copy } else { &typed };
+        assert_eq!(
+            &s.scene_path, expected_path,
+            "{how}: saved under the resolved project path or explicit absolute spelling"
+        );
         assert_eq!(s.last_error_banner, None, "{how}");
         let doc = &s.scripts.drafts.documents[GUIDE];
         let kept = (doc.source.as_str(), doc.is_dirty());
@@ -2036,7 +2041,7 @@ fn save_as_keeps_a_non_text_script_however_the_projects_root_is_spelled() {
     big_text.resize(300 * 1024, b'a');
     big_text.push(b'\n');
     let other = b"object Guide\nend\n".to_vec();
-    for spelling in 0..3 {
+    for spelling in 0..4 {
         for case in [
             "unsaved edits",
             "gone",
