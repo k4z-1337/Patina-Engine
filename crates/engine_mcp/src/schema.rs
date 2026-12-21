@@ -77,6 +77,38 @@ pub fn field(kind: FieldKind) -> Value {
         FieldKind::ValidatedJson(spec) => (spec.schema)(),
     }
 }
+/// The angles Studio shows for each stored rotation of `components`, `[yaw, pitch, roll]` in
+/// degrees by component and field, or `None` when none holds one. They are computed for the
+/// reader and not stored ([`engine_scene::rotation::euler_yxz_deg_from_quat`]).
+pub(crate) fn rotations(
+    registry: &engine_scene::ComponentRegistry,
+    components: &std::collections::BTreeMap<String, Value>,
+) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    for (id, stored) in components {
+        let Some(desc) = registry.get(id) else {
+            continue;
+        };
+        let angles: serde_json::Map<String, Value> = desc
+            .fields
+            .iter()
+            .filter(|f| {
+                desc.effective_field(Space::TwoD, f.name)
+                    .is_some_and(|(_, kind)| kind == FieldKind::Quat)
+            })
+            .filter_map(|f| {
+                let q = serde_json::from_value(stored.get(f.name)?.clone()).ok()?;
+                let angles = engine_scene::rotation::euler_yxz_deg_from_quat(q, None).ok()?;
+                Some((f.name.to_owned(), json!(angles)))
+            })
+            .collect();
+        if !angles.is_empty() {
+            out.insert(id.clone(), Value::Object(angles));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
 /// `schema` marked creation-only: `readOnly` and `x-patina-creation-only`, so an agent knows
 /// no edit may set or remove the value ([`EditPolicy::CreationOnly`]).
 #[must_use]
@@ -310,6 +342,11 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
         "On revision_conflict: the newest change since expected_revision: its actor, entry and change (edit, undo or redo).",
     ),
     (
+        "entity_get",
+        "euler_yxz_deg",
+        "The angles Studio shows for each stored rotation (a field whose schema has x-patina-quat), by component and field: [yaw, pitch, roll] in degrees, yaw about +Y, then pitch about the turned +X, then roll about the turned +Z, right-handed and Y-up. pitch is in [-90, 90], yaw and roll in (-180, 180]. At pitch 90 or -90 roll is 0 and yaw carries the whole turn. Computed, not stored: the component keeps [x, y, z, w]. Absent when the entity stores no valid rotation. prefab_read and prefab_edit return the same for the prefab's definition. Write angles with component.set_euler_yxz_deg, or prefab_edit's field_euler_yxz_deg.",
+    ),
+    (
         "docs_search",
         "field_kind",
         "A schema match for a built-in field kind (float, float_bounded, int, bool, vec2, vec2_bounded, vec3, quat, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
@@ -442,7 +479,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "prefab_edit",
-        "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does. Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. A creation-only field (readOnly in schema_describe) refuses field and unset_field, and remove_component while it is stored, unless its stored value is invalid; add_component leaves it out, so it reads as its default; a creation-only component refuses add_component and remove_component too. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
+        "Edit, undo, save or reload a prefab opened with prefab_read, as Studio's tab does. Use prefab_read first and pass its revision as expected_revision. Preview with dry_run. Studio and MCP share one draft, revision and undo history while Studio hosts. Use display_name or category with text. For thumbnail supply a project-relative image path in text or clear it with empty or absent text. Use field with component, field and value (see schema_describe). Use field_euler_yxz_deg with component, field and value ([yaw, pitch, roll] in degrees) to turn a rotation field (x-patina-quat in its schema); it stores the quaternion. Use unset_field with component and field to remove a stored key, including an unknown field blocking a save. An absent key makes no change. Use add_component for defaults or remove_component to remove a component. A creation-only field (readOnly in schema_describe) refuses field and unset_field, and remove_component while it is stored, unless its stored value is invalid; add_component leaves it out, so it reads as its default; a creation-only component refuses add_component and remove_component too. Unavailable plugin components stay intact. Use undo or redo for draft edits. Save checks the exact bytes last read or written, updates map defaults and returns saved_as written or unchanged. After prefab_changed_on_disk use reload to adopt the file and clear the draft's recovery copy. Undo restores prior edits against the new disk baseline. Reload never writes the prefab. A changed prefab_id is refused. Other refusals include prefab_not_open, revision_conflict (expected, actual), prefab_field_invalid, prefab_field_unknown, prefab_component_missing, prefab_component_unavailable, prefab_component_invalid, prefab_component_present, prefab_component_unknown, prefab_thumbnail_invalid (at save), prefab_too_large (16 MiB edit limit), nothing_to_undo, nothing_to_redo, prefab_unreadable, prefab_not_found, prefab_id_changed and prefab_save_failed.",
     ),
     (
         "script_edit",
@@ -506,7 +543,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "transaction_apply",
-        "Preview or commit a labeled, atomic batch of Studio edits. An idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. Use review.no_new_problems to reject newly introduced warnings or errors. Supply review.routes to require successful route checks on the staged scene. asset_paths.use_slash fixes \\ in asset paths. component.set and component.remove refuse creation-only fields and components (readOnly in schema_describe); choose them in entity.spawn's components. An edit that writes a tile layer locked in the map's Studio view (tile.paint, tile.fill, layer.tileset.set, or terrain.paint on its layer or display layer) is refused layer_locked, in a preview too: path edits[i].layer, got the locked layer's name, layer_index, and via \"terrain display\" when the lock is on the display layer. Read viewport layers, then edit another layer or unlock it with viewport.studio locked_layers.",
+        "Preview or commit a labeled, atomic batch of Studio edits. An idempotency key retries the original commit. Request review.diff to compare the staged scene with the original, or review.require_valid to reject a failing batch before publication. Use review.no_new_problems to reject newly introduced warnings or errors. Supply review.routes to require successful route checks on the staged scene. asset_paths.use_slash fixes \\ in asset paths. component.set_euler_yxz_deg turns a rotation field (x-patina-quat in its schema) to value, [yaw, pitch, roll] in degrees (axes and order in entity_get's euler_yxz_deg), and stores the quaternion nearest the stored one, as Studio's degree fields do; a field that is not a rotation is refused at edits[i].field. component.set and component.remove refuse creation-only fields and components (readOnly in schema_describe); choose them in entity.spawn's components. An edit that writes a tile layer locked in the map's Studio view (tile.paint, tile.fill, layer.tileset.set, or terrain.paint on its layer or display layer) is refused layer_locked, in a preview too: path edits[i].layer, got the locked layer's name, layer_index, and via \"terrain display\" when the lock is on the display layer. Read viewport layers, then edit another layer or unlock it with viewport.studio locked_layers.",
     ),
     (
         "scene_export_targets",
@@ -799,61 +836,63 @@ fn transaction_input(compact: bool) -> Value {
     );
     let cell = define("cell", pair());
     let position = define("xy", array(json!({"type":"number"}), 2));
+    // Every edit needs its `op`, which is required once, on the list's items.
     // A paint and a fill take the same fields: one branch, either op.
     let tile = object_fields(
         json!({"op":{"enum":["tile.paint","tile.fill"]},"layer":string(),"cell":cell,"tile":integer()}),
-        &["op", "layer", "cell", "tile"],
+        &["layer", "cell", "tile"],
     );
+    // So do a set and a set in degrees, whose value is [yaw, pitch, roll].
     let set = object_fields(
-        json!({"op":{"const":"component.set"},"entity":id,"component":string(),"field":string(),"value":{}}),
-        &["op", "entity", "component", "field", "value"],
+        json!({"op":{"enum":["component.set","component.set_euler_yxz_deg"]},"entity":id,"component":string(),"field":string(),"value":{}}),
+        &["entity", "component", "field", "value"],
     );
     let property = object_fields(
         json!({"op":{"const":"scene.property.set"},"field":string(),"value":{}}),
-        &["op", "field", "value"],
+        &["field", "value"],
     );
     let remove_property = object_fields(
         json!({"op":{"const":"scene.property.remove"},"field":string()}),
-        &["op", "field"],
+        &["field"],
     );
     let terrain = object_fields(
         json!({"op":{"const":"terrain.paint"},"layer":string(),"cell":cell,"terrain":{"type":"integer","minimum":0,"maximum":65535}}),
-        &["op", "layer", "cell", "terrain"],
+        &["layer", "cell", "terrain"],
     );
     let spawn = object_fields(
         json!({"op":{"const":"entity.spawn"},"position":position,"name":string(),"prefab":string(),"components":{"type":"object"}}),
-        &["op", "position"],
+        &["position"],
     );
     let delete = object_fields(
         json!({"op":{"const":"entity.delete"},"entity":id}),
-        &["op", "entity"],
+        &["entity"],
     );
     let remove_component = object_fields(
         json!({"op":{"const":"component.remove"},"entity":id,"component":string()}),
-        &["op", "entity", "component"],
+        &["entity", "component"],
     );
     let sprite = object_fields(
         json!({"op":{"const":"sprite.place"},"position":position,"sprite":object(json!({"source":string(),"sheet":string(),"clip":string()}),&["source","sheet","clip"])}),
-        &["op", "position", "sprite"],
+        &["position", "sprite"],
     );
     let tilemap = object_fields(
         json!({"op":{"const":"tilemap.place"},"position":position,"tilemap":object(json!({"source":string(),"frame":{"type":"integer","minimum":0},"include_hidden":{"type":"boolean"}}),&["source","frame","include_hidden"])}),
-        &["op", "position", "tilemap"],
+        &["position", "tilemap"],
     );
-    let use_slash = object_fields(json!({"op":{"const":"asset_paths.use_slash"}}), &["op"]);
+    let use_slash = object_fields(json!({"op":{"const":"asset_paths.use_slash"}}), &[]);
     let group_move = object_fields(
         json!({"op":{"const":"entities.move"},"entities":ids,"delta":position}),
-        &["op", "entities", "delta"],
+        &["entities", "delta"],
     );
     let group_delete = object_fields(
         json!({"op":{"const":"entities.delete"},"entities":ids}),
-        &["op", "entities"],
+        &["entities"],
     );
     let tileset = object_fields(
         json!({"op":{"const":"layer.tileset.set"},"layer":string(),"path":{"type":["string","null"]}}),
-        &["op", "layer", "path"],
+        &["layer", "path"],
     );
-    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"type":"object","oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,group_move,group_delete]}});
+    let edits = json!({"type":"array","minItems":1,"maxItems":MAX_BATCH_EDITS,"items":{"type":"object","required":["op"],"oneOf":[tile,terrain,spawn,delete,set,remove_component,property,remove_property,sprite,tilemap,use_slash,tileset,group_move,group_delete]}});
     let mut input = object(
         json!({"expected_revision":id,"label":{"type":"string","minLength":1,"maxLength":160},"edits":edits,"dry_run":{"type":"boolean"},"idempotency_key":{"type":"string","minLength":1,"maxLength":128}}),
         &["expected_revision", "label", "edits", "dry_run"],

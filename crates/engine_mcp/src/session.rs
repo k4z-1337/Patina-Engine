@@ -1753,6 +1753,7 @@ impl Session {
                 &self.files,
                 &self.root,
                 &self.prefabs,
+                &self.registry,
                 args,
             ),
             "scene_validate" => {
@@ -1842,9 +1843,11 @@ impl Session {
                         "Read the IDs in scene_summary.",
                     )
                 })?;
-                Ok(
-                    json!({"entity":a.entity,"prefab":e.prefab,"components":e.components,"revision":self.history.revision().to_string()}),
-                )
+                let mut out = json!({"entity":a.entity,"prefab":e.prefab,"components":e.components,"revision":self.history.revision().to_string()});
+                if let Some(angles) = schema::rotations(&self.registry, &e.components) {
+                    out["euler_yxz_deg"] = angles;
+                }
+                Ok(out)
             }
             "ai_simulate" => {
                 let report = self.ai.run(
@@ -2334,6 +2337,21 @@ impl Session {
                     error["got"] = if on_layer { json!(layer) } else { json!(path) };
                     error["expected"] = json!(if on_layer {"the name of a visual tile layer of the map"} else {"a .png path, /-separated and relative to the scene's folder, or null to clear"});
                     error["hint"] = json!("Read the map's layers with scene_summary, then preview again.");
+                } else if let Some(SceneEdit::SetRotation { component, field, .. }) = a.edits.get(i)
+                    && match &source {
+                        SceneSdkError::UnknownField { .. } => true,
+                        SceneSdkError::ValidationFailed { .. } => self
+                            .registry
+                            .get(component)
+                            .and_then(|c| c.effective_field(engine_scene::document::Space::TwoD, field))
+                            .is_some_and(|(_, kind)| kind != engine_scene::FieldKind::Quat),
+                        _ => false,
+                    }
+                {
+                    error["path"] = json!(format!("edits[{i}].field"));
+                    error["got"] = json!(field);
+                    error["expected"] = json!("a rotation: a field whose schema has x-patina-quat");
+                    error["hint"] = json!("Find the component's rotation field with schema_describe. A field of another kind is set with component.set.");
                 } else if let Some(refusal) = source.field_refusal() {
                     // component.set and component.remove: the legacy path, with `[k]` for an
                     // axis, and the component alone when all of it is refused.
@@ -2351,7 +2369,7 @@ impl Session {
                     if let Some(spec) = self.registry.get(&component).and_then(|c| c.field(&field)).or_else(|| (component=="scene.properties").then(||engine_scene::metadata::FIELDS.iter().find(|f|f.name==field)).flatten()) {
                         error["expected"] = schema::field(spec.kind);
                     }
-                    error["got"] = args["edits"][usize::try_from(index).expect("bounded batch")]["value"].clone();
+                    error["got"] = args["edits"][i]["value"].clone();
                 }
                 error
             }

@@ -733,6 +733,119 @@ impl EditorCommand for SetPropertyCommand {
     }
 }
 
+/// Turns a rotation, a [`crate::FieldKind::Quat`] field, to `[yaw, pitch, roll]` degrees
+/// ([`crate::rotation::write_euler_yxz_deg`]), as Studio's degree fields do. The quaternion it
+/// writes goes through [`SetPropertyCommand`], so every check, refusal and undo is that
+/// command's.
+pub struct SetRotationCommand {
+    entity_id: SceneEntityId,
+    component_id: String,
+    field_name: String,
+    euler_yxz_deg: [f64; 3],
+    label_text: String,
+    set: Option<SetPropertyCommand>,
+}
+
+impl SetRotationCommand {
+    /// Creates the edit. Applying it checks the component, field and angles.
+    pub fn new(
+        entity_id: SceneEntityId,
+        component_id: impl Into<String>,
+        field_name: impl Into<String>,
+        euler_yxz_deg: [f64; 3],
+    ) -> Self {
+        let (component_id, field_name) = (component_id.into(), field_name.into());
+        Self {
+            label_text: format!("Edit {component_id}.{field_name}"),
+            entity_id,
+            component_id,
+            field_name,
+            euler_yxz_deg,
+            set: None,
+        }
+    }
+}
+
+impl EditorCommand for SetRotationCommand {
+    fn label(&self) -> &str {
+        &self.label_text
+    }
+
+    fn touched(&self) -> Vec<String> {
+        match &self.set {
+            Some(set) => set.touched(),
+            None => vec![String::new()],
+        }
+    }
+
+    fn apply(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        let refused = |reason: String| SceneSdkError::ValidationFailed {
+            component: self.component_id.clone(),
+            field: self.field_name.clone(),
+            reason,
+        };
+        // An unknown or unused component or field is left to the set, which names it.
+        let spec = registry
+            .get(&self.component_id)
+            .and_then(|desc| desc.effective_field(Space::TwoD, &self.field_name));
+        if spec.is_some_and(|(_, kind)| kind != crate::FieldKind::Quat) {
+            return Err(refused(
+                "it is not a rotation; set it with component.set".into(),
+            ));
+        }
+        // The value the Inspector shows picks the sign: the entity's own, its prefab's, or the
+        // field's default.
+        let rec = doc.entities.get(&self.entity_id);
+        let own = rec.and_then(|rec| {
+            rec.components
+                .get(&self.component_id)?
+                .get(&self.field_name)
+        });
+        let stored = own
+            .cloned()
+            .or_else(|| {
+                let all = rec?.resolve_components(registry, prefabs).ok()?;
+                all.get(&self.component_id)?.get(&self.field_name).cloned()
+            })
+            .or_else(|| spec.map(|(spec, _)| (spec.default_value)()))
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let value = crate::rotation::write_euler_yxz_deg(stored, self.euler_yxz_deg)
+            .map_err(|e| refused(e.to_string()))?;
+        let mut set = SetPropertyCommand::new(
+            self.entity_id,
+            &self.component_id,
+            &self.field_name,
+            serde_json::json!(value),
+            None,
+        );
+        set.apply(doc, registry, prefabs)?;
+        self.set = Some(set);
+        Ok(())
+    }
+
+    fn undo(
+        &mut self,
+        doc: &mut SceneDocument,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), SceneSdkError> {
+        match &mut self.set {
+            Some(set) => set.undo(doc, registry, prefabs),
+            None => Ok(()),
+        }
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
 // ---------------- 4. DeleteEntityCommand ----------------
 
 /// Deletes an entity from `SceneDocument`, capturing its complete `EntityRecord` so Undo restores it verbatim.

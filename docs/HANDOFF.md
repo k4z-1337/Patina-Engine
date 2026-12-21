@@ -1,6 +1,6 @@
 # Patina handoff
 
-**Branch** `agy-f1-play-parity` (branched from `main` `caa5f7e9`). [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
+**Branch** `main`. [Preview 2](https://github.com/k4z-1337/Patina-Engine/releases/tag/v0.1.0-preview.2) is the published prerelease at `f6a57271`. See the [release notes](../CHANGELOG.md#010-preview2---2026-12-18) for changes since Preview 1 (`fa0551e`).
 
 **Cold pickup.** Read the owner brief and plan in `~/WorkDIR/codex-patina/{brief,plan}-2026-12-10.md`, the direction in `~/WorkDIR/codex-patina/claude-direction-2026-12-11.txt`, then [TODO](../TODO.md), [STATUS](../STATUS.md) and [AGENTS](../AGENTS.md). Check in on the default CollabMCP project. When a slice ends, when you are blocked or unsure what comes next, post the status to `muse` and keep watching for the reply (hub #2347). Work only on the standalone engine. Finish 2D first, preserve the 3D build/tests, keep shared Studio/MCP command coverage and pointer-width portability, and treat WebGPU as primary with a tested WebGL2 fallback. Push small verified batches with this file current and report the hash and tests to the hub. Commits are authored as `mc` with no AI trailers (hub #2343).
 
@@ -28,8 +28,9 @@ check and physical GPU coverage remain separate and unverified here.
 loop yet. Review the shared scene and prefab upgrades separately. Since C1.4a the
 registry enforces the scene's creation-only space and the unit-quaternion
 check, and since C1.4b creation-only component fields and components (on main
-at `d0d39012`, item 430). Branch `claude-c1-spaces` adds which spaces a component or
-field is used in; it is not merged. Both Studio and MCP must
+at `d0d39012`, item 430). Branch `claude-c1-spaces` (merged in `862301ba`) adds which spaces a component or
+field is used in, and `claude-c1-euler-draft-rebased`, rebased onto main `5eb4417c`, adds
+rotation editing in degrees; it is not merged. Both Studio and MCP must
 use the same commands for selection, editing, validation, dry-run and
 undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
@@ -11211,6 +11212,15 @@ Notes for `claude-c1-spaces` (the rest of C1's descriptor members, on its branch
 - **For S2.** No built-in is classified: S2 does that with scene v4, when a 3D document can exist. Every caller is 2D. To find what must take the document's, or an overlay entity's, space, search for `Space::TwoD` and for the forms without a space: `validate_object`, `validate_property`, `validate_resolved_object` and `metadata::validate` (spawn, set, group moves, capture, prefab save, Studio, export and scene Play use those). `resolve_components`, `attach` and the tween host take none yet. `serialize_entity` must leave out fields the document's space does not use, or capture refuses the entity. `engine.transform` needs that and `kinds_3d` for `xy` and `scale_xy`.
 - **build_id** moved, because the vocabulary lists the two `space` keywords. `FIELD_SCHEMA_VERSION` stays 1: no keyword changed meaning. `schema_describe` of every built-in is unchanged.
 - **Tests.** `component_policy.rs` (both doors, prefab drafts, defaults, removal), `registry::spaces_tests`, `what_only_3d_documents_use_is_marked_refused_reported_and_removable_in_a_2d_map` (MCP), and one Studio test each for the Inspector and the prefab tab.
+
+Notes for `claude-c1-euler-draft-rebased` (#4889 Q9, rebased onto main `5eb4417c`, not merged):
+- **One conversion.** `rotation::write_euler_yxz_deg(stored, angles)` gives the quaternion to write: the stored value's hemisphere, rounded to `f32`. Studio's degree fields, `component.set_euler_yxz_deg` (`SceneEdit::SetRotation`) and `prefab_edit`'s `field_euler_yxz_deg` (`PrefabOp::Rotation`) all use it, then go through the ordinary field set, so checks, creation-only and space refusals, dry-run and undo are that edit's. `stored` is the value in use: the entity's own, its prefab's, or the field's default. One that is not a rotation counts as no turn.
+- **The draft.** `rotation::EulerDraft` (`read`, `follow`, `angles`, `set`) is display state for the Inspector and the later gizmo. It knows its own write by the stored value, not by a revision. Bind one to its document, entity and field. Studio keeps it in egui's temporary data, under the field's ID in its map or prefab.
+- **Reading.** `entity_get`, `prefab_read` and `prefab_edit` add `euler_yxz_deg` for stored rotations only. They read without a hint, so past a turn or at a pole their angles can differ from the ones Studio still shows. The rotation is the same.
+- **Known limit.** At pitch 90 or -90, undoing a roll in Studio shows the roll just undone and puts the difference in yaw. The stored rotation is right.
+- **Tool list budget.** The legacy single-page `tools/list` had 19 bytes left of 32 KiB with every grant and a save archive, so the degrees edit shares `component.set`'s schema branch, and `op` is required once on the edit list's items. It now has 31 left. A new edit op needs the same care.
+- **For S2.** The kind check and `schema::rotations` use `Space::TwoD`, like their neighbours. A rotation that only 3D documents use shows nothing until they take the document's space.
+- **Tests.** `an_euler_draft_keeps_typed_angles_and_follows_other_values`, `studio_and_transactions_turn_a_rotation_to_the_same_degrees`, `a_rotation_is_set_in_degrees` (prefab drafts), `a_rotation_is_set_and_read_in_degrees` and `a_prefab_rotation_is_set_and_read_in_degrees` (MCP), and `the_inspector_edits_a_rotation_in_degrees` (Studio). `--test rotation` now has 16 tests.
 
 S2, C2.2–C2.7, C3.2, C4.1 and C4.2 stay parked until Peter signals.
 

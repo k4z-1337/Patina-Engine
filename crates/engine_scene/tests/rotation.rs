@@ -727,3 +727,62 @@ fn golden_bits_match_across_targets() {
         rendered.join("\n")
     );
 }
+
+/// The angles typed stay as typed while the document holds what the draft wrote, at a pole and
+/// past a full turn too. Any other value is read near them, and nothing is written by reading.
+#[test]
+fn an_euler_draft_keeps_typed_angles_and_follows_other_values() {
+    use engine_scene::rotation::{EulerDraft, write_euler_yxz_deg};
+    let start = [0.0, 0.0, 0.0, 1.0];
+    let mut draft = EulerDraft::read(start).unwrap();
+    assert_eq!(draft.angles(), [0.0; 3]);
+    let mut stored = start;
+    for angles in [
+        [30.0, 90.0, 20.0],
+        [30.0, 90.0, 25.0],
+        [30.0, -90.0, 25.0],
+        [370.0, 10.0, -200.0],
+        [2.0e6, 10.0, 0.0],
+    ] {
+        let wrote = draft.set(angles).unwrap();
+        assert_eq!(wrote, write_euler_yxz_deg(stored, angles).unwrap());
+        check_unit_quat(wrote).unwrap();
+        let dot: f64 = wrote.iter().zip(stored).map(|(a, b)| a * b).sum();
+        assert!(dot >= 0.0, "{angles:?} stays in the stored hemisphere");
+        for v in wrote {
+            #[allow(clippy::cast_possible_truncation)]
+            let kept = f64::from(v as f32);
+            assert_eq!(v.to_bits(), kept.to_bits(), "{angles:?} is f32 already");
+        }
+        draft.follow(wrote).unwrap();
+        assert_eq!(draft.angles(), angles);
+        stored = wrote;
+    }
+
+    // Another value, such as an undo, is read at the turn nearest the angles shown.
+    draft.set([350.0, 10.0, 0.0]).unwrap();
+    let other = write_euler_yxz_deg(start, [5.0, 10.0, 0.0]).unwrap();
+    draft.follow(other).unwrap();
+    for (got, want) in draft.angles().into_iter().zip([365.0, 10.0, 0.0]) {
+        assert!((got - want).abs() < 1e-4, "{:?}", draft.angles());
+    }
+
+    // What cannot be read or written changes nothing.
+    let before = draft;
+    assert_eq!(draft.follow([0.0; 4]).unwrap_err().code(), "quat_not_unit");
+    assert_eq!(
+        draft.set([0.0, f64::NAN, 0.0]).unwrap_err().code(),
+        "non_finite"
+    );
+    assert_eq!(draft, before);
+    // A broken stored value does not stop the write that repairs it.
+    // and counts as no turn, whatever its numbers: a yaw of 270 has a negative w until aligned.
+    for broken in [[0.0; 4], [0.0, 0.0, 0.0, -2.0], [f64::NAN; 4]] {
+        let mended = write_euler_yxz_deg(broken, [270.0, 0.0, 0.0]).unwrap();
+        assert_eq!(
+            mended,
+            write_euler_yxz_deg(start, [270.0, 0.0, 0.0]).unwrap()
+        );
+        check_unit_quat(mended).unwrap();
+    }
+}

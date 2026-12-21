@@ -1490,3 +1490,215 @@ fn what_only_3d_documents_use_is_marked_refused_reported_and_removable_in_a_2d_m
     let restored = &data(16)["components"]["fixture.beacon"];
     assert_eq!(*restored, json!({"remaining":3}), "{}", data(16));
 }
+
+/// A quaternion as the document keeps it. Reading its JSON text can move the last `f64` bit.
+fn as_f32(q: &Value) -> [f32; 4] {
+    serde_json::from_value(q.clone()).unwrap()
+}
+
+/// A rotation is set and read in degrees over MCP: discoverable, previewed, written as the
+/// quaternion Studio's degree fields write, read back as angles and undone. A field that is not
+/// a rotation is refused at the argument that names it.
+#[test]
+fn a_rotation_is_set_and_read_in_degrees() {
+    use engine_scene::rotation::write_euler_yxz_deg;
+    let temp = tempfile::tempdir().unwrap();
+    let (root, scene) = (temp.path(), Path::new("map.scene.json"));
+    let mut doc = SceneDocument::new_template("Sky", 16);
+    let id = doc.allocate_entity_id();
+    doc.entities.insert(
+        id,
+        EntityRecord {
+            extra: Default::default(),
+            id,
+            prefab: None,
+            components: Default::default(),
+        },
+    );
+    doc.save_to_path(&root.join(scene)).unwrap();
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(flight_descriptor());
+    let e = id.0.to_string();
+    let turn = |rev: &str, dry_run: bool, component: &str, field: &str, angles: Value| {
+        json!({"label":"Turn glider","expected_revision":rev,"dry_run":dry_run,"edits":[
+            {"op":"component.set_euler_yxz_deg","entity":e,"component":component,"field":field,
+             "value":angles}]})
+    };
+    let read = json!({"entity":e});
+    let flight = "fixture.flight";
+    let angles = json!([30.0, 20.0, 10.0]);
+    let calls = [
+        ("docs_search", json!({"query":"euler_yxz_deg"})),
+        ("tool_search", json!({"name":"transaction_apply"})),
+        ("entity_get", read.clone()),
+        (
+            "transaction_apply",
+            turn("0", true, flight, "heading", angles.clone()),
+        ),
+        ("entity_get", read.clone()),
+        (
+            "transaction_apply",
+            turn("0", false, flight, "heading", angles.clone()),
+        ),
+        ("entity_get", read.clone()),
+        (
+            "transaction_apply",
+            turn("1", true, flight, "gust", angles.clone()),
+        ),
+        (
+            "transaction_apply",
+            turn("1", true, flight, "altitude", angles.clone()),
+        ),
+        (
+            "transaction_apply",
+            turn("1", true, "fixture.kite", "heading", angles),
+        ),
+        (
+            "transaction_apply",
+            turn("1", true, flight, "heading", json!([30.0, 20.0])),
+        ),
+        ("undo", json!({"expected_revision":"1"})),
+        ("entity_get", read),
+    ];
+    let replies = session(root, scene, registry, &calls);
+    let data = |i: usize| &replies[i].1;
+    let found = data(0)["matches"].as_array().unwrap();
+    assert!(
+        found
+            .iter()
+            .any(|m| m.to_string().contains("component.set_euler_yxz_deg")),
+        "{}",
+        data(0)
+    );
+    assert!(
+        data(1).to_string().contains("component.set_euler_yxz_deg"),
+        "{}",
+        data(1)
+    );
+    assert!(data(2).get("euler_yxz_deg").is_none(), "{}", data(2));
+    assert!(!replies[3].0, "{}", data(3));
+    assert_eq!(data(4), data(2), "a preview changes nothing");
+    assert!(!replies[5].0, "{}", data(5));
+    let want = write_euler_yxz_deg([0.0, 0.0, 0.0, 1.0], [30.0, 20.0, 10.0]).unwrap();
+    assert_eq!(
+        as_f32(&data(6)["components"][flight]["heading"]),
+        as_f32(&json!(want))
+    );
+    let shown = data(6)["euler_yxz_deg"][flight]["heading"]
+        .as_array()
+        .unwrap();
+    for (got, want) in shown.iter().zip([30.0, 20.0, 10.0]) {
+        assert!((got.as_f64().unwrap() - want).abs() < 1e-4, "{shown:?}");
+    }
+    for (i, field) in [(7, "gust"), (8, "altitude")] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["code"], "invalid_edit", "{d}");
+        assert_eq!(
+            (&d["path"], &d["got"]),
+            (&json!("edits[0].field"), &json!(field)),
+            "{d}"
+        );
+        assert!(
+            d["expected"].as_str().unwrap().contains("x-patina-quat"),
+            "{d}"
+        );
+        assert_eq!(d["mutated"], false, "{d}");
+    }
+    assert!(replies[9].0 && replies[10].0, "{} {}", data(9), data(10));
+    assert!(!replies[11].0, "{}", data(11));
+    assert_eq!(data(12)["components"], json!({}));
+}
+
+/// `prefab_edit` sets a prefab's rotation in degrees as `component.set_euler_yxz_deg` does, and both
+/// prefab tools read the angles back.
+#[test]
+fn a_prefab_rotation_is_set_and_read_in_degrees() {
+    use engine_scene::rotation::write_euler_yxz_deg;
+    let temp = tempfile::tempdir().unwrap();
+    let (root, scene) = (temp.path(), Path::new("map.scene.json"));
+    SceneDocument::new_template("Sky", 16)
+        .save_to_path(&root.join(scene))
+        .unwrap();
+    let prefab = "prefabs/kite.prefab.json";
+    std::fs::create_dir_all(root.join("prefabs")).unwrap();
+    let kite = engine_scene::PrefabDocument::new("fixture.kite", "Kite", "Test")
+        .with_component("fixture.flight", json!({"heading": [0.0, 0.0, 0.0, -1.0]}));
+    std::fs::write(root.join(prefab), serde_json::to_vec(&kite).unwrap()).unwrap();
+    let registry = || {
+        let mut registry = ComponentRegistry::with_engine_defaults();
+        registry.register(flight_descriptor());
+        registry
+    };
+    let _drafts = PREFAB_DRAFTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let draft = next_prefab_revision(root, scene, registry(), prefab);
+    let turn = |rev: String, dry_run: bool, field: &str, angles: Value| {
+        let mut args = json!({"path":prefab,"expected_revision":rev,"dry_run":dry_run,
+            "op":"field_euler_yxz_deg","component":"fixture.flight","field":field});
+        if !angles.is_null() {
+            args["value"] = angles;
+        }
+        args
+    };
+    // The read takes the first revision and the preview the second.
+    let angles = json!([30.0, 20.0, 10.0]);
+    let calls = [
+        ("prefab_read", json!({"path":prefab})),
+        (
+            "prefab_edit",
+            turn(draft(1), true, "heading", angles.clone()),
+        ),
+        (
+            "prefab_edit",
+            turn(draft(1), false, "heading", angles.clone()),
+        ),
+        ("prefab_edit", turn(draft(3), true, "gust", angles)),
+        ("prefab_edit", turn(draft(3), true, "heading", Value::Null)),
+        (
+            "prefab_edit",
+            turn(draft(3), true, "heading", json!([0.0, 0.0, 0.0, 1.0])),
+        ),
+        (
+            "prefab_edit",
+            json!({"path":prefab,"expected_revision":draft(3),"dry_run":false,"op":"undo"}),
+        ),
+    ];
+    let replies = session(root, scene, registry(), &calls);
+    let data = |i: usize| &replies[i].1;
+    let heading = |i: usize| &data(i)["definition"]["components"]["fixture.flight"]["heading"];
+    let shown = |i: usize| &data(i)["euler_yxz_deg"]["fixture.flight"]["heading"];
+    let want = write_euler_yxz_deg([0.0, 0.0, 0.0, -1.0], [30.0, 20.0, 10.0]).unwrap();
+    assert!(want[3] < 0.0);
+    for i in [0, 6] {
+        assert!(!replies[i].0, "{}", data(i));
+        assert_eq!(heading(i), &json!([0.0, 0.0, 0.0, -1.0]), "{}", data(i));
+        for angle in shown(i).as_array().unwrap() {
+            assert!(angle.as_f64().unwrap().abs() < 1e-9, "{}", data(i));
+        }
+    }
+    for i in [1, 2] {
+        assert!(!replies[i].0, "{}", data(i));
+        assert_eq!(as_f32(heading(i)), as_f32(&json!(want)), "{}", data(i));
+        for (got, want) in shown(i).as_array().unwrap().iter().zip([30.0, 20.0, 10.0]) {
+            assert!((got.as_f64().unwrap() - want).abs() < 1e-4, "{}", data(i));
+        }
+    }
+    assert!(replies[3].0, "{}", data(3));
+    assert_eq!(
+        (&data(3)["code"], &data(3)["path"]),
+        (&json!("prefab_field_invalid"), &json!("field"))
+    );
+    assert!(replies[4].0, "{}", data(4));
+    assert_eq!(
+        (&data(4)["code"], &data(4)["path"]),
+        (&json!("invalid_arguments"), &json!("value"))
+    );
+    assert!(replies[5].0, "{}", data(5));
+    assert_eq!(data(5)["code"], "prefab_field_invalid", "{}", data(5));
+    assert_eq!(
+        (&data(5)["path"], &data(5)["got"]),
+        (&json!("value"), &json!([0.0, 0.0, 0.0, 1.0]))
+    );
+}

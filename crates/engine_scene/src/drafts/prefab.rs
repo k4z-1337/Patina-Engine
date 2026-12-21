@@ -176,6 +176,13 @@ pub enum PrefabOp {
         field: String,
         value: Value,
     },
+    /// Turns a rotation field to `[yaw, pitch, roll]` degrees, as Studio's degree fields do
+    /// ([`crate::rotation::write_euler_yxz_deg`]). It stores the quaternion.
+    Rotation {
+        component: String,
+        field: String,
+        euler_yxz_deg: [f64; 3],
+    },
     /// Removes a stored key, even one the registered component no longer declares.
     UnsetField { component: String, field: String },
     /// Adds a registered component the prefab lacks, with its defaults.
@@ -368,6 +375,44 @@ fn changed(
         // Checked when saved ([`thumbnail_problem`]), not here: a path typed a key at a time
         // passes through `sprites/` on its way to `sprites/hero.png`.
         PrefabOp::Thumbnail(path) => out.thumbnail = path,
+        PrefabOp::Rotation {
+            component,
+            field,
+            euler_yxz_deg,
+        } => {
+            let desc = known_component(registry, doc, &component)?;
+            let spec = desc.effective_field(Space::TwoD, &field);
+            if spec.is_some_and(|(_, kind)| kind != crate::FieldKind::Quat) {
+                return Err(PrefabDraftError::new(
+                    "prefab_field_invalid",
+                    format!("`{component}.{field}` is not a rotation."),
+                    "field",
+                    "Set it with the field op, or name a field whose schema has x-patina-quat.",
+                ));
+            }
+            // An unknown or unused field is left to the field edit, which names it.
+            let stored = doc.components.get(&component).and_then(|c| c.get(&field));
+            let stored = stored
+                .cloned()
+                .or_else(|| spec.map(|(spec, _)| (spec.default_value)()))
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let value =
+                crate::rotation::write_euler_yxz_deg(stored, euler_yxz_deg).map_err(|e| {
+                    PrefabDraftError::new(
+                        "prefab_field_invalid",
+                        e.to_string(),
+                        "value",
+                        "Send three finite angles in degrees: yaw, pitch and roll.",
+                    )
+                })?;
+            let op = PrefabOp::Field {
+                component,
+                field,
+                value: serde_json::json!(value),
+            };
+            return changed(registry, doc, op);
+        }
         PrefabOp::Field {
             component,
             field,
@@ -1187,6 +1232,63 @@ mod tests {
             .unwrap_err();
         assert_eq!(legacy.code, "prefab_field_invalid");
         assert!(legacy.refusal.is_none());
+    }
+
+    /// Turning a prefab's rotation writes the quaternion nearest the stored or default one, as
+    /// the Inspector's degree fields do, as one undoable edit. A field that is not a rotation,
+    /// or that does not exist, is refused.
+    #[test]
+    fn a_rotation_is_set_in_degrees() {
+        use crate::registry::{ComponentDescriptor, FieldKind, FieldSpec};
+        static FIELDS: &[FieldSpec] = &[FieldSpec {
+            name: "heading",
+            label: "Heading",
+            default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+            kind: FieldKind::Quat,
+            ..FieldSpec::BASE
+        }];
+        let mut registry = registry();
+        registry.register(ComponentDescriptor {
+            stable_id: "fixture.glider",
+            display_name: "Glider",
+            category: "Test",
+            fields: FIELDS,
+            default_json: || json!({}),
+            apply_to_entity: |_, _, _| Ok(()),
+            ..ComponentDescriptor::BASE
+        });
+        let turn = |component: &str, field: &str| PrefabOp::Rotation {
+            component: component.into(),
+            field: field.into(),
+            euler_yxz_deg: [30.0, 20.0, 10.0],
+        };
+        for (stored, near) in [
+            (json!({}), [0.0, 0.0, 0.0, 1.0]),
+            (
+                json!({"heading": [0.0, 0.0, 0.0, -1.0]}),
+                [0.0, 0.0, 0.0, -1.0],
+            ),
+        ] {
+            let mut d = PrefabDrafts::new();
+            let doc = crate_prefab().with_component("fixture.glider", stored);
+            d.hold(REL, doc.clone(), false);
+            let mut apply = |op| d.apply(REL, None, op, &registry, None, false);
+            let turned = apply(turn("fixture.glider", "heading")).unwrap();
+            let want = crate::rotation::write_euler_yxz_deg(near, [30.0, 20.0, 10.0]).unwrap();
+            assert_eq!(
+                turned.draft.value().components["fixture.glider"]["heading"],
+                json!(want)
+            );
+            for (component, field, code) in [
+                ("fixture.glider", "altitude", "prefab_field_unknown"),
+                ("engine.collider2d", "sensor", "prefab_field_invalid"),
+                ("engine.name", "value", "prefab_component_missing"),
+            ] {
+                let refused = apply(turn(component, field)).unwrap_err();
+                assert_eq!(refused.code, code, "{component}.{field}");
+            }
+            assert_eq!(apply(PrefabOp::Undo).unwrap().draft.value(), &doc);
+        }
     }
 
     /// A stale revision is refused naming both revisions; a dry run answers as the edit would
