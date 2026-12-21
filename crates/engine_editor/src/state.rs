@@ -2203,6 +2203,7 @@ impl StudioState {
         self.pending_fit_to_map = true;
         self.modal = None;
         self.last_error_banner = None;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -7089,6 +7090,7 @@ impl StudioState {
     /// attaches `Talking character` to Rowan, customizes the first `Say` card, opens `view_mode`,
     /// and runs the offline `F1` manual `say` example preview!
     pub fn apply_script_showcase(&mut self, view_mode: ScriptViewMode) {
+        self.first_steps.note_opened();
         if let Some(rowan_id) = self.selected_entity {
             if let Ok(path) = self.attach_behavior_template(
                 rowan_id,
@@ -7623,6 +7625,7 @@ end
     fn activate_map_document_inner(&mut self, rel: &str, quiet: bool) -> Result<(), SceneSdkError> {
         let current = self.current_map_path();
         if current == rel {
+            self.first_steps.note_opened();
             return Ok(());
         }
         #[cfg(not(target_family = "wasm"))]
@@ -7710,6 +7713,7 @@ end
         }
         self.refresh_validation();
         self.last_error_banner = None;
+        self.first_steps.note_opened();
         Ok(())
     }
 
@@ -8687,6 +8691,7 @@ end
             if matches!(self.modal, Some(StudioModal::StartScreen)) {
                 self.modal = None;
             }
+            self.first_steps.note_opened();
             return Ok(());
         }
         if self.has_any_unsaved_changes() {
@@ -9211,6 +9216,7 @@ end
 
     /// Configures the `Files` + side-by-side `Map + Script` showcase (`--files-demo` / `--files-split-demo`).
     pub fn apply_files_showcase(&mut self, side_by_side_split: bool) {
+        self.first_steps.note_opened();
         if let Some(rowan_id) = self.selected_entity
             && let Ok(path) = self.attach_behavior_template(
                 rowan_id,
@@ -9232,6 +9238,7 @@ end
     /// places a Town Villager NPC, customizes name `"Bram"` and `walk_speed = 3.5` in the Inspector,
     /// exercises Undo + Redo, and selects `"Rowan"` / `"Bram"`).
     pub fn apply_e1_demo_showcase(&mut self) {
+        self.first_steps.note_opened();
         let stroke = self.allocate_interaction_group();
         for y in 0..=2 {
             let _ = self.paint_specific_tile_at("Ground", IVec2::new(-1, y), 3, Some(stroke));

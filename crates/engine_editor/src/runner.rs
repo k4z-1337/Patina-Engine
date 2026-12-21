@@ -190,7 +190,7 @@ fn find_enclosing_project_root(resolved_scene: &Path) -> Option<PathBuf> {
     None
 }
 
-fn initial_studio(
+pub(crate) fn initial_studio(
     options: &StudioLaunchOptions,
     reduced_motion: Option<bool>,
 ) -> Result<StudioState, String> {
@@ -382,6 +382,7 @@ fn initial_studio(
                 .start_play()
                 .map_err(|e| format!("Failed to start Play-In-Editor: {e}"))?;
         }
+        studio.first_steps.note_opened();
     }
 
     Ok(studio)

@@ -473,3 +473,90 @@ fn debug_session_stop_completes_the_play_step_in_both_doors() {
     agent.close(s);
     s.stop_sharing();
 }
+
+#[test]
+fn direct_share_and_cli_showcase_launches_report_open_done_on_both_doors() {
+    use crate::runner::{StudioLaunchOptions, initial_studio};
+
+    let project = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let sessions = private.path().join("s");
+    let root = project.path();
+
+    let mut studio = StudioState::new_with_sample();
+    assert!(
+        studio
+            .start_sharing(Some(&sessions), Arc::new(|| {}))
+            .is_err()
+    );
+    assert!(!studio.first_steps().done(Step::Open));
+
+    std::fs::create_dir_all(root.join("scenes")).unwrap();
+    std::fs::write(
+        root.join("patina.project.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "DirectShare",
+            "format_version": engine_scene::upgrade::MANIFEST_FORMAT_VERSION,
+            "default_scene": MAIN,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    studio.files.project_root = Some(root.to_path_buf());
+    studio.save_scene_to(&root.join(MAIN)).unwrap();
+    assert!(studio.first_steps().done(Step::Save));
+    assert!(
+        !studio.first_steps().done(Step::Open),
+        "saving alone is Step::Save, not Step::Open"
+    );
+
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    assert!(studio.first_steps().done(Step::Open));
+
+    let mut agent = Client::with_grants(&mut studio, &sessions, "reader", false, false);
+    let before_frame = agent.read(&mut studio);
+    assert!(
+        agent_done(&before_frame["display"]["first_steps"], Step::Open),
+        "{before_frame}"
+    );
+    assert!(agent_done(
+        &before_frame["display"]["first_steps"],
+        Step::Save
+    ));
+    assert_eq!(before_frame["display"]["first_steps"]["completed"], 2);
+
+    let mut w = studio_window();
+    w.wait(&mut studio, 3);
+    w.rect_where("chip", |l, _, _| l == "First steps, 2 of 7 done");
+    w.click(&mut studio, "First steps, 2 of 7 done");
+    person_sees(&mut w, &mut studio, Step::Open, true);
+    let shown = agent_reads(&mut agent, &mut studio, &w, super::FIRST);
+    assert!(agent_done(&shown, Step::Open));
+    assert_eq!(shown["completed"], 2);
+    agent.close(&mut studio);
+    studio.stop_sharing();
+
+    let cli_root = project.path().join("cli_e1");
+    let cli_sessions = private.path().join("s_cli");
+    let mut cli_studio = initial_studio(
+        &StudioLaunchOptions {
+            initial_project: Some(cli_root),
+            apply_demo_e1: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    cli_studio
+        .start_sharing(Some(&cli_sessions), Arc::new(|| {}))
+        .unwrap();
+    let mut cli_agent =
+        Client::with_grants(&mut cli_studio, &cli_sessions, "inspector", false, false);
+    let cli_read = cli_agent.read(&mut cli_studio);
+    assert!(agent_done(&cli_read["display"]["first_steps"], Step::Open));
+    assert_eq!(cli_read["display"]["first_steps"]["completed"], 4);
+    cli_agent.close(&mut cli_studio);
+    cli_studio.stop_sharing();
+}

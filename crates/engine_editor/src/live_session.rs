@@ -168,6 +168,7 @@ impl StudioState {
             more: false,
             next_heartbeat: Instant::now() + Duration::from_secs(10),
         });
+        self.first_steps.note_opened();
         Ok(())
     }
 
