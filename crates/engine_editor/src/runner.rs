@@ -190,7 +190,7 @@ fn find_enclosing_project_root(resolved_scene: &Path) -> Option<PathBuf> {
     None
 }
 
-fn initial_studio(
+pub(crate) fn initial_studio(
     options: &StudioLaunchOptions,
     reduced_motion: Option<bool>,
 ) -> Result<StudioState, String> {
@@ -207,6 +207,7 @@ fn initial_studio(
         || options.screenshot_game_frame_path.is_some()
         || options.start_in_play_mode
         || options.headless;
+    let mut startup_open_failed = false;
     if let Some(ref proj_dir) = options.initial_project {
         let has_existing_project = directory_holds_existing_project(proj_dir);
         if has_existing_project {
@@ -269,6 +270,7 @@ fn initial_studio(
                         path.display()
                     ));
                 }
+                startup_open_failed = true;
             }
         } else {
             let resolved = studio
@@ -296,61 +298,66 @@ fn initial_studio(
                         path.display()
                     ));
                 }
+                startup_open_failed = true;
             }
         }
     }
     if let Some(ref ldtk_path) = options.initial_ldtk
         && let Err(error) = studio.import_ldtk_from(ldtk_path, None)
-        && require_requested_map
     {
-        return Err(format!(
-            "Failed to import requested LDtk file {}: {error}",
-            ldtk_path.display()
-        ));
+        if require_requested_map {
+            return Err(format!(
+                "Failed to import requested LDtk file {}: {error}",
+                ldtk_path.display()
+            ));
+        }
+        startup_open_failed = true;
     }
-    if options.start_practice_trial_cards_demo {
-        studio.apply_practice_trial_cards_showcase();
-    } else if options.start_practice_trial_template {
-        studio.open_practice_trial_scene();
-    } else if options.start_errand_cards_demo {
-        studio.apply_errand_recipe_cards_showcase();
-    } else if options.start_errand_template {
-        studio.open_errand_notice_board_scene();
-    } else if options.start_digest_banner_demo {
-        studio.apply_digest_banner_preview_showcase();
-    } else if options.start_digest_cards_demo {
-        studio.apply_digest_template_cards_showcase();
-    } else if options.start_digest_template {
-        studio.open_digest_template_scene();
-    } else if options.start_roster_cards_demo {
-        studio.apply_roster_template_cards_showcase();
-    } else if options.start_roster_template {
-        studio.open_roster_template_scene();
-    } else if options.start_supply_cards_demo {
-        studio.apply_supply_template_cards_showcase();
-    } else if options.start_supply_template {
-        studio.open_supply_template_scene();
-    } else if options.start_approach_cards_demo {
-        studio.apply_approach_template_cards_showcase();
-    } else if options.start_approach_template {
-        studio.open_approach_template_scene();
-    } else if options.start_trial_cards_demo {
-        studio.apply_trial_template_cards_showcase();
-    } else if options.start_trial_template {
-        studio.open_trial_template_scene();
-    } else if options.apply_demo_e1 {
-        studio.apply_e1_demo_showcase();
-    }
-    if options.start_script_cards_demo {
-        studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Cards);
-    } else if options.start_script_text_demo {
-        studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Text);
-    } else if options.start_script_broken_play_demo {
-        studio.apply_script_broken_play_showcase();
-    } else if options.start_files_demo {
-        studio.apply_files_showcase(false);
-    } else if options.start_files_split_demo {
-        studio.apply_files_showcase(true);
+    if !options.show_start_screen && !startup_open_failed {
+        if options.start_practice_trial_cards_demo {
+            studio.apply_practice_trial_cards_showcase();
+        } else if options.start_practice_trial_template {
+            studio.open_practice_trial_scene();
+        } else if options.start_errand_cards_demo {
+            studio.apply_errand_recipe_cards_showcase();
+        } else if options.start_errand_template {
+            studio.open_errand_notice_board_scene();
+        } else if options.start_digest_banner_demo {
+            studio.apply_digest_banner_preview_showcase();
+        } else if options.start_digest_cards_demo {
+            studio.apply_digest_template_cards_showcase();
+        } else if options.start_digest_template {
+            studio.open_digest_template_scene();
+        } else if options.start_roster_cards_demo {
+            studio.apply_roster_template_cards_showcase();
+        } else if options.start_roster_template {
+            studio.open_roster_template_scene();
+        } else if options.start_supply_cards_demo {
+            studio.apply_supply_template_cards_showcase();
+        } else if options.start_supply_template {
+            studio.open_supply_template_scene();
+        } else if options.start_approach_cards_demo {
+            studio.apply_approach_template_cards_showcase();
+        } else if options.start_approach_template {
+            studio.open_approach_template_scene();
+        } else if options.start_trial_cards_demo {
+            studio.apply_trial_template_cards_showcase();
+        } else if options.start_trial_template {
+            studio.open_trial_template_scene();
+        } else if options.apply_demo_e1 {
+            studio.apply_e1_demo_showcase();
+        }
+        if options.start_script_cards_demo {
+            studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Cards);
+        } else if options.start_script_text_demo {
+            studio.apply_script_showcase(crate::script_workspace::ScriptViewMode::Text);
+        } else if options.start_script_broken_play_demo {
+            studio.apply_script_broken_play_showcase();
+        } else if options.start_files_demo {
+            studio.apply_files_showcase(false);
+        } else if options.start_files_split_demo {
+            studio.apply_files_showcase(true);
+        }
     }
     if options.start_advanced_mode {
         studio.ui_mode = UiMode::Advanced;
@@ -381,6 +388,9 @@ fn initial_studio(
             studio
                 .start_play()
                 .map_err(|e| format!("Failed to start Play-In-Editor: {e}"))?;
+        }
+        if !startup_open_failed && studio.upgrade_recovery_root.is_none() {
+            studio.first_steps.note_opened();
         }
     }
 

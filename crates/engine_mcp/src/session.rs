@@ -1331,7 +1331,10 @@ impl Session {
     pub(crate) fn take_audit(&mut self) -> VecDeque<Value> {
         std::mem::take(&mut self.audit)
     }
-    pub(crate) fn continue_audit(&mut self, audit: VecDeque<Value>) {
+    pub(crate) fn continue_audit(&mut self, mut audit: VecDeque<Value>) {
+        while audit.len() > AUDIT_LIMIT {
+            audit.pop_front();
+        }
         self.audit = audit;
     }
     /// A display request must address the same held map as the session. Studio

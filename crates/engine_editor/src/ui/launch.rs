@@ -1749,4 +1749,370 @@ mod tests {
             "opened project workspace must draw instead of StartScreen"
         );
     }
+
+    #[test]
+    fn cold_welcome_keeps_open_step_undone_until_a_workspace_opens_while_direct_entries_credit_it()
+    {
+        use crate::runner::{StudioLaunchOptions, initial_studio};
+        use crate::script_workspace::ScriptViewMode;
+        use engine_scene::first_steps::Step;
+
+        let mut cold_cli = initial_studio(
+            &StudioLaunchOptions {
+                show_start_screen: true,
+                screenshot_path: Some(std::path::PathBuf::from("welcome.png")),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!cold_cli.first_steps().done(Step::Open));
+        assert_eq!(cold_cli.first_steps().completed(), 0);
+
+        for opts in [
+            StudioLaunchOptions {
+                show_start_screen: true,
+                start_script_cards_demo: true,
+                ..Default::default()
+            },
+            StudioLaunchOptions {
+                show_start_screen: true,
+                start_files_demo: true,
+                ..Default::default()
+            },
+            StudioLaunchOptions {
+                show_start_screen: true,
+                apply_demo_e1: true,
+                ..Default::default()
+            },
+        ] {
+            let mut cold_showcase = initial_studio(&opts, None).unwrap();
+            assert_eq!(cold_showcase.modal, Some(StudioModal::StartScreen));
+            assert!(!cold_showcase.has_any_unsaved_changes());
+            assert!(!cold_showcase.first_steps().done(Step::Open));
+            assert_eq!(cold_showcase.first_steps().completed(), 0);
+        }
+
+        let base = tempfile::tempdir().unwrap();
+        let sound_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/upgrade/constructed/sound-loop-v0");
+        let sound_copy = base.path().join("sound_loop_v0");
+        std::fs::create_dir_all(sound_copy.join("sounds")).unwrap();
+        std::fs::copy(
+            sound_fixture.join("sounds").join("bell.wav.meta.json"),
+            sound_copy.join("sounds").join("bell.wav.meta.json"),
+        )
+        .unwrap();
+        let mut mapless_upgrade = initial_studio(
+            &StudioLaunchOptions {
+                initial_project: Some(sound_copy),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(mapless_upgrade.upgrade_recovery_root.is_some());
+        assert!(!mapless_upgrade.first_steps().done(Step::Open));
+
+        let interrupted_copy = base.path().join("interrupted_meadowbrook");
+        std::fs::create_dir_all(interrupted_copy.join("scenes")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/upgrade/preview1/meadowbrook/scenes/meadowbrook.scene.json"),
+            interrupted_copy.join("scenes/meadowbrook.scene.json"),
+        )
+        .unwrap();
+        let upgrade_registry = engine_sprite::upgrade::project_registry().unwrap();
+        let upgrade_plan = engine_upgrade::fs::inspect(&interrupted_copy, &upgrade_registry)
+            .unwrap()
+            .plan;
+        engine_upgrade::fs::apply_with_fault(
+            &interrupted_copy,
+            &upgrade_registry,
+            &upgrade_plan.plan_id,
+            "test",
+            engine_upgrade::fs::Fault::StopAfterRenames(1),
+        )
+        .unwrap();
+        for opts in [
+            StudioLaunchOptions {
+                initial_project: Some(interrupted_copy.clone()),
+                ..Default::default()
+            },
+            StudioLaunchOptions {
+                initial_scene: Some(interrupted_copy.join("scenes/meadowbrook.scene.json")),
+                ..Default::default()
+            },
+        ] {
+            let mut interrupted = initial_studio(&opts, None).unwrap();
+            assert_eq!(
+                interrupted.upgrade_recovery_root.as_deref(),
+                Some(interrupted_copy.as_path())
+            );
+            assert!(interrupted.recovery_root_is_interrupted());
+            assert!(!interrupted.first_steps().done(Step::Open));
+            assert_eq!(interrupted.first_steps().completed(), 0);
+        }
+
+        let chosen_proj = base.path().join("welcome_opened");
+        let mut studio = StudioState::new_with_sample();
+        studio.open_modal(StudioModal::StartScreen);
+        let mut window = Window::new(
+            |ui, _, studio, state| {
+                draw_studio_ui(
+                    ui,
+                    studio,
+                    state,
+                    TextureId::default(),
+                    TextureId::default(),
+                    0.,
+                );
+            },
+            vec2(1440., 900.),
+        );
+        window.wait(&mut studio, 3);
+        assert_eq!(studio.first_steps().completed(), 0);
+        window.click(&mut studio, "Controls & Quick Tour (F1)");
+        window.wait(&mut studio, 2);
+        assert!(!studio.first_steps().done(Step::Open));
+        window.key(&mut studio, Key::Escape, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        window.click(
+            &mut studio,
+            "Top-down adventure — Player, cottage & starter tiles",
+        );
+        window.wait(&mut studio, 2);
+        window.frame(
+            &mut studio,
+            vec![Event::Text(chosen_proj.display().to_string())],
+        );
+        window.click(&mut studio, "Stage project");
+        assert!(
+            !studio.first_steps().done(Step::Open),
+            "memory-only staging before Save and open project must not credit Step::Open"
+        );
+        window.key(&mut studio, Key::Escape, Modifiers::NONE);
+        window.wait(&mut studio, 2);
+        assert_eq!(studio.modal, Some(StudioModal::StartScreen));
+        assert!(!studio.first_steps().done(Step::Open));
+
+        window.click(
+            &mut studio,
+            "Top-down adventure — Player, cottage & starter tiles",
+        );
+        window.wait(&mut studio, 2);
+        window.frame(
+            &mut studio,
+            vec![Event::Text(chosen_proj.display().to_string())],
+        );
+        window.click(&mut studio, "Stage project");
+        window.click(&mut studio, "Save and open project");
+        assert!(studio.first_steps().done(Step::Open));
+        assert_eq!(studio.first_steps().completed(), 1);
+
+        let cli_proj = base.path().join("cli_proj");
+        let loose_scene = base.path().join("loose.scene.json");
+        std::fs::write(
+            &loose_scene,
+            engine_scene::SceneDocument::new_template("Loose", 32)
+                .to_json_pretty()
+                .unwrap(),
+        )
+        .unwrap();
+        for (label, opts, min_completed) in [
+            ("default-direct", StudioLaunchOptions::default(), 1),
+            (
+                "headless",
+                StudioLaunchOptions {
+                    headless: true,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "screenshot",
+                StudioLaunchOptions {
+                    screenshot_path: Some(base.path().join("shot.png")),
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "keyboard-accept",
+                StudioLaunchOptions {
+                    run_keyboard_acceptance: true,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "play",
+                StudioLaunchOptions {
+                    start_in_play_mode: true,
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "project",
+                StudioLaunchOptions {
+                    initial_project: Some(cli_proj.clone()),
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "loose-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(loose_scene),
+                    ..Default::default()
+                },
+                1,
+            ),
+            (
+                "demo-e1",
+                StudioLaunchOptions {
+                    apply_demo_e1: true,
+                    ..Default::default()
+                },
+                4,
+            ),
+            (
+                "script-cards",
+                StudioLaunchOptions {
+                    start_script_cards_demo: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "script-broken-play",
+                StudioLaunchOptions {
+                    start_script_broken_play_demo: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "files-demo",
+                StudioLaunchOptions {
+                    start_files_demo: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+            (
+                "files-split-demo",
+                StudioLaunchOptions {
+                    start_files_split_demo: true,
+                    ..Default::default()
+                },
+                2,
+            ),
+        ] {
+            let mut launched = initial_studio(&opts, None).unwrap();
+            assert!(
+                launched.first_steps().done(Step::Open),
+                "{label} direct launch must complete Step::Open"
+            );
+            assert!(
+                launched.first_steps().completed() >= min_completed,
+                "{label} expected >= {min_completed} completed steps, got {}",
+                launched.first_steps().completed()
+            );
+        }
+
+        let corrupt_scene = base.path().join("corrupt.scene.json");
+        std::fs::write(&corrupt_scene, "{invalid").unwrap();
+        for (label, opts) in [
+            (
+                "missing-loose-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(base.path().join("missing.scene.json")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "corrupt-loose-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(corrupt_scene),
+                    ..Default::default()
+                },
+            ),
+            (
+                "missing-project-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(cli_proj.join("scenes/missing.scene.json")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "missing-ldtk",
+                StudioLaunchOptions {
+                    initial_ldtk: Some(base.path().join("missing.ldtk")),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut failed = initial_studio(&opts, None).unwrap();
+            assert!(
+                failed.last_error_banner.is_some(),
+                "{label} must surface an error banner"
+            );
+            assert!(
+                !failed.has_open_workspace(),
+                "{label} falls back to sample without claiming an open workspace"
+            );
+            assert!(
+                !failed.first_steps().done(Step::Open),
+                "{label} failed CLI open fallback must not credit Step::Open"
+            );
+            assert_eq!(failed.first_steps().completed(), 0, "{label}");
+        }
+
+        let mut ldtk = StudioState::new_with_sample();
+        assert!(ldtk.import_ldtk_json("{invalid", None).is_err());
+        assert!(!ldtk.first_steps().done(Step::Open));
+        ldtk.import_ldtk_json(
+            include_str!("../../../engine_tilemap/tests/fixtures/small.ldtk"),
+            Some("Level_0"),
+        )
+        .unwrap();
+        assert!(ldtk.first_steps().done(Step::Open));
+
+        let mut activate_direct = StudioState::new_with_sample();
+        assert_eq!(activate_direct.first_steps().completed(), 0);
+        let current = activate_direct.current_map_path();
+        activate_direct.activate_map_document(&current).unwrap();
+        assert!(activate_direct.first_steps().done(Step::Open));
+
+        studio.open_project_directory(&chosen_proj).unwrap();
+        assert!(studio.first_steps().done(Step::Open));
+
+        let script_cards: fn(&mut StudioState) = |s| s.apply_script_showcase(ScriptViewMode::Cards);
+        let files_tabs: fn(&mut StudioState) = |s| s.apply_files_showcase(false);
+        let files_split: fn(&mut StudioState) = |s| s.apply_files_showcase(true);
+        for (label, apply, expected_open) in [
+            ("script_cards", script_cards, false),
+            (
+                "script_broken",
+                StudioState::apply_script_broken_play_showcase,
+                false,
+            ),
+            // `apply_files_showcase(false)` explicitly calls `activate_open_tab(0)` ->
+            // `activate_map_document`, whereas `side_by_side_split: true` does not.
+            ("files_tabs", files_tabs, true),
+            ("files_split", files_split, false),
+            ("e1_demo", StudioState::apply_e1_demo_showcase, false),
+        ] {
+            let mut direct = StudioState::new_with_sample();
+            assert_eq!(direct.first_steps().completed(), 0);
+            apply(&mut direct);
+            assert_eq!(
+                direct.first_steps().done(Step::Open),
+                expected_open,
+                "{label} Step::Open mismatch"
+            );
+        }
+    }
 }

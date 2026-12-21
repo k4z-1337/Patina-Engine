@@ -1397,6 +1397,10 @@ pub struct StudioState {
     /// `session_info.host_gpu` while Studio shares.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) host_gpu: Option<engine_mcp::embed::HostGpu>,
+    /// Session audit entries carried from project creation or a previous share of this project root.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) carried_session_audit:
+        Option<(std::path::PathBuf, std::collections::VecDeque<Value>)>,
     /// Shared loop-point drafts keyed by track path.
     #[cfg(not(target_family = "wasm"))]
     pub loop_drafts: engine_sprite::project::sound_loop::LoopDrafts,
@@ -1610,6 +1614,8 @@ impl StudioState {
             session_dir: None,
             #[cfg(not(target_family = "wasm"))]
             host_gpu: None,
+            #[cfg(not(target_family = "wasm"))]
+            carried_session_audit: None,
             prefab_drafts: engine_scene::drafts::PrefabDrafts::new(),
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]
@@ -2205,6 +2211,7 @@ impl StudioState {
         self.pending_fit_to_map = true;
         self.modal = None;
         self.last_error_banner = None;
+        self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
             LogLevel::Info,
@@ -4626,13 +4633,13 @@ impl StudioState {
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        if let Err(err) = self.known_maps.save(&self.doc, path) {
-            if path == self.scene_path
-                && err
-                    .to_string()
-                    .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
+        if let Err((err, recovery_digest)) =
+            self.known_maps.save_reporting_recovery(&self.doc, path)
+        {
+            if (path == self.scene_path || spelled == self.scene_path)
+                && let Some(digest) = recovery_digest
             {
-                self.autosave_owned = engine_scene::document::map_recovery_digest(&self.scene_path);
+                self.autosave_owned = Some(digest);
                 self.accepted_recovery = None;
             }
             let msg = format!("Failed to save `{}`: {err}", path.display());
@@ -4677,7 +4684,15 @@ impl StudioState {
         }
         self.cold_welcome_active = false;
         self.scene_path = spelled;
+        let new_path = self.current_map_path();
+        let had_old_tab = old_path != new_path
+            && self.files.open_tabs.iter().any(
+                |tab| matches!(tab, OpenTabKind::MapScene { rel_path } if rel_path == &old_path),
+            );
         self.retarget_map_tab(&old_path);
+        if had_old_tab {
+            self.rename_open_map_tab_returns(&old_path, &new_path);
+        }
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
         self.autosave_owned = None;
@@ -5431,10 +5446,9 @@ impl StudioState {
             let Some(map) = self.parked_maps.get_mut(&key) else {
                 continue;
             };
-            let (level, note) = match map.doc.write_autosave(&map.scene_path) {
-                Ok(p) => {
-                    map.autosave_owned =
-                        engine_scene::document::map_recovery_digest(&map.scene_path);
+            let (level, note) = match map.doc.write_autosave_with_digest(&map.scene_path) {
+                Ok((p, digest)) => {
+                    map.autosave_owned = Some(digest);
                     map.accepted_recovery = None;
                     (
                         LogLevel::Info,
@@ -5452,10 +5466,9 @@ impl StudioState {
             self.write_draft_recovery(&root);
         }
         if active {
-            match self.doc.write_autosave(&self.scene_path) {
-                Ok(p) => {
-                    self.autosave_owned =
-                        engine_scene::document::map_recovery_digest(&self.scene_path);
+            match self.doc.write_autosave_with_digest(&self.scene_path) {
+                Ok((p, digest)) => {
+                    self.autosave_owned = Some(digest);
                     self.accepted_recovery = None;
                     self.log(
                         LogLevel::Info,
@@ -5657,13 +5670,8 @@ impl StudioState {
         // Only the desktop installs particles and diamond sprites into it.
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
-        let fixed_controller = projection == GridProjection::Isometric2to1
-            || session
-                .world()
-                .query::<(&PlayerSpawn, &engine_scene::starter::platformer::Platformer)>()
-                .iter()
-                .next()
-                .is_some();
+        let fixed_controller =
+            SceneDocument::uses_fixed_play_controller_for(projection, session.world());
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
             particles::install(self, &mut session)?;
@@ -5752,69 +5760,32 @@ impl StudioState {
         let saved_surface = self.scripts.surface;
         self.scripts.surface = WorkspaceSurface::Map;
 
-        // Locate PlayerSpawn entity in preview World (or imported LDtk PlayerSpawn), or spawn a temporary preview actor at (0, 0).
-        let found_player = session
-            .world()
-            .query::<(Entity, &Transform, &PlayerSpawn)>()
-            .iter()
-            .next()
-            .map(|(e, tf, _sp)| (e, tf.position.truncate(), false))
-            .or_else(|| {
-                session
-                    .world()
-                    .query::<(Entity, &Transform, &LdtkEntityMeta)>()
-                    .iter()
-                    .find(|(_, _, m)| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
-                    .map(|(e, tf, _)| (e, tf.position.truncate(), true))
-            })
-            .or_else(|| {
-                session
-                    .world()
-                    .query::<(Entity, &Transform, &Name)>()
-                    .iter()
-                    .find(|(_, _, nm)| {
-                        nm.0 == "PlayerSpawn"
-                            || nm.0 == "Player Spawn"
-                            || nm.0.to_ascii_lowercase().contains("player_spawn")
-                    })
-                    .map(|(e, tf, _)| (e, tf.position.truncate(), true))
-            });
-        #[cfg(not(target_family = "wasm"))]
-        let found_player = found_player.or_else(|| {
-            session
-                .world()
-                .query::<(Entity, &Transform, &engine_physics_rapier2d::RigidBody2d)>()
-                .iter()
-                .find(|(_, _, body)| body.kind == engine_physics_rapier2d::BodyKind::Kinematic)
-                .map(|(e, tf, _)| (e, tf.position.truncate(), true))
-        });
-
+        // Locate controlled Play actor in ascending SceneEntityId order through the single
+        // `SceneDocument` / `PreviewSession` resolver shared with MCP `IsolatedSim`, or spawn a
+        // temporary preview actor at (0, 0).
         let ts = self.doc.tile_size.max(1) as f32;
         let diamond = projection == GridProjection::Isometric2to1;
-        let found_player = if fixed_controller {
-            #[cfg(not(target_family = "wasm"))]
+        let found_player = session.default_play_actor(&self.doc, fixed_controller);
+        #[cfg(not(target_family = "wasm"))]
+        if fixed_controller {
             self.install_starter_collision(&mut session);
-            self.game_actor().and_then(|(id, pos, starter)| {
-                let entity = *session.map.scene_to_ecs.get(&id)?;
-                Some((entity, pos, !starter))
-            })
-        } else {
-            found_player
-        };
+        }
         let mut follow_offset = Some(engine_scene::starter::game_foot_offset(projection, ts));
         let player_entity = match found_player {
-            Some((e, pos, needs_spawn_comp)) => {
-                let is_ldtk_actor = session.world().get::<&LdtkEntityMeta>(e).is_ok();
-                if needs_spawn_comp {
-                    let _ = session.world_mut().insert_one(e, PlayerSpawn::default());
+            Some(actor) => {
+                let is_ldtk_actor = session.world().get::<&LdtkEntityMeta>(actor.entity).is_ok();
+                if actor.needs_player_spawn {
+                    let _ = session
+                        .world_mut()
+                        .insert_one(actor.entity, PlayerSpawn::default());
                 }
-                if is_ldtk_actor || (diamond && needs_spawn_comp) {
+                if is_ldtk_actor || (diamond && actor.needs_player_spawn) {
                     follow_offset = Some(Vec2::ZERO);
                 }
-                let foot = pos + follow_offset.unwrap_or_default();
+                let foot = actor.position + follow_offset.unwrap_or_default();
                 let clamped = self.clamp_camera_to_map_bounds(foot);
                 self.focus_camera(clamped);
-                e
+                actor.entity
             }
             None => {
                 let e = session.world_mut().spawn((
@@ -7625,6 +7596,7 @@ end
     fn activate_map_document_inner(&mut self, rel: &str, quiet: bool) -> Result<(), SceneSdkError> {
         let current = self.current_map_path();
         if current == rel {
+            self.first_steps.note_opened();
             return Ok(());
         }
         #[cfg(not(target_family = "wasm"))]
@@ -7712,6 +7684,7 @@ end
         }
         self.refresh_validation();
         self.last_error_banner = None;
+        self.first_steps.note_opened();
         Ok(())
     }
 
@@ -8259,12 +8232,12 @@ end
             ));
         }
         self.apply_map_animators()?;
-        if let Err(err) = self.known_maps.save(&self.doc, &self.scene_path) {
-            if err
-                .to_string()
-                .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
-            {
-                self.autosave_owned = engine_scene::document::map_recovery_digest(&self.scene_path);
+        if let Err((err, recovery_digest)) = self
+            .known_maps
+            .save_reporting_recovery(&self.doc, &self.scene_path)
+        {
+            if let Some(digest) = recovery_digest {
+                self.autosave_owned = Some(digest);
                 self.accepted_recovery = None;
             }
             return Err(SceneSdkError::Io(format!(
@@ -8581,7 +8554,29 @@ end
             .persist(1, &clean_root)
             .map_err(SceneSdkError::Io)
             .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
-        self.open_project_directory(&clean_root)
+        self.open_project_directory(&clean_root)?;
+        let scene = self.current_map_path();
+        self.record_carried_project_audit(&clean_root, &draft, &scene);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn record_carried_project_audit(
+        &mut self,
+        root: &Path,
+        draft: &engine_scene::project::ProjectDraft,
+        scene: &str,
+    ) {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        self.carried_session_audit = Some((
+            canon,
+            engine_mcp::embed::project_creation_audit(
+                draft,
+                engine_scene::actor::STUDIO,
+                scene,
+                self.undo.revision(),
+            ),
+        ));
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -8594,6 +8589,10 @@ end
         // Pin steps name the old project's pins; never undo them in a new one.
         #[cfg(not(target_family = "wasm"))]
         self.pin_history.forget();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.carried_session_audit = None;
+        }
         self.parked_maps.clear();
         self.scripts.drafts.documents.clear();
         self.scripts.active_script = None;
@@ -8995,7 +8994,13 @@ end
             self.files.open_tabs = prior_tabs;
             self.files.active_tab = prior_active.min(self.files.open_tabs.len() - 1);
             if old_path != active_rel {
+                let had_old_tab = self.files.open_tabs.iter().any(
+                    |tab| matches!(tab, OpenTabKind::MapScene { rel_path } if rel_path == &old_path),
+                );
                 self.files.rename_open_tabs(&old_path, &active_rel);
+                if had_old_tab {
+                    self.rename_open_map_tab_returns(&old_path, &active_rel);
+                }
             }
         }
         let _ = self.scripts.load_project_manifest_from(root);
@@ -9021,6 +9026,7 @@ end
         self.upgrade_recovery_root = None;
         self.record_recent_project(self.files.project_name.clone(), root.display().to_string());
         self.refresh_project_upgrade_offer();
+        self.record_carried_project_audit(root, draft, &active_rel);
         self.first_steps.note_opened();
         self.refresh_validation();
         self.log(
@@ -9901,10 +9907,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             self.scripts.active_script = Some(new_norm.to_owned());
         }
         self.prefab_drafts.relocated(old_norm, new_norm);
-        self.view.rename_tab_returns(old_norm, new_norm);
-        for parked in self.parked_maps.values_mut() {
-            parked.view.rename_tab_returns(old_norm, new_norm);
-        }
+        self.rename_all_tab_returns(old_norm, new_norm);
         #[cfg(not(target_family = "wasm"))]
         self.prefabs.relocate_project_prefab(old_norm, new_norm);
         #[cfg(not(target_family = "wasm"))]

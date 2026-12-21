@@ -672,6 +672,11 @@ impl Session {
             match tab_return {
                 TabReturn::Restored => {
                     result["tab_restored"] = json!(true);
+                    if is_dry_run {
+                        result["hint"] = json!(
+                            "The previous Studio tab is still open; this view entry would undo and restore that tab."
+                        );
+                    }
                 }
                 TabReturn::Closed => {
                     result["tab_restored"] = json!(false);

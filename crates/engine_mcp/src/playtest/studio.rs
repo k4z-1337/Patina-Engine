@@ -10,6 +10,14 @@ use std::{
 
 const STUDIO_TIMEOUT: Duration = Duration::from_secs(90);
 
+fn temp_dir_hint(is_windows: bool) -> &'static str {
+    if is_windows {
+        "Set TMP or TEMP to a writable temporary directory outside the project folder."
+    } else {
+        "Set TMPDIR to a writable temporary directory outside the project folder."
+    }
+}
+
 pub(super) struct StagedSceneDir {
     dir: PathBuf,
     file: PathBuf,
@@ -34,7 +42,7 @@ impl StagedSceneDir {
                 "staged_scene",
                 "temporary staging file outside the project",
                 why,
-                "Set TMPDIR to a writable temporary directory outside the project folder.",
+                temp_dir_hint(cfg!(windows)),
             )
         };
         let canonical_temp = temp_root
@@ -212,6 +220,9 @@ mod tests {
         let err = same_root.expect("staging inside project_root must fail");
         assert_eq!(err["code"], "journey_studio");
         assert_eq!(err["path"], "staged_scene");
+        assert_eq!(err["hint"], temp_dir_hint(cfg!(windows)));
+        assert!(temp_dir_hint(true).contains("TMP or TEMP"));
+        assert!(temp_dir_hint(false).contains("TMPDIR"));
 
         let sub_dir = StagedSceneDir::create_in(&in_project_tmp, project.path(), &doc).err();
         let sub_err = sub_dir.expect("staging inside project_root/.tmp must fail");

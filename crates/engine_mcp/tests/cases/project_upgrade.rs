@@ -1397,6 +1397,9 @@ fn cold_history_separates_an_empty_undo_from_a_saved_project_that_cannot_open() 
         json!({"expected_revision":"0","project":{"name":"Sunrise","tile_size":12},"dry_run":false}),
         true,
     );
+    assert_eq!(draft["tier"], "write");
+    assert_eq!(draft["dry_run"], false);
+    let before = creator.call("project_info", json!({}), true);
     let lock = fs::File::open(root).unwrap();
     lock.try_lock().unwrap();
     let saved = creator.call(
@@ -1411,7 +1414,7 @@ fn cold_history_separates_an_empty_undo_from_a_saved_project_that_cannot_open() 
         saved["repair"],
         json!({"tool":"project_info","arguments":{}})
     );
-    assert_eq!(creator.call("project_info", json!({}), true), draft);
+    assert_eq!(creator.call("project_info", json!({}), true), before);
     drop(lock);
     drop(creator);
     assert!(root.join("patina.project.json").is_file());

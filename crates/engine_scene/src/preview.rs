@@ -630,3 +630,177 @@ pub fn validate_scene(
     }
     problems
 }
+
+/// Controlled or focused scene entity resolved in deterministic ascending [`SceneEntityId`] order
+/// from an instantiated [`World`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayActor {
+    /// Persistent authored scene entity ID.
+    pub id: SceneEntityId,
+    /// Instantiated runtime ECS handle in the preview [`World`].
+    pub entity: engine_core::Entity,
+    /// Logical 2D world position from the entity's [`engine_core::Transform`].
+    pub position: glam::Vec2,
+    /// `true` when matched via a fallback tier rather than an explicit
+    /// [`crate::starter::PlayerSpawn`] component.
+    pub needs_player_spawn: bool,
+}
+
+impl PreviewSession {
+    /// Selects the default controlled Play actor for `doc` in this preview session.
+    pub fn default_play_actor(
+        &self,
+        doc: &SceneDocument,
+        fixed_controller: bool,
+    ) -> Option<PlayActor> {
+        doc.default_play_actor_with_controller(fixed_controller, self.world(), |id| {
+            self.map.scene_to_ecs.get(&id).copied()
+        })
+    }
+}
+
+/// Whether `entity` has a dynamic or fixed rigid body, which the fixed Play controller must not
+/// drive. Without `dynamic-physics` no entity has a body.
+#[cfg(all(feature = "sprite-source", feature = "dynamic-physics"))]
+fn has_non_kinematic_body(world: &World, entity: engine_core::Entity) -> bool {
+    world
+        .get::<&engine_physics_rapier2d::RigidBody2d>(entity)
+        .is_ok_and(|b| b.kind != engine_physics_rapier2d::BodyKind::Kinematic)
+}
+
+#[cfg(all(feature = "sprite-source", not(feature = "dynamic-physics")))]
+fn has_non_kinematic_body(_world: &World, _entity: engine_core::Entity) -> bool {
+    false
+}
+
+impl SceneDocument {
+    /// Whether Play and `debug_session` drive the controlled actor through the fixed isometric /
+    /// platformer controller rather than the orthogonal top-down explorer controller.
+    pub fn uses_fixed_play_controller_for(
+        projection: engine_core::GridProjection,
+        world: &World,
+    ) -> bool {
+        projection == engine_core::GridProjection::Isometric2to1
+            || world
+                .query::<(
+                    &crate::starter::PlayerSpawn,
+                    &crate::starter::platformer::Platformer,
+                )>()
+                .iter()
+                .next()
+                .is_some()
+    }
+
+    fn find_world_actor(
+        &self,
+        world: &World,
+        to_ecs: &impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
+        needs_player_spawn: bool,
+        mut pred: impl FnMut(engine_core::Entity, &World) -> bool,
+    ) -> Option<PlayActor> {
+        self.entities.keys().copied().find_map(|id| {
+            let entity = to_ecs(id)?;
+            let position = world
+                .get::<&engine_core::Transform>(entity)
+                .ok()?
+                .position
+                .truncate();
+            pred(entity, world).then_some(PlayActor {
+                id,
+                entity,
+                position,
+                needs_player_spawn,
+            })
+        })
+    }
+
+    /// Default controlled Play actor in deterministic ascending [`SceneEntityId`] order, shared by
+    /// Studio Play (`StudioState::start_play`) and MCP `debug_session` (`IsolatedSim`).
+    pub fn default_play_actor(
+        &self,
+        world: &World,
+        to_ecs: impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
+    ) -> Option<PlayActor> {
+        let projection = self.game_projection().unwrap_or_default();
+        let fixed = Self::uses_fixed_play_controller_for(projection, world);
+        self.default_play_actor_with_controller(fixed, world, to_ecs)
+    }
+
+    /// Like [`Self::default_play_actor`] when `fixed_controller` has already been evaluated.
+    pub fn default_play_actor_with_controller(
+        &self,
+        fixed_controller: bool,
+        world: &World,
+        to_ecs: impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
+    ) -> Option<PlayActor> {
+        if let Some(actor) = self.find_world_actor(world, &to_ecs, false, |e, w| {
+            w.get::<&crate::starter::PlayerSpawn>(e).is_ok()
+        }) {
+            return Some(actor);
+        }
+        if fixed_controller {
+            #[cfg(feature = "sprite-source")]
+            {
+                return self.find_world_actor(world, &to_ecs, true, |e, w| {
+                    w.get::<&crate::sprite_source::SpriteSource>(e).is_ok()
+                        && !has_non_kinematic_body(w, e)
+                });
+            }
+            #[cfg(not(feature = "sprite-source"))]
+            {
+                return None;
+            }
+        }
+        let found = self
+            .find_world_actor(world, &to_ecs, true, |e, w| {
+                w.get::<&crate::ldtk::LdtkEntityMeta>(e)
+                    .is_ok_and(|m| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
+            })
+            .or_else(|| {
+                self.find_world_actor(world, &to_ecs, true, |e, w| {
+                    w.get::<&engine_ecs::Name>(e).is_ok_and(|nm| {
+                        nm.0 == "PlayerSpawn"
+                            || nm.0 == "Player Spawn"
+                            || nm.0.to_ascii_lowercase().contains("player_spawn")
+                    })
+                })
+            });
+        #[cfg(feature = "dynamic-physics")]
+        let found = found.or_else(|| {
+            self.find_world_actor(world, &to_ecs, true, |e, w| {
+                w.get::<&engine_physics_rapier2d::RigidBody2d>(e)
+                    .is_ok_and(|b| b.kind == engine_physics_rapier2d::BodyKind::Kinematic)
+            })
+        });
+        found
+    }
+
+    /// Pre-Slice-2 actor fallback preserved for replaying older `isolated_preview_v1` journals
+    /// whose recorded steps stored `"entity": null`, and for default camera/pin focus on
+    /// playerless maps.
+    pub fn legacy_default_play_actor(
+        &self,
+        world: &World,
+        to_ecs: impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
+    ) -> Option<PlayActor> {
+        #[cfg(feature = "dynamic-physics")]
+        if let Some(actor) = self.find_world_actor(world, &to_ecs, true, |e, w| {
+            w.get::<&engine_physics_rapier2d::RigidBody2d>(e)
+                .is_ok_and(|b| b.kind == engine_physics_rapier2d::BodyKind::Kinematic)
+        }) {
+            return Some(actor);
+        }
+        self.find_world_actor(world, &to_ecs, true, |_, _| true)
+    }
+
+    /// Default camera and pin focus when `position` and `entity` are omitted:
+    /// [`Self::default_play_actor`], or [`Self::legacy_default_play_actor`] on playerless maps.
+    pub fn default_focus_actor(
+        &self,
+        world: &World,
+        to_ecs: impl Fn(SceneEntityId) -> Option<engine_core::Entity>,
+    ) -> Option<PlayActor> {
+        self.default_play_actor(world, &to_ecs)
+            .or_else(|| self.legacy_default_play_actor(world, &to_ecs))
+    }
+}

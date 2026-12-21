@@ -1500,6 +1500,8 @@ fn debug_session_matches_studio_player_spawn_selection_and_tile_scaled_speed() {
             "spriteless kinematic body must not move when entity is omitted: {reply}"
         );
     }
+    let np_capture = np_c.call("debug_session", json!({"op": "capture"}), true);
+    assert_eq!(np_capture["focus"], json!([32.0, 48.0]), "{np_capture}");
     let np_pin = np_c.call(
         "debug_pins",
         json!({
@@ -1510,6 +1512,8 @@ fn debug_session_matches_studio_player_spawn_selection_and_tile_scaled_speed() {
         }),
         true,
     );
+    assert_eq!(np_pin["plane_xy"], json!([32.0, 48.0]), "{np_pin}");
+    assert_eq!(np_pin["tile_coord"], json!([1, 1]), "{np_pin}");
     let np_verified = np_c.call(
         "debug_pins",
         json!({"op": "verify_replay", "id": np_pin["id"]}),

@@ -473,3 +473,107 @@ fn debug_session_stop_completes_the_play_step_in_both_doors() {
     agent.close(s);
     s.stop_sharing();
 }
+
+#[test]
+fn direct_share_and_cli_showcase_launches_report_open_done_on_both_doors() {
+    use crate::runner::{StudioLaunchOptions, initial_studio};
+
+    let project = tempfile::tempdir().unwrap();
+    let private = tempfile::tempdir().unwrap();
+    let sessions = private.path().join("s");
+    let root = project.path();
+
+    let mut studio = StudioState::new_with_sample();
+    assert!(
+        studio
+            .start_sharing(Some(&sessions), Arc::new(|| {}))
+            .is_err()
+    );
+    assert!(!studio.first_steps().done(Step::Open));
+
+    let loose_map = private.path().join("loose.scene.json");
+    studio.save_scene_to(&loose_map).unwrap();
+    assert!(studio.first_steps().done(Step::Save));
+    assert!(
+        !studio.first_steps().done(Step::Open),
+        "saving a loose map is Step::Save, not Step::Open"
+    );
+    assert!(
+        studio
+            .start_sharing(Some(&sessions), Arc::new(|| {}))
+            .is_err(),
+        "a loose map outside a project folder still refuses sharing"
+    );
+    assert!(!studio.first_steps().done(Step::Open));
+
+    let mut draft = engine_scene::project::ProjectDraft::default();
+    let empty: engine_scene::project::EmptyProject =
+        serde_json::from_value(json!({"name": "DirectShare", "tile_size": 32})).unwrap();
+    draft
+        .create(0, empty, false, engine_scene::actor::STUDIO)
+        .unwrap();
+    assert!(!studio.first_steps().done(Step::Open));
+    studio
+        .save_current_session_into_staged_project(root, &draft)
+        .unwrap();
+    assert!(studio.first_steps().done(Step::Open));
+
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    assert!(studio.first_steps().done(Step::Open));
+
+    let mut agent = Client::with_grants(&mut studio, &sessions, "reader", false, false);
+    let hist = call(&mut agent, &mut studio, "history_list", json!({}));
+    let hist_actions = hist["actions"].as_array().unwrap();
+    assert_eq!(hist_actions.len(), 2, "{hist}");
+    assert_eq!(hist_actions[0]["command"], "project_create");
+    assert_eq!(hist_actions[0]["revision"], Value::Null);
+    assert_eq!(hist_actions[0]["draft_revision"], "1");
+    assert_eq!(hist_actions[1]["command"], "project_persist");
+    assert_eq!(hist_actions[1]["revision"], hist["revision"]);
+    assert_eq!(hist_actions[1]["draft_revision"], "1");
+    let before_frame = agent.read(&mut studio);
+    assert!(
+        agent_done(&before_frame["display"]["first_steps"], Step::Open),
+        "{before_frame}"
+    );
+    assert!(agent_done(
+        &before_frame["display"]["first_steps"],
+        Step::Save
+    ));
+    assert_eq!(before_frame["display"]["first_steps"]["completed"], 2);
+
+    let mut w = studio_window();
+    w.wait(&mut studio, 3);
+    w.rect_where("chip", |l, _, _| l == "First steps, 2 of 7 done");
+    w.click(&mut studio, "First steps, 2 of 7 done");
+    person_sees(&mut w, &mut studio, Step::Open, true);
+    let shown = agent_reads(&mut agent, &mut studio, &w, super::FIRST);
+    assert!(agent_done(&shown, Step::Open));
+    assert_eq!(shown["completed"], 2);
+    agent.close(&mut studio);
+    studio.stop_sharing();
+
+    let cli_root = project.path().join("cli_e1");
+    let cli_sessions = private.path().join("s_cli");
+    let mut cli_studio = initial_studio(
+        &StudioLaunchOptions {
+            initial_project: Some(cli_root),
+            apply_demo_e1: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    cli_studio
+        .start_sharing(Some(&cli_sessions), Arc::new(|| {}))
+        .unwrap();
+    let mut cli_agent =
+        Client::with_grants(&mut cli_studio, &cli_sessions, "inspector", false, false);
+    let cli_read = cli_agent.read(&mut cli_studio);
+    assert!(agent_done(&cli_read["display"]["first_steps"], Step::Open));
+    assert_eq!(cli_read["display"]["first_steps"]["completed"], 4);
+    cli_agent.close(&mut cli_studio);
+    cli_studio.stop_sharing();
+}

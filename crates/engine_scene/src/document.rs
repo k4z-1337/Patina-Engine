@@ -706,9 +706,22 @@ impl SceneDocument {
     /// Writes a crash-recovery sidecar `<scene>.autosave.json` without touching the saved file (desktop).
     #[cfg(not(target_family = "wasm"))]
     pub fn write_autosave(&self, target_scene_path: &Path) -> Result<PathBuf, SceneSdkError> {
+        self.write_autosave_with_digest(target_scene_path)
+            .map(|(path, _)| path)
+    }
+
+    /// Like [`Self::write_autosave`], also returning the SHA-256 hex digest of the exact recovery
+    /// text written to `<scene>.autosave.json`.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn write_autosave_with_digest(
+        &self,
+        target_scene_path: &Path,
+    ) -> Result<(PathBuf, String), SceneSdkError> {
         let autosave = autosave_path_for(target_scene_path);
-        write_document_text(&autosave, &self.to_json_pretty()?)?;
-        Ok(autosave)
+        let text = self.to_json_pretty()?;
+        write_document_text(&autosave, &text)?;
+        let digest = engine_core::digest::sha256_hex(text.as_bytes());
+        Ok((autosave, digest))
     }
 
     /// Loads a `SceneDocument` from disk (desktop).
@@ -1177,26 +1190,60 @@ impl KnownMapFiles {
         path: &Path,
         limit: u64,
     ) -> Result<(), SceneSdkError> {
+        self.save_with_limit_reporting_recovery(doc, path, limit)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Like [`Self::save`], returning the SHA-256 hex digest of the recovery copy written on a
+    /// [`MAP_CHANGED_ON_DISK`] conflict when (and only when) that recovery write succeeded.
+    pub fn save_reporting_recovery(
+        &mut self,
+        doc: &SceneDocument,
+        path: &Path,
+    ) -> Result<(), (SceneSdkError, Option<String>)> {
+        self.save_with_limit_reporting_recovery(doc, path, u64::MAX)
+    }
+
+    /// Like [`Self::save_with_limit`], returning the SHA-256 hex digest of the recovery copy
+    /// written on a [`MAP_CHANGED_ON_DISK`] conflict when (and only when) that recovery write
+    /// succeeded.
+    pub fn save_with_limit_reporting_recovery(
+        &mut self,
+        doc: &SceneDocument,
+        path: &Path,
+        limit: u64,
+    ) -> Result<(), (SceneSdkError, Option<String>)> {
         let original = match self.checked_original(path) {
             Ok(original) => original,
             Err(refused) => {
                 // On conflict the only possible output is a current-schema recovery copy.
                 if limit != u64::MAX {
-                    check_map_save_size(&doc.to_json_pretty()?, limit)?;
+                    let text = doc.to_json_pretty().map_err(|e| (e, None))?;
+                    check_map_save_size(&text, limit).map_err(|e| (e, None))?;
                 }
-                let kept = match doc.write_autosave(path) {
-                    Ok(_) => "Your edits are kept unsaved and in its recovery copy.".to_owned(),
-                    Err(e) => format!(
-                        "Your edits are kept unsaved, but its recovery copy could not be written: {e}."
+                let (kept, digest) = match doc.write_autosave_with_digest(path) {
+                    Ok((_, digest)) => (
+                        "Your edits are kept unsaved and in its recovery copy.".to_owned(),
+                        Some(digest),
+                    ),
+                    Err(e) => (
+                        format!(
+                            "Your edits are kept unsaved, but its recovery copy could not be written: {e}."
+                        ),
+                        None,
                     ),
                 };
-                return Err(SceneSdkError::Io(format!(
-                    "{refused} {kept} Save Scene As to keep them in another file, or reopen the map \
+                return Err((
+                    SceneSdkError::Io(format!(
+                        "{refused} {kept} Save Scene As to keep them in another file, or reopen the map \
                  to load the newer one."
-                )));
+                    )),
+                    digest,
+                ));
             }
         };
-        self.write_checked(doc, path, original, limit)?;
+        self.write_checked(doc, path, original, limit)
+            .map_err(|e| (e, None))?;
         clear_map_recovery(path);
         Ok(())
     }

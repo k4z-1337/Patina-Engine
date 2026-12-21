@@ -320,3 +320,74 @@ fn a_new_map_does_not_save_over_a_map_an_agent_made_at_its_path() {
     let _ = s.save_scene();
     refused(&s, &root, target, &on_disk, "save of a new map");
 }
+
+#[test]
+fn save_reporting_recovery_returns_digest_only_when_recovery_write_succeeds() {
+    let (_p, root) = project();
+    let scene_path = root.join(MAIN);
+    let mut known = engine_scene::document::KnownMapFiles::default();
+    let mut local_doc = known.load(&scene_path).unwrap();
+    local_doc.name = "Local Unsaved".into();
+
+    let mut external_doc = engine_scene::SceneDocument::load_from_path(&scene_path).unwrap();
+    external_doc.name = "External Saved".into();
+    external_doc.write_snapshot_to(&scene_path).unwrap();
+
+    let obstacle_path = autosave_path_for(&scene_path);
+    std::fs::create_dir(&obstacle_path).unwrap();
+    let (dir_err, dir_digest) = known
+        .save_reporting_recovery(&local_doc, &scene_path)
+        .unwrap_err();
+    assert!(
+        dir_err.to_string().contains(MAP_CHANGED_ON_DISK),
+        "{dir_err}"
+    );
+    assert!(
+        dir_err
+            .to_string()
+            .contains("recovery copy could not be written"),
+        "{dir_err}"
+    );
+    assert_eq!(dir_digest, None);
+    std::fs::remove_dir(&obstacle_path).unwrap();
+
+    let mut foreign = engine_scene::SceneDocument::new_template("Foreign", 32);
+    foreign.name = "Foreign Recovery".into();
+    let (autosave_path, foreign_sha) = foreign.write_autosave_with_digest(&scene_path).unwrap();
+
+    let mut ro = std::fs::metadata(&autosave_path).unwrap().permissions();
+    ro.set_readonly(true);
+    std::fs::set_permissions(&autosave_path, ro).unwrap();
+
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(&autosave_path)
+        .is_err()
+    {
+        let (err, digest) = known
+            .save_reporting_recovery(&local_doc, &scene_path)
+            .unwrap_err();
+        assert!(err.to_string().contains(MAP_CHANGED_ON_DISK), "{err}");
+        assert!(
+            err.to_string()
+                .contains("recovery copy could not be written"),
+            "{err}"
+        );
+        assert_eq!(digest, None);
+    }
+
+    let mut rw = std::fs::metadata(&autosave_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw.set_readonly(false);
+    std::fs::set_permissions(&autosave_path, rw).unwrap();
+
+    let (err, digest) = known
+        .save_reporting_recovery(&local_doc, &scene_path)
+        .unwrap_err();
+    assert!(err.to_string().contains(MAP_CHANGED_ON_DISK), "{err}");
+    assert_eq!(
+        digest,
+        engine_scene::document::map_recovery_digest(&scene_path)
+    );
+    assert_ne!(digest, Some(foreign_sha));
+}

@@ -35,6 +35,39 @@ All notable changes to the engine repository are documented in this file.
     `PendingFileDialog` has a new `NewBehavior` variant.
 - Studio's Console now says "An agent edited prefab" when an agent opens and
   edits a prefab between the same two frames; it showed only the open before.
+- Cold-start `project_history` dry-run and write-tier parity, direct-open
+  **First steps** checklist coverage, and Slice 1/2 follow-ups (Slice 3,
+  `F1-P2` + `F2-P3`):
+  - Cold-start `project_history` gains optional `"dry_run": true` (default
+    `false`) and `Access::PreviewOrWrite` (`+0 B` on open-scene `tools/list`,
+    `readOnlyHint: true` for read-only callers): read-only cold sessions can
+    preview `project_create` with `"dry_run": true` (while `project_history`
+    dry runs in an unstaged read-only cold session refuse with `project_error`
+    because no draft can be staged without `--write`), and write-capable cold
+    sessions can preview staged `undo`, `redo` and `persist` without mutating
+    the draft, writing files or leaving the cold workspace. `ProjectDraft::inspect`
+    adds `can_undo` and `files`, creation and history receipts report planned
+    `"files"` (manifest last), `"dry_run"` and `"tier": "write"`, committed
+    `ProjectDraft` audit entries add `"tier": "write"`, and persisting a project
+    over cold MCP or in Studio carries creation provenance (`project_create`,
+    `project_undo`, `project_redo`, `project_persist`, with `draft_revision`
+    distinct from map `revision`) into `history_list["actions"]`.
+  - Direct Studio workspace entries (successful direct `patina-studio` CLI
+    workspace, capture, Play, and `--*-demo` launches without `--start-screen`,
+    plus `StudioState::start_sharing`, `import_ldtk_json`, and
+    `activate_map_document`) now complete **Open a sample, template or
+    project** (`Step::Open`), while bare `patina-studio` (cold Welcome),
+    failed CLI `--scene` / `--import-ldtk` opens that fall back to the sample
+    with an error banner, mapless or interrupted `Project upgrade` offers, and
+    memory-only project staging keep `Step::Open` undone (`0/7`).
+  **Rust API compatibility.** `ProjectDraft` adds `audit`, `planned_files` and
+  `history_with` (keeping `history` unchanged); `engine_scene` adds `PlayActor`,
+  `PreviewSession::default_play_actor`, and `SceneDocument` Play/focus actor
+  resolvers plus `write_autosave_with_digest`; `KnownMapFiles` adds
+  `save_reporting_recovery` and `save_with_limit_reporting_recovery`; and
+  `engine_mcp::embed` adds `project_creation_audit` and
+  `EmbeddedHost::{continue_audit, stop_with_audit}`. Project files are
+  unchanged.
 - Live Studio Play stepping, unsaved playtest journey staging, and debugger
   spawn/speed parity over MCP (Slice 2, `F1-P1`):
   - `viewport` gains `{"play": {...}}` (`+0 B` on legacy single-page
@@ -69,8 +102,14 @@ All notable changes to the engine repository are documented in this file.
     fallback, `96.0 px/s` on isometric maps and LDtk `fixed_controller`
     actors), preserves `main`'s two-step `GridProjection::logical_direction`
     plus `length_squared() > 1.0` normalization across both projections so
-    older `isolated_preview_v1` journals replay bit-identically, and leaves
-    authored entities unmoved when `default_actor` is `None`.
+    older `isolated_preview_v1` journals replay bit-identically, leaves
+    authored entities unmoved when `default_actor` is `None` (while playerless
+    `capture` and `debug_pins` `create` fall back to `legacy_default_actor` for
+    camera/pin focus, and `StudioState::start_play` iterates orthogonal
+    fallback candidates in ascending `SceneEntityId` order across archetypes),
+    names `TMP`/`TEMP` on Windows for temporary staging folders, and records
+    `StudioState::autosave_owned` on save conflicts only when writing the
+    recovery copy succeeds.
   **Rust API compatibility.** `Launch` (`engine_playtest::journey`) gains
   optional serde-defaulted `staged_scene` and `expected_baseline` fields.
   `LentFiles::step_play`, `Lender::shared_map_autosave_owned` and
@@ -147,7 +186,9 @@ All notable changes to the engine repository are documented in this file.
   `active_tab` (`studio_controls.active_tab` reads `false` whenever the active
   Studio tab is not this map's tab, and `viewport.studio`
   `{"active_tab": true}` focuses a background map tab; on the active map,
-  `viewport.undo` returns to the previous tab with `tab_restored: true`, or
+  `viewport.undo` returns to the previous tab with `tab_restored: true` —
+  emitting a `"would"` preview `hint` on `dry_run: true` and following open map
+  tabs renamed by **Save Scene As** or unrooted project saves — or
   undoes without blocking older view history when that tab was closed,
   reporting `tab_restored: false` and `tab_return_reason`).
   **Rust API compatibility.** `StudioControls` and `LentView` literals must

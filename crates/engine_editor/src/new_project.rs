@@ -1035,7 +1035,10 @@ impl StudioState {
             crate::state::clean_absolute_project_root(root).map_err(|e| e.to_string())?;
         draft.persist(draft.revision(), &clean_root)?;
         self.open_project_directory(&clean_root)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        let scene = self.current_map_path();
+        self.record_carried_project_audit(&clean_root, draft, &scene);
+        Ok(())
     }
 }
 

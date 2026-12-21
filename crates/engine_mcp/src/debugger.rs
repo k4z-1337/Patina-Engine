@@ -36,11 +36,8 @@ use engine_destruction::{StructureId, journal::DamageKind};
 use engine_destruction_2d::runtime::{
     Destruction2d, DestructionArt, DestructionEvents, publish_collision, step_destruction,
 };
-use engine_ecs::{
-    Name,
-    physics2d::{
-        Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
-    },
+use engine_ecs::physics2d::{
+    Aabb2d, Collider2d, CollisionKind, CollisionWorld2d, TileCollider2d, step_physics2d,
 };
 use engine_physics_rapier2d::{
     BodyKind, DynamicContact, DynamicsIssues, DynamicsWorld, Joint2d, RigidBody2d,
@@ -49,9 +46,7 @@ use engine_physics_rapier2d::{
 use engine_scene::destruction::Destructible;
 use engine_scene::{
     ComponentRegistry, LdtkEntityMeta, PrefabRegistry, PreviewSession, SceneDocument,
-    SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE,
-    sprite_source::SpriteSource,
-    starter::{PlayerSpawn, platformer::Platformer},
+    SceneEntityId, SceneLayerKind, TILE_CHUNK_SIDE, starter::PlayerSpawn,
 };
 use glam::{UVec2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -338,78 +333,38 @@ impl IsolatedSim {
     }
 
     fn fixed_controller(&self, projection: GridProjection) -> bool {
-        projection == GridProjection::Isometric2to1
-            || self
-                .preview
-                .world()
-                .query::<(&PlayerSpawn, &Platformer)>()
-                .iter()
-                .next()
-                .is_some()
+        SceneDocument::uses_fixed_play_controller_for(projection, self.preview.world())
     }
 
-    fn find_scene_entity(
-        &self,
-        mut pred: impl FnMut(engine_core::Entity) -> bool,
-    ) -> Option<SceneEntityId> {
-        self.doc.entities.keys().copied().find(|id| {
-            self.preview
-                .map
-                .scene_to_ecs
-                .get(id)
-                .is_some_and(|&e| self.preview.world().get::<&Transform>(e).is_ok() && pred(e))
-        })
-    }
-
-    /// Pre-Slice-2 actor fallback preserved solely for replaying older `isolated_preview_v1`
-    /// journals whose recorded steps stored `"entity": null`.
+    /// Pre-Slice-2 actor fallback preserved for replaying older `isolated_preview_v1` journals
+    /// whose recorded steps stored `"entity": null`, and for default camera/pin focus on
+    /// playerless maps.
     fn legacy_default_actor(&self) -> Option<SceneEntityId> {
-        self.find_scene_entity(|e| {
-            self.preview
-                .world()
-                .get::<&RigidBody2d>(e)
-                .is_ok_and(|b| b.kind == BodyKind::Kinematic)
-        })
-        .or_else(|| self.find_scene_entity(|_| true))
+        self.doc
+            .legacy_default_play_actor(self.preview.world(), |id| {
+                self.preview.map.scene_to_ecs.get(&id).copied()
+            })
+            .map(|a| a.id)
     }
 
-    /// Default controlled actor in deterministic ascending `SceneEntityId` order, matching
-    /// Studio Play (`StudioState::start_play` and `StudioState::game_actor`).
+    /// Default controlled actor in deterministic ascending `SceneEntityId` order, shared with
+    /// Studio Play (`SceneDocument::default_play_actor`).
     fn default_actor(&self) -> Option<SceneEntityId> {
-        let projection = self.doc.game_projection().unwrap_or_default();
-        let world = self.preview.world();
-        if let Some(id) = self.find_scene_entity(|e| world.get::<&PlayerSpawn>(e).is_ok()) {
-            return Some(id);
-        }
-        if self.fixed_controller(projection) {
-            return self.find_scene_entity(|e| {
-                world.get::<&SpriteSource>(e).is_ok()
-                    && !world
-                        .get::<&RigidBody2d>(e)
-                        .is_ok_and(|b| b.kind != BodyKind::Kinematic)
-            });
-        }
-        self.find_scene_entity(|e| {
-            world
-                .get::<&LdtkEntityMeta>(e)
-                .is_ok_and(|m| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
-        })
-        .or_else(|| {
-            self.find_scene_entity(|e| {
-                world.get::<&Name>(e).is_ok_and(|nm| {
-                    nm.0 == "PlayerSpawn"
-                        || nm.0 == "Player Spawn"
-                        || nm.0.to_ascii_lowercase().contains("player_spawn")
-                })
+        self.doc
+            .default_play_actor(self.preview.world(), |id| {
+                self.preview.map.scene_to_ecs.get(&id).copied()
             })
-        })
-        .or_else(|| {
-            self.find_scene_entity(|e| {
-                world
-                    .get::<&RigidBody2d>(e)
-                    .is_ok_and(|b| b.kind == BodyKind::Kinematic)
+            .map(|a| a.id)
+    }
+
+    /// Default camera and pin focus when `position` and `entity` are omitted: the active
+    /// `default_actor`, or `legacy_default_actor` on playerless maps.
+    fn default_focus_actor(&self) -> Option<SceneEntityId> {
+        self.doc
+            .default_focus_actor(self.preview.world(), |id| {
+                self.preview.map.scene_to_ecs.get(&id).copied()
             })
-        })
+            .map(|a| a.id)
     }
 
     /// Studio Play default movement speed (world px/s) when `speed` is omitted.
@@ -1789,7 +1744,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 .or_else(|| {
                     active
                         .sim
-                        .default_actor()
+                        .default_focus_actor()
                         .and_then(|id| active.sim.entity_position(id))
                 })
                 .unwrap_or(Vec2::ZERO);
@@ -2293,7 +2248,7 @@ pub(crate) fn call_pins(
                         .or_else(|| {
                             active
                                 .sim
-                                .default_actor()
+                                .default_focus_actor()
                                 .and_then(|id| active.sim.entity_position(id))
                         })
                         .unwrap_or(Vec2::ZERO);
@@ -3117,6 +3072,7 @@ mod tests {
         spriteless_iso.next_entity_id = 2;
         let iso_sim = IsolatedSim::new(&spriteless_iso, &registry, &prefabs, 20, root).unwrap();
         assert_eq!(iso_sim.default_actor(), None);
+        assert_eq!(iso_sim.default_focus_actor(), Some(SceneEntityId(1)));
 
         let mut static_ortho = SceneDocument::new_template("OrthoPropOnly", 32);
         let mut prop = BTreeMap::new();
@@ -3137,5 +3093,6 @@ mod tests {
         static_ortho.next_entity_id = 2;
         let ortho_sim = IsolatedSim::new(&static_ortho, &registry, &prefabs, 20, root).unwrap();
         assert_eq!(ortho_sim.default_actor(), None);
+        assert_eq!(ortho_sim.default_focus_actor(), Some(SceneEntityId(1)));
     }
 }
