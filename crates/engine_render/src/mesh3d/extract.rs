@@ -236,36 +236,7 @@ pub fn yup_meters_to_ground_light(
     )
 }
 
-/// Panic-free spot-cone half-angle sanitizer (`ADR-0010` `M5`):
-/// - Rejects any non-finite (`NaN`, `±Inf`) `inner_deg` or `outer_deg` and any zero-volume
-///   `outer_deg <= 0.0` (`None`), never invoking `f32::clamp(lo, hi)`.
-/// - Clamps `outer_deg` to `(0.0, 180.0]` and `inner_deg` into `[0.0, outer_clamped]` (so inverted
-///   `inner_deg > outer_deg` collapses cleanly to a crisp step cone `cos_inner == cos_outer`),
-///   evaluating cosines in `f64` and guaranteeing `1.0 >= cos_inner >= cos_outer >= -1.0`.
-#[inline]
-pub fn sanitize_spot_cone_cosines(inner_deg: f32, outer_deg: f32) -> Option<(f32, f32)> {
-    if !(inner_deg.is_finite() && outer_deg.is_finite() && outer_deg > 0.0) {
-        return None;
-    }
-    let outer_clamped = if outer_deg > 180.0 { 180.0 } else { outer_deg };
-    let inner_nonneg = if inner_deg < 0.0 { 0.0 } else { inner_deg };
-    let inner_clamped = if inner_nonneg > outer_clamped {
-        outer_clamped
-    } else {
-        inner_nonneg
-    };
-    let cos_inner = f64::from(inner_clamped).to_radians().cos() as f32;
-    let cos_outer = f64::from(outer_clamped).to_radians().cos() as f32;
-    if !(cos_inner.is_finite() && cos_outer.is_finite()) {
-        return None;
-    }
-    let (ci, co) = if cos_inner < cos_outer {
-        (cos_outer, cos_outer)
-    } else {
-        (cos_inner, cos_outer)
-    };
-    Some((ci, co))
-}
+pub use engine_mesh::sanitize_spot_cone_cosines;
 
 #[inline]
 fn decode_srgb_light_color_checked(c: engine_core::Color) -> Option<Vec3> {

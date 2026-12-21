@@ -10,7 +10,11 @@
 //! `+Z` south/toward-viewer, `-Z` north/forward) in metres (`1.0 == 1.0 m`) with counter-clockwise
 //! front-face winding (`FrontFace::Ccw`).
 
+pub mod authored;
+pub mod authored_camera;
+pub mod authored_mesh;
 pub mod gltf_loader;
+pub mod light3d;
 pub mod material;
 pub mod primitives;
 pub mod projection;
@@ -836,6 +840,12 @@ pub use atmosphere::{
     HeightFogEvalParams3d, HeightFogSample3d, HeightFogSettings3d, SkyDomeSettings3d,
     compute_base_fog_inscatter_linear, evaluate_exponential_height_fog_cpu,
 };
+pub use authored::{Authored3dError, Authored3dProblem, UNIT_VEC3_TOLERANCE};
+pub use authored_camera::{
+    AuthoredCamera3d, AuthoredProjection3d, AuthoredResolution3d, AuthoredSkyMode3d,
+    MIN_CLIP_GAP_M, MSAA_SAMPLES_3D,
+};
+pub use authored_mesh::{AuthoredMesh3d, AuthoredMeshSource3d, GLB_EXTENSION};
 pub use gltf_loader::{
     DecodedGltfDocument, DecodedGltfMaterial, GlbMeshEntry, GlbNodeEntry, GltfDecodeStats,
     GltfError, GltfLoadError, GltfNode, GltfSceneAsset, MAX_GLTF_ACCESSORS, MAX_GLTF_BUFFER_BYTES,
@@ -851,6 +861,7 @@ pub use gltf_loader::{
     encode_mesh_glb_with_node_matrix, encode_multi_node_glb, encode_single_mesh_glb,
     load_glb_from_bytes,
 };
+pub use light3d::{AuthoredLight3d, Light3d, LightKind3d, sanitize_spot_cone_cosines};
 pub use material::{
     AlphaMode3d, MAT_TEX_BASE_COLOR, MAT_TEX_EMISSIVE, MAT_TEX_METALLIC_ROUGHNESS, MAT_TEX_NORMAL,
     MAT_TEX_OCCLUSION, MaterialUniform3d, ShadingModel3d, StandardMaterial3d,
