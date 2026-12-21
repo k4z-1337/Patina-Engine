@@ -2532,29 +2532,36 @@ impl Session {
             }
             // Saved as the lender saves it, through its tracker, so the lender's next save
             // knows this one: written over the map as opened and its recovery copy cleared. A
-            // map someone else saved since is refused, and the edits go to its recovery copy.
+            // map someone else saved since is refused, and when writable the edits go to its
+            // recovery copy.
             Disk::Lent { known, saved, .. } => {
-                known.save_with_limit(&self.doc, &self.opened, MAX_SCENE_BYTES).map_err(|e| {
-                    if matches!(e, SceneSdkError::UpgradeRequired { .. } | SceneSdkError::MapSaveTooLarge { .. }) {
-                        return scene_error(e);
-                    }
-                    let words = e.to_string();
-                    if words.contains(engine_scene::document::MAP_CHANGED_ON_DISK) {
-                        failure(
-                            "external_change",
-                            words,
-                            "scene",
-                            "Someone else saved the map since; the edits are kept in Studio and in its recovery copy. Ask the person in Studio to save them under another name.",
-                        )
-                    } else {
-                        failure(
-                            "save_failed",
-                            words,
-                            "scene",
-                            "Check the map's folder is writable and has space; the edits are kept in Studio.",
-                        )
-                    }
-                })?;
+                known
+                    .save_with_limit_reporting_recovery(&self.doc, &self.opened, MAX_SCENE_BYTES)
+                    .map_err(|(e, recovery)| {
+                        if matches!(
+                            e,
+                            SceneSdkError::UpgradeRequired { .. }
+                                | SceneSdkError::MapSaveTooLarge { .. }
+                        ) {
+                            return scene_error(e);
+                        }
+                        let words = e.to_string();
+                        if words.contains(engine_scene::document::MAP_CHANGED_ON_DISK) {
+                            let hint = if recovery.is_some() {
+                                "Someone else saved the map since; the edits are kept in Studio and in its recovery copy. Ask the person in Studio to save them under another name."
+                            } else {
+                                "Someone else saved the map since; the edits are kept in Studio, but its recovery copy could not be written. Check the map's folder is writable and has space, and ask the person in Studio to save them under another name."
+                            };
+                            failure("external_change", words, "scene", hint)
+                        } else {
+                            let hint = if recovery.is_some() {
+                                "Check the map and its folder can be read and written and have space; the edits are kept in Studio and in its recovery copy."
+                            } else {
+                                "Check the map's folder is writable and has space; the edits are kept in Studio."
+                            };
+                            failure("save_failed", words, "scene", hint)
+                        }
+                    })?;
                 *saved = true;
             }
         }

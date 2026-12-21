@@ -8,7 +8,7 @@ use engine_mcp::{
 };
 use engine_scene::{
     ComponentRegistry, PaintTileCommand, PrefabRegistry, SceneDocument, UndoStack,
-    document::{KnownMapFiles, autosave_path_for},
+    document::{KnownMapFiles, MAP_CHANGED_ON_DISK, autosave_path_for},
 };
 use engine_session::SESSION_DIR_ENV;
 use glam::IVec2;
@@ -326,6 +326,18 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
         save(c, false)
     });
     assert_eq!(refused["code"], "external_change", "{refused}");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in its recovery copy"),
+        "{refused}"
+    );
+    assert_eq!(
+        refused["hint"],
+        "Someone else saved the map since; the edits are kept in Studio and in its recovery copy. Ask the person in Studio to save them under another name.",
+        "{refused}"
+    );
     let copy = autosave_path_for(&lender.path);
     let kept = SceneDocument::from_json(&std::fs::read_to_string(&copy).unwrap()).unwrap();
     assert_eq!(
@@ -348,6 +360,7 @@ fn an_agent_edits_saves_and_is_refused_through_a_lent_map() {
     let (c, too_large, _) = agent(&mut host, &mut lender, c, |c| save(c, false));
     assert_eq!(too_large["code"], "scene_too_large");
     assert_eq!(std::fs::read(&lender.path).unwrap(), on_disk);
+    assert!(!copy.exists(), "oversized map writes no recovery copy");
     lender.doc.extra.remove("padding");
 
     // 6a. A file the person made in the project since hosting started is listed.
@@ -472,4 +485,192 @@ fn a_script_is_edited_in_the_host_s_own_drafts_while_it_lends_its_map() {
     assert!(doc.is_dirty());
     assert_eq!(out["revision"], doc.draft_rev.to_string());
     assert_eq!(std::fs::read_to_string(root.join(script)).unwrap(), text);
+}
+
+/// On an external on-disk map change during a Studio-hosted session, `scene_save` routes through
+/// `KnownMapFiles::save_with_limit_reporting_recovery` and claims the edits are kept in the
+/// recovery copy only when writing `<scene>.autosave.json` actually succeeded.
+#[test]
+fn lent_map_scene_save_reports_whether_recovery_copy_was_written() {
+    use super::studio_hosts::{
+        MAIN as STUDIO_MAIN, agent as studio_agent, revision as studio_revision,
+        studio_sharing_meadowbrook,
+    };
+
+    let (_project, _sessions, root, mut studio, c) = studio_sharing_meadowbrook();
+    let scene_path = root.join(STUDIO_MAIN);
+    let copy = autosave_path_for(&scene_path);
+
+    let mut external = SceneDocument::load_from_path(&scene_path).unwrap();
+    external.name = "Someone else saved".into();
+    external.write_snapshot_to(&scene_path).unwrap();
+    let external_bytes = std::fs::read(&scene_path).unwrap();
+
+    // 1. Directory obstacle at `<scene>.autosave.json` forces recovery write failure on every OS
+    // and privilege level: the refusal hint must NOT claim the edits are in its recovery copy.
+    std::fs::create_dir(&copy).unwrap();
+    let (c, refused_dir) = studio_agent(&mut studio, c, |c| {
+        let expected = studio_revision(c);
+        c.call(
+            "transaction_apply",
+            json!({
+                "expected_revision": expected,
+                "label": "Rename guide",
+                "dry_run": false,
+                "edits": [{
+                    "op": "component.set",
+                    "entity": "2",
+                    "component": "sample.npc",
+                    "field": "display_name",
+                    "value": "Rowan Unsaved"
+                }]
+            }),
+            true,
+        );
+        let expected = studio_revision(c);
+        c.call("scene_save", json!({"expected_revision": expected}), false)
+    });
+    assert_eq!(refused_dir["code"], "external_change", "{refused_dir}");
+    assert_eq!(refused_dir["path"], "scene", "{refused_dir}");
+    let dir_msg = refused_dir["message"].as_str().unwrap_or_default();
+    assert!(
+        dir_msg.contains(MAP_CHANGED_ON_DISK)
+            && dir_msg.contains("recovery copy could not be written"),
+        "{refused_dir}"
+    );
+    let dir_hint = refused_dir["hint"].as_str().unwrap_or_default();
+    assert_eq!(
+        dir_hint,
+        "Someone else saved the map since; the edits are kept in Studio, but its recovery copy could not be written. Check the map's folder is writable and has space, and ask the person in Studio to save them under another name.",
+        "{refused_dir}"
+    );
+    assert!(
+        !dir_hint.contains("in its recovery copy"),
+        "must not claim recovery copy exists when write failed: {refused_dir}"
+    );
+    assert_eq!(std::fs::read(&scene_path).unwrap(), external_bytes);
+    assert!(copy.is_dir(), "directory obstacle untouched");
+    assert!(studio.is_project_path_dirty(STUDIO_MAIN));
+    std::fs::remove_dir(&copy).unwrap();
+
+    // 2. Parked shared map tab with a pre-existing read-only foreign `.autosave.json`: when the
+    // OS refuses overwriting the read-only file, the foreign sidecar stays intact and the hint
+    // still tells the truth that this session's recovery copy could not be written.
+    studio.open_project_file("scenes/north.scene.json");
+    let mut foreign = SceneDocument::new_template("Foreign Recovery", 32);
+    foreign.name = "Foreign Recovery".into();
+    let (_, foreign_sha) = foreign.write_autosave_with_digest(&scene_path).unwrap();
+    let foreign_bytes = std::fs::read(&copy).unwrap();
+
+    let mut ro = std::fs::metadata(&copy).unwrap().permissions();
+    ro.set_readonly(true);
+    std::fs::set_permissions(&copy, ro).unwrap();
+    let c = if std::fs::OpenOptions::new().write(true).open(&copy).is_err() {
+        let (c, refused_ro) = studio_agent(&mut studio, c, |c| {
+            let expected = studio_revision(c);
+            c.call("scene_save", json!({"expected_revision": expected}), false)
+        });
+        assert_eq!(refused_ro["code"], "external_change", "{refused_ro}");
+        assert!(
+            refused_ro["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("recovery copy could not be written"),
+            "{refused_ro}"
+        );
+        assert_eq!(
+            refused_ro["hint"],
+            "Someone else saved the map since; the edits are kept in Studio, but its recovery copy could not be written. Check the map's folder is writable and has space, and ask the person in Studio to save them under another name.",
+            "{refused_ro}"
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), foreign_bytes);
+        c
+    } else {
+        c
+    };
+    let mut rw = std::fs::metadata(&copy).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw.set_readonly(false);
+    std::fs::set_permissions(&copy, rw).unwrap();
+
+    // 3. Once writable, `scene_save` writes the shared map's unsaved edits to `<scene>.autosave.json`
+    // and truthfully reports that the edits are kept in Studio and in its recovery copy.
+    let (c, refused_ok) = studio_agent(&mut studio, c, |c| {
+        let expected = studio_revision(c);
+        c.call("scene_save", json!({"expected_revision": expected}), false)
+    });
+    assert_eq!(refused_ok["code"], "external_change", "{refused_ok}");
+    assert_eq!(refused_ok["path"], "scene", "{refused_ok}");
+    let ok_msg = refused_ok["message"].as_str().unwrap_or_default();
+    assert!(
+        ok_msg.contains(MAP_CHANGED_ON_DISK) && ok_msg.contains("in its recovery copy"),
+        "{refused_ok}"
+    );
+    assert_eq!(
+        refused_ok["hint"],
+        "Someone else saved the map since; the edits are kept in Studio and in its recovery copy. Ask the person in Studio to save them under another name.",
+        "{refused_ok}"
+    );
+    assert_eq!(std::fs::read(&scene_path).unwrap(), external_bytes);
+    assert_ne!(
+        engine_scene::document::map_recovery_digest(&scene_path),
+        Some(foreign_sha)
+    );
+    let kept = std::fs::read_to_string(&copy).expect("recovery copy written");
+    assert!(kept.contains("Rowan Unsaved"), "{kept}");
+    assert!(studio.is_project_path_dirty(STUDIO_MAIN));
+
+    // 4. `save_failed` (unreadable map file at the same canonical path) also tells the truth about
+    // whether `<scene>.autosave.json` was written (`recovery.is_none()` vs `recovery.is_some()`).
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::remove_file(&scene_path).unwrap();
+    std::fs::create_dir(&scene_path).unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    let (c, failed_no_recovery) = studio_agent(&mut studio, c, |c| {
+        let expected = studio_revision(c);
+        c.call("scene_save", json!({"expected_revision": expected}), false)
+    });
+    assert_eq!(
+        failed_no_recovery["code"], "save_failed",
+        "{failed_no_recovery}"
+    );
+    assert!(
+        failed_no_recovery["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("recovery copy could not be written"),
+        "{failed_no_recovery}"
+    );
+    assert_eq!(
+        failed_no_recovery["hint"],
+        "Check the map's folder is writable and has space; the edits are kept in Studio.",
+        "{failed_no_recovery}"
+    );
+    std::fs::remove_dir(&copy).unwrap();
+
+    let (_c, failed_with_recovery) = studio_agent(&mut studio, c, |c| {
+        let expected = studio_revision(c);
+        c.call("scene_save", json!({"expected_revision": expected}), false)
+    });
+    assert_eq!(
+        failed_with_recovery["code"], "save_failed",
+        "{failed_with_recovery}"
+    );
+    assert!(
+        failed_with_recovery["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in its recovery copy"),
+        "{failed_with_recovery}"
+    );
+    assert_eq!(
+        failed_with_recovery["hint"],
+        "Check the map and its folder can be read and written and have space; the edits are kept in Studio and in its recovery copy.",
+        "{failed_with_recovery}"
+    );
+    let kept_on_fail = std::fs::read_to_string(&copy).expect("recovery copy written");
+    assert!(kept_on_fail.contains("Rowan Unsaved"), "{kept_on_fail}");
+
+    std::fs::remove_dir(&scene_path).unwrap();
+    std::fs::write(&scene_path, &external_bytes).unwrap();
 }
