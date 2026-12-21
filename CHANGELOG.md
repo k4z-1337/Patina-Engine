@@ -23,17 +23,22 @@ All notable changes to the engine repository are documented in this file.
     over cold MCP or in Studio carries creation provenance (`project_create`,
     `project_undo`, `project_redo`, `project_persist`, with `draft_revision`
     distinct from map `revision`) into `history_list["actions"]`.
-  - Direct Studio workspace entries (`patina-studio` CLI launches without
-    `--start-screen`, `StudioState::start_sharing`, `import_ldtk_json`,
-    `activate_map_document`, and `apply_*_showcase`) now complete **Open a
-    sample, template or project** (`Step::Open`), while cold Welcome, mapless
-    `Project upgrade` offers, and memory-only project staging keep `Step::Open`
-    undone (`0/7`).
+  - Direct Studio workspace entries (successful direct `patina-studio` CLI
+    workspace, capture, Play, and `--*-demo` launches without `--start-screen`,
+    plus `StudioState::start_sharing`, `import_ldtk_json`, and
+    `activate_map_document`) now complete **Open a sample, template or
+    project** (`Step::Open`), while bare `patina-studio` (cold Welcome),
+    failed CLI `--scene` / `--import-ldtk` opens that fall back to the sample
+    with an error banner, mapless or interrupted `Project upgrade` offers, and
+    memory-only project staging keep `Step::Open` undone (`0/7`).
   **Rust API compatibility.** `ProjectDraft` adds `audit`, `planned_files` and
-  `history_with` (keeping `history` unchanged); `SceneDocument` adds
-  `write_autosave_with_digest`; and `KnownMapFiles` adds
-  `save_reporting_recovery` and `save_with_limit_reporting_recovery`. Project
-  files are unchanged.
+  `history_with` (keeping `history` unchanged); `engine_scene` adds `PlayActor`,
+  `PreviewSession::default_play_actor`, and `SceneDocument` Play/focus actor
+  resolvers plus `write_autosave_with_digest`; `KnownMapFiles` adds
+  `save_reporting_recovery` and `save_with_limit_reporting_recovery`; and
+  `engine_mcp::embed` adds `project_creation_audit` and
+  `EmbeddedHost::{continue_audit, stop_with_audit}`. Project files are
+  unchanged.
 - Live Studio Play stepping, unsaved playtest journey staging, and debugger
   spawn/speed parity over MCP (Slice 2, `F1-P1`):
   - `viewport` gains `{"play": {...}}` (`+0 B` on legacy single-page

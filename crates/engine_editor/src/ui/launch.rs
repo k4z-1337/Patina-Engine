@@ -1769,6 +1769,30 @@ mod tests {
         assert!(!cold_cli.first_steps().done(Step::Open));
         assert_eq!(cold_cli.first_steps().completed(), 0);
 
+        for opts in [
+            StudioLaunchOptions {
+                show_start_screen: true,
+                start_script_cards_demo: true,
+                ..Default::default()
+            },
+            StudioLaunchOptions {
+                show_start_screen: true,
+                start_files_demo: true,
+                ..Default::default()
+            },
+            StudioLaunchOptions {
+                show_start_screen: true,
+                apply_demo_e1: true,
+                ..Default::default()
+            },
+        ] {
+            let mut cold_showcase = initial_studio(&opts, None).unwrap();
+            assert_eq!(cold_showcase.modal, Some(StudioModal::StartScreen));
+            assert!(!cold_showcase.has_any_unsaved_changes());
+            assert!(!cold_showcase.first_steps().done(Step::Open));
+            assert_eq!(cold_showcase.first_steps().completed(), 0);
+        }
+
         let base = tempfile::tempdir().unwrap();
         let sound_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../testdata/upgrade/constructed/sound-loop-v0");
@@ -1789,6 +1813,46 @@ mod tests {
         .unwrap();
         assert!(mapless_upgrade.upgrade_recovery_root.is_some());
         assert!(!mapless_upgrade.first_steps().done(Step::Open));
+
+        let interrupted_copy = base.path().join("interrupted_meadowbrook");
+        std::fs::create_dir_all(interrupted_copy.join("scenes")).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata/upgrade/preview1/meadowbrook/scenes/meadowbrook.scene.json"),
+            interrupted_copy.join("scenes/meadowbrook.scene.json"),
+        )
+        .unwrap();
+        let upgrade_registry = engine_sprite::upgrade::project_registry().unwrap();
+        let upgrade_plan = engine_upgrade::fs::inspect(&interrupted_copy, &upgrade_registry)
+            .unwrap()
+            .plan;
+        engine_upgrade::fs::apply_with_fault(
+            &interrupted_copy,
+            &upgrade_registry,
+            &upgrade_plan.plan_id,
+            "test",
+            engine_upgrade::fs::Fault::StopAfterRenames(1),
+        )
+        .unwrap();
+        for opts in [
+            StudioLaunchOptions {
+                initial_project: Some(interrupted_copy.clone()),
+                ..Default::default()
+            },
+            StudioLaunchOptions {
+                initial_scene: Some(interrupted_copy.join("scenes/meadowbrook.scene.json")),
+                ..Default::default()
+            },
+        ] {
+            let mut interrupted = initial_studio(&opts, None).unwrap();
+            assert_eq!(
+                interrupted.upgrade_recovery_root.as_deref(),
+                Some(interrupted_copy.as_path())
+            );
+            assert!(interrupted.recovery_root_is_interrupted());
+            assert!(!interrupted.first_steps().done(Step::Open));
+            assert_eq!(interrupted.first_steps().completed(), 0);
+        }
 
         let chosen_proj = base.path().join("welcome_opened");
         let mut studio = StudioState::new_with_sample();
@@ -1892,7 +1956,7 @@ mod tests {
             (
                 "project",
                 StudioLaunchOptions {
-                    initial_project: Some(cli_proj),
+                    initial_project: Some(cli_proj.clone()),
                     ..Default::default()
                 },
                 1,
@@ -1958,6 +2022,54 @@ mod tests {
             );
         }
 
+        let corrupt_scene = base.path().join("corrupt.scene.json");
+        std::fs::write(&corrupt_scene, "{invalid").unwrap();
+        for (label, opts) in [
+            (
+                "missing-loose-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(base.path().join("missing.scene.json")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "corrupt-loose-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(corrupt_scene),
+                    ..Default::default()
+                },
+            ),
+            (
+                "missing-project-scene",
+                StudioLaunchOptions {
+                    initial_scene: Some(cli_proj.join("scenes/missing.scene.json")),
+                    ..Default::default()
+                },
+            ),
+            (
+                "missing-ldtk",
+                StudioLaunchOptions {
+                    initial_ldtk: Some(base.path().join("missing.ldtk")),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut failed = initial_studio(&opts, None).unwrap();
+            assert!(
+                failed.last_error_banner.is_some(),
+                "{label} must surface an error banner"
+            );
+            assert!(
+                !failed.has_open_workspace(),
+                "{label} falls back to sample without claiming an open workspace"
+            );
+            assert!(
+                !failed.first_steps().done(Step::Open),
+                "{label} failed CLI open fallback must not credit Step::Open"
+            );
+            assert_eq!(failed.first_steps().completed(), 0, "{label}");
+        }
+
         let mut ldtk = StudioState::new_with_sample();
         assert!(ldtk.import_ldtk_json("{invalid", None).is_err());
         assert!(!ldtk.first_steps().done(Step::Open));
@@ -1968,30 +2080,38 @@ mod tests {
         .unwrap();
         assert!(ldtk.first_steps().done(Step::Open));
 
+        let mut activate_direct = StudioState::new_with_sample();
+        assert_eq!(activate_direct.first_steps().completed(), 0);
+        let current = activate_direct.current_map_path();
+        activate_direct.activate_map_document(&current).unwrap();
+        assert!(activate_direct.first_steps().done(Step::Open));
+
+        studio.open_project_directory(&chosen_proj).unwrap();
+        assert!(studio.first_steps().done(Step::Open));
+
         let script_cards: fn(&mut StudioState) = |s| s.apply_script_showcase(ScriptViewMode::Cards);
         let files_tabs: fn(&mut StudioState) = |s| s.apply_files_showcase(false);
         let files_split: fn(&mut StudioState) = |s| s.apply_files_showcase(true);
-        let activate_active_map: fn(&mut StudioState) = |s| {
-            let current = s.current_map_path();
-            s.activate_map_document(&current).unwrap();
-        };
-        for (label, apply) in [
-            ("script_cards", script_cards),
+        for (label, apply, expected_open) in [
+            ("script_cards", script_cards, false),
             (
                 "script_broken",
                 StudioState::apply_script_broken_play_showcase,
+                false,
             ),
-            ("files_tabs", files_tabs),
-            ("files_split", files_split),
-            ("e1_demo", StudioState::apply_e1_demo_showcase),
-            ("activate_active_map", activate_active_map),
+            // `apply_files_showcase(false)` explicitly calls `activate_open_tab(0)` ->
+            // `activate_map_document`, whereas `side_by_side_split: true` does not.
+            ("files_tabs", files_tabs, true),
+            ("files_split", files_split, false),
+            ("e1_demo", StudioState::apply_e1_demo_showcase, false),
         ] {
             let mut direct = StudioState::new_with_sample();
             assert_eq!(direct.first_steps().completed(), 0);
             apply(&mut direct);
-            assert!(
+            assert_eq!(
                 direct.first_steps().done(Step::Open),
-                "{label} must complete Step::Open"
+                expected_open,
+                "{label} Step::Open mismatch"
             );
         }
     }

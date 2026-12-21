@@ -92,8 +92,8 @@ pub use document::{
 };
 pub use ldtk::{LdtkEntityMeta, builtin_ldtk_entity_descriptor};
 pub use preview::{
-    BuiltInSceneValidator, PreviewSession, ProblemSeverity, SceneValidator, ValidationProblem,
-    validate_scene,
+    BuiltInSceneValidator, PlayActor, PreviewSession, ProblemSeverity, SceneValidator,
+    ValidationProblem, validate_scene,
 };
 pub use registry::{ComponentDescriptor, ComponentRegistry, FieldKind, FieldSpec, SceneSdkError};
 

@@ -333,6 +333,24 @@ fn save_reporting_recovery_returns_digest_only_when_recovery_write_succeeds() {
     external_doc.name = "External Saved".into();
     external_doc.write_snapshot_to(&scene_path).unwrap();
 
+    let obstacle_path = autosave_path_for(&scene_path);
+    std::fs::create_dir(&obstacle_path).unwrap();
+    let (dir_err, dir_digest) = known
+        .save_reporting_recovery(&local_doc, &scene_path)
+        .unwrap_err();
+    assert!(
+        dir_err.to_string().contains(MAP_CHANGED_ON_DISK),
+        "{dir_err}"
+    );
+    assert!(
+        dir_err
+            .to_string()
+            .contains("recovery copy could not be written"),
+        "{dir_err}"
+    );
+    assert_eq!(dir_digest, None);
+    std::fs::remove_dir(&obstacle_path).unwrap();
+
     let mut foreign = engine_scene::SceneDocument::new_template("Foreign", 32);
     foreign.name = "Foreign Recovery".into();
     let (autosave_path, foreign_sha) = foreign.write_autosave_with_digest(&scene_path).unwrap();

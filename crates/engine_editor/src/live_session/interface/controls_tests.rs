@@ -1657,6 +1657,7 @@ fn save_scene_as_and_staged_save_retarget_parked_tab_returns_without_false_self_
     use engine_scene::viewport::ViewportOp;
 
     const RENAMED: &str = "scenes/other_renamed.scene.json";
+    const RENAMED_2: &str = "scenes/other_renamed_2.scene.json";
 
     // 1. Save Scene As on an open map tab renames parked maps' recorded tab returns so
     //    viewport.undo restores the renamed tab instead of reporting previous_tab_closed,
@@ -1686,8 +1687,6 @@ fn save_scene_as_and_staged_save_retarget_parked_tab_returns_without_false_self_
 
         studio.open_project_file(MAIN);
         assert_eq!(studio.current_map_path(), MAIN);
-        let console_before = studio.console.len();
-
         let preview = viewer.viewport(
             studio,
             request(&focused, json!({"op": "viewport.undo"}), true),
@@ -1710,20 +1709,47 @@ fn save_scene_as_and_staged_save_retarget_parked_tab_returns_without_false_self_
         assert_eq!(restored["tab_restored"], true);
         assert_eq!(restored["hint"], Value::Null);
         assert_eq!(studio.current_map_path(), RENAMED);
-        assert!(
-            !studio.console[console_before..]
-                .iter()
-                .any(|e| e.text.contains("Previous Studio tab was closed"))
-        );
 
-        let redone = writer.viewport(
+        let redone_first = writer.viewport(
             studio,
             request(&restored, json!({"op": "viewport.redo"}), false),
             true,
         );
         assert_eq!(studio.current_map_path(), MAIN);
+        let _ = redone_first;
 
+        // Exercise Studio's own `apply_viewport` undo after a `Save Scene As` rename (the path
+        // that logs `"Previous Studio tab was closed"` on `LocalTabReturn::Closed`).
         studio.open_project_file(RENAMED);
+        studio.save_scene_to(&root.join(RENAMED_2)).unwrap();
+        assert_eq!(studio.current_map_path(), RENAMED_2);
+        studio.open_project_file(MAIN);
+        assert_eq!(studio.current_map_path(), MAIN);
+        let console_before = studio.console.len();
+        studio
+            .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+            .unwrap();
+        assert_eq!(studio.current_map_path(), RENAMED_2);
+        assert!(
+            !studio.console[console_before..]
+                .iter()
+                .any(|e| e.text.contains("Previous Studio tab was closed")),
+            "Studio view undo must restore renamed return tab without logging closed"
+        );
+
+        let parked_after_studio_undo = viewer.read(studio);
+        let redone = writer.viewport(
+            studio,
+            request(
+                &parked_after_studio_undo,
+                json!({"op": "viewport.redo"}),
+                false,
+            ),
+            true,
+        );
+        assert_eq!(studio.current_map_path(), MAIN);
+
+        studio.open_project_file(RENAMED_2);
         studio.new_blank_scene("Replaced", 32);
         studio.open_project_file(MAIN);
         let closed_after_replace = writer.viewport(
@@ -1868,10 +1894,16 @@ fn save_scene_as_and_staged_save_retarget_parked_tab_returns_without_false_self_
         .open_or_focus_tab(crate::project_files::OpenTabKind::MapScene {
             rel_path: "scenes/second.scene.json".into(),
         });
+    let unrooted_logs_before = unrooted.console.len();
     unrooted
         .apply_viewport(&[ViewportOp::Undo {}], unrooted.view_revision(), false)
         .unwrap();
     assert_eq!(unrooted.current_map_path(), "scenes/main.scene.json");
+    assert!(
+        !unrooted.console[unrooted_logs_before..]
+            .iter()
+            .any(|e| e.text.contains("Previous Studio tab was closed"))
+    );
 }
 
 #[test]
@@ -2019,6 +2051,88 @@ fn start_play_picks_lowest_scene_id_across_archetypes_and_failed_conflict_autosa
         engine_scene::document::map_recovery_digest(&scene_path)
     );
     assert_ne!(conflict_studio.autosave_owned, Some(foreign_sha));
+
+    // 3. `save_map_document` via `CommandAction::SaveAll` on a modified parked map tab whose
+    //    recovery sidecar write fails against a cross-platform directory obstacle (and against a
+    //    readonly foreign sidecar when permissions enforce it), paired with an external on-disk
+    //    edit: `Save All` refuses to overwrite the external edit and never adopts a phantom
+    //    `autosave_owned` digest on the parked tab.
+    let other_path = root.join(OTHER);
+    std::fs::copy(root.join(MAIN), &other_path).unwrap();
+    conflict_studio.files.register_map_entry(OTHER);
+    conflict_studio.open_project_file(OTHER);
+    assert_eq!(conflict_studio.current_map_path(), OTHER);
+    conflict_studio
+        .paint_specific_tile_at("Ground", glam::IVec2::new(99, 99), 3, None)
+        .unwrap();
+    conflict_studio.open_project_file(MAIN);
+    conflict_studio.discard_map_document().unwrap();
+    assert!(!conflict_studio.is_project_path_dirty(MAIN));
+    assert!(conflict_studio.is_project_path_dirty(OTHER));
+
+    let other_autosave = engine_scene::document::autosave_path_for(&other_path);
+    std::fs::create_dir(&other_autosave).unwrap();
+
+    conflict_studio.tick_autosave(61.0);
+    assert_eq!(conflict_studio.parked_maps[OTHER].autosave_owned, None);
+
+    let mut external_other = SceneDocument::load_from_path(&other_path).unwrap();
+    external_other.name = "External Parked Edit".into();
+    external_other.write_snapshot_to(&other_path).unwrap();
+    let external_other_bytes = std::fs::read(&other_path).unwrap();
+
+    conflict_studio.execute_command_action(crate::state::CommandAction::SaveAll);
+    assert_eq!(std::fs::read(&other_path).unwrap(), external_other_bytes);
+    let parked_err = conflict_studio
+        .last_error_banner
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        parked_err.contains(engine_scene::document::MAP_CHANGED_ON_DISK)
+            && parked_err.contains("recovery copy could not be written"),
+        "{parked_err}"
+    );
+    assert!(conflict_studio.is_project_path_dirty(OTHER));
+    assert_eq!(conflict_studio.parked_maps[OTHER].autosave_owned, None);
+
+    std::fs::remove_dir(&other_autosave).unwrap();
+    let (_, foreign_other_sha) = foreign_recovery
+        .write_autosave_with_digest(&other_path)
+        .unwrap();
+    let mut ro_other = std::fs::metadata(&other_autosave).unwrap().permissions();
+    ro_other.set_readonly(true);
+    std::fs::set_permissions(&other_autosave, ro_other).unwrap();
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(&other_autosave)
+        .is_err()
+    {
+        conflict_studio.execute_command_action(crate::state::CommandAction::SaveAll);
+        assert_eq!(std::fs::read(&other_path).unwrap(), external_other_bytes);
+        assert_eq!(conflict_studio.parked_maps[OTHER].autosave_owned, None);
+    }
+    let mut rw_other = std::fs::metadata(&other_autosave).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    rw_other.set_readonly(false);
+    std::fs::set_permissions(&other_autosave, rw_other).unwrap();
+
+    conflict_studio.execute_command_action(crate::state::CommandAction::SaveAll);
+    assert_eq!(std::fs::read(&other_path).unwrap(), external_other_bytes);
+    assert!(
+        conflict_studio
+            .last_error_banner
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Your edits are kept unsaved and in its recovery copy.")
+    );
+    assert_eq!(
+        conflict_studio.parked_maps[OTHER].autosave_owned,
+        engine_scene::document::map_recovery_digest(&other_path)
+    );
+    assert_ne!(
+        conflict_studio.parked_maps[OTHER].autosave_owned,
+        Some(foreign_other_sha)
+    );
 }
 
 #[test]

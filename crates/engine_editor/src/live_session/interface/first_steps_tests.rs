@@ -491,24 +491,32 @@ fn direct_share_and_cli_showcase_launches_report_open_done_on_both_doors() {
     );
     assert!(!studio.first_steps().done(Step::Open));
 
-    std::fs::create_dir_all(root.join("scenes")).unwrap();
-    std::fs::write(
-        root.join("patina.project.json"),
-        serde_json::to_string_pretty(&json!({
-            "name": "DirectShare",
-            "format_version": engine_scene::upgrade::MANIFEST_FORMAT_VERSION,
-            "default_scene": MAIN,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    studio.files.project_root = Some(root.to_path_buf());
-    studio.save_scene_to(&root.join(MAIN)).unwrap();
+    let loose_map = private.path().join("loose.scene.json");
+    studio.save_scene_to(&loose_map).unwrap();
     assert!(studio.first_steps().done(Step::Save));
     assert!(
         !studio.first_steps().done(Step::Open),
-        "saving alone is Step::Save, not Step::Open"
+        "saving a loose map is Step::Save, not Step::Open"
     );
+    assert!(
+        studio
+            .start_sharing(Some(&sessions), Arc::new(|| {}))
+            .is_err(),
+        "a loose map outside a project folder still refuses sharing"
+    );
+    assert!(!studio.first_steps().done(Step::Open));
+
+    let mut draft = engine_scene::project::ProjectDraft::default();
+    let empty: engine_scene::project::EmptyProject =
+        serde_json::from_value(json!({"name": "DirectShare", "tile_size": 32})).unwrap();
+    draft
+        .create(0, empty, false, engine_scene::actor::STUDIO)
+        .unwrap();
+    assert!(!studio.first_steps().done(Step::Open));
+    studio
+        .save_current_session_into_staged_project(root, &draft)
+        .unwrap();
+    assert!(studio.first_steps().done(Step::Open));
 
     studio
         .start_sharing(Some(&sessions), Arc::new(|| {}))
@@ -516,6 +524,15 @@ fn direct_share_and_cli_showcase_launches_report_open_done_on_both_doors() {
     assert!(studio.first_steps().done(Step::Open));
 
     let mut agent = Client::with_grants(&mut studio, &sessions, "reader", false, false);
+    let hist = call(&mut agent, &mut studio, "history_list", json!({}));
+    let hist_actions = hist["actions"].as_array().unwrap();
+    assert_eq!(hist_actions.len(), 2, "{hist}");
+    assert_eq!(hist_actions[0]["command"], "project_create");
+    assert_eq!(hist_actions[0]["revision"], Value::Null);
+    assert_eq!(hist_actions[0]["draft_revision"], "1");
+    assert_eq!(hist_actions[1]["command"], "project_persist");
+    assert_eq!(hist_actions[1]["revision"], hist["revision"]);
+    assert_eq!(hist_actions[1]["draft_revision"], "1");
     let before_frame = agent.read(&mut studio);
     assert!(
         agent_done(&before_frame["display"]["first_steps"], Step::Open),

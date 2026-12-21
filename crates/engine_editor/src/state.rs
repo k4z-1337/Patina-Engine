@@ -5668,13 +5668,8 @@ impl StudioState {
         // Only the desktop installs particles and diamond sprites into it.
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut session = PreviewSession::start(&self.doc, &self.registry, &self.prefabs)?;
-        let fixed_controller = projection == GridProjection::Isometric2to1
-            || session
-                .world()
-                .query::<(&PlayerSpawn, &engine_scene::starter::platformer::Platformer)>()
-                .iter()
-                .next()
-                .is_some();
+        let fixed_controller =
+            SceneDocument::uses_fixed_play_controller_for(projection, session.world());
         #[cfg(not(target_family = "wasm"))]
         if projection == GridProjection::Isometric2to1 {
             particles::install(self, &mut session)?;
@@ -5763,74 +5758,32 @@ impl StudioState {
         let saved_surface = self.scripts.surface;
         self.scripts.surface = WorkspaceSurface::Map;
 
-        // Locate PlayerSpawn entity in preview World (or imported LDtk PlayerSpawn) in ascending
-        // SceneEntityId order, matching MCP IsolatedSim::default_actor, or spawn a temporary
-        // preview actor at (0, 0).
-        fn find_scene_actor(
-            doc: &SceneDocument,
-            session: &PreviewSession,
-            needs_spawn: bool,
-            mut pred: impl FnMut(Entity, &engine_core::World) -> bool,
-        ) -> Option<(Entity, Vec2, bool)> {
-            let world = session.world();
-            doc.entities.keys().find_map(|id| {
-                let &e = session.map.scene_to_ecs.get(id)?;
-                let pos = world.get::<&Transform>(e).ok()?.position.truncate();
-                pred(e, world).then_some((e, pos, needs_spawn))
-            })
-        }
-
+        // Locate controlled Play actor in ascending SceneEntityId order through the single
+        // `SceneDocument` / `PreviewSession` resolver shared with MCP `IsolatedSim`, or spawn a
+        // temporary preview actor at (0, 0).
         let ts = self.doc.tile_size.max(1) as f32;
         let diamond = projection == GridProjection::Isometric2to1;
-        let found_player = if fixed_controller {
-            #[cfg(not(target_family = "wasm"))]
+        let found_player = session.default_play_actor(&self.doc, fixed_controller);
+        #[cfg(not(target_family = "wasm"))]
+        if fixed_controller {
             self.install_starter_collision(&mut session);
-            self.game_actor().and_then(|(id, pos, starter)| {
-                let entity = *session.map.scene_to_ecs.get(&id)?;
-                Some((entity, pos, !starter))
-            })
-        } else {
-            let found = find_scene_actor(&self.doc, &session, false, |e, w| {
-                w.get::<&PlayerSpawn>(e).is_ok()
-            })
-            .or_else(|| {
-                find_scene_actor(&self.doc, &session, true, |e, w| {
-                    w.get::<&LdtkEntityMeta>(e)
-                        .is_ok_and(|m| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
-                })
-            })
-            .or_else(|| {
-                find_scene_actor(&self.doc, &session, true, |e, w| {
-                    w.get::<&Name>(e).is_ok_and(|nm| {
-                        nm.0 == "PlayerSpawn"
-                            || nm.0 == "Player Spawn"
-                            || nm.0.to_ascii_lowercase().contains("player_spawn")
-                    })
-                })
-            });
-            #[cfg(not(target_family = "wasm"))]
-            let found = found.or_else(|| {
-                find_scene_actor(&self.doc, &session, true, |e, w| {
-                    w.get::<&engine_physics_rapier2d::RigidBody2d>(e)
-                        .is_ok_and(|body| body.kind == engine_physics_rapier2d::BodyKind::Kinematic)
-                })
-            });
-            found
-        };
+        }
         let mut follow_offset = Some(engine_scene::starter::game_foot_offset(projection, ts));
         let player_entity = match found_player {
-            Some((e, pos, needs_spawn_comp)) => {
-                let is_ldtk_actor = session.world().get::<&LdtkEntityMeta>(e).is_ok();
-                if needs_spawn_comp {
-                    let _ = session.world_mut().insert_one(e, PlayerSpawn::default());
+            Some(actor) => {
+                let is_ldtk_actor = session.world().get::<&LdtkEntityMeta>(actor.entity).is_ok();
+                if actor.needs_player_spawn {
+                    let _ = session
+                        .world_mut()
+                        .insert_one(actor.entity, PlayerSpawn::default());
                 }
-                if is_ldtk_actor || (diamond && needs_spawn_comp) {
+                if is_ldtk_actor || (diamond && actor.needs_player_spawn) {
                     follow_offset = Some(Vec2::ZERO);
                 }
-                let foot = pos + follow_offset.unwrap_or_default();
+                let foot = actor.position + follow_offset.unwrap_or_default();
                 let clamped = self.clamp_camera_to_map_bounds(foot);
                 self.focus_camera(clamped);
-                e
+                actor.entity
             }
             None => {
                 let e = session.world_mut().spawn((
@@ -7107,7 +7060,6 @@ impl StudioState {
     /// attaches `Talking character` to Rowan, customizes the first `Say` card, opens `view_mode`,
     /// and runs the offline `F1` manual `say` example preview!
     pub fn apply_script_showcase(&mut self, view_mode: ScriptViewMode) {
-        self.first_steps.note_opened();
         if let Some(rowan_id) = self.selected_entity {
             if let Ok(path) = self.attach_behavior_template(
                 rowan_id,
@@ -8734,7 +8686,6 @@ end
             if matches!(self.modal, Some(StudioModal::StartScreen)) {
                 self.modal = None;
             }
-            self.first_steps.note_opened();
             return Ok(());
         }
         if self.has_any_unsaved_changes() {
@@ -9266,7 +9217,6 @@ end
 
     /// Configures the `Files` + side-by-side `Map + Script` showcase (`--files-demo` / `--files-split-demo`).
     pub fn apply_files_showcase(&mut self, side_by_side_split: bool) {
-        self.first_steps.note_opened();
         if let Some(rowan_id) = self.selected_entity
             && let Ok(path) = self.attach_behavior_template(
                 rowan_id,
@@ -9288,7 +9238,6 @@ end
     /// places a Town Villager NPC, customizes name `"Bram"` and `walk_speed = 3.5` in the Inspector,
     /// exercises Undo + Redo, and selects `"Rowan"` / `"Bram"`).
     pub fn apply_e1_demo_showcase(&mut self) {
-        self.first_steps.note_opened();
         let stroke = self.allocate_interaction_group();
         for y in 0..=2 {
             let _ = self.paint_specific_tile_at("Ground", IVec2::new(-1, y), 3, Some(stroke));
@@ -9897,10 +9846,7 @@ impl engine_scene::file_ops::ProjectFileHost for StudioState {
             self.scripts.active_script = Some(new_norm.to_owned());
         }
         self.prefab_drafts.relocated(old_norm, new_norm);
-        self.view.rename_tab_returns(old_norm, new_norm);
-        for parked in self.parked_maps.values_mut() {
-            parked.view.rename_tab_returns(old_norm, new_norm);
-        }
+        self.rename_all_tab_returns(old_norm, new_norm);
         #[cfg(not(target_family = "wasm"))]
         self.prefabs.relocate_project_prefab(old_norm, new_norm);
         #[cfg(not(target_family = "wasm"))]

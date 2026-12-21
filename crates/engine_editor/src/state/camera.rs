@@ -76,27 +76,22 @@ impl MapView {
         self.tab_returns.insert(entry, tab);
     }
 
-    pub(super) fn rename_tab_returns(&mut self, old: &str, new: &str) {
-        for tab in self.tab_returns.values_mut() {
-            match tab {
-                crate::project_files::OpenTabKind::MapScene { rel_path }
-                | crate::project_files::OpenTabKind::Script { rel_path }
-                | crate::project_files::OpenTabKind::AssetPreview { rel_path, .. }
-                    if rel_path == old =>
-                {
-                    new.clone_into(rel_path);
-                }
-                _ => {}
-            }
+    fn rename_returns(&mut self, old: &str, new: &str, maps_only: bool) {
+        if old == new {
+            return;
         }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) fn rename_map_tab_returns(&mut self, old: &str, new: &str) {
         for tab in self.tab_returns.values_mut() {
-            if let crate::project_files::OpenTabKind::MapScene { rel_path } = tab
-                && rel_path == old
-            {
+            let rel_path = match tab {
+                crate::project_files::OpenTabKind::MapScene { rel_path } => rel_path,
+                crate::project_files::OpenTabKind::Script { rel_path }
+                | crate::project_files::OpenTabKind::AssetPreview { rel_path, .. }
+                    if !maps_only =>
+                {
+                    rel_path
+                }
+                _ => continue,
+            };
+            if rel_path == old {
                 new.clone_into(rel_path);
             }
         }
@@ -906,13 +901,10 @@ impl StudioState {
     pub(crate) fn set_pixels_per_point(&mut self, scale: f32) {
         self.view.camera.pixels_per_point = scale;
     }
-    #[cfg(not(target_family = "wasm"))]
+
     pub(super) fn rename_open_map_tab_returns(&mut self, old: &str, new: &str) {
-        if old == new {
-            return;
-        }
         for parked in self.parked_maps.values_mut() {
-            parked.view.rename_map_tab_returns(old, new);
+            parked.view.rename_returns(old, new, true);
         }
     }
 
@@ -927,6 +919,15 @@ impl StudioState {
     #[cfg(test)]
     pub(crate) fn camera_show_frame_mut(&mut self) -> &mut bool {
         &mut self.view.camera.show_camera_frame
+    }
+}
+
+impl StudioState {
+    pub(super) fn rename_all_tab_returns(&mut self, old: &str, new: &str) {
+        self.view.rename_returns(old, new, false);
+        for parked in self.parked_maps.values_mut() {
+            parked.view.rename_returns(old, new, false);
+        }
     }
 }
 
