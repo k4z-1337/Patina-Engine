@@ -4625,13 +4625,13 @@ impl StudioState {
             .project_root
             .clone()
             .unwrap_or_else(|| ScriptWorkspaceState::project_root_for_scene(&self.scene_path));
-        if let Err(err) = self.known_maps.save(&self.doc, path) {
-            if path == self.scene_path
-                && err
-                    .to_string()
-                    .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
+        if let Err((err, recovery_digest)) =
+            self.known_maps.save_reporting_recovery(&self.doc, path)
+        {
+            if (path == self.scene_path || spelled == self.scene_path)
+                && let Some(digest) = recovery_digest
             {
-                self.autosave_owned = engine_scene::document::map_recovery_digest(&self.scene_path);
+                self.autosave_owned = Some(digest);
                 self.accepted_recovery = None;
             }
             let msg = format!("Failed to save `{}`: {err}", path.display());
@@ -4676,7 +4676,15 @@ impl StudioState {
         }
         self.cold_welcome_active = false;
         self.scene_path = spelled;
+        let new_path = self.current_map_path();
+        let had_old_tab = old_path != new_path
+            && self.files.open_tabs.iter().any(
+                |tab| matches!(tab, OpenTabKind::MapScene { rel_path } if rel_path == &old_path),
+            );
         self.retarget_map_tab(&old_path);
+        if had_old_tab {
+            self.rename_open_map_tab_returns(&old_path, &new_path);
+        }
         self.undo.mark_saved();
         self.autosave_timer_secs = 0.0;
         self.autosave_owned = None;
@@ -5430,10 +5438,9 @@ impl StudioState {
             let Some(map) = self.parked_maps.get_mut(&key) else {
                 continue;
             };
-            let (level, note) = match map.doc.write_autosave(&map.scene_path) {
-                Ok(p) => {
-                    map.autosave_owned =
-                        engine_scene::document::map_recovery_digest(&map.scene_path);
+            let (level, note) = match map.doc.write_autosave_with_digest(&map.scene_path) {
+                Ok((p, digest)) => {
+                    map.autosave_owned = Some(digest);
                     map.accepted_recovery = None;
                     (
                         LogLevel::Info,
@@ -5451,10 +5458,9 @@ impl StudioState {
             self.write_draft_recovery(&root);
         }
         if active {
-            match self.doc.write_autosave(&self.scene_path) {
-                Ok(p) => {
-                    self.autosave_owned =
-                        engine_scene::document::map_recovery_digest(&self.scene_path);
+            match self.doc.write_autosave_with_digest(&self.scene_path) {
+                Ok((p, digest)) => {
+                    self.autosave_owned = Some(digest);
                     self.accepted_recovery = None;
                     self.log(
                         LogLevel::Info,
@@ -5751,42 +5757,22 @@ impl StudioState {
         let saved_surface = self.scripts.surface;
         self.scripts.surface = WorkspaceSurface::Map;
 
-        // Locate PlayerSpawn entity in preview World (or imported LDtk PlayerSpawn), or spawn a temporary preview actor at (0, 0).
-        let found_player = session
-            .world()
-            .query::<(Entity, &Transform, &PlayerSpawn)>()
-            .iter()
-            .next()
-            .map(|(e, tf, _sp)| (e, tf.position.truncate(), false))
-            .or_else(|| {
-                session
-                    .world()
-                    .query::<(Entity, &Transform, &LdtkEntityMeta)>()
-                    .iter()
-                    .find(|(_, _, m)| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
-                    .map(|(e, tf, _)| (e, tf.position.truncate(), true))
+        // Locate PlayerSpawn entity in preview World (or imported LDtk PlayerSpawn) in ascending
+        // SceneEntityId order, matching MCP IsolatedSim::default_actor, or spawn a temporary
+        // preview actor at (0, 0).
+        fn find_scene_actor(
+            doc: &SceneDocument,
+            session: &PreviewSession,
+            needs_spawn: bool,
+            mut pred: impl FnMut(Entity, &engine_core::World) -> bool,
+        ) -> Option<(Entity, Vec2, bool)> {
+            let world = session.world();
+            doc.entities.keys().find_map(|id| {
+                let &e = session.map.scene_to_ecs.get(id)?;
+                let pos = world.get::<&Transform>(e).ok()?.position.truncate();
+                pred(e, world).then_some((e, pos, needs_spawn))
             })
-            .or_else(|| {
-                session
-                    .world()
-                    .query::<(Entity, &Transform, &Name)>()
-                    .iter()
-                    .find(|(_, _, nm)| {
-                        nm.0 == "PlayerSpawn"
-                            || nm.0 == "Player Spawn"
-                            || nm.0.to_ascii_lowercase().contains("player_spawn")
-                    })
-                    .map(|(e, tf, _)| (e, tf.position.truncate(), true))
-            });
-        #[cfg(not(target_family = "wasm"))]
-        let found_player = found_player.or_else(|| {
-            session
-                .world()
-                .query::<(Entity, &Transform, &engine_physics_rapier2d::RigidBody2d)>()
-                .iter()
-                .find(|(_, _, body)| body.kind == engine_physics_rapier2d::BodyKind::Kinematic)
-                .map(|(e, tf, _)| (e, tf.position.truncate(), true))
-        });
+        }
 
         let ts = self.doc.tile_size.max(1) as f32;
         let diamond = projection == GridProjection::Isometric2to1;
@@ -5798,7 +5784,32 @@ impl StudioState {
                 Some((entity, pos, !starter))
             })
         } else {
-            found_player
+            let found = find_scene_actor(&self.doc, &session, false, |e, w| {
+                w.get::<&PlayerSpawn>(e).is_ok()
+            })
+            .or_else(|| {
+                find_scene_actor(&self.doc, &session, true, |e, w| {
+                    w.get::<&LdtkEntityMeta>(e)
+                        .is_ok_and(|m| m.identifier == "PlayerSpawn" || m.identifier == "Hero")
+                })
+            })
+            .or_else(|| {
+                find_scene_actor(&self.doc, &session, true, |e, w| {
+                    w.get::<&Name>(e).is_ok_and(|nm| {
+                        nm.0 == "PlayerSpawn"
+                            || nm.0 == "Player Spawn"
+                            || nm.0.to_ascii_lowercase().contains("player_spawn")
+                    })
+                })
+            });
+            #[cfg(not(target_family = "wasm"))]
+            let found = found.or_else(|| {
+                find_scene_actor(&self.doc, &session, true, |e, w| {
+                    w.get::<&engine_physics_rapier2d::RigidBody2d>(e)
+                        .is_ok_and(|body| body.kind == engine_physics_rapier2d::BodyKind::Kinematic)
+                })
+            });
+            found
         };
         let mut follow_offset = Some(engine_scene::starter::game_foot_offset(projection, ts));
         let player_entity = match found_player {
@@ -8261,12 +8272,12 @@ end
             ));
         }
         self.apply_map_animators()?;
-        if let Err(err) = self.known_maps.save(&self.doc, &self.scene_path) {
-            if err
-                .to_string()
-                .contains(engine_scene::document::MAP_CHANGED_ON_DISK)
-            {
-                self.autosave_owned = engine_scene::document::map_recovery_digest(&self.scene_path);
+        if let Err((err, recovery_digest)) = self
+            .known_maps
+            .save_reporting_recovery(&self.doc, &self.scene_path)
+        {
+            if let Some(digest) = recovery_digest {
+                self.autosave_owned = Some(digest);
                 self.accepted_recovery = None;
             }
             return Err(SceneSdkError::Io(format!(
@@ -8997,7 +9008,13 @@ end
             self.files.open_tabs = prior_tabs;
             self.files.active_tab = prior_active.min(self.files.open_tabs.len() - 1);
             if old_path != active_rel {
+                let had_old_tab = self.files.open_tabs.iter().any(
+                    |tab| matches!(tab, OpenTabKind::MapScene { rel_path } if rel_path == &old_path),
+                );
                 self.files.rename_open_tabs(&old_path, &active_rel);
+                if had_old_tab {
+                    self.rename_open_map_tab_returns(&old_path, &active_rel);
+                }
             }
         }
         let _ = self.scripts.load_project_manifest_from(root);

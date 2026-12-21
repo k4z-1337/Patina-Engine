@@ -91,6 +91,17 @@ impl MapView {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn rename_map_tab_returns(&mut self, old: &str, new: &str) {
+        for tab in self.tab_returns.values_mut() {
+            if let crate::project_files::OpenTabKind::MapScene { rel_path } = tab
+                && rel_path == old
+            {
+                new.clone_into(rel_path);
+            }
+        }
+    }
+
     pub(super) fn reset(&mut self, projection: GridProjection, doc: &SceneDocument) {
         self.history = Viewport::new(projection);
         self.logical = Vec2::ZERO;
@@ -325,7 +336,13 @@ impl StudioState {
             }
             let entry_id = self.view.history.next_entry_id(true);
             let return_tab = entry_id.and_then(|id| self.view.tab_returns.get(&id).cloned());
+            let self_map = self.current_map_path();
             if let Some(prev_tab) = return_tab.as_ref()
+                && !matches!(
+                    prev_tab,
+                    crate::project_files::OpenTabKind::MapScene { rel_path }
+                        if *rel_path == self_map
+                )
                 && let Some(tab_index) = self
                     .files
                     .open_tabs
@@ -889,6 +906,16 @@ impl StudioState {
     pub(crate) fn set_pixels_per_point(&mut self, scale: f32) {
         self.view.camera.pixels_per_point = scale;
     }
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn rename_open_map_tab_returns(&mut self, old: &str, new: &str) {
+        if old == new {
+            return;
+        }
+        for parked in self.parked_maps.values_mut() {
+            parked.view.rename_map_tab_returns(old, new);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn camera_zoom_index_mut(&mut self) -> &mut usize {
         &mut self.view.camera.zoom_index

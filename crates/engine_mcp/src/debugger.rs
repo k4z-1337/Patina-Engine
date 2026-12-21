@@ -361,8 +361,9 @@ impl IsolatedSim {
         })
     }
 
-    /// Pre-Slice-2 actor fallback preserved solely for replaying older `isolated_preview_v1`
-    /// journals whose recorded steps stored `"entity": null`.
+    /// Pre-Slice-2 actor fallback preserved for replaying older `isolated_preview_v1` journals
+    /// whose recorded steps stored `"entity": null`, and for default camera/pin focus on
+    /// playerless maps.
     fn legacy_default_actor(&self) -> Option<SceneEntityId> {
         self.find_scene_entity(|e| {
             self.preview
@@ -410,6 +411,12 @@ impl IsolatedSim {
                     .is_ok_and(|b| b.kind == BodyKind::Kinematic)
             })
         })
+    }
+
+    /// Default camera and pin focus when `position` and `entity` are omitted: the active
+    /// `default_actor`, or `legacy_default_actor` on playerless maps.
+    fn default_focus_actor(&self) -> Option<SceneEntityId> {
+        self.default_actor().or_else(|| self.legacy_default_actor())
     }
 
     /// Studio Play default movement speed (world px/s) when `speed` is omitted.
@@ -1789,7 +1796,7 @@ pub fn call_session(state: &mut DebuggerState, ctx: &DebugContext<'_>, args: Val
                 .or_else(|| {
                     active
                         .sim
-                        .default_actor()
+                        .default_focus_actor()
                         .and_then(|id| active.sim.entity_position(id))
                 })
                 .unwrap_or(Vec2::ZERO);
@@ -2293,7 +2300,7 @@ pub(crate) fn call_pins(
                         .or_else(|| {
                             active
                                 .sim
-                                .default_actor()
+                                .default_focus_actor()
                                 .and_then(|id| active.sim.entity_position(id))
                         })
                         .unwrap_or(Vec2::ZERO);
@@ -3117,6 +3124,7 @@ mod tests {
         spriteless_iso.next_entity_id = 2;
         let iso_sim = IsolatedSim::new(&spriteless_iso, &registry, &prefabs, 20, root).unwrap();
         assert_eq!(iso_sim.default_actor(), None);
+        assert_eq!(iso_sim.default_focus_actor(), Some(SceneEntityId(1)));
 
         let mut static_ortho = SceneDocument::new_template("OrthoPropOnly", 32);
         let mut prop = BTreeMap::new();
@@ -3137,5 +3145,6 @@ mod tests {
         static_ortho.next_entity_id = 2;
         let ortho_sim = IsolatedSim::new(&static_ortho, &registry, &prefabs, 20, root).unwrap();
         assert_eq!(ortho_sim.default_actor(), None);
+        assert_eq!(ortho_sim.default_focus_actor(), Some(SceneEntityId(1)));
     }
 }

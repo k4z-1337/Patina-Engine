@@ -1145,12 +1145,27 @@ fn new_scene_and_document_open_keep_first_steps_and_activate_tab_with_undo() {
         let after_undo_read = viewer.read(studio);
         assert_eq!(after_undo_read["studio_controls"]["active_tab"], false);
 
+        let preview_parked = viewer.viewport(
+            studio,
+            request(&after_undo_read, json!({"op": "viewport.undo"}), true),
+            true,
+        );
+        assert_eq!(preview_parked["tab_restored"], true);
+        assert_eq!(preview_parked["studio_controls"], Value::Null);
+        assert!(
+            preview_parked["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("would undo") && h.contains("restore")),
+            "{preview_parked}"
+        );
+
         let parked_again = writer.viewport(
             studio,
             request(&after_undo_read, json!({"op": "viewport.undo"}), false),
             true,
         );
         assert_eq!(parked_again["tab_restored"], true);
+        assert_eq!(parked_again["hint"], Value::Null);
         assert_eq!(parked_again["studio_controls"], Value::Null);
         assert_eq!(parked_again["view_revision"], "6");
         assert_eq!(parked_again["can_redo"], true);
@@ -1277,6 +1292,12 @@ fn closed_or_discarded_tab_returns_never_block_view_undo_and_previews_stay_side_
             true,
         );
         assert_eq!(preview_unheld["tab_restored"], true);
+        assert!(
+            preview_unheld["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("would undo") && h.contains("restore")),
+            "{preview_unheld}"
+        );
         assert_eq!(preview_unheld["studio_controls"]["active_tab"], false);
         assert!(
             !studio.scripts.drafts.documents.contains_key(GUIDE),
@@ -1320,6 +1341,7 @@ fn closed_or_discarded_tab_returns_never_block_view_undo_and_previews_stay_side_
             true,
         );
         assert_eq!(switched["tab_restored"], true);
+        assert_eq!(switched["hint"], Value::Null);
         assert_eq!(switched["studio_controls"]["active_tab"], false);
         assert_eq!(switched["view_revision"], "6");
         assert!(studio.scripts.drafts.documents.contains_key(GUIDE));
@@ -1628,6 +1650,375 @@ fn closed_or_discarded_tab_returns_never_block_view_undo_and_previews_stay_side_
         assert_eq!(undone_missing["studio_controls"]["active_tab"], true);
         after_discard_writer.close(studio);
     });
+}
+
+#[test]
+fn save_scene_as_and_staged_save_retarget_parked_tab_returns_without_false_self_restore() {
+    use engine_scene::viewport::ViewportOp;
+
+    const RENAMED: &str = "scenes/other_renamed.scene.json";
+
+    // 1. Save Scene As on an open map tab renames parked maps' recorded tab returns so
+    //    viewport.undo restores the renamed tab instead of reporting previous_tab_closed,
+    //    while document replacement (`new_blank_scene`) still reports previous_tab_closed.
+    hosted(false, |studio, sessions| {
+        let root = studio.files.project_root.clone().unwrap();
+        std::fs::copy(root.join(MAIN), root.join(OTHER)).unwrap();
+        studio.files.register_map_entry(OTHER);
+        studio.open_project_file(OTHER);
+        assert_eq!(studio.current_map_path(), OTHER);
+
+        let (mut viewer, mut writer) = connect(studio, sessions);
+        let parked_read = viewer.read(studio);
+        assert_eq!(parked_read["studio_controls"], Value::Null);
+        let focused = writer.viewport(
+            studio,
+            request(&parked_read, controls(json!({"active_tab": true})), false),
+            true,
+        );
+        assert_eq!(studio.current_map_path(), MAIN);
+        assert_eq!(focused["studio_controls"]["active_tab"], true);
+
+        studio.open_project_file(OTHER);
+        assert_eq!(studio.current_map_path(), OTHER);
+        studio.save_scene_to(&root.join(RENAMED)).unwrap();
+        assert_eq!(studio.current_map_path(), RENAMED);
+
+        studio.open_project_file(MAIN);
+        assert_eq!(studio.current_map_path(), MAIN);
+        let console_before = studio.console.len();
+
+        let preview = viewer.viewport(
+            studio,
+            request(&focused, json!({"op": "viewport.undo"}), true),
+            true,
+        );
+        assert_eq!(preview["tab_restored"], true);
+        assert!(
+            preview["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("would undo")),
+            "{preview}"
+        );
+        assert_eq!(studio.current_map_path(), MAIN);
+
+        let restored = writer.viewport(
+            studio,
+            request(&focused, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(restored["tab_restored"], true);
+        assert_eq!(restored["hint"], Value::Null);
+        assert_eq!(studio.current_map_path(), RENAMED);
+        assert!(
+            !studio.console[console_before..]
+                .iter()
+                .any(|e| e.text.contains("Previous Studio tab was closed"))
+        );
+
+        let redone = writer.viewport(
+            studio,
+            request(&restored, json!({"op": "viewport.redo"}), false),
+            true,
+        );
+        assert_eq!(studio.current_map_path(), MAIN);
+
+        studio.open_project_file(RENAMED);
+        studio.new_blank_scene("Replaced", 32);
+        studio.open_project_file(MAIN);
+        let closed_after_replace = writer.viewport(
+            studio,
+            request(&redone, json!({"op": "viewport.undo"}), false),
+            true,
+        );
+        assert_eq!(closed_after_replace["tab_restored"], false);
+        assert_eq!(
+            closed_after_replace["tab_return_reason"],
+            "previous_tab_closed"
+        );
+        viewer.close(studio);
+        writer.close(studio);
+    });
+
+    // 2. Self-tab overwrite: focusing MAIN over open OTHER and then running Save Scene As onto
+    //    OTHER overwrites OTHER with MAIN; undoing that view entry must report Closed rather than
+    //    falsely reporting Restored to itself.
+    let self_dir = tempfile::tempdir().unwrap();
+    let self_root = self_dir.path();
+    let mut self_studio = StudioState::new_with_sample();
+    self_studio
+        .bootstrap_and_open_sample_project(self_root)
+        .unwrap();
+    std::fs::copy(self_root.join(MAIN), self_root.join(OTHER)).unwrap();
+    self_studio.files.register_map_entry(OTHER);
+    self_studio.open_project_file(OTHER);
+    assert_eq!(self_studio.current_map_path(), OTHER);
+    let sessions_dir = tempfile::tempdir().unwrap();
+    let sessions_path = sessions_dir.path().join("s");
+    self_studio.open_project_file(MAIN);
+    self_studio
+        .start_sharing(Some(&sessions_path), std::sync::Arc::new(|| {}))
+        .unwrap();
+    self_studio.open_project_file(OTHER);
+    let mut writer = Client::with_grants(&mut self_studio, &sessions_path, "writer", true, false);
+    let read_bg = writer.read(&mut self_studio);
+    writer.viewport(
+        &mut self_studio,
+        request(&read_bg, controls(json!({"active_tab": true})), false),
+        true,
+    );
+    assert_eq!(self_studio.current_map_path(), MAIN);
+    writer.close(&mut self_studio);
+    self_studio.stop_sharing();
+
+    self_studio.save_scene_to(&self_root.join(OTHER)).unwrap();
+    assert_eq!(self_studio.current_map_path(), OTHER);
+    let logs_before = self_studio.console.len();
+    self_studio
+        .apply_viewport(&[ViewportOp::Undo {}], self_studio.view_revision(), false)
+        .unwrap();
+    assert!(
+        self_studio.console[logs_before..]
+            .iter()
+            .any(|e| e.text.contains("Previous Studio tab was closed")),
+        "overwriting return tab OTHER via Save Scene As must report closed, not self-restored"
+    );
+
+    // 3. Unrooted staged project save renames the active map's tab key to `scenes/main.scene.json`
+    //    and updates parked maps' tab_returns pointing to the old loose tab key.
+    let loose_dir = tempfile::tempdir().unwrap();
+    let mut unrooted = StudioState::new_with_sample();
+    unrooted.entered_unrooted_workspace = true;
+    unrooted.scene_path = loose_dir.path().join("loose_demo.scene.json");
+    let first_key = unrooted.current_map_path();
+    unrooted
+        .files
+        .open_or_focus_tab(crate::project_files::OpenTabKind::MapScene {
+            rel_path: first_key.clone(),
+        });
+    unrooted
+        .files
+        .register_map_entry("scenes/second.scene.json");
+    unrooted.parked_maps.insert(
+        "scenes/second.scene.json".into(),
+        crate::state::MapTabState::new(
+            engine_scene::SceneDocument::new_template("Second", 32),
+            std::path::PathBuf::from("scenes/second.scene.json"),
+        ),
+    );
+    unrooted
+        .files
+        .open_or_focus_tab(crate::project_files::OpenTabKind::MapScene {
+            rel_path: "scenes/second.scene.json".into(),
+        });
+    unrooted
+        .activate_map_document("scenes/second.scene.json")
+        .unwrap();
+    unrooted.files.active_tab = unrooted
+        .files
+        .open_tabs
+        .iter()
+        .position(|t| t.canonical_path() == first_key)
+        .unwrap();
+    assert!(!unrooted.active_map_tab_focused());
+    // Focus `scenes/second.scene.json` over `first_key` via Studio's shared viewport command bus,
+    // recording `first_key` into `scenes/second.scene.json`'s `tab_returns`.
+    unrooted
+        .apply_viewport(
+            &[ViewportOp::Studio {
+                controls: engine_scene::viewport::studio::StudioPatch {
+                    active_tab: Some(true),
+                    ..Default::default()
+                },
+            }],
+            unrooted.view_revision(),
+            false,
+        )
+        .unwrap();
+    assert!(unrooted.active_map_tab_focused());
+    unrooted.activate_map_document(&first_key).unwrap();
+    unrooted
+        .files
+        .open_or_focus_tab(crate::project_files::OpenTabKind::MapScene {
+            rel_path: first_key,
+        });
+    let mut staged_draft = engine_scene::project::ProjectDraft::default();
+    staged_draft
+        .create(
+            0,
+            engine_scene::project::EmptyProject {
+                name: "StagedProj".into(),
+                tile_size: 32,
+                start: Default::default(),
+            },
+            false,
+            "studio",
+        )
+        .unwrap();
+    let staged_dest = loose_dir.path().join("staged_proj");
+    unrooted
+        .save_current_session_into_staged_project(&staged_dest, &staged_draft)
+        .unwrap();
+    assert_eq!(unrooted.current_map_path(), "scenes/main.scene.json");
+    unrooted
+        .activate_map_document("scenes/second.scene.json")
+        .unwrap();
+    unrooted
+        .files
+        .open_or_focus_tab(crate::project_files::OpenTabKind::MapScene {
+            rel_path: "scenes/second.scene.json".into(),
+        });
+    unrooted
+        .apply_viewport(&[ViewportOp::Undo {}], unrooted.view_revision(), false)
+        .unwrap();
+    assert_eq!(unrooted.current_map_path(), "scenes/main.scene.json");
+}
+
+#[test]
+fn start_play_picks_lowest_scene_id_across_archetypes_and_failed_conflict_autosave_stays_unowned() {
+    use engine_scene::{EntityRecord, SceneDocument, SceneEntityId};
+
+    // 1. Multi-archetype orthogonal fallback (#5299 #3): id 1 creates `(Transform, Name)`,
+    //    id 2 creates `(Transform, Name, SpriteSource)` (`"PlayerSpawn"`), and id 3 lands in
+    //    already-created `(Transform, Name)` (`"PlayerSpawn"`). `start_play` must pick id 2
+    //    (lowest `SceneEntityId`), matching MCP `IsolatedSim::default_actor`.
+    let mut ortho = SceneDocument::new_template("MultiArchetypeFallback", 32);
+    let mut crate_prop = std::collections::BTreeMap::new();
+    crate_prop.insert("engine.transform".into(), json!({"xy": [0.0, 0.0]}));
+    crate_prop.insert("engine.name".into(), json!({"value": "Crate"}));
+    ortho.entities.insert(
+        SceneEntityId(1),
+        EntityRecord {
+            extra: Default::default(),
+            id: SceneEntityId(1),
+            prefab: None,
+            components: crate_prop,
+        },
+    );
+    let mut candidate_low = std::collections::BTreeMap::new();
+    candidate_low.insert("engine.transform".into(), json!({"xy": [64.0, 32.0]}));
+    candidate_low.insert("engine.name".into(), json!({"value": "PlayerSpawn"}));
+    candidate_low.insert(
+        "engine.sprite_source".into(),
+        json!({"source": "sprites/hero.sprite.json"}),
+    );
+    ortho.entities.insert(
+        SceneEntityId(2),
+        EntityRecord {
+            extra: Default::default(),
+            id: SceneEntityId(2),
+            prefab: None,
+            components: candidate_low,
+        },
+    );
+    let mut candidate_high = std::collections::BTreeMap::new();
+    candidate_high.insert("engine.transform".into(), json!({"xy": [256.0, 32.0]}));
+    candidate_high.insert("engine.name".into(), json!({"value": "PlayerSpawn"}));
+    ortho.entities.insert(
+        SceneEntityId(3),
+        EntityRecord {
+            extra: Default::default(),
+            id: SceneEntityId(3),
+            prefab: None,
+            components: candidate_high,
+        },
+    );
+    ortho.next_entity_id = 4;
+
+    let mut studio = StudioState::new_with_sample();
+    studio.doc = ortho;
+    studio.start_play().unwrap();
+    studio.step_play(0.05, glam::Vec2::X);
+    let pie = studio.pie.as_ref().unwrap();
+    let e2 = *pie.session.map.scene_to_ecs.get(&SceneEntityId(2)).unwrap();
+    let e3 = *pie.session.map.scene_to_ecs.get(&SceneEntityId(3)).unwrap();
+    assert_eq!(pie.player_entity, e2);
+    assert!(
+        pie.session
+            .world()
+            .get::<&engine_core::Transform>(e2)
+            .unwrap()
+            .position
+            .x
+            > 64.0
+    );
+    assert_eq!(
+        pie.session
+            .world()
+            .get::<&engine_core::Transform>(e3)
+            .unwrap()
+            .position
+            .x,
+        256.0
+    );
+    studio.stop_play();
+
+    // 2. Failed recovery write on save conflict (#5299 #5): when `<scene>.autosave.json` holds
+    //    another process's copy and cannot be overwritten, neither `save_scene_to` nor `save_scene`
+    //    may adopt the foreign digest into `studio.autosave_owned`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut conflict_studio = StudioState::new_with_sample();
+    conflict_studio
+        .bootstrap_and_open_sample_project(root)
+        .unwrap();
+    let scene_path = conflict_studio.scene_path.clone();
+    conflict_studio
+        .paint_tile_at(glam::IVec2::new(2, 2), None)
+        .unwrap();
+
+    let mut external_doc = SceneDocument::load_from_path(&scene_path).unwrap();
+    external_doc.name = "External Disk Edit".into();
+    external_doc.write_snapshot_to(&scene_path).unwrap();
+
+    let mut foreign_recovery = SceneDocument::new_template("ForeignRecovery", 32);
+    foreign_recovery.name = "Foreign Autosave".into();
+    let (autosave_path, foreign_sha) = foreign_recovery
+        .write_autosave_with_digest(&scene_path)
+        .unwrap();
+
+    let mut perms = std::fs::metadata(&autosave_path).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&autosave_path, perms).unwrap();
+
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(&autosave_path)
+        .is_err()
+    {
+        let err_to = conflict_studio
+            .save_scene_to(&scene_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_to.contains("recovery copy could not be written"),
+            "{err_to}"
+        );
+        assert_eq!(conflict_studio.autosave_owned, None);
+
+        let err_save = conflict_studio.save_scene().unwrap_err().to_string();
+        assert!(
+            err_save.contains("recovery copy could not be written"),
+            "{err_save}"
+        );
+        assert_eq!(conflict_studio.autosave_owned, None);
+    }
+
+    let mut writable = std::fs::metadata(&autosave_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&autosave_path, writable).unwrap();
+
+    let err_ok = conflict_studio.save_scene().unwrap_err().to_string();
+    assert!(
+        err_ok.contains("Your edits are kept unsaved and in its recovery copy."),
+        "{err_ok}"
+    );
+    assert_eq!(
+        conflict_studio.autosave_owned,
+        engine_scene::document::map_recovery_digest(&scene_path)
+    );
+    assert_ne!(conflict_studio.autosave_owned, Some(foreign_sha));
 }
 
 #[test]
