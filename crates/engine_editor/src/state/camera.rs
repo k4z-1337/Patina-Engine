@@ -3,8 +3,12 @@
 use super::{GridProjection, LogLevel, StudioState, ViewportCamera};
 use engine_scene::SceneDocument;
 use engine_scene::viewport::geometry3d::{Aperture3d, EditorPose3d, Lens3d, View3d};
-use engine_scene::viewport::gizmo3d::{document_space, metres_per_point_at};
+use engine_scene::viewport::gizmo3d::{
+    document_space, frame_camera_3d_target, metres_per_point_at,
+};
 use engine_scene::viewport::{
+    CAMERA_3D_DEFAULT_FOV_Y_RAD, CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_MAX_DISTANCE_M,
+    CAMERA_3D_MIN_DISTANCE_M, CAMERA_3D_PITCH_LIMIT_RAD, Camera3dHostContext, Camera3dState,
     DiagnosticsMode, LayerSet, ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp,
     layers::layer_names,
 };
@@ -31,12 +35,13 @@ pub struct CameraRig3d {
 
 impl Default for CameraRig3d {
     fn default() -> Self {
+        let base = Camera3dState::default();
         Self {
-            focus_m: [0.0, 0.0, 0.0],
-            yaw_rad: 0.65,
-            pitch_rad: -0.52,
-            distance_m: 12.0,
-            fov_y_rad: std::f64::consts::FRAC_PI_3,
+            focus_m: base.focus_m,
+            yaw_rad: base.yaw_rad,
+            pitch_rad: base.pitch_rad,
+            distance_m: base.distance_m,
+            fov_y_rad: CAMERA_3D_DEFAULT_FOV_Y_RAD,
             near_m: 0.05,
             far_m: 2_000.0,
         }
@@ -44,23 +49,31 @@ impl Default for CameraRig3d {
 }
 
 impl CameraRig3d {
+    /// Extracts the shared undoable [`Camera3dState`] slice of this rig.
+    #[inline]
+    pub const fn state(&self) -> Camera3dState {
+        Camera3dState {
+            focus_m: self.focus_m,
+            yaw_rad: self.yaw_rad,
+            pitch_rad: self.pitch_rad,
+            distance_m: self.distance_m,
+        }
+    }
+
+    /// Synchronizes this rig's orbit state from a committed [`Camera3dState`].
+    #[inline]
+    pub fn apply_state(&mut self, state: Camera3dState) {
+        self.focus_m = state.focus_m;
+        self.yaw_rad = state.yaw_rad;
+        self.pitch_rad = state.pitch_rad;
+        self.distance_m = state.distance_m;
+    }
+
     /// Computes the deterministic `EditorPose3d` using `libm` trig so native and Wasm produce
     /// identical camera poses.
     #[inline]
     pub fn pose(&self) -> EditorPose3d {
-        let hy = 0.5 * self.yaw_rad;
-        let hp = 0.5 * self.pitch_rad;
-        let q_yaw = DQuat::from_xyzw(0.0, libm::sin(hy), 0.0, libm::cos(hy));
-        let q_pitch = DQuat::from_xyzw(libm::sin(hp), 0.0, 0.0, libm::cos(hp));
-        let rot = (q_yaw * q_pitch).normalize();
-        let forward = -(rot * DVec3::Z);
-        let focus = DVec3::from_array(self.focus_m);
-        let dist = self.distance_m.clamp(0.25, 1_000.0);
-        let eye = focus - forward * dist;
-        EditorPose3d {
-            position_m: eye.to_array(),
-            rotation_xyzw: rot.to_array(),
-        }
+        self.state().pose()
     }
 
     /// Builds a `View3d` for a viewport rectangle `(left_pts, top_pts, width_pts, height_pts)`.
@@ -101,8 +114,14 @@ impl CameraRig3d {
 
     /// Orbits the camera by `(delta_yaw_rad, delta_pitch_rad)`.
     pub fn orbit(&mut self, delta_yaw_rad: f64, delta_pitch_rad: f64) {
-        self.yaw_rad = (self.yaw_rad + delta_yaw_rad).rem_euclid(std::f64::consts::TAU);
-        self.pitch_rad = (self.pitch_rad + delta_pitch_rad).clamp(-1.48, 1.48);
+        let wrapped = (self.yaw_rad + delta_yaw_rad).rem_euclid(std::f64::consts::TAU);
+        self.yaw_rad = if wrapped >= std::f64::consts::TAU {
+            0.0
+        } else {
+            wrapped
+        };
+        self.pitch_rad = (self.pitch_rad + delta_pitch_rad)
+            .clamp(-CAMERA_3D_PITCH_LIMIT_RAD, CAMERA_3D_PITCH_LIMIT_RAD);
     }
 
     /// Pans `focus_m` in the camera's local XY plane by `(delta_right_pts, delta_down_pts)`.
@@ -125,9 +144,12 @@ impl CameraRig3d {
         let next = focus - right * (delta_right_pts * mpp) + up * (delta_down_pts * mpp);
         if next.is_finite() {
             self.focus_m = [
-                next.x.clamp(-9_000.0, 9_000.0),
-                next.y.clamp(-9_000.0, 9_000.0),
-                next.z.clamp(-9_000.0, 9_000.0),
+                next.x
+                    .clamp(-CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M),
+                next.y
+                    .clamp(-CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M),
+                next.z
+                    .clamp(-CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M),
             ];
         }
     }
@@ -135,29 +157,25 @@ impl CameraRig3d {
     /// Dollies `distance_m` by `factor` (`< 1.0` zooms in, `> 1.0` zooms out).
     pub fn dolly(&mut self, factor: f64) {
         if factor.is_finite() && factor > 0.0 {
-            self.distance_m = (self.distance_m * factor).clamp(0.35, 800.0);
+            self.distance_m = (self.distance_m * factor)
+                .clamp(CAMERA_3D_MIN_DISTANCE_M, CAMERA_3D_MAX_DISTANCE_M);
         }
     }
 
     /// Frames a bounding sphere `(center_m, radius_m)` inside the 3D view.
     #[inline]
     pub fn frame_sphere(&mut self, center_m: [f64; 3], radius_m: f64) {
-        if center_m.iter().all(|v| v.is_finite()) {
-            self.focus_m = [
-                center_m[0].clamp(-9_000.0, 9_000.0),
-                center_m[1].clamp(-9_000.0, 9_000.0),
-                center_m[2].clamp(-9_000.0, 9_000.0),
-            ];
-        }
-        let half_fov = (0.5 * self.fov_y_rad).clamp(0.1, 1.3);
-        let sin_half = libm::sin(half_fov).max(0.15);
-        let r = if radius_m.is_finite() && radius_m > 0.05 {
-            radius_m
-        } else {
-            2.5
-        };
-        self.distance_m = ((r * 1.45) / sin_half).clamp(1.2, 800.0);
+        self.apply_state(self.state().framed_sphere(center_m, radius_m));
     }
+}
+
+fn ops_need_frame_selection(ops: &[ViewportOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            ViewportOp::SetCamera3d { camera } if camera.frame_selection == Some(true)
+        )
+    })
 }
 
 /// A map's layer eyes and locks, by tile-layer index in scene order. The Collision layer's
@@ -309,9 +327,12 @@ impl MapView {
         registry: &engine_scene::ComponentRegistry,
         prefabs: &engine_scene::PrefabRegistry,
         shake: Vec2,
+        camera_ctx: Camera3dHostContext,
     ) -> Result<ViewStatus, ViewError> {
         let preview = request.dry_run;
-        let status = self.history.execute(request, registry, prefabs)?;
+        let status = self
+            .history
+            .execute_with_camera(request, registry, prefabs, camera_ctx)?;
         if !preview {
             self.display(status, shake);
         }
@@ -337,6 +358,7 @@ impl MapView {
     fn display(&mut self, status: ViewStatus, shake: Vec2) {
         self.camera.projection = status.projection;
         self.camera.center_world = status.center_world + shake;
+        self.rig_3d.apply_state(status.camera_3d);
     }
 }
 
@@ -367,14 +389,32 @@ impl StudioState {
             )
     }
 
-    /// Read-only access to this map tab's 3D camera rig.
+    /// Read-only access to this map tab's 3D camera rig (mutated exclusively via
+    /// [`ViewportOp::SetCamera3d`] on the shared viewport bus).
     pub fn rig_3d(&self) -> &CameraRig3d {
         &self.view.rig_3d
     }
 
-    /// Mutable access to this map tab's 3D camera rig.
-    pub fn rig_3d_mut(&mut self) -> &mut CameraRig3d {
-        &mut self.view.rig_3d
+    /// Reconciles workspace-wide `active_tool` with the newly activated or reset map's
+    /// `view_3d` / `Space` state so a 2D tile tool never persists onto a 3D map and a 3D-only
+    /// gizmo tool (`Rotate` / `Scale`) never forces 3D view onto a 2D map tab.
+    pub(super) fn reconcile_tool_for_active_view(&mut self) {
+        if document_space(&self.doc) == engine_scene::document::Space::ThreeD {
+            self.view.view_3d = true;
+        }
+        if self.view.view_3d {
+            if matches!(
+                self.active_tool,
+                super::StudioTool::Brush | super::StudioTool::Eraser | super::StudioTool::Fill
+            ) {
+                self.active_tool = super::StudioTool::Select;
+            }
+        } else if matches!(
+            self.active_tool,
+            super::StudioTool::Rotate | super::StudioTool::Scale
+        ) {
+            self.active_tool = super::StudioTool::Select;
+        }
     }
 
     fn camera_shake(&self) -> Vec2 {
@@ -438,6 +478,18 @@ impl StudioState {
         expected_revision: u64,
         dry_run: bool,
     ) -> Result<ViewStatus, ViewError> {
+        self.apply_viewport_with_gesture(ops, expected_revision, dry_run, None)
+    }
+
+    /// Preview or commit a Studio viewport batch with an optional continuous pointer-drag
+    /// `gesture` token so 3D camera orbit/pan frames coalesce into one `viewport.undo` entry.
+    pub fn apply_viewport_with_gesture(
+        &mut self,
+        ops: &[ViewportOp],
+        expected_revision: u64,
+        dry_run: bool,
+        gesture: Option<u64>,
+    ) -> Result<ViewStatus, ViewError> {
         if !dry_run && self.undo.has_live_gesture() {
             return Err(ViewError {
                 code: "view_gesture_active",
@@ -456,6 +508,7 @@ impl StudioState {
                 dry_run,
             },
             true,
+            gesture,
         )?;
         if !dry_run {
             match tab_return {
@@ -477,6 +530,7 @@ impl StudioState {
         &mut self,
         request: ViewRequest<'_>,
         allow_execution: bool,
+        gesture: Option<u64>,
     ) -> Result<(ViewStatus, Option<LocalTabReturn>), ViewError> {
         let raw_current = self.controls();
         let deactivating_tab = self.view.history.deactivates_tab(request.ops);
@@ -495,9 +549,16 @@ impl StudioState {
         } else {
             raw_current
         };
+        let camera_ctx = Camera3dHostContext {
+            frame_target: ops_need_frame_selection(request.ops).then(|| {
+                let selected: Vec<_> = self.selected_entities().into_iter().collect();
+                frame_camera_3d_target(&self.doc, &self.registry, &self.prefabs, &selected)
+            }),
+            gesture,
+        };
         // Preflight the complete batch, including the next inverse. A rejected
         // Play request must not consume a revision or change the live session.
-        let proposed = self.view.history.execute_hosted(
+        let proposed = self.view.history.execute_hosted_with_camera(
             ViewRequest {
                 dry_run: true,
                 ..request
@@ -506,8 +567,40 @@ impl StudioState {
             &self.prefabs,
             current,
             allow_execution,
+            camera_ctx,
         )?;
         let next = proposed.studio_controls.unwrap_or(current);
+        if document_space(&self.doc) == engine_scene::document::Space::ThreeD {
+            if matches!(
+                next.tool,
+                engine_scene::viewport::studio::Tool::Brush
+                    | engine_scene::viewport::studio::Tool::Eraser
+                    | engine_scene::viewport::studio::Tool::Fill
+            ) {
+                let got = match next.tool {
+                    engine_scene::viewport::studio::Tool::Brush => "brush",
+                    engine_scene::viewport::studio::Tool::Eraser => "eraser",
+                    engine_scene::viewport::studio::Tool::Fill => "fill",
+                    _ => "2d_tool",
+                };
+                return Err(ViewError {
+                    code: "space_unsupported",
+                    path: "ops[0].controls.tool",
+                    expected: "select, move, rotate or scale in a 3D scene".into(),
+                    got: got.into(),
+                    hint: "2D tile tools are unavailable in a 3D scene.",
+                });
+            }
+            if !next.view_3d {
+                return Err(ViewError {
+                    code: "space_unsupported",
+                    path: "ops[0].controls.view_3d",
+                    expected: "true for a 3D scene".into(),
+                    got: "false".into(),
+                    hint: "3D scenes always edit in the 3D viewport.",
+                });
+            }
+        }
         // Eyes and locks index this map's tile layers, for every door and stored inverse.
         engine_scene::viewport::layers::check_controls(&self.doc, &current, &next)?;
         if deactivating_tab {
@@ -676,7 +769,7 @@ impl StudioState {
         if request.dry_run {
             return Ok((proposed, None));
         }
-        let mut status = self.view.history.execute_hosted(
+        let mut status = self.view.history.execute_hosted_with_camera(
             ViewRequest {
                 logical_center: self.view.logical,
                 ..request
@@ -685,6 +778,7 @@ impl StudioState {
             &self.prefabs,
             current,
             allow_execution,
+            camera_ctx,
         )?;
         self.apply_controls(current, next);
         if focus_files {
@@ -844,7 +938,7 @@ impl StudioState {
             let (status, tab_return) = if let Some(edit) = edit {
                 let allow_execution = edit.allow_execution;
                 let (s, tr) =
-                    self.apply_desktop(edit.request(self.view.logical), allow_execution)?;
+                    self.apply_desktop(edit.request(self.view.logical), allow_execution, None)?;
                 (s, tr.map(Into::into))
             } else {
                 (self.view_status()?, None)
@@ -918,7 +1012,24 @@ impl StudioState {
                 base_controls.zoom = super::workspace::zoom_at(tab.view.camera.zoom_index);
                 base_controls.hidden_layers = tab.view.layers.hidden;
                 base_controls.locked_layers = tab.view.layers.locked;
-                base_controls.view_3d = tab.view.view_3d;
+                base_controls.view_3d = tab.view.view_3d
+                    || document_space(&tab.doc) == engine_scene::document::Space::ThreeD;
+                if base_controls.view_3d {
+                    if matches!(
+                        base_controls.tool,
+                        engine_scene::viewport::studio::Tool::Brush
+                            | engine_scene::viewport::studio::Tool::Eraser
+                            | engine_scene::viewport::studio::Tool::Fill
+                    ) {
+                        base_controls.tool = engine_scene::viewport::studio::Tool::Select;
+                    }
+                } else if matches!(
+                    base_controls.tool,
+                    engine_scene::viewport::studio::Tool::Rotate
+                        | engine_scene::viewport::studio::Tool::Scale
+                ) {
+                    base_controls.tool = engine_scene::viewport::studio::Tool::Select;
+                }
                 let proposed = tab.view.history.execute_hosted(
                     ViewRequest {
                         dry_run: true,
@@ -1034,7 +1145,7 @@ impl StudioState {
                 tab_return: None,
             });
         }
-        let (view, document, game_projection, playing, shake) = {
+        let (view, document, parked_sel, game_projection, playing, shake) = {
             let tab = self
                 .parked_maps
                 .values_mut()
@@ -1042,15 +1153,31 @@ impl StudioState {
                 .ok_or_else(missing_origin)?;
             let projection = tab.doc.game_projection().unwrap_or_default();
             tab.view.follow(projection, Vec2::ZERO)?;
-            (&mut tab.view, &tab.doc, projection, false, Vec2::ZERO)
+            let mut sel: Vec<engine_scene::SceneEntityId> =
+                tab.secondary_selection.iter().copied().collect();
+            if let Some(primary) = tab.selected_entity
+                && !sel.contains(&primary)
+            {
+                sel.push(primary);
+            }
+            (&mut tab.view, &tab.doc, sel, projection, false, Vec2::ZERO)
         };
         let status = match edit {
-            Some(edit) => view.apply(
-                edit.request(view.logical),
-                &self.registry,
-                &self.prefabs,
-                shake,
-            )?,
+            Some(edit) => {
+                let camera_ctx = Camera3dHostContext {
+                    frame_target: ops_need_frame_selection(edit.ops).then(|| {
+                        frame_camera_3d_target(document, &self.registry, &self.prefabs, &parked_sel)
+                    }),
+                    gesture: None,
+                };
+                view.apply(
+                    edit.request(view.logical),
+                    &self.registry,
+                    &self.prefabs,
+                    shake,
+                    camera_ctx,
+                )?
+            }
             None => view.history.status(view.logical)?,
         };
         Ok(engine_mcp::embed::LentView {

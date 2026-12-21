@@ -346,6 +346,59 @@ pub fn metres_per_point_at(view: &View3d, point_m: DVec3) -> Result<Option<f64>,
     Ok((mpp.is_finite() && mpp > 0.0).then_some(mpp))
 }
 
+/// Returns `(writable_axes, allow_center)` for `mode` across `targets` so unwritable handles
+/// (such as X/Y rotation rings on 2D `rotation_deg`-only targets or Z scale on `scale_xy`-only
+/// targets) are omitted from both gizmo projection and drag activation (`#5470` Item 12).
+#[must_use]
+pub fn writable_handles_for_targets(
+    mode: GizmoMode3d,
+    targets: &[TransformTarget3d],
+) -> ([bool; 3], bool) {
+    if targets.is_empty() {
+        return ([false; 3], false);
+    }
+    let multi_with_pos = targets.len() > 1 && targets.iter().any(|t| t.pos_binding.is_some());
+    match mode {
+        GizmoMode3d::Translate => {
+            let any_pos = targets.iter().any(|t| t.pos_binding.is_some());
+            ([any_pos; 3], any_pos)
+        }
+        GizmoMode3d::Rotate => {
+            let any_3d = multi_with_pos
+                || targets
+                    .iter()
+                    .any(|t| matches!(t.rot_binding, Some(RotationBinding3d::Quat { .. })));
+            if any_3d {
+                ([true, true, true], false)
+            } else if targets
+                .iter()
+                .any(|t| matches!(t.rot_binding, Some(RotationBinding3d::YawZDeg2d { .. })))
+            {
+                ([false, false, true], false)
+            } else {
+                ([false, false, false], false)
+            }
+        }
+        GizmoMode3d::Scale => {
+            let any_xy = multi_with_pos || targets.iter().any(|t| t.scale_binding.is_some());
+            let any_z = multi_with_pos
+                || targets.iter().any(|t| {
+                    matches!(
+                        t.scale_binding,
+                        Some(
+                            ScaleBinding3d::Vec3 { .. }
+                                | ScaleBinding3d::SplitXyZ {
+                                    z_field: Some(_),
+                                    ..
+                                }
+                        )
+                    )
+                });
+            ([any_xy, any_xy, any_z], any_xy || any_z)
+        }
+    }
+}
+
 /// Projects a 3D gizmo at `(origin_m, rotation_xyzw)` into `view` with screen-constant size
 /// `handle_radius_pts` (in aperture points). Returns `Ok(None)` when `origin_m` is clipped.
 #[inline]
@@ -356,6 +409,31 @@ pub fn project_gizmo3d(
     origin_m: DVec3,
     rotation_xyzw: [f64; 4],
     handle_radius_pts: f64,
+) -> Result<Option<GizmoVisual3d>, ViewError> {
+    project_gizmo3d_filtered(
+        view,
+        mode,
+        space,
+        origin_m,
+        rotation_xyzw,
+        handle_radius_pts,
+        [true, true, true],
+        matches!(mode, GizmoMode3d::Translate | GizmoMode3d::Scale),
+    )
+}
+
+/// Projects a 3D gizmo filtered to only the writable `(axes_mask, allow_center)` capabilities
+/// of the active selection.
+#[allow(clippy::too_many_arguments)]
+pub fn project_gizmo3d_filtered(
+    view: &View3d,
+    mode: GizmoMode3d,
+    space: GizmoSpace,
+    origin_m: DVec3,
+    rotation_xyzw: [f64; 4],
+    handle_radius_pts: f64,
+    axes_mask: [bool; 3],
+    allow_center: bool,
 ) -> Result<Option<GizmoVisual3d>, ViewError> {
     let displayed: DisplayedView3d = view.displayed()?;
     let Some(origin_screen) = displayed.world_to_screen(origin_m)? else {
@@ -389,6 +467,9 @@ pub fn project_gizmo3d(
     match mode {
         GizmoMode3d::Translate | GizmoMode3d::Scale => {
             for axis in GizmoAxis3d::ALL {
+                if !axes_mask[axis.index()] {
+                    continue;
+                }
                 let dir = (basis * axis.unit()).normalize();
                 if dir.dot(view_dir).abs() > END_ON_AXIS_COS {
                     continue;
@@ -407,11 +488,14 @@ pub fn project_gizmo3d(
                 let lo = radius_m * 0.24;
                 let hi = radius_m * 0.46;
                 for plane in GizmoPlane3d::ALL {
+                    let (a, b) = plane.tangent_axes();
+                    if !axes_mask[a.index()] || !axes_mask[b.index()] {
+                        continue;
+                    }
                     let n = (basis * plane.normal_axis().unit()).normalize();
                     if n.dot(view_dir).abs() < 0.15 {
                         continue;
                     }
-                    let (a, b) = plane.tangent_axes();
                     let ua = basis * a.unit();
                     let ub = basis * b.unit();
                     let world_corners = [
@@ -441,6 +525,9 @@ pub fn project_gizmo3d(
         }
         GizmoMode3d::Rotate => {
             for axis in GizmoAxis3d::ALL {
+                if !axes_mask[axis.index()] {
+                    continue;
+                }
                 let world_axis = (basis * axis.unit()).normalize();
                 let (t1, t2) = match axis {
                     GizmoAxis3d::X => (
@@ -481,13 +568,23 @@ pub fn project_gizmo3d(
         }
     }
 
+    let center_radius_pts =
+        if allow_center && matches!(mode, GizmoMode3d::Translate | GizmoMode3d::Scale) {
+            9.0
+        } else {
+            0.0
+        };
+    if center_radius_pts == 0.0 && axes.is_empty() && planes.is_empty() && rings.is_empty() {
+        return Ok(None);
+    }
+
     Ok(Some(GizmoVisual3d {
         mode,
         space,
         origin_m,
         origin_screen,
         radius_m,
-        center_radius_pts: 9.0,
+        center_radius_pts,
         axes,
         planes,
         rings,
@@ -539,7 +636,8 @@ impl GizmoVisual3d {
         } else {
             8.0
         };
-        if matches!(self.mode, GizmoMode3d::Translate | GizmoMode3d::Scale)
+        if self.center_radius_pts > 0.0
+            && matches!(self.mode, GizmoMode3d::Translate | GizmoMode3d::Scale)
             && screen_pt.distance_squared(self.origin_screen)
                 <= self.center_radius_pts * self.center_radius_pts
         {
@@ -671,13 +769,68 @@ fn read_quat(obj: &Value, key: &str) -> [f64; 4] {
         .unwrap_or([0.0, 0.0, 0.0, 1.0])
 }
 
-/// Reads the coordinate [`Space`] of `doc` (recognizing `"space": "3d"` on `doc.extra` and
-/// defaulting to [`Space::TwoD`]).
+/// Reads the coordinate [`Space`] of `doc` via [`SceneDocument::space`], defaulting to
+/// [`Space::TwoD`] if `doc` carries an unvalidated legacy conflict.
 #[must_use]
 pub fn document_space(doc: &SceneDocument) -> Space {
-    match doc.extra.get("space").and_then(Value::as_str) {
-        Some("3d") => Space::ThreeD,
-        _ => Space::TwoD,
+    doc.space().unwrap_or(Space::TwoD)
+}
+
+/// Computes the deterministic [`super::Camera3dFrameTarget`] framed around `selected` entities
+/// (or all 3D-resolvable entities in `doc`, or [`super::Camera3dFrameTarget::DefaultPose`] when
+/// empty), shared by Studio's `Home` / `ResetCameraView` and MCP `viewport.set_camera_3d`
+/// `{"frame_selection": true}`.
+#[must_use]
+pub fn frame_camera_3d_target(
+    doc: &SceneDocument,
+    registry: &ComponentRegistry,
+    prefabs: &PrefabRegistry,
+    selected: &[SceneEntityId],
+) -> super::Camera3dFrameTarget {
+    let space = document_space(doc);
+    let mut ids = selected.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let targets: Vec<TransformTarget3d> = ids
+        .into_iter()
+        .filter_map(|id| resolve_entity_transform_3d(doc, registry, prefabs, space, id))
+        .collect();
+    if !targets.is_empty() {
+        let sum = targets
+            .iter()
+            .fold(DVec3::ZERO, |acc, t| acc + t.position_m);
+        let count = f64::from(u32::try_from(targets.len()).unwrap_or(u32::MAX));
+        let center = sum / count;
+        let mut max_r: f64 = 1.5;
+        for t in &targets {
+            let d = (t.position_m - center).length() + t.scale.length() * 0.6;
+            max_r = max_r.max(d);
+        }
+        return super::Camera3dFrameTarget::Sphere {
+            center_m: center.to_array(),
+            radius_m: max_r,
+        };
+    }
+    let all: Vec<TransformTarget3d> = doc
+        .entities
+        .keys()
+        .filter_map(|&id| resolve_entity_transform_3d(doc, registry, prefabs, space, id))
+        .collect();
+    if all.is_empty() {
+        super::Camera3dFrameTarget::DefaultPose
+    } else {
+        let sum = all.iter().fold(DVec3::ZERO, |acc, t| acc + t.position_m);
+        let count = f64::from(u32::try_from(all.len()).unwrap_or(u32::MAX));
+        let center = sum / count;
+        let mut max_r: f64 = 2.0;
+        for t in &all {
+            let d = (t.position_m - center).length() + 1.0;
+            max_r = max_r.max(d);
+        }
+        super::Camera3dFrameTarget::Sphere {
+            center_m: center.to_array(),
+            radius_m: max_r,
+        }
     }
 }
 
@@ -770,11 +923,17 @@ pub fn resolve_entity_transform_3d(
             }
             match kind {
                 FieldKind::Quat if rot_binding.is_none() => {
-                    rotation_xyzw = read_quat(comp_val, field.name);
-                    rot_binding = Some(RotationBinding3d::Quat {
-                        component: comp_id.clone(),
-                        field: field.name.to_owned(),
-                    });
+                    let lname = field.name.to_ascii_lowercase();
+                    if matches!(
+                        lname.as_str(),
+                        "rotation" | "rotation_xyzw" | "orientation" | "orientation_xyzw" | "quat"
+                    ) {
+                        rotation_xyzw = read_quat(comp_val, field.name);
+                        rot_binding = Some(RotationBinding3d::Quat {
+                            component: comp_id.clone(),
+                            field: field.name.to_owned(),
+                        });
+                    }
                 }
                 FieldKind::Vec3 { .. } => {
                     let lname = field.name.to_ascii_lowercase();
@@ -930,6 +1089,19 @@ impl GizmoDrag3d {
         targets.sort_by_key(|t| t.entity);
         targets.dedup_by_key(|t| t.entity);
 
+        let (axes_mask, allow_center) = writable_handles_for_targets(mode, &targets);
+        let handle_writable = match handle {
+            GizmoHandle3d::Axis(a) => axes_mask[a.index()],
+            GizmoHandle3d::Plane(p) => {
+                let (u, v) = p.tangent_axes();
+                axes_mask[u.index()] && axes_mask[v.index()]
+            }
+            GizmoHandle3d::Center => allow_center,
+        };
+        if !handle_writable {
+            return Ok(None);
+        }
+
         let primary_target = targets
             .iter()
             .find(|t| t.entity == primary)
@@ -1010,7 +1182,11 @@ impl GizmoDrag3d {
                     }
                 } else {
                     let screen_tangent = {
-                        let cross = world_axis.cross(cam_forward);
+                        // A point on the camera-facing side of the ring lies along `-cam_forward`
+                        // from `pivot_m`, so a positive right-hand angle `+dθ` around `world_axis`
+                        // moves along `world_axis × (-cam_forward) = cam_forward × world_axis`,
+                        // matching the plane-hit branch across the `0.15` grazing threshold.
+                        let cross = cam_forward.cross(world_axis);
                         if cross.length_squared() > 1e-12 {
                             cross.normalize()
                         } else {
@@ -1217,7 +1393,6 @@ impl GizmoDrag3d {
             let mut next_pos = target.position_m;
             let mut next_quat = target.rotation_xyzw;
             let mut next_deg_2d = None;
-            let mut next_scale = target.scale;
 
             match self.mode {
                 GizmoMode3d::Translate => {
@@ -1288,7 +1463,6 @@ impl GizmoDrag3d {
                     }
                 }
                 GizmoMode3d::Scale => {
-                    next_scale = target.scale * scale_factor;
                     if multi {
                         let local_off = self.basis.transpose() * (target.position_m - self.pivot_m);
                         next_pos = self.pivot_m + self.basis * (local_off * scale_factor);
@@ -1387,15 +1561,79 @@ impl GizmoDrag3d {
                 }
             }
 
-            // Emit scale edits whenever scale changed from the last emitted (or start) value.
+            // Emit scale edits whenever scale changed from the last emitted (or start) value,
+            // validating and clamping only changed & writable axes while preserving negative
+            // signs on mirrored entities (`#5470` Items 7 & 12).
             let prev_scale = prev.scale.unwrap_or(target.scale);
-            if next_scale != prev_scale
+            if self.mode == GizmoMode3d::Scale
                 && let Some(scale_bind) = &target.scale_binding
             {
-                let sx = checked_f32_as_f64("scale[0]", next_scale.x, SCALE_MIN, SCALE_MAX)?;
-                let sy = checked_f32_as_f64("scale[1]", next_scale.y, SCALE_MIN, SCALE_MAX)?;
-                let sz = checked_f32_as_f64("scale[2]", next_scale.z, SCALE_MIN, SCALE_MAX)?;
-                let rounded_scale = DVec3::new(sx, sy, sz);
+                let active_axes = match self.handle {
+                    GizmoHandle3d::Axis(a) => {
+                        let mut mask = [false; 3];
+                        mask[a.index()] = true;
+                        mask
+                    }
+                    GizmoHandle3d::Center => [true, true, true],
+                    GizmoHandle3d::Plane(_) => [false, false, false],
+                };
+                let writable_axes = match scale_bind {
+                    ScaleBinding3d::Vec3 { .. }
+                    | ScaleBinding3d::SplitXyZ {
+                        z_field: Some(_), ..
+                    } => [true, true, true],
+                    ScaleBinding3d::SplitXyZ { z_field: None, .. } => [true, true, false],
+                };
+                let round_scale_axis =
+                    |path: &'static str, start_v: f64, factor: f64| -> Result<f64, ViewError> {
+                        if !start_v.is_finite() || !factor.is_finite() {
+                            return Err(view_error(
+                                "non_finite",
+                                path,
+                                "finite scale",
+                                format!("{start_v} * {factor}"),
+                                "Keep scale values finite.",
+                            ));
+                        }
+                        let raw_mag = start_v.abs() * factor;
+                        if !raw_mag.is_finite() {
+                            return Err(view_error(
+                                "non_finite",
+                                path,
+                                "finite scale",
+                                raw_mag.to_string(),
+                                "Keep scale values finite.",
+                            ));
+                        }
+                        let clamped_mag = raw_mag.clamp(SCALE_MIN, SCALE_MAX);
+                        let mut f = f32_of(clamped_mag).ok_or_else(|| {
+                            view_error(
+                                "f32_overflow",
+                                path,
+                                "a finite f32 scale",
+                                clamped_mag.to_string(),
+                                "Reduce the scale magnitude to fit f32.",
+                            )
+                        })?;
+                        // `0.001_f32 as f64` rounds slightly below `0.001_f64` in binary32; step
+                        // into `[SCALE_MIN, SCALE_MAX]` so reflected `min: 0.001` checks pass.
+                        if f64::from(f) < SCALE_MIN {
+                            f = f.next_up();
+                        } else if f64::from(f) > SCALE_MAX {
+                            f = f.next_down();
+                        }
+                        let signed = if start_v < 0.0 { -f } else { f };
+                        Ok(f64::from(signed))
+                    };
+                let axis_paths = ["scale[0]", "scale[1]", "scale[2]"];
+                let mut coords = prev_scale.to_array();
+                for i in 0..3 {
+                    if active_axes[i] && writable_axes[i] {
+                        coords[i] =
+                            round_scale_axis(axis_paths[i], target.scale[i], scale_factor[i])?;
+                    }
+                }
+                let rounded_scale = DVec3::from_array(coords);
                 if target.entity == self.primary {
                     primary_scale_out = rounded_scale;
                 }
@@ -1406,7 +1644,7 @@ impl GizmoDrag3d {
                                 entity: target.entity,
                                 component: component.clone(),
                                 field: field.clone(),
-                                value: json!([sx, sy, sz]),
+                                value: json!([rounded_scale.x, rounded_scale.y, rounded_scale.z]),
                             });
                         }
                         ScaleBinding3d::SplitXyZ {
@@ -1414,22 +1652,22 @@ impl GizmoDrag3d {
                             xy_field,
                             z_field,
                         } => {
-                            if sx != prev_scale.x || sy != prev_scale.y {
+                            if rounded_scale.x != prev_scale.x || rounded_scale.y != prev_scale.y {
                                 edits.push(SceneEdit::Set {
                                     entity: target.entity,
                                     component: component.clone(),
                                     field: xy_field.clone(),
-                                    value: json!([sx, sy]),
+                                    value: json!([rounded_scale.x, rounded_scale.y]),
                                 });
                             }
                             if let Some(zf) = z_field
-                                && sz != prev_scale.z
+                                && rounded_scale.z != prev_scale.z
                             {
                                 edits.push(SceneEdit::Set {
                                     entity: target.entity,
                                     component: component.clone(),
                                     field: zf.clone(),
-                                    value: json!(sz),
+                                    value: json!(rounded_scale.z),
                                 });
                             }
                         }
@@ -1440,6 +1678,37 @@ impl GizmoDrag3d {
                 primary_scale_out = prev_scale;
             }
         }
+
+        let primary_writable_scale = match &primary_start.scale_binding {
+            Some(
+                ScaleBinding3d::Vec3 { .. }
+                | ScaleBinding3d::SplitXyZ {
+                    z_field: Some(_), ..
+                },
+            ) => [true, true, true],
+            Some(ScaleBinding3d::SplitXyZ { z_field: None, .. }) => [true, true, false],
+            None => [false, false, false],
+        };
+        let readout_scale_factor = if self.mode == GizmoMode3d::Scale {
+            let mut out = [1.0; 3];
+            for i in 0..3 {
+                let axis_active = match self.handle {
+                    GizmoHandle3d::Axis(a) => a.index() == i,
+                    GizmoHandle3d::Center => true,
+                    GizmoHandle3d::Plane(_) => false,
+                };
+                if axis_active {
+                    if primary_writable_scale[i] && primary_start.scale[i].abs() > 1e-12 {
+                        out[i] = (primary_scale_out[i] / primary_start.scale[i]).abs();
+                    } else if multi && primary_start.pos_binding.is_some() {
+                        out[i] = scale_factor[i];
+                    }
+                }
+            }
+            out
+        } else {
+            [1.0, 1.0, 1.0]
+        };
 
         let actual_delta = primary_pos_out - primary_start.position_m;
         Ok(Some(GizmoFramePlan3d {
@@ -1453,7 +1722,7 @@ impl GizmoDrag3d {
                 delta_position_m: actual_delta.to_array(),
                 delta_angle_deg,
                 euler_yxz_deg: primary_euler_out,
-                scale_factor: scale_factor.to_array(),
+                scale_factor: readout_scale_factor,
                 current_scale: primary_scale_out.to_array(),
             },
         }))

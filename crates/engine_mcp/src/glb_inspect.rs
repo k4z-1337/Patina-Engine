@@ -11,18 +11,68 @@
 )]
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use engine_mesh::gltf_loader::{
-    GlbInspectFailure, MAX_GLB_FILE_BYTES, check_glb_file_bytes, inspect_authored_glb,
+    GlbInspectFailure, GlbInspectionReport, MAX_GLB_FILE_BYTES, check_glb_file_bytes,
+    inspect_authored_glb,
 };
 use engine_scene::project_path::{MAX_PROJECT_PATH_BYTES, confined_join};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::schema::{Access, Tool};
 use crate::session::{ToolResult, arguments, failure};
+
+/// Maximum serialized UTF-8 JSON byte payload returned by MCP `glb_inspect` (`1 MiB`).
+pub const MAX_GLB_INSPECT_REPLY_BYTES: u64 = 1_048_576;
+
+struct BoundedByteCounter {
+    limit: u64,
+    written: u64,
+    exceeded: bool,
+}
+
+impl BoundedByteCounter {
+    const fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            written: 0,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let Ok(chunk) = u64::try_from(buf.len()) else {
+            self.exceeded = true;
+            return Err(io::Error::other("glb_report_too_large"));
+        };
+        match self.written.checked_add(chunk) {
+            Some(next) if next <= self.limit => {
+                self.written = next;
+                Ok(buf.len())
+            }
+            _ => {
+                self.exceeded = true;
+                Err(io::Error::other("glb_report_too_large"))
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct McpGlbReport<'a> {
+    path: &'a str,
+    #[serde(flatten)]
+    report: &'a GlbInspectionReport,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,16 +255,47 @@ pub(crate) fn inspect(root: &Path, args: Value) -> ToolResult {
         })?;
 
     let report = inspect_authored_glb(&bytes).map_err(refusal_value)?;
-    let mut out = serde_json::to_value(report).map_err(|err| {
+    serialize_bounded_report(rel_path, &report, MAX_GLB_INSPECT_REPLY_BYTES)
+}
+
+pub(crate) fn serialize_bounded_report(
+    rel_path: &str,
+    report: &GlbInspectionReport,
+    max_reply_bytes: u64,
+) -> ToolResult {
+    let wrapped = McpGlbReport {
+        path: rel_path,
+        report,
+    };
+    let mut counter = BoundedByteCounter::new(max_reply_bytes);
+    if let Err(err) = serde_json::to_writer(&mut counter, &wrapped) {
+        if counter.exceeded {
+            return Err(refusal_value(GlbInspectFailure {
+                code: "glb_report_too_large",
+                message: format!(
+                    "Inspection report for `{rel_path}` exceeds the {max_reply_bytes}-byte MCP reply budget."
+                )
+                .into_boxed_str(),
+                path: rel_path.into(),
+                expected: format!("serialized JSON report of at most {max_reply_bytes} bytes")
+                    .into_boxed_str(),
+                got: format!("more than {max_reply_bytes} bytes").into_boxed_str(),
+                hint: "Simplify node, material, or ignored-feature metadata in the .glb before inspecting over MCP.",
+            }));
+        }
+        return Err(failure(
+            "glb_serialize_failed",
+            format!("Failed serializing `.glb` report: {err}"),
+            rel_path,
+            "Retry `glb_inspect`.",
+        ));
+    }
+    serde_json::to_value(wrapped).map_err(|err| {
         failure(
             "glb_serialize_failed",
             format!("Failed serializing `.glb` report: {err}"),
             rel_path,
             "Retry `glb_inspect`.",
         )
-    })?;
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert("path".to_owned(), json!(rel_path));
-    }
-    Ok(out)
+    })
 }

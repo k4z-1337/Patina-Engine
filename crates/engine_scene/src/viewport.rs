@@ -44,13 +44,13 @@ pub mod gizmo3d;
 pub mod layers;
 pub mod studio;
 pub use layers::{LayerSet, MAX_VIEW_LAYERS};
-use studio::{StudioControls, StudioPatch};
+use studio::{StudioControls, StudioPatch, present};
 
 use crate::{
     Change, ChangeKind, ComponentRegistry, EditorCommand, PrefabRegistry, SceneSdkError, UndoStack,
     tier::Tier,
 };
-use glam::Vec2;
+use glam::{DQuat, DVec3, Vec2};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
@@ -59,6 +59,322 @@ const HISTORY_LIMIT: usize = 4096;
 /// Maximum operations in a viewport edit, also published by the registry.
 pub const MAX_OPS: u32 = 16;
 const MAX_ACTOR_BYTES: usize = 256;
+
+/// Symmetric 3D editor camera focus coordinate bound in metres (`[-9_000, 9_000]`).
+pub const CAMERA_3D_FOCUS_LIMIT_M: f64 = 9_000.0;
+/// Symmetric 3D editor camera pitch bound in radians (`[-1.48, 1.48]`).
+pub const CAMERA_3D_PITCH_LIMIT_RAD: f64 = 1.48;
+/// Minimum 3D editor camera orbit distance in metres.
+pub const CAMERA_3D_MIN_DISTANCE_M: f64 = 0.35;
+/// Maximum 3D editor camera orbit distance in metres.
+pub const CAMERA_3D_MAX_DISTANCE_M: f64 = 800.0;
+/// Default vertical field of view in radians for Studio's 3D editor camera (`60°`).
+pub const CAMERA_3D_DEFAULT_FOV_Y_RAD: f64 = std::f64::consts::FRAC_PI_3;
+
+const fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+const fn clean_neg_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+/// Shared per-map transient 3D editor camera state (orbit focus, yaw, pitch, and distance).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Camera3dState {
+    pub focus_m: [f64; 3],
+    pub yaw_rad: f64,
+    pub pitch_rad: f64,
+    pub distance_m: f64,
+}
+
+impl Default for Camera3dState {
+    fn default() -> Self {
+        Self {
+            focus_m: [0.0, 0.0, 0.0],
+            yaw_rad: 0.65,
+            pitch_rad: -0.52,
+            distance_m: 12.0,
+        }
+    }
+}
+
+impl PartialEq for Camera3dState {
+    fn eq(&self, other: &Self) -> bool {
+        canonical_f64_bits(self.focus_m[0]) == canonical_f64_bits(other.focus_m[0])
+            && canonical_f64_bits(self.focus_m[1]) == canonical_f64_bits(other.focus_m[1])
+            && canonical_f64_bits(self.focus_m[2]) == canonical_f64_bits(other.focus_m[2])
+            && canonical_f64_bits(self.yaw_rad) == canonical_f64_bits(other.yaw_rad)
+            && canonical_f64_bits(self.pitch_rad) == canonical_f64_bits(other.pitch_rad)
+            && canonical_f64_bits(self.distance_m) == canonical_f64_bits(other.distance_m)
+    }
+}
+
+impl Eq for Camera3dState {}
+
+impl Camera3dState {
+    /// Computes the deterministic `EditorPose3d` using `libm` trig so native and Wasm produce
+    /// identical camera poses.
+    #[must_use]
+    pub fn pose(&self) -> geometry3d::EditorPose3d {
+        let hy = 0.5 * self.yaw_rad;
+        let hp = 0.5 * self.pitch_rad;
+        let q_yaw = DQuat::from_xyzw(0.0, libm::sin(hy), 0.0, libm::cos(hy));
+        let q_pitch = DQuat::from_xyzw(libm::sin(hp), 0.0, 0.0, libm::cos(hp));
+        let rot = (q_yaw * q_pitch).normalize();
+        let forward = -(rot * DVec3::Z);
+        let focus = DVec3::from_array(self.focus_m);
+        let dist = self.distance_m.clamp(0.25, 1_000.0);
+        let eye = focus - forward * dist;
+        geometry3d::EditorPose3d {
+            position_m: eye.to_array(),
+            rotation_xyzw: rot.to_array(),
+        }
+    }
+
+    /// Returns a copy of `self` framed around bounding sphere `(center_m, radius_m)` while
+    /// preserving `yaw_rad` and `pitch_rad`.
+    #[must_use]
+    pub fn framed_sphere(mut self, center_m: [f64; 3], radius_m: f64) -> Self {
+        if center_m.iter().all(|v| v.is_finite()) {
+            self.focus_m = [
+                clean_neg_zero(
+                    center_m[0].clamp(-CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M),
+                ),
+                clean_neg_zero(
+                    center_m[1].clamp(-CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M),
+                ),
+                clean_neg_zero(
+                    center_m[2].clamp(-CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M),
+                ),
+            ];
+        }
+        let half_fov = (0.5 * CAMERA_3D_DEFAULT_FOV_Y_RAD).clamp(0.1, 1.3);
+        let sin_half = libm::sin(half_fov).max(0.15);
+        let r = if radius_m.is_finite() && radius_m > 0.05 {
+            radius_m
+        } else {
+            2.5
+        };
+        self.distance_m =
+            clean_neg_zero(((r * 1.45) / sin_half).clamp(1.2, CAMERA_3D_MAX_DISTANCE_M));
+        self
+    }
+}
+
+/// Partial update for [`ViewportOp::SetCamera3d`].
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Camera3dPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus_m: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaw_rad: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pitch_rad: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_selection: Option<bool>,
+}
+
+impl PartialEq for Camera3dPatch {
+    fn eq(&self, other: &Self) -> bool {
+        let opt_f64 = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => canonical_f64_bits(x) == canonical_f64_bits(y),
+            (None, None) => true,
+            _ => false,
+        };
+        let opt_vec3 = |a: Option<[f64; 3]>, b: Option<[f64; 3]>| match (a, b) {
+            (Some(x), Some(y)) => {
+                canonical_f64_bits(x[0]) == canonical_f64_bits(y[0])
+                    && canonical_f64_bits(x[1]) == canonical_f64_bits(y[1])
+                    && canonical_f64_bits(x[2]) == canonical_f64_bits(y[2])
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        opt_vec3(self.focus_m, other.focus_m)
+            && opt_f64(self.yaw_rad, other.yaw_rad)
+            && opt_f64(self.pitch_rad, other.pitch_rad)
+            && opt_f64(self.distance_m, other.distance_m)
+            && self.frame_selection == other.frame_selection
+    }
+}
+
+impl Eq for Camera3dPatch {}
+
+impl<'de> Deserialize<'de> for Camera3dPatch {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default, deserialize_with = "present")]
+            focus_m: Option<[f64; 3]>,
+            #[serde(default, deserialize_with = "present")]
+            yaw_rad: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            pitch_rad: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            distance_m: Option<f64>,
+            #[serde(default, deserialize_with = "present")]
+            frame_selection: Option<bool>,
+        }
+
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = Camera3dPatch;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a named Camera3dPatch object")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let fields =
+                    Fields::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(Camera3dPatch {
+                    focus_m: fields.focus_m,
+                    yaw_rad: fields.yaw_rad,
+                    pitch_rad: fields.pitch_rad,
+                    distance_m: fields.distance_m,
+                    frame_selection: fields.frame_selection,
+                })
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
+/// Target computed by the host when [`Camera3dPatch::frame_selection`] is `Some(true)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Camera3dFrameTarget {
+    /// Frame the given bounding sphere `(center_m, radius_m)` while preserving the running yaw
+    /// and pitch.
+    Sphere { center_m: [f64; 3], radius_m: f64 },
+    /// Empty scene with no 3D-resolvable entities: reset to [`Camera3dState::default()`].
+    DefaultPose,
+}
+
+impl Camera3dPatch {
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.focus_m.is_none()
+            && self.yaw_rad.is_none()
+            && self.pitch_rad.is_none()
+            && self.distance_m.is_none()
+            && self.frame_selection.is_none()
+    }
+
+    fn apply_to(
+        &self,
+        current: Camera3dState,
+        frame_target: Option<Camera3dFrameTarget>,
+    ) -> Result<Camera3dState, ViewError> {
+        let mut next = current;
+        if let Some(frame) = self.frame_selection {
+            if !frame {
+                return Err(ViewError {
+                    code: "invalid_camera_3d",
+                    path: "ops[0].camera.frame_selection",
+                    expected: "true".into(),
+                    got: "false".into(),
+                    hint: "Set frame_selection to true to frame the selection (or scene), or omit it.",
+                });
+            }
+            next = match frame_target.unwrap_or(Camera3dFrameTarget::DefaultPose) {
+                Camera3dFrameTarget::Sphere { center_m, radius_m } => {
+                    next.framed_sphere(center_m, radius_m)
+                }
+                Camera3dFrameTarget::DefaultPose => Camera3dState::default(),
+            };
+        }
+        if let Some(focus) = self.focus_m {
+            if !focus.iter().all(|v| {
+                v.is_finite() && (-CAMERA_3D_FOCUS_LIMIT_M..=CAMERA_3D_FOCUS_LIMIT_M).contains(v)
+            }) {
+                return Err(ViewError {
+                    code: "invalid_camera_3d",
+                    path: "ops[0].camera.focus_m",
+                    expected: format!(
+                        "3 finite coordinates in [{}, {}]",
+                        -CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_FOCUS_LIMIT_M
+                    ),
+                    got: format!("{focus:?}"),
+                    hint: "Keep 3D camera focus within [-9000, 9000] m on every axis.",
+                });
+            }
+            next.focus_m = focus.map(clean_neg_zero);
+        }
+        if let Some(yaw) = self.yaw_rad {
+            if !yaw.is_finite() {
+                return Err(ViewError {
+                    code: "invalid_camera_3d",
+                    path: "ops[0].camera.yaw_rad",
+                    expected: "a finite yaw angle in radians".into(),
+                    got: yaw.to_string(),
+                    hint: "Pass a finite yaw angle in radians.",
+                });
+            }
+            let wrapped = yaw.rem_euclid(std::f64::consts::TAU);
+            next.yaw_rad = if wrapped >= std::f64::consts::TAU {
+                0.0
+            } else {
+                clean_neg_zero(wrapped)
+            };
+        }
+        if let Some(pitch) = self.pitch_rad {
+            if !pitch.is_finite()
+                || !(-CAMERA_3D_PITCH_LIMIT_RAD..=CAMERA_3D_PITCH_LIMIT_RAD).contains(&pitch)
+            {
+                return Err(ViewError {
+                    code: "invalid_camera_3d",
+                    path: "ops[0].camera.pitch_rad",
+                    expected: format!(
+                        "finite pitch radians in [{}, {}]",
+                        -CAMERA_3D_PITCH_LIMIT_RAD, CAMERA_3D_PITCH_LIMIT_RAD
+                    ),
+                    got: pitch.to_string(),
+                    hint: "Keep 3D camera pitch within [-1.48, 1.48] radians.",
+                });
+            }
+            next.pitch_rad = clean_neg_zero(pitch);
+        }
+        if let Some(dist) = self.distance_m {
+            if !dist.is_finite()
+                || !(CAMERA_3D_MIN_DISTANCE_M..=CAMERA_3D_MAX_DISTANCE_M).contains(&dist)
+            {
+                return Err(ViewError {
+                    code: "invalid_camera_3d",
+                    path: "ops[0].camera.distance_m",
+                    expected: format!(
+                        "finite distance metres in [{CAMERA_3D_MIN_DISTANCE_M}, {CAMERA_3D_MAX_DISTANCE_M}]"
+                    ),
+                    got: dist.to_string(),
+                    hint: "Keep 3D camera distance within [0.35, 800] m.",
+                });
+            }
+            next.distance_m = clean_neg_zero(dist);
+        }
+        Ok(next)
+    }
+}
+
+/// Optional host-computed 3D camera context for framing and continuous Studio pointer drags.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Camera3dHostContext {
+    /// Target framing sphere computed by the host when an op sets `frame_selection: true`.
+    pub frame_target: Option<Camera3dFrameTarget>,
+    /// Optional local Studio pointer-drag gesture token so continuous orbit/pan frames coalesce
+    /// into one undoable view entry.
+    pub gesture: Option<u64>,
+}
 
 pub use engine_core::{GridProjection, projection::ViewError};
 
@@ -95,6 +411,8 @@ named_object! {
         SetProjection { projection: GridProjection },
         #[serde(rename = "viewport.set_diagnostics")]
         SetDiagnostics { mode: DiagnosticsMode },
+        #[serde(rename = "viewport.set_camera_3d")]
+        SetCamera3d { camera: Camera3dPatch },
         #[serde(rename = "viewport.studio")]
         Studio { controls: StudioPatch },
         #[serde(rename = "viewport.undo")]
@@ -130,6 +448,7 @@ pub struct ViewRequest<'a> {
 pub struct ViewStatus {
     pub projection: GridProjection,
     pub diagnostics_mode: DiagnosticsMode,
+    pub camera_3d: Camera3dState,
     /// Actual settings on a read and target settings in a Studio preview.
     /// Absent when the map is parked or standalone.
     pub studio_controls: Option<StudioControls>,
@@ -155,6 +474,7 @@ struct Settings {
     projection: GridProjection,
     diagnostics_mode: DiagnosticsMode,
     projection_pinned: bool,
+    camera_3d: Camera3dState,
     studio: StudioControls,
 }
 
@@ -164,10 +484,26 @@ struct Settings {
 struct ViewEdit {
     projection: Option<GridProjection>,
     diagnostics_mode: Option<DiagnosticsMode>,
+    camera_3d: Option<Camera3dState>,
     studio: StudioPatch,
+    gesture: Option<u64>,
 }
 
 impl ViewEdit {
+    fn is_noop(&self) -> bool {
+        self.projection.is_none()
+            && self.diagnostics_mode.is_none()
+            && self.camera_3d.is_none()
+            && self.studio.is_empty()
+    }
+
+    fn camera_3d_only(&self) -> bool {
+        self.camera_3d.is_some()
+            && self.projection.is_none()
+            && self.diagnostics_mode.is_none()
+            && self.studio.is_empty()
+    }
+
     fn swap(&mut self, view: &mut Settings) {
         self.studio.swap(&mut view.studio);
         // A map switch stops Play outside viewport history. A stored pause
@@ -183,6 +519,9 @@ impl ViewEdit {
         }
         if let Some(mode) = &mut self.diagnostics_mode {
             std::mem::swap(&mut view.diagnostics_mode, mode);
+        }
+        if let Some(camera_3d) = &mut self.camera_3d {
+            std::mem::swap(&mut view.camera_3d, camera_3d);
         }
     }
 }
@@ -203,6 +542,9 @@ impl EditorCommand<Settings> for ViewEdit {
         }
         if !self.studio.is_empty() {
             return "Change Studio workspace";
+        }
+        if self.camera_3d_only() {
+            return "Set 3D viewport camera";
         }
         match (self.projection, self.diagnostics_mode) {
             (Some(_), None) => "Set viewport projection",
@@ -229,6 +571,16 @@ impl EditorCommand<Settings> for ViewEdit {
     ) -> Result<(), SceneSdkError> {
         self.swap(view);
         Ok(())
+    }
+
+    fn merge_with(&mut self, newer: &mut dyn Any) -> bool {
+        let Some(newer) = newer.downcast_mut::<Self>() else {
+            return false;
+        };
+        self.gesture.is_some()
+            && self.gesture == newer.gesture
+            && self.camera_3d_only()
+            && newer.camera_3d_only()
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -340,10 +692,17 @@ impl Viewport {
         self.last_tier
     }
 
+    /// Current transient 3D editor camera state for this map.
+    #[must_use]
+    pub const fn camera_3d(&self) -> Camera3dState {
+        self.settings.camera_3d
+    }
+
     pub fn status(&self, logical_center: Vec2) -> Result<ViewStatus, ViewError> {
         Ok(ViewStatus {
             projection: self.settings.projection,
             diagnostics_mode: self.settings.diagnostics_mode,
+            camera_3d: self.settings.camera_3d,
             studio_controls: None,
             center_world: self.settings.projection.project(logical_center)?,
             revision: self.revision(),
@@ -360,7 +719,25 @@ impl Viewport {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<ViewStatus, ViewError> {
-        self.run(request, registry, prefabs, None, false)
+        self.run(
+            request,
+            registry,
+            prefabs,
+            None,
+            false,
+            Camera3dHostContext::default(),
+        )
+    }
+
+    /// Execute with an optional host-computed 3D camera framing target.
+    pub fn execute_with_camera(
+        &mut self,
+        request: ViewRequest<'_>,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        camera_ctx: Camera3dHostContext,
+    ) -> Result<ViewStatus, ViewError> {
+        self.run(request, registry, prefabs, None, false, camera_ctx)
     }
 
     /// Execute against an active Studio desktop. The owner supplies its state
@@ -373,7 +750,34 @@ impl Viewport {
         current: StudioControls,
         allow_execution: bool,
     ) -> Result<ViewStatus, ViewError> {
-        self.run(request, registry, prefabs, Some(current), allow_execution)
+        self.run(
+            request,
+            registry,
+            prefabs,
+            Some(current),
+            allow_execution,
+            Camera3dHostContext::default(),
+        )
+    }
+
+    /// Execute against an active Studio desktop with optional 3D camera framing/gesture context.
+    pub fn execute_hosted_with_camera(
+        &mut self,
+        request: ViewRequest<'_>,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+        current: StudioControls,
+        allow_execution: bool,
+        camera_ctx: Camera3dHostContext,
+    ) -> Result<ViewStatus, ViewError> {
+        self.run(
+            request,
+            registry,
+            prefabs,
+            Some(current),
+            allow_execution,
+            camera_ctx,
+        )
     }
 
     fn run(
@@ -383,6 +787,7 @@ impl Viewport {
         prefabs: &PrefabRegistry,
         current: Option<StudioControls>,
         allow_execution: bool,
+        camera_ctx: Camera3dHostContext,
     ) -> Result<ViewStatus, ViewError> {
         let ViewRequest {
             ops,
@@ -467,6 +872,8 @@ impl Viewport {
             }
             _ => {
                 let mut edit = ViewEdit::default();
+                let mut working_cam = self.settings.camera_3d;
+                let mut saw_cam = false;
                 for &op in ops {
                     match op {
                         ViewportOp::SetProjection { projection } => {
@@ -476,6 +883,13 @@ impl Viewport {
                         ViewportOp::SetDiagnostics { mode } => {
                             edit.diagnostics_mode =
                                 (mode != self.settings.diagnostics_mode).then_some(mode);
+                        }
+                        ViewportOp::SetCamera3d { camera } => {
+                            if camera.is_empty() {
+                                return Err(invalid_batch("empty 3D camera change"));
+                            }
+                            working_cam = camera.apply_to(working_cam, camera_ctx.frame_target)?;
+                            saw_cam = true;
                         }
                         ViewportOp::Studio { controls } => {
                             if controls.is_empty() {
@@ -515,6 +929,10 @@ impl Viewport {
                         }
                     }
                 }
+                if saw_cam {
+                    edit.camera_3d =
+                        (working_cam != self.settings.camera_3d).then_some(working_cam);
+                }
                 (ChangeKind::Edit, edit)
             }
         };
@@ -550,6 +968,40 @@ impl Viewport {
             });
         }
         if matches!(kind, ChangeKind::Edit) {
+            if edit.studio.view_3d == Some(false)
+                && matches!(
+                    edit.studio.tool,
+                    Some(studio::Tool::Rotate | studio::Tool::Scale)
+                )
+            {
+                return Err(ViewError {
+                    code: "invalid_view_batch",
+                    path: "ops[0].controls.view_3d",
+                    expected: "true when tool is rotate or scale".into(),
+                    got: "false".into(),
+                    hint: "Choose select, move, brush, eraser or fill with view_3d false, or omit view_3d.",
+                });
+            }
+            if edit.studio.view_3d == Some(true)
+                && matches!(
+                    edit.studio.tool,
+                    Some(studio::Tool::Brush | studio::Tool::Eraser | studio::Tool::Fill)
+                )
+            {
+                let got = match edit.studio.tool {
+                    Some(studio::Tool::Brush) => "brush",
+                    Some(studio::Tool::Eraser) => "eraser",
+                    Some(studio::Tool::Fill) => "fill",
+                    _ => "2d_tool",
+                };
+                return Err(ViewError {
+                    code: "invalid_view_batch",
+                    path: "ops[0].controls.tool",
+                    expected: "select, move, rotate or scale when view_3d is true".into(),
+                    got: got.into(),
+                    hint: "Choose a 3D-compatible tool or set view_3d to false.",
+                });
+            }
             if let Some(state) = current {
                 // Pause reveals the dock in the same command. Store just the
                 // changed fields so undo restores the exact drawer and focus.
@@ -562,10 +1014,46 @@ impl Viewport {
                 if edit.studio.playing == Some(false) && state.comment_paused {
                     edit.studio.comment_paused = Some(false);
                 }
+                // Couple 3D-only gizmo tools (`rotate` / `scale`) and 2D tile tools (`brush` /
+                // `eraser` / `fill`) with `view_3d` across both Studio and MCP (`#5470` Item 2).
+                if matches!(
+                    edit.studio.tool,
+                    Some(studio::Tool::Rotate | studio::Tool::Scale)
+                ) && edit.studio.view_3d.is_none()
+                    && !state.view_3d
+                {
+                    edit.studio.view_3d = Some(true);
+                }
+                if edit.studio.view_3d == Some(false)
+                    && edit.studio.tool.is_none()
+                    && matches!(state.tool, studio::Tool::Rotate | studio::Tool::Scale)
+                {
+                    edit.studio.tool = Some(studio::Tool::Select);
+                }
+                if edit.studio.view_3d == Some(true)
+                    && edit.studio.tool.is_none()
+                    && matches!(
+                        state.tool,
+                        studio::Tool::Brush | studio::Tool::Eraser | studio::Tool::Fill
+                    )
+                {
+                    edit.studio.tool = Some(studio::Tool::Select);
+                }
+                if matches!(
+                    edit.studio.tool,
+                    Some(studio::Tool::Brush | studio::Tool::Eraser | studio::Tool::Fill)
+                ) && edit.studio.view_3d.is_none()
+                    && state.view_3d
+                {
+                    edit.studio.view_3d = Some(false);
+                }
                 edit.studio.remove_unchanged(&state);
             }
-            if edit == ViewEdit::default() {
+            if edit.is_noop() {
                 return Ok(result);
+            }
+            if edit.camera_3d_only() {
+                edit.gesture = camera_ctx.gesture;
             }
             result.can_undo = true;
             result.can_redo = false;
@@ -578,6 +1066,7 @@ impl Viewport {
         result.studio_controls = current.map(|_| target.studio);
         result.projection = target.projection;
         result.diagnostics_mode = target.diagnostics_mode;
+        result.camera_3d = target.camera_3d;
         result.center_world = target.projection.project(logical_center)?;
         if dry_run {
             return Ok(result);

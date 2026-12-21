@@ -1858,6 +1858,51 @@ impl<D> UndoStack<D> {
         Ok(())
     }
 
+    /// Atomically reverts and discards all still-live gesture entries in `ids` (`Esc` mid-drag
+    /// even when a non-overlapping foreign edit split the drag into multiple entries), refusing
+    /// without mutating anything if any live entry outside `ids` depends on an entry in `ids`,
+    /// ignoring entries already selectively undone by another actor, and never pushing cancelled
+    /// entries onto `Redo`.
+    pub fn cancel_gesture_entries(
+        &mut self,
+        ids: &[u64],
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<bool, HistoryRefusal> {
+        let mut live_positions: Vec<(usize, u64)> = ids
+            .iter()
+            .filter_map(|&id| self.done.iter().position(|e| e.id == id).map(|at| (at, id)))
+            .collect();
+        live_positions.sort_unstable_by_key(|&(at, _)| at);
+        live_positions.dedup_by_key(|&mut (at, _)| at);
+        if live_positions.is_empty() {
+            return Ok(false);
+        }
+        for &(at, id) in &live_positions {
+            let mut touched = PathSet::default();
+            touched.extend(&self.done[at].command.touched());
+            let mut dependents = Vec::new();
+            for later in self.done.iter().skip(at + 1) {
+                let t = later.command.touched();
+                if touched.overlaps_any(&t) {
+                    touched.extend(&t);
+                    if !ids.contains(&later.id) {
+                        dependents.push(later.reference());
+                    }
+                }
+            }
+            if !dependents.is_empty() {
+                return Err(HistoryRefusal::Dependents { id, dependents });
+            }
+        }
+        let ordered_ids: Vec<u64> = live_positions.into_iter().map(|(_, id)| id).collect();
+        for id in ordered_ids.into_iter().rev() {
+            self.cancel_gesture_entry(id, doc, registry, prefabs)?;
+        }
+        Ok(true)
+    }
+
     /// Redoes undone entry `id`, returning the labels redone, `id`'s first.
     ///
     /// Entries undone after it that it builds on (they touched an overlapping path, so they

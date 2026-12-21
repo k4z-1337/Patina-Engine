@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 
 use engine_core::digest::sha256_hex;
+use glam::{DMat4, DVec3};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -180,14 +181,62 @@ pub struct GlbBoundsSummary {
 }
 
 impl GlbBoundsSummary {
-    #[must_use]
-    pub fn from_aabb(aabb: Aabb3d) -> Self {
-        Self {
-            min_m: aabb.min.to_array(),
-            max_m: aabb.max.to_array(),
-            center_m: aabb.center().to_array(),
-            size_m: aabb.size().to_array(),
+    /// Converts finite `f64` min/max corners in metres into a finite-`f32` [`GlbBoundsSummary`],
+    /// returning a structured `gltf_invalid_bounds` refusal if any corner, centre, or extent
+    /// overflows finite `f32`.
+    pub fn try_from_min_max_f64(
+        min: DVec3,
+        max: DVec3,
+        path: &'static str,
+    ) -> Result<Self, GlbInspectFailure> {
+        let invalid = |got: &str| GlbInspectFailure {
+            code: "gltf_invalid_bounds",
+            message: format!("{path} exceeds finite f32 metre bounds").into_boxed_str(),
+            path: path.into(),
+            expected: "finite f32 min, max, center, and size extents".into(),
+            got: got.into(),
+            hint: "Scale down extreme vertex coordinates or node transforms so bounds fit finite f32.",
+        };
+        if !min.is_finite() || !max.is_finite() || min.x > max.x || min.y > max.y || min.z > max.z {
+            return Err(invalid("empty or non-finite bounds"));
         }
+        let center = (min + max) * 0.5;
+        let size = max - min;
+        let narrow3 = |v: DVec3| -> Result<[f32; 3], GlbInspectFailure> {
+            // Checked immediately below for finite `f32` range (overflow rounds to ±inf).
+            #[allow(clippy::cast_possible_truncation)]
+            let arr = [v.x as f32, v.y as f32, v.z as f32];
+            if arr.iter().all(|c| c.is_finite()) {
+                Ok(arr)
+            } else {
+                Err(invalid("bounds or size overflowed f32"))
+            }
+        };
+        let min_m = narrow3(min)?;
+        let max_m = narrow3(max)?;
+        let center_m = narrow3(center)?;
+        let size_m = narrow3(size)?;
+        Ok(Self {
+            min_m,
+            max_m,
+            center_m,
+            size_m,
+        })
+    }
+
+    /// Converts a mesh/primitive [`Aabb3d`] into a finite-`f32` [`GlbBoundsSummary`].
+    pub fn try_from_aabb(aabb: Aabb3d, path: &'static str) -> Result<Self, GlbInspectFailure> {
+        if !aabb.is_valid() {
+            return Err(GlbInspectFailure {
+                code: "gltf_invalid_bounds",
+                message: format!("{path} has empty or invalid AABB").into_boxed_str(),
+                path: path.into(),
+                expected: "valid finite AABB".into(),
+                got: "empty or non-finite AABB".into(),
+                hint: "Check vertex coordinates and triangle indices.",
+            });
+        }
+        Self::try_from_min_max_f64(aabb.min.as_dvec3(), aabb.max.as_dvec3(), path)
     }
 }
 
@@ -242,17 +291,19 @@ pub struct GlbMeshSummary {
     pub primitives: Vec<GlbPrimitiveSummary>,
 }
 
-/// One decoded material in [`GlbInspectionReport::materials`].
+/// One authored material in [`GlbInspectionReport::materials`].
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GlbMaterialSummary {
     pub index: u32,
     pub name: Option<String>,
-    pub base_color: [f32; 4],
+    /// Base color `[r, g, b, a]`: RGB channels in sRGB `[0, 1]` (matching `StandardMaterial3d::base_color`) and linear alpha `[0, 1]`.
+    pub base_color_srgb: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
     pub normal_scale: f32,
     pub occlusion_strength: f32,
-    pub emissive: [f32; 3],
+    /// Emissive `[r, g, b]` in sRGB `[0, 1]` (matching `StandardMaterial3d::emissive`).
+    pub emissive_srgb: [f32; 3],
     pub emissive_intensity: f32,
     pub alpha_mode: &'static str,
     pub alpha_cutoff: Option<f32>,
@@ -369,6 +420,8 @@ pub fn summarize_authored_glb(
 ) -> Result<GlbInspectionReport, GlbInspectFailure> {
     let doc = &authored.document;
 
+    let authored_mat_count = doc.authored_material_count.min(doc.materials.len());
+
     let mut total_primitives: u32 = 0;
     let mut total_vertices: u32 = 0;
     let mut total_triangles: u32 = 0;
@@ -388,14 +441,16 @@ pub fn summarize_authored_glb(
         for (pi, sub) in mesh.submeshes.iter().enumerate() {
             let prim_index = to_u32(pi, "primitives")?;
             let material_index = match mat_palette.and_then(|p| p.get(sub.material_slot)).copied() {
-                Some(mat_idx) => Some(to_u32(mat_idx, "primitives.material")?),
-                None => None,
+                Some(mat_idx) if mat_idx < authored_mat_count => {
+                    Some(to_u32(mat_idx, "primitives.material")?)
+                }
+                _ => None,
             };
             primitives.push(GlbPrimitiveSummary {
                 index: prim_index,
                 triangles: sub.index_count / 3,
                 material_index,
-                bounds: GlbBoundsSummary::from_aabb(sub.aabb),
+                bounds: GlbBoundsSummary::try_from_aabb(sub.aabb, "primitives.bounds")?,
             });
         }
 
@@ -405,7 +460,7 @@ pub fn summarize_authored_glb(
             vertices: mesh_verts,
             triangles: mesh_tris,
             index_type: if mesh.indices.is_u16() { "u16" } else { "u32" },
-            bounds: GlbBoundsSummary::from_aabb(mesh.aabb),
+            bounds: GlbBoundsSummary::try_from_aabb(mesh.aabb, "meshes.bounds")?,
             bounding_sphere: GlbSphereSummary {
                 center_m: mesh.bounding_sphere.center.to_array(),
                 radius_m: mesh.bounding_sphere.radius,
@@ -414,8 +469,8 @@ pub fn summarize_authored_glb(
         });
     }
 
-    let mut materials = Vec::with_capacity(doc.materials.len());
-    for (mati, dm) in doc.materials.iter().enumerate() {
+    let mut materials = Vec::with_capacity(authored_mat_count);
+    for (mati, dm) in doc.materials.iter().take(authored_mat_count).enumerate() {
         let index = to_u32(mati, "materials")?;
         let m = &dm.material;
         let (alpha_mode, alpha_cutoff) = match m.alpha_mode {
@@ -429,7 +484,7 @@ pub fn summarize_authored_glb(
         materials.push(GlbMaterialSummary {
             index,
             name: m.label.clone(),
-            base_color: [
+            base_color_srgb: [
                 m.base_color.r,
                 m.base_color.g,
                 m.base_color.b,
@@ -439,7 +494,7 @@ pub fn summarize_authored_glb(
             roughness: m.roughness,
             normal_scale: m.normal_scale,
             occlusion_strength: m.occlusion_strength,
-            emissive: [m.emissive.r, m.emissive.g, m.emissive.b],
+            emissive_srgb: [m.emissive.r, m.emissive.g, m.emissive.b],
             emissive_intensity: m.emissive_intensity,
             alpha_mode,
             alpha_cutoff,
@@ -510,10 +565,13 @@ pub fn summarize_authored_glb(
         });
     }
 
-    // Walk reachable scene nodes in deterministic pre-order from `scene_roots`.
+    // Walk reachable scene nodes in deterministic pre-order from `scene_roots`, accumulating
+    // world-space AABB bounds in `f64` so `f32` overflow on transformed instances is caught
+    // explicitly instead of silently returning `scene_bounds: None`.
     let mut stack: Vec<usize> = doc.scene_roots.iter().copied().rev().collect();
     let mut visited = BTreeSet::new();
-    let mut scene_aabb = Aabb3d::EMPTY;
+    let mut scene_min = DVec3::splat(f64::INFINITY);
+    let mut scene_max = DVec3::splat(f64::NEG_INFINITY);
     let mut has_scene_bounds = false;
     let mut scene_instances: u32 = 0;
     let mut scene_instanced_vertices: u32 = 0;
@@ -543,16 +601,62 @@ pub fn summarize_authored_glb(
                 tris,
                 "totals.scene_instanced_triangles",
             )?;
-            let world_aabb = mesh.aabb.transformed(node.world_matrix);
-            if world_aabb.is_valid() {
-                scene_aabb = scene_aabb.union(world_aabb);
-                has_scene_bounds = true;
+            if !mesh.aabb.is_valid() {
+                return Err(GlbInspectFailure {
+                    code: "gltf_invalid_bounds",
+                    message: format!("meshes[{mesh_idx}] has invalid local AABB").into_boxed_str(),
+                    path: "scene_bounds".into(),
+                    expected: "valid finite mesh bounds".into(),
+                    got: "invalid AABB".into(),
+                    hint: "Check vertex positions and triangle indices.",
+                });
             }
+            let lo = mesh.aabb.min.as_dvec3();
+            let hi = mesh.aabb.max.as_dvec3();
+            let world_m = DMat4::from_cols_array(&node.world_matrix.to_cols_array().map(f64::from));
+            for corner in [
+                DVec3::new(lo.x, lo.y, lo.z),
+                DVec3::new(hi.x, lo.y, lo.z),
+                DVec3::new(lo.x, hi.y, lo.z),
+                DVec3::new(hi.x, hi.y, lo.z),
+                DVec3::new(lo.x, lo.y, hi.z),
+                DVec3::new(hi.x, lo.y, hi.z),
+                DVec3::new(lo.x, hi.y, hi.z),
+                DVec3::new(hi.x, hi.y, hi.z),
+            ] {
+                let w = world_m.transform_point3(corner);
+                if !w.is_finite() {
+                    return Err(GlbInspectFailure {
+                        code: "gltf_invalid_bounds",
+                        message: format!(
+                            "nodes[{node_idx}] world-transformed bounds are non-finite"
+                        )
+                        .into_boxed_str(),
+                        path: "scene_bounds".into(),
+                        expected: "finite f32 world-space bounds".into(),
+                        got: "non-finite world corner".into(),
+                        hint: "Reduce node transform scale or translation.",
+                    });
+                }
+                scene_min = scene_min.min(w);
+                scene_max = scene_max.max(w);
+            }
+            has_scene_bounds = true;
         }
         for &child in node.children.iter().rev() {
             stack.push(child);
         }
     }
+
+    let scene_bounds = if has_scene_bounds {
+        Some(GlbBoundsSummary::try_from_min_max_f64(
+            scene_min,
+            scene_max,
+            "scene_bounds",
+        )?)
+    } else {
+        None
+    };
 
     let totals = GlbTotalsSummary {
         scene_roots: to_u32(doc.scene_roots.len(), "scene_roots")?,
@@ -564,7 +668,7 @@ pub fn summarize_authored_glb(
         triangles: total_triangles,
         scene_instanced_vertices,
         scene_instanced_triangles,
-        materials: to_u32(doc.materials.len(), "materials")?,
+        materials: to_u32(authored_mat_count, "materials")?,
         images: to_u32(doc.images.len(), "images")?,
         decoded_rgba_bytes: decoded_rgba_bytes.to_string(),
         webgl2_2048_safe,
@@ -575,7 +679,7 @@ pub fn summarize_authored_glb(
         sha256,
         admitted: true,
         totals,
-        scene_bounds: has_scene_bounds.then(|| GlbBoundsSummary::from_aabb(scene_aabb)),
+        scene_bounds,
         meshes,
         materials,
         images,

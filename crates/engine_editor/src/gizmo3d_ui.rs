@@ -16,14 +16,16 @@ use egui::{
 };
 use engine_scene::SceneEntityId;
 use engine_scene::command_bus::SceneEdit;
+use engine_scene::document::Space;
 use engine_scene::viewport::geometry3d::{DisplayedView3d, EditorPose3d, PickBox3d, View3d};
 use engine_scene::viewport::gizmo3d::{
     GizmoAxis3d, GizmoDrag3d, GizmoHandle3d, GizmoMode3d, GizmoPlane3d, GizmoReadout3d,
-    GizmoSnap3d, GizmoVisual3d, TransformTarget3d, document_space, project_gizmo3d,
-    resolve_entity_transform_3d,
+    GizmoSnap3d, GizmoVisual3d, TransformTarget3d, document_space, project_gizmo3d_filtered,
+    resolve_entity_transform_3d, writable_handles_for_targets,
 };
 use engine_scene::viewport::studio::GizmoSpace;
-use glam::{DQuat, DVec2, DVec3};
+use engine_scene::viewport::{Camera3dPatch, ViewportOp};
+use glam::{DQuat, DVec2, DVec3, Vec2};
 
 pub use crate::state::CameraRig3d;
 use crate::state::{SimpleTab, StudioState, StudioTool, UiMode};
@@ -80,8 +82,9 @@ pub struct ActiveGizmoGesture3d {
     pub gesture_id: u64,
     /// `studio.undo.origin()` when this drag began, guarding against map switches or discards.
     pub origin: u64,
-    /// Exact `UndoStack` entry ID created/coalesced by this drag (used by `Escape` cancel).
-    pub undo_entry_id: Option<u64>,
+    /// Ordered `UndoStack` entry IDs created by this drag (reverted newest-first by `Escape`
+    /// even if a non-overlapping foreign edit created an intervening history entry mid-drag).
+    pub undo_entry_ids: Vec<u64>,
     /// Latest live readout emitted during this drag.
     pub readout: Option<GizmoReadout3d>,
 }
@@ -95,6 +98,10 @@ pub struct GizmoUiState3d {
     pub hovered_handle: Option<GizmoHandle3d>,
     /// Most recent live drag readout (shown in status HUD while dragging).
     pub last_readout: Option<GizmoReadout3d>,
+    /// Active continuous 3D camera orbit/pan gesture token so drag frames coalesce into one
+    /// `viewport.undo` entry.
+    camera_drag_gesture: Option<u64>,
+    next_camera_gesture: u64,
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -183,14 +190,17 @@ pub fn current_gizmo_visual_3d(studio: &StudioState, rect: Rect) -> Option<Gizmo
         let count = f64::from(u32::try_from(targets.len()).unwrap_or(u32::MAX));
         sum / count
     };
+    let (axes_mask, allow_center) = writable_handles_for_targets(mode, &targets);
     let view = rig_view3d(studio.rig_3d(), rect);
-    project_gizmo3d(
+    project_gizmo3d_filtered(
         &view,
         mode,
         studio.gizmo_space,
         pivot_m,
         primary_target.rotation_xyzw,
         72.0,
+        axes_mask,
+        allow_center,
     )
     .ok()
     .flatten()
@@ -239,7 +249,7 @@ pub fn try_begin_gizmo_drag_3d(
                 drag,
                 gesture_id,
                 origin,
-                undo_entry_id: None,
+                undo_entry_ids: Vec::new(),
                 readout: None,
             });
             true
@@ -314,8 +324,10 @@ pub fn update_gizmo_drag_3d(
             end_active_gesture(studio, ui_state, active.gesture_id);
             return;
         }
-        if active.undo_entry_id.is_none() {
-            active.undo_entry_id = studio.undo.next_undo_id();
+        if let Some(id) = studio.undo.next_undo_id()
+            && active.undo_entry_ids.last().copied() != Some(id)
+        {
+            active.undo_entry_ids.push(id);
         }
         studio.refresh_validation();
     }
@@ -332,24 +344,24 @@ pub fn finish_gizmo_drag_3d(studio: &mut StudioState, ui_state: &mut StudioUiInt
 }
 
 /// Cancels an active 3D gizmo drag on `Escape`, reverting ONLY this gesture's recorded
-/// `UndoStack` entry (`cancel_gesture_entry`) without pushing the cancelled drag onto `Redo`
-/// and leaving unrelated entries intact. Returns `true` if an active 3D gizmo drag was cancelled.
+/// `UndoStack` entries (`cancel_gesture_entry`, newest first) without pushing the cancelled drag
+/// onto `Redo` and leaving unrelated entries intact. Returns `true` if an active 3D gizmo drag
+/// was cancelled.
 pub fn cancel_gizmo_drag_3d(studio: &mut StudioState, ui_state: &mut StudioUiInteraction) -> bool {
     let Some(active) = ui_state.gizmo3d.active_drag.take() else {
         return false;
     };
     end_active_gesture(studio, ui_state, active.gesture_id);
     ui_state.gizmo3d.last_readout = None;
-    if studio.undo.origin() == active.origin
-        && let Some(entry_id) = active.undo_entry_id
-    {
-        match studio.undo.cancel_gesture_entry(
-            entry_id,
+    if studio.undo.origin() == active.origin && !active.undo_entry_ids.is_empty() {
+        match studio.undo.cancel_gesture_entries(
+            &active.undo_entry_ids,
             &mut studio.doc,
             &studio.registry,
             &studio.prefabs,
         ) {
-            Ok(_) => studio.refresh_validation(),
+            Ok(true) => studio.refresh_validation(),
+            Ok(false) => {}
             Err(err) => {
                 studio.last_error_banner = Some(err.to_string());
             }
@@ -402,53 +414,45 @@ pub fn pick_entity_3d_at(
             local_max: DVec3::splat(0.5),
         });
     }
-    ray.closest(&boxes).ok()?.map(|h| h.entity)
+    ray.pick_with_report(&boxes).hit.map(|h| h.entity)
 }
 
-/// Frames the currently selected 3D entity (or all entities / origin if none selected).
+/// Projects `pointer_pts` inside `rect` onto the 2D `z = 0` XY plane in 3D view when the active
+/// document is `Space::TwoD` (where `engine.transform.xy` entities live), returning `None` on
+/// `Space::ThreeD`, outside `rect`, or when the ray misses `[-10_000, 10_000]`.
+pub fn project_pointer_to_2d_plane_in_3d_view(
+    studio: &StudioState,
+    rect: Rect,
+    pointer_pts: Pos2,
+) -> Option<Vec2> {
+    if document_space(&studio.doc) != Space::TwoD || !rect.contains(pointer_pts) {
+        return None;
+    }
+    let view = rig_view3d(studio.rig_3d(), rect);
+    let displayed = view.displayed().ok()?;
+    let ray = displayed.screen_to_ray(to_dvec2(pointer_pts)).ok()??;
+    let hit = ray.plane_hit(DVec3::ZERO, DVec3::Z).ok()??;
+    if !hit.is_finite()
+        || !(-10_000.0..=10_000.0).contains(&hit.x)
+        || !(-10_000.0..=10_000.0).contains(&hit.y)
+    {
+        return None;
+    }
+    // `hit.x` and `hit.y` are finite and bounded to `[-10_000.0, 10_000.0]`.
+    #[allow(clippy::cast_possible_truncation)]
+    let out = Vec2::new(hit.x as f32, hit.y as f32);
+    out.is_finite().then_some(out)
+}
+
+/// Frames the currently selected 3D entity (or all entities / origin if none selected) through
+/// the shared undoable `viewport.set_camera_3d` command bus.
 pub fn frame_selection_3d(studio: &mut StudioState) {
-    let targets = selected_targets_3d(studio);
-    if !targets.is_empty() {
-        let sum = targets
-            .iter()
-            .fold(DVec3::ZERO, |acc, t| acc + t.position_m);
-        let count = f64::from(u32::try_from(targets.len()).unwrap_or(u32::MAX));
-        let center = sum / count;
-        let mut max_r: f64 = 1.5;
-        for t in &targets {
-            let d = (t.position_m - center).length() + t.scale.length() * 0.6;
-            max_r = max_r.max(d);
-        }
-        studio.rig_3d_mut().frame_sphere(center.to_array(), max_r);
-        return;
-    }
-    let all: Vec<TransformTarget3d> = studio
-        .doc
-        .entities
-        .keys()
-        .filter_map(|&id| {
-            resolve_entity_transform_3d(
-                &studio.doc,
-                &studio.registry,
-                &studio.prefabs,
-                document_space(&studio.doc),
-                id,
-            )
-        })
-        .collect();
-    if all.is_empty() {
-        *studio.rig_3d_mut() = CameraRig3d::default();
-    } else {
-        let sum = all.iter().fold(DVec3::ZERO, |acc, t| acc + t.position_m);
-        let count = f64::from(u32::try_from(all.len()).unwrap_or(u32::MAX));
-        let center = sum / count;
-        let mut max_r: f64 = 2.0;
-        for t in &all {
-            let d = (t.position_m - center).length() + 1.0;
-            max_r = max_r.max(d);
-        }
-        studio.rig_3d_mut().frame_sphere(center.to_array(), max_r);
-    }
+    studio.apply_workspace(&[ViewportOp::SetCamera3d {
+        camera: Camera3dPatch {
+            frame_selection: Some(true),
+            ..Default::default()
+        },
+    }]);
 }
 
 /// Draws the interactive 3D viewport stage, ground grid, entity 3D boxes, active 3D gizmo,
@@ -488,12 +492,24 @@ pub fn draw_viewport_stage_3d(
     let shift_held = ctx.input(|i| i.modifiers.shift);
     let cmd_held = ctx.input(|i| i.modifiers.command);
 
-    // 1. Camera wheel dolly, orbit (Secondary or Alt+Primary), and pan (Middle or Space+Primary)
-    if modal_free && response.hovered() {
+    // 1. Camera wheel dolly, orbit (Secondary or Alt+Primary), and pan (Middle or Space+Primary),
+    //    all routed through `ViewportOp::SetCamera3d` on the shared undoable viewport bus.
+    if modal_free && ui_state.gizmo3d.active_drag.is_none() && response.hovered() {
         let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.5 {
             let factor = if scroll_y > 0.0 { 0.88 } else { 1.14 };
-            studio.rig_3d_mut().dolly(factor);
+            let mut next_rig = *studio.rig_3d();
+            next_rig.dolly(factor);
+            let _ = studio.apply_viewport(
+                &[ViewportOp::SetCamera3d {
+                    camera: Camera3dPatch {
+                        distance_m: Some(next_rig.distance_m),
+                        ..Default::default()
+                    },
+                }],
+                studio.view_revision(),
+                false,
+            );
         }
     }
 
@@ -507,14 +523,39 @@ pub fn draw_viewport_stage_3d(
         && (response.dragged_by(PointerButton::Secondary)
             || (alt_held && response.dragged_by(PointerButton::Primary)));
 
-    if is_panning {
+    if response.drag_started() {
+        ui_state.gizmo3d.camera_drag_gesture = None;
+    }
+    if is_panning || is_orbiting {
+        let gesture = *ui_state.gizmo3d.camera_drag_gesture.get_or_insert_with(|| {
+            ui_state.gizmo3d.next_camera_gesture =
+                ui_state.gizmo3d.next_camera_gesture.saturating_add(1);
+            ui_state.gizmo3d.next_camera_gesture
+        });
         let d = response.drag_delta();
-        rig_pan_points(studio.rig_3d_mut(), rect, f64::from(d.x), f64::from(d.y));
-    } else if is_orbiting {
-        let d = response.drag_delta();
-        studio
-            .rig_3d_mut()
-            .orbit(-f64::from(d.x) * 0.0075, -f64::from(d.y) * 0.0075);
+        let mut next_rig = *studio.rig_3d();
+        let patch = if is_panning {
+            rig_pan_points(&mut next_rig, rect, f64::from(d.x), f64::from(d.y));
+            Camera3dPatch {
+                focus_m: Some(next_rig.focus_m),
+                ..Default::default()
+            }
+        } else {
+            next_rig.orbit(-f64::from(d.x) * 0.0075, -f64::from(d.y) * 0.0075);
+            Camera3dPatch {
+                yaw_rad: Some(next_rig.yaw_rad),
+                pitch_rad: Some(next_rig.pitch_rad),
+                ..Default::default()
+            }
+        };
+        let _ = studio.apply_viewport_with_gesture(
+            &[ViewportOp::SetCamera3d { camera: patch }],
+            studio.view_revision(),
+            false,
+            Some(gesture),
+        );
+    } else {
+        ui_state.gizmo3d.camera_drag_gesture = None;
     }
 
     // 2. Pointer hover, gizmo drag start/update, and 3D ray-box selection
@@ -860,7 +901,7 @@ fn draw_gizmo_visual_3d(
     } else {
         Color32::from_rgb(236, 239, 239)
     };
-    if visual.mode == GizmoMode3d::Scale {
+    if visual.mode == GizmoMode3d::Scale && visual.center_radius_pts > 0.0 {
         let r = Rect::from_center_size(center, vec2(11.0, 11.0));
         painter.rect_filled(r, CornerRadius::same(2), center_col);
         painter.rect_stroke(
@@ -869,7 +910,7 @@ fn draw_gizmo_visual_3d(
             Stroke::new(1.5, Color32::from_black_alpha(180)),
             StrokeKind::Outside,
         );
-    } else if visual.mode == GizmoMode3d::Translate {
+    } else if visual.mode == GizmoMode3d::Translate && visual.center_radius_pts > 0.0 {
         painter.circle_filled(center, 5.5, center_col);
         painter.circle_stroke(
             center,

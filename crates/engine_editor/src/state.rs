@@ -1515,6 +1515,7 @@ impl StudioState {
         self.reset_document_history(saved);
         self.view
             .reset(self.doc.game_projection().unwrap_or_default(), &self.doc);
+        self.reconcile_tool_for_active_view();
     }
 
     fn reset_document_history(&mut self, saved: bool) {
@@ -2794,6 +2795,11 @@ impl StudioState {
 
     /// Applies the active map tool (`Brush`, `Eraser`, `Fill`, or `Place` prefab) at `self.cursor_tile` via keyboard.
     pub fn apply_keyboard_map_action(&mut self) -> Result<(), SceneSdkError> {
+        if self.view_3d_active() {
+            self.last_error_banner =
+                Some("2D tile cursor actions are unavailable in 3D view.".to_owned());
+            return Ok(());
+        }
         let world_pos = self.grid_for(&self.active_layer).min(self.cursor_tile);
         match self.active_tool {
             StudioTool::Brush => self.paint_tile_at(self.cursor_tile, None),
@@ -5266,6 +5272,7 @@ impl StudioState {
     /// another ([`Self::sync_layers`]), and a selection that exists.
     pub(crate) fn adopt_replaced_map(&mut self) {
         self.sync_layers();
+        self.reconcile_tool_for_active_view();
         self.secondary_selection.clear();
         self.selected_entity = self
             .selected_entity
@@ -7197,6 +7204,7 @@ end
     /// Executes a `CommandAction` selected from the `Ctrl+P` Command Palette or menu bar.
     pub fn execute_command_action(&mut self, action: CommandAction) {
         use engine_scene::viewport::studio::{Drawer, FileFocus, StudioPatch, Theme};
+        use engine_scene::viewport::{Camera3dPatch, ViewportOp};
         match action {
             CommandAction::OpenStartScreen => self.open_modal(StudioModal::StartScreen),
             CommandAction::LoadSampleScene => self.request_open_sample(),
@@ -7271,16 +7279,6 @@ end
             }
             CommandAction::SelectTool(t) => self.set_workspace(StudioPatch {
                 tool: Some(t.into()),
-                view_3d: match t {
-                    StudioTool::Rotate | StudioTool::Scale => Some(true),
-                    StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill
-                        if engine_scene::viewport::gizmo3d::document_space(&self.doc)
-                            != engine_scene::document::Space::ThreeD =>
-                    {
-                        Some(false)
-                    }
-                    _ => None,
-                },
                 ..Default::default()
             }),
             CommandAction::SelectLayerGround => self.active_layer = "Ground".to_owned(),
@@ -7340,13 +7338,8 @@ end
                 ..Default::default()
             }),
             CommandAction::ToggleView3d => {
-                let next_3d = !self.view_3d_active();
-                let revert_tool = (!next_3d
-                    && matches!(self.active_tool, StudioTool::Rotate | StudioTool::Scale))
-                .then_some(engine_scene::viewport::studio::Tool::Select);
                 self.set_workspace(StudioPatch {
-                    view_3d: Some(next_3d),
-                    tool: revert_tool,
+                    view_3d: Some(!self.view_3d_active()),
                     ..Default::default()
                 });
             }
@@ -7363,12 +7356,12 @@ end
             }
             CommandAction::ResetCameraView => {
                 if self.view_3d_active() {
-                    #[cfg(not(target_family = "wasm"))]
-                    crate::gizmo3d_ui::frame_selection_3d(self);
-                    #[cfg(target_family = "wasm")]
-                    {
-                        *self.rig_3d_mut() = CameraRig3d::default();
-                    }
+                    self.apply_workspace(&[ViewportOp::SetCamera3d {
+                        camera: Camera3dPatch {
+                            frame_selection: Some(true),
+                            ..Default::default()
+                        },
+                    }]);
                 } else {
                     self.focus_camera(Vec2::ZERO);
                     self.pending_fit_to_map = true;
@@ -7745,6 +7738,7 @@ end
         // A backstop: no edit changes a layer list, but a parked map's eyes and locks must
         // never index another list's layers.
         self.sync_layers();
+        self.reconcile_tool_for_active_view();
         // An agent sharing the map may have changed it while it waited in its tab: nothing it
         // deleted stays selected or owns the script pane.
         let exists = |id: &SceneEntityId| self.doc.entities.contains_key(id);
@@ -8373,6 +8367,7 @@ end
             .selected_entity
             .filter(|id| self.doc.entities.contains_key(id));
         self.sync_layers();
+        self.reconcile_tool_for_active_view();
         self.refresh_validation();
         self.autosave_timer_secs = 0.0;
         Ok(())

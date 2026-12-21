@@ -9,7 +9,8 @@ use engine_scene::{
         geometry3d::{Aperture3d, EditorPose3d, View3d},
         gizmo3d::{
             GizmoAxis3d, GizmoDrag3d, GizmoHandle3d, GizmoMode3d, GizmoPlane3d, GizmoSnap3d,
-            metres_per_point_at, project_gizmo3d, resolve_entity_transform_3d,
+            RotationBinding3d, metres_per_point_at, project_gizmo3d, project_gizmo3d_filtered,
+            resolve_entity_transform_3d, writable_handles_for_targets,
         },
         studio::GizmoSpace,
     },
@@ -408,4 +409,272 @@ fn gizmo3d_local_vs_world_frame_and_plane_translate_match_mcp_component_set() {
     assert!((xz_plan.readout.current_position_m[0] - 1.5).abs() < 1e-4);
     assert!(xz_plan.readout.current_position_m[1].abs() < 1e-6);
     assert!((xz_plan.readout.current_position_m[2] + 2.5).abs() < 1e-4);
+}
+
+#[test]
+fn gizmo3d_edge_on_rotate_tangent_matches_plane_hit_and_mirrored_scale_preserves_sign() {
+    let (mut registry, prefabs) = rig_3d_registry();
+    static EXTRA_QUAT_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "aim_offset_quat",
+        label: "Aim Offset",
+        kind: FieldKind::Quat,
+        default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+        ..FieldSpec::BASE
+    }];
+    registry.register(ComponentDescriptor {
+        stable_id: "game.aim_rig",
+        display_name: "Aim Rig",
+        category: "Gameplay",
+        fields: EXTRA_QUAT_FIELDS,
+        default_json: || json!({"aim_offset_quat": [0.0, 0.0, 0.0, 1.0]}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..ComponentDescriptor::BASE
+    });
+
+    // 1. Edge-on rotate ring tangent continuity across the `0.15` grazing threshold (`#5470` Item 3):
+    //    Look at the `+Y` ring around origin from `z = 10.0` at `y = 1.75` (`|ray.y| > 0.15`)
+    //    and `y = 1.25` (`|ray.y| <= 0.15`), dragging `+24 pt` right (`+X`) from the near
+    //    ring point `(0, 0, 1)` — both branches must rotate with the exact same positive sign!
+    let mut doc3d = SceneDocument::new_template("Grazing3d", 32);
+    let e3d = SceneEntityId(1);
+    doc3d.entities.insert(
+        e3d,
+        engine_scene::EntityRecord {
+            id: e3d,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                "game.spatial3d".to_owned(),
+                json!({
+                    "position": [0.0, 0.0, 0.0],
+                    "rotation_xyzw": [0.0, 0.0, 0.0, 1.0],
+                    "scale": [0.5, 0.5, 0.5]
+                }),
+            )]
+            .into(),
+        },
+    );
+    let target3d =
+        resolve_entity_transform_3d(&doc3d, &registry, &prefabs, Space::ThreeD, e3d).unwrap();
+
+    let eval_yaw_sign = |cam_y: f64| -> f64 {
+        let pitch = -libm::atan2(cam_y, 10.0);
+        let hp = 0.5 * pitch;
+        let view = View3d::new(
+            EditorPose3d {
+                position_m: [0.0, cam_y, 10.0],
+                rotation_xyzw: [libm::sin(hp), 0.0, 0.0, libm::cos(hp)],
+            },
+            Aperture3d {
+                origin: DVec2::ZERO,
+                size: DVec2::new(1280.0, 720.0),
+                raster: [1280, 720],
+            },
+        );
+        let disp = view.displayed().unwrap();
+        let near_pt = disp
+            .world_to_screen(DVec3::new(0.0, 0.0, 1.0))
+            .unwrap()
+            .unwrap();
+        let mut drag = GizmoDrag3d::begin(
+            &view,
+            GizmoMode3d::Rotate,
+            GizmoHandle3d::Axis(GizmoAxis3d::Y),
+            GizmoSpace::World,
+            e3d,
+            vec![target3d.clone()],
+            near_pt,
+        )
+        .unwrap()
+        .expect("yaw ring begins");
+        drag.evaluate(
+            &view,
+            near_pt + DVec2::new(24.0, 0.0),
+            GizmoSnap3d::default(),
+        )
+        .unwrap()
+        .unwrap()
+        .readout
+        .delta_angle_deg
+    };
+    let above_threshold = eval_yaw_sign(1.75);
+    let below_threshold = eval_yaw_sign(1.25);
+    assert!(
+        above_threshold > 0.0 && below_threshold > 0.0,
+        "plane-hit ({above_threshold}) and edge-on ({below_threshold}) turn the same direction"
+    );
+
+    // Shrinking a `0.5` 3D scale all the way down clamps cleanly to `SCALE_MIN` (`>= 0.001`)
+    // instead of aborting the drag with `out_of_range` (`#5470` Item 7).
+    let view = default_view();
+    let origin_sc = view
+        .displayed()
+        .unwrap()
+        .world_to_screen(DVec3::ZERO)
+        .unwrap()
+        .unwrap();
+    let mut shrink_drag = GizmoDrag3d::begin(
+        &view,
+        GizmoMode3d::Scale,
+        GizmoHandle3d::Center,
+        GizmoSpace::Local,
+        e3d,
+        vec![target3d],
+        origin_sc,
+    )
+    .unwrap()
+    .unwrap();
+    let shrunk = shrink_drag
+        .evaluate(
+            &view,
+            origin_sc + DVec2::new(-500.0, 500.0),
+            GizmoSnap3d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    for s in shrunk.readout.current_scale {
+        assert!((0.001..=0.0011).contains(&s), "clamped at SCALE_MIN: {s}");
+    }
+    let mut hist3d = UndoStack::new();
+    SceneEdit::execute_all(
+        &shrunk.edits,
+        "Shrink 3D",
+        &mut hist3d,
+        &mut doc3d,
+        &registry,
+        &prefabs,
+        None,
+    )
+    .expect("clamped f32 scale passes FieldKind::Vec3 min: 0.001 check");
+
+    // 2. 2D mirrored entity (`scale_xy: [-1.0, 1.0]`) + non-rotation `aim_offset_quat` (`#5470`
+    //    Items 7, 10 & 12):
+    let mut doc2d = SceneDocument::new_template("Mirrored2d", 32);
+    let e2d = SceneEntityId(2);
+    doc2d.entities.insert(
+        e2d,
+        engine_scene::EntityRecord {
+            id: e2d,
+            extra: Default::default(),
+            prefab: None,
+            components: [
+                (
+                    "engine.transform".to_owned(),
+                    json!({
+                        "xy": [0.0, 0.0],
+                        "z": 0.0,
+                        "rotation_deg": 30.0,
+                        "scale_xy": [-1.0, 1.0]
+                    }),
+                ),
+                (
+                    "game.aim_rig".to_owned(),
+                    json!({ "aim_offset_quat": [0.0, 0.0, 0.0, 1.0] }),
+                ),
+            ]
+            .into(),
+        },
+    );
+    let target2d =
+        resolve_entity_transform_3d(&doc2d, &registry, &prefabs, Space::TwoD, e2d).unwrap();
+    assert!(
+        matches!(
+            target2d.rot_binding,
+            Some(RotationBinding3d::YawZDeg2d { .. })
+        ),
+        "unrelated FieldKind::Quat `aim_offset_quat` must not hijack entity rotation: {:?}",
+        target2d.rot_binding
+    );
+
+    let (rot_axes, rot_center) =
+        writable_handles_for_targets(GizmoMode3d::Rotate, std::slice::from_ref(&target2d));
+    assert_eq!(rot_axes, [false, false, true]);
+    assert!(!rot_center);
+    let rot_vis = project_gizmo3d_filtered(
+        &view,
+        GizmoMode3d::Rotate,
+        GizmoSpace::Local,
+        target2d.position_m,
+        target2d.rotation_xyzw,
+        72.0,
+        rot_axes,
+        rot_center,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rot_vis.rings.len(), 1);
+    assert_eq!(rot_vis.rings[0].axis, GizmoAxis3d::Z);
+    assert!(
+        GizmoDrag3d::begin(
+            &view,
+            GizmoMode3d::Rotate,
+            GizmoHandle3d::Axis(GizmoAxis3d::X),
+            GizmoSpace::Local,
+            e2d,
+            vec![target2d.clone()],
+            origin_sc,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    let (scale_axes, scale_center) =
+        writable_handles_for_targets(GizmoMode3d::Scale, std::slice::from_ref(&target2d));
+    assert_eq!(scale_axes, [true, true, false]);
+    assert!(scale_center);
+    assert!(
+        GizmoDrag3d::begin(
+            &view,
+            GizmoMode3d::Scale,
+            GizmoHandle3d::Axis(GizmoAxis3d::Z),
+            GizmoSpace::Local,
+            e2d,
+            vec![target2d.clone()],
+            origin_sc,
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    let mut center_scale = GizmoDrag3d::begin(
+        &view,
+        GizmoMode3d::Scale,
+        GizmoHandle3d::Center,
+        GizmoSpace::Local,
+        e2d,
+        vec![target2d],
+        origin_sc,
+    )
+    .unwrap()
+    .unwrap();
+    let plan2d = center_scale
+        .evaluate(
+            &view,
+            origin_sc + DVec2::new(60.0, -60.0),
+            GizmoSnap3d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!((plan2d.readout.current_scale[0] + 2.0).abs() < 1e-5);
+    assert!((plan2d.readout.current_scale[1] - 2.0).abs() < 1e-5);
+    assert_eq!(plan2d.readout.current_scale[2], 1.0);
+    assert_eq!(plan2d.readout.scale_factor[2], 1.0);
+}
+
+#[test]
+fn document_space_delegates_to_scene_space_policy() {
+    use engine_scene::viewport::gizmo3d::document_space;
+
+    let doc_2d = SceneDocument::new_template("meadow", 32);
+    assert_eq!(document_space(&doc_2d), Space::TwoD);
+
+    let doc_3d = SceneDocument::new_3d("arena");
+    assert_eq!(document_space(&doc_3d), Space::ThreeD);
+
+    let mut legacy_conflict = SceneDocument::new_template("legacy", 32);
+    legacy_conflict.schema_version = 3;
+    legacy_conflict
+        .properties
+        .insert("space".into(), json!("3d"));
+    assert_eq!(document_space(&legacy_conflict), Space::TwoD);
 }

@@ -24,25 +24,33 @@ All notable changes to the engine repository are documented in this file.
     mesh/primitive vertex and triangle counts, PBR materials and decoded image
     dimensions (with `<= 2048 px` WebGL2 budget badges), node hierarchy,
     `ignored_gltf_feature` diagnostics, and structured refusals.
-  - Over MCP (`+0 B` on `Surface::Legacy` single-page `tools/list`),
+  - Over MCP (`<= 0 B` net on `Surface::Legacy` single-page `tools/list`),
     `viewport.studio` previews, applies and undoes `tool: "rotate" | "scale"`,
     `gizmo_space: "local" | "world"` and `view_3d: true | false`,
+    `viewport.set_camera_3d` previews, applies and undoes `focus_m`, `yaw_rad`,
+    `pitch_rad`, `distance_m` and `frame_selection: true` (matching Studio's
+    coalesced 3D orbit/pan/dolly gestures and `Home` framing),
+    `viewport {}` publishes top-level `camera_3d` and `camera_3d_schema`,
     `display.studio` publishes `selection.gizmo_space`, `viewport.view_3d`,
     `viewport.view_3d_active` and `viewport.pose_3d` (`position_m`,
-    `rotation_xyzw`, `focus_m`, `distance_m`),
+    `rotation_xyzw`, `focus_m`, `yaw_rad`, `pitch_rad`, `distance_m`),
     `project_files` lists `.glb` assets as `kind: "glb"`, and the new read-only
-    `glb_inspect` specialist (discoverable via `tool_search` and `docs_search`)
+    `glb_inspect` specialist (discoverable via `tool_search` and `docs_search`,
+    bounded at `1 MiB` serialized reply bytes via `glb_report_too_large`)
     returns the exact fixed-width `GlbInspectionReport` and structured refusals
     Studio's `.glb` Inspector uses.
   - **Rust API compatibility.** `engine_mesh` adds `gltf_loader::inspect`
     (`GlbInspectionReport`, `GlbInspectFailure`, `inspect_authored_glb`,
     `inspect_authored_glb_with_document`, `summarize_authored_glb`,
     `extract_wireframe_segments`); `engine_scene` adds `viewport::gizmo3d`,
-    `ProjectItemKind::Model3d`, `studio::Tool::{Rotate, Scale}`,
-    `studio::GizmoSpace`, and `StudioControls::{gizmo_space, view_3d}` /
+    `Camera3dState`, `Camera3dPatch`, `ViewportOp::SetCamera3d`,
+    `UndoStack::cancel_gesture_entries`, `ProjectItemKind::Model3d`,
+    `studio::Tool::{Rotate, Scale}`, `studio::GizmoSpace`, and
+    `StudioControls::{gizmo_space, view_3d}` /
     `StudioPatch::{gizmo_space, view_3d}`; `engine_editor` adds `gizmo3d_ui`,
     `glb_inspector`, `CameraRig3d`, `StudioTool::{Rotate, Scale}`, and
-    `CommandAction::{ToggleView3d, ToggleGizmoSpace}`. Project files and 2D
+    `CommandAction::{ToggleView3d, ToggleGizmoSpace}` (removing GUI-only
+    `StudioState::rig_3d_mut` in favor of shared `ViewportOp::SetCamera3d`). Project files and 2D
     scene/prefab schemas are unchanged.
 - Maps are now version 4 and prefabs version 3. Both can record the space they were
   made in, `2d` or `3d`, ahead of 3D scenes. The [upgrade](docs/project-upgrades.md)

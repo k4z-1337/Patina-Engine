@@ -223,8 +223,8 @@ impl ArchiveSession {
     }
 }
 pub fn tools() -> Vec<Tool> {
-    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
-    let rev = json!({"type":"string","pattern":"^(0|[1-9][0-9]{0,19})$"});
+    let empty = json!({"type":"object","additionalProperties":false});
+    let rev = json!({"type":"string"});
     let expected = json!({"type":"object","properties":{"expected_revision":rev},"required":["expected_revision"],"additionalProperties":false});
     let label = json!({"type":"object","properties":{"op":{"const":"save.label.set"},"value":{"type":"string","maxLength":256}},"required":["op","value"],"additionalProperties":false});
     let import = json!({"type":"object","properties":{"op":{"const":"save.import"},"file":{"type":"string"}},"required":["op","file"],"additionalProperties":false});

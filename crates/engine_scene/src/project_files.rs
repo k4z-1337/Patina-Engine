@@ -681,11 +681,8 @@ impl ProjectExplorerState {
             let mut acc = "Models".to_owned();
             for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
                 acc = format!("{acc}/{seg}");
-                if !self.folders.contains(&acc) {
-                    self.folders.push(acc.clone());
-                    self.expanded_folders.insert(acc.clone());
-                }
             }
+            self.add_model_folder(&acc);
             acc
         };
         self.entries.insert(
@@ -700,6 +697,42 @@ impl ProjectExplorerState {
                 is_missing: false,
             },
         );
+    }
+
+    /// Lists the model subfolder `folder` (`"Models/props/crates"`) and every folder above it,
+    /// keeping `Models/*` subfolders right after `"Models"` (before `"Libraries"`) in segment-sorted
+    /// tree order.
+    fn add_model_folder(&mut self, folder: &str) {
+        if folder == "Models" || self.folders.iter().any(|f| f == folder) {
+            return;
+        }
+        let mut models: Vec<String> = Vec::new();
+        self.folders.retain(|f| {
+            let is_sub = f.starts_with("Models/");
+            if is_sub {
+                models.push(f.clone());
+            }
+            !is_sub
+        });
+        let mut at = folder;
+        loop {
+            if !models.iter().any(|f| f == at) {
+                models.push(at.to_owned());
+                self.expanded_folders.insert(at.to_owned());
+            }
+            match at.rsplit_once('/') {
+                Some((up, _)) if up != "Models" => at = up,
+                _ => break,
+            }
+        }
+        models.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        let start = self
+            .folders
+            .iter()
+            .position(|f| f == "Models")
+            .map_or(self.folders.len(), |i| i + 1);
+        self.folders.splice(start..start, models);
+        self.expanded_folders.insert("Models".to_owned());
     }
 
     /// Lists the library folder `folder` (`"Libraries/village/npc"`) and every folder above it,
@@ -926,8 +959,9 @@ impl ProjectExplorerState {
                 folder_children.clone()
             };
 
-            if folder.starts_with("Libraries/") {
-                // A library is its scripts: one whose last script left the project is gone too.
+            if folder.starts_with("Libraries/") || folder.starts_with("Models/") {
+                // Dynamic subfolders under `Libraries/` and `Models/` show only while populated
+                // and while their ancestor folders are expanded.
                 let below = format!("{folder}/");
                 if !self
                     .entries

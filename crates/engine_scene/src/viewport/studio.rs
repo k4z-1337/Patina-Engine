@@ -44,7 +44,9 @@ choices!(Drawer { Closed => "closed", Problems => "problems", Console => "consol
 choices!(Window { Normal => "normal", Maximized => "maximized", Minimized => "minimized" });
 choices!(Zoom { Full => "100%", Overview => "50%", Double => "200%", Triple => "300%", Quad => "400%" });
 
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 

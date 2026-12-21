@@ -5,14 +5,16 @@
 use egui::{Pos2, Rect, vec2};
 use engine_editor::gizmo3d_ui::{
     cancel_gizmo_drag_3d, current_gizmo_visual_3d, finish_gizmo_drag_3d, pick_entity_3d_at,
-    try_begin_gizmo_drag_3d, update_gizmo_drag_3d,
+    project_pointer_to_2d_plane_in_3d_view, try_begin_gizmo_drag_3d, update_gizmo_drag_3d,
 };
 use engine_editor::glb_inspector::load_project_glb_preview;
 use engine_editor::ui::{StudioUiInteraction, draw_studio_ui};
 use engine_editor::{CommandAction, GizmoSpace, ProjectItemKind, StudioState, StudioTool};
 use engine_scene::SceneEntityId;
+use engine_scene::command_bus::SceneEdit;
 use engine_scene::project_files::OpenTabKind;
 use engine_scene::registry::{ComponentDescriptor, EditPolicy, FieldKind, FieldSpec, Spaces};
+use engine_scene::viewport::ViewportOp;
 use engine_scene::viewport::gizmo3d::{
     GizmoAxis3d, GizmoHandle3d, document_space, resolve_entity_transform_3d,
 };
@@ -379,6 +381,163 @@ fn studio_3d_gizmo_translate_rotate_scale_coalesce_undo_and_escape_cancel() {
     assert!(
         scaled.x > 1.2 && (scaled.x - scaled.y).abs() < 1e-5 && (scaled.y - scaled.z).abs() < 1e-5
     );
+
+    // 4. Shared undoable 3D camera (`ResetCameraView` / `Home` -> `ViewportOp::SetCamera3d`,
+    //    `#5470` Item 1): framing selection advances `view_revision` and undoes via `ViewportOp::Undo`!
+    let cam_before_home = studio.rig_3d().state();
+    let vrev_before_home = studio.view_revision();
+    studio.execute_command_action(CommandAction::ResetCameraView);
+    assert!(studio.view_revision() > vrev_before_home);
+    assert_ne!(studio.rig_3d().state(), cam_before_home);
+    studio
+        .apply_viewport(&[ViewportOp::Undo {}], studio.view_revision(), false)
+        .unwrap();
+    assert_eq!(studio.rig_3d().state(), cam_before_home);
+
+    // 5. Multi-entry `Escape` cancel when an unrelated foreign edit lands mid-drag (`#5470` Item 4):
+    let other_entity = SceneEntityId(100);
+    studio.doc.entities.insert(
+        other_entity,
+        engine_scene::EntityRecord {
+            id: other_entity,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                TEST_3D_COMP.to_owned(),
+                json!({
+                    "position_m": [4.0, 0.0, 0.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "scale": [1.0, 1.0, 1.0],
+                    "mesh_asset": "models/crate.glb"
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    studio.select_entity(Some(entity), false);
+    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Move));
+    let pos_before_multi_cancel = resolve_entity_transform_3d(
+        &studio.doc,
+        &studio.registry,
+        &studio.prefabs,
+        document_space(&studio.doc),
+        entity,
+    )
+    .unwrap()
+    .position_m;
+    let vis_m = current_gizmo_visual_3d(&studio, rect).unwrap();
+    let x_ax_m = vis_m
+        .axes
+        .iter()
+        .find(|a| a.axis == GizmoAxis3d::X)
+        .unwrap();
+    let grab_m = x_ax_m.origin_screen.lerp(x_ax_m.tip_screen, 0.75);
+    let dir_m = (x_ax_m.tip_screen - x_ax_m.origin_screen).normalize();
+    assert!(try_begin_gizmo_drag_3d(
+        &mut studio,
+        &mut ui_state,
+        rect,
+        grab_m
+    ));
+    update_gizmo_drag_3d(
+        &mut studio,
+        &mut ui_state,
+        rect,
+        grab_m + dir_m * 18.0,
+        false,
+    );
+
+    // Foreign actor edits `other_entity` mid-drag, splitting Studio's drag across 2 undo entries!
+    studio.undo.set_actor("stdio:helper");
+    SceneEdit::Set {
+        entity: other_entity,
+        component: TEST_3D_COMP.to_owned(),
+        field: "position_m".to_owned(),
+        value: json!([4.0, 3.0, 0.0]),
+    }
+    .execute(
+        &mut studio.undo,
+        &mut studio.doc,
+        &studio.registry,
+        &studio.prefabs,
+        None,
+    )
+    .unwrap();
+    studio.undo.set_actor(engine_scene::actor::STUDIO);
+
+    // Frame 2 of Studio's drag creates a second `UndoStack` entry for this gesture.
+    update_gizmo_drag_3d(
+        &mut studio,
+        &mut ui_state,
+        rect,
+        grab_m + dir_m * 36.0,
+        false,
+    );
+    assert_eq!(
+        ui_state
+            .gizmo3d
+            .active_drag
+            .as_ref()
+            .unwrap()
+            .undo_entry_ids
+            .len(),
+        2
+    );
+
+    // `Escape` reverts BOTH drag entries while preserving `stdio:helper`'s edit and `redo_len == 0`!
+    assert!(cancel_gizmo_drag_3d(&mut studio, &mut ui_state));
+    assert_eq!(studio.undo.redo_len(), 0);
+    let pos_after_multi_cancel = resolve_entity_transform_3d(
+        &studio.doc,
+        &studio.registry,
+        &studio.prefabs,
+        document_space(&studio.doc),
+        entity,
+    )
+    .unwrap()
+    .position_m;
+    assert!((pos_after_multi_cancel - pos_before_multi_cancel).length() < 1e-5);
+    assert_eq!(
+        studio.doc.entities[&other_entity].components[TEST_3D_COMP]["position_m"],
+        json!([4.0, 3.0, 0.0])
+    );
+
+    // 6. Out-of-bounds entity (`> 10,000 m`) is skipped by `pick_with_report` without disabling
+    //    3D picking (`#5470` Item 6), and `Enter` / 2D cursor actions are blocked in 3D view
+    //    (`#5470` Items 5 & 11)!
+    let far_entity = SceneEntityId(101);
+    studio.doc.entities.insert(
+        far_entity,
+        engine_scene::EntityRecord {
+            id: far_entity,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                TEST_3D_COMP.to_owned(),
+                json!({
+                    "position_m": [50_000.0, 0.0, 0.0],
+                    "rotation": [0.0, 0.0, 0.0, 1.0],
+                    "scale": [1.0, 1.0, 1.0],
+                    "mesh_asset": "models/crate.glb"
+                }),
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    studio.select_entity(Some(other_entity), false);
+    studio.execute_command_action(CommandAction::ResetCameraView);
+    assert_eq!(pick_entity_3d_at(&studio, rect, center), Some(other_entity));
+    assert!(project_pointer_to_2d_plane_in_3d_view(&studio, rect, rect.center()).is_some());
+
+    let entity_count_before_enter = studio.doc.entities.len();
+    studio.apply_keyboard_map_action().unwrap();
+    assert_eq!(
+        studio.doc.entities.len(),
+        entity_count_before_enter,
+        "2D keyboard cursor action must not spawn at hidden cursor_tile in 3D view"
+    );
 }
 
 #[test]
@@ -404,7 +563,26 @@ fn studio_files_and_glb_inspector_tab_render_valid_and_refused_glb_models() {
     let mut studio = StudioState::new_with_sample();
     studio.open_project_directory(root).unwrap();
 
-    // 1. Project Files discovers both `.glb` files as `ProjectItemKind::Model3d`!
+    // 1. Project Files discovers both `.glb` files as `ProjectItemKind::Model3d`, and moving a
+    //    `.glb` into a subfolder updates `parent_folder` and `folders` cleanly (`#5470` Item 9)!
+    assert_eq!(
+        studio.files.entries.get("models/crate.glb").map(|e| e.kind),
+        Some(ProjectItemKind::Model3d)
+    );
+    std::fs::create_dir_all(root.join("models/props")).unwrap();
+    studio
+        .rename_or_move_project_file("models/crate.glb", "models/props/crate.glb")
+        .unwrap();
+    assert_eq!(
+        studio
+            .files
+            .entries
+            .get("models/props/crate.glb")
+            .map(|e| e.parent_folder.as_str()),
+        Some("Models/props")
+    );
+    assert!(studio.files.folders.iter().any(|f| f == "Models/props"));
+    studio.undo_file_operation().unwrap();
     assert_eq!(
         studio.files.entries.get("models/crate.glb").map(|e| e.kind),
         Some(ProjectItemKind::Model3d)

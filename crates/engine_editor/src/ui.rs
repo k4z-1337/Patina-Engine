@@ -437,21 +437,29 @@ fn draw_studio_ui_frame(
     }
 
     draw_title_menu_bar(root_ui, studio, ui_state);
-    let drop_world = ui_state
-        .viewport_rect
-        .and_then(|rect| {
-            ctx.input(|i| i.pointer.latest_pos())
-                .filter(|p| rect.contains(*p))
-                .map(|p| {
-                    let scale = ctx.pixels_per_point();
-                    studio.camera().screen_to_world(
-                        Vec2::new(p.x - rect.min.x, p.y - rect.min.y) * scale,
-                        Vec2::new(rect.width(), rect.height()) * scale,
-                        studio.doc.tile_size.max(1) as f32,
-                    )
-                })
+    let drop_world = if studio.view_3d_active() && studio.pie.is_none() {
+        ui_state.viewport_rect.and_then(|rect| {
+            ctx.input(|i| i.pointer.latest_pos()).and_then(|p| {
+                crate::gizmo3d_ui::project_pointer_to_2d_plane_in_3d_view(studio, rect, p)
+            })
         })
-        .or(ui_state.hovered_world_pos);
+    } else {
+        ui_state
+            .viewport_rect
+            .and_then(|rect| {
+                ctx.input(|i| i.pointer.latest_pos())
+                    .filter(|p| rect.contains(*p))
+                    .map(|p| {
+                        let scale = ctx.pixels_per_point();
+                        studio.camera().screen_to_world(
+                            Vec2::new(p.x - rect.min.x, p.y - rect.min.y) * scale,
+                            Vec2::new(rect.width(), rect.height()) * scale,
+                            studio.doc.tile_size.max(1) as f32,
+                        )
+                    })
+            })
+            .or(ui_state.hovered_world_pos)
+    };
     ui_state
         .sprite_import
         .show(&ctx, studio, dt_secs, drop_world);
@@ -538,12 +546,41 @@ fn draw_studio_ui_frame(
         }
         ui_state.last_painted_tile = None;
         ui_state.dragging_entity = None;
-        if ui_state.dragging_prefab.is_some()
-            && let (Some(pid), Some(world_pos)) =
-                (ui_state.dragging_prefab.take(), ui_state.hovered_world_pos)
-            && let Err(error) = studio.place_prefab_at(&pid, world_pos)
-        {
-            studio.last_error_banner = Some(error.to_string());
+        if let Some(pid) = ui_state.dragging_prefab.take() {
+            let drop_pos = if studio.view_3d_active() && studio.pie.is_none() {
+                ui_state.hovered_world_pos.or_else(|| {
+                    let rect = ui_state.viewport_rect?;
+                    let p = ctx.input(|i| i.pointer.latest_pos())?;
+                    crate::gizmo3d_ui::project_pointer_to_2d_plane_in_3d_view(studio, rect, p)
+                })
+            } else {
+                ui_state.hovered_world_pos
+            };
+            if let Some(world_pos) = drop_pos {
+                if let Err(error) = studio.place_prefab_at(&pid, world_pos) {
+                    studio.last_error_banner = Some(error.to_string());
+                }
+            } else if studio.view_3d_active()
+                && ui_state.viewport_rect.is_some_and(|r| {
+                    ctx.input(|i| i.pointer.latest_pos().is_some_and(|p| r.contains(p)))
+                })
+            {
+                if let Some(prefab) = studio.prefabs.get(&pid)
+                    && let Err(error) = prefab.require_2d()
+                {
+                    studio.last_error_banner = Some(error.to_string());
+                } else {
+                    studio.last_error_banner = Some(
+                        if engine_scene::viewport::gizmo3d::document_space(&studio.doc)
+                            == engine_scene::document::Space::ThreeD
+                        {
+                            "2D prefab placement is unavailable in a 3D scene.".to_owned()
+                        } else {
+                            "Point the 3D camera ray at the XY plane (z = 0) within ±10,000 to drop a prefab.".to_owned()
+                        },
+                    );
+                }
+            }
         }
     }
     status.finish(studio, ui_state);
@@ -839,17 +876,32 @@ fn handle_global_shortcuts(
                     && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
                 {
                     let _ = studio.delete_selected_entity();
-                } else if map_canvas_focused && i.key_pressed(Key::ArrowLeft) {
+                } else if map_canvas_focused
+                    && !studio.view_3d_active()
+                    && i.key_pressed(Key::ArrowLeft)
+                {
                     studio.move_cursor_tile(IVec2::new(-1, 0));
-                } else if map_canvas_focused && i.key_pressed(Key::ArrowRight) {
+                } else if map_canvas_focused
+                    && !studio.view_3d_active()
+                    && i.key_pressed(Key::ArrowRight)
+                {
                     studio.move_cursor_tile(IVec2::new(1, 0));
-                } else if map_canvas_focused && i.key_pressed(Key::ArrowUp) {
+                } else if map_canvas_focused
+                    && !studio.view_3d_active()
+                    && i.key_pressed(Key::ArrowUp)
+                {
                     studio.move_cursor_tile(IVec2::new(0, -1));
-                } else if map_canvas_focused && i.key_pressed(Key::ArrowDown) {
+                } else if map_canvas_focused
+                    && !studio.view_3d_active()
+                    && i.key_pressed(Key::ArrowDown)
+                {
                     studio.move_cursor_tile(IVec2::new(0, 1));
-                } else if map_canvas_focused && i.key_pressed(Key::Enter) {
+                } else if map_canvas_focused
+                    && !studio.view_3d_active()
+                    && i.key_pressed(Key::Enter)
+                {
                     let _ = studio.apply_keyboard_map_action();
-                } else {
+                } else if !studio.view_3d_active() {
                     for (k, tid) in [
                         (Key::Num1, 1),
                         (Key::Num2, 2),
@@ -3546,6 +3598,15 @@ fn draw_central_workspace(
 
             if studio.view_3d_active() && studio.pie.is_none() {
                 ui_state.viewport_rect = Some(rect);
+                let pointer_3d = response.hover_pos().or_else(|| {
+                    ui_state
+                        .dragging_prefab
+                        .as_ref()
+                        .and_then(|_| ctx.input(|i| i.pointer.latest_pos()))
+                });
+                ui_state.hovered_world_pos = pointer_3d.and_then(|hp| {
+                    crate::gizmo3d_ui::project_pointer_to_2d_plane_in_3d_view(studio, rect, hp)
+                });
                 crate::gizmo3d_ui::draw_viewport_stage_3d(
                     ui, ctx, rect, &response, studio, ui_state,
                 );

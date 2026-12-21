@@ -1352,8 +1352,47 @@ impl ComponentRegistry {
     /// The transient viewport command vocabulary is common to every map.
     /// Keep it separate from components that can be attached and saved.
     #[must_use]
+    pub fn camera_3d_schema() -> Value {
+        use crate::viewport::{
+            CAMERA_3D_FOCUS_LIMIT_M, CAMERA_3D_MAX_DISTANCE_M, CAMERA_3D_MIN_DISTANCE_M,
+            CAMERA_3D_PITCH_LIMIT_RAD,
+        };
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+                "focus_m": {
+                    "type": "array",
+                    "minItems": 3,
+                    "maxItems": 3,
+                    "items": {
+                        "type": "number",
+                        "minimum": -CAMERA_3D_FOCUS_LIMIT_M,
+                        "maximum": CAMERA_3D_FOCUS_LIMIT_M
+                    }
+                },
+                "yaw_rad": { "type": "number" },
+                "pitch_rad": {
+                    "type": "number",
+                    "minimum": -CAMERA_3D_PITCH_LIMIT_RAD,
+                    "maximum": CAMERA_3D_PITCH_LIMIT_RAD
+                },
+                "distance_m": {
+                    "type": "number",
+                    "minimum": CAMERA_3D_MIN_DISTANCE_M,
+                    "maximum": CAMERA_3D_MAX_DISTANCE_M
+                },
+                "frame_selection": { "const": true }
+            }
+        })
+    }
+
+    #[must_use]
     pub fn viewport_ops_schema() -> Value {
-        use crate::viewport::{DiagnosticsMode, GridProjection, MAX_OPS, ViewportOp};
+        use crate::viewport::{
+            Camera3dPatch, DiagnosticsMode, GridProjection, MAX_OPS, ViewportOp,
+        };
         let id = |op: ViewportOp| json!(op)["op"].take();
         json!({"type":"array", "minItems":1, "maxItems":MAX_OPS, "items":{"type":"object","oneOf":[
             {"additionalProperties":false,
@@ -1373,7 +1412,12 @@ impl ComponentRegistry {
              "properties":{
                 "op":{"const":id(ViewportOp::Studio { controls: Default::default() })},
                 "controls":{"type":"object","minProperties":1}
-             }, "required":["op","controls"]}
+             }, "required":["op","controls"]},
+            {"additionalProperties":false,
+             "properties":{
+                "op":{"const":id(ViewportOp::SetCamera3d { camera: Camera3dPatch::default() })},
+                "camera":{"type":"object","minProperties":1}
+             }, "required":["op","camera"]}
         ]}})
     }
 

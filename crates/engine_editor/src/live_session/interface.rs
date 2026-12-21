@@ -40,7 +40,7 @@ fn modal(value: &StudioModal) -> &'static str {
 }
 
 impl StudioState {
-    pub(crate) fn publish_display(&mut self, snapshot: Snapshot, ui: &StudioUiInteraction) {
+    pub fn publish_display(&mut self, snapshot: Snapshot, ui: &StudioUiInteraction) {
         self.presented = Some(Box::new(Presented {
             stats: snapshot,
             origin: self.undo.origin(),
@@ -120,6 +120,8 @@ impl Presented {
                 "position_m":pose_3d.position_m,
                 "rotation_xyzw":pose_3d.rotation_xyzw,
                 "focus_m":s.rig_3d().focus_m,
+                "yaw_rad":s.rig_3d().yaw_rad,
+                "pitch_rad":s.rig_3d().pitch_rad,
                 "distance_m":s.rig_3d().distance_m,
             },
         });

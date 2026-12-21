@@ -148,8 +148,27 @@ fn glb_inspect_discovery_files_and_studio_parity_with_zero_legacy_budget_growth(
             .any(|m| m["tool"] == "viewport"),
         "{gizmo_doc}"
     );
+    for (needle, expected_tool) in [
+        ("gltf_required_extension", "glb_inspect"),
+        ("unsupported_gltf_texcoord", "glb_inspect"),
+        ("glb_length_mismatch", "glb_inspect"),
+        ("glb_report_too_large", "glb_inspect"),
+        ("viewport.set_camera_3d", "viewport"),
+        ("invalid_camera_3d", "viewport"),
+    ] {
+        let hit = wf.call("docs_search", json!({"query": needle}), true);
+        assert!(
+            hit["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["tool"] == expected_tool),
+            "docs_search missing `{needle}` on `{expected_tool}`: {hit}"
+        );
+    }
 
-    // 2. `project_files` lists `.glb` models with `kind: "glb"`, and `project_file_edit` renames & undoes `.glb`!
+    // 2. `project_files` lists `.glb` models with `kind: "glb"`, and `project_file_edit` renames,
+    //    moves between subfolders (`#5470` Item 9), and undoes `.glb`!
     let files = wf.call("project_files", json!({}), true);
     let entries = files["entries"].as_array().unwrap();
     assert!(
@@ -159,10 +178,44 @@ fn glb_inspect_discovery_files_and_studio_parity_with_zero_legacy_budget_growth(
         "{files}"
     );
 
+    fs::create_dir_all(root.join("models/props")).unwrap();
     let rev = wf.call("session_info", json!({}), true)["revision"]
         .as_str()
         .unwrap()
         .to_owned();
+    let moved = wf.call(
+        "project_file_edit",
+        json!({
+            "op": "move",
+            "path": "models/pillar.glb",
+            "folder": "models/props",
+            "expected_revision": rev,
+            "dry_run": false
+        }),
+        true,
+    );
+    assert_eq!(moved["new_path"], "models/props/pillar.glb");
+    assert!(root.join("models/props/pillar.glb").is_file());
+    let files_after_move = wf.call("project_files", json!({}), true);
+    assert!(
+        files_after_move["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["path"] == "models/props/pillar.glb" && f["folder"] == "Models/props"),
+        "{files_after_move}"
+    );
+    wf.call(
+        "project_file_edit",
+        json!({
+            "op": "undo",
+            "expected_revision": rev,
+            "dry_run": false
+        }),
+        true,
+    );
+    assert!(root.join("models/pillar.glb").is_file());
+
     let renamed = wf.call(
         "project_file_edit",
         json!({
@@ -198,9 +251,65 @@ fn glb_inspect_discovery_files_and_studio_parity_with_zero_legacy_budget_growth(
     assert_eq!(mcp_report["diagnostics"][0]["code"], "ignored_gltf_feature");
     assert_eq!(mcp_report["diagnostics"][0]["feature"], "cameras");
 
-    // 4. Structured refusals (`unsupported_gltf_feature`, `path_outside_project`, `glb_not_found`, `not_a_glb_file`).
+    // 4. Structured refusals (`unsupported_gltf_feature`, `path_outside_project`, `glb_not_found`,
+    //    `not_a_glb_file`, and `glb_report_too_large` 1 MiB reply budget `#5470` Item 13).
+    let mut big_meta_glb = build_test_glb(false, false);
+    {
+        // Build an admitted `.glb` with 400 named nodes (~1.4 MiB JSON report > 1 MiB reply cap).
+        let long_name = "N".repeat(3_500);
+        let nodes: Vec<Value> = (0..400)
+            .map(|i| {
+                if i == 0 {
+                    json!({ "name": long_name, "mesh": 0 })
+                } else {
+                    json!({ "name": long_name })
+                }
+            })
+            .collect();
+        let root_roots: Vec<usize> = (0..400).collect();
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut bin = Vec::with_capacity(36);
+        for p in positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": root_roots }],
+            "nodes": nodes,
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3"
+            }]
+        });
+        let mut jb = serde_json::to_vec(&doc).unwrap();
+        while !jb.len().is_multiple_of(4) {
+            jb.push(b' ');
+        }
+        let total = 12 + 8 + jb.len() + 8 + bin.len();
+        big_meta_glb.clear();
+        big_meta_glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+        big_meta_glb.extend_from_slice(&2_u32.to_le_bytes());
+        big_meta_glb.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
+        big_meta_glb.extend_from_slice(&u32::try_from(jb.len()).unwrap().to_le_bytes());
+        big_meta_glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        big_meta_glb.extend_from_slice(&jb);
+        big_meta_glb.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+        big_meta_glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        big_meta_glb.extend_from_slice(&bin);
+    }
+    fs::write(root.join("models/huge_report.glb"), big_meta_glb).unwrap();
+
     for (bad_path, expected_code) in [
         ("models/skinned.glb", "unsupported_gltf_feature"),
+        ("models/huge_report.glb", "glb_report_too_large"),
         ("../outside.glb", "path_outside_project"),
         ("models/missing.glb", "glb_not_found"),
         ("map.scene.json", "not_a_glb_file"),
@@ -360,8 +469,10 @@ fn hosted_studio_3d_gizmo_controls_read_write_undo_and_mid_drag_conflict_parity(
 
     let mut writer = SharedBridgeClient::connect(&mut studio, &sessions, "gizmo-agent", true);
 
-    // 1. Agent previews (`dry_run: true`), commits, reads, and undoes `tool: "rotate"`,
-    //    `gizmo_space: "world"`, and `view_3d: true` via `viewport.studio`!
+    // 1. Agent previews (`dry_run: true`), commits, reads, and undoes `tool: "rotate"` and
+    //    `gizmo_space: "world"` (omitting `view_3d` to prove shared `tool -> view_3d` coupling!),
+    //    then sends `{"view_3d": false}` while `tool == "rotate"` (`#5470` Item 2) and verifies
+    //    `tool` resets to `"select"` and `display.studio.viewport.view_3d_active` becomes `false`!
     let view0 = writer.call(&mut studio, "viewport", json!({}), true);
     assert_eq!(view0["studio_controls"]["gizmo_space"], "local");
     assert_eq!(view0["studio_controls"]["view_3d"], false);
@@ -374,8 +485,7 @@ fn hosted_studio_3d_gizmo_controls_read_write_undo_and_mid_drag_conflict_parity(
             "op": "viewport.studio",
             "controls": {
                 "tool": "rotate",
-                "gizmo_space": "world",
-                "view_3d": true
+                "gizmo_space": "world"
             }
         }]
     });
@@ -397,13 +507,114 @@ fn hosted_studio_3d_gizmo_controls_read_write_undo_and_mid_drag_conflict_parity(
     assert_eq!(studio.gizmo_space, GizmoSpace::World);
     assert!(studio.view_3d_active());
 
-    // Switch to `tool: "scale"` over MCP as well, then undo twice to exercise both 3D tools!
-    let applied = writer.call(
+    // Present one UI frame and verify Studio renders `viewport_3d` and publishes `view_3d_active: true`!
+    let ctx = egui::Context::default();
+    engine_editor::theme::install_studio_fonts(&ctx);
+    let mut ui_state = StudioUiInteraction::default();
+    let present_frame =
+        |studio: &mut StudioState, ui_state: &mut StudioUiInteraction, frame_id: u64| {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                draw_studio_ui(
+                    ui,
+                    studio,
+                    ui_state,
+                    egui::TextureId::default(),
+                    egui::TextureId::default(),
+                    0.0,
+                );
+            });
+            out.textures_delta.clear();
+            studio.publish_display(
+                engine_debug::studio_stats::Snapshot {
+                    version: 1,
+                    frame_id,
+                    captured_unix_ms: 0,
+                    scene: studio.doc.name.clone(),
+                    playing: false,
+                    adapter: engine_debug::studio_stats::Adapter {
+                        name: "Fixture".into(),
+                        driver: None,
+                        driver_info: None,
+                        backend: "Fixture".into(),
+                    },
+                    resolution: engine_debug::studio_stats::Resolution {
+                        window_px: [1280, 800],
+                        viewport_px: None,
+                    },
+                    frame: Default::default(),
+                    cpu: Default::default(),
+                    gpu: Default::default(),
+                    memory: Default::default(),
+                    render: Default::default(),
+                    world: Default::default(),
+                    network: Default::default(),
+                },
+                ui_state,
+            );
+        };
+    present_frame(&mut studio, &mut ui_state, 1);
+    assert!(ui_state.visible_panels().contains(&"viewport_3d"));
+    let read_3d = writer.call(&mut studio, "viewport", json!({}), true);
+    assert_eq!(
+        read_3d["display"]["studio"]["viewport"]["view_3d_active"],
+        true
+    );
+
+    // Send `{"view_3d": false}` while `tool` is `"rotate"` -> couples `tool` to `"select"` so
+    // `view_3d_active` genuinely turns `false` in `display.studio.viewport`, and `viewport.undo`
+    // restores both!
+    let exited_3d = writer.call(
         &mut studio,
         "viewport",
         json!({
             "expected_revision": applied_rot["revision"],
             "expected_view_revision": applied_rot["view_revision"],
+            "dry_run": false,
+            "ops": [{
+                "op": "viewport.studio",
+                "controls": { "view_3d": false }
+            }]
+        }),
+        true,
+    );
+    assert_eq!(exited_3d["studio_controls"]["view_3d"], false);
+    assert_eq!(exited_3d["studio_controls"]["tool"], "select");
+    assert_eq!(
+        exited_3d["display"]["studio"]["viewport"]["view_3d_active"],
+        false
+    );
+    assert!(!studio.view_3d_active());
+
+    let restored_rot = writer.call(
+        &mut studio,
+        "viewport",
+        json!({
+            "expected_revision": exited_3d["revision"],
+            "expected_view_revision": exited_3d["view_revision"],
+            "dry_run": false,
+            "ops": [{ "op": "viewport.undo" }]
+        }),
+        true,
+    );
+    assert_eq!(restored_rot["studio_controls"]["view_3d"], true);
+    assert_eq!(restored_rot["studio_controls"]["tool"], "rotate");
+    assert_eq!(
+        restored_rot["display"]["studio"]["viewport"]["view_3d_active"],
+        true
+    );
+    assert!(studio.view_3d_active());
+
+    // Switch to `tool: "scale"` over MCP as well, then undo twice back to initial 2D state!
+    let applied = writer.call(
+        &mut studio,
+        "viewport",
+        json!({
+            "expected_revision": restored_rot["revision"],
+            "expected_view_revision": restored_rot["view_revision"],
             "dry_run": false,
             "ops": [{
                 "op": "viewport.studio",
@@ -414,27 +625,6 @@ fn hosted_studio_3d_gizmo_controls_read_write_undo_and_mid_drag_conflict_parity(
     );
     assert_eq!(studio.active_tool, StudioTool::Scale);
     assert_eq!(applied["studio_controls"]["tool"], "scale");
-
-    // Present one UI frame and verify Studio renders `viewport_3d`!
-    let ctx = egui::Context::default();
-    engine_editor::theme::install_studio_fonts(&ctx);
-    let mut ui_state = StudioUiInteraction::default();
-    let raw = egui::RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
-        ..Default::default()
-    };
-    let mut out = ctx.run_ui(raw, |ui| {
-        draw_studio_ui(
-            ui,
-            &mut studio,
-            &mut ui_state,
-            egui::TextureId::default(),
-            egui::TextureId::default(),
-            0.0,
-        );
-    });
-    out.textures_delta.clear();
-    assert!(ui_state.visible_panels().contains(&"viewport_3d"));
 
     // Undo both view changes over MCP -> restores `Rotate`, then 2D tool, `Local` gizmo space, and `view_3d: false`!
     let undone_scale = writer.call(
@@ -465,26 +655,83 @@ fn hosted_studio_3d_gizmo_controls_read_write_undo_and_mid_drag_conflict_parity(
     assert_eq!(studio.gizmo_space, GizmoSpace::Local);
     assert!(!studio.view_3d());
 
-    // 2. Shared command-bus parity + mid-drag `ChangedDuringGesture` protection:
-    //    Begin a 3D Translate gizmo drag in Studio, have the MCP agent edit the SAME entity's
-    //    transform mid-drag, and verify Studio refuses the stale drag continuation with
-    //    `ChangedDuringGesture` while `session_info.gesture_notices` informs the agent!
+    // 2. Shared 3D camera parity (`viewport.set_camera_3d`, `#5470` Item 1 — zero private
+    //    `rig_3d_mut` backdoor!) + mid-drag `ChangedDuringGesture` protection:
     studio.execute_command_action(CommandAction::ToggleView3d);
     studio.execute_command_action(CommandAction::SelectTool(StudioTool::Move));
     studio.snap_to_grid = false;
     let entity = studio.selected_entity.expect("selected starter entity");
     let rect = Rect::from_min_size(Pos2::new(100.0, 80.0), vec2(800.0, 520.0));
-    let target_pos = engine_scene::viewport::gizmo3d::resolve_entity_transform_3d(
-        &studio.doc,
-        &studio.registry,
-        &studio.prefabs,
-        engine_scene::viewport::gizmo3d::document_space(&studio.doc),
-        entity,
-    )
-    .unwrap()
-    .position_m
-    .to_array();
-    studio.rig_3d_mut().frame_sphere(target_pos, 3.0);
+
+    // Frame selection over MCP (`dry_run: true`, then commit, then orbit/dolly, then `viewport.undo`
+    // and `viewport.redo`)!
+    let cam_view0 = writer.call(&mut studio, "viewport", json!({}), true);
+    let default_cam = studio.rig_3d().state();
+    let frame_req = json!({
+        "expected_revision": cam_view0["revision"],
+        "expected_view_revision": cam_view0["view_revision"],
+        "dry_run": true,
+        "ops": [{
+            "op": "viewport.set_camera_3d",
+            "camera": { "frame_selection": true }
+        }]
+    });
+    let frame_preview = writer.call(&mut studio, "viewport", frame_req.clone(), true);
+    assert_eq!(
+        studio.rig_3d().state(),
+        default_cam,
+        "dry_run leaves 3D camera untouched"
+    );
+    assert_ne!(frame_preview["camera_3d"], cam_view0["camera_3d"]);
+
+    let mut frame_commit = frame_req;
+    frame_commit["dry_run"] = json!(false);
+    let framed = writer.call(&mut studio, "viewport", frame_commit, true);
+    let framed_state = studio.rig_3d().state();
+    assert_ne!(framed_state, default_cam);
+
+    // Invalid camera pitch refuses cleanly with `invalid_camera_3d`.
+    let bad_cam = writer.call(
+        &mut studio,
+        "viewport",
+        json!({
+            "expected_revision": framed["revision"],
+            "expected_view_revision": framed["view_revision"],
+            "dry_run": false,
+            "ops": [{
+                "op": "viewport.set_camera_3d",
+                "camera": { "pitch_rad": 2.9 }
+            }]
+        }),
+        false,
+    );
+    assert_eq!(bad_cam["code"], "invalid_camera_3d");
+
+    // Undo and redo the MCP `frame_selection` camera move, verifying Studio's 3D camera tracks it!
+    let cam_undone = writer.call(
+        &mut studio,
+        "viewport",
+        json!({
+            "expected_revision": framed["revision"],
+            "expected_view_revision": framed["view_revision"],
+            "dry_run": false,
+            "ops": [{ "op": "viewport.undo" }]
+        }),
+        true,
+    );
+    assert_eq!(studio.rig_3d().state(), default_cam);
+    writer.call(
+        &mut studio,
+        "viewport",
+        json!({
+            "expected_revision": cam_undone["revision"],
+            "expected_view_revision": cam_undone["view_revision"],
+            "dry_run": false,
+            "ops": [{ "op": "viewport.redo" }]
+        }),
+        true,
+    );
+    assert_eq!(studio.rig_3d().state(), framed_state);
 
     let vis = current_gizmo_visual_3d(&studio, rect).expect("3D translate gizmo");
     let z_ax = vis.axes.iter().find(|a| a.axis == GizmoAxis3d::Z).unwrap();

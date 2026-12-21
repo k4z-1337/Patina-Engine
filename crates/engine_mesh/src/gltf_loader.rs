@@ -243,6 +243,9 @@ pub struct DecodedGltfDocument {
     pub images: Vec<ImageAsset>,
     /// Decoded materials + image index links.
     pub materials: Vec<DecodedGltfMaterial>,
+    /// Number of materials explicitly authored in the source glTF `materials` array (excluding
+    /// any loader-synthesized fallback material for primitives without a material index).
+    pub authored_material_count: usize,
     /// Decoded multi-submesh [`MeshAsset`]s.
     pub meshes: Vec<MeshAsset>,
     /// For each mesh `m`, maps `SubMesh3d::material_slot` -> index into `self.materials`.
@@ -1991,8 +1994,9 @@ fn parse_gltf_document<'a>(
             .as_ref()
             .is_some_and(|ps| ps.iter().any(|p| p.material.is_none()))
     });
+    let authored_material_count = raw.materials.len();
     let mut materials: Vec<DecodedGltfMaterial> =
-        Vec::with_capacity(raw.materials.len() + usize::from(needs_fallback_mat));
+        Vec::with_capacity(authored_material_count + usize::from(needs_fallback_mat));
     for m in raw.materials {
         let alpha_cutoff = m.alpha_cutoff.unwrap_or(0.5);
         let alpha_mode = match m.alpha_mode.as_deref().unwrap_or("OPAQUE") {
@@ -2287,6 +2291,7 @@ fn parse_gltf_document<'a>(
         DecodedGltfDocument {
             images,
             materials,
+            authored_material_count,
             meshes,
             mesh_material_indices,
             nodes,

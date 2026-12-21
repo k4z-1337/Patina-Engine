@@ -1498,6 +1498,13 @@ fn relocate_entry<H: ProjectFileHost + ?Sized>(
         files.register_script_entry(new_norm, old_entry.is_missing);
     } else if old_entry.kind == ProjectItemKind::MapScene {
         files.register_map_entry(new_norm);
+    } else if old_entry.kind == ProjectItemKind::Model3d {
+        files.register_model3d_entry(new_norm);
+        if old_entry.is_missing
+            && let Some(entry) = files.entries.get_mut(new_norm)
+        {
+            entry.is_missing = true;
+        }
     } else {
         let base = new_norm.rsplit('/').next().unwrap_or(new_norm).to_owned();
         let mut updated = old_entry.clone();

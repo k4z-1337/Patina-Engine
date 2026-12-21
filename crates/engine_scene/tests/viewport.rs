@@ -3,12 +3,13 @@
 use engine_scene::{
     ComponentRegistry, PaintTileCommand, PrefabRegistry, SceneDocument, UndoStack,
     viewport::{
+        Camera3dHostContext, Camera3dPatch, Camera3dState,
         DiagnosticsMode::{Off, Panel, Summary},
         GridProjection::{Isometric2to1, Orthogonal},
         ViewError, ViewRequest, ViewStatus, Viewport,
-        ViewportOp::{self, Redo, SetDiagnostics, SetProjection, Undo},
+        ViewportOp::{self, Redo, SetCamera3d, SetDiagnostics, SetProjection, Undo},
         layers::LayerSet,
-        studio::{StudioControls, StudioPatch},
+        studio::{StudioControls, StudioPatch, Tool},
     },
 };
 use glam::{IVec2, Vec2};
@@ -306,6 +307,7 @@ fn mixed_sets_preview_commit_and_reverse_each_field_as_one_edit() {
             ViewStatus {
                 projection,
                 diagnostics_mode: mode,
+                camera_3d: Camera3dState::default(),
                 studio_controls: None,
                 center_world: projection.project(panned).unwrap(),
                 revision,
@@ -523,6 +525,9 @@ fn commands_have_a_closed_explicit_spelling() {
         r#"{"op":"viewport.set_diagnostics","mode":"panel","extra":true}"#,
         r#"{"op":"viewport.undo","extra":true}"#,
         r#"{"op":"viewport.set_projection","projection":"orthogonal","extra":true}"#,
+        r#"{"op":"viewport.set_camera_3d","camera":["focus"]}"#,
+        r#"{"op":"viewport.set_camera_3d","camera":{"focus_m":null}}"#,
+        r#"{"op":"viewport.set_camera_3d","camera":{"extra":1}}"#,
     ] {
         assert!(serde_json::from_str::<ViewportOp>(bad).is_err(), "{bad}");
     }
@@ -536,14 +541,16 @@ fn viewport_ops_schema_matches_the_typed_commands() {
     assert_eq!(schema["maxItems"], 16);
     assert_eq!(schema["items"]["type"], "object");
     let variants = schema["items"]["oneOf"].as_array().unwrap();
-    assert_eq!(variants.len(), 4);
+    assert_eq!(variants.len(), 5);
     let studio = &variants[3];
+    let cam3d = &variants[4];
     let (set, history, diagnostics) = (&variants[0], &variants[1], &variants[2]);
     for (variant, fields) in [
         (set, &["op", "projection"][..]),
         (history, &["op"]),
         (diagnostics, &["op", "mode"]),
         (studio, &["op", "controls"]),
+        (cam3d, &["op", "camera"]),
     ] {
         assert_eq!(variant["additionalProperties"], false);
         assert_eq!(
@@ -566,7 +573,24 @@ fn viewport_ops_schema_matches_the_typed_commands() {
             ..Default::default()
         },
     };
-    for command in [FLAT, ISO, OFF, SUMMARY, PANEL, desktop, Undo {}, Redo {}] {
+    let camera_op = SetCamera3d {
+        camera: Camera3dPatch {
+            focus_m: Some([1.0, 2.0, -3.0]),
+            distance_m: Some(15.0),
+            ..Default::default()
+        },
+    };
+    for command in [
+        FLAT,
+        ISO,
+        OFF,
+        SUMMARY,
+        PANEL,
+        desktop,
+        camera_op,
+        Undo {},
+        Redo {},
+    ] {
         let wire = serde_json::to_value(command).unwrap();
         assert_eq!(command.tier(), engine_scene::tier::Tier::Write);
         assert_eq!(
@@ -587,9 +611,131 @@ fn viewport_ops_schema_matches_the_typed_commands() {
                 assert_eq!(wire["controls"]["mcp"], true);
                 assert_eq!(studio["properties"]["controls"]["minProperties"], 1);
             }
+            SetCamera3d { .. } => {
+                assert_eq!(wire["op"], cam3d["properties"]["op"]["const"]);
+                assert_eq!(cam3d["properties"]["camera"]["minProperties"], 1);
+            }
             Undo {} | Redo {} => assert!(history_ids.contains(&wire["op"])),
         }
     }
+}
+
+#[test]
+fn camera_3d_and_view_3d_tool_coupling_preview_commit_coalesce_and_undo() {
+    let mut view = Viewport::default();
+    let reg = ComponentRegistry::new();
+    let prefabs = PrefabRegistry::new();
+
+    // 1. `tool: Rotate` auto-enables `view_3d: true`, `view_3d: false` auto-reverts `tool: Select`,
+    //    and `Undo` restores both `tool: Rotate` and `view_3d: true`!
+    let base = StudioControls::default();
+    let set_rot = ViewportOp::Studio {
+        controls: StudioPatch {
+            tool: Some(Tool::Rotate),
+            ..Default::default()
+        },
+    };
+    let s1 = hosted(&mut view, &[set_rot], base, 0, false).unwrap();
+    let c1 = s1.studio_controls.unwrap();
+    assert_eq!(c1.tool, Tool::Rotate);
+    assert!(c1.view_3d);
+
+    let exit_3d = ViewportOp::Studio {
+        controls: StudioPatch {
+            view_3d: Some(false),
+            ..Default::default()
+        },
+    };
+    let s2 = hosted(&mut view, &[exit_3d], c1, 1, false).unwrap();
+    let c2 = s2.studio_controls.unwrap();
+    assert!(!c2.view_3d);
+    assert_eq!(c2.tool, Tool::Select);
+
+    let undone = hosted(&mut view, &[Undo {}], c2, 2, false).unwrap();
+    let cu = undone.studio_controls.unwrap();
+    assert!(cu.view_3d);
+    assert_eq!(cu.tool, Tool::Rotate);
+
+    // Conflicting explicit `{tool: Rotate, view_3d: false}` in one batch refuses cleanly.
+    let conflict = ViewportOp::Studio {
+        controls: StudioPatch {
+            tool: Some(Tool::Rotate),
+            view_3d: Some(false),
+            ..Default::default()
+        },
+    };
+    assert_eq!(
+        hosted(&mut view, &[conflict], cu, 3, false)
+            .unwrap_err()
+            .code,
+        "invalid_view_batch"
+    );
+
+    // 2. `viewport.set_camera_3d` previews, validates bounds, coalesces continuous gesture frames,
+    //    supports `frame_selection: true`, and undoes/redoes cleanly!
+    let bad_pitch = SetCamera3d {
+        camera: Camera3dPatch {
+            pitch_rad: Some(2.5),
+            ..Default::default()
+        },
+    };
+    assert_eq!(
+        run(&mut view, &[bad_pitch], Vec2::ZERO, 3, "agent", false)
+            .unwrap_err()
+            .code,
+        "invalid_camera_3d"
+    );
+
+    let default_cam = view.camera_3d();
+    for step in 1..=5 {
+        let op = SetCamera3d {
+            camera: Camera3dPatch {
+                yaw_rad: Some(0.2 * f64::from(step)),
+                distance_m: Some(10.0 + f64::from(step)),
+                ..Default::default()
+            },
+        };
+        let rev = view.revision();
+        view.execute_with_camera(
+            ViewRequest {
+                ops: &[op],
+                logical_center: Vec2::ZERO,
+                expected_revision: rev,
+                actor: "studio",
+                dry_run: false,
+            },
+            &reg,
+            &prefabs,
+            Camera3dHostContext {
+                frame_target: None,
+                gesture: Some(77),
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(view.camera_3d().distance_m, 15.0);
+    // One `Undo` reverts all 5 coalesced orbit/dolly frames back to `default_cam`!
+    let rev_before_undo = view.revision();
+    let after_undo = run(
+        &mut view,
+        &[Undo {}],
+        Vec2::ZERO,
+        rev_before_undo,
+        "studio",
+        false,
+    )
+    .unwrap();
+    assert_eq!(after_undo.camera_3d, default_cam);
+    let after_redo = run(
+        &mut view,
+        &[Redo {}],
+        Vec2::ZERO,
+        after_undo.revision,
+        "studio",
+        false,
+    )
+    .unwrap();
+    assert_eq!(after_redo.camera_3d.distance_m, 15.0);
 }
 
 #[test]

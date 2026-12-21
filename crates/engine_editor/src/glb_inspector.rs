@@ -825,7 +825,7 @@ fn draw_report_sections(ui: &mut Ui, studio: &StudioState, report: &GlbInspectio
             };
             for mat in &report.materials {
                 ui.horizontal_wrapped(|ui| {
-                    let c = mat.base_color;
+                    let c = mat.base_color_srgb;
                     let swatch_col = Color32::from_rgba_unmultiplied(
                         chan_u8(c[0]),
                         chan_u8(c[1]),

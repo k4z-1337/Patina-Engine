@@ -512,7 +512,30 @@ impl Session {
                     let status = match request {
                         None => viewport.status(center),
                         Some(edit) => {
-                            viewport.execute(edit.request(center), &self.registry, &self.prefabs)
+                            let needs_frame = edit.ops.iter().any(|op| {
+                                matches!(
+                                    op,
+                                    ViewportOp::SetCamera3d { camera }
+                                        if camera.frame_selection == Some(true)
+                                )
+                            });
+                            let camera_ctx = engine_scene::viewport::Camera3dHostContext {
+                                frame_target: needs_frame.then(|| {
+                                    engine_scene::viewport::gizmo3d::frame_camera_3d_target(
+                                        &self.doc,
+                                        &self.registry,
+                                        &self.prefabs,
+                                        &[],
+                                    )
+                                }),
+                                gesture: None,
+                            };
+                            viewport.execute_with_camera(
+                                edit.request(center),
+                                &self.registry,
+                                &self.prefabs,
+                                camera_ctx,
+                            )
                         }
                     }
                     .map_err(refusal)?;
@@ -617,6 +640,13 @@ impl Session {
                 {
                     "Viewport projection"
                 }
+                Some(ops)
+                    if ops
+                        .iter()
+                        .all(|op| matches!(op, ViewportOp::SetCamera3d { .. })) =>
+                {
+                    "3D viewport camera"
+                }
                 Some([ViewportOp::Studio { controls }]) if controls.playing.is_some() => {
                     "Studio Play state"
                 }
@@ -655,6 +685,8 @@ impl Session {
             "logical_axes_in_view":status.projection.matrix().to_cols_array_2d(),
             "projection":status.projection, "logical_center":center.to_array(),
             "diagnostics_mode":status.diagnostics_mode,
+            "camera_3d":status.camera_3d,
+            "camera_3d_schema":ComponentRegistry::camera_3d_schema(),
             "studio_controls":status.studio_controls,
             "studio_controls_schema":ComponentRegistry::studio_controls_schema(),
             "layers":layers, "max_view_layers":MAX_VIEW_LAYERS,
