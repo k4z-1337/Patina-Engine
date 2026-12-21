@@ -339,37 +339,63 @@ impl Host {
                 .map_err(fail)
             }
             "project_history" => {
-                if !writable {
-                    return Err(denied());
-                }
                 let History {
                     expected_revision,
                     operation,
+                    dry_run,
                 } = arguments(args)?;
+                if !dry_run && !writable {
+                    return Err(denied());
+                }
                 let rev = revision(&expected_revision)?;
-                if let Operation::Persist = operation {
-                    draft.persist_checked(rev, root).map_err(publish_failure)?;
-                    let scene = draft.scene();
-                    let mut s =
-                        Session::open(root, Path::new(scene), self.permissions, registry.clone())
-                            .map_err(saved_project_open_failure)?;
-                    s.set_actor(&self.actor);
-                    let receipt = draft.inspect();
-                    self.state = Workspace::Scene(Box::new(s));
-                    self.tools = scene_tools(false);
-                    Ok(json!({"scene":scene,"revision":"0","creation":receipt}))
-                } else {
-                    draft
-                        .history(
-                            rev,
-                            match operation {
-                                Operation::Undo => ProjectHistory::Undo,
-                                Operation::Redo => ProjectHistory::Redo,
-                                Operation::Persist => unreachable!(),
-                            },
-                            &self.actor,
+                match operation {
+                    Operation::Persist if dry_run => {
+                        let files = draft.preview_persist(rev, root).map_err(publish_failure)?;
+                        Ok(json!({
+                            "scene": draft.scene(),
+                            "revision": draft.revision().to_string(),
+                            "files": files,
+                            "creation": draft.inspect(),
+                            "dry_run": true,
+                            "tier": engine_scene::tier::Tier::Write.as_str(),
+                        }))
+                    }
+                    Operation::Persist => {
+                        let files = draft.planned_files().unwrap_or_default();
+                        draft.persist_checked(rev, root).map_err(publish_failure)?;
+                        let scene = draft.scene();
+                        let mut s = Session::open(
+                            root,
+                            Path::new(scene),
+                            self.permissions,
+                            registry.clone(),
                         )
-                        .map_err(fail)
+                        .map_err(saved_project_open_failure)?;
+                        s.set_actor(&self.actor);
+                        s.set_grant(self.grant);
+                        s.continue_audit(cold_session_audit(draft, &self.actor, scene));
+                        let receipt = draft.inspect();
+                        self.state = Workspace::Scene(Box::new(s));
+                        self.tools = scene_tools(false);
+                        Ok(json!({
+                            "scene": scene,
+                            "revision": "0",
+                            "files": files,
+                            "creation": receipt,
+                            "dry_run": false,
+                            "tier": engine_scene::tier::Tier::Write.as_str(),
+                        }))
+                    }
+                    Operation::Undo | Operation::Redo => {
+                        let op = match operation {
+                            Operation::Undo => ProjectHistory::Undo,
+                            Operation::Redo => ProjectHistory::Redo,
+                            Operation::Persist => unreachable!(),
+                        };
+                        draft
+                            .history_with(rev, op, dry_run, &self.actor)
+                            .map_err(fail)
+                    }
                 }
             }
             _ => Err(fail(
@@ -378,6 +404,45 @@ impl Host {
         }
     }
 }
+fn cold_session_audit(
+    draft: &ProjectDraft,
+    actor: &str,
+    scene: &str,
+) -> std::collections::VecDeque<Value> {
+    let tier = engine_scene::tier::Tier::Write.as_str();
+    let mut out: std::collections::VecDeque<Value> = draft
+        .audit()
+        .iter()
+        .map(|entry| {
+            let command = entry["command"].as_str().unwrap_or("project_create");
+            let (tool, label) = match command {
+                "project_create" => ("project_create", "Stage project creation"),
+                "project_undo" => ("project_history", "Undo project creation"),
+                "project_redo" => ("project_history", "Redo project creation"),
+                _ => ("project_history", command),
+            };
+            json!({
+                "actor": entry["actor"],
+                "tool": tool,
+                "command": command,
+                "label": label,
+                "tier": tier,
+                "revision": entry["revision"],
+            })
+        })
+        .collect();
+    out.push_back(json!({
+        "actor": actor,
+        "tool": "project_history",
+        "command": "project_persist",
+        "label": "Persist project",
+        "tier": tier,
+        "revision": "0",
+        "scene": scene,
+    }));
+    out
+}
+
 fn publish_failure(e: engine_upgrade::fs::CreateFailure) -> Value {
     let hint = if e.incomplete {
         "Back up this folder and inspect the scene and manifest. Retry in a new folder."
@@ -701,6 +766,8 @@ struct Create {
 struct History {
     expected_revision: String,
     operation: Operation,
+    #[serde(default)]
+    dry_run: bool,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -751,10 +818,14 @@ pub(crate) fn cold_tools() -> Vec<Tool> {
         },
         Tool {
             name: "project_history",
-            description: "Undo or redo the staged project creation, or persist it and open its initial scene.",
-            access: Access::Write,
+            description: "Preview (dry_run), undo or redo the staged project creation, or preview or persist it and open its initial scene.",
+            access: Access::PreviewOrWrite,
             input: object(
-                json!({"expected_revision":rev,"operation":{"enum":["undo","redo","persist"]}}),
+                json!({
+                    "expected_revision": rev,
+                    "operation": {"enum": ["undo", "redo", "persist"]},
+                    "dry_run": {"type": "boolean", "default": false}
+                }),
                 &["expected_revision", "operation"],
             ),
         },

@@ -26,9 +26,43 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     let parent = tempfile::tempdir().unwrap();
     let root = parent.path().join("Game");
     let mut reader = cold(&root, false);
+    let reader_listed = reader.rpc("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert!(tools(&mut reader).contains(&"project_create".into()));
-    assert!(!tools(&mut reader).contains(&"project_history".into()));
-    reader.call("project_create", create(true), true);
+    assert!(tools(&mut reader).contains(&"project_history".into()));
+    let reader_hist_tool = reader_listed
+        .iter()
+        .find(|t| t["name"] == "project_history")
+        .unwrap();
+    assert_eq!(reader_hist_tool["annotations"]["readOnlyHint"], true);
+    let preview_create = reader.call("project_create", create(true), true);
+    assert_eq!(preview_create["tier"], "write");
+    assert_eq!(preview_create["dry_run"], true);
+    assert_eq!(
+        reader.call(
+            "project_history",
+            json!({"expected_revision":"0","operation":"undo","dry_run":true}),
+            false
+        )["code"],
+        "project_error"
+    );
+    assert_eq!(
+        reader.call(
+            "project_history",
+            json!({"expected_revision":"0","operation":"persist","dry_run":true}),
+            false
+        )["code"],
+        "project_error"
+    );
+    let denied_hist = reader.call(
+        "project_history",
+        json!({"expected_revision":"0","operation":"persist"}),
+        false,
+    );
+    assert_eq!(denied_hist["code"], "permission_denied");
+    assert_eq!(denied_hist["alternatives"], json!([{"dry_run": true}]));
     assert_eq!(
         reader.call("project_create", create(false), false)["code"],
         "permission_denied"
@@ -36,14 +70,51 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     drop(reader);
     assert!(!root.exists());
     let mut c = cold(&root, true);
+    let writer_listed = c.rpc("tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let writer_hist_tool = writer_listed
+        .iter()
+        .find(|t| t["name"] == "project_history")
+        .unwrap();
+    assert_eq!(writer_hist_tool["annotations"]["destructiveHint"], false);
     let found = c.call("docs_search", json!({"query":"project"}), true);
     assert!(found["hits"].as_array().unwrap().len() >= 3);
     let mut invalid = create(false);
     invalid["project"]["tile_size"] = json!(0);
     c.call("project_create", invalid, false);
     let receipt = c.call("project_create", create(false), true);
+    assert_eq!(receipt["tier"], "write");
+    assert_eq!(receipt["dry_run"], false);
     assert_eq!(receipt["audit"][0]["actor"], "stdio:test-studio");
+    assert_eq!(receipt["audit"][0]["tier"], "write");
     assert_eq!(receipt["revision"], "1");
+    let undo_preview = c.call(
+        "project_history",
+        json!({"expected_revision":"1","operation":"undo","dry_run":true}),
+        true,
+    );
+    assert_eq!(undo_preview["dry_run"], true);
+    assert_eq!(undo_preview["tier"], "write");
+    assert_eq!(undo_preview["revision"], "1");
+    assert!(undo_preview["project"].is_null());
+    assert_eq!(
+        c.call("project_info", json!({}), true)["project"]["name"],
+        "Paper town"
+    );
+    let persist_preview = c.call(
+        "project_history",
+        json!({"expected_revision":"1","operation":"persist","dry_run":true}),
+        true,
+    );
+    assert_eq!(persist_preview["dry_run"], true);
+    assert_eq!(persist_preview["tier"], "write");
+    assert_eq!(
+        persist_preview["files"],
+        json!(["scenes/main.scene.json", "patina.project.json"])
+    );
+    assert!(!root.exists(), "dry_run persist writes nothing to disk");
     assert!(
         c.call(
             "project_history",
@@ -57,6 +128,18 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
         json!({"expected_revision":"1","operation":"redo"}),
         false,
     );
+    let redo_preview = c.call(
+        "project_history",
+        json!({"expected_revision":"2","operation":"redo","dry_run":true}),
+        true,
+    );
+    assert_eq!(redo_preview["dry_run"], true);
+    assert_eq!(redo_preview["tier"], "write");
+    assert_eq!(redo_preview["project"]["name"], "Paper town");
+    assert!(
+        c.call("project_info", json!({}), true)["project"].is_null(),
+        "dry_run redo mutates nothing"
+    );
     c.call(
         "project_history",
         json!({"expected_revision":"2","operation":"redo"}),
@@ -67,16 +150,27 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
     std::fs::write(&user_file, b"user data").unwrap();
     c.call(
         "project_history",
+        json!({"expected_revision":"3","operation":"persist","dry_run":true}),
+        false,
+    );
+    c.call(
+        "project_history",
         json!({"expected_revision":"3","operation":"persist"}),
         false,
     );
     assert_eq!(std::fs::read(&user_file).unwrap(), b"user data");
     assert!(!root.join("scenes").exists());
     std::fs::remove_file(user_file).unwrap();
-    c.call(
+    let persisted = c.call(
         "project_history",
         json!({"expected_revision":"3","operation":"persist"}),
         true,
+    );
+    assert_eq!(persisted["tier"], "write");
+    assert_eq!(persisted["dry_run"], false);
+    assert_eq!(
+        persisted["files"],
+        json!(["scenes/main.scene.json", "patina.project.json"])
     );
     let mut change = String::new();
     c.output.read_line(&mut change).unwrap();
@@ -85,6 +179,23 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
         "notifications/tools/list_changed"
     );
     assert!(tools(&mut c).contains(&"scene_summary".into()));
+    let actions = c.call("history_list", json!({}), true)["actions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let commands: Vec<_> = actions
+        .iter()
+        .map(|a| (a["command"].as_str().unwrap(), a["tier"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            ("project_create", "write"),
+            ("project_undo", "write"),
+            ("project_redo", "write"),
+            ("project_persist", "write"),
+        ]
+    );
     assert_eq!(
         c.call("scene_summary", json!({}), true)["layers"],
         json!(["Ground", "Decor", "Collision"])

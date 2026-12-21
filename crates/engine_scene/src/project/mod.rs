@@ -104,6 +104,23 @@ impl Staged {
             Self::Sample { sample, .. } => sample.scene(),
         }
     }
+
+    fn files(&self) -> Vec<&'static str> {
+        match self {
+            Self::Project(_) => vec![FIRST_SCENE, MANIFEST],
+            Self::Template(t) => {
+                let mut files: Vec<&'static str> = t.files().iter().map(|(p, _)| *p).collect();
+                files.push(MANIFEST);
+                files
+            }
+            Self::Sample { sample, scripts } => {
+                let mut files: Vec<&'static str> = scripts.iter().map(|(p, _)| *p).collect();
+                files.push(sample.scene());
+                files.push(MANIFEST);
+                files
+            }
+        }
+    }
 }
 
 fn describe_sample(
@@ -136,10 +153,17 @@ impl ProjectDraft {
     pub fn revision(&self) -> u64 {
         self.revision
     }
-    /// The staged creation. `project` is a new project's settings, `template` a template
-    /// being copied, and `sample` a built-in starter/recipe project; at most one is set.
-    pub fn inspect(&self) -> Value {
-        let (project, template, sample) = match &self.active {
+    /// The creation draft's recorded command audit entries.
+    pub fn audit(&self) -> &[Value] {
+        &self.audit
+    }
+    fn inspect_state(
+        revision: u64,
+        active: Option<&Staged>,
+        undone: Option<&Staged>,
+        audit: &[Value],
+    ) -> Value {
+        let (project, template, sample) = match active {
             Some(Staged::Project(p)) => (json!(p), Value::Null, Value::Null),
             Some(Staged::Template(t)) => (Value::Null, t.describe(), Value::Null),
             Some(Staged::Sample { sample, scripts }) => {
@@ -147,9 +171,34 @@ impl ProjectDraft {
             }
             None => (Value::Null, Value::Null, Value::Null),
         };
-        json!({"revision": self.revision.to_string(), "project": project, "template": template,
-            "sample": sample, "can_redo": self.undone.is_some(), "scene": self.scene(),
-            "audit": self.audit})
+        let files = active.map(Staged::files).unwrap_or_default();
+        let scene = active.map_or(FIRST_SCENE, Staged::scene);
+        json!({
+            "revision": revision.to_string(),
+            "project": project,
+            "template": template,
+            "sample": sample,
+            "files": files,
+            "can_undo": active.is_some(),
+            "can_redo": undone.is_some(),
+            "scene": scene,
+            "audit": audit,
+        })
+    }
+    /// The staged creation. `project` is a new project's settings, `template` a template
+    /// being copied, and `sample` a built-in starter/recipe project; at most one is set.
+    pub fn inspect(&self) -> Value {
+        Self::inspect_state(
+            self.revision,
+            self.active.as_ref(),
+            self.undone.as_ref(),
+            &self.audit,
+        )
+    }
+    /// The files the currently staged project, template copy, or sample will write on persist,
+    /// manifest last.
+    pub fn planned_files(&self) -> Option<Vec<&'static str>> {
+        self.active.as_ref().map(Staged::files)
     }
     /// The map persist publishes and opens: the staged template's, sample's, or a new project's first.
     pub fn scene(&self) -> &'static str {
@@ -202,13 +251,22 @@ impl ProjectDraft {
             "The project creation draft has used every revision; restart the session.".into()
         })
     }
+    fn command_receipt(mut value: Value, dry_run: bool) -> Value {
+        value["dry_run"] = json!(dry_run);
+        value["tier"] = json!(crate::tier::Tier::Write.as_str());
+        value
+    }
     fn record(&mut self, revision: u64, actor: &str, command: &str) {
         self.revision = revision;
         if self.audit.len() == 64 {
             self.audit.remove(0);
         }
-        self.audit
-            .push(json!({"actor":actor,"command":command,"revision":self.revision.to_string()}));
+        self.audit.push(json!({
+            "actor": actor,
+            "command": command,
+            "tier": crate::tier::Tier::Write.as_str(),
+            "revision": self.revision.to_string(),
+        }));
     }
     pub fn create(
         &mut self,
@@ -223,15 +281,21 @@ impl ProjectDraft {
             return Err("Undo the staged creation before replacing it.".into());
         }
         if dry_run {
-            return Ok(
-                json!({"revision":self.revision.to_string(),"project":project,"scene":FIRST_SCENE,"dry_run":true}),
-            );
+            return Ok(Self::command_receipt(
+                json!({
+                    "revision": self.revision.to_string(),
+                    "project": project,
+                    "files": [FIRST_SCENE, MANIFEST],
+                    "scene": FIRST_SCENE,
+                }),
+                true,
+            ));
         }
         let next = self.next_revision()?;
         self.active = Some(Staged::Project(project));
         self.undone = None;
         self.record(next, actor, "project_create");
-        Ok(self.inspect())
+        Ok(Self::command_receipt(self.inspect(), false))
     }
     /// Stage a copy of a bundled template, as [`Self::create`] stages a new project. Persist
     /// writes the template's files unchanged into the chosen folder; the bundled template is
@@ -248,16 +312,21 @@ impl ProjectDraft {
             return Err("Undo the staged creation before replacing it.".into());
         }
         if dry_run {
-            return Ok(
-                json!({"revision":self.revision.to_string(),"template":template.describe(),
-                "scene":template.scene(),"dry_run":true}),
-            );
+            return Ok(Self::command_receipt(
+                json!({
+                    "revision": self.revision.to_string(),
+                    "template": template.describe(),
+                    "files": Staged::Template(template).files(),
+                    "scene": template.scene(),
+                }),
+                true,
+            ));
         }
         let next = self.next_revision()?;
         self.active = Some(Staged::Template(template));
         self.undone = None;
         self.record(next, actor, "project_create");
-        Ok(self.inspect())
+        Ok(Self::command_receipt(self.inspect(), false))
     }
     /// Stage a built-in starter or recipe sample project in a fresh folder, publishing its map,
     /// referenced starter scripts and manifest together when persisted.
@@ -274,18 +343,23 @@ impl ProjectDraft {
             return Err("Undo the staged creation before replacing it.".into());
         }
         if dry_run {
-            return Ok(json!({
-                "revision": self.revision.to_string(),
-                "sample": describe_sample(sample, &scripts),
-                "scene": sample.scene(),
-                "dry_run": true,
-            }));
+            let desc = describe_sample(sample, &scripts);
+            let files = desc["files"].clone();
+            return Ok(Self::command_receipt(
+                json!({
+                    "revision": self.revision.to_string(),
+                    "sample": desc,
+                    "files": files,
+                    "scene": sample.scene(),
+                }),
+                true,
+            ));
         }
         let next = self.next_revision()?;
         self.active = Some(Staged::Sample { sample, scripts });
         self.undone = None;
         self.record(next, actor, "project_create");
-        Ok(self.inspect())
+        Ok(Self::command_receipt(self.inspect(), false))
     }
     pub fn history(
         &mut self,
@@ -293,8 +367,32 @@ impl ProjectDraft {
         op: ProjectHistory,
         actor: &str,
     ) -> Result<Value, String> {
+        self.history_with(expected, op, false, actor)
+    }
+    /// Preview (`dry_run: true`) or apply (`dry_run: false`) an undo or redo step on the
+    /// staged creation draft.
+    pub fn history_with(
+        &mut self,
+        expected: u64,
+        op: ProjectHistory,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<Value, String> {
         self.check(expected)?;
         let next = self.next_revision()?;
+        if dry_run {
+            let preview = match op {
+                ProjectHistory::Undo => {
+                    let staged = self.active.as_ref().ok_or("Nothing to undo.")?;
+                    Self::inspect_state(self.revision, None, Some(staged), &self.audit)
+                }
+                ProjectHistory::Redo => {
+                    let staged = self.undone.as_ref().ok_or("Nothing to redo.")?;
+                    Self::inspect_state(self.revision, Some(staged), None, &self.audit)
+                }
+            };
+            return Ok(Self::command_receipt(preview, true));
+        }
         match op {
             ProjectHistory::Undo => {
                 self.undone = Some(self.active.take().ok_or("Nothing to undo.")?)
@@ -311,7 +409,22 @@ impl ProjectDraft {
                 ProjectHistory::Redo => "project_redo",
             },
         );
-        Ok(self.inspect())
+        Ok(Self::command_receipt(self.inspect(), false))
+    }
+    /// Validate a persist step without writing any files or creating folders on disk, returning
+    /// the planned files in publication order (manifest last).
+    #[doc(hidden)]
+    pub fn preview_persist(
+        &self,
+        expected: u64,
+        root: &Path,
+    ) -> Result<Vec<&'static str>, engine_upgrade::fs::CreateFailure> {
+        self.check(expected).map_err(io::Error::other)?;
+        let files = self
+            .planned_files()
+            .ok_or_else(|| io::Error::other("Stage a project first."))?;
+        storage::check_destination(root)?;
+        Ok(files)
     }
     /// Save the staged documents in a new or empty directory. Existing project files never get overwritten.
     pub fn persist(&self, expected: u64, root: &Path) -> Result<(), String> {
@@ -719,5 +832,70 @@ mod tests {
             .history(u64::MAX, ProjectHistory::Redo, "test")
             .unwrap_err();
         assert!(refused.contains("every revision"), "{refused}");
+        let refused_dry = draft
+            .history_with(u64::MAX, ProjectHistory::Redo, true, "test")
+            .unwrap_err();
+        assert!(refused_dry.contains("every revision"), "{refused_dry}");
+    }
+
+    #[test]
+    fn history_and_persist_dry_runs_preview_without_mutating_draft_or_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Previewed");
+        let mut draft = ProjectDraft::default();
+        assert_eq!(
+            draft
+                .history_with(0, ProjectHistory::Undo, true, "agent")
+                .unwrap_err(),
+            "Nothing to undo."
+        );
+        assert_eq!(
+            draft
+                .preview_persist(0, &root)
+                .unwrap_err()
+                .error
+                .to_string(),
+            "Stage a project first."
+        );
+        let project: EmptyProject =
+            serde_json::from_value(json!({"name": "Previewed", "tile_size": 16})).unwrap();
+        let created = draft.create(0, project, false, "agent").unwrap();
+        assert_eq!(created["tier"], "write");
+        assert_eq!(created["dry_run"], false);
+        assert_eq!(created["can_undo"], true);
+        assert_eq!(created["can_redo"], false);
+        assert_eq!(
+            created["files"],
+            json!(["scenes/main.scene.json", "patina.project.json"])
+        );
+        assert_eq!(created["audit"][0]["tier"], "write");
+        let before = draft.inspect();
+        let undo_preview = draft
+            .history_with(1, ProjectHistory::Undo, true, "agent")
+            .unwrap();
+        assert_eq!(undo_preview["dry_run"], true);
+        assert_eq!(undo_preview["tier"], "write");
+        assert_eq!(undo_preview["revision"], "1");
+        assert_eq!(undo_preview["project"], Value::Null);
+        assert_eq!(undo_preview["can_undo"], false);
+        assert_eq!(undo_preview["can_redo"], true);
+        assert_eq!(draft.inspect(), before, "dry_run undo mutates nothing");
+
+        let planned = draft.preview_persist(1, &root).unwrap();
+        assert_eq!(planned, vec![FIRST_SCENE, MANIFEST]);
+        assert!(!root.exists(), "preview_persist touches zero bytes on disk");
+
+        draft.history(1, ProjectHistory::Undo, "agent").unwrap();
+        let before_redo = draft.inspect();
+        let redo_preview = draft
+            .history_with(2, ProjectHistory::Redo, true, "agent")
+            .unwrap();
+        assert_eq!(redo_preview["dry_run"], true);
+        assert_eq!(redo_preview["tier"], "write");
+        assert_eq!(redo_preview["revision"], "2");
+        assert_eq!(redo_preview["project"]["name"], "Previewed");
+        assert_eq!(redo_preview["can_undo"], true);
+        assert_eq!(redo_preview["can_redo"], false);
+        assert_eq!(draft.inspect(), before_redo, "dry_run redo mutates nothing");
     }
 }

@@ -173,7 +173,7 @@ For a first game, keep **Playable map** instead. The map then starts with the st
 
 **Start with** also lists the built-in starter and recipe projects (**Meadowbrook Sample**, **Trial Courtyard**, **Approach Road**, **Supply Waystation**, **Roster Gate**, **Reconnect Digest**, **Errand Notice Board** and **Practice Trial**), which Welcome's example, tutorial and **Tour** buttons preselect for you. On cold launch, **New project** and every Welcome example, tutorial, **Tour**, **Empty map** and **Import LDtk level** choice ask for a new or empty project folder before opening (while **Open project** and **Recent projects** open an existing folder — or **Project upgrade** when recovery is needed — and **Controls · F1** opens the guide over Welcome). Saving writes the map, its companion `.pscript` behaviors and `patina.project.json` together. An agent stages the same project with `project_create` and `"sample"` (for example `"sample": "trial_courtyard"`): send `project`, `template` or `sample`, exactly one of the three.
 
-For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or select `--batch` for a JSON command array. The parent directory must exist. Before a scene exists, `tools/list` exposes `project_info`, `project_create` and `project_history`. A read-only session can preview creation. A writable client can send this batch to create the project and continue editing in the same session.
+For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or select `--batch` for a JSON command array. The parent directory must exist. Before a scene exists, `tools/list` exposes `project_info`, `project_create` and `project_history` (in a read-only session, both `project_create` and `project_history` carry `readOnlyHint: true` and preview creation, `undo`, `redo` and `persist` with `"dry_run": true` without writing files). A writable client can send this batch to create the project and continue editing in the same session.
 
 ```json
 [
@@ -183,7 +183,7 @@ For MCP or batch authoring, start `patina-mcp --stdio --project Game --write` or
 ]
 ```
 
-Before persisting, `project_history` accepts `undo` or `redo` with the latest creation revision. Persistence opens the scene at revision `0`. On later launches, omitting `--scene` opens the manifest's default scene. Rust clients use `engine_scene::project::{EmptyProject, ProjectDraft}` for the same commands.
+Before persisting, `project_history` accepts `undo`, `redo` or `persist` with the latest creation revision and optional `"dry_run": true` (default `false`), reporting `"tier": "write"` and the planned `"files"` (manifest last). Persistence opens the scene at revision `0` and carries the cold creation audit (`project_create`, `project_undo`, `project_redo`, `project_persist`) into `history_list`. On later launches, omitting `--scene` opens the manifest's default scene. Rust clients use `engine_scene::project::{EmptyProject, ProjectDraft}` for the same commands.
 
 ## Authored 2D GPU particle emitters
 
