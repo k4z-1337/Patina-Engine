@@ -253,13 +253,13 @@ narrowing in `extract_dense_grid` before using it on growing layers.
 Stream bounded windows to dense consumers. Keep navigation and collision
 limits visible.
 
-The [Firefly Crossing v3 template][crossing] is 131,515 bytes. Ground
+The [Preview 2 Firefly Crossing map][crossing], a v3 file, is 131,515 bytes. Ground
 and Decor each span sixteen 256-cell chunks, exactly 4,096 cells.
 Collision spans four, or 1,024. Use a copy for the following two checks.
 
-1. Upgrade through v4 to v5 with inline data. In one session paint a
+1. Upgrade through v4 and v5 to v6 with inline data. In one session paint a
    Ground cell beyond the envelope, preview conversion and save. Undo
-   and save again. Compare the original v5 inline bytes and verify only
+   and save again. Compare the original v6 inline bytes and verify only
    the new sidecars disappeared. Redo and resave the converted layer.
 2. Open each saved state in a fresh session and compare cells and
    dependency hashes. Restore the upgrade backup to the exact v3 input
@@ -532,7 +532,7 @@ Maintain a usable release at every boundary.
 | 1 | Inventory every reader, writer and byte consumer. Pin old releases and capture cold and warm baselines. | Open both templates and [legacy projects][preview-one]. Record hashes, Play digests, scene bytes, startup, memory, screenshots and current export receipts. Clean checkout and supported SDK builds must reproduce the samples. |
 | 2 | Extend owner codecs and the multi-file transaction without changing default output. | [Upgrade tests][upgrade-tests] and [MCP upgrade tests][mcp-upgrade-tests] plus interruption at every transition, race refusal, zero edits after apply, exact bytes and original plan ID after restore. |
 | 3 | Introduce JSONC and the semantic profile with adjacent owner migrations. Add TOML in a separate preferences change. | Round-trip annotated files, legacy decimals and unknown keys through both hosts. Exercise inheritance, resets, ID collisions and a stale comment edit. Verify native and browser preference recovery. |
-| 4 | Introduce the v5 layer descriptor, sidecar reader, spatial editor and reviewed conversion. | [Chunk writes][chunk-tests], [MCP tile tests][mcp-tiles] and [live terrain rollback][terrain-tests] plus threshold, seam, signed-origin, undo, huge sparse extent and eviction tests. |
+| 4 | Introduce the v6 layer descriptor, sidecar reader, spatial editor and reviewed conversion. | [Chunk writes][chunk-tests], [MCP tile tests][mcp-tiles] and [live terrain rollback][terrain-tests] plus threshold, seam, signed-origin, undo, huge sparse extent and eviction tests. |
 | 5 | Build the pure cooker, FlatBuffers schemas, pack validator, dump and logical resolver beside current export. | Golden packs and semantic dumps across widths. Reproducible output from reordered inputs. Measure recook fan-out and prove the shared grass/moss patch example. |
 | 6 | Load the same packs in native, web and Studio preview. Exercise mounts, streams and cache generations before changing the default. | Legacy versus packed content parity, relocation, range and whole-response paths, offline behavior, bounded memory, screenshots, deterministic ticks and replay. |
 | 7 | Switch publication and release verification to packed games. Preserve older readers and captured legacy inputs. | No loose game assets. Extract and play real Windows, Linux and macOS packages, verify all three player variants and SDK rebuilds, and complete every gate below. |
@@ -620,7 +620,7 @@ and repair in the handoff.
 [preview-one]: ../testdata/upgrade/preview1/README.md
 [terrain]: ../crates/engine_scene/src/terrain/live.rs
 [paint]: ../crates/engine_scene/src/commands.rs
-[crossing]: ../tools/distribution/templates/FireflyCrossing/scenes/main.scene.json
+[crossing]: ../testdata/upgrade/preview2/FireflyCrossing/scenes/main.scene.json
 [lz4]: https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
 [compiler]: ../crates/engine_script/src/compiler.rs
 [zstd]: https://www.rfc-editor.org/rfc/rfc8878.html#section-3.1.1
