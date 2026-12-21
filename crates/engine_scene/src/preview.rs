@@ -659,6 +659,20 @@ impl PreviewSession {
     }
 }
 
+/// Whether `entity` has a dynamic or fixed rigid body, which the fixed Play controller must not
+/// drive. Without `dynamic-physics` no entity has a body.
+#[cfg(all(feature = "sprite-source", feature = "dynamic-physics"))]
+fn has_non_kinematic_body(world: &World, entity: engine_core::Entity) -> bool {
+    world
+        .get::<&engine_physics_rapier2d::RigidBody2d>(entity)
+        .is_ok_and(|b| b.kind != engine_physics_rapier2d::BodyKind::Kinematic)
+}
+
+#[cfg(all(feature = "sprite-source", not(feature = "dynamic-physics")))]
+fn has_non_kinematic_body(_world: &World, _entity: engine_core::Entity) -> bool {
+    false
+}
+
 impl SceneDocument {
     /// Whether Play and `debug_session` drive the controlled actor through the fixed isometric /
     /// platformer controller rather than the orthogonal top-down explorer controller.
@@ -728,16 +742,8 @@ impl SceneDocument {
             #[cfg(feature = "sprite-source")]
             {
                 return self.find_world_actor(world, &to_ecs, true, |e, w| {
-                    if w.get::<&crate::sprite_source::SpriteSource>(e).is_err() {
-                        return false;
-                    }
-                    #[cfg(feature = "dynamic-physics")]
-                    if w.get::<&engine_physics_rapier2d::RigidBody2d>(e)
-                        .is_ok_and(|b| b.kind != engine_physics_rapier2d::BodyKind::Kinematic)
-                    {
-                        return false;
-                    }
-                    true
+                    w.get::<&crate::sprite_source::SpriteSource>(e).is_ok()
+                        && !has_non_kinematic_body(w, e)
                 });
             }
             #[cfg(not(feature = "sprite-source"))]
