@@ -26,7 +26,7 @@ engine (facade, feature-gated re-exports)
 ├─ engine_audio ─────► engine_platform, engine_assets, engine_core
 ├─ engine_input ─────► engine_platform, engine_core
 ├─ engine_script ────► engine_scene, engine_core
-├─ engine_scene ─────► engine_ecs, engine_core
+├─ engine_scene ─────► engine_ecs, engine_core (+ opt: engine_mesh via mesh3d, for the 3D components)
 ├─ engine_platform ──► engine_core
 ├─ engine_assets ────► engine_core
 ├─ engine_net ───────► engine_core                                                                            (opt: net)

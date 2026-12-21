@@ -4,6 +4,30 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- The components of a 3D scene exist: `engine.camera3d`, `engine.mesh3d`,
+  `engine.light3d` and `engine.linear_motion3d`. `engine.transform` gains a rotation
+  (`rotation_xyzw`) and a Z scale (`scale_z`) for 3D. You cannot use them yet: no 3D
+  scene can be opened, and every 2D map and prefab refuses them.
+  - Each built-in component and scene property now says where it is used. In a 3D
+    scene that is the four above, `engine.transform`, `engine.name`,
+    `engine.visibility` and the `scene_id` property. Everything else is for 2D only.
+    What 2D maps, prefabs and games store and do is unchanged.
+  - Over MCP `schema_describe` and `docs_search` describe the new components and mark
+    them, and every 2D-only component and property, with `space`. `schema_describe`
+    without a component adds the open document's `space`, and `unavailable` lists the
+    components it cannot use.
+  - Exporting a 2D map that holds a 3D component names it as one that only 3D scenes
+    use, with `space_unsupported`.
+  - A game's own component can have a field that takes one of a few integers, or a
+    direction of length 1. Studio's Inspector and prefab tab edit both, and MCP
+    refuses a wrong value with `not_one_of` or `vec3_not_unit`.
+  - **Rust API compatibility.** `FieldKind` gains `IntOneOf` and `UnitVec3`, and
+    `FieldDetail` six reasons for refusing a value, so an exhaustive match needs arms
+    for them.
+    `ComponentDescriptor::attach` judges a component for the space its entity was
+    spawned for (`engine_scene::spawn::spawn_marked`), and for 2D otherwise. The
+    components need `engine_scene`'s new `mesh3d` feature, which `engine`'s `mesh3d`
+    turns on when `scene` is on.
 - Studio 3D viewport gizmos (`Translate`, `Rotate`, `Scale`, `Local` / `World`
   frame) and `.glb` 3D Model Inspector with full MCP parity:
   - Studio's viewport adds an opt-in 3D perspective gizmo stage (**View → 3D
@@ -209,9 +233,9 @@ All notable changes to the engine repository are documented in this file.
     Play or export calls it yet. End `ComponentDescriptor` literals with
     `..ComponentDescriptor::BASE`.
 - A component, or one of its fields, can be declared for 2D documents only or 3D
-  documents only, and a field used in both can have its own kind in 3D. Every
-  map and prefab is 2D today, so what only 3D uses is refused in Studio and over
-  MCP alike. No built-in component declares this yet.
+  documents only, and a field used in both can have its own kind in 3D. No 3D map
+  or prefab can be opened yet, so what only 3D uses is refused in Studio and over
+  MCP alike.
   - Over MCP `schema_describe`, `scene_properties` and `docs_search` add `space`
     (`2d` or `3d`) to a component or field used in one space. `schema_describe`
     and `scene_properties` add `schema_3d` to a field whose 3D kind differs.
@@ -232,8 +256,8 @@ All notable changes to the engine repository are documented in this file.
     space.
 - A component's rotation is edited in degrees. Studio's Inspector and prefab tab
   show yaw, pitch and roll above the stored quaternion, and keep the angles as
-  typed, at a pole and past a full turn too. Files still hold the quaternion. No
-  built-in component has a rotation of this kind yet.
+  typed, at a pole and past a full turn too. Files still hold the quaternion. The
+  only built-in one is `engine.transform`'s `rotation_xyzw`, for 3D scenes.
   - Over MCP `component.set_euler_yxz_deg`, and `field_euler_yxz_deg` in
     `prefab_edit`, take `[yaw, pitch, roll]` in degrees as their `value`, applied as
     yaw about +Y, then pitch about the turned +X, then roll about the turned +Z.

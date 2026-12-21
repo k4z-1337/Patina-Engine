@@ -213,6 +213,8 @@ jobs:
           if grep -q rapier target/plain-tree-native.txt target/plain-tree-wasm.txt; then exit 1; fi
           # Editor tooling never links into a game: no MCP host or shared-session code (ADR-0014).
           if grep -qE "engine_mcp|engine_session" target/plain-tree-native.txt target/plain-tree-wasm.txt; then exit 1; fi
+          # A 2D game carries no 3D mesh code.
+          if grep -q engine_mesh target/plain-tree-native.txt target/plain-tree-wasm.txt; then exit 1; fi
       - name: Verify primary WebGPU presentation and input
         id: webgpu
         env:
