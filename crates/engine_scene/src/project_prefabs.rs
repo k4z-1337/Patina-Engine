@@ -96,6 +96,12 @@ impl PrefabRegistry {
                         .or_default()
                         .push(rel.clone());
                     self.project_sources.insert(asset.prefab_id.clone(), rel);
+                    // Registered all the same: skipping a 3D prefab would let another
+                    // definition of its ID stand in for it, or call it missing. Using it is
+                    // refused by name (`EntityRecord::resolve_components`).
+                    if let Err(error) = asset.require_2d() {
+                        errors.push(format!("{}: {error}", path.display()));
+                    }
                     self.register(asset);
                 }
                 Err(error) => errors.push(format!("{}: {error}", path.display())),
@@ -122,6 +128,5 @@ fn read_prefab(path: &Path) -> Result<PrefabDocument, String> {
         return Err("prefab exceeds 32 MiB".into());
     }
     PrefabDocument::from_json(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)
-        .and_then(|prefab| prefab.require_2d().map(|()| prefab))
         .map_err(|e| e.to_string())
 }

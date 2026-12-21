@@ -499,7 +499,10 @@ pub fn fingerprint_content(
     let prefabs = prefabs
         .iter()
         .map(|prefab| {
-            let mut value = serde_json::to_value(prefab).map_err(json)?;
+            // Before version 3 prefabs were read with serde_json's fast float parser, which can
+            // land one step from a long decimal. Maps never were. Digest the numbers it gave.
+            let text = serde_json::to_string(prefab).map_err(json)?;
+            let mut value: Value = serde_json::from_str(&text).map_err(json)?;
             value["schema_version"] = Value::from(prefab.fingerprint_version());
             Ok(value)
         })

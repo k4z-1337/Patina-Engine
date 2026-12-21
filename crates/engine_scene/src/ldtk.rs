@@ -427,6 +427,10 @@ fn convert_level_to_scene(
     legend_by_ident: &HashMap<String, BTreeMap<i32, String>>,
     existing: Option<&SceneDocument>,
 ) -> Result<SceneDocument, SceneSdkError> {
+    // A level holds 2D tiles and pixel positions, so it cannot be built into a 3D map.
+    if let Some(existing) = existing {
+        existing.require_2d()?;
+    }
     if let Some(ref ext) = level.external_rel_path
         && level.layer_instances.is_none()
     {
@@ -1203,6 +1207,10 @@ mod tests {
             map.reimport_ldtk_json(&source(json!("2d")), None).unwrap(),
             map
         );
+        assert!(matches!(
+            SceneDocument::new_3d("Sky").reimport_ldtk_json(SAMPLE_SIGNED_LDTK, None),
+            Err(SceneSdkError::Space(r)) if r.code == "scene_space_unsupported"
+        ));
         // A source that changes it, or names it for a scene created without it, is refused
         // the way an edit is.
         let plain = SceneDocument::from_ldtk_json(SAMPLE_SIGNED_LDTK, None).unwrap();

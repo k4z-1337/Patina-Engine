@@ -424,7 +424,8 @@ pub struct EntityRecord {
 impl EntityRecord {
     /// Resolves the effective merged component map by overlaying `self.components` on top of
     /// `prefabs.get(prefab_id)` (when `prefab` is set). A creation-only field neither stores
-    /// reads as its default. Defaults are those of a 2D document.
+    /// reads as its default. Defaults are those of a 2D document, so a 3D prefab is refused
+    /// ([`PrefabDocument::require_2d`]).
     pub fn resolve_components(
         &self,
         registry: &ComponentRegistry,
@@ -435,6 +436,7 @@ impl EntityRecord {
                 let p = prefabs
                     .get(pid)
                     .ok_or_else(|| SceneSdkError::UnknownPrefab(pid.clone()))?;
+                p.require_2d()?;
                 p.components.clone()
             }
             None => BTreeMap::new(),

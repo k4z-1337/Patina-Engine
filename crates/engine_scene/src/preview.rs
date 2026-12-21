@@ -570,19 +570,32 @@ impl SceneValidator for BuiltInSceneValidator {
                         }
                     }
                 }
-                Err(err) => out.push(ValidationProblem {
-                    code: None,
-                    diagnostic: None,
-                    asset_kind: None,
-                    parameter: None,
-                    material: None,
-                    size: None,
-                    finding: None,
-                    severity: ProblemSeverity::Error,
-                    message: err.to_string(),
-                    entity: Some(id),
-                    asset_ref: None,
-                }),
+                Err(err) => {
+                    let (code, message) = match &err {
+                        crate::SceneSdkError::Space(refused) => (
+                            Some(refused.code),
+                            format!(
+                                "Entity {} uses prefab `{}`: {refused}",
+                                id.0,
+                                rec.prefab.as_deref().unwrap_or_default()
+                            ),
+                        ),
+                        _ => (None, err.to_string()),
+                    };
+                    out.push(ValidationProblem {
+                        code,
+                        diagnostic: None,
+                        asset_kind: None,
+                        parameter: None,
+                        material: None,
+                        size: None,
+                        finding: None,
+                        severity: ProblemSeverity::Error,
+                        message,
+                        entity: Some(id),
+                        asset_ref: code.and(rec.prefab.clone()),
+                    });
+                }
             }
         }
         // Bodies and hinges judged together, as the solver stands them.

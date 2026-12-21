@@ -891,3 +891,44 @@ fn fingerprints_of_2d_documents_survive_the_space_versions() {
     assert_eq!(solid["scene"]["schema_version"], 4);
     assert_eq!(solid["prefabs"][0]["schema_version"], 3);
 }
+
+/// Prefabs were read with serde_json's fast float parser until version 3, and pins digested
+/// what it gave. They now load exactly, and the fingerprint still gives the older numbers.
+#[test]
+fn a_prefab_with_long_decimals_keeps_its_older_fingerprint() {
+    let mut source = value(LAMP);
+    source["components"][TRANSFORM]["z"] = json!(0);
+    source["components"]["game.speed"] = json!({"near":1});
+    let text = source
+        .to_string()
+        .replace(r#""z":0"#, r#""z":9.600000381469727"#)
+        .replace(r#""near":1"#, r#""near":3.9000000000000004"#);
+    // The reader as it was: a plain typed parse of the file.
+    let older: PrefabDocument = serde_json::from_str(&text).unwrap();
+    let now = PrefabDocument::from_json(&text).unwrap();
+    assert_eq!(now.components[TRANSFORM]["z"], json!(9.600000381469727_f64));
+    assert_ne!(older.components, now.components, "the two readers differ");
+    let mut prefabs = PrefabRegistry::new();
+    prefabs.register(now);
+    let content = fingerprint_content(&SceneDocument::new_template("Map", 32), &prefabs).unwrap();
+    assert_eq!(content["prefabs"], json!([older]));
+}
+
+/// A 3D prefab is refused where every host resolves it, so no caller can place it as 2D.
+#[test]
+fn a_3d_prefab_is_refused_wherever_an_entity_uses_it() {
+    let mut prefabs = PrefabRegistry::new();
+    prefabs.register(PrefabDocument::new_3d("prop.river_lamp", "Lamp", "Props"));
+    let map = SceneDocument::from_json(&linked_scene().to_string()).unwrap();
+    let registry = ComponentRegistry::with_engine_defaults();
+    let (code, got) = ("prefab_space_unsupported", json!("3d"));
+    let error = map.entities[&SceneEntityId(4294967297)]
+        .resolve_components(&registry, &prefabs)
+        .unwrap_err();
+    refused(error, code, "/space", &got);
+    let error = map
+        .instantiate(&mut engine_ecs::World::new(), &registry, &prefabs)
+        .map(|_| ())
+        .unwrap_err();
+    refused(error, code, "/space", &got);
+}

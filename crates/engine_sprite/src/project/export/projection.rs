@@ -1,7 +1,10 @@
 //! Projection constraints shared by Problems, Play and both export targets.
 use super::{COMPONENT, DESTRUCTIBLE, ExportIssue, TILE_COMPONENT};
 use engine_core::GridProjection;
-use engine_scene::{ComponentRegistry, PrefabRegistry, SceneDocument, SceneSdkError, starter};
+use engine_scene::{
+    ComponentRegistry, PrefabRegistry, SceneDocument, SceneSdkError, document::SpaceRefusal,
+    starter,
+};
 
 const PROPERTY: &str = "scene/properties/game_projection";
 const VISUALS: [&str; 5] = [
@@ -30,6 +33,30 @@ pub(super) fn read_projection(doc: &SceneDocument) -> Result<GridProjection, Box
     })
 }
 
+fn space_issue(refused: &SpaceRefusal, field: &str) -> Box<ExportIssue> {
+    ExportIssue::new(refused.code, field, refused.to_string(), refused.hint)
+        .values(refused.expected, refused.got.to_string())
+}
+
+/// Why an entity's prefab could not be resolved: it is missing, or it is a 3D one.
+pub(super) fn prefab_issue(
+    err: &SceneSdkError,
+    entity: u64,
+    prefab: Option<&str>,
+) -> Box<ExportIssue> {
+    if let SceneSdkError::Space(refused) = err {
+        return space_issue(refused, "scene").at(entity, "");
+    }
+    ExportIssue::new(
+        "export_prefab_resolution",
+        "scene",
+        err.to_string(),
+        "Restore the prefab or update the entity's prefab reference.",
+    )
+    .at(entity, "")
+    .values("a registered prefab", prefab.unwrap_or("unresolved"))
+}
+
 /// Validate the saved game camera and reject combinations that a client cannot
 /// faithfully display. A temporary editor view never changes this decision.
 pub fn check_projection(
@@ -38,19 +65,15 @@ pub fn check_projection(
     prefabs: &PrefabRegistry,
 ) -> Result<(), Box<ExportIssue>> {
     if let Err(err) = doc.require_2d() {
-        let (code, expected, got) = match &err {
-            SceneSdkError::Space(refused) => {
-                (refused.code, refused.expected, refused.got.to_string())
-            }
-            other => ("scene_space_invalid", "a 2D scene", other.to_string()),
-        };
-        return Err(ExportIssue::new(
-            code,
-            "scene/properties/space",
-            err.to_string(),
-            "Export a 2D map. 3D maps cannot be played or exported yet.",
-        )
-        .values(expected, got));
+        return Err(match &err {
+            SceneSdkError::Space(refused) => space_issue(refused, "scene/properties/space"),
+            other => ExportIssue::new(
+                "scene_space_invalid",
+                "scene/properties/space",
+                other.to_string(),
+                "Use a 2D map.",
+            ),
+        });
     }
     let projection = read_projection(doc)?;
     if projection == GridProjection::Orthogonal {
@@ -88,19 +111,9 @@ pub fn check_projection(
 
     let mut first_spawn = None;
     for (&id, entry) in &doc.entities {
-        let components = entry.resolve_components(registry, prefabs).map_err(|err| {
-            ExportIssue::new(
-                "export_prefab_resolution",
-                "scene",
-                err.to_string(),
-                "Restore the prefab or update the entity's prefab reference.",
-            )
-            .at(id.0, "")
-            .values(
-                "a registered prefab",
-                entry.prefab.as_deref().unwrap_or("unresolved"),
-            )
-        })?;
+        let components = entry
+            .resolve_components(registry, prefabs)
+            .map_err(|err| prefab_issue(&err, id.0, entry.prefab.as_deref()))?;
         let issue = |name: &str, reason: &str, hint: &str| {
             ExportIssue::new(
                 "scene.isometric_unsupported",

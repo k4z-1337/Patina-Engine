@@ -504,10 +504,11 @@ impl EditorCommand for PlaceEntityCommand {
         registry: &ComponentRegistry,
         prefabs: &PrefabRegistry,
     ) -> Result<(), SceneSdkError> {
-        if let Some(pid) = &self.prefab_id
-            && prefabs.get(pid).is_none()
-        {
-            return Err(SceneSdkError::UnknownPrefab(pid.clone()));
+        if let Some(pid) = &self.prefab_id {
+            prefabs
+                .get(pid)
+                .ok_or_else(|| SceneSdkError::UnknownPrefab(pid.clone()))?
+                .require_2d()?;
         }
 
         if !self.position_xy.into_iter().all(f32::is_finite) {

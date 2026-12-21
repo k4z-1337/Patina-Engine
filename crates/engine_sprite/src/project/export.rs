@@ -1012,19 +1012,9 @@ fn prepare(
     let mut spawns = engine_scene::starter::platformer::PlayerSpawns::default();
     for record in flattened.entities.values_mut() {
         let id = record.id.0;
-        record.components = record.resolve_components(registry, prefabs).map_err(|e| {
-            ExportIssue::new(
-                "export_prefab_resolution",
-                "scene",
-                e.to_string(),
-                "Restore the prefab or update the entity's prefab reference.",
-            )
-            .at(id, "")
-            .values(
-                "a registered prefab",
-                record.prefab.as_deref().unwrap_or("unresolved"),
-            )
-        })?;
+        record.components = record
+            .resolve_components(registry, prefabs)
+            .map_err(|e| projection::prefab_issue(&e, id, record.prefab.as_deref()))?;
         record.prefab = None;
         record.extra.clear();
         if let Some(reason) = spawns.check(&record.components, diamond) {

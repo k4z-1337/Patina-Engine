@@ -246,3 +246,71 @@ fn a_3d_map_or_prefab_is_refused_with_its_own_code_and_never_rewritten() {
         assert_eq!(fs::read_to_string(root.join(path)).unwrap(), text);
     }
 }
+
+/// A project file normally replaces the starter prefab with its ID. A 3D one does too, and is
+/// then refused by name: the map never falls back to the 2D starter, and the prefab is never
+/// called missing. Validation, placing, export and Studio all say so.
+#[test]
+fn a_3d_prefab_never_falls_back_to_the_starter_with_its_id() {
+    const COTTAGE: &str = "prop.cottage";
+    let project = meadowbrook_copy();
+    let root = project.path();
+    let map: Value = serde_json::from_slice(&fs::read(root.join(MAP)).unwrap()).unwrap();
+    assert!(
+        map["entities"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|e| e["prefab"] == COTTAGE),
+        "the map uses the starter cottage"
+    );
+    fs::create_dir_all(root.join("prefabs")).unwrap();
+    let text = PrefabDocument::new_3d(COTTAGE, "Cottage", "Props")
+        .to_json_pretty()
+        .unwrap();
+    fs::write(root.join("prefabs/cottage.prefab.json"), text).unwrap();
+
+    let mut c = open(root, true);
+    let problems = c.call("scene_validate", json!({}), true);
+    let problem = problems["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["code"] == "prefab_space_unsupported")
+        .unwrap_or_else(|| panic!("{problems}"));
+    let words = problem["message"].as_str().unwrap();
+    assert!(words.contains("`prop.cottage`"), "{words}");
+
+    let error = c.call(
+        "transaction_apply",
+        transaction(
+            json!([{"op":"entity.spawn","prefab":COTTAGE,"position":[0,0]}]),
+            true,
+        ),
+        false,
+    );
+    assert_eq!(error["code"], "invalid_edit", "{error}");
+    assert_eq!(error["path"], "edits[0].prefab", "{error}");
+    assert_eq!(error["detail"]["code"], "prefab_space_unsupported");
+    assert_eq!(error["got"], "3d", "{error}");
+    let export = c.call(
+        "scene_export",
+        json!({"target":"web","expected_revision":"0","dry_run":true}),
+        false,
+    );
+    assert!(
+        export.to_string().contains("prefab_space_unsupported"),
+        "{export}"
+    );
+    drop(c);
+
+    let mut studio = StudioState::new_with_sample();
+    studio.open_project_directory(root).unwrap();
+    let refused = studio
+        .place_prefab_at(COTTAGE, glam::Vec2::ZERO)
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("prefab_space_unsupported"),
+        "{refused}"
+    );
+}

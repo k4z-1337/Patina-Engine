@@ -2319,7 +2319,14 @@ impl Session {
                     "Inspect the layer, entity and its reflected field schema, then preview again.");
                 error["index"] = json!(index);
                 let i = usize::try_from(index).expect("bounded batch");
-                if let Some((field, got, expected)) = a.edits.get(i).and_then(|e| tile_refusal(e, &source)) {
+                if let SceneSdkError::Space(refused) = &source {
+                    // A placed prefab that is not a 2D one: the prefab file's own refusal.
+                    error["path"] = json!(format!("edits[{i}].prefab"));
+                    error["detail"] = json!({"code": refused.code, "path": refused.path});
+                    error["expected"] = json!(refused.expected);
+                    error["got"] = refused.got.clone();
+                    error["hint"] = json!(refused.hint);
+                } else if let Some((field, got, expected)) = a.edits.get(i).and_then(|e| tile_refusal(e, &source)) {
                     error["path"] = json!(format!("edits[{i}].{field}"));
                     error["got"] = got;
                     error["expected"] = json!(expected);

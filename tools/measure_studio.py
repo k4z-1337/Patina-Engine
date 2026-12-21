@@ -35,6 +35,10 @@ Older Files/Tiles times cover a different action from the current Files/Objects
 tabs. Compare like-for-like interactions and review the saved layout images.
 The first brush hover starts at the initial pointer. Repeat hovers start at
 Undo. Both are included in brush_hover_ms and also summarized separately.
+
+A baseline built before map version 4 cannot open the current template. Give it
+--baseline-project testdata/upgrade/preview2/Meadowbrook, the same map at version 3.
+The two projects must hold the same data apart from the map's schema_version.
 """
 import argparse
 import contextlib
@@ -920,6 +924,19 @@ def launches(args):
         print(json.dumps(report["stats"], indent=2))
 
 
+def project_data(root):
+    """Every file's contents, with JSON parsed and a map's schema_version left out."""
+    data = {}
+    for name in manifest(root):
+        content = (root / name).read_bytes()
+        if name.endswith(".json"):
+            content = json.loads(content)
+            if name.endswith(".scene.json"):
+                content.pop("schema_version", None)
+        data[name] = content
+    return data
+
+
 def matched(args):
     """Alternate which executable runs first, with no concurrent benchmarks."""
     args.output.mkdir(parents=True, mode=0o700)
@@ -931,6 +948,8 @@ def matched(args):
         for name, binary in (("baseline", args.paired_baseline), ("workspace", args.binary)):
             side = argparse.Namespace(**vars(args))
             side.preset, side.binary, side.output = name, binary, args.output / name
+            if name == "baseline" and args.baseline_project:
+                side.project = args.baseline_project
             side.geometry = load_geometry(side)
             trials[name] = launches(side)
         # One real pair per launch index, including the isolated-cache launches.
@@ -952,14 +971,20 @@ def matched(args):
                 raise RuntimeError("Unexpected extra trial")
             reports[name] = json.loads((args.output / name / "timings.json").read_text())
         before, after = reports["baseline"], reports["workspace"]
-        for key in ("probe_sha256", "meadowbrook_sha256", "platform", "cpu", "logical_cpus",
+        if args.baseline_project:
+            if project_data(args.baseline_project) != project_data(args.project):
+                raise RuntimeError("The two projects differ by more than the map version")
+        elif before["meadowbrook_sha256"] != after["meadowbrook_sha256"]:
+            raise RuntimeError("Different meadowbrook_sha256 between measured programs")
+        for key in ("probe_sha256", "platform", "cpu", "logical_cpus",
                     "display", "backend_icd", "clock_ticks_per_second"):
             if before[key] != after[key]:
                 raise RuntimeError(f"Different {key} between measured programs")
         # Limit deltas to equivalent visible outcomes. Keep different panel
         # transitions and complete raw traces in the individual reports.
         result["studio_sha256"] = {k: v["studio_sha256"] for k, v in reports.items()}
-        result["meadowbrook_sha256"] = before["meadowbrook_sha256"]
+        result["meadowbrook_sha256"] = after["meadowbrook_sha256"]
+        result["baseline_meadowbrook_sha256"] = before["meadowbrook_sha256"]
         result["comparisons_ms"] = {}
         for key in ("fresh_first_useful_ms", "warm_first_useful_ms",
                     "fresh_files_ready_ms", "warm_files_ready_ms",
@@ -1019,6 +1044,8 @@ def main():
     action.add_argument("--layout-only", action="store_true", help="One untimed run for calibration")
     action.add_argument("--paired-baseline", type=Path,
                         help="Interleave this Files/Tiles Studio with the --binary workspace executable")
+    parser.add_argument("--baseline-project", type=Path,
+                        help="Same project in an older map version, for the --paired-baseline binary only")
     parser.add_argument("--binary", type=Path, help="Local executable, never built by this script")
     parser.add_argument("--project", type=Path, help="Clean Meadowbrook folder to copy each time")
     parser.add_argument("--output", type=Path, help="New folder for timings.json, logs and proof PNGs")
@@ -1058,6 +1085,10 @@ def main():
     if sys.platform != "linux":
         parser.error("The local probe requires Linux /proc and Xvfb")
     args.project = args.project.resolve(strict=True)
+    if args.baseline_project:
+        if not args.paired_baseline:
+            parser.error("--baseline-project needs --paired-baseline")
+        args.baseline_project = args.baseline_project.resolve(strict=True)
     args.binary = args.binary.resolve(strict=True)
     args.xvfb = args.xvfb.resolve(strict=True)
     args.output = args.output.resolve()
