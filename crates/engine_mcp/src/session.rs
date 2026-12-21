@@ -1847,9 +1847,17 @@ impl Session {
                             "List components with schema_describe({}).",
                         )
                     }),
-                    None => Ok(
-                        json!({"components":self.registry.iter().map(|d|d.stable_id).collect::<Vec<_>>()}),
-                    ),
+                    None => {
+                        let space = self.doc.space().unwrap_or_default();
+                        let ids = |unavailable: bool| {
+                            self.registry
+                                .iter()
+                                .filter(|d| !unavailable || !d.spaces.allows(space))
+                                .map(|d| d.stable_id)
+                                .collect::<Vec<_>>()
+                        };
+                        Ok(json!({"components":ids(false),"space":space,"unavailable":ids(true)}))
+                    }
                 }
             }
             "docs_search" => crate::discovery::docs(&self.registry, self.archive.is_some(), args),

@@ -59,7 +59,7 @@ debug = ["dep:engine_debug"]
 debug_overlay = ["debug", "engine_debug/egui_overlay"]
 steam = ["dep:engine_steam"]
 materials = ["render", "engine_render/materials", "engine_scene?/materials", "engine_tilemap?/materials"]
-mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d"]
+mesh3d = ["dep:engine_mesh", "render", "engine_render/mesh3d", "engine_scene?/mesh3d"]
 
 [dependencies]
 engine_physics_rapier2d = { workspace = true, optional = true }

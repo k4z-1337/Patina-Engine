@@ -45,6 +45,7 @@ pub fn descriptor() -> ComponentDescriptor {
             t.validate()?;
             world.insert_one(id, t).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

@@ -62,7 +62,10 @@ pub mod rig2d;
 pub mod rotation;
 #[cfg(feature = "save")]
 pub mod save_edit;
+#[cfg(feature = "mesh3d")]
+pub mod scene3d;
 pub mod sorting_mask;
+pub mod spawn;
 pub mod spline_terrain;
 #[cfg(feature = "sprite-source")]
 pub mod sprite_source;

@@ -164,6 +164,7 @@ pub(crate) fn point_descriptor() -> ComponentDescriptor {
             w.insert_one(id, point_light(value)?)
                 .map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }
@@ -226,6 +227,7 @@ pub(crate) fn spot_descriptor() -> ComponentDescriptor {
             w.insert_one(id, spot_light(value)?)
                 .map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

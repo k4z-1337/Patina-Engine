@@ -1109,6 +1109,149 @@ fn the_inspector_hides_3d_only_fields_and_removes_a_stored_3d_only_component() {
     assert!(!shown(&window, "Remove component"));
 }
 
+/// One axis of a direction is what was typed, whatever the rest was, and typing it again
+/// changes nothing.
+#[test]
+fn a_direction_keeps_the_edited_axis_and_length_1() {
+    for (from, axis, to) in [
+        ([1.0, 1.0, 0.0], 0, [1.0, 0.0, 0.0]),
+        ([0.6, 0.8, 0.0], 1, [0.6, 0.8, 0.0]),
+        ([0.0, 0.0, 0.0], 1, [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 0.0], 0, [0.0, 1.0, 0.0]),
+        ([0.0, -7.0, 0.0], 1, [0.0, -1.0, 0.0]),
+        ([0.6, 0.0, -9.0], 0, [0.6, 0.0, -0.8]),
+    ] {
+        let got = unit_direction(from, axis);
+        for (g, w) in got.iter().zip(to) {
+            assert!((g - w).abs() < 1e-12, "{from:?} on {axis}: {got:?}");
+        }
+        let again = unit_direction(got, axis);
+        assert!(
+            again.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-12),
+            "{again:?}"
+        );
+    }
+}
+
+/// The Inspector offers a list for a field that takes a few integers, and three numbers for a
+/// direction, each through the shared command, so each is one undo.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn the_inspector_edits_a_choice_of_integers_and_a_direction() {
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "samples",
+            label: "Samples",
+            kind: FieldKind::IntOneOf(&[1, 4]),
+            default_value: || json!(1),
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "aim",
+            label: "Aim",
+            kind: FieldKind::UnitVec3,
+            default_value: || json!([0.0, 1.0, 0.0]),
+            ..FieldSpec::BASE
+        },
+    ];
+    let mut studio = StudioState::new_with_sample();
+    studio.new_blank_scene("Lamp", 32);
+    studio.registry.register(engine_scene::ComponentDescriptor {
+        stable_id: "game.lamp",
+        display_name: "Lamp",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"samples": 1, "aim": [0.0, 1.0, 0.0]}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..engine_scene::ComponentDescriptor::BASE
+    });
+    let id = studio.selected_entity.unwrap();
+    // Only the lamp, so that its X field is the only one.
+    let record = studio.doc.entities.get_mut(&id).unwrap();
+    record.prefab = None;
+    record.components.clear();
+    let start = json!({"samples": 1, "aim": [0.0, 1.0, 0.0]});
+    record.components.insert("game.lamp".into(), start);
+    let lamp = |studio: &StudioState| studio.doc.entities[&id].components["game.lamp"].clone();
+    let mut window = Window::new(
+        |ui, _, studio, state| {
+            draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+        },
+        vec2(420., 2400.),
+    );
+    window.wait(&mut studio, 3);
+    let before = studio.doc.clone();
+    let click = |window: &mut Window, studio: &mut StudioState, text: &str| {
+        let at = window
+            .rect_where(text, |l, v, _| l == text || v == Some(text))
+            .center();
+        window.click_at(studio, at, egui::PointerButton::Primary);
+        window.wait(studio, 2);
+    };
+    click(&mut window, &mut studio, "1");
+    click(&mut window, &mut studio, "4");
+    assert_eq!(lamp(&studio)["samples"], 4);
+
+    let at = window
+        .rect_where("X", |l, v, _| {
+            l.starts_with("X: ") || v.is_some_and(|v| v.starts_with("X: "))
+        })
+        .center();
+    window.click_at(&mut studio, at, egui::PointerButton::Primary);
+    window.key(&mut studio, egui::Key::A, egui::Modifiers::COMMAND);
+    for key in ["0", ".", "6"] {
+        window.type_text(&mut studio, key);
+    }
+    window.key(&mut studio, egui::Key::Enter, egui::Modifiers::NONE);
+    window.wait(&mut studio, 2);
+    let aim: [f64; 3] = serde_json::from_value(lamp(&studio)["aim"].clone()).unwrap();
+    for (got, want) in aim.iter().zip([0.6, 0.8, 0.0]) {
+        assert!((got - want).abs() < 1e-9, "{aim:?}");
+    }
+    let after = studio.doc.clone();
+    while studio.undo().unwrap().is_some() {}
+    assert_eq!(studio.doc.entities, before.entities);
+    while studio.redo().unwrap().is_some() {}
+    assert_eq!(studio.doc.entities, after.entities);
+
+    // Leaving a field unchanged writes nothing, though it shows fewer decimals than are stored.
+    let third = (1.0_f64 / 3.0).sqrt();
+    let put = |studio: &mut StudioState, aim: [f64; 3]| {
+        let own = &mut studio.doc.entities.get_mut(&id).unwrap().components;
+        own.insert("game.lamp".into(), json!({"samples": 1, "aim": aim}));
+    };
+    put(&mut studio, [third; 3]);
+    window.wait(&mut studio, 2);
+    let (kept, revision) = (studio.doc.clone(), studio.undo.revision());
+    window.click_at(&mut studio, at, egui::PointerButton::Primary);
+    window.key(&mut studio, egui::Key::Enter, egui::Modifiers::NONE);
+    window.wait(&mut studio, 2);
+    assert_eq!(studio.doc, kept);
+    assert_eq!(studio.undo.revision(), revision);
+
+    // A drag past 1 and back keeps the way the other two pointed.
+    put(&mut studio, [0.6, 0.0, -0.8]);
+    window.wait(&mut studio, 2);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    window.frame(&mut studio, vec![egui::Event::PointerMoved(at)]);
+    window.frame(&mut studio, vec![button(at, true)]);
+    let mut furthest = 0.0_f64;
+    for x in (0..=10).chain((0..10).rev()) {
+        let to = at + egui::vec2(x as f32 * 20.0, 0.0);
+        window.frame(&mut studio, vec![egui::Event::PointerMoved(to)]);
+        furthest = furthest.max(lamp(&studio)["aim"][0].as_f64().unwrap());
+    }
+    window.frame(&mut studio, vec![button(at, false)]);
+    let aim: [f64; 3] = serde_json::from_value(lamp(&studio)["aim"].clone()).unwrap();
+    assert_eq!(furthest, 1.0);
+    assert!(aim[0] < 0.99 && aim[1] == 0.0 && aim[2] < 0.0, "{aim:?}");
+}
+
 /// The Inspector shows a rotation as yaw, pitch and roll in degrees. Typing one writes the
 /// quaternion `component.set_euler_yxz_deg` writes, keeps the angles as typed at a pole, and undoes.
 /// Showing one, or leaving a field unchanged, writes nothing. Another map's entity of the same

@@ -52,6 +52,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
             world.insert_one(entity, message).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

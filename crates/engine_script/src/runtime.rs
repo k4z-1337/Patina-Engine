@@ -2304,6 +2304,7 @@ pub fn patina_behavior_descriptor() -> ComponentDescriptor {
                 .insert_one(entity, PatinaBehavior { asset, params })
                 .map_err(|e| format!("patina.behavior: {e}"))
         },
+        spaces: engine_scene::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

@@ -470,6 +470,9 @@ mod scene_identity;
 #[path = "cases/scene_space.rs"]
 mod scene_space;
 
+#[path = "cases/scene3d_components.rs"]
+mod scene3d_components;
+
 #[path = "cases/playtest_stdio.rs"]
 mod playtest_stdio;
 

@@ -81,6 +81,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 .insert_one(id, Collider2d { bounds, kind })
                 .map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

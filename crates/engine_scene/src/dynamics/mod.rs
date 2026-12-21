@@ -65,6 +65,7 @@ pub fn body() -> ComponentDescriptor {
             body.validate()?;
             w.insert_one(e, body).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }
@@ -83,6 +84,7 @@ pub fn joint() -> ComponentDescriptor {
             joint.validate()?;
             w.insert_one(e, joint).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

@@ -218,6 +218,7 @@ pub fn builtin_ldtk_entity_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, parsed);
             Ok(())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

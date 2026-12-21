@@ -1,5 +1,6 @@
 //! A project library is a folder in `libraries/` holding scripts (#5343): what the Files list
 //! makes of one on disk, and where a new behavior named in Studio or over MCP goes.
+#![cfg(feature = "project-files")]
 #![cfg(not(target_family = "wasm"))]
 
 use engine_scene::file_ops::new_behavior_path;

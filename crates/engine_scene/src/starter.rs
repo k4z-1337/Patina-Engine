@@ -406,6 +406,7 @@ pub fn sample_npc_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, parsed);
             Ok(())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }
@@ -430,6 +431,7 @@ pub fn player_spawn_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, parsed);
             Ok(())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }
@@ -454,6 +456,7 @@ pub fn sample_prop_descriptor() -> ComponentDescriptor {
             let _ = world.insert_one(entity, parsed);
             Ok(())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

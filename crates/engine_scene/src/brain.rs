@@ -40,6 +40,7 @@ pub fn descriptor() -> ComponentDescriptor {
                 .insert_one(id, parse(&v["definition"])?)
                 .map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

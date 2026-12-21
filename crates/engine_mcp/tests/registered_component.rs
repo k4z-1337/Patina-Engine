@@ -882,6 +882,123 @@ fn three_d_field_kinds_refuse_each_typed_code_over_component_set() {
     );
 }
 
+/// A game's choice of integers and direction over MCP, with no MCP code of their own: the
+/// schema says what each takes, a value outside it is refused by code, and an edit is previewed,
+/// applied, read back and undone.
+#[test]
+fn a_choice_of_integers_and_a_direction_flow_through_discovery_edit_and_undo() {
+    static FIELDS: &[FieldSpec] = &[
+        FieldSpec {
+            name: "samples",
+            tooltip: "Lamp samples per pixel.",
+            kind: FieldKind::IntOneOf(&[1, 4]),
+            default_value: || json!(1),
+            ..FieldSpec::BASE
+        },
+        FieldSpec {
+            name: "aim",
+            tooltip: "Lamp direction.",
+            kind: FieldKind::UnitVec3,
+            default_value: || json!([0.0, 1.0, 0.0]),
+            ..FieldSpec::BASE
+        },
+    ];
+    const LAMP: &str = "fixture.lamp";
+    let temp = tempfile::tempdir().unwrap();
+    let scene = Path::new("map.scene.json");
+    let e = empty_map(temp.path(), scene);
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    registry.register(ComponentDescriptor {
+        stable_id: LAMP,
+        display_name: "Lamp",
+        category: "Game",
+        fields: FIELDS,
+        default_json: || json!({"samples": 1, "aim": [0.0, 1.0, 0.0]}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..ComponentDescriptor::BASE
+    });
+    let set = |dry_run: bool, edits: &[(&str, Value)]| {
+        let edits: Vec<Value> = edits
+            .iter()
+            .map(|(field, value)| json!({"op":"component.set","entity":e,"component":LAMP,"field":field,"value":value}))
+            .collect();
+        (
+            "transaction_apply",
+            json!({"label":"Aim lamp","expected_revision":"0","dry_run":dry_run,"edits":edits}),
+        )
+    };
+    let read = ("entity_get", json!({"entity":e}));
+    let good = [("samples", json!(4)), ("aim", json!([0.6, 0.0, -0.8]))];
+    let calls = [
+        ("schema_describe", json!({"component":LAMP})),
+        ("docs_search", json!({"query":"Lamp direction"})),
+        set(true, &[("samples", json!(2))]),
+        set(false, &[("aim", json!([0.0, 0.0, 0.0]))]),
+        set(true, &good),
+        read.clone(),
+        set(false, &good),
+        read.clone(),
+        ("undo", json!({"expected_revision":"1"})),
+        read,
+        ("docs_search", json!({"query":"vec3_not_unit"})),
+        ("docs_search", json!({"query":"not_one_of"})),
+    ];
+    let replies = session(temp.path(), scene, registry, &calls);
+    let data = |i: usize| &replies[i].1;
+    let whole = json!({"type":"integer","enum":[1,4]});
+    let direction = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,
+        "x-patina-unit-vector":{"squared_norm_tolerance":1e-4}});
+    assert_eq!(data(0)["fields"][0]["schema"], whole, "{}", data(0));
+    assert_eq!(data(0)["fields"][1]["schema"], direction, "{}", data(0));
+    let hits = data(1)["matches"].as_array().unwrap();
+    assert!(
+        hits.iter()
+            .any(|m| m["component"] == LAMP && m["field"] == "aim"),
+        "{}",
+        data(1)
+    );
+    for (i, field, detail, expected) in [
+        (
+            2,
+            "samples",
+            json!({"code":"not_one_of","allowed":[1,4]}),
+            whole,
+        ),
+        (
+            3,
+            "aim",
+            json!({"code":"vec3_not_unit","squared_norm":0.0,"tolerance":1e-4,"after_f32":false}),
+            direction,
+        ),
+    ] {
+        let (is_error, d) = &replies[i];
+        assert!(is_error, "{d}");
+        assert_eq!(d["detail"], detail, "{d}");
+        assert_eq!(d["expected"], expected, "{d}");
+        assert_eq!(d["path"], format!("edits[0].{LAMP}.{field}"), "{d}");
+        assert_eq!(d["mutated"], false, "{d}");
+        assert!(!d["hint"].as_str().unwrap().is_empty(), "{d}");
+    }
+    for i in [4, 6, 8] {
+        assert!(!replies[i].0, "{}", data(i));
+    }
+    assert_eq!(data(5)["components"], json!({}));
+    let stored = &data(7)["components"][LAMP];
+    assert_eq!(stored["samples"], 4, "{stored}");
+    assert_eq!(stored["aim"], json!([0.6, 0.0, -0.8]), "{stored}");
+    assert_eq!(data(9)["components"], json!({}));
+    // An agent that meets a code can look it up.
+    for i in [10, 11] {
+        let hits = data(i)["matches"].as_array().unwrap();
+        assert!(
+            hits.iter()
+                .any(|m| m["tool"] == "transaction_apply" && m["output"] == "detail"),
+            "{}",
+            data(i)
+        );
+    }
+}
+
 /// scene_validate reports a stored value of each 3D-1 kind that its check refuses as an error
 /// carrying the refusal's stable code: a BoundedVec2 and a Vec3 axis out of range, a Vec3 and a
 /// Quat component past the f32 range, and a quaternion that is not a unit. The map opens and

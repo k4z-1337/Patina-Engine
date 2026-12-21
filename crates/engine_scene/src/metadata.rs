@@ -2,7 +2,7 @@
 use crate::{
     ComponentDescriptor, FieldKind, FieldSpec, SCENE_SCHEMA_VERSION, SceneDocument, SceneSdkError,
     document::Space,
-    registry::{EditPolicy, FieldDetail, FieldRefusal, JsonField},
+    registry::{EditPolicy, FieldDetail, FieldRefusal, JsonField, Spaces},
     viewport::GridProjection,
 };
 use serde_json::{Value, json};
@@ -93,12 +93,27 @@ pub const FIELDS: &[FieldSpec] = &[
 /// [`FIELDS`] described as a component's fields are, so the spaces a scene property is used in
 /// ([`ComponentDescriptor::field_spaces`], [`ComponentDescriptor::kinds_3d`]) are declared,
 /// published and checked the same way. It is not a registered component, and a scene may hold
-/// other properties too.
+/// other properties too. Every property is for 2D scenes except `scene_id`, which names the
+/// scene in a save. `spaces` is [`Spaces::Any`] so that a property may be used in 3D at all.
 pub const PROPERTIES: ComponentDescriptor = ComponentDescriptor {
     stable_id: "scene.properties",
     display_name: "Scene properties",
     category: "Scene",
     fields: FIELDS,
+    field_spaces: &[
+        (GAME_PROJECTION.name, Spaces::TwoD),
+        (crate::camera_shakes::PROPERTY.name, Spaces::TwoD),
+        #[cfg(feature = "accessibility")]
+        (crate::menu_access::PROPERTY.name, Spaces::TwoD),
+        #[cfg(feature = "accessibility")]
+        (crate::menu_cue_sounds::PROPERTY.name, Spaces::TwoD),
+        #[cfg(feature = "terrain")]
+        (crate::terrain::PROPERTY.name, Spaces::TwoD),
+        #[cfg(feature = "nav")]
+        (crate::navigation::PROPERTY.name, Spaces::TwoD),
+        #[cfg(feature = "net")]
+        (crate::net::PROPERTY.name, Spaces::TwoD),
+    ],
     ..ComponentDescriptor::BASE
 };
 

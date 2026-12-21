@@ -119,6 +119,7 @@ pub fn descriptor() -> ComponentDescriptor {
             r.validate()?;
             world.insert_one(e, r).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }
@@ -196,6 +197,7 @@ pub fn tile_descriptor() -> ComponentDescriptor {
             }
             world.insert_one(e, r).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

@@ -733,24 +733,102 @@ fn each_space_uses_its_own_fields_kinds_and_defaults() {
     ));
 }
 
-/// Nothing built in names a space yet, so a 2D document's defaults are the ones it had.
+/// Where every built-in component is used. A new one needs a line here: 2D unless a 3D scene
+/// was shown to use it.
+fn built_in_spaces(id: &str) -> Spaces {
+    match id {
+        "engine.name" | "engine.transform" | "engine.visibility" => Spaces::Any,
+        "engine.camera3d" | "engine.light3d" | "engine.linear_motion3d" | "engine.mesh3d" => {
+            Spaces::ThreeD
+        }
+        "engine.animator"
+        | "engine.aseprite_tilemap"
+        | "engine.audio_emitter_2d"
+        | "engine.brain"
+        | "engine.collider2d"
+        | "engine.destructible"
+        | "engine.joint_2d"
+        | "engine.ldtk_entity"
+        | "engine.localized_text"
+        | "engine.material2d"
+        | "engine.particle_emitter_2d"
+        | "engine.point_light2d"
+        | "engine.proxy_sidecar"
+        | "engine.render_layer"
+        | "engine.rig_2d"
+        | "engine.rigid_body_2d"
+        | "engine.sorting_group"
+        | "engine.spline_terrain_2d"
+        | "engine.spot_light2d"
+        | "engine.sprite_mask"
+        | "engine.sprite_mask_interaction"
+        | "engine.sprite_source"
+        | "engine.tile_surface_filter"
+        | "engine.timeline"
+        | "engine.tweens"
+        | "engine.ysort"
+        | "sample.npc"
+        | "sample.platformer"
+        | "sample.player_spawn"
+        | "sample.prop" => Spaces::TwoD,
+        other => panic!("{other} has no line in built_in_spaces"),
+    }
+}
+
 #[test]
-fn built_in_components_and_scene_properties_are_used_in_both_spaces() {
-    let properties = engine_scene::metadata::PROPERTIES;
-    for desc in ComponentRegistry::with_engine_defaults()
-        .iter()
-        .chain([&properties])
-    {
+fn every_built_in_component_says_where_it_is_used() {
+    let mut registry = ComponentRegistry::with_engine_defaults();
+    engine_scene::starter::register_starter_pack(&mut registry, &mut PrefabRegistry::new());
+    for desc in registry.iter() {
         let id = desc.stable_id;
-        assert_eq!(desc.spaces, Spaces::Any, "{id}");
-        assert!(
-            desc.field_spaces.is_empty() && desc.kinds_3d.is_empty(),
-            "{id}"
-        );
-        for space in [Space::TwoD, Space::ThreeD] {
-            assert_eq!(desc.default_for(space), (desc.default_json)(), "{id}");
+        assert_eq!(desc.spaces, built_in_spaces(id), "{id}");
+        if id != "engine.transform" {
+            assert!(
+                desc.field_spaces.is_empty() && desc.kinds_3d.is_empty(),
+                "{id}"
+            );
+        }
+        // What a 2D document stores for a component it can use is unchanged.
+        if desc.spaces != Spaces::ThreeD {
+            assert_eq!(desc.default_for(Space::TwoD), (desc.default_json)(), "{id}");
         }
     }
+    assert_eq!(
+        registry.iter().any(|d| d.spaces == Spaces::ThreeD),
+        cfg!(feature = "mesh3d")
+    );
+}
+
+/// Registration checks a component's lists; the scene's properties are never registered.
+#[test]
+fn a_3d_scene_uses_only_the_scene_id_of_the_built_in_properties() {
+    let properties = engine_scene::metadata::PROPERTIES;
+    ComponentRegistry::new().register(properties);
+    for field in properties.fields {
+        let spaces = if field.name == "scene_id" {
+            Spaces::Any
+        } else {
+            Spaces::TwoD
+        };
+        assert_eq!(properties.spaces_of(field.name), spaces, "{}", field.name);
+    }
+    let set = |space, name: &str, value| {
+        engine_scene::metadata::validate_in(space, name, Some(&value)).map_err(|e| {
+            e.field_refusal()
+                .map(|r| r.detail.code())
+                .unwrap_or_default()
+        })
+    };
+    let top_down = json!("orthogonal");
+    assert_eq!(set(Space::ThreeD, "scene_id", json!("cove")), Ok(()));
+    assert_eq!(
+        set(Space::TwoD, "game_projection", top_down.clone()),
+        Ok(())
+    );
+    assert_eq!(
+        set(Space::ThreeD, "game_projection", top_down),
+        Err("space_unsupported")
+    );
 }
 
 #[test]

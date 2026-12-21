@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::document::Space;
+use crate::spawn::space_of;
 
 /// Errors raised by `ComponentRegistry`, `SceneDocument`, `UndoStack`, or `PreviewSession`.
 #[derive(Debug, Error)]
@@ -289,6 +290,44 @@ pub enum FieldDetail {
         /// Whether only the `f32`-rounded components failed.
         after_f32: bool,
     },
+    /// The direction's squared length, `(x*x + y*y) + z*z` in `f64`, is not within `tolerance`
+    /// of 1, checked as [`Self::QuatNotUnit`] is. Never normalized for you.
+    Vec3NotUnit {
+        /// The squared length found.
+        squared_norm: f64,
+        /// [`UNIT_VEC3_TOLERANCE`].
+        tolerance: f64,
+        /// Whether only the `f32`-rounded components failed.
+        after_f32: bool,
+    },
+    /// Not one of the integers the field takes ([`FieldKind::IntOneOf`]).
+    NotOneOf {
+        /// The integers it takes.
+        allowed: &'static [i64],
+    },
+    /// Below what an earlier field of the component requires of this one.
+    FieldOrderViolation {
+        /// The earlier field.
+        other: &'static str,
+        /// The smallest value the earlier field's value allows.
+        at_least: f64,
+        /// Whether only the `f32`-rounded pair failed.
+        after_f32: bool,
+    },
+    /// Empty, though the value of another field needs it.
+    RequiredInMode {
+        /// The field that selects the mode.
+        mode_field: &'static str,
+        /// Its value.
+        mode: &'static str,
+    },
+    /// The colour's alpha is not 1, and the field takes only opaque colours.
+    ColorAlphaNotOpaque,
+    /// The asset path does not end in the extension the field takes, in any letter case.
+    AssetExtension {
+        /// The extension, with its dot.
+        expected: &'static str,
+    },
     /// A scene's `space` is chosen when the scene is created; no edit sets or removes it
     /// ([`EditPolicy::CreationOnly`] on [`crate::metadata::SPACE`]).
     SceneSpaceImmutable,
@@ -326,6 +365,12 @@ impl FieldDetail {
             Self::F32Overflow => "f32_overflow",
             Self::NonFinite => "non_finite",
             Self::QuatNotUnit { .. } => "quat_not_unit",
+            Self::Vec3NotUnit { .. } => "vec3_not_unit",
+            Self::NotOneOf { .. } => "not_one_of",
+            Self::FieldOrderViolation { .. } => "field_order_violation",
+            Self::RequiredInMode { .. } => "required_in_mode",
+            Self::ColorAlphaNotOpaque => "color_alpha_not_opaque",
+            Self::AssetExtension { .. } => "asset_extension",
             Self::SceneSpaceImmutable => "scene_space_immutable",
             Self::PrefabSpaceImmutable => "prefab_space_immutable",
             Self::FieldCreationOnly => "field_creation_only",
@@ -371,6 +416,20 @@ impl FieldDetail {
             }
             Self::QuatNotUnit { .. } => {
                 "Send a unit quaternion [x, y, z, w] whose squared norm x²+y²+z²+w² is within 0.0001 of 1, as sent and once rounded to f32; Patina does not normalize it for you."
+            }
+            Self::Vec3NotUnit { .. } => {
+                "Send a direction [x, y, z] of length 1: its squared length x²+y²+z² must be within 0.0001 of 1, as sent and once rounded to f32. Divide each number by the vector's length; Patina does not do it for you."
+            }
+            Self::NotOneOf { .. } => "Send one of the integers detail.allowed lists.",
+            Self::FieldOrderViolation { .. } => {
+                "Raise this field to at least detail.at_least, or lower the field detail.other names. The two must also differ in that order once rounded to f32."
+            }
+            Self::RequiredInMode { .. } => {
+                "Set this field, or change the field detail.mode_field names to a value that does not need it."
+            }
+            Self::ColorAlphaNotOpaque => "Send the colour with an alpha (its fourth number) of 1.",
+            Self::AssetExtension { .. } => {
+                "Send the path of a project file with the extension detail.expected gives, or an empty string for none."
             }
             Self::SceneSpaceImmutable => {
                 "Leave properties.space as it is: a scene's space is chosen when the scene is created. To work in another space, create a new scene."
@@ -423,6 +482,37 @@ impl FieldDetail {
                     ""
                 }
             ),
+            Self::Vec3NotUnit {
+                squared_norm,
+                tolerance,
+                after_f32,
+            } => format!(
+                "direction {got} has squared length {squared_norm}{}, expected 1 ± {tolerance}",
+                if after_f32 {
+                    " once rounded to f32"
+                } else {
+                    ""
+                }
+            ),
+            Self::NotOneOf { allowed } => format!("value {num} is not one of {allowed:?}"),
+            Self::FieldOrderViolation {
+                other,
+                at_least,
+                after_f32,
+            } => {
+                if after_f32 {
+                    format!("value {num} is not above `{other}` once both are rounded to f32")
+                } else {
+                    format!("value {num} is below {at_least}, the least `{other}` allows")
+                }
+            }
+            Self::RequiredInMode { mode_field, mode } => {
+                format!("it is required while `{mode_field}` is `{mode}`")
+            }
+            Self::ColorAlphaNotOpaque => format!("{at}alpha {num} is not 1"),
+            Self::AssetExtension { expected } => {
+                format!("path {got} does not end in `{expected}`")
+            }
             Self::SceneSpaceImmutable => {
                 "a scene's space is chosen when it is created and cannot be changed".to_owned()
             }
@@ -523,6 +613,9 @@ pub fn f32_of(v: f64) -> Option<f32> {
     narrowed.is_finite().then_some(narrowed)
 }
 
+/// How far the squared length of a [`FieldKind::UnitVec3`] may be from 1.
+pub const UNIT_VEC3_TOLERANCE: f64 = 1e-4;
+
 /// Schema and semantic validation for a structured JSON property.
 #[derive(Debug)]
 pub struct JsonField {
@@ -554,6 +647,8 @@ pub enum FieldKind {
         /// Maximum allowed value.
         max: Option<i64>,
     },
+    /// One of a few integers, such as a sample count.
+    IntOneOf(&'static [i64]),
     /// Checkbox boolean.
     Bool,
     /// `[x, y]` float vector with no bounds, used as `f32`s ([`f32_of`]).
@@ -580,6 +675,10 @@ pub enum FieldKind {
     /// ([`crate::rotation::check_unit_quat`] on each); it is never normalized and its sign is
     /// kept.
     Quat,
+    /// `[x, y, z]` direction of length 1, used as `f32`s. Its squared length,
+    /// `(x*x + y*y) + z*z` in `f64`, must be within [`UNIT_VEC3_TOLERANCE`] of 1 as sent and
+    /// once rounded to `f32`; it is never normalized.
+    UnitVec3,
     /// `[x, y]` integer grid vector.
     IVec2,
     /// `[r, g, b, a]` normalized colour picker.
@@ -772,6 +871,11 @@ impl FieldSpec {
                 }
                 Ok(())
             }
+            FieldKind::IntOneOf(allowed) => match val.as_i64() {
+                None => fail("expected an integer".into()),
+                Some(num) if allowed.contains(&num) => Ok(()),
+                Some(_) => refuse(None, FieldDetail::NotOneOf { allowed }),
+            },
             FieldKind::Bool => {
                 if val.is_boolean() {
                     Ok(())
@@ -796,6 +900,26 @@ impl FieldSpec {
             }
             FieldKind::BoundedVec2 { min, max } => vector(2, "[x, y]", min, max).map(drop),
             FieldKind::Vec3 { min, max } => vector(3, "[x, y, z]", min, max).map(drop),
+            FieldKind::UnitVec3 => {
+                let v = vector(3, "[x, y, z]", None, None)?;
+                let v = [v[0], v[1], v[2]];
+                // As sent, then as the runtime holds it.
+                let narrowed = v.map(|c| f32_of(c).map_or(f64::INFINITY, f64::from));
+                for ([x, y, z], after_f32) in [(v, false), (narrowed, true)] {
+                    let squared_norm = (x * x + y * y) + z * z;
+                    if (squared_norm - 1.0).abs() > UNIT_VEC3_TOLERANCE {
+                        return refuse(
+                            None,
+                            FieldDetail::Vec3NotUnit {
+                                squared_norm,
+                                tolerance: UNIT_VEC3_TOLERANCE,
+                                after_f32,
+                            },
+                        );
+                    }
+                }
+                Ok(())
+            }
             FieldKind::Quat => {
                 let q = vector(4, "[x, y, z, w]", None, None)?;
                 let q = [q[0], q[1], q[2], q[3]];
@@ -1316,8 +1440,9 @@ impl ComponentDescriptor {
         Ok(())
     }
 
-    /// Validates `obj` ([`Self::validate_object`]) and attaches it to `entity` in `world`, as a
-    /// scene loads it ([`crate::SceneDocument::instantiate`]): a value that validates but does not
+    /// Validates `obj` for the space `entity` was spawned for ([`crate::spawn::space_of`],
+    /// [`Self::validate_object_in`]) and attaches it to `entity` in `world`, as a scene loads it
+    /// ([`crate::SceneDocument::instantiate`]): a value that validates but does not
     /// apply is a [`SceneSdkError::ValidationFailed`] on field `<apply>`. Applying only inserts
     /// into `world`, so a scratch world judges a value without touching anything else.
     pub fn attach(
@@ -1326,7 +1451,7 @@ impl ComponentDescriptor {
         entity: Entity,
         obj: &Value,
     ) -> Result<(), SceneSdkError> {
-        self.validate_object(obj)?;
+        self.validate_object_in(space_of(world, entity), obj)?;
         (self.apply_to_entity)(world, entity, obj).map_err(|reason| {
             SceneSdkError::ValidationFailed {
                 component: self.stable_id.to_owned(),
@@ -1474,6 +1599,13 @@ impl ComponentRegistry {
         reg.register(crate::audio_emitter::descriptor());
         reg.register(crate::rig2d::descriptor());
         reg.register(crate::spline_terrain::descriptor());
+        #[cfg(feature = "mesh3d")]
+        {
+            reg.register(crate::scene3d::camera_descriptor());
+            reg.register(crate::scene3d::mesh_descriptor());
+            reg.register(crate::scene3d::light_descriptor());
+            reg.register(crate::scene3d::motion_descriptor());
+        }
         reg
     }
 
@@ -1593,7 +1725,7 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "xy",
         label: "Position (X, Y)",
-        tooltip: "2D world coordinates in pixels/units.",
+        tooltip: "Position in the scene: pixels in a 2D scene, metres in a 3D one.",
         category: "Transform",
         default_value: default_vec2_zero,
         step: Some(1.0),
@@ -1604,7 +1736,7 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
     FieldSpec {
         name: "z",
         label: "Depth / Z",
-        tooltip: "3D depth coordinate preserved from day one for 2.5D & Phase 2 3D.",
+        tooltip: "Depth in a 2D scene. In a 3D scene, the Z position in metres: -Z is forward.",
         category: "Transform",
         default_value: default_f32_zero,
         step: Some(0.5),
@@ -1630,9 +1762,19 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
         ..FieldSpec::BASE
     },
     FieldSpec {
+        name: "rotation_xyzw",
+        label: "Rotation",
+        tooltip: "Rotation in a 3D scene, stored as a unit quaternion [x, y, z, w].",
+        category: "Transform",
+        default_value: || json!([0.0, 0.0, 0.0, 1.0]),
+        step: Some(1.0),
+        kind: FieldKind::Quat,
+        ..FieldSpec::BASE
+    },
+    FieldSpec {
         name: "scale_xy",
         label: "Scale (X, Y)",
-        tooltip: "Local 2D scale multiplier.",
+        tooltip: "Scale along the entity's own X and Y axes.",
         category: "Transform",
         default_value: default_vec2_one,
         step: Some(0.25),
@@ -1640,7 +1782,54 @@ static TRANSFORM_FIELDS: &[FieldSpec] = &[
         kind: FieldKind::Vec2,
         ..FieldSpec::BASE
     },
+    FieldSpec {
+        name: "scale_z",
+        label: "Scale (Z)",
+        tooltip: "Scale along the entity's own Z axis in a 3D scene.",
+        category: "Transform",
+        default_value: || json!(1.0),
+        step: Some(0.25),
+        kind: FieldKind::Float {
+            min: Some(MIN_SCALE_3D),
+            max: Some(MAX_SCALE_3D),
+        },
+        ..FieldSpec::BASE
+    },
 ];
+
+/// How far from the origin a 3D scene's entities may be on each axis, metres.
+pub const MAX_POSITION_M: f64 = 10_000.0;
+const MIN_SCALE_3D: f64 = 0.001;
+const MAX_SCALE_3D: f64 = 10_000.0;
+
+/// `N` numbers of the array `val[key]` as `f32`s, a missing one from `default`.
+fn f32s<const N: usize>(val: &Value, key: &str, default: [f32; N]) -> [f32; N] {
+    let stored = val.get(key);
+    std::array::from_fn(|i| {
+        stored
+            .and_then(|a| a.get(i))
+            .and_then(Value::as_f64)
+            .and_then(f32_of)
+            .unwrap_or(default[i])
+    })
+}
+
+/// An `engine.transform` value of a 3D scene as the runtime holds it. The rotation keeps the
+/// bits it is given: it is a unit quaternion already, and never goes through an angle.
+fn transform_3d(val: &Value) -> Transform {
+    let one = |key: &str, default: f32| {
+        val.get(key)
+            .and_then(Value::as_f64)
+            .and_then(f32_of)
+            .unwrap_or(default)
+    };
+    let [x, y] = f32s(val, "xy", [0.0; 2]);
+    let [sx, sy] = f32s(val, "scale_xy", [1.0; 2]);
+    let mut transform = Transform::from_xyz(x, y, one("z", 0.0));
+    transform.rotation = glam::Quat::from_array(f32s(val, "rotation_xyzw", [0.0, 0.0, 0.0, 1.0]));
+    transform.scale = glam::Vec3::new(sx, sy, one("scale_z", 1.0));
+    transform
+}
 
 /// Where an `engine.transform` value places its entity, pixels, as a running world places it:
 /// `xy` rounded to the nearest `f32`, a missing coordinate `0`. Checks before Play that turn on
@@ -1674,8 +1863,38 @@ fn builtin_transform_descriptor() -> ComponentDescriptor {
                 "scale_xy": [1.0, 1.0]
             })
         },
+        field_spaces: &[
+            ("rotation_deg", Spaces::TwoD),
+            ("rotation_xyzw", Spaces::ThreeD),
+            ("scale_z", Spaces::ThreeD),
+        ],
+        kinds_3d: &[
+            (
+                "xy",
+                FieldKind::BoundedVec2 {
+                    min: Some(-MAX_POSITION_M),
+                    max: Some(MAX_POSITION_M),
+                },
+            ),
+            (
+                "scale_xy",
+                FieldKind::BoundedVec2 {
+                    min: Some(MIN_SCALE_3D),
+                    max: Some(MAX_SCALE_3D),
+                },
+            ),
+        ],
         serialize_entity: |world, entity| {
             let t = world.get::<&Transform>(entity).ok()?;
+            if space_of(world, entity) == Space::ThreeD {
+                return Some(json!({
+                    "xy": [t.position.x, t.position.y],
+                    "z": t.position.z,
+                    "rotation_xyzw": t.rotation.to_array(),
+                    "scale_xy": [t.scale.x, t.scale.y],
+                    "scale_z": t.scale.z,
+                }));
+            }
             Some(json!({
                 "xy": [t.position.x, t.position.y],
                 "z": t.position.z,
@@ -1684,6 +1903,11 @@ fn builtin_transform_descriptor() -> ComponentDescriptor {
             }))
         },
         apply_to_entity: |world, entity, val| {
+            if space_of(world, entity) == Space::ThreeD {
+                let tf = transform_3d(val);
+                let _ = world.insert(entity, (tf, GlobalTransform::from(tf)));
+                return Ok(());
+            }
             let xy = transform_xy(val);
             let z = val.get("z").and_then(Value::as_f64).unwrap_or(0.0) as f32;
             let deg = val

@@ -22,7 +22,7 @@ path = "src/main.rs"
 engine_core.workspace = true
 engine_ecs.workspace = true
 engine_net.workspace = true
-engine_scene = { workspace = true, features = ["project-files", "animator", "dynamic-physics", "timeline", "nav", "net", "terrain", "ai", "starter-art", "destruction"] }
+engine_scene = { workspace = true, features = ["project-files", "mesh3d", "animator", "dynamic-physics", "timeline", "nav", "net", "terrain", "ai", "starter-art", "destruction"] }
 engine_script = { workspace = true, features = ["drafts"] }
 glam.workspace = true
 libm.workspace = true

@@ -157,6 +157,7 @@ pub fn descriptor() -> ComponentDescriptor {
             let d: Destructible = serde_json::from_value(v.clone()).map_err(|e| e.to_string())?;
             w.insert_one(e, d).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

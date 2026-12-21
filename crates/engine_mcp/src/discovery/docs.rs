@@ -171,6 +171,11 @@ pub(super) const CANONICAL_KINDS: &[CanonicalKind] = &[
             max: None,
         },
     ),
+    (
+        "int_one_of",
+        "One of the listed integers.",
+        FieldKind::IntOneOf(&[1]),
+    ),
     ("bool", "true or false.", FieldKind::Bool),
     ("vec2", "Two numbers, [x, y].", FieldKind::Vec2),
     (
@@ -193,6 +198,11 @@ pub(super) const CANONICAL_KINDS: &[CanonicalKind] = &[
         "quat",
         "Unit quaternion, [x, y, z, w], never normalized. x-patina-quat gives the order and the squared-norm tolerance.",
         FieldKind::Quat,
+    ),
+    (
+        "vec3_unit",
+        "Direction of length 1, [x, y, z], never normalized. x-patina-unit-vector gives the squared-length tolerance.",
+        FieldKind::UnitVec3,
     ),
     ("ivec2", "Two integers, [x, y].", FieldKind::IVec2),
     (

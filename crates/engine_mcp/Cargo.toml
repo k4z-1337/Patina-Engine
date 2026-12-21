@@ -30,7 +30,7 @@ engine_playtest = { version = "0.1.0", path = "../engine_playtest" }
 engine_nav.workspace = true
 engine_net = { workspace = true, features = ["quic"] }
 engine_physics_rapier2d = { workspace = true, features = ["solver"] }
-engine_scene = { workspace = true, features = ["project-files", "animator", "dynamic-physics", "timeline", "save", "nav", "net", "terrain", "ai", "material-authoring", "accessibility", "destruction"] }
+engine_scene = { workspace = true, features = ["project-files", "mesh3d", "animator", "dynamic-physics", "timeline", "save", "nav", "net", "terrain", "ai", "material-authoring", "accessibility", "destruction"] }
 engine_upgrade.workspace = true
 engine_session.workspace = true
 engine_save.workspace = true

@@ -11,6 +11,8 @@ workspace = true
 
 [features]
 animator = ["engine_core/animator"]
+# The 3D camera, mesh, light and motion components.
+mesh3d = ["dep:engine_mesh"]
 dynamic-physics = ["dep:engine_physics_rapier2d"]
 sprite-source = []
 accessibility = ["engine_core/accessibility"]
@@ -35,6 +37,7 @@ same-file = { version = "1", optional = true }
 [dependencies]
 engine_physics_rapier2d = { workspace = true, optional = true }
 engine_material = { workspace = true, optional = true }
+engine_mesh = { workspace = true, optional = true }
 engine_ai = { workspace = true, optional = true }
 engine_timeline = { workspace = true, optional = true }
 engine_terrain = { workspace = true, optional = true }

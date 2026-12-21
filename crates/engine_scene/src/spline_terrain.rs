@@ -45,6 +45,7 @@ pub fn descriptor() -> ComponentDescriptor {
             terrain.validate()?;
             w.insert_one(e, terrain).map_err(|e| e.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

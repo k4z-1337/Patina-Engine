@@ -57,6 +57,7 @@ pub fn field(kind: FieldKind) -> Value {
     match kind {
         FieldKind::Float { min, max } => bounded("number", min, max),
         FieldKind::Int { min, max } => bounded("integer", min, max),
+        FieldKind::IntOneOf(values) => json!({"type":"integer","enum":values}),
         FieldKind::Bool => json!({"type":"boolean"}),
         FieldKind::Vec2 => array(json!({"type":"number"}), 2),
         // The bounds apply to every axis, so they sit on `items`.
@@ -66,6 +67,12 @@ pub fn field(kind: FieldKind) -> Value {
             let mut schema = array(json!({"type":"number"}), 4);
             schema["x-patina-quat"] = json!({"order":"xyzw",
                 "squared_norm_tolerance":engine_scene::rotation::QUAT_UNIT_TOLERANCE});
+            schema
+        }
+        FieldKind::UnitVec3 => {
+            let mut schema = array(json!({"type":"number"}), 3);
+            schema["x-patina-unit-vector"] =
+                json!({"squared_norm_tolerance":engine_scene::registry::UNIT_VEC3_TOLERANCE});
             schema
         }
         FieldKind::IVec2 => array(json!({"type":"integer"}), 2),
@@ -349,7 +356,7 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "docs_search",
         "field_kind",
-        "A schema match for a built-in field kind (float, float_bounded, int, bool, vec2, vec2_bounded, vec3, quat, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
+        "A schema match for a built-in field kind (float, float_bounded, int, int_one_of, bool, vec2, vec2_bounded, vec3, vec3_unit, quat, ivec2, color, string, text, enum, asset, json): description, schema (the JSON schema a field of that kind uses; the enum values and asset family shown are placeholders) and schema_version, the vocabulary version hashed into build.",
     ),
     (
         "docs_search",
@@ -374,12 +381,12 @@ pub const OUTPUT_DOCS: &[(&str, &str, &str)] = &[
     (
         "transaction_apply",
         "detail",
-        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized), space_unsupported (space, the document's, and supported, the one it is used in; see expected.space) or scene_space_immutable, field_creation_only, component_creation_only or overlay_role_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
+        "On invalid_edit from a field's typed check: detail.code is out_of_range (min, max: inclusive, on every axis), f32_overflow (the number's nearest f32 is infinite: magnitude 2^128 - 2^103 or more), non_finite (a computed result, such as an entities.move position, is not a finite f32), quat_not_unit (squared_norm, tolerance, after_f32: the [x, y, z, w] squared norm x²+y²+z²+w², summed in f64 in that order, must be within tolerance of 1 as sent and once rounded to f32; after_f32 is true when only the rounded value failed; never normalized), vec3_not_unit (the same parameters, for a direction's x²+y²+z²), not_one_of (allowed: the integers the field takes), space_unsupported (space, the document's, and supported, the one it is used in; see expected.space) or scene_space_immutable, field_creation_only, component_creation_only or overlay_role_immutable (no parameters; see expected.readOnly). component, field and axis (the array item) name the value. path is edits[i].<component>.<field>[k] for component.set, edits[i].components.<component>.<field>[k] for entity.spawn, and edits[i].entities[j] (axis k) for entities.move. expected is the field's schema object and got the JSON sent at path. Nothing changed. For entities.move, got is the listed entity ID and expected stays the string it must meet; when the entity's own stored data is refused (f32_overflow on a stored position, say), cause names that stored field: component, field, axis, got (the stored JSON) and expected (its schema).",
     ),
     (
         "scene_export",
         "refusal",
-        "On an issue a field's typed check caused: an object with component, field, axis (the array item, when a vector), detail (code out_of_range, f32_overflow, non_finite, quat_not_unit or space_unsupported, with its parameters, as transaction_apply's detail; field is empty when space_unsupported refuses the whole component), got (the JSON refused) and hint. Absent otherwise. code, path, entity, expected, got and message keep their meaning.",
+        "On an issue a field's typed check caused: an object with component, field, axis (the array item, when a vector), detail (code out_of_range, f32_overflow, non_finite, quat_not_unit, vec3_not_unit, not_one_of or space_unsupported, with its parameters, as transaction_apply's detail; field is empty when space_unsupported refuses the whole component), got (the JSON refused) and hint. Absent otherwise. code, path, entity, expected, got and message keep their meaning.",
     ),
     (
         "debug_session",
@@ -577,7 +584,7 @@ pub const TOOL_DOCS: &[(&str, &str)] = &[
     ),
     (
         "schema_describe",
-        "List registered components or return the authoritative Inspector field schemas of one component. readOnly and x-patina-creation-only on a field's schema, or on the component itself, mean entity.spawn chooses it and no later edit changes it. space on a field, or on the component, is the only document space (2d or 3d) that uses it. schema_3d is the field's schema in a 3d document when it differs from schema.",
+        "List registered components or return the authoritative Inspector field schemas of one component. The list gives the open document's space and, in unavailable, the listed components that space does not use: an edit that adds one is refused with space_unsupported. readOnly and x-patina-creation-only on a field's schema, or on the component itself, mean entity.spawn chooses it and no later edit changes it. space on a field, or on the component, is the only document space (2d or 3d) that uses it. schema_3d is the field's schema in a 3d document when it differs from schema.",
     ),
     (
         "docs_search",

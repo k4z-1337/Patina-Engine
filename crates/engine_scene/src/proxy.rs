@@ -56,6 +56,7 @@ pub(crate) fn descriptor() -> ComponentDescriptor {
                 .insert_one(entity, source)
                 .map_err(|err| err.to_string())
         },
+        spaces: crate::registry::Spaces::TwoD,
         ..ComponentDescriptor::BASE
     }
 }

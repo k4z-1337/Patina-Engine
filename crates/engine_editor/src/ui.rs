@@ -2793,6 +2793,11 @@ pub(crate) fn render_component_field(
     )
 }
 
+/// The decimals the rotation and direction fields show. Leaving one parses its text again, so a
+/// smaller change then is that rounding and not an edit.
+const TURN_DECIMALS: usize = 3;
+const TURN_ROUNDING: f64 = 0.000_51;
+
 /// A rotation as yaw, pitch and roll in degrees above its stored `[x, y, z, w]`, which is what
 /// an edit writes ([`engine_scene::rotation::EulerDraft`], and over MCP
 /// `component.set_euler_yxz_deg`). Returns the quaternion to write. `key` names the field; the draft
@@ -2804,10 +2809,6 @@ fn rotation_fields(
     current_val: &Value,
 ) -> Option<[f64; 4]> {
     use engine_scene::rotation::EulerDraft;
-    /// The decimals shown. Leaving a field parses its text again, so a smaller change then is
-    /// that rounding and not an edit.
-    const DECIMALS: usize = 3;
-    const ROUNDING: f64 = 0.000_51;
     let id = ui.make_persistent_id(key);
     let stored = serde_json::from_value::<[f64; 4]>(current_val.clone()).ok();
     let held = ui.ctx().data(|d| d.get_temp::<EulerDraft>(id));
@@ -2828,10 +2829,10 @@ fn rotation_fields(
             let drag = egui::DragValue::new(angle)
                 .prefix(name)
                 .suffix("°")
-                .max_decimals(DECIMALS)
+                .max_decimals(TURN_DECIMALS)
                 .speed(field.step.unwrap_or(1.0));
             let number = ui.add(drag);
-            if number.lost_focus() && (*angle - was).abs() <= ROUNDING {
+            if number.lost_focus() && (*angle - was).abs() <= TURN_ROUNDING {
                 *angle = was;
             }
             edited |= *angle != was;
@@ -2859,6 +2860,60 @@ fn rotation_fields(
         ui.ctx().data_mut(|d| d.insert_temp(id, draft));
     }
     written
+}
+
+/// The three numbers of a direction of length 1, and the direction to write once one changes.
+fn direction_fields(
+    ui: &mut Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    field: &FieldSpec,
+    current_val: &Value,
+) -> Option<[f64; 3]> {
+    let id = ui.make_persistent_id(key);
+    let stored = serde_json::from_value::<[f64; 3]>(current_val.clone()).unwrap_or_default();
+    let mut edited = None;
+    ui.horizontal(|ui| {
+        for (axis, name) in ["X: ", "Y: ", "Z: "].into_iter().enumerate() {
+            let mut value = stored[axis];
+            let drag = egui::DragValue::new(&mut value)
+                .prefix(name)
+                .max_decimals(TURN_DECIMALS)
+                .speed(field.step.unwrap_or(0.05));
+            let number = ui.add(drag);
+            if number.drag_started() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, stored));
+            }
+            let rounded = number.lost_focus() && (value - stored[axis]).abs() <= TURN_ROUNDING;
+            if value == stored[axis] || rounded {
+                continue;
+            }
+            // A drag scales the other two from where it began, so one that passes 1 and comes
+            // back brings them back.
+            let start = number.dragged().then(|| ui.ctx().data(|d| d.get_temp(id)));
+            let mut from = start.flatten().unwrap_or(stored);
+            from[axis] = value;
+            edited = Some(unit_direction(from, axis));
+        }
+    });
+    edited
+}
+
+/// `v` at length 1 with the component `axis` kept, between -1 and 1, and the other two scaled
+/// to fit. Typing the same number again changes nothing. When the other two are 0 and `axis`
+/// leaves length to give, it goes to Y, or to Z when `axis` is Y.
+fn unit_direction(mut v: [f64; 3], axis: usize) -> [f64; 3] {
+    v[axis] = v[axis].clamp(-1.0, 1.0);
+    let rest = (1.0 - v[axis] * v[axis]).sqrt();
+    let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+    let length = v[a].hypot(v[b]);
+    if length < 1e-6 {
+        (v[a], v[b]) = (0.0, 0.0);
+        v[if axis == 1 { 2 } else { 1 }] = rest;
+    } else {
+        v[a] *= rest / length;
+        v[b] *= rest / length;
+    }
+    v
 }
 
 /// A field's value as JSON text, sent only by its Apply button and once the field accepts it.
@@ -3023,6 +3078,32 @@ pub(crate) fn render_field_widget(
                         .get_or_insert_with(alloc_group),
                 );
                 return Some((json!(q), grp));
+            }
+        }
+        FieldKind::IntOneOf(values) => {
+            let cur = current_val.as_i64();
+            let mut chosen = cur;
+            egui::ComboBox::from_id_salt(("int_field", entity_id.0, comp_id, field.name))
+                .selected_text(current_val.to_string())
+                .width(avail_w)
+                .show_ui(ui, |ui| {
+                    for &value in values {
+                        ui.selectable_value(&mut chosen, Some(value), value.to_string());
+                    }
+                });
+            if chosen != cur {
+                return Some((json!(chosen), None));
+            }
+        }
+        FieldKind::UnitVec3 => {
+            let key = ("direction_start", entity_id.0, comp_id, field.name);
+            if let Some(v) = direction_fields(ui, key, field, current_val) {
+                let grp = Some(
+                    *ui_state
+                        .active_pointer_group
+                        .get_or_insert_with(alloc_group),
+                );
+                return Some((json!(v), grp));
             }
         }
         // Raw axes. Not clamped: the bus refuses a bad value.

@@ -1032,6 +1032,21 @@ fn prepare(
                     .entry(path)
                     .or_insert_with(|| Some((id, name.clone())));
             };
+            // Before the list below, which would send its author off to build an entry point.
+            if let Some(Err(e)) = registry
+                .get(name)
+                .map(|component| component.check_space(engine_scene::document::Space::TwoD))
+            {
+                return Err(ExportIssue::new(
+                    "export_component_unsupported",
+                    "scene",
+                    format!("Scene entity {id}: {e}"),
+                    "Remove this component from the scene or its prefab.",
+                )
+                .at(id, name)
+                .values("a component that 2D scenes use", name)
+                .refused_by(&e));
+            }
             if !matches!(
                 name.as_str(),
                 COMPONENT
