@@ -1,7 +1,9 @@
-//! MCP `glb_inspect` specialist tool (`E4`, `#5451`).
+//! MCP `glb_inspect` specialist tool (`E4`, `#5451`, `#5486`).
 //!
 //! Shares the exact GPU-free `engine_mesh::inspect_authored_glb` validation and fixed-width
-//! inspection report with Patina Studio's `.glb` Inspector tab.
+//! inspection report with Patina Studio's `.glb` Inspector tab, supporting deterministic
+//! section/offset paging so every admitted `.glb` is inspectable in full over MCP within the
+//! `1 MiB` wire reply envelope (`structuredContent` + `content` text).
 #![warn(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -20,51 +22,68 @@ use engine_mesh::gltf_loader::{
 };
 use engine_scene::project_path::{MAX_PROJECT_PATH_BYTES, confined_join};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::schema::{Access, Tool};
 use crate::session::{ToolResult, arguments, failure};
 
-/// Maximum serialized UTF-8 JSON byte payload returned by MCP `glb_inspect` (`1 MiB`).
+/// Maximum serialized UTF-8 JSON byte payload for an MCP `glb_inspect` tool result envelope
+/// (`protocol::tool_result(&data, None, false)`, covering both `structuredContent` and `content`
+/// text after `f32 -> Value` conversion: `1 MiB`).
 pub const MAX_GLB_INSPECT_REPLY_BYTES: u64 = 1_048_576;
 
-struct BoundedByteCounter {
-    limit: u64,
-    written: u64,
-    exceeded: bool,
+/// Paged report array sections supported by `glb_inspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum GlbSection {
+    Meshes,
+    Materials,
+    Images,
+    Nodes,
+    Diagnostics,
 }
 
-impl BoundedByteCounter {
-    const fn new(limit: u64) -> Self {
-        Self {
-            limit,
-            written: 0,
-            exceeded: false,
+impl GlbSection {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Meshes,
+        Self::Materials,
+        Self::Images,
+        Self::Nodes,
+        Self::Diagnostics,
+    ];
+
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::Meshes => "meshes",
+            Self::Materials => "materials",
+            Self::Images => "images",
+            Self::Nodes => "nodes",
+            Self::Diagnostics => "diagnostics",
         }
     }
 }
 
-impl Write for BoundedByteCounter {
+struct CountingWriter(u64);
+
+impl Write for CountingWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Ok(chunk) = u64::try_from(buf.len()) else {
-            self.exceeded = true;
-            return Err(io::Error::other("glb_report_too_large"));
-        };
-        match self.written.checked_add(chunk) {
-            Some(next) if next <= self.limit => {
-                self.written = next;
-                Ok(buf.len())
-            }
-            _ => {
-                self.exceeded = true;
-                Err(io::Error::other("glb_report_too_large"))
-            }
-        }
+        let chunk = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        self.0 = self.0.saturating_add(chunk);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// Measures the exact UTF-8 JSON byte count of the MCP `tools/call` `result` object
+/// (`structuredContent` + `content[0].text` + `isError`) produced for `data`.
+pub(crate) fn wire_tool_result_bytes(data: &Value) -> Result<u64, serde_json::Error> {
+    let envelope = crate::protocol::tool_result(data, None, false);
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, &envelope)?;
+    Ok(counter.0)
 }
 
 #[derive(Serialize)]
@@ -78,6 +97,8 @@ struct McpGlbReport<'a> {
 #[serde(deny_unknown_fields)]
 struct Args {
     path: String,
+    section: Option<GlbSection>,
+    offset: Option<u32>,
 }
 
 pub(crate) fn tool() -> Tool {
@@ -95,6 +116,16 @@ pub(crate) fn tool() -> Tool {
                     "minLength": 1,
                     "maxLength": MAX_PROJECT_PATH_BYTES,
                     "description": "Project-relative .glb file path."
+                },
+                "section": {
+                    "enum": ["meshes", "materials", "images", "nodes", "diagnostics"],
+                    "description": "Optional report array section to page through when a large model exceeds the 1 MiB reply cap."
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": u32::MAX,
+                    "description": "Zero-based entry index within section (requires section; default 0)."
                 }
             }
         }),
@@ -127,6 +158,21 @@ fn clip_echo(s: &str) -> String {
 /// Validates and inspects a confined project-relative `.glb` file.
 pub(crate) fn inspect(root: &Path, args: Value) -> ToolResult {
     let a: Args = arguments(args)?;
+    if let Some(off) = a.offset
+        && a.section.is_none()
+    {
+        let mut err = failure(
+            "invalid_arguments",
+            "`offset` requires `section` to select which `.glb` report array to page.",
+            "offset",
+            "Pass `section` (`meshes`, `materials`, `images`, `nodes`, or `diagnostics`) alongside `offset`, or omit `offset` for the overview report.",
+        );
+        err["expected"] =
+            json!("section (`meshes`, `materials`, `images`, `nodes`, or `diagnostics`)");
+        err["got"] = json!(off);
+        return Err(err);
+    }
+
     let rel_path = a.path.as_str();
     let echoed = clip_echo(rel_path);
 
@@ -255,47 +301,259 @@ pub(crate) fn inspect(root: &Path, args: Value) -> ToolResult {
         })?;
 
     let report = inspect_authored_glb(&bytes).map_err(refusal_value)?;
-    serialize_bounded_report(rel_path, &report, MAX_GLB_INSPECT_REPLY_BYTES)
+    serialize_paged_report(
+        rel_path,
+        &report,
+        a.section,
+        a.offset,
+        MAX_GLB_INSPECT_REPLY_BYTES,
+    )
 }
 
-pub(crate) fn serialize_bounded_report(
+fn serialize_err(rel_path: &str, err: impl std::fmt::Display) -> Value {
+    failure(
+        "glb_serialize_failed",
+        format!("Failed serializing `.glb` report: {err}"),
+        rel_path,
+        "Retry `glb_inspect`.",
+    )
+}
+
+fn too_large_err(rel_path: &str, max_reply_bytes: u64) -> Value {
+    refusal_value(GlbInspectFailure {
+        code: "glb_report_too_large",
+        message: format!(
+            "Single `.glb` report entry for `{rel_path}` exceeds the {max_reply_bytes}-byte MCP reply budget."
+        )
+        .into_boxed_str(),
+        path: rel_path.into(),
+        expected: format!("MCP tool reply envelope of at most {max_reply_bytes} bytes")
+            .into_boxed_str(),
+        got: format!("more than {max_reply_bytes} bytes").into_boxed_str(),
+        hint: "Request a smaller section or reduce oversized metadata on a single glTF entry.",
+    })
+}
+
+fn section_len_u32(rel_path: &str, len: usize) -> Result<u32, Value> {
+    u32::try_from(len).map_err(|_| {
+        refusal_value(GlbInspectFailure {
+            code: "gltf_limit_exceeded",
+            message: format!("Section count in `{rel_path}` exceeds u32::MAX.").into_boxed_str(),
+            path: rel_path.into(),
+            expected: "count fitting in u32".into(),
+            got: len.to_string().into_boxed_str(),
+            hint: "Split or simplify the .glb asset.",
+        })
+    })
+}
+
+pub(crate) fn serialize_paged_report(
     rel_path: &str,
     report: &GlbInspectionReport,
+    section: Option<GlbSection>,
+    offset: Option<u32>,
     max_reply_bytes: u64,
 ) -> ToolResult {
-    let wrapped = McpGlbReport {
+    let mut full_val = serde_json::to_value(McpGlbReport {
         path: rel_path,
         report,
-    };
-    let mut counter = BoundedByteCounter::new(max_reply_bytes);
-    if let Err(err) = serde_json::to_writer(&mut counter, &wrapped) {
-        if counter.exceeded {
-            return Err(refusal_value(GlbInspectFailure {
-                code: "glb_report_too_large",
-                message: format!(
-                    "Inspection report for `{rel_path}` exceeds the {max_reply_bytes}-byte MCP reply budget."
-                )
-                .into_boxed_str(),
-                path: rel_path.into(),
-                expected: format!("serialized JSON report of at most {max_reply_bytes} bytes")
-                    .into_boxed_str(),
-                got: format!("more than {max_reply_bytes} bytes").into_boxed_str(),
-                hint: "Simplify node, material, or ignored-feature metadata in the .glb before inspecting over MCP.",
-            }));
-        }
-        return Err(failure(
-            "glb_serialize_failed",
-            format!("Failed serializing `.glb` report: {err}"),
-            rel_path,
-            "Retry `glb_inspect`.",
-        ));
-    }
-    serde_json::to_value(wrapped).map_err(|err| {
-        failure(
-            "glb_serialize_failed",
-            format!("Failed serializing `.glb` report: {err}"),
-            rel_path,
-            "Retry `glb_inspect`.",
-        )
     })
+    .map_err(|e| serialize_err(rel_path, e))?;
+
+    let Some(sec) = section else {
+        let full_bytes =
+            wire_tool_result_bytes(&full_val).map_err(|e| serialize_err(rel_path, e))?;
+        if full_bytes <= max_reply_bytes {
+            return Ok(full_val);
+        }
+
+        // Full unpaged report exceeds `max_reply_bytes`: keep totals, `scene_bounds`, and fixed-width
+        // counts, pack as many entries in canonical section order as fit under `max_reply_bytes`,
+        // and publish fixed-width `u32` `next_offset` cursors for every section (`#5486` Item 1).
+        let mut arrays: Vec<(GlbSection, Vec<Value>, u32)> =
+            Vec::with_capacity(GlbSection::ALL.len());
+        let mut sections_meta = Map::new();
+        for s in GlbSection::ALL {
+            let items = full_val
+                .get_mut(s.key())
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let total = section_len_u32(rel_path, items.len())?;
+            let next_off = if total > 0 { json!(0_u32) } else { Value::Null };
+            sections_meta.insert(
+                s.key().to_owned(),
+                json!({
+                    "offset": 0_u32,
+                    "returned": 0_u32,
+                    "total": total,
+                    "next_offset": next_off,
+                }),
+            );
+            arrays.push((s, items, total));
+        }
+        full_val["truncated"] = json!(true);
+        full_val["sections"] = Value::Object(sections_meta);
+
+        let base_bytes =
+            wire_tool_result_bytes(&full_val).map_err(|e| serialize_err(rel_path, e))?;
+        if base_bytes > max_reply_bytes {
+            return Err(too_large_err(rel_path, max_reply_bytes));
+        }
+
+        for (s, items, total) in arrays {
+            if items.is_empty() {
+                continue;
+            }
+            // Fast path: check if the entire section fits.
+            full_val[s.key()] = Value::Array(items.clone());
+            full_val["sections"][s.key()] = json!({
+                "offset": 0_u32,
+                "returned": total,
+                "total": total,
+                "next_offset": Value::Null,
+            });
+            let try_all =
+                wire_tool_result_bytes(&full_val).map_err(|e| serialize_err(rel_path, e))?;
+            if try_all <= max_reply_bytes {
+                continue;
+            }
+
+            // Binary-search the largest prefix `0..items.len()` that fits within `max_reply_bytes`.
+            let mut lo: usize = 0;
+            let mut hi: usize = items.len().saturating_sub(1);
+            let mut best: usize = 0;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let mid_u32 = section_len_u32(rel_path, mid)?;
+                full_val[s.key()] = Value::Array(items[..mid].to_vec());
+                full_val["sections"][s.key()] = json!({
+                    "offset": 0_u32,
+                    "returned": mid_u32,
+                    "total": total,
+                    "next_offset": mid_u32,
+                });
+                let sz =
+                    wire_tool_result_bytes(&full_val).map_err(|e| serialize_err(rel_path, e))?;
+                if sz <= max_reply_bytes {
+                    best = mid;
+                    lo = mid.saturating_add(1);
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let best_u32 = section_len_u32(rel_path, best)?;
+            full_val[s.key()] = Value::Array(items[..best].to_vec());
+            full_val["sections"][s.key()] = json!({
+                "offset": 0_u32,
+                "returned": best_u32,
+                "total": total,
+                "next_offset": best_u32,
+            });
+            break;
+        }
+        return Ok(full_val);
+    };
+
+    // Explicit `section` + optional `offset` page request: always return totals, `scene_bounds`,
+    // and fixed-width counts alongside the requested section slice and `next_offset`.
+    let off = offset.unwrap_or(0);
+    let mut target_items = Vec::new();
+    if let Some(obj) = full_val.as_object_mut() {
+        for s in GlbSection::ALL {
+            if let Some(Value::Array(arr)) = obj.remove(s.key())
+                && s == sec
+            {
+                target_items = arr;
+            }
+        }
+    }
+    let total = section_len_u32(rel_path, target_items.len())?;
+    if off > total {
+        let mut err = failure(
+            "invalid_arguments",
+            format!(
+                "`offset` {off} exceeds `{}` count {total} in `{rel_path}`.",
+                sec.key()
+            ),
+            "offset",
+            "Start at `offset: 0` and advance using `next_offset` until `next_offset` is `null`.",
+        );
+        err["expected"] = json!(format!("an integer offset in 0..={total}"));
+        err["got"] = json!(off);
+        return Err(err);
+    }
+
+    let start = usize::try_from(off).map_err(|_| {
+        failure(
+            "invalid_arguments",
+            "`offset` does not fit target pointer width.",
+            "offset",
+            "Pass a smaller `offset`.",
+        )
+    })?;
+    let rem = &target_items[start..];
+
+    let build_page = |count: usize| -> Result<Value, Value> {
+        let count_u32 = section_len_u32(rel_path, count)?;
+        let end_u32 = off.checked_add(count_u32).ok_or_else(|| {
+            refusal_value(GlbInspectFailure {
+                code: "gltf_limit_exceeded",
+                message: "Page end offset overflowed u32.".into(),
+                path: "offset".into(),
+                expected: "offset + count fitting in u32".into(),
+                got: format!("{off} + {count_u32}").into_boxed_str(),
+                hint: "Split or simplify the .glb asset.",
+            })
+        })?;
+        let more = end_u32 < total;
+        let mut page = full_val.clone();
+        page[sec.key()] = Value::Array(rem[..count].to_vec());
+        page["section"] = json!(sec.key());
+        page["offset"] = json!(off);
+        page["returned"] = json!(count_u32);
+        page["total"] = json!(total);
+        page["truncated"] = json!(more);
+        page["next_offset"] = if more { json!(end_u32) } else { Value::Null };
+        Ok(page)
+    };
+
+    if rem.is_empty() {
+        let page = build_page(0)?;
+        let sz = wire_tool_result_bytes(&page).map_err(|e| serialize_err(rel_path, e))?;
+        if sz > max_reply_bytes {
+            return Err(too_large_err(rel_path, max_reply_bytes));
+        }
+        return Ok(page);
+    }
+
+    let all_page = build_page(rem.len())?;
+    if wire_tool_result_bytes(&all_page).map_err(|e| serialize_err(rel_path, e))? <= max_reply_bytes
+    {
+        return Ok(all_page);
+    }
+
+    let one_page = build_page(1)?;
+    if wire_tool_result_bytes(&one_page).map_err(|e| serialize_err(rel_path, e))? > max_reply_bytes
+    {
+        return Err(too_large_err(rel_path, max_reply_bytes));
+    }
+
+    let mut lo: usize = 1;
+    let mut hi: usize = rem.len() - 1;
+    let mut best_page = one_page;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = build_page(mid)?;
+        let sz = wire_tool_result_bytes(&candidate).map_err(|e| serialize_err(rel_path, e))?;
+        if sz <= max_reply_bytes {
+            best_page = candidate;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    Ok(best_page)
 }

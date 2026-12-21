@@ -5,8 +5,7 @@ All notable changes to the engine repository are documented in this file.
 ## [Unreleased]
 
 - Studio 3D viewport gizmos (`Translate`, `Rotate`, `Scale`, `Local` / `World`
-  frame) and `.glb` 3D Model Inspector with full MCP parity (`E4`, on branch
-  `agy-3d-gizmos-e4`):
+  frame) and `.glb` 3D Model Inspector with full MCP parity:
   - Studio's viewport adds an opt-in 3D perspective gizmo stage (**View → 3D
     Gizmo Viewport**, **More → 3D gizmo viewport**, or `R` / `T`) backed by
     `engine_scene::viewport::geometry3d` and `engine_scene::viewport::gizmo3d`,
@@ -36,9 +35,9 @@ All notable changes to the engine repository are documented in this file.
     `rotation_xyzw`, `focus_m`, `yaw_rad`, `pitch_rad`, `distance_m`),
     `project_files` lists `.glb` assets as `kind: "glb"`, and the new read-only
     `glb_inspect` specialist (discoverable via `tool_search` and `docs_search`,
-    bounded at `1 MiB` serialized reply bytes via `glb_report_too_large`)
-    returns the exact fixed-width `GlbInspectionReport` and structured refusals
-    Studio's `.glb` Inspector uses.
+    with `section` and `offset` / `next_offset` paging when a report exceeds the
+    `1 MiB` MCP reply envelope cap) returns the exact fixed-width
+    `GlbInspectionReport` and structured refusals Studio's `.glb` Inspector uses.
   - **Rust API compatibility.** `engine_mesh` adds `gltf_loader::inspect`
     (`GlbInspectionReport`, `GlbInspectFailure`, `inspect_authored_glb`,
     `inspect_authored_glb_with_document`, `summarize_authored_glb`,

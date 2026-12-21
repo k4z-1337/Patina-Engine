@@ -37,9 +37,17 @@ use crate::{
 const POS_MIN_M: f64 = -10_000.0;
 const POS_MAX_M: f64 = 10_000.0;
 const SCALE_MIN: f64 = 0.001;
-const SCALE_MAX: f64 = 10_000.0;
 const END_ON_AXIS_COS: f64 = 0.985;
 const RING_SEGMENTS: u32 = 48;
+
+const fn field_kind_bounds(kind: FieldKind) -> (Option<f64>, Option<f64>) {
+    match kind {
+        FieldKind::Float { min, max }
+        | FieldKind::BoundedVec2 { min, max }
+        | FieldKind::Vec3 { min, max } => (min, max),
+        _ => (None, None),
+    }
+}
 
 fn view_error(
     code: &'static str,
@@ -733,6 +741,7 @@ pub struct TransformTarget3d {
     pub pos_binding: Option<PositionBinding3d>,
     pub rot_binding: Option<RotationBinding3d>,
     pub scale_binding: Option<ScaleBinding3d>,
+    pub scale_bounds: [(Option<f64>, Option<f64>); 3],
 }
 
 fn read_vec3(obj: &Value, key: &str, default: DVec3) -> DVec3 {
@@ -856,6 +865,7 @@ pub fn resolve_entity_transform_3d(
     let mut pos_binding = None;
     let mut rot_binding = None;
     let mut scale_binding = None;
+    let mut scale_bounds = [(None, None); 3];
 
     // 1. Check `engine.transform` first if present.
     if let (Some(tf_val), Some(tf_desc)) = (
@@ -884,9 +894,16 @@ pub fn resolve_entity_transform_3d(
                 field: "rotation_xyzw".to_owned(),
             });
         }
-        if has_field("scale_xy") {
+        if let Some((_, xy_kind)) = tf_desc.effective_field(space, "scale_xy") {
             let sxy = read_vec2(tf_val, "scale_xy", DVec2::ONE);
-            let has_sz = has_field("scale_z");
+            let xy_b = field_kind_bounds(xy_kind);
+            scale_bounds[0] = xy_b;
+            scale_bounds[1] = xy_b;
+            let z_eff = tf_desc.effective_field(space, "scale_z");
+            let has_sz = z_eff.is_some();
+            if let Some((_, z_kind)) = z_eff {
+                scale_bounds[2] = field_kind_bounds(z_kind);
+            }
             let sz = if has_sz {
                 tf_val
                     .get("scale_z")
@@ -951,6 +968,7 @@ pub fn resolve_entity_transform_3d(
                         && !matches!(scale_binding, Some(ScaleBinding3d::Vec3 { .. }))
                     {
                         scale = read_vec3(comp_val, field.name, DVec3::ONE);
+                        scale_bounds = [field_kind_bounds(kind); 3];
                         scale_binding = Some(ScaleBinding3d::Vec3 {
                             component: comp_id.clone(),
                             field: field.name.to_owned(),
@@ -997,6 +1015,7 @@ pub fn resolve_entity_transform_3d(
         pos_binding,
         rot_binding,
         scale_binding,
+        scale_bounds,
     })
 }
 
@@ -1182,11 +1201,37 @@ impl GizmoDrag3d {
                     }
                 } else {
                     let screen_tangent = {
-                        // A point on the camera-facing side of the ring lies along `-cam_forward`
-                        // from `pivot_m`, so a positive right-hand angle `+dθ` around `world_axis`
-                        // moves along `world_axis × (-cam_forward) = cam_forward × world_axis`,
-                        // matching the plane-hit branch across the `0.15` grazing threshold.
-                        let cross = cam_forward.cross(world_axis);
+                        // Determine whether the initial press hit the camera-facing near arc
+                        // (`(hit - pivot_m) · cam_forward <= 0`) or the far arc (`> 0`) so both
+                        // arcs rotate continuously with the plane-hit branch across `0.15`
+                        // (`#5470` Item 3, `#5486` Item 5).
+                        let is_far = if let Some(hit) = start_ray.plane_hit(pivot_m, world_axis)? {
+                            (hit - pivot_m).dot(cam_forward) > 0.0
+                        } else {
+                            let radial_far = cam_forward - world_axis * cam_forward.dot(world_axis);
+                            if radial_far.length_squared() > 1e-12 {
+                                let r_vec = radial_far.normalize() * ref_radius_m.max(0.25);
+                                match (
+                                    displayed.world_to_screen(pivot_m - r_vec),
+                                    displayed.world_to_screen(pivot_m + r_vec),
+                                ) {
+                                    (Ok(Some(ns)), Ok(Some(fs)))
+                                        if (fs - ns).length_squared() > 1e-6 =>
+                                    {
+                                        (start_screen - fs).length_squared()
+                                            < (start_screen - ns).length_squared()
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        let cross = if is_far {
+                            world_axis.cross(cam_forward)
+                        } else {
+                            cam_forward.cross(world_axis)
+                        };
                         if cross.length_squared() > 1e-12 {
                             cross.normalize()
                         } else {
@@ -1584,53 +1629,86 @@ impl GizmoDrag3d {
                     } => [true, true, true],
                     ScaleBinding3d::SplitXyZ { z_field: None, .. } => [true, true, false],
                 };
-                let round_scale_axis =
-                    |path: &'static str, start_v: f64, factor: f64| -> Result<f64, ViewError> {
-                        if !start_v.is_finite() || !factor.is_finite() {
-                            return Err(view_error(
-                                "non_finite",
-                                path,
-                                "finite scale",
-                                format!("{start_v} * {factor}"),
-                                "Keep scale values finite.",
-                            ));
+                let round_scale_axis = |path: &'static str,
+                                        start_v: f64,
+                                        factor: f64,
+                                        (field_min, field_max): (Option<f64>, Option<f64>)|
+                 -> Result<f64, ViewError> {
+                    if !start_v.is_finite() || !factor.is_finite() {
+                        return Err(view_error(
+                            "non_finite",
+                            path,
+                            "finite scale",
+                            format!("{start_v} * {factor}"),
+                            "Keep scale values finite.",
+                        ));
+                    }
+                    // Identity `×1.00` leaves the exact authored `f64` untouched (`#5486` Item 3).
+                    if (factor - 1.0).abs() == 0.0 {
+                        return Ok(start_v);
+                    }
+                    let raw_signed = start_v * factor;
+                    if !raw_signed.is_finite() {
+                        return Err(view_error(
+                            "non_finite",
+                            path,
+                            "finite scale",
+                            raw_signed.to_string(),
+                            "Keep scale values finite.",
+                        ));
+                    }
+                    let mut clamped = raw_signed;
+                    if let (Some(lo), Some(hi)) = (field_min, field_max) {
+                        if lo <= hi {
+                            clamped = clamped.clamp(lo, hi);
                         }
-                        let raw_mag = start_v.abs() * factor;
-                        if !raw_mag.is_finite() {
-                            return Err(view_error(
-                                "non_finite",
-                                path,
-                                "finite scale",
-                                raw_mag.to_string(),
-                                "Keep scale values finite.",
-                            ));
+                    } else {
+                        if let Some(lo) = field_min {
+                            clamped = clamped.max(lo);
                         }
-                        let clamped_mag = raw_mag.clamp(SCALE_MIN, SCALE_MAX);
-                        let mut f = f32_of(clamped_mag).ok_or_else(|| {
-                            view_error(
-                                "f32_overflow",
-                                path,
-                                "a finite f32 scale",
-                                clamped_mag.to_string(),
-                                "Reduce the scale magnitude to fit f32.",
-                            )
-                        })?;
-                        // `0.001_f32 as f64` rounds slightly below `0.001_f64` in binary32; step
-                        // into `[SCALE_MIN, SCALE_MAX]` so reflected `min: 0.001` checks pass.
-                        if f64::from(f) < SCALE_MIN {
-                            f = f.next_up();
-                        } else if f64::from(f) > SCALE_MAX {
-                            f = f.next_down();
+                        if let Some(hi) = field_max {
+                            clamped = clamped.min(hi);
                         }
-                        let signed = if start_v < 0.0 { -f } else { f };
-                        Ok(f64::from(signed))
-                    };
+                    }
+                    let mut f = f32_of(clamped).ok_or_else(|| {
+                        view_error(
+                            "f32_overflow",
+                            path,
+                            "a finite f32 scale",
+                            clamped.to_string(),
+                            "Reduce the scale magnitude to fit f32.",
+                        )
+                    })?;
+                    // `0.001_f32 as f64` rounds slightly below `0.001_f64` in binary32; step into
+                    // the bound field's own `[field_min, field_max]` (`#5486` Item 2).
+                    if let Some(lo) = field_min
+                        && f64::from(f) < lo
+                    {
+                        let up = f.next_up();
+                        if field_max.is_none_or(|hi| f64::from(up) <= hi) {
+                            f = up;
+                        }
+                    }
+                    if let Some(hi) = field_max
+                        && f64::from(f) > hi
+                    {
+                        let down = f.next_down();
+                        if field_min.is_none_or(|lo| f64::from(down) >= lo) {
+                            f = down;
+                        }
+                    }
+                    Ok(f64::from(f))
+                };
                 let axis_paths = ["scale[0]", "scale[1]", "scale[2]"];
                 let mut coords = prev_scale.to_array();
                 for i in 0..3 {
                     if active_axes[i] && writable_axes[i] {
-                        coords[i] =
-                            round_scale_axis(axis_paths[i], target.scale[i], scale_factor[i])?;
+                        coords[i] = round_scale_axis(
+                            axis_paths[i],
+                            target.scale[i],
+                            scale_factor[i],
+                            target.scale_bounds[i],
+                        )?;
                     }
                 }
                 let rounded_scale = DVec3::from_array(coords);

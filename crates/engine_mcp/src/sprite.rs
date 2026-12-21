@@ -398,11 +398,11 @@ pub fn tools() -> Vec<Tool> {
             description: "Edit import settings.",
             access: Access::PreviewOrWrite,
             input: object(
-                json!({"source":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"expected_source_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"edit":{"oneOf":[
-        object(json!({"op":{"const":"replace"},"definition":{"type":"object"}}),vec!["op","definition"]),
-        object(json!({"op":{"const":"set_clip"},"clip":{"type":"object"}}),vec!["op","clip"]),
-        object(json!({"op":{"const":"set_hitboxes"},"scope":{"enum":["frame","clip"]},"key":{"type":"string"},"rectangles":{"type":["array","null"],"maxItems":16,"items":engine_sprite::project::schema(false)["$defs"]["hitbox"]}}),vec!["op","scope","key","rectangles"]),
-        object(json!({"op":{"const":"remove_clip"},"id":{"type":"string"}}),vec!["op","id"])]}}),
+                json!({"source":path,"expected_revision":rev,"dry_run":{"type":"boolean"},"expected_source_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"edit":{"type":"object","required":["op"],"oneOf":[
+        {"properties":{"op":{"const":"replace"},"definition":{"type":"object"}},"required":["definition"],"additionalProperties":false},
+        {"properties":{"op":{"const":"set_clip"},"clip":{"type":"object"}},"required":["clip"],"additionalProperties":false},
+        {"properties":{"op":{"const":"set_hitboxes"},"scope":{"enum":["frame","clip"]},"key":{"type":"string"},"rectangles":{"type":["array","null"],"maxItems":16,"items":engine_sprite::project::schema(false)["$defs"]["hitbox"]}},"required":["scope","key","rectangles"],"additionalProperties":false},
+        {"properties":{"op":{"const":"remove_clip"},"id":{"type":"string"}},"required":["id"],"additionalProperties":false}]}}),
                 vec!["source", "expected_revision", "dry_run", "edit"],
             ),
         },

@@ -538,6 +538,60 @@ fn studio_3d_gizmo_translate_rotate_scale_coalesce_undo_and_escape_cancel() {
         entity_count_before_enter,
         "2D keyboard cursor action must not spawn at hidden cursor_tile in 3D view"
     );
+
+    // 7. Rapid 3D wheel dolly ticks coalesce into a single `viewport.undo` entry (`#5486` Item 7)!
+    let dist_before_wheel = studio.rig_3d().distance_m;
+    let ctx = egui::Context::default();
+    engine_editor::theme::install_studio_fonts(&ctx);
+    for frame in 0..5 {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(rect),
+            time: Some(1.0 + f64::from(frame) * 0.05),
+            ..Default::default()
+        };
+        raw.events.push(egui::Event::PointerMoved(rect.center()));
+        if frame > 0 {
+            raw.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                delta: egui::vec2(0.0, 24.0),
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut out = ctx.run_ui(raw, |ui| {
+            let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+            let ui_ctx = ui.ctx().clone();
+            engine_editor::gizmo3d_ui::draw_viewport_stage_3d(
+                ui,
+                &ui_ctx,
+                rect,
+                &response,
+                &mut studio,
+                &mut ui_state,
+            );
+        });
+        out.textures_delta.clear();
+    }
+    assert!(
+        studio.rig_3d().distance_m < dist_before_wheel * 0.65,
+        "4 wheel ticks dollied closer (0.88^4 ≈ 0.60x): {} vs {}",
+        studio.rig_3d().distance_m,
+        dist_before_wheel
+    );
+    studio
+        .apply_viewport(
+            &[engine_scene::viewport::ViewportOp::Undo {}],
+            studio.view_revision(),
+            false,
+        )
+        .unwrap();
+    assert!(
+        (studio.rig_3d().distance_m - dist_before_wheel).abs() < 1e-9,
+        "one viewport.undo reverts the coalesced wheel dolly burst: {} vs {}",
+        studio.rig_3d().distance_m,
+        dist_before_wheel
+    );
 }
 
 #[test]

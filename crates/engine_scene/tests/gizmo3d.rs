@@ -457,7 +457,7 @@ fn gizmo3d_edge_on_rotate_tangent_matches_plane_hit_and_mirrored_scale_preserves
     let target3d =
         resolve_entity_transform_3d(&doc3d, &registry, &prefabs, Space::ThreeD, e3d).unwrap();
 
-    let eval_yaw_sign = |cam_y: f64| -> f64 {
+    let eval_yaw_sign = |cam_y: f64, ring_z: f64| -> f64 {
         let pitch = -libm::atan2(cam_y, 10.0);
         let hp = 0.5 * pitch;
         let view = View3d::new(
@@ -472,8 +472,8 @@ fn gizmo3d_edge_on_rotate_tangent_matches_plane_hit_and_mirrored_scale_preserves
             },
         );
         let disp = view.displayed().unwrap();
-        let near_pt = disp
-            .world_to_screen(DVec3::new(0.0, 0.0, 1.0))
+        let arc_pt = disp
+            .world_to_screen(DVec3::new(0.0, 0.0, ring_z))
             .unwrap()
             .unwrap();
         let mut drag = GizmoDrag3d::begin(
@@ -483,13 +483,13 @@ fn gizmo3d_edge_on_rotate_tangent_matches_plane_hit_and_mirrored_scale_preserves
             GizmoSpace::World,
             e3d,
             vec![target3d.clone()],
-            near_pt,
+            arc_pt,
         )
         .unwrap()
         .expect("yaw ring begins");
         drag.evaluate(
             &view,
-            near_pt + DVec2::new(24.0, 0.0),
+            arc_pt + DVec2::new(24.0, 0.0),
             GizmoSnap3d::default(),
         )
         .unwrap()
@@ -497,11 +497,17 @@ fn gizmo3d_edge_on_rotate_tangent_matches_plane_hit_and_mirrored_scale_preserves
         .readout
         .delta_angle_deg
     };
-    let above_threshold = eval_yaw_sign(1.75);
-    let below_threshold = eval_yaw_sign(1.25);
+    let near_above = eval_yaw_sign(1.75, 1.0);
+    let near_below = eval_yaw_sign(1.25, 1.0);
     assert!(
-        above_threshold > 0.0 && below_threshold > 0.0,
-        "plane-hit ({above_threshold}) and edge-on ({below_threshold}) turn the same direction"
+        near_above > 0.0 && near_below > 0.0,
+        "near arc plane-hit ({near_above}) and edge-on ({near_below}) both turn positive"
+    );
+    let far_above = eval_yaw_sign(1.75, -1.0);
+    let far_below = eval_yaw_sign(1.25, -1.0);
+    assert!(
+        far_above < 0.0 && far_below < 0.0,
+        "far arc plane-hit ({far_above}) and edge-on ({far_below}) both turn negative"
     );
 
     // Shrinking a `0.5` 3D scale all the way down clamps cleanly to `SCALE_MIN` (`>= 0.001`)
@@ -677,4 +683,205 @@ fn document_space_delegates_to_scene_space_policy() {
         .properties
         .insert("space".into(), json!("3d"));
     assert_eq!(document_space(&legacy_conflict), Space::TwoD);
+}
+
+#[test]
+fn gizmo3d_scale_preserves_exact_1x_value_and_respects_bound_field_limits() {
+    static NARROW_FIELDS: &[FieldSpec] = &[FieldSpec {
+        name: "scale",
+        label: "Narrow Scale",
+        kind: FieldKind::Vec3 {
+            min: Some(0.5),
+            max: Some(2.0),
+        },
+        default_value: || json!([1.0, 1.0, 1.0]),
+        ..FieldSpec::BASE
+    }];
+    let (mut registry, prefabs) = rig_3d_registry();
+    registry.register(ComponentDescriptor {
+        stable_id: "game.narrow_scale",
+        display_name: "Narrow Scale",
+        category: "3D",
+        fields: NARROW_FIELDS,
+        default_json: || json!({"scale": [1.0, 1.0, 1.0]}),
+        apply_to_entity: |_, _, _| Ok(()),
+        ..ComponentDescriptor::BASE
+    });
+
+    // 1. Unbounded 2D `engine.transform.scale_xy` (`[20_000.0, 0.0]`) + exact `0.7` non-f32-exact:
+    //    - At `×1.00`, `0.7`, `20_000.0`, and `0.0` stay bit-exact and emit ZERO edits!
+    //    - Scaling `×1.5` scales `20_000.0 -> 30_000.0` (never clamped to `10_000`) and leaves `0.0 -> 0.0` (never bumped to `0.001`)!
+    let mut doc2d = SceneDocument::new_template("Unbounded2d", 32);
+    let e_exact = SceneEntityId(1);
+    let e_wide = SceneEntityId(2);
+    doc2d.entities.insert(
+        e_exact,
+        engine_scene::EntityRecord {
+            id: e_exact,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                "engine.transform".to_owned(),
+                json!({"xy": [0.0, 0.0], "z": 0.0, "rotation_deg": 0.0, "scale_xy": [0.7, 0.7]}),
+            )]
+            .into(),
+        },
+    );
+    doc2d.entities.insert(
+        e_wide,
+        engine_scene::EntityRecord {
+            id: e_wide,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                "engine.transform".to_owned(),
+                json!({"xy": [0.0, 0.0], "z": 0.0, "rotation_deg": 0.0, "scale_xy": [20_000.0, 0.0]}),
+            )]
+            .into(),
+        },
+    );
+
+    let view = default_view();
+    let origin_sc = view
+        .displayed()
+        .unwrap()
+        .world_to_screen(DVec3::ZERO)
+        .unwrap()
+        .unwrap();
+
+    let t_exact =
+        resolve_entity_transform_3d(&doc2d, &registry, &prefabs, Space::TwoD, e_exact).unwrap();
+    let mut drag_1x = GizmoDrag3d::begin(
+        &view,
+        GizmoMode3d::Scale,
+        GizmoHandle3d::Center,
+        GizmoSpace::Local,
+        e_exact,
+        vec![t_exact],
+        origin_sc,
+    )
+    .unwrap()
+    .unwrap();
+    let plan_1x = drag_1x
+        .evaluate(&view, origin_sc, GizmoSnap3d::default())
+        .unwrap()
+        .unwrap();
+    assert!(
+        plan_1x.edits.is_empty(),
+        "×1.00 scale must emit zero edits so 0.7 does not drift to f32(0.7): {:?}",
+        plan_1x.edits
+    );
+    assert_eq!(plan_1x.readout.current_scale[0], 0.7);
+    assert_eq!(plan_1x.readout.current_scale[1], 0.7);
+
+    let t_wide =
+        resolve_entity_transform_3d(&doc2d, &registry, &prefabs, Space::TwoD, e_wide).unwrap();
+    let mut drag_wide = GizmoDrag3d::begin(
+        &view,
+        GizmoMode3d::Scale,
+        GizmoHandle3d::Center,
+        GizmoSpace::Local,
+        e_wide,
+        vec![t_wide],
+        origin_sc,
+    )
+    .unwrap()
+    .unwrap();
+    // `delta_pts = 60` -> `1.0 + 60 / 120 = 1.5×`.
+    let plan_wide = drag_wide
+        .evaluate(
+            &view,
+            origin_sc + DVec2::new(30.0, -30.0),
+            GizmoSnap3d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan_wide.readout.current_scale[0], 30_000.0);
+    assert_eq!(plan_wide.readout.current_scale[1], 0.0);
+    let mut hist2d = UndoStack::new();
+    SceneEdit::execute_all(
+        &plan_wide.edits,
+        "Scale wide 2D",
+        &mut hist2d,
+        &mut doc2d,
+        &registry,
+        &prefabs,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        doc2d.entities[&e_wide].components["engine.transform"]["scale_xy"],
+        json!([30_000.0, 0.0])
+    );
+
+    // 2. Narrower bounded field `[0.5, 2.0]` clamps cleanly to `[0.5, 2.0]` on shrink & grow.
+    let mut doc_narrow = SceneDocument::new_template("Narrow3d", 32);
+    let e_narrow = SceneEntityId(3);
+    doc_narrow.entities.insert(
+        e_narrow,
+        engine_scene::EntityRecord {
+            id: e_narrow,
+            extra: Default::default(),
+            prefab: None,
+            components: [(
+                "game.narrow_scale".to_owned(),
+                json!({"scale": [1.0, 1.0, 1.0]}),
+            )]
+            .into(),
+        },
+    );
+    let t_narrow =
+        resolve_entity_transform_3d(&doc_narrow, &registry, &prefabs, Space::ThreeD, e_narrow)
+            .unwrap();
+    let mut drag_narrow = GizmoDrag3d::begin(
+        &view,
+        GizmoMode3d::Scale,
+        GizmoHandle3d::Center,
+        GizmoSpace::Local,
+        e_narrow,
+        vec![t_narrow],
+        origin_sc,
+    )
+    .unwrap()
+    .unwrap();
+    let shrunk_narrow = drag_narrow
+        .evaluate(
+            &view,
+            origin_sc + DVec2::new(-500.0, 500.0),
+            GizmoSnap3d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(shrunk_narrow.readout.current_scale, [0.5, 0.5, 0.5]);
+    let mut hist_n = UndoStack::new();
+    SceneEdit::execute_all(
+        &shrunk_narrow.edits,
+        "Shrink narrow",
+        &mut hist_n,
+        &mut doc_narrow,
+        &registry,
+        &prefabs,
+        None,
+    )
+    .unwrap();
+
+    let grown_narrow = drag_narrow
+        .evaluate(
+            &view,
+            origin_sc + DVec2::new(500.0, -500.0),
+            GizmoSnap3d::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(grown_narrow.readout.current_scale, [2.0, 2.0, 2.0]);
+    SceneEdit::execute_all(
+        &grown_narrow.edits,
+        "Grow narrow",
+        &mut hist_n,
+        &mut doc_narrow,
+        &registry,
+        &prefabs,
+        None,
+    )
+    .unwrap();
 }

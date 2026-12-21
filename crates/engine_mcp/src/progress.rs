@@ -224,10 +224,10 @@ impl ArchiveSession {
 }
 pub fn tools() -> Vec<Tool> {
     let empty = json!({"type":"object","additionalProperties":false});
-    let rev = json!({"type":"string"});
+    let rev = crate::schema::decimal();
     let expected = json!({"type":"object","properties":{"expected_revision":rev},"required":["expected_revision"],"additionalProperties":false});
-    let label = json!({"type":"object","properties":{"op":{"const":"save.label.set"},"value":{"type":"string","maxLength":256}},"required":["op","value"],"additionalProperties":false});
-    let import = json!({"type":"object","properties":{"op":{"const":"save.import"},"file":{"type":"string"}},"required":["op","file"],"additionalProperties":false});
+    let label = json!({"properties":{"op":{"const":"save.label.set"},"value":{"type":"string","maxLength":256}},"required":["value"],"additionalProperties":false});
+    let import = json!({"properties":{"op":{"const":"save.import"},"file":{"type":"string"}},"required":["file"],"additionalProperties":false});
     vec![
         Tool {
             name: "save_archive_read",
@@ -239,7 +239,7 @@ pub fn tools() -> Vec<Tool> {
             name: "save_archive_edit",
             description: "Import or edit label.",
             access: Access::PreviewOrWrite,
-            input: json!({"type":"object","properties":{"expected_revision":rev,"dry_run":{"type":"boolean"},"label":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"oneOf":[label,import]}}},"additionalProperties":false,"required":["expected_revision","dry_run","label","edits"]}),
+            input: json!({"type":"object","properties":{"expected_revision":rev,"dry_run":{"type":"boolean"},"label":{"type":"string"},"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","required":["op"],"oneOf":[label,import]}}},"additionalProperties":false,"required":["expected_revision","dry_run","label","edits"]}),
         },
         Tool {
             name: "save_archive_undo",

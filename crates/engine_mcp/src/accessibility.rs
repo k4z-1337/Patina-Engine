@@ -52,10 +52,10 @@ pub fn read(doc: &SceneDocument, args: Value) -> ToolResult {
     .map_err(error)
 }
 pub fn tool() -> Tool {
-    let cmd = json!({"oneOf":[{"type":"object","properties":{"action":{"enum":["focus","activate","cancel_composition","backspace","delete","left","right","home","end","focus_next","focus_previous"]}},"additionalProperties":false,"required":["action"]},
-      {"type":"object","properties":{"action":{"enum":["preedit","commit"]},"text":{"type":"string"}},"additionalProperties":false,"required":["action","text"]},
-      {"type":"object","properties":{"action":{"const":"select"},"start":{"type":"integer","minimum":0,"maximum":4294967295u32},"end":{"type":"integer","minimum":0,"maximum":4294967295u32}},"additionalProperties":false,"required":["action","start","end"]},
-      {"type":"object","properties":{"action":{"const":"set_value"},"value":{"type":"string"}},"additionalProperties":false,"required":["action","value"]}]});
+    let cmd = json!({"type":"object","required":["action"],"oneOf":[{"properties":{"action":{"enum":["focus","activate","cancel_composition","backspace","delete","left","right","home","end","focus_next","focus_previous"]}},"additionalProperties":false},
+      {"properties":{"action":{"enum":["preedit","commit"]},"text":{"type":"string"}},"additionalProperties":false,"required":["text"]},
+      {"properties":{"action":{"const":"select"},"start":{"type":"integer","minimum":0,"maximum":4294967295u32},"end":{"type":"integer","minimum":0,"maximum":4294967295u32}},"additionalProperties":false,"required":["start","end"]},
+      {"properties":{"action":{"const":"set_value"},"value":{"type":"string"}},"additionalProperties":false,"required":["value"]}]});
     Tool {
         name: "ui_accessibility",
         description: "Inspect or drive UI.",

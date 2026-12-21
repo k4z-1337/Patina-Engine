@@ -101,6 +101,9 @@ pub struct GizmoUiState3d {
     /// Active continuous 3D camera orbit/pan gesture token so drag frames coalesce into one
     /// `viewport.undo` entry.
     camera_drag_gesture: Option<u64>,
+    /// Recent 3D wheel dolly `(gesture_id, last_event_time_s)` so consecutive scroll ticks within
+    /// `0.35 s` coalesce into one `viewport.undo` entry (`#5486` Item 7).
+    wheel_dolly_gesture: Option<(u64, f64)>,
     next_camera_gesture: u64,
 }
 
@@ -497,10 +500,20 @@ pub fn draw_viewport_stage_3d(
     if modal_free && ui_state.gizmo3d.active_drag.is_none() && response.hovered() {
         let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
         if scroll_y.abs() > 0.5 {
+            let now_s = ctx.input(|i| i.time);
+            let gesture = match ui_state.gizmo3d.wheel_dolly_gesture {
+                Some((g, last_s)) if now_s >= last_s && (now_s - last_s) <= 0.35 => g,
+                _ => {
+                    ui_state.gizmo3d.next_camera_gesture =
+                        ui_state.gizmo3d.next_camera_gesture.saturating_add(1);
+                    ui_state.gizmo3d.next_camera_gesture
+                }
+            };
+            ui_state.gizmo3d.wheel_dolly_gesture = Some((gesture, now_s));
             let factor = if scroll_y > 0.0 { 0.88 } else { 1.14 };
             let mut next_rig = *studio.rig_3d();
             next_rig.dolly(factor);
-            let _ = studio.apply_viewport(
+            let _ = studio.apply_viewport_with_gesture(
                 &[ViewportOp::SetCamera3d {
                     camera: Camera3dPatch {
                         distance_m: Some(next_rig.distance_m),
@@ -509,6 +522,7 @@ pub fn draw_viewport_stage_3d(
                 }],
                 studio.view_revision(),
                 false,
+                Some(gesture),
             );
         }
     }
@@ -527,6 +541,7 @@ pub fn draw_viewport_stage_3d(
         ui_state.gizmo3d.camera_drag_gesture = None;
     }
     if is_panning || is_orbiting {
+        ui_state.gizmo3d.wheel_dolly_gesture = None;
         let gesture = *ui_state.gizmo3d.camera_drag_gesture.get_or_insert_with(|| {
             ui_state.gizmo3d.next_camera_gesture =
                 ui_state.gizmo3d.next_camera_gesture.saturating_add(1);

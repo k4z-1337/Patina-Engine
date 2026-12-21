@@ -309,7 +309,6 @@ fn glb_inspect_discovery_files_and_studio_parity_with_zero_legacy_budget_growth(
 
     for (bad_path, expected_code) in [
         ("models/skinned.glb", "unsupported_gltf_feature"),
-        ("models/huge_report.glb", "glb_report_too_large"),
         ("../outside.glb", "path_outside_project"),
         ("models/missing.glb", "glb_not_found"),
         ("map.scene.json", "not_a_glb_file"),
@@ -324,6 +323,117 @@ fn glb_inspect_discovery_files_and_studio_parity_with_zero_legacy_budget_growth(
             );
         }
     }
+
+    // 5. Over-1-MiB `.glb` paging parity (`#5486` Item 1): `glb_inspect` never drops an admitted
+    //    model that Studio's `.glb` Inspector opens — every wire reply (`structuredContent` +
+    //    `content` text) stays `<= 1 MiB`, every page includes `totals` and `scene_bounds`, and
+    //    paging through `section` + `offset` reconstructs Studio's exact `GlbInspectionReport`.
+    let studio_huge = load_project_glb_preview(root, "models/huge_report.glb").unwrap();
+    let mut studio_huge_json = serde_json::to_value(&studio_huge.report).unwrap();
+    studio_huge_json["path"] = json!("models/huge_report.glb");
+
+    let overview_rpc = wf.rpc(
+        "tools/call",
+        json!({"name": "glb_inspect", "arguments": {"path": "models/huge_report.glb"}}),
+    );
+    assert_eq!(overview_rpc["result"]["isError"], false, "{overview_rpc}");
+    let overview_wire_bytes = serde_json::to_vec(&overview_rpc["result"]).unwrap().len();
+    assert!(
+        overview_wire_bytes <= 1_048_576,
+        "overview tool result envelope exceeded 1 MiB: {overview_wire_bytes}"
+    );
+    let overview = &overview_rpc["result"]["structuredContent"];
+    assert_eq!(overview["truncated"], true);
+    assert_eq!(overview["totals"], studio_huge_json["totals"]);
+    assert_eq!(overview["scene_bounds"], studio_huge_json["scene_bounds"]);
+    assert_eq!(overview["sections"]["nodes"]["total"], 400);
+    assert!(
+        overview["sections"]["nodes"]["returned"].as_u64().unwrap() > 0
+            && overview["sections"]["nodes"]["returned"].as_u64().unwrap() < 400,
+        "expected partial nodes prefix in overview: {}",
+        overview["sections"]
+    );
+    assert_eq!(
+        overview["sections"]["nodes"]["next_offset"],
+        overview["sections"]["nodes"]["returned"]
+    );
+
+    // Reject `offset` without `section` and `offset` beyond `total`.
+    let missing_sec = wf.call(
+        "glb_inspect",
+        json!({"path": "models/huge_report.glb", "offset": 0}),
+        false,
+    );
+    assert_eq!(missing_sec["code"], "invalid_arguments");
+    assert_eq!(missing_sec["path"], "offset");
+
+    let oob_off = wf.call(
+        "glb_inspect",
+        json!({"path": "models/huge_report.glb", "section": "nodes", "offset": 401}),
+        false,
+    );
+    assert_eq!(oob_off["code"], "invalid_arguments");
+    assert_eq!(oob_off["path"], "offset");
+
+    let mut joined = serde_json::Map::new();
+    for key in [
+        "path",
+        "file_bytes",
+        "sha256",
+        "admitted",
+        "totals",
+        "scene_bounds",
+    ] {
+        joined.insert(key.to_owned(), overview[key].clone());
+    }
+    let mut node_page_count = 0_u32;
+    for sec in ["meshes", "materials", "images", "nodes", "diagnostics"] {
+        let mut collected = Vec::new();
+        let mut cursor = Some(0_u64);
+        while let Some(off) = cursor {
+            let page_rpc = wf.rpc(
+                "tools/call",
+                json!({
+                    "name": "glb_inspect",
+                    "arguments": {
+                        "path": "models/huge_report.glb",
+                        "section": sec,
+                        "offset": off
+                    }
+                }),
+            );
+            assert_eq!(
+                page_rpc["result"]["isError"], false,
+                "{sec}@{off}: {page_rpc}"
+            );
+            let page_wire_bytes = serde_json::to_vec(&page_rpc["result"]).unwrap().len();
+            assert!(
+                page_wire_bytes <= 1_048_576,
+                "{sec}@{off} tool result envelope exceeded 1 MiB: {page_wire_bytes}"
+            );
+            let page = &page_rpc["result"]["structuredContent"];
+            assert_eq!(page["section"], sec);
+            assert_eq!(page["offset"], off);
+            assert_eq!(page["totals"], studio_huge_json["totals"]);
+            assert_eq!(page["scene_bounds"], studio_huge_json["scene_bounds"]);
+            let slice = page[sec].as_array().unwrap();
+            assert_eq!(
+                u64::try_from(slice.len()).unwrap(),
+                page["returned"].as_u64().unwrap()
+            );
+            collected.extend_from_slice(slice);
+            if sec == "nodes" {
+                node_page_count += 1;
+            }
+            cursor = page["next_offset"].as_u64();
+        }
+        joined.insert(sec.to_owned(), Value::Array(collected));
+    }
+    assert!(
+        node_page_count >= 3,
+        "expected multi-page traversal for 400 × 3.5 KB nodes, got {node_page_count} pages"
+    );
+    assert_eq!(Value::Object(joined), studio_huge_json);
 
     drop(wf);
     let mut legacy = Client::new(root, true);
