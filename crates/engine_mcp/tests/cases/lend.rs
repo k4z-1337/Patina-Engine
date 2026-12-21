@@ -557,6 +557,11 @@ fn lent_map_scene_save_reports_whether_recovery_copy_was_written() {
     // OS refuses overwriting the read-only file, the foreign sidecar stays intact and the hint
     // still tells the truth that this session's recovery copy could not be written.
     studio.open_project_file("scenes/north.scene.json");
+    assert!(
+        studio.scene_path.ends_with("scenes/north.scene.json"),
+        "the shared map is parked: {}",
+        studio.scene_path.display()
+    );
     let mut foreign = SceneDocument::new_template("Foreign Recovery", 32);
     foreign.name = "Foreign Recovery".into();
     let (_, foreign_sha) = foreign.write_autosave_with_digest(&scene_path).unwrap();

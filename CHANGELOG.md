@@ -233,8 +233,8 @@ All notable changes to the engine repository are documented in this file.
 
 - When an agent sharing Studio's map is refused by `scene_save`, the hint
   now says the edits are in the recovery copy only if that copy was
-  written. Otherwise it says the copy could not be written and to check
-  the map's folder.
+  written. If someone else saved the map and the copy could not be
+  written, the hint says so and to check the map's folder.
 
 - In `engine_scene::viewport::geometry3d`, `PickRay3d::closest_detailed`
   returns the rejected box's entity ID separately from its `ViewError`.
