@@ -936,6 +936,17 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
         if entities.is_empty() {
             continue;
         }
+        // A 3D map is left alone, and moving the script anyway would break its reference.
+        if let Some(code) = unsupported_space(doc.require_2d()) {
+            return Err(refuse_map(
+                host,
+                code,
+                &map,
+                format!(
+                    "{doing}: map `{map}` uses `{from}` and is a 3D map, which this Patina cannot edit yet, so it is not rewritten. Leave the script where it is, or move that map out of the project first."
+                ),
+            ));
+        }
         let pointers: Vec<String> = entities.iter().map(|&id| reference_pointer(id)).collect();
         let write = rewrite_text(&text, from, to, &pointers).map_err(|why| {
             refuse_map(
@@ -1050,6 +1061,17 @@ fn plan_prefab_rewrites<H: ProjectFileHost + ?Sized>(
         };
         if !prefab_uses_script(&doc, from) {
             continue;
+        }
+        if let Some(code) = unsupported_space(doc.require_2d()) {
+            return Err(refuse_file(
+                host,
+                Doc::Prefab,
+                code,
+                &prefab,
+                format!(
+                    "{doing}: prefab `{prefab}` uses `{from}` and is a 3D prefab, which this Patina cannot edit yet, so it is not rewritten. Leave the script where it is, or move that prefab out of the project first."
+                ),
+            ));
         }
         let write = rewrite_text(&text, from, to, &[PREFAB_REFERENCE.to_owned()]).map_err(|why| {
             refuse_file(
@@ -1192,6 +1214,8 @@ fn plan_recovery_rewrites<H: ProjectFileHost + ?Sized>(
         };
         let (entities, pointers): (Vec<u64>, Vec<String>) = if prefab {
             match PrefabDocument::from_json(&text) {
+                // Not offered back, so left alone.
+                Ok(doc) if doc.require_2d().is_err() => continue,
                 Ok(doc) if prefab_uses_script(&doc, from) => {
                     (Vec::new(), vec![PREFAB_REFERENCE.to_owned()])
                 }
@@ -1206,6 +1230,19 @@ fn plan_recovery_rewrites<H: ProjectFileHost + ?Sized>(
                         .into_iter()
                         .filter(|id| recorded.is_none_or(|r| r.entities.contains(id)))
                         .collect();
+                    if !ids.is_empty()
+                        && let Some(code) = unsupported_space(doc.require_2d())
+                    {
+                        return Err(refuse_file(
+                            host,
+                            Doc::Recovery,
+                            code,
+                            &copy,
+                            format!(
+                                "{doing}: the recovery copy `{copy}` of `{file}` uses `{from}` and is a 3D map, which this Patina cannot edit yet, so it is not rewritten. Remove the copy, or leave the script where it is."
+                            ),
+                        ));
+                    }
                     let pointers = ids.iter().map(|&id| reference_pointer(id)).collect();
                     (ids, pointers)
                 }
@@ -1292,6 +1329,15 @@ fn plan_rewrites<H: ProjectFileHost + ?Sized>(
     _undo: Option<&[MapReferences]>,
 ) -> Result<Vec<FileRewrite>, SceneSdkError> {
     Ok(Vec::new())
+}
+
+/// The refusal's code when `space` says the document is a 3D one, which no host edits yet.
+#[cfg(not(target_family = "wasm"))]
+fn unsupported_space(space: Result<(), SceneSdkError>) -> Option<&'static str> {
+    match space {
+        Err(SceneSdkError::Space(refused)) => Some(refused.code),
+        _ => None,
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]

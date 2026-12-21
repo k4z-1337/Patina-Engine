@@ -2476,7 +2476,14 @@ impl Session {
             return Err(refused(CHANGED_ON_DISK.to_owned()));
         }
         let (recovered, sha256) = engine_scene::document::recover_map_with_digest(&self.opened)
-            .map_err(|e| refused(e.to_string()))?;
+            .map_err(|e| match &e {
+                SceneSdkError::Space(space) => {
+                    let mut v = space_refused(space);
+                    v["copy"] = json!(copy);
+                    v
+                }
+                _ => refused(e.to_string()),
+            })?;
         if a.dry_run {
             return Ok(
                 json!({"dry_run":true,"revision":self.history.revision().to_string(),"copy":copy}),

@@ -9,6 +9,7 @@ use crate::document::Space;
 use crate::registry::FieldRefusal;
 use crate::{ComponentRegistry, PrefabDocument, SceneSdkError};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -204,15 +205,15 @@ pub struct PrefabDraftError {
     /// The reason, in Studio's words.
     pub message: String,
     /// The argument at fault: `path`, `expected_revision`, `component`, `field`, `value`,
-    /// `thumbnail` or `op`.
-    pub field: &'static str,
+    /// `thumbnail` or `op`. For a refusal of the file's own data, a JSON pointer into it.
+    pub field: Cow<'static, str>,
     /// What to do about it.
     pub hint: &'static str,
     /// What was expected, when the refusal compares two values. A boxed `str`, so the error
     /// stays small with [`Self::refusal`] beside it.
     pub expected: Option<Box<str>>,
     /// What was found.
-    pub actual: Option<String>,
+    pub actual: Option<Box<str>>,
     /// The typed field refusal behind a `prefab_field_invalid` (an edit's value, or a field a
     /// save checks), when the field's check gave one ([`SceneSdkError::FieldInvalid`]).
     pub refusal: Option<Box<FieldRefusal>>,
@@ -222,13 +223,13 @@ impl PrefabDraftError {
     fn new(
         code: &'static str,
         message: impl Into<String>,
-        field: &'static str,
+        field: impl Into<Cow<'static, str>>,
         hint: &'static str,
     ) -> Self {
         Self {
             code,
             message: message.into(),
-            field,
+            field: field.into(),
             hint,
             expected: None,
             actual: None,
@@ -334,7 +335,7 @@ fn known_component<'r>(
 /// ([`crate::ComponentDescriptor::spaces`]). At the argument `at`, with the value sent, if any.
 fn not_editable(e: SceneSdkError, at: &'static str, sent: Option<&Value>) -> PrefabDraftError {
     PrefabDraftError {
-        actual: sent.map(Value::to_string),
+        actual: sent.map(|v| v.to_string().into()),
         ..PrefabDraftError::new(
             "prefab_field_invalid",
             e.to_string(),
@@ -424,7 +425,7 @@ fn changed(
                 let fields: Vec<_> = desc.fields_in(Space::TwoD).map(|f| f.name).collect();
                 return Err(PrefabDraftError {
                     expected: Some(fields.join(", ").into()),
-                    actual: Some(field.clone()),
+                    actual: Some(field.as_str().into()),
                     ..PrefabDraftError::new(
                         "prefab_field_unknown",
                         format!("`{component}` has no field `{field}`."),
@@ -437,7 +438,7 @@ fn changed(
                 .map_err(|e| not_editable(e, "value", Some(&value)))?;
             desc.validate_field_in(Space::TwoD, &field, &value).map_err(|e| {
                 PrefabDraftError {
-                    actual: Some(value.to_string()),
+                    actual: Some(value.to_string().into()),
                     ..PrefabDraftError::new(
                         "prefab_field_invalid",
                         e.to_string(),
@@ -506,7 +507,7 @@ fn changed(
     if bytes > MAX_PREFAB_EDIT_BYTES {
         return Err(PrefabDraftError {
             expected: Some(format!("at most {MAX_PREFAB_EDIT_BYTES} bytes").into()),
-            actual: Some(bytes.to_string()),
+            actual: Some(bytes.to_string().into()),
             ..PrefabDraftError::new(
                 "prefab_too_large",
                 format!(
@@ -526,7 +527,7 @@ fn thumbnail_problem(doc: &PrefabDocument) -> Option<PrefabDraftError> {
     let path = doc.thumbnail.as_deref()?;
     let reason = crate::project_path::validate_rel(path).err()?;
     Some(PrefabDraftError {
-        actual: Some(path.to_owned()),
+        actual: Some(path.into()),
         ..PrefabDraftError::new(
             "prefab_thumbnail_invalid",
             format!("The thumbnail `{path}` is not a path inside the project: {reason}."),
@@ -618,7 +619,7 @@ impl PrefabDrafts {
         {
             return Err(PrefabDraftError {
                 expected: Some(expected.to_string().into()),
-                actual: Some(draft.revision.to_string()),
+                actual: Some(draft.revision.to_string().into()),
                 ..PrefabDraftError::new(
                     "revision_conflict",
                     format!("Prefab `{rel}` changed since revision {expected}."),
@@ -821,15 +822,22 @@ mod disk {
         )
     }
 
+    /// A found value as text: a string as itself, anything else as JSON.
+    fn shown(value: &serde_json::Value) -> String {
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned)
+    }
+
     /// A prefab whose stored `space` cannot be read, or is not one drafts edit.
     fn space_refused(rel: &str, refused: &crate::document::SpaceRefusal) -> PrefabDraftError {
         PrefabDraftError {
             expected: Some(refused.expected.into()),
-            actual: Some(refused.got.to_string()),
+            actual: Some(shown(&refused.got).into()),
             ..PrefabDraftError::new(
                 refused.code,
                 format!("Prefab `{rel}`: {refused}"),
-                "path",
+                refused.path.to_string(),
                 refused.hint,
             )
         }
@@ -898,7 +906,7 @@ mod disk {
             {
                 return Err(PrefabDraftError {
                     expected: Some(owner.into()),
-                    actual: Some(rel.to_owned()),
+                    actual: Some(rel.into()),
                     ..PrefabDraftError::new(
                         "prefab_id_duplicate",
                         crate::project_prefabs::duplicate(&doc.prefab_id, owner, rel),
@@ -949,7 +957,7 @@ mod disk {
             if doc.prefab_id != held.saved.prefab_id {
                 return Err(PrefabDraftError {
                     expected: Some(held.saved.prefab_id.as_str().into()),
-                    actual: Some(doc.prefab_id),
+                    actual: Some(doc.prefab_id.into()),
                     ..PrefabDraftError::new(
                         "prefab_id_changed",
                         format!("The file at `{rel}` now defines a different prefab."),
@@ -1045,7 +1053,7 @@ mod disk {
                     found, required, ..
                 } => PrefabDraftError {
                     expected: Some(format!("schema {required} or newer").into()),
-                    actual: Some(format!("schema {found}")),
+                    actual: Some(format!("schema {found}").into()),
                     ..PrefabDraftError::new(
                         SceneSdkError::UPGRADE_REQUIRED,
                         format!("Prefab `{rel}`: {e}"),
@@ -1056,11 +1064,11 @@ mod disk {
                 SceneSdkError::Space(refused) => space_refused(rel, refused),
                 SceneSdkError::FieldInvalid(refused) => PrefabDraftError {
                     expected: Some("the file's own space".into()),
-                    actual: Some(refused.got.to_string()),
+                    actual: Some(shown(&refused.got).into()),
                     ..PrefabDraftError::new(
                         refused.detail.code(),
                         format!("Prefab `{rel}`: {e}"),
-                        "path",
+                        "/space",
                         refused.detail.hint(),
                     )
                 },
@@ -1362,7 +1370,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(stale.code, "revision_conflict");
         assert_eq!(stale.expected.as_deref(), Some(r0.to_string().as_str()));
-        assert_eq!(stale.actual, Some(r1.to_string()));
+        assert_eq!(stale.actual.as_deref(), Some(&*r1.to_string()));
 
         // Setting the same value again is no edit.
         let same = d

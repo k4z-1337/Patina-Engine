@@ -531,10 +531,9 @@ fn draw_studio_ui_frame(
         if ui_state.dragging_prefab.is_some()
             && let (Some(pid), Some(world_pos)) =
                 (ui_state.dragging_prefab.take(), ui_state.hovered_world_pos)
+            && let Err(error) = studio.place_prefab_at(&pid, world_pos)
         {
-            if let Err(error) = studio.place_prefab_at(&pid, world_pos) {
-                studio.last_error_banner = Some(error.to_string());
-            }
+            studio.last_error_banner = Some(error.to_string());
         }
     }
     status.finish(studio, ui_state);

@@ -18,7 +18,7 @@ use std::path::Path;
 /// field's schema object rather than a string; `actual` stays the legacy string. A save's
 /// `hint` is the detail's, followed by the save's own advice (Unset).
 pub(crate) fn refusal(e: PrefabDraftError) -> Value {
-    let mut v = failure(e.code, e.message, e.field, e.hint);
+    let mut v = failure(e.code, e.message, &e.field, e.hint);
     if let Some(expected) = e.expected {
         v["expected"] = json!(expected);
     }

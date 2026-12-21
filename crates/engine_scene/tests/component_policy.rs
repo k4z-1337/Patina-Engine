@@ -573,7 +573,7 @@ fn a_prefab_draft_refuses_the_same_edits_and_repairs_an_invalid_value() {
     ] {
         for dry_run in [true, false] {
             let e = edit(&mut drafts, op.clone(), dry_run).unwrap_err();
-            assert_eq!((e.code, e.field), ("prefab_field_invalid", at), "{op:?}");
+            assert_eq!((e.code, &*e.field), ("prefab_field_invalid", at), "{op:?}");
             assert_eq!(e.refusal.unwrap().detail.code(), code, "{op:?}");
         }
     }
@@ -901,7 +901,7 @@ fn a_prefab_draft_refuses_what_only_3d_uses_and_removes_a_stored_one() {
     ] {
         let e = edit(op.clone()).unwrap_err();
         assert_eq!(
-            (e.code, e.field),
+            (e.code, &*e.field),
             ("prefab_field_invalid", "value"),
             "{op:?}"
         );
@@ -914,7 +914,7 @@ fn a_prefab_draft_refuses_what_only_3d_uses_and_removes_a_stored_one() {
     .expect("a stored field the prefab does not use can be unset");
     edit(PrefabOp::RemoveComponent(BEACON.into())).expect("and a component removed");
     let e = edit(PrefabOp::AddComponent(BEACON.into())).unwrap_err();
-    assert_eq!((e.code, e.field), ("prefab_field_invalid", "component"));
+    assert_eq!((e.code, &*e.field), ("prefab_field_invalid", "component"));
     assert_eq!(e.refusal.unwrap().detail.code(), "space_unsupported");
     edit(PrefabOp::RemoveComponent(FLIGHT.into())).unwrap();
     edit(PrefabOp::AddComponent(FLIGHT.into())).unwrap();

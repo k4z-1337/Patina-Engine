@@ -268,6 +268,50 @@ fn failed_incoming_scene_rolls_back_keeps_previous_area_and_can_retry() {
     );
 }
 
+/// A 3D map fails when it is read, not when its area starts, so retrying one area reads the
+/// repaired file even while another area still holds the refused one.
+#[test]
+fn a_3d_map_two_areas_share_is_refused_at_decode_and_a_retry_reads_the_repair() {
+    let dir = Fixture::new("space");
+    let sky = SceneDocument::new_3d("Sky").to_json_pretty().unwrap();
+    dir.write("sky.3d.json", sky);
+    let mut manifest = AssetManifest::default();
+    let file = |to: &str| ("sky.scene.json".to_owned(), to.to_owned());
+    manifest.files.extend([file("sky.3d.json")]);
+    for area in ["west", "east"] {
+        manifest
+            .bundles
+            .insert(area.into(), bundle(&["sky.scene.json"]));
+    }
+    let mut app = dir.setup(manifest.clone());
+    app.insert_resource(Camera2d::default());
+    app.resources.get_mut::<Camera2d>().unwrap().position.x = 30.0;
+    let refused = |app: &App, area: &str| matches!(status(app, area), AreaState::Failed(why) if why.contains("scene_space_unsupported"));
+    for _ in 0..3 {
+        frame(&mut app);
+    }
+    assert!(refused(&app, "west") && refused(&app, "east"));
+    // A new file under the same name, as a web build ships one, so no file watcher reloads it.
+    dir.write(
+        "sky.2d.json",
+        scene(None, "sky gate").to_json_pretty().unwrap(),
+    );
+    manifest.files.extend([file("sky.2d.json")]);
+    app.resources
+        .get_mut::<AssetServer>()
+        .unwrap()
+        .set_manifest(manifest);
+    app.resources
+        .get_mut::<AreaStreamer>()
+        .unwrap()
+        .retry("west");
+    for _ in 0..4 {
+        frame(&mut app);
+    }
+    assert_eq!(status(&app, "west"), &AreaState::Active);
+    assert!(refused(&app, "east"), "east was not retried");
+}
+
 #[test]
 fn shared_ldtk_header_streams_only_the_selected_external_level() {
     let dir = Fixture::new("external");

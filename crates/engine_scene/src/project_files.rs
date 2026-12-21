@@ -1097,8 +1097,9 @@ impl ProjectExplorerState {
         );
     }
 
-    /// A prefab's display name from its file, read only if it is a regular file of at most
-    /// [`MAX_PREFAB_SCAN_BYTES`].
+    /// The prefab ID a file offers for placing, read only if it is a regular file of at most
+    /// [`MAX_PREFAB_SCAN_BYTES`]. A prefab whose space no map can use, such as a 3D one, is
+    /// listed without one.
     #[cfg(not(target_family = "wasm"))]
     fn prefab_name_from(&mut self, root: &Path, path: &Path) -> Option<String> {
         let len = match std::fs::symlink_metadata(path) {
@@ -1138,6 +1139,11 @@ impl ProjectExplorerState {
                 return None;
             }
         };
+        if let Err(crate::SceneSdkError::Space(_)) =
+            crate::PrefabDocument::from_json(&text).and_then(|prefab| prefab.require_2d())
+        {
+            return None;
+        }
         serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|v| {

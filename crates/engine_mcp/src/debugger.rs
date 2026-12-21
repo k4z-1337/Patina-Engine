@@ -1195,6 +1195,13 @@ fn start_refused(
         "debug_session",
         "Check scene validity.",
     );
+    if let engine_scene::SceneSdkError::Space(refused) = e {
+        // A 3D map, or a 3D prefab one of its entities uses.
+        error["detail"] = json!({"code": refused.code, "path": refused.path});
+        error["expected"] = json!(refused.expected);
+        error["got"] = refused.got.clone();
+        error["hint"] = json!(refused.hint);
+    }
     if let Some(refusal) = e.field_refusal() {
         error["refusal"] = json!(engine_sprite::project::export::ExportFieldRefusal::of(
             refusal

@@ -221,7 +221,9 @@ impl Bundle {
             let file: Box<dyn ResidentFile> = if p.ends_with(".scene.json") {
                 let h = server.load_with_decoder(&path, None, |bytes, _, logical| {
                     let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
+                    // Refused at decode, so a retry or reload reads the file again.
                     SceneDocument::from_json(text)
+                        .and_then(|scene| scene.require_2d().map(|()| scene))
                         .map(|scene| SceneFile(Arc::new(scene), logical.to_owned()))
                         .map_err(|err| err.to_string())
                 });

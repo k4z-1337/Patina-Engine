@@ -34,8 +34,14 @@ pub(super) fn read_projection(doc: &SceneDocument) -> Result<GridProjection, Box
 }
 
 fn space_issue(refused: &SpaceRefusal, field: &str) -> Box<ExportIssue> {
-    ExportIssue::new(refused.code, field, refused.to_string(), refused.hint)
-        .values(refused.expected, refused.got.to_string())
+    ExportIssue::new(refused.code, field, refused.to_string(), refused.hint).values(
+        refused.expected,
+        // A string as itself, not in JSON quotes.
+        refused
+            .got
+            .as_str()
+            .map_or_else(|| refused.got.to_string(), str::to_owned),
+    )
 }
 
 /// Why an entity's prefab could not be resolved: it is missing, or it is a 3D one.
@@ -66,7 +72,9 @@ pub fn check_projection(
 ) -> Result<(), Box<ExportIssue>> {
     if let Err(err) = doc.require_2d() {
         return Err(match &err {
-            SceneSdkError::Space(refused) => space_issue(refused, "scene/properties/space"),
+            SceneSdkError::Space(refused) => {
+                space_issue(refused, &format!("scene{}", refused.path))
+            }
             other => ExportIssue::new(
                 "scene_space_invalid",
                 "scene/properties/space",
