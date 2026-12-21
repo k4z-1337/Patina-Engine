@@ -145,6 +145,7 @@ fn kind_name(kind: ProjectItemKind) -> &'static str {
         ProjectItemKind::Sprite => "sprite",
         ProjectItemKind::Sound => "sound",
         ProjectItemKind::Prefab => "prefab",
+        ProjectItemKind::Model3d => "glb",
         ProjectItemKind::InstalledLibrary => "installed_library",
     }
 }

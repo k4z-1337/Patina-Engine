@@ -29,7 +29,7 @@ fn icon_for_item(kind: ProjectItemKind) -> StudioIcon {
         ProjectItemKind::Script => StudioIcon::Script,
         ProjectItemKind::Sprite => StudioIcon::Image,
         ProjectItemKind::Sound => StudioIcon::Sound,
-        ProjectItemKind::Prefab => StudioIcon::Prefab,
+        ProjectItemKind::Prefab | ProjectItemKind::Model3d => StudioIcon::Prefab,
         ProjectItemKind::InstalledLibrary => StudioIcon::Lock,
     }
 }
@@ -1198,6 +1198,7 @@ fn draw_tree_row(
             ProjectItemKind::Script | ProjectItemKind::Sprite => p.info,
             ProjectItemKind::MapScene | ProjectItemKind::Sound => p.accent_text,
             ProjectItemKind::Prefab => p.success,
+            ProjectItemKind::Model3d => p.copper_text,
             ProjectItemKind::InstalledLibrary => p.text_tertiary,
         }
     };
@@ -1404,6 +1405,11 @@ fn file_symbol(p: &egui::Painter, center: Pos2, kind: ProjectItemKind, color: Co
             ]);
             line(&[(-6., -3.5), (0., 0.), (6., -3.5)]);
             line(&[(0., 0.), (0., 7.)]);
+        }
+        ProjectItemKind::Model3d => {
+            line(&[(0., -7.), (6.5, 0.), (0., 7.), (-6.5, 0.), (0., -7.)]);
+            line(&[(-6.5, 0.), (0., 2.), (6.5, 0.)]);
+            line(&[(0., -7.), (0., 7.)]);
         }
         ProjectItemKind::InstalledLibrary => {
             outline(-5., -1., 10., 8.);

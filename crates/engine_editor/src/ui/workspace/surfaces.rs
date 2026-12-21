@@ -144,6 +144,9 @@ fn draw_asset(
         (ProjectItemKind::Prefab, false) => {
             crate::prefab_editor::draw_tab(root, s, state, &rel_path)
         }
+        (ProjectItemKind::Model3d, false) => {
+            crate::glb_inspector::draw_tab(root, s, state, &rel_path)
+        }
         _ => crate::files_ui::draw_asset_preview_tab_canvas(
             root,
             s,

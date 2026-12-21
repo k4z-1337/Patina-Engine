@@ -96,6 +96,59 @@ pub(super) fn map_tools(
     _state: &mut StudioUiInteraction,
     compact: bool,
 ) {
+    if s.view_3d_active() {
+        for (tool, icon) in [
+            (StudioTool::Select, Glyph::Select),
+            (StudioTool::Move, Glyph::Move),
+            (StudioTool::Rotate, Glyph::Rotate),
+            (StudioTool::Scale, Glyph::Scale),
+        ] {
+            let active = s.active_tool == tool;
+            let name = if compact && !active { "" } else { tool.label() };
+            let label = format!("{} tool ({})", tool.label(), tool.shortcut());
+            if button(ui, s.theme, icon, name, &label, active).clicked() {
+                s.set_workspace(StudioPatch {
+                    tool: Some(tool.into()),
+                    view_3d: Some(true),
+                    context: Some(SimpleTab::Inspector.into()),
+                    properties: Some(true),
+                    ..Default::default()
+                });
+            }
+        }
+        let frame_name = match s.gizmo_space {
+            engine_scene::viewport::studio::GizmoSpace::Local => "Local",
+            engine_scene::viewport::studio::GizmoSpace::World => "World",
+        };
+        if button(
+            ui,
+            s.theme,
+            Glyph::Focus,
+            if compact { "" } else { frame_name },
+            "Switch 3D gizmo frame Local / World (X)",
+            s.gizmo_space == engine_scene::viewport::studio::GizmoSpace::Local,
+        )
+        .clicked()
+        {
+            s.execute_command_action(CommandAction::ToggleGizmoSpace);
+        }
+        if engine_scene::viewport::gizmo3d::document_space(&s.doc)
+            != engine_scene::document::Space::ThreeD
+            && button(
+                ui,
+                s.theme,
+                Glyph::Grid,
+                if compact { "" } else { "2D" },
+                "Return to 2D map viewport",
+                false,
+            )
+            .clicked()
+        {
+            s.execute_command_action(CommandAction::ToggleView3d);
+        }
+        return;
+    }
+
     for (tool, icon) in [
         (StudioTool::Select, Glyph::Select),
         (StudioTool::Move, Glyph::Move),
@@ -109,7 +162,9 @@ pub(super) fn map_tools(
         if button(ui, s.theme, icon, name, &label, active).clicked() {
             let tab = match tool {
                 StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill => SimpleTab::Tiles,
-                StudioTool::Move | StudioTool::Select => SimpleTab::Inspector,
+                StudioTool::Move | StudioTool::Rotate | StudioTool::Scale | StudioTool::Select => {
+                    SimpleTab::Inspector
+                }
             };
             s.set_workspace(StudioPatch {
                 tool: Some(tool.into()),
@@ -467,6 +522,19 @@ pub(in crate::ui) fn view_controls(
                     |ui| {
                         ui.set_min_width(220.);
                         draw_projection_menu(ui, s);
+                        ui.separator();
+                        if ui
+                            .add_enabled_ui(
+                                engine_scene::viewport::gizmo3d::document_space(&s.doc)
+                                    != engine_scene::document::Space::ThreeD,
+                                |ui| ui.selectable_label(s.view_3d_active(), "3D gizmo viewport"),
+                            )
+                            .inner
+                            .clicked()
+                        {
+                            s.execute_command_action(CommandAction::ToggleView3d);
+                            ui.close();
+                        }
                         ui.separator();
                         for (label, active, action) in [
                             ("Tile grid", s.camera().show_grid, CommandAction::ToggleGrid),

@@ -638,15 +638,24 @@ struct AppliedBatch {
     gesture: Option<u64>,
 }
 impl AppliedBatch {
-    /// Adds an applied command, coalescing it into the last one when they merge.
+    /// Adds an applied command, coalescing it into a prior command of the same batch when no
+    /// intervening command in the batch touched an overlapping path.
     fn push(&mut self, mut cmd: Box<dyn EditorCommand>) {
-        let merged = self
-            .commands
-            .last_mut()
-            .is_some_and(|last| last.merge_with(cmd.as_any_mut()));
-        if !merged {
-            self.commands.push(cmd);
+        let touched = cmd.touched();
+        for existing in self.commands.iter_mut().rev() {
+            if existing.merge_with(cmd.as_any_mut()) {
+                return;
+            }
+            let prev_touched = existing.touched();
+            if touched.iter().any(|p| {
+                prev_touched
+                    .iter()
+                    .any(|q| crate::history_path::overlaps(p, q))
+            }) {
+                break;
+            }
         }
+        self.commands.push(cmd);
     }
 }
 impl EditorCommand for AppliedBatch {

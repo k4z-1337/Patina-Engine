@@ -29,6 +29,7 @@ use engine_script::{
 };
 use glam::{IVec2, UVec2, Vec2};
 
+pub use camera::CameraRig3d;
 /// The exported game's camera view in world pixels: the authored-scene player renders this
 /// `internal_size` and clamps its camera with half of it. Studio's game frame shows the same
 /// view, at a whole-number zoom (`2` in its `640 × 360` captures).
@@ -55,6 +56,10 @@ pub enum StudioTool {
     Select,
     /// Move selected entity with optional grid snap (`W`).
     Move,
+    /// Rotate selected entity in the 3D viewport (`R`).
+    Rotate,
+    /// Scale selected entity in the 3D viewport (`T`).
+    Scale,
     /// Paint selected tile onto active layer (`B`).
     Brush,
     /// Erase tiles to `0` on active layer (`E`).
@@ -69,6 +74,8 @@ impl StudioTool {
         match self {
             Self::Select => "Select",
             Self::Move => "Move",
+            Self::Rotate => "Rotate",
+            Self::Scale => "Scale",
             Self::Brush => "Brush",
             Self::Eraser => "Eraser",
             Self::Fill => "Fill",
@@ -80,6 +87,8 @@ impl StudioTool {
         match self {
             Self::Select => "V",
             Self::Move => "W",
+            Self::Rotate => "R",
+            Self::Scale => "T",
             Self::Brush => "B",
             Self::Eraser => "E",
             Self::Fill => "G",
@@ -841,6 +850,8 @@ pub enum CommandAction {
     ToggleBounds,
     ToggleCameraFrame,
     ToggleSnapToGrid,
+    ToggleView3d,
+    ToggleGizmoSpace,
     ResetCameraView,
     ShowControlsHelp,
     FindProjectFile,
@@ -969,9 +980,21 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
     },
     CommandPaletteEntry {
         action: CommandAction::SelectTool(StudioTool::Move),
-        label: "Tool: Move Entity",
+        label: "Tool: Move / Translate Entity",
         category: "Tools",
         shortcut: "W",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::SelectTool(StudioTool::Rotate),
+        label: "Tool: Rotate Entity (3D Gizmo)",
+        category: "Tools",
+        shortcut: "R",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::SelectTool(StudioTool::Scale),
+        label: "Tool: Scale Entity (3D Gizmo)",
+        category: "Tools",
+        shortcut: "T",
     },
     CommandPaletteEntry {
         action: CommandAction::SelectTool(StudioTool::Brush),
@@ -1026,6 +1049,18 @@ pub static STUDIO_COMMANDS: &[CommandPaletteEntry] = &[
         label: "Switch Projection: Top down ↔ Diamond isometric",
         category: "View",
         shortcut: "I",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ToggleView3d,
+        label: "Toggle 3D Perspective Gizmo Viewport",
+        category: "View",
+        shortcut: "",
+    },
+    CommandPaletteEntry {
+        action: CommandAction::ToggleGizmoSpace,
+        label: "Switch 3D Gizmo Frame: Local ↔ World",
+        category: "Tools",
+        shortcut: "X",
     },
     CommandPaletteEntry {
         action: CommandAction::ToggleTheme,
@@ -1251,6 +1286,8 @@ pub struct StudioState {
     pub stamp_corner: Option<IVec2>,
     /// Active viewport pointer tool.
     pub active_tool: StudioTool,
+    /// Coordinate frame (`Local` or `World`) for 3D viewport gizmos.
+    pub gizmo_space: engine_scene::viewport::studio::GizmoSpace,
     /// Active tile layer name (`"Ground"`, `"Decor"`, `"Collision"`).
     pub active_layer: String,
     /// Brush square cell footprint (`1`, `2`, or `3` for `1×1`, `2×2`, `3×3`).
@@ -1536,6 +1573,7 @@ impl StudioState {
             stamp_enabled: false,
             stamp_corner: None,
             active_tool: StudioTool::Brush,
+            gizmo_space: engine_scene::viewport::studio::GizmoSpace::Local,
             active_layer: "Ground".to_owned(),
             brush_footprint: 1,
             selected_tile_id: 3, // Dirt Path ready to paint out of the box
@@ -2761,7 +2799,7 @@ impl StudioState {
             StudioTool::Brush => self.paint_tile_at(self.cursor_tile, None),
             StudioTool::Eraser => self.erase_tile_at(self.cursor_tile, None),
             StudioTool::Fill => self.flood_fill_at(self.cursor_tile).map(|_| ()),
-            StudioTool::Select | StudioTool::Move => {
+            StudioTool::Select | StudioTool::Move | StudioTool::Rotate | StudioTool::Scale => {
                 if let Some(hit) = self.pick_entity_at(self.cursor_cell_center()) {
                     self.secondary_selection.clear();
                     self.selected_entity = Some(hit);
@@ -7233,6 +7271,16 @@ end
             }
             CommandAction::SelectTool(t) => self.set_workspace(StudioPatch {
                 tool: Some(t.into()),
+                view_3d: match t {
+                    StudioTool::Rotate | StudioTool::Scale => Some(true),
+                    StudioTool::Brush | StudioTool::Eraser | StudioTool::Fill
+                        if engine_scene::viewport::gizmo3d::document_space(&self.doc)
+                            != engine_scene::document::Space::ThreeD =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                },
                 ..Default::default()
             }),
             CommandAction::SelectLayerGround => self.active_layer = "Ground".to_owned(),
@@ -7291,9 +7339,40 @@ end
                 snap: Some(!self.snap_to_grid),
                 ..Default::default()
             }),
+            CommandAction::ToggleView3d => {
+                let next_3d = !self.view_3d_active();
+                let revert_tool = (!next_3d
+                    && matches!(self.active_tool, StudioTool::Rotate | StudioTool::Scale))
+                .then_some(engine_scene::viewport::studio::Tool::Select);
+                self.set_workspace(StudioPatch {
+                    view_3d: Some(next_3d),
+                    tool: revert_tool,
+                    ..Default::default()
+                });
+            }
+            CommandAction::ToggleGizmoSpace => {
+                use engine_scene::viewport::studio::GizmoSpace;
+                let next_space = match self.gizmo_space {
+                    GizmoSpace::Local => GizmoSpace::World,
+                    GizmoSpace::World => GizmoSpace::Local,
+                };
+                self.set_workspace(StudioPatch {
+                    gizmo_space: Some(next_space),
+                    ..Default::default()
+                });
+            }
             CommandAction::ResetCameraView => {
-                self.focus_camera(Vec2::ZERO);
-                self.pending_fit_to_map = true;
+                if self.view_3d_active() {
+                    #[cfg(not(target_family = "wasm"))]
+                    crate::gizmo3d_ui::frame_selection_3d(self);
+                    #[cfg(target_family = "wasm")]
+                    {
+                        *self.rig_3d_mut() = CameraRig3d::default();
+                    }
+                } else {
+                    self.focus_camera(Vec2::ZERO);
+                    self.pending_fit_to_map = true;
+                }
             }
             CommandAction::ShowControlsHelp => self.open_modal(StudioModal::ControlsHelp),
             CommandAction::FindProjectFile | CommandAction::ToggleProjectFiles => {
@@ -8018,6 +8097,15 @@ end
                 rel_path: norm.clone(),
             });
             self.scripts.open_script(&norm, self.selected_entity);
+        } else if norm.to_ascii_lowercase().ends_with(".glb")
+            && self.check_project_rel(&norm).is_ok()
+        {
+            self.files.open_or_focus_tab(OpenTabKind::AssetPreview {
+                rel_path: norm,
+                kind: ProjectItemKind::Model3d,
+                is_missing: false,
+            });
+            self.scripts.surface = WorkspaceSurface::Map;
         }
     }
 

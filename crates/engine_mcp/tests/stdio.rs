@@ -663,3 +663,5 @@ mod review;
 
 #[path = "cases/discovery.rs"]
 mod discovery;
+#[path = "cases/gizmo3d_and_glb.rs"]
+mod gizmo3d_and_glb;

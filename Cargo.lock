@@ -1418,6 +1418,7 @@ dependencies = [
  "engine_ecs",
  "engine_input",
  "engine_mcp",
+ "engine_mesh",
  "engine_net",
  "engine_physics_rapier2d",
  "engine_platform",
@@ -1433,6 +1434,7 @@ dependencies = [
  "engine_upgrade",
  "env_logger",
  "glam 0.34.3",
+ "libm",
  "log",
  "memory-stats",
  "objc2-app-kit 0.3.2",
@@ -1525,6 +1527,7 @@ name = "engine_mcp"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "egui",
  "engine_ai",
  "engine_core",
  "engine_debug",
@@ -1532,6 +1535,7 @@ dependencies = [
  "engine_destruction_2d",
  "engine_ecs",
  "engine_editor",
+ "engine_mesh",
  "engine_nav",
  "engine_net",
  "engine_physics_rapier2d",

@@ -6,6 +6,8 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, vec2};
 pub(crate) enum Glyph {
     Select,
     Move,
+    Rotate,
+    Scale,
     Brush,
     Eraser,
     Fill,
@@ -106,6 +108,18 @@ pub(crate) fn draw(painter: &Painter, rect: Rect, glyph: Glyph, color: Color32) 
                 path(&[(7, base), (10, end), (13, base)]);
                 path(&[(base, 7), (end, 10), (base, 13)]);
             }
+        }
+        Rotate => {
+            curve([(10, 3), (15, 3), (17, 6), (17, 10)]);
+            curve([(17, 10), (17, 15), (14, 17), (10, 17)]);
+            curve([(10, 17), (5, 17), (3, 14), (3, 10)]);
+            path(&[(7, 3), (10, 3), (8, 6)]);
+            dot((10, 10));
+        }
+        Scale => {
+            frame((3, 9), (11, 17));
+            path(&[(11, 3), (17, 3), (17, 9)]);
+            line((10, 10), (17, 3));
         }
         Brush => {
             outline(&[(7, 10), (14, 2), (16, 2), (18, 4), (18, 6), (10, 13)]);
@@ -271,9 +285,9 @@ fn every_glyph_has_visible_ink_inside_its_button() {
     use Glyph::*;
     let ctx = egui::Context::default();
     for glyph in [
-        Select, Move, Brush, Eraser, Fill, Undo, Redo, Play, Stop, Save, Fit, Grid, Focus, Stats,
-        Layers, Files, Search, Scene, Inspect, PanelLeft, PanelRight, Plus, Close, More, Chevron,
-        ZoomIn, ZoomOut, Warning, History, Console, Settings, Help, Plug, Project,
+        Select, Move, Rotate, Scale, Brush, Eraser, Fill, Undo, Redo, Play, Stop, Save, Fit, Grid,
+        Focus, Stats, Layers, Files, Search, Scene, Inspect, PanelLeft, PanelRight, Plus, Close,
+        More, Chevron, ZoomIn, ZoomOut, Warning, History, Console, Settings, Help, Plug, Project,
     ] {
         for (size, ink) in [
             (16., Color32::WHITE),

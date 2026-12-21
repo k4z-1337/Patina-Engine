@@ -27,6 +27,10 @@ mod crash_inspector;
 #[cfg(not(target_family = "wasm"))]
 pub mod files_ui;
 #[cfg(not(target_family = "wasm"))]
+pub mod gizmo3d_ui;
+#[cfg(not(target_family = "wasm"))]
+pub mod glb_inspector;
+#[cfg(not(target_family = "wasm"))]
 pub mod journey;
 #[cfg(not(target_family = "wasm"))]
 mod lighting_gizmos;
@@ -73,6 +77,7 @@ pub use project_files::{
     VisibleTreeRow,
 };
 
+pub use engine_scene::viewport::studio::GizmoSpace;
 pub use sample::{
     PlayerSpawn, STUDIO_TILE_PALETTE, SampleNpc, SampleProp, TilePaletteEntry,
     build_meadowbrook_sample_scene, register_studio_sample_pack,
@@ -82,9 +87,9 @@ pub use script_workspace::{
     SetEntityBehaviorCommand, WorkspaceSurface,
 };
 pub use state::{
-    BehaviorCard, BottomTab, CommandAction, EDITABLE_LIBRARY_COPY, EditorPlugin, GridProjection,
-    PendingDestructiveAction, RecentProjectEntry, SimpleTab, StudioModal, StudioState, StudioTheme,
-    StudioTool, UiMode, ViewportCamera,
+    BehaviorCard, BottomTab, CameraRig3d, CommandAction, EDITABLE_LIBRARY_COPY, EditorPlugin,
+    GridProjection, PendingDestructiveAction, RecentProjectEntry, SimpleTab, StudioModal,
+    StudioState, StudioTheme, StudioTool, UiMode, ViewportCamera,
 };
 
 #[cfg(all(test, not(target_family = "wasm")))]

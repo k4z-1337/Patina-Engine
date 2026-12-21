@@ -291,6 +291,7 @@ pub fn rename_target(old_rel: &str, new_basename: &str) -> Result<String, SceneS
         ".png",
         ".wav",
         ".ogg",
+        ".glb",
     ]
     .into_iter()
     .find(|suffix| old_lower.ends_with(suffix))

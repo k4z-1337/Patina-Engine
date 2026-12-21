@@ -88,9 +88,15 @@ impl Presented {
             .collect();
         let project_path = s.project_relative(&s.scene_path);
         let diagnostics = s.view_status().ok().map(|v| v.diagnostics_mode);
+        let gizmo_space = match s.gizmo_space {
+            engine_scene::viewport::studio::GizmoSpace::Local => "local",
+            engine_scene::viewport::studio::GizmoSpace::World => "world",
+        };
+        let pose_3d = s.rig_3d().pose();
         let selection = json!({
             "primary":s.selected_entity.map(|id| id.0.to_string()), "secondary":selected,
-            "tool":s.active_tool.label().to_ascii_lowercase(), "layer":s.active_layer,
+            "tool":s.active_tool.label().to_ascii_lowercase(), "gizmo_space":gizmo_space,
+            "layer":s.active_layer,
             "tile_id":s.selected_tile_id,
             "prefab":(!s.selected_prefab_id.is_empty()).then_some(&s.selected_prefab_id),
             "cursor_tile":s.cursor_tile.to_array(),
@@ -109,6 +115,13 @@ impl Presented {
             "bounds_px": self.bounds, "projection":camera.projection,
             "center_world":camera.center_world.to_array(),
             "scale":camera.effective_px_scale(), "zoom":camera.scale(), "diagnostics_mode":diagnostics,
+            "view_3d":s.view_3d(), "view_3d_active":s.view_3d_active(),
+            "pose_3d":{
+                "position_m":pose_3d.position_m,
+                "rotation_xyzw":pose_3d.rotation_xyzw,
+                "focus_m":s.rig_3d().focus_m,
+                "distance_m":s.rig_3d().distance_m,
+            },
         });
         let mut mcp = activity.wire();
         mcp["running"] = json!(true);
@@ -146,6 +159,69 @@ fn private_paths_never_become_project_keys() {
     ] {
         assert_eq!(key(path), None);
     }
+}
+
+#[test]
+fn presented_interface_publishes_3d_gizmo_space_view_3d_and_pose_3d() {
+    use crate::{CommandAction, StudioTool};
+    use engine_debug::studio_stats::{Adapter, Frames, Resolution};
+    let mut s = StudioState::new_with_sample();
+    let ui = StudioUiInteraction::new();
+    s.execute_command_action(CommandAction::ToggleGizmoSpace);
+    s.execute_command_action(CommandAction::SelectTool(StudioTool::Rotate));
+    s.publish_display(
+        Snapshot {
+            version: 1,
+            frame_id: 1,
+            captured_unix_ms: 0,
+            scene: s.doc.name.clone(),
+            playing: false,
+            adapter: Adapter {
+                name: "Fixture".into(),
+                driver: None,
+                driver_info: None,
+                backend: "Fixture".into(),
+            },
+            resolution: Resolution {
+                window_px: [1280, 720],
+                viewport_px: None,
+            },
+            frame: Frames::default(),
+            cpu: Default::default(),
+            gpu: Default::default(),
+            memory: Default::default(),
+            render: Default::default(),
+            world: Default::default(),
+            network: Default::default(),
+        },
+        &ui,
+    );
+    let presented = s.presented.as_ref().expect("published display");
+    let activity = HostActivity {
+        agents: Vec::new(),
+        calls_served: 0,
+        uptime_ms: 0,
+    };
+    let wire = presented.interface(&s, &activity);
+    assert_eq!(wire["selection"]["tool"], "rotate");
+    assert_eq!(wire["selection"]["gizmo_space"], "world");
+    assert_eq!(wire["viewport"]["view_3d"], true);
+    assert_eq!(wire["viewport"]["view_3d_active"], true);
+    assert_eq!(
+        wire["viewport"]["pose_3d"]["position_m"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        wire["viewport"]["pose_3d"]["rotation_xyzw"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(wire["viewport"]["pose_3d"]["distance_m"].as_f64().unwrap() > 0.0);
 }
 
 #[cfg(test)]

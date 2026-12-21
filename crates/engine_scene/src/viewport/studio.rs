@@ -37,7 +37,8 @@ macro_rules! choices {
 
 choices!(Theme { Dark => "dark", Light => "light" });
 choices!(FileFocus { None => "none", Tree => "tree", Search => "search" });
-choices!(Tool { Select => "select", Move => "move", Brush => "brush", Eraser => "eraser", Fill => "fill" });
+choices!(Tool { Select => "select", Move => "move", Rotate => "rotate", Scale => "scale", Brush => "brush", Eraser => "eraser", Fill => "fill" });
+choices!(GizmoSpace { Local => "local", World => "world" });
 choices!(Context { Tiles => "tiles", Place => "place", Inspector => "inspector" });
 choices!(Drawer { Closed => "closed", Problems => "problems", Console => "console", History => "undo_history", Comments => "comments", TilePalette => "tile_palette" });
 choices!(Window { Normal => "normal", Maximized => "maximized", Minimized => "minimized" });
@@ -120,6 +121,8 @@ controls! {
     physics_gizmos: bool => flag(),
     rig_gizmos: bool => flag(),
     spline_gizmos: bool => flag(),
+    gizmo_space: GizmoSpace => GizmoSpace::schema(),
+    view_3d: bool => flag(),
     grid: bool => flag(),
     snap: bool => flag(),
     collision: bool => flag(),

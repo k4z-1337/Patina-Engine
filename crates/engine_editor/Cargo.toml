@@ -25,6 +25,7 @@ engine_net.workspace = true
 engine_scene = { workspace = true, features = ["project-files", "animator", "dynamic-physics", "timeline", "nav", "net", "terrain", "ai", "starter-art", "destruction"] }
 engine_script = { workspace = true, features = ["drafts"] }
 glam.workspace = true
+libm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
@@ -42,6 +43,7 @@ engine_input.workspace = true
 engine_destruction.workspace = true
 engine_upgrade.workspace = true
 engine_assets.workspace = true
+engine_mesh.workspace = true
 engine_sprite = { workspace = true, features = ["import-authoring", "animator", "sprite-import", "destruction", "dynamics", "sound-loop"] }
 engine_sprite_import.workspace = true
 # The viewport shades surface materials with the game's shader (`viewport_gpu::surfaces`).

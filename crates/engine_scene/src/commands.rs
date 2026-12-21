@@ -1841,6 +1841,23 @@ impl<D> UndoStack<D> {
         Ok(labels)
     }
 
+    /// Reverts and discards a cancelled in-progress gesture entry `id` (`Esc` mid-drag),
+    /// refusing if any later entry touched an overlapping path and never pushing the cancelled
+    /// half-gesture onto the Redo stack.
+    pub fn cancel_gesture_entry(
+        &mut self,
+        id: u64,
+        doc: &mut D,
+        registry: &ComponentRegistry,
+        prefabs: &PrefabRegistry,
+    ) -> Result<(), HistoryRefusal> {
+        let _ = self.undo_entry(id, false, doc, registry, prefabs)?;
+        if self.redone.last().is_some_and(|e| e.id == id) {
+            self.redone.pop();
+        }
+        Ok(())
+    }
+
     /// Redoes undone entry `id`, returning the labels redone, `id`'s first.
     ///
     /// Entries undone after it that it builds on (they touched an overlapping path, so they

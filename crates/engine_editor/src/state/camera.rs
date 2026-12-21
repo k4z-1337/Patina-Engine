@@ -2,11 +2,163 @@
 //! A snapshot is refreshed on a successful change. It never feeds the next projection.
 use super::{GridProjection, LogLevel, StudioState, ViewportCamera};
 use engine_scene::SceneDocument;
+use engine_scene::viewport::geometry3d::{Aperture3d, EditorPose3d, Lens3d, View3d};
+use engine_scene::viewport::gizmo3d::{document_space, metres_per_point_at};
 use engine_scene::viewport::{
     DiagnosticsMode, LayerSet, ViewError, ViewRequest, ViewStatus, Viewport, ViewportOp,
     layers::layer_names,
 };
-use glam::Vec2;
+use glam::{DQuat, DVec2, DVec3, Vec2};
+
+/// Per-map orbit/pan/dolly 3D editor camera rig backed by `engine_scene::viewport::geometry3d`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraRig3d {
+    /// World-space orbit focus point in metres.
+    pub focus_m: [f64; 3],
+    /// Orbit yaw around world `+Y` in radians (`0` looks down `-Z`).
+    pub yaw_rad: f64,
+    /// Orbit pitch around camera `+X` in radians (`< 0` looks downward).
+    pub pitch_rad: f64,
+    /// Distance from `focus_m` to the camera eye in metres.
+    pub distance_m: f64,
+    /// Vertical field of view in radians.
+    pub fov_y_rad: f64,
+    /// Near clip distance in metres.
+    pub near_m: f64,
+    /// Far clip distance in metres.
+    pub far_m: f64,
+}
+
+impl Default for CameraRig3d {
+    fn default() -> Self {
+        Self {
+            focus_m: [0.0, 0.0, 0.0],
+            yaw_rad: 0.65,
+            pitch_rad: -0.52,
+            distance_m: 12.0,
+            fov_y_rad: std::f64::consts::FRAC_PI_3,
+            near_m: 0.05,
+            far_m: 2_000.0,
+        }
+    }
+}
+
+impl CameraRig3d {
+    /// Computes the deterministic `EditorPose3d` using `libm` trig so native and Wasm produce
+    /// identical camera poses.
+    #[inline]
+    pub fn pose(&self) -> EditorPose3d {
+        let hy = 0.5 * self.yaw_rad;
+        let hp = 0.5 * self.pitch_rad;
+        let q_yaw = DQuat::from_xyzw(0.0, libm::sin(hy), 0.0, libm::cos(hy));
+        let q_pitch = DQuat::from_xyzw(libm::sin(hp), 0.0, 0.0, libm::cos(hp));
+        let rot = (q_yaw * q_pitch).normalize();
+        let forward = -(rot * DVec3::Z);
+        let focus = DVec3::from_array(self.focus_m);
+        let dist = self.distance_m.clamp(0.25, 1_000.0);
+        let eye = focus - forward * dist;
+        EditorPose3d {
+            position_m: eye.to_array(),
+            rotation_xyzw: rot.to_array(),
+        }
+    }
+
+    /// Builds a `View3d` for a viewport rectangle `(left_pts, top_pts, width_pts, height_pts)`.
+    pub fn view3d_bounds(
+        &self,
+        left_pts: f64,
+        top_pts: f64,
+        width_pts: f64,
+        height_pts: f64,
+    ) -> View3d {
+        let w = if width_pts.is_finite() {
+            width_pts.clamp(1.0, 65_535.0)
+        } else {
+            1.0
+        };
+        let h = if height_pts.is_finite() {
+            height_pts.clamp(1.0, 65_535.0)
+        } else {
+            1.0
+        };
+        // `w` and `h` are finite and clamped to `[1.0, 65_535.0]`, so `round()` fits in `1..=65_535`.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let raster = [libm::round(w) as u32, libm::round(h) as u32];
+        View3d {
+            pose: self.pose(),
+            lens: Lens3d::Perspective {
+                fov_y_radians: self.fov_y_rad,
+            },
+            near: self.near_m,
+            far: self.far_m,
+            aperture: Aperture3d {
+                origin: DVec2::new(left_pts, top_pts),
+                size: DVec2::new(w, h),
+                raster,
+            },
+        }
+    }
+
+    /// Orbits the camera by `(delta_yaw_rad, delta_pitch_rad)`.
+    pub fn orbit(&mut self, delta_yaw_rad: f64, delta_pitch_rad: f64) {
+        self.yaw_rad = (self.yaw_rad + delta_yaw_rad).rem_euclid(std::f64::consts::TAU);
+        self.pitch_rad = (self.pitch_rad + delta_pitch_rad).clamp(-1.48, 1.48);
+    }
+
+    /// Pans `focus_m` in the camera's local XY plane by `(delta_right_pts, delta_down_pts)`.
+    pub fn pan_bounds(
+        &mut self,
+        viewport: (f64, f64, f64, f64),
+        delta_right_pts: f64,
+        delta_down_pts: f64,
+    ) {
+        let view = self.view3d_bounds(viewport.0, viewport.1, viewport.2, viewport.3);
+        let focus = DVec3::from_array(self.focus_m);
+        let mpp = metres_per_point_at(&view, focus)
+            .ok()
+            .flatten()
+            .unwrap_or(0.02);
+        let pose = self.pose();
+        let rot = DQuat::from_array(pose.rotation_xyzw).normalize();
+        let right = rot * DVec3::X;
+        let up = rot * DVec3::Y;
+        let next = focus - right * (delta_right_pts * mpp) + up * (delta_down_pts * mpp);
+        if next.is_finite() {
+            self.focus_m = [
+                next.x.clamp(-9_000.0, 9_000.0),
+                next.y.clamp(-9_000.0, 9_000.0),
+                next.z.clamp(-9_000.0, 9_000.0),
+            ];
+        }
+    }
+
+    /// Dollies `distance_m` by `factor` (`< 1.0` zooms in, `> 1.0` zooms out).
+    pub fn dolly(&mut self, factor: f64) {
+        if factor.is_finite() && factor > 0.0 {
+            self.distance_m = (self.distance_m * factor).clamp(0.35, 800.0);
+        }
+    }
+
+    /// Frames a bounding sphere `(center_m, radius_m)` inside the 3D view.
+    #[inline]
+    pub fn frame_sphere(&mut self, center_m: [f64; 3], radius_m: f64) {
+        if center_m.iter().all(|v| v.is_finite()) {
+            self.focus_m = [
+                center_m[0].clamp(-9_000.0, 9_000.0),
+                center_m[1].clamp(-9_000.0, 9_000.0),
+                center_m[2].clamp(-9_000.0, 9_000.0),
+            ];
+        }
+        let half_fov = (0.5 * self.fov_y_rad).clamp(0.1, 1.3);
+        let sin_half = libm::sin(half_fov).max(0.15);
+        let r = if radius_m.is_finite() && radius_m > 0.05 {
+            radius_m
+        } else {
+            2.5
+        };
+        self.distance_m = ((r * 1.45) / sin_half).clamp(1.2, 800.0);
+    }
+}
 
 /// A map's layer eyes and locks, by tile-layer index in scene order. The Collision layer's
 /// eye is `camera.show_collision`, never a bit of `hidden`.
@@ -51,6 +203,10 @@ pub(super) struct MapView {
     /// Return tab keyed by this view history's own entry ID, so document `Discard` resetting
     /// `undo.origin()` preserves tab returns and maps never collide.
     tab_returns: std::collections::BTreeMap<u64, crate::project_files::OpenTabKind>,
+    /// Whether this map tab's 3D perspective gizmo viewport mode is explicitly enabled.
+    pub(crate) view_3d: bool,
+    /// Per-map transient 3D orbit/pan/dolly camera rig.
+    pub(crate) rig_3d: CameraRig3d,
 }
 
 impl MapView {
@@ -58,6 +214,7 @@ impl MapView {
     pub(super) fn of(doc: &SceneDocument) -> Self {
         Self {
             basis: layer_names(doc).map(Box::from).collect(),
+            view_3d: document_space(doc) == engine_scene::document::Space::ThreeD,
             ..Self::default()
         }
     }
@@ -105,6 +262,8 @@ impl MapView {
         self.layers = LayerFlags::default();
         self.basis = layer_names(doc).map(Box::from).collect();
         self.tab_returns.clear();
+        self.view_3d = document_space(doc) == engine_scene::document::Space::ThreeD;
+        self.rig_3d = CameraRig3d::default();
     }
 
     /// Keeps eyes, locks and view history when `doc` has the layer list they index. Otherwise
@@ -190,6 +349,32 @@ impl StudioState {
     /// Logical world pixels before projection and Play shake.
     pub fn camera_center(&self) -> Vec2 {
         self.view.logical
+    }
+
+    /// Whether this map tab's explicit `view_3d` control flag is set.
+    pub fn view_3d(&self) -> bool {
+        self.view.view_3d
+    }
+
+    /// Whether the 3D perspective gizmo viewport is active for the current map
+    /// (explicit `view_3d`, a `Space::ThreeD` scene, or an active 3D-only gizmo tool).
+    pub fn view_3d_active(&self) -> bool {
+        document_space(&self.doc) == engine_scene::document::Space::ThreeD
+            || self.view.view_3d
+            || matches!(
+                self.active_tool,
+                super::StudioTool::Rotate | super::StudioTool::Scale
+            )
+    }
+
+    /// Read-only access to this map tab's 3D camera rig.
+    pub fn rig_3d(&self) -> &CameraRig3d {
+        &self.view.rig_3d
+    }
+
+    /// Mutable access to this map tab's 3D camera rig.
+    pub fn rig_3d_mut(&mut self) -> &mut CameraRig3d {
+        &mut self.view.rig_3d
     }
 
     fn camera_shake(&self) -> Vec2 {
@@ -733,6 +918,7 @@ impl StudioState {
                 base_controls.zoom = super::workspace::zoom_at(tab.view.camera.zoom_index);
                 base_controls.hidden_layers = tab.view.layers.hidden;
                 base_controls.locked_layers = tab.view.layers.locked;
+                base_controls.view_3d = tab.view.view_3d;
                 let proposed = tab.view.history.execute_hosted(
                     ViewRequest {
                         dry_run: true,

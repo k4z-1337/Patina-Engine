@@ -4,6 +4,46 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Studio 3D viewport gizmos (`Translate`, `Rotate`, `Scale`, `Local` / `World`
+  frame) and `.glb` 3D Model Inspector with full MCP parity (`E4`, on branch
+  `agy-3d-gizmos-e4`):
+  - Studio's viewport adds an opt-in 3D perspective gizmo stage (**View → 3D
+    Gizmo Viewport**, **More → 3D gizmo viewport**, or `R` / `T`) backed by
+    `engine_scene::viewport::geometry3d` and `engine_scene::viewport::gizmo3d`,
+    with ray-box entity picking, axis/plane/center `Move` (`W`), projected X/Y/Z
+    ring `Rotate` (`R`), axis/uniform `Scale` (`T`), `Local` ↔ `World` frame
+    switching (`X`), optional `0.25 m` / `15°` / `0.1×` grid snap, live HUD
+    readout, single-entry multi-field drag coalescing on the shared `UndoStack`,
+    and `Esc` mid-drag cancellation reverting only the live gesture's entry.
+  - Studio's **Files** explorer scans `models/` and `meshes/` (plus nested
+    project folders) for `*.glb` assets (`ProjectItemKind::Model3d`), supports
+    shared rename/move/trash/undo preserving `.glb`, and opens `.glb` files in
+    the new **.glb Inspector** tab (plus an inline `.glb` summary card and
+    **Inspect .glb** button on `Asset` fields in the right-hand Inspector),
+    showing an interactive GPU-free 3D wireframe and metre AABB preview,
+    mesh/primitive vertex and triangle counts, PBR materials and decoded image
+    dimensions (with `<= 2048 px` WebGL2 budget badges), node hierarchy,
+    `ignored_gltf_feature` diagnostics, and structured refusals.
+  - Over MCP (`+0 B` on `Surface::Legacy` single-page `tools/list`),
+    `viewport.studio` previews, applies and undoes `tool: "rotate" | "scale"`,
+    `gizmo_space: "local" | "world"` and `view_3d: true | false`,
+    `display.studio` publishes `selection.gizmo_space`, `viewport.view_3d`,
+    `viewport.view_3d_active` and `viewport.pose_3d` (`position_m`,
+    `rotation_xyzw`, `focus_m`, `distance_m`),
+    `project_files` lists `.glb` assets as `kind: "glb"`, and the new read-only
+    `glb_inspect` specialist (discoverable via `tool_search` and `docs_search`)
+    returns the exact fixed-width `GlbInspectionReport` and structured refusals
+    Studio's `.glb` Inspector uses.
+  - **Rust API compatibility.** `engine_mesh` adds `gltf_loader::inspect`
+    (`GlbInspectionReport`, `GlbInspectFailure`, `inspect_authored_glb`,
+    `inspect_authored_glb_with_document`, `summarize_authored_glb`,
+    `extract_wireframe_segments`); `engine_scene` adds `viewport::gizmo3d`,
+    `ProjectItemKind::Model3d`, `studio::Tool::{Rotate, Scale}`,
+    `studio::GizmoSpace`, and `StudioControls::{gizmo_space, view_3d}` /
+    `StudioPatch::{gizmo_space, view_3d}`; `engine_editor` adds `gizmo3d_ui`,
+    `glb_inspector`, `CameraRig3d`, `StudioTool::{Rotate, Scale}`, and
+    `CommandAction::{ToggleView3d, ToggleGizmoSpace}`. Project files and 2D
+    scene/prefab schemas are unchanged.
 - Maps are now version 4 and prefabs version 3. Both can record the space they were
   made in, `2d` or `3d`, ahead of 3D scenes. The [upgrade](docs/project-upgrades.md)
   changes only the version, so 2D projects look and play the same. Older files open

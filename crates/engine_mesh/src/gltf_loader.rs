@@ -44,10 +44,17 @@ use super::vertex::{
 };
 
 mod authored;
+pub mod inspect;
 
 pub use authored::{
     AuthoredGlb, GltfDiagnostic, GltfRefusal, MAX_GLB_FILE_BYTES, check_glb_file_bytes,
     decode_authored_glb,
+};
+pub use inspect::{
+    GlbBoundsSummary, GlbImageSummary, GlbInspectFailure, GlbInspectionReport, GlbMaterialSummary,
+    GlbMeshSummary, GlbNodeSummary, GlbPrimitiveSummary, GlbSphereSummary, GlbTotalsSummary,
+    WEBGL2_SAFE_IMAGE_DIMENSION, extract_wireframe_segments, inspect_authored_glb,
+    inspect_authored_glb_with_document, summarize_authored_glb,
 };
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"

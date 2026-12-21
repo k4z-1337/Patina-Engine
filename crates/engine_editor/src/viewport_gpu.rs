@@ -3758,7 +3758,7 @@ impl WgpuViewportRenderer {
                         );
                     }
                 }
-                StudioTool::Select | StudioTool::Move => {}
+                StudioTool::Select | StudioTool::Move | StudioTool::Rotate | StudioTool::Scale => {}
             }
         }
 

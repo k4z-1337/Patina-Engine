@@ -123,6 +123,10 @@ pub struct StudioUiInteraction {
     spline_gizmos: crate::spline_gizmos::SplineGizmos,
     pub(crate) comments: crate::comments::StudioComments,
     pub(crate) sprite_import: crate::sprite_import::SpriteImportWizard,
+    /// Transient 3D viewport gizmo hover, active drag gesture, and live readout state (`E4`).
+    pub gizmo3d: crate::gizmo3d_ui::GizmoUiState3d,
+    /// Cached `.glb` 3D model inspector preview state (`E4`).
+    pub glb_inspector: crate::glb_inspector::GlbInspectorState,
     /// Last applied theme so we only re-style `egui::Context` when changed.
     applied_theme: Option<StudioTheme>,
 }
@@ -197,6 +201,11 @@ impl StudioUiInteraction {
     pub fn discard_unsaved_drafts(&mut self, studio: &mut StudioState) {
         studio.discard_unsaved_drafts();
         self.sprite_import.forget_dropped(&studio.sprite_drafts);
+    }
+
+    /// Panels rendered during the most recent `draw_studio_ui` frame.
+    pub fn visible_panels(&self) -> &[&'static str] {
+        &self.visible_panels
     }
 
     /// Creates fresh UI interaction state.
@@ -523,6 +532,7 @@ fn draw_studio_ui_frame(
 
     settle_gestures(&ctx, studio, ui_state);
     if ctx.input(|i| !i.pointer.any_down()) {
+        crate::gizmo3d_ui::finish_gizmo_drag_3d(studio, ui_state);
         if let Some(gesture) = ui_state.active_pointer_group.take() {
             studio.undo.end_gesture(gesture);
         }
@@ -601,6 +611,9 @@ fn handle_global_shortcuts(
     }
 
     if esc {
+        if crate::gizmo3d_ui::cancel_gizmo_drag_3d(studio, ui_state) {
+            return;
+        }
         if studio.command_palette_open {
             set_command_palette(studio, false);
         } else if matches!(studio.modal, Some(StudioModal::StartScreen)) {
@@ -802,6 +815,12 @@ fn handle_global_shortcuts(
                     studio.execute_command_action(CommandAction::SelectTool(StudioTool::Select));
                 } else if i.key_pressed(Key::W) {
                     studio.execute_command_action(CommandAction::SelectTool(StudioTool::Move));
+                } else if i.key_pressed(Key::R) {
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Rotate));
+                } else if i.key_pressed(Key::T) {
+                    studio.execute_command_action(CommandAction::SelectTool(StudioTool::Scale));
+                } else if i.key_pressed(Key::X) {
+                    studio.execute_command_action(CommandAction::ToggleGizmoSpace);
                 } else if i.key_pressed(Key::B) {
                     studio.execute_command_action(CommandAction::SelectTool(StudioTool::Brush));
                 } else if i.key_pressed(Key::E) {
@@ -1129,6 +1148,31 @@ fn draw_app_menus(ui: &mut Ui, studio: &mut StudioState, ui_state: &mut StudioUi
             let mut focus = studio.focus_map_view;
             if ui.checkbox(&mut focus, "Focus Map View  (F11)").changed() {
                 studio.execute_command_action(CommandAction::ToggleFocusView);
+                ui.close();
+            }
+            let mut view_3d = studio.view_3d_active();
+            if ui
+                .add_enabled_ui(
+                    engine_scene::viewport::gizmo3d::document_space(&studio.doc)
+                        != engine_scene::document::Space::ThreeD,
+                    |ui| ui.checkbox(&mut view_3d, "3D Gizmo Viewport"),
+                )
+                .inner
+                .changed()
+            {
+                studio.execute_command_action(CommandAction::ToggleView3d);
+                ui.close();
+            }
+            let frame_label = match studio.gizmo_space {
+                engine_scene::viewport::studio::GizmoSpace::Local => {
+                    "Switch 3D Gizmo Frame to World  (X)"
+                }
+                engine_scene::viewport::studio::GizmoSpace::World => {
+                    "Switch 3D Gizmo Frame to Local  (X)"
+                }
+            };
+            if ui.button(frame_label).clicked() {
+                studio.execute_command_action(CommandAction::ToggleGizmoSpace);
                 ui.close();
             }
             let current = studio.controls();
@@ -2416,6 +2460,7 @@ fn draw_inspector_panel(
     let mut pending_edit: Option<(String, String, Value, Option<u64>)> = None;
     let mut pending_reset: Option<(String, String)> = None;
     let mut pending_remove: Option<String> = None;
+    let mut pending_open_glb: Option<String> = None;
 
     for (comp_id, comp_val) in &resolved {
         if comp_id == "patina.behavior" {
@@ -2529,6 +2574,17 @@ fn draw_inspector_panel(
                     pending_edit =
                         Some((comp_id.clone(), field.name.to_owned(), new_val, drag_grp));
                 }
+                if matches!(field.kind, FieldKind::Asset { .. })
+                    && let Some(asset_path) = current_val.as_str()
+                    && crate::glb_inspector::draw_inline_asset_card(
+                        ui,
+                        studio,
+                        &mut ui_state.glb_inspector,
+                        asset_path,
+                    )
+                {
+                    pending_open_glb = Some(asset_path.trim().to_owned());
+                }
                 ui.add_space(4.0);
             }
         });
@@ -2541,6 +2597,8 @@ fn draw_inspector_panel(
         let _ = studio.reset_property_to_default(entity_id, &cid, &fname);
     } else if let Some((cid, fname, val, grp)) = pending_edit {
         let _ = studio.set_entity_property(entity_id, &cid, &fname, val, grp);
+    } else if let Some(glb_path) = pending_open_glb {
+        studio.open_project_file(&glb_path);
     }
 }
 
@@ -3486,6 +3544,15 @@ fn draw_central_workspace(
                 response.request_focus();
             }
 
+            if studio.view_3d_active() && studio.pie.is_none() {
+                ui_state.viewport_rect = Some(rect);
+                crate::gizmo3d_ui::draw_viewport_stage_3d(
+                    ui, ctx, rect, &response, studio, ui_state,
+                );
+                game_menu_ui::draw(ui, rect, studio);
+                return;
+            }
+
             // Paint the offscreen wgpu render target directly into the Viewport rect!
             ui.painter().image(
                 viewport_tex_id,
@@ -3851,6 +3918,7 @@ fn handle_viewport_authoring_pointer(
                 let _ = studio.move_entity_to(ent_id, centered_target, grp);
             }
         }
+        StudioTool::Rotate | StudioTool::Scale => {}
     }
 }
 
@@ -4000,7 +4068,9 @@ fn draw_viewport_overlays(
             let action = match studio.active_tool {
                 StudioTool::Brush | StudioTool::Fill => "Enter paints",
                 StudioTool::Eraser => "Enter erases",
-                StudioTool::Select | StudioTool::Move => "Enter places / selects",
+                StudioTool::Select | StudioTool::Move | StudioTool::Rotate | StudioTool::Scale => {
+                    "Enter places / selects"
+                }
             };
             format!(
                 "Cell {}, {} · {} · {action}",

@@ -39,7 +39,7 @@ macro_rules! mapping {
 }
 
 mapping!(StudioTheme,Theme,PatinaDark=>Dark,PatinaLight=>Light);
-mapping!(StudioTool,Tool,Select=>Select,Move=>Move,Brush=>Brush,Eraser=>Eraser,Fill=>Fill);
+mapping!(StudioTool,Tool,Select=>Select,Move=>Move,Rotate=>Rotate,Scale=>Scale,Brush=>Brush,Eraser=>Eraser,Fill=>Fill);
 mapping!(SimpleTab,Context,Tiles=>Tiles,Place=>Place,Inspector=>Inspector);
 
 impl From<BottomTab> for Drawer {
@@ -103,6 +103,8 @@ impl StudioState {
         StudioControls {
             theme: self.theme.into(),
             tool: self.active_tool.into(),
+            gizmo_space: self.gizmo_space,
+            view_3d: self.view.view_3d,
             context: self.simple_tab.into(),
             drawer: if self.ui_mode == UiMode::Advanced {
                 self.bottom_tab.into()
@@ -204,6 +206,8 @@ impl StudioState {
         }
         self.theme = next.theme.into();
         self.active_tool = next.tool.into();
+        self.gizmo_space = next.gizmo_space;
+        self.view.view_3d = next.view_3d;
         self.simple_tab = next.context.into();
         // Stop restores the authoring controls. Keep explicit changes and
         // their inverses, leaving temporary navigation (e.g. focus_problem)

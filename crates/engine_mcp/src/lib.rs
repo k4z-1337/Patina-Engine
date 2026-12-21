@@ -10,6 +10,7 @@ mod debugger;
 mod destruction;
 mod discovery;
 pub mod embed;
+mod glb_inspect;
 mod material;
 mod navigation;
 mod net;

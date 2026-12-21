@@ -1779,6 +1779,7 @@ impl Session {
                 &self.registry,
                 args,
             ),
+            "glb_inspect" => crate::glb_inspect::inspect(&self.root, args),
             "scene_validate" => {
                 let folder = self.scene_folder();
                 let problems = crate::validate::scene_problems(

@@ -67,6 +67,8 @@ pub enum ProjectItemKind {
     Sound,
     /// `*.prefab.json` reusable entity prefab.
     Prefab,
+    /// `*.glb` self-contained static 3D model asset.
+    Model3d,
     /// Read-only behaviors that come with Patina, to copy into a project.
     InstalledLibrary,
 }
@@ -81,6 +83,7 @@ impl ProjectItemKind {
             Self::Sprite => "Sprite",
             Self::Sound => "Sound",
             Self::Prefab => "Prefab",
+            Self::Model3d => "3D model",
             Self::InstalledLibrary => "Built-in library (read-only)",
         }
     }
@@ -644,6 +647,61 @@ impl ProjectExplorerState {
         );
     }
 
+    /// Ensures a `.glb` 3D model asset is registered in `self.entries` and lazily surfaces the
+    /// `"Models"` folder (plus any user subfolder) in `self.folders` when `.glb` models exist.
+    pub fn register_model3d_entry(&mut self, rel_path: &str) {
+        let normalized = rel_path.replace('\\', "/");
+        let basename = normalized
+            .rsplit('/')
+            .next()
+            .unwrap_or(&normalized)
+            .to_owned();
+        let parent_dir = normalized
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("Models");
+        if !self.folders.iter().any(|f| f == "Models") {
+            let insert_at = self
+                .folders
+                .iter()
+                .position(|f| f == "Libraries")
+                .unwrap_or(self.folders.len());
+            self.folders.insert(insert_at, "Models".to_owned());
+            self.expanded_folders.insert("Models".to_owned());
+        }
+        let folder = if matches!(parent_dir, "models" | "Models" | "meshes" | "Meshes") {
+            "Models".to_owned()
+        } else {
+            let trimmed = parent_dir
+                .strip_prefix("models/")
+                .or_else(|| parent_dir.strip_prefix("Models/"))
+                .or_else(|| parent_dir.strip_prefix("meshes/"))
+                .or_else(|| parent_dir.strip_prefix("Meshes/"))
+                .unwrap_or(parent_dir);
+            let mut acc = "Models".to_owned();
+            for seg in trimmed.split('/').filter(|s| !s.is_empty()) {
+                acc = format!("{acc}/{seg}");
+                if !self.folders.contains(&acc) {
+                    self.folders.push(acc.clone());
+                    self.expanded_folders.insert(acc.clone());
+                }
+            }
+            acc
+        };
+        self.entries.insert(
+            normalized.clone(),
+            ProjectFileEntry {
+                rel_path: normalized,
+                parent_folder: folder,
+                display_name: basename,
+                kind: ProjectItemKind::Model3d,
+                placeable_prefab: None,
+                library_version: None,
+                is_missing: false,
+            },
+        );
+    }
+
     /// Lists the library folder `folder` (`"Libraries/village/npc"`) and every folder above it,
     /// keeping the libraries right after `Libraries` in tree order, so a folder in a library
     /// always comes under that library's own row.
@@ -1016,11 +1074,18 @@ impl ProjectExplorerState {
             self.entries
                 .retain(|_, e| matches!(e.kind, ProjectItemKind::InstalledLibrary));
         } else {
-            // Reset Map/Script entries to reflect the actual project directory while keeping built-in Sprites/Prefabs/Libraries available.
+            // Reset Map/Script/Model3d entries to reflect the actual project directory while keeping built-in Sprites/Prefabs/Libraries available.
             self.entries.retain(|_, e| {
-                !matches!(e.kind, ProjectItemKind::MapScene | ProjectItemKind::Script)
+                !matches!(
+                    e.kind,
+                    ProjectItemKind::MapScene | ProjectItemKind::Script | ProjectItemKind::Model3d
+                )
             });
         }
+        self.folders
+            .retain(|f| f != "Models" && !f.starts_with("Models/"));
+        self.expanded_folders
+            .retain(|f| f != "Models" && !f.starts_with("Models/"));
 
         self.open_tabs.clear();
         self.pending_close_dirty_tab = None;
@@ -1061,6 +1126,8 @@ impl ProjectExplorerState {
                             | "sprites"
                             | "sounds"
                             | "audio"
+                            | "models"
+                            | "meshes"
                     )
                 })
             });
@@ -1267,6 +1334,8 @@ impl ProjectExplorerState {
                             is_missing: false,
                         },
                     );
+                } else if rel_lower.ends_with(".glb") {
+                    self.register_model3d_entry(&rel_str);
                 }
             }
         }
