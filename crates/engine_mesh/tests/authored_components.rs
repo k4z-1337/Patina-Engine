@@ -227,6 +227,18 @@ fn clip_planes_keep_a_gap_as_authored_and_after_rounding() {
             },
         );
     }
+    // Too large for the gap to change `near`: still refused as authored, and the least it
+    // names is above `near`.
+    refused(
+        camera(|c| (c.near, c.far) = (1e16, 1e16)),
+        "far",
+        None,
+        Problem::OrderViolation {
+            other: "near",
+            at_least: 1e16_f64.next_up(),
+            after_f32: false,
+        },
+    );
     // The planes are ordered, but no f32 projection matrix holds their depth terms.
     refused(
         camera(|c| (c.near, c.far) = (2e38, 3e38)),
@@ -412,7 +424,14 @@ fn a_mesh_needs_a_glb_path_only_while_its_source_is_glb() {
         // A stored path is kept and checked whatever the source.
         assert_eq!(mesh(source, "models/crate.glb"), Ok(()));
         assert_eq!(mesh(source, "models/CRATE.GLB"), Ok(()));
-        for path in ["models/crate.gltf", "models/glb", "models/.glb"] {
+        for path in [
+            "models/crate.gltf",
+            "models/glb",
+            "models/.glb",
+            "models\\.glb",
+            "models/crate.glb/",
+            "models/crate.glb/.",
+        ] {
             refused(
                 mesh(source, path),
                 "glb",

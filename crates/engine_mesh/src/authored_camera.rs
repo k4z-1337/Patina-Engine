@@ -147,7 +147,8 @@ impl AuthoredCamera3d {
                 },
             ));
         }
-        let at_least = self.near + MIN_CLIP_GAP_M;
+        // From 2^43 on the gap is lost in the sum, so ask for the next number above `near`.
+        let at_least = (self.near + MIN_CLIP_GAP_M).max(self.near.next_up());
         let raw_order = self.far < at_least;
         if raw_order || far <= near {
             return Err(refused(

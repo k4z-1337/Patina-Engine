@@ -1120,6 +1120,11 @@ fn a_direction_keeps_the_edited_axis_and_length_1() {
         ([0.0, 0.0, 0.0], 0, [0.0, 1.0, 0.0]),
         ([0.0, -7.0, 0.0], 1, [0.0, -1.0, 0.0]),
         ([0.6, 0.0, -9.0], 0, [0.6, 0.0, -0.8]),
+        (
+            [-1.5e308, 1.5e308, 0.0],
+            2,
+            [-0.5_f64.sqrt(), 0.5_f64.sqrt(), 0.0],
+        ),
     ] {
         let got = unit_direction(from, axis);
         for (g, w) in got.iter().zip(to) {
@@ -1176,6 +1181,12 @@ fn the_inspector_edits_a_choice_of_integers_and_a_direction() {
     let mut window = Window::new(
         |ui, _, studio, state| {
             draw_inspector_panel(ui, studio, state, egui::TextureId::default());
+            // As the whole window does: a gesture ends once no button is held.
+            if ui.input(|i| !i.pointer.any_down())
+                && let Some(gesture) = state.active_pointer_group.take()
+            {
+                studio.undo.end_gesture(gesture);
+            }
         },
         vec2(420., 2400.),
     );
@@ -1213,6 +1224,26 @@ fn the_inspector_edits_a_choice_of_integers_and_a_direction() {
     assert_eq!(studio.doc.entities, before.entities);
     while studio.redo().unwrap().is_some() {}
     assert_eq!(studio.doc.entities, after.entities);
+
+    // A damaged file can hold a value that is no direction: it is named and can be replaced.
+    const BROKEN: &str = "This is not a direction. Enter a number to replace it.";
+    let named = |window: &Window| {
+        !window
+            .rects_where(|l, v, _| l == BROKEN || v == Some(BROKEN))
+            .is_empty()
+    };
+    assert!(!named(&window));
+    let own = &mut studio.doc.entities.get_mut(&id).unwrap().components;
+    own.get_mut("game.lamp").unwrap()["aim"] = json!([0.0, 0.0, 0.0]);
+    let damaged = studio.doc.entities.clone();
+    window.wait(&mut studio, 2);
+    assert!(named(&window));
+    assert_eq!(studio.doc.entities, damaged, "showing it changes nothing");
+    click(&mut window, &mut studio, "Set to the default");
+    assert_eq!(lamp(&studio)["aim"], json!([0.0, 1.0, 0.0]));
+    assert!(!named(&window));
+    studio.undo().unwrap();
+    assert_eq!(studio.doc.entities, damaged);
 
     // Leaving a field unchanged writes nothing, though it shows fewer decimals than are stored.
     let third = (1.0_f64 / 3.0).sqrt();

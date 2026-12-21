@@ -494,7 +494,7 @@ impl FieldDetail {
                     ""
                 }
             ),
-            Self::NotOneOf { allowed } => format!("value {num} is not one of {allowed:?}"),
+            Self::NotOneOf { allowed } => format!("value {got} is not one of {allowed:?}"),
             Self::FieldOrderViolation {
                 other,
                 at_least,
@@ -1441,7 +1441,7 @@ impl ComponentDescriptor {
     }
 
     /// Validates `obj` for the space `entity` was spawned for ([`crate::spawn::space_of`],
-    /// [`Self::validate_object_in`]) and attaches it to `entity` in `world`, as a scene loads it
+    /// [`Self::validate_resolved_object_in`]) and attaches it to `entity` in `world`, as a scene loads it
     /// ([`crate::SceneDocument::instantiate`]): a value that validates but does not
     /// apply is a [`SceneSdkError::ValidationFailed`] on field `<apply>`. Applying only inserts
     /// into `world`, so a scratch world judges a value without touching anything else.
@@ -1451,7 +1451,7 @@ impl ComponentDescriptor {
         entity: Entity,
         obj: &Value,
     ) -> Result<(), SceneSdkError> {
-        self.validate_object_in(space_of(world, entity), obj)?;
+        self.validate_resolved_object_in(space_of(world, entity), obj)?;
         (self.apply_to_entity)(world, entity, obj).map_err(|reason| {
             SceneSdkError::ValidationFailed {
                 component: self.stable_id.to_owned(),
@@ -1905,6 +1905,9 @@ fn builtin_transform_descriptor() -> ComponentDescriptor {
         apply_to_entity: |world, entity, val| {
             if space_of(world, entity) == Space::ThreeD {
                 let tf = transform_3d(val);
+                if !tf.rotation.is_normalized() {
+                    return Err("rotation_xyzw is not a rotation: its length is not 1".to_owned());
+                }
                 let _ = world.insert(entity, (tf, GlobalTransform::from(tf)));
                 return Ok(());
             }

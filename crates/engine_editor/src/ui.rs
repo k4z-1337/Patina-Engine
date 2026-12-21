@@ -2863,6 +2863,7 @@ fn rotation_fields(
 }
 
 /// The three numbers of a direction of length 1, and the direction to write once one changes.
+/// A stored value that is no direction is named, with a button that puts the default back.
 fn direction_fields(
     ui: &mut Ui,
     key: impl std::hash::Hash + std::fmt::Debug,
@@ -2871,6 +2872,7 @@ fn direction_fields(
 ) -> Option<[f64; 3]> {
     let id = ui.make_persistent_id(key);
     let stored = serde_json::from_value::<[f64; 3]>(current_val.clone()).unwrap_or_default();
+    let broken = field.validate("", current_val).is_err();
     let mut edited = None;
     ui.horizontal(|ui| {
         for (axis, name) in ["X: ", "Y: ", "Z: "].into_iter().enumerate() {
@@ -2884,7 +2886,7 @@ fn direction_fields(
                 ui.ctx().data_mut(|d| d.insert_temp(id, stored));
             }
             let rounded = number.lost_focus() && (value - stored[axis]).abs() <= TURN_ROUNDING;
-            if value == stored[axis] || rounded {
+            if value == stored[axis] || rounded || !value.is_finite() {
                 continue;
             }
             // A drag scales the other two from where it began, so one that passes 1 and comes
@@ -2895,6 +2897,18 @@ fn direction_fields(
             edited = Some(unit_direction(from, axis));
         }
     });
+    // Below the boxes, for the reason `rotation_fields` gives.
+    if broken {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "This is not a direction. Enter a number to replace it.",
+            );
+            if ui.button("Set to the default").clicked() {
+                edited = serde_json::from_value((field.default_value)()).ok();
+            }
+        });
+    }
     edited
 }
 
@@ -2905,11 +2919,14 @@ fn unit_direction(mut v: [f64; 3], axis: usize) -> [f64; 3] {
     v[axis] = v[axis].clamp(-1.0, 1.0);
     let rest = (1.0 - v[axis] * v[axis]).sqrt();
     let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
-    let length = v[a].hypot(v[b]);
-    if length < 1e-6 {
+    let largest = v[a].abs().max(v[b].abs());
+    if largest < 1e-6 {
         (v[a], v[b]) = (0.0, 0.0);
         v[if axis == 1 { 2 } else { 1 }] = rest;
     } else {
+        // Brought to 1 first, so that no stored number is too large to measure.
+        (v[a], v[b]) = (v[a] / largest, v[b] / largest);
+        let length = v[a].hypot(v[b]);
         v[a] *= rest / length;
         v[b] *= rest / length;
     }

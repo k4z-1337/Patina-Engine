@@ -129,7 +129,11 @@ fn attaching_keeps_unused_settings_and_replaces_what_the_runtime_uses() {
     let error = descriptor(CAMERA)
         .attach(&mut world, entity, &bad)
         .unwrap_err();
-    assert!(error.to_string().contains("far"), "{error}");
+    let refusal = error.field_refusal().expect("a typed refusal");
+    assert_eq!(
+        (refusal.field.as_str(), refusal.detail.code()),
+        ("far", "field_order_violation")
+    );
     assert_eq!(*world.get::<&AuthoredCamera3d>(entity).unwrap(), authored);
     assert_eq!(
         *world.get::<&Camera3d>(entity).unwrap(),

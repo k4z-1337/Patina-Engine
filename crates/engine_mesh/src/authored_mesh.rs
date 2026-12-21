@@ -51,6 +51,13 @@ impl Default for AuthoredMesh3d {
     }
 }
 
+/// Whether the last part of `path` is a name followed by [`GLB_EXTENSION`]. Both separators
+/// count on every system, where `std::path` would answer by the one it runs on.
+fn names_glb(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.len() > GLB_EXTENSION.len() && name.to_ascii_lowercase().ends_with(GLB_EXTENSION)
+}
+
 impl AuthoredMesh3d {
     /// Checks the settings, a stored `glb` path included when `source` leaves it unused.
     /// Whether the path stays inside the project, and whether the file exists and can be read,
@@ -70,10 +77,7 @@ impl AuthoredMesh3d {
                     },
                 ));
             }
-        } else if !std::path::Path::new(&self.glb)
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("glb"))
-        {
+        } else if !names_glb(&self.glb) {
             return Err(refused(
                 "glb",
                 None,

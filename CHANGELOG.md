@@ -21,9 +21,9 @@ All notable changes to the engine repository are documented in this file.
   - A game's own component can have a field that takes one of a few integers, or a
     direction of length 1. Studio's Inspector and prefab tab edit both, and MCP
     refuses a wrong value with `not_one_of` or `vec3_not_unit`.
-  - **Rust API compatibility.** `FieldKind` gains `IntOneOf` and `UnitVec3`, and
-    `FieldDetail` six reasons for refusing a value, so an exhaustive match needs arms
-    for them.
+  - **Rust API compatibility.** `FieldKind` gains `IntOneOf` and `UnitVec3`, so an
+    exhaustive match needs arms for them. `FieldDetail` gains six reasons for refusing a
+    value.
     `ComponentDescriptor::attach` judges a component for the space its entity was
     spawned for (`engine_scene::spawn::spawn_marked`), and for 2D otherwise. The
     components need `engine_scene`'s new `mesh3d` feature, which `engine`'s `mesh3d`

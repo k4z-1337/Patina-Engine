@@ -163,3 +163,15 @@ fn each_space_refuses_the_others_fields_and_3d_bounds_every_axis() {
         "quat_not_unit"
     );
 }
+
+/// `attach` refuses such a rotation by its field. Applied without that check it is refused too,
+/// where building the matrix would panic.
+#[test]
+fn applying_a_rotation_that_is_none_is_an_error() {
+    let mut world = World::new();
+    let entity = spawn_marked(&mut world, Space::ThreeD);
+    let bad = json!({"rotation_xyzw": [0.0, 0.0, 0.0, 2.0]});
+    let error = (transform().apply_to_entity)(&mut world, entity, &bad).unwrap_err();
+    assert!(error.contains("rotation_xyzw"), "{error}");
+    assert!(world.get::<&Transform>(entity).is_err(), "nothing attached");
+}
