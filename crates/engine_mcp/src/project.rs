@@ -373,7 +373,7 @@ impl Host {
                         .map_err(saved_project_open_failure)?;
                         s.set_actor(&self.actor);
                         s.set_grant(self.grant);
-                        s.continue_audit(cold_session_audit(draft, &self.actor, scene));
+                        s.continue_audit(project_creation_audit(draft, &self.actor, scene, 0));
                         let receipt = draft.inspect();
                         self.state = Workspace::Scene(Box::new(s));
                         self.tools = scene_tools(false);
@@ -404,10 +404,11 @@ impl Host {
         }
     }
 }
-fn cold_session_audit(
+pub(crate) fn project_creation_audit(
     draft: &ProjectDraft,
-    actor: &str,
+    persist_actor: &str,
     scene: &str,
+    map_revision: u64,
 ) -> std::collections::VecDeque<Value> {
     let tier = engine_scene::tier::Tier::Write.as_str();
     let mut out: std::collections::VecDeque<Value> = draft
@@ -427,17 +428,19 @@ fn cold_session_audit(
                 "command": command,
                 "label": label,
                 "tier": tier,
-                "revision": entry["revision"],
+                "revision": Value::Null,
+                "draft_revision": entry["revision"],
             })
         })
         .collect();
     out.push_back(json!({
-        "actor": actor,
+        "actor": persist_actor,
         "tool": "project_history",
         "command": "project_persist",
         "label": "Persist project",
         "tier": tier,
-        "revision": "0",
+        "revision": map_revision.to_string(),
+        "draft_revision": draft.revision().to_string(),
         "scene": scene,
     }));
     out

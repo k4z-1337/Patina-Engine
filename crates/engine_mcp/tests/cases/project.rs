@@ -183,17 +183,24 @@ fn cold_creation_has_read_only_preview_guarded_history_and_identical_studio_file
         .as_array()
         .unwrap()
         .clone();
-    let commands: Vec<_> = actions
+    let summary: Vec<_> = actions
         .iter()
-        .map(|a| (a["command"].as_str().unwrap(), a["tier"].as_str().unwrap()))
+        .map(|a| {
+            (
+                a["command"].as_str().unwrap(),
+                a["tier"].as_str().unwrap(),
+                a["revision"].clone(),
+                a["draft_revision"].as_str().unwrap(),
+            )
+        })
         .collect();
     assert_eq!(
-        commands,
+        summary,
         vec![
-            ("project_create", "write"),
-            ("project_undo", "write"),
-            ("project_redo", "write"),
-            ("project_persist", "write"),
+            ("project_create", "write", Value::Null, "1"),
+            ("project_undo", "write", Value::Null, "2"),
+            ("project_redo", "write", Value::Null, "3"),
+            ("project_persist", "write", json!("0"), "3"),
         ]
     );
     assert_eq!(
@@ -891,4 +898,110 @@ fn mixed_case_scene_suffixes_and_manifestless_nested_scenes_work_across_mcp_and_
         mcp_explicit.call("session_info", json!({}), true)["scene"],
         "scenes/act1/opening.scene.json"
     );
+}
+
+#[test]
+fn studio_created_projects_carry_creation_audit_into_shared_history_list() {
+    use engine_editor::StudioState;
+    use engine_scene::actor::STUDIO;
+    use engine_scene::project::{EmptyProject, ProjectDraft, ProjectHistory};
+    use std::sync::Arc;
+
+    let parent = tempfile::tempdir().unwrap();
+    let sessions = parent.path().join("sessions");
+    let studio_root = parent.path().join("StudioAudit");
+    let mut draft = ProjectDraft::default();
+    let empty: EmptyProject =
+        serde_json::from_value(json!({"name": "Studio Audit", "tile_size": 16})).unwrap();
+    draft.create(0, empty, false, STUDIO).unwrap();
+    draft.history(1, ProjectHistory::Undo, STUDIO).unwrap();
+    draft.history(2, ProjectHistory::Redo, STUDIO).unwrap();
+
+    let mut studio = StudioState::new_with_sample();
+    studio.open_staged_project(&studio_root, &draft).unwrap();
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+
+    let read_history = |studio: &mut StudioState, project_root: &Path| -> Value {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_patina-mcp"));
+        cmd.arg("--stdio")
+            .arg("--project")
+            .arg(project_root)
+            .env("PATINA_SESSION_DIR", &sessions);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut client = super::Client::launch(cmd);
+            let out = client.call("history_list", json!({}), true);
+            drop(client);
+            tx.send(out).unwrap();
+        });
+        loop {
+            studio.pump_shared_session();
+            if let Ok(out) = rx.try_recv() {
+                reader.join().unwrap();
+                studio.pump_shared_session();
+                return out;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+
+    let history = read_history(&mut studio, &studio_root);
+    let opened_rev = history["revision"].as_str().unwrap().to_owned();
+    assert!(opened_rev.parse::<u64>().is_ok());
+    let actions = history["actions"].as_array().unwrap().clone();
+    let expected = vec![
+        ("studio", "project_create", "write", Value::Null, "1"),
+        ("studio", "project_undo", "write", Value::Null, "2"),
+        ("studio", "project_redo", "write", Value::Null, "3"),
+        ("studio", "project_persist", "write", json!(opened_rev), "3"),
+    ];
+    let summary: Vec<_> = actions
+        .iter()
+        .map(|a| {
+            (
+                a["actor"].as_str().unwrap(),
+                a["command"].as_str().unwrap(),
+                a["tier"].as_str().unwrap(),
+                a["revision"].clone(),
+                a["draft_revision"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(summary, expected);
+    assert_eq!(actions[3]["scene"], "scenes/main.scene.json");
+
+    // Stopping and restarting sharing on the same project preserves the carried creation
+    // provenance without duplicating entries.
+    studio.stop_sharing();
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    let reshared = read_history(&mut studio, &studio_root)["actions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(reshared, actions);
+    studio.stop_sharing();
+
+    // Opening a pre-existing project from disk clears any carried creation audit from the prior
+    // project so it never leaks across projects.
+    let disk_root = parent.path().join("ExistingDisk");
+    let mut disk_draft = ProjectDraft::default();
+    let disk_empty: EmptyProject =
+        serde_json::from_value(json!({"name": "Existing Disk", "tile_size": 16})).unwrap();
+    disk_draft.create(0, disk_empty, false, STUDIO).unwrap();
+    disk_draft.persist(1, &disk_root).unwrap();
+    studio.open_project_directory(&disk_root).unwrap();
+    studio
+        .start_sharing(Some(&sessions), Arc::new(|| {}))
+        .unwrap();
+    assert!(
+        read_history(&mut studio, &disk_root)["actions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    studio.stop_sharing();
 }

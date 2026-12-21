@@ -629,6 +629,14 @@ impl EmbeddedHost {
         }
     }
 
+    /// Seeds or replaces this hosted session's audit log (carrying creation provenance or a
+    /// prior share of the same project in Studio).
+    pub fn continue_audit(&mut self, audit: std::collections::VecDeque<Value>) {
+        if let Some(session) = self.host.session_mut() {
+            session.continue_audit(audit);
+        }
+    }
+
     /// Watch changes under the same actor labels Studio shows. A cascade's
     /// additional paths are attributed to all actors of this pump. Keep the
     /// individual connections separate from the combined display label.
@@ -935,12 +943,32 @@ impl EmbeddedHost {
 
     /// Stops hosting: agents are disconnected (each request still waiting is answered
     /// `session_host_gone`), the endpoint is withdrawn, and the writer lock is handed back.
-    pub fn stop(mut self) -> Option<LockGuard> {
-        self.hub.disconnect_all(&mut self.host);
-        let writer = self.host.session_mut().and_then(Session::take_writer);
-        self.hub.close();
-        writer
+    pub fn stop(self) -> Option<LockGuard> {
+        self.stop_with_audit().0
     }
+
+    /// Like [`Self::stop`], also returning the session's accumulated audit entries (including any
+    /// lease-disconnect events recorded while disconnecting clients).
+    pub fn stop_with_audit(mut self) -> (Option<LockGuard>, std::collections::VecDeque<Value>) {
+        self.hub.disconnect_all(&mut self.host);
+        let (writer, audit) = match self.host.session_mut() {
+            Some(s) => (s.take_writer(), s.take_audit()),
+            None => (None, std::collections::VecDeque::new()),
+        };
+        self.hub.close();
+        (writer, audit)
+    }
+}
+
+/// Convert a persisted [`engine_scene::project::ProjectDraft`]'s command history into initial
+/// `history_list["actions"]` entries for the opened scene session at `map_revision`.
+pub fn project_creation_audit(
+    draft: &engine_scene::project::ProjectDraft,
+    persist_actor: &str,
+    scene: &str,
+    map_revision: u64,
+) -> std::collections::VecDeque<Value> {
+    crate::project::project_creation_audit(draft, persist_actor, scene, map_revision)
 }
 
 /// Runs `f` with `lent` swapped into `host`'s session, and swaps it back however `f` ends

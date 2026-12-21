@@ -45,6 +45,8 @@ type FrameRenderer<'a> = dyn FnMut(&StudioState) -> Result<engine_debug::RgbaIma
 /// The session Studio hosts while it shares.
 pub(crate) struct Sharing {
     host: EmbeddedHost,
+    /// Canonical project folder this sharing session serves.
+    root: PathBuf,
     /// The shared map, as Studio holds it.
     map: PathBuf,
     /// The origin of the shared map's history ([`engine_scene::UndoStack::origin`]): a map
@@ -151,6 +153,11 @@ impl StudioState {
         if let Some(gpu) = &self.host_gpu {
             host.set_host_gpu(gpu.clone());
         }
+        if let Some((audit_root, audit)) = self.carried_session_audit.take()
+            && same_file(&audit_root, &root)
+        {
+            host.continue_audit(audit);
+        }
         let relative = relative.to_string_lossy().replace('\\', "/");
         self.session_dir = session_dir.map(Path::to_path_buf);
         self.log(
@@ -162,6 +169,7 @@ impl StudioState {
         self.last_error_banner = None;
         self.sharing = Some(Sharing {
             host,
+            root,
             map: self.scene_path.clone(),
             origin: self.undo.origin(),
             relative,
@@ -211,7 +219,16 @@ impl StudioState {
     /// writer lock is let go. Nothing happens when Studio does not share.
     pub fn stop_sharing(&mut self) {
         if let Some(sharing) = self.sharing.take() {
-            drop(sharing.host.stop());
+            let (_writer, audit) = sharing.host.stop_with_audit();
+            if !audit.is_empty()
+                && self
+                    .files
+                    .project_root
+                    .as_deref()
+                    .is_some_and(|current| same_file(current, &sharing.root))
+            {
+                self.carried_session_audit = Some((sharing.root, audit));
+            }
             self.log(
                 LogLevel::Info,
                 format!("Stopped sharing `{}` with agents.", sharing.relative),

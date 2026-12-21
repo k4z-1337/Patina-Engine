@@ -1395,6 +1395,10 @@ pub struct StudioState {
     /// `session_info.host_gpu` while Studio shares.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) host_gpu: Option<engine_mcp::embed::HostGpu>,
+    /// Session audit entries carried from project creation or a previous share of this project root.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) carried_session_audit:
+        Option<(std::path::PathBuf, std::collections::VecDeque<Value>)>,
     /// Shared loop-point drafts keyed by track path.
     #[cfg(not(target_family = "wasm"))]
     pub loop_drafts: engine_sprite::project::sound_loop::LoopDrafts,
@@ -1608,6 +1612,8 @@ impl StudioState {
             session_dir: None,
             #[cfg(not(target_family = "wasm"))]
             host_gpu: None,
+            #[cfg(not(target_family = "wasm"))]
+            carried_session_audit: None,
             prefab_drafts: engine_scene::drafts::PrefabDrafts::new(),
             history_prompt: None,
             #[cfg(not(target_family = "wasm"))]
@@ -8594,7 +8600,29 @@ end
             .persist(1, &clean_root)
             .map_err(SceneSdkError::Io)
             .inspect_err(|e| self.last_error_banner = Some(e.to_string()))?;
-        self.open_project_directory(&clean_root)
+        self.open_project_directory(&clean_root)?;
+        let scene = self.current_map_path();
+        self.record_carried_project_audit(&clean_root, &draft, &scene);
+        Ok(())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn record_carried_project_audit(
+        &mut self,
+        root: &Path,
+        draft: &engine_scene::project::ProjectDraft,
+        scene: &str,
+    ) {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        self.carried_session_audit = Some((
+            canon,
+            engine_mcp::embed::project_creation_audit(
+                draft,
+                engine_scene::actor::STUDIO,
+                scene,
+                self.undo.revision(),
+            ),
+        ));
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -8607,6 +8635,10 @@ end
         // Pin steps name the old project's pins; never undo them in a new one.
         #[cfg(not(target_family = "wasm"))]
         self.pin_history.forget();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.carried_session_audit = None;
+        }
         self.parked_maps.clear();
         self.scripts.drafts.documents.clear();
         self.scripts.active_script = None;
@@ -9040,6 +9072,7 @@ end
         self.upgrade_recovery_root = None;
         self.record_recent_project(self.files.project_name.clone(), root.display().to_string());
         self.refresh_project_upgrade_offer();
+        self.record_carried_project_audit(root, draft, &active_rel);
         self.first_steps.note_opened();
         self.refresh_validation();
         self.log(

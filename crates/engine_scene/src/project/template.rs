@@ -96,12 +96,20 @@ impl Template {
         json!({"enum": Self::ALL.map(Self::id)})
     }
 
+    /// Every file a copy writes in publication order, [`super::MANIFEST`] last.
+    pub(super) fn published_files(self) -> Vec<&'static str> {
+        super::manifest_last_files(self.files().iter().map(|(path, _)| *path))
+    }
+
     /// What a preview reports: the files the copy writes, manifest last.
     pub(super) fn describe(self) -> Value {
-        let mut files: Vec<_> = self.files().iter().map(|(path, _)| *path).collect();
-        files.push(super::MANIFEST);
-        json!({"template": self, "title": self.title(), "scene": self.scene(),
-            "tile_size": self.tile_size(), "files": files})
+        json!({
+            "template": self,
+            "title": self.title(),
+            "scene": self.scene(),
+            "tile_size": self.tile_size(),
+            "files": self.published_files(),
+        })
     }
 }
 

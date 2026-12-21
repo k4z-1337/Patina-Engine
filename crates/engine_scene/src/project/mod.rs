@@ -96,6 +96,27 @@ enum Staged {
     },
 }
 
+/// Manifest-last publication order (`pre_manifest` followed by [`MANIFEST`]).
+pub(super) fn manifest_last_files(
+    pre_manifest: impl IntoIterator<Item = &'static str>,
+) -> Vec<&'static str> {
+    let mut files: Vec<&'static str> = pre_manifest.into_iter().collect();
+    files.push(MANIFEST);
+    files
+}
+
+fn sample_published_files(
+    sample: crate::starter::maps::Sample,
+    scripts: &[(&'static str, &'static str)],
+) -> Vec<&'static str> {
+    manifest_last_files(
+        scripts
+            .iter()
+            .map(|(path, _)| *path)
+            .chain(std::iter::once(sample.scene())),
+    )
+}
+
 impl Staged {
     fn scene(&self) -> &'static str {
         match self {
@@ -107,18 +128,17 @@ impl Staged {
 
     fn files(&self) -> Vec<&'static str> {
         match self {
-            Self::Project(_) => vec![FIRST_SCENE, MANIFEST],
-            Self::Template(t) => {
-                let mut files: Vec<&'static str> = t.files().iter().map(|(p, _)| *p).collect();
-                files.push(MANIFEST);
-                files
-            }
-            Self::Sample { sample, scripts } => {
-                let mut files: Vec<&'static str> = scripts.iter().map(|(p, _)| *p).collect();
-                files.push(sample.scene());
-                files.push(MANIFEST);
-                files
-            }
+            Self::Project(_) => manifest_last_files([FIRST_SCENE]),
+            Self::Template(t) => t.published_files(),
+            Self::Sample { sample, scripts } => sample_published_files(*sample, scripts),
+        }
+    }
+
+    fn describe_choice(&self) -> (&'static str, Value) {
+        match self {
+            Self::Project(p) => ("project", json!(p)),
+            Self::Template(t) => ("template", t.describe()),
+            Self::Sample { sample, scripts } => ("sample", describe_sample(*sample, scripts)),
         }
     }
 }
@@ -127,15 +147,12 @@ fn describe_sample(
     sample: crate::starter::maps::Sample,
     scripts: &[(&'static str, &'static str)],
 ) -> Value {
-    let mut files: Vec<&'static str> = scripts.iter().map(|(path, _)| *path).collect();
-    files.push(sample.scene());
-    files.push(MANIFEST);
     json!({
         "sample": sample,
         "title": sample.title(),
         "scene": sample.scene(),
         "tile_size": 32,
-        "files": files,
+        "files": sample_published_files(sample, scripts),
     })
 }
 
@@ -163,27 +180,21 @@ impl ProjectDraft {
         undone: Option<&Staged>,
         audit: &[Value],
     ) -> Value {
-        let (project, template, sample) = match active {
-            Some(Staged::Project(p)) => (json!(p), Value::Null, Value::Null),
-            Some(Staged::Template(t)) => (Value::Null, t.describe(), Value::Null),
-            Some(Staged::Sample { sample, scripts }) => {
-                (Value::Null, Value::Null, describe_sample(*sample, scripts))
-            }
-            None => (Value::Null, Value::Null, Value::Null),
-        };
-        let files = active.map(Staged::files).unwrap_or_default();
-        let scene = active.map_or(FIRST_SCENE, Staged::scene);
-        json!({
+        let mut out = json!({
             "revision": revision.to_string(),
-            "project": project,
-            "template": template,
-            "sample": sample,
-            "files": files,
+            "project": Value::Null,
+            "template": Value::Null,
+            "sample": Value::Null,
+            "files": active.map(Staged::files).unwrap_or_default(),
             "can_undo": active.is_some(),
             "can_redo": undone.is_some(),
-            "scene": scene,
+            "scene": active.map_or(FIRST_SCENE, Staged::scene),
             "audit": audit,
-        })
+        });
+        if let Some((key, detail)) = active.map(Staged::describe_choice) {
+            out[key] = detail;
+        }
+        out
     }
     /// The staged creation. `project` is a new project's settings, `template` a template
     /// being copied, and `sample` a built-in starter/recipe project; at most one is set.
@@ -221,12 +232,7 @@ impl ProjectDraft {
     /// The files a staged sample will write on persist, manifest last.
     pub fn sample_files(&self) -> Option<Vec<&'static str>> {
         match &self.active {
-            Some(Staged::Sample { sample, scripts }) => {
-                let mut files: Vec<&'static str> = scripts.iter().map(|(p, _)| *p).collect();
-                files.push(sample.scene());
-                files.push(MANIFEST);
-                Some(files)
-            }
+            Some(staged @ Staged::Sample { .. }) => Some(staged.files()),
             _ => None,
         }
     }
@@ -268,6 +274,32 @@ impl ProjectDraft {
             "revision": self.revision.to_string(),
         }));
     }
+    fn stage_checked(
+        &mut self,
+        staged: Staged,
+        dry_run: bool,
+        actor: &str,
+    ) -> Result<Value, String> {
+        if self.active.is_some() {
+            return Err("Undo the staged creation before replacing it.".into());
+        }
+        let next = self.next_revision()?;
+        if dry_run {
+            let (key, detail) = staged.describe_choice();
+            let mut preview = json!({
+                "revision": self.revision.to_string(),
+                "files": staged.files(),
+                "scene": staged.scene(),
+            });
+            preview[key] = detail;
+            return Ok(Self::command_receipt(preview, true));
+        }
+        self.active = Some(staged);
+        self.undone = None;
+        self.record(next, actor, "project_create");
+        Ok(Self::command_receipt(self.inspect(), false))
+    }
+
     pub fn create(
         &mut self,
         expected: u64,
@@ -277,25 +309,7 @@ impl ProjectDraft {
     ) -> Result<Value, String> {
         self.check(expected)?;
         project.validate()?;
-        if self.active.is_some() {
-            return Err("Undo the staged creation before replacing it.".into());
-        }
-        if dry_run {
-            return Ok(Self::command_receipt(
-                json!({
-                    "revision": self.revision.to_string(),
-                    "project": project,
-                    "files": [FIRST_SCENE, MANIFEST],
-                    "scene": FIRST_SCENE,
-                }),
-                true,
-            ));
-        }
-        let next = self.next_revision()?;
-        self.active = Some(Staged::Project(project));
-        self.undone = None;
-        self.record(next, actor, "project_create");
-        Ok(Self::command_receipt(self.inspect(), false))
+        self.stage_checked(Staged::Project(project), dry_run, actor)
     }
     /// Stage a copy of a bundled template, as [`Self::create`] stages a new project. Persist
     /// writes the template's files unchanged into the chosen folder; the bundled template is
@@ -308,25 +322,7 @@ impl ProjectDraft {
         actor: &str,
     ) -> Result<Value, String> {
         self.check(expected)?;
-        if self.active.is_some() {
-            return Err("Undo the staged creation before replacing it.".into());
-        }
-        if dry_run {
-            return Ok(Self::command_receipt(
-                json!({
-                    "revision": self.revision.to_string(),
-                    "template": template.describe(),
-                    "files": Staged::Template(template).files(),
-                    "scene": template.scene(),
-                }),
-                true,
-            ));
-        }
-        let next = self.next_revision()?;
-        self.active = Some(Staged::Template(template));
-        self.undone = None;
-        self.record(next, actor, "project_create");
-        Ok(Self::command_receipt(self.inspect(), false))
+        self.stage_checked(Staged::Template(template), dry_run, actor)
     }
     /// Stage a built-in starter or recipe sample project in a fresh folder, publishing its map,
     /// referenced starter scripts and manifest together when persisted.
@@ -339,27 +335,7 @@ impl ProjectDraft {
         actor: &str,
     ) -> Result<Value, String> {
         self.check(expected)?;
-        if self.active.is_some() {
-            return Err("Undo the staged creation before replacing it.".into());
-        }
-        if dry_run {
-            let desc = describe_sample(sample, &scripts);
-            let files = desc["files"].clone();
-            return Ok(Self::command_receipt(
-                json!({
-                    "revision": self.revision.to_string(),
-                    "sample": desc,
-                    "files": files,
-                    "scene": sample.scene(),
-                }),
-                true,
-            ));
-        }
-        let next = self.next_revision()?;
-        self.active = Some(Staged::Sample { sample, scripts });
-        self.undone = None;
-        self.record(next, actor, "project_create");
-        Ok(Self::command_receipt(self.inspect(), false))
+        self.stage_checked(Staged::Sample { sample, scripts }, dry_run, actor)
     }
     pub fn history(
         &mut self,
@@ -815,7 +791,7 @@ mod tests {
     }
 
     /// The creation draft's revision counter refuses its last step rather than wrap, and
-    /// changes nothing when it does.
+    /// changes nothing when it does — both on dry-run previews and committed calls.
     #[test]
     fn the_creation_revision_never_wraps() {
         let mut draft = ProjectDraft {
@@ -824,18 +800,39 @@ mod tests {
         };
         let project: EmptyProject =
             serde_json::from_value(json!({"name": "Wrap", "tile_size": 16})).unwrap();
-        let refused = draft.create(u64::MAX, project, false, "test").unwrap_err();
-        assert!(refused.contains("every revision"), "{refused}");
-        assert_eq!(draft.revision(), u64::MAX);
-        assert!(draft.active.is_none() && draft.audit.is_empty());
-        let refused = draft
-            .history(u64::MAX, ProjectHistory::Redo, "test")
-            .unwrap_err();
-        assert!(refused.contains("every revision"), "{refused}");
-        let refused_dry = draft
-            .history_with(u64::MAX, ProjectHistory::Redo, true, "test")
-            .unwrap_err();
-        assert!(refused_dry.contains("every revision"), "{refused_dry}");
+        for dry_run in [true, false] {
+            let refused = draft
+                .create(u64::MAX, project.clone(), dry_run, "test")
+                .unwrap_err();
+            assert!(refused.contains("every revision"), "{refused}");
+            let refused_tpl = draft
+                .copy_template(u64::MAX, Template::Meadowbrook, dry_run, "test")
+                .unwrap_err();
+            assert!(refused_tpl.contains("every revision"), "{refused_tpl}");
+            let refused_sample = draft
+                .create_sample(
+                    u64::MAX,
+                    crate::starter::maps::Sample::TrialCourtyard,
+                    vec![("behaviors/steward_trial.pscript", "")],
+                    dry_run,
+                    "test",
+                )
+                .unwrap_err();
+            assert!(
+                refused_sample.contains("every revision"),
+                "{refused_sample}"
+            );
+            let refused_undo = draft
+                .history_with(u64::MAX, ProjectHistory::Undo, dry_run, "test")
+                .unwrap_err();
+            assert!(refused_undo.contains("every revision"), "{refused_undo}");
+            let refused_redo = draft
+                .history_with(u64::MAX, ProjectHistory::Redo, dry_run, "test")
+                .unwrap_err();
+            assert!(refused_redo.contains("every revision"), "{refused_redo}");
+            assert_eq!(draft.revision(), u64::MAX);
+            assert!(draft.active.is_none() && draft.undone.is_none() && draft.audit.is_empty());
+        }
     }
 
     #[test]
@@ -897,5 +894,95 @@ mod tests {
         assert_eq!(redo_preview["can_undo"], true);
         assert_eq!(redo_preview["can_redo"], false);
         assert_eq!(draft.inspect(), before_redo, "dry_run redo mutates nothing");
+    }
+
+    #[test]
+    fn planned_and_previewed_files_stay_manifest_last_across_project_template_and_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ManifestLast");
+
+        let mut project_draft = ProjectDraft::default();
+        let project: EmptyProject =
+            serde_json::from_value(json!({"name": "Plain", "tile_size": 16})).unwrap();
+        let project_preview = project_draft
+            .create(0, project.clone(), true, "agent")
+            .unwrap();
+        let project_committed = project_draft.create(0, project, false, "agent").unwrap();
+        let project_files = project_draft.planned_files().unwrap();
+        assert_eq!(project_files, vec![FIRST_SCENE, MANIFEST]);
+        assert_eq!(project_files.last(), Some(&MANIFEST));
+        assert_eq!(project_preview["files"], json!(project_files));
+        assert_eq!(project_committed["files"], json!(project_files));
+        assert_eq!(project_draft.inspect()["files"], json!(project_files));
+        assert_eq!(
+            project_draft.preview_persist(1, &root).unwrap(),
+            project_files
+        );
+        assert!(!root.exists());
+
+        for template in Template::ALL {
+            let mut tpl_draft = ProjectDraft::default();
+            let tpl_preview = tpl_draft.copy_template(0, template, true, "agent").unwrap();
+            let tpl_committed = tpl_draft
+                .copy_template(0, template, false, "agent")
+                .unwrap();
+            let tpl_files = tpl_draft.planned_files().unwrap();
+            assert_eq!(tpl_files.last(), Some(&MANIFEST));
+            assert_eq!(tpl_preview["files"], json!(tpl_files));
+            assert_eq!(tpl_preview["template"]["files"], json!(tpl_files));
+            assert_eq!(tpl_committed["files"], json!(tpl_files));
+            assert_eq!(tpl_committed["template"]["files"], json!(tpl_files));
+            assert_eq!(tpl_draft.preview_persist(1, &root).unwrap(), tpl_files);
+            let undo_preview = tpl_draft
+                .history_with(1, ProjectHistory::Undo, true, "agent")
+                .unwrap();
+            assert_eq!(undo_preview["files"], json!([]));
+            assert!(!root.exists());
+        }
+
+        let scripts = vec![
+            ("behaviors/steward_trial.pscript", "// a"),
+            ("behaviors/helper.pscript", "// b"),
+        ];
+        let mut sample_draft = ProjectDraft::default();
+        let sample_preview = sample_draft
+            .create_sample(
+                0,
+                crate::starter::maps::Sample::TrialCourtyard,
+                scripts.clone(),
+                true,
+                "agent",
+            )
+            .unwrap();
+        let sample_committed = sample_draft
+            .create_sample(
+                0,
+                crate::starter::maps::Sample::TrialCourtyard,
+                scripts,
+                false,
+                "agent",
+            )
+            .unwrap();
+        let sample_files = sample_draft.planned_files().unwrap();
+        assert_eq!(
+            sample_files,
+            vec![
+                "behaviors/steward_trial.pscript",
+                "behaviors/helper.pscript",
+                crate::starter::maps::Sample::TrialCourtyard.scene(),
+                MANIFEST,
+            ]
+        );
+        assert_eq!(sample_files.last(), Some(&MANIFEST));
+        assert_eq!(sample_draft.sample_files().as_ref(), Some(&sample_files));
+        assert_eq!(sample_preview["files"], json!(sample_files));
+        assert_eq!(sample_preview["sample"]["files"], json!(sample_files));
+        assert_eq!(sample_committed["files"], json!(sample_files));
+        assert_eq!(sample_committed["sample"]["files"], json!(sample_files));
+        assert_eq!(
+            sample_draft.preview_persist(1, &root).unwrap(),
+            sample_files
+        );
+        assert!(!root.exists());
     }
 }

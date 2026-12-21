@@ -10,14 +10,19 @@ All notable changes to the engine repository are documented in this file.
   **First steps** checklist coverage, and Slice 1/2 follow-ups (Slice 3,
   `F1-P2` + `F2-P3`):
   - Cold-start `project_history` gains optional `"dry_run": true` (default
-    `false`) and `Access::PreviewOrWrite` (`+0 B` on open-scene `tools/list`),
-    so read-only MCP clients (`readOnlyHint: true`) can preview `undo`, `redo`
-    and `persist` without writing files or leaving the cold workspace; creation
-    and history receipts and audit entries report `"tier": "write"` and planned
-    `"files"` (manifest last), and committed `persist` carries cold creation
-    provenance (`project_create`, `project_undo`, `project_redo`,
-    `project_persist`) into `history_list["actions"]` only after the initial
-    scene opens.
+    `false`) and `Access::PreviewOrWrite` (`+0 B` on open-scene `tools/list`,
+    `readOnlyHint: true` for read-only callers): read-only cold sessions can
+    preview `project_create` with `"dry_run": true` (while `project_history`
+    dry runs in an unstaged read-only cold session refuse with `project_error`
+    because no draft can be staged without `--write`), and write-capable cold
+    sessions can preview staged `undo`, `redo` and `persist` without mutating
+    the draft, writing files or leaving the cold workspace. `ProjectDraft::inspect`
+    adds `can_undo` and `files`, creation and history receipts report planned
+    `"files"` (manifest last), `"dry_run"` and `"tier": "write"`, committed
+    `ProjectDraft` audit entries add `"tier": "write"`, and persisting a project
+    over cold MCP or in Studio carries creation provenance (`project_create`,
+    `project_undo`, `project_redo`, `project_persist`, with `draft_revision`
+    distinct from map `revision`) into `history_list["actions"]`.
   - Direct Studio workspace entries (`patina-studio` CLI launches without
     `--start-screen`, `StudioState::start_sharing`, `import_ldtk_json`,
     `activate_map_document`, and `apply_*_showcase`) now complete **Open a
