@@ -234,8 +234,11 @@ All notable changes to the engine repository are documented in this file.
 - In `engine_scene::viewport::geometry3d`, `PickRay3d::closest_detailed`
   returns the rejected box's entity ID separately from its `ViewError`.
   Existing `closest` calls keep their signature and entity prefix.
-  When matching errors, use `geometry_overflow` for a calculation that
-  overflows with finite inputs and `non_finite` for invalid coordinates.
+  When `world_to_screen`, `plane_hit`, `axis_parameter` or a box query
+  overflows with finite inputs, the code is now `geometry_overflow` and
+  the path names the derived value, such as `local_point_m` or
+  `plane_offset_m`. Invalid coordinates still report `non_finite`, and a
+  ray whose end overflows still reports `invalid_ray_length`.
   Use `pick_with_report` to skip unusable boxes, get all rejections by
   numeric entity ID and prefer a surface hit over an enclosing volume.
   The strict calls still stop at the first error. Box rotations now

@@ -11228,7 +11228,7 @@ Open, with the C4 CI slice:
 - The rotation goldens and the registry tests pass under Wasmtime locally only. CI's wasip1 job runs `engine_scene --lib command_bus` alone, so CI does not cover them.
 - The C4 CI slice must add separate `--test rotation` and `--lib registry` invocations. A single positional filter would also filter the rotation binary.
 - It must also show from the CI log that the named tests ran, with counts, and land as its own gated commit (hub #4665).
-- Its basis is main from `7f4ef126` on, because the registry tests arrived with fieldkinds. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests (15, 2 and 7 since `claude-c1-space-policy` landed; `claude-c1-spaces` makes the last one 10 natively and 9 on Wasm). Fieldkinds is in main; it stays parked until Peter directs it (#4711, #4713).
+- Its basis is main from `7f4ef126` on, because the registry tests arrived with fieldkinds. It adds `--test rotation`, `--lib rotation` and `--lib registry`, expecting 14, 2 and 6 tests (15, 2 and 7 since `claude-c1-space-policy` landed; `claude-c1-spaces` makes the last one 10 natively and 9 on Wasm; `claude-c1-euler-draft-rebased` makes the first one 16). Fieldkinds is in main; it stays parked until Peter directs it (#4711, #4713).
 
 431. **3D-1 C4.0: pre-v4 2D export goldens, landed in main from review branch `claude-c4-0-goldens` (#4719).** Peter's #4681 rulings (a)–(e) apply.
 - The Preview 2 maps are exported with `scene_export` and played headless. Their goldens are in `testdata/export_goldens/pre_v4/`, and SOURCE.md records how they were made:
@@ -11632,9 +11632,13 @@ for reversed planes.
 A rendered picking comparison remains open. No navigation, camera
 command, Studio or MCP integration, or project format change is included.
 
-On `codex-3d1-pick-diagnostics`, an overflow with finite inputs reports
-`geometry_overflow` at the derived coordinate, offset or distance.
-An invalid input coordinate still reports `non_finite` at the input.
+Since the pick diagnostics landing (21 December, from
+`codex-3d1-pick-diagnostics` at `228dc09c`, accepted in #5365, landed
+under #5442), an overflow with finite inputs in `world_to_screen`,
+`plane_hit`, `axis_parameter` or a box query reports `geometry_overflow`
+at the derived coordinate, offset or distance. An invalid input
+coordinate still reports `non_finite` at the input, and `PickRay3d::new`
+still reports an overflowing end as `invalid_ray_length`.
 `PickRay3d::closest_detailed` returns a `PickError3d` with the full
 `SceneEntityId` and an unprefixed `ViewError`, including when the local
 ray origin overflows. Both strict calls return the first error in input
@@ -11663,11 +11667,10 @@ Since the ray round-trip landing (21 December, from
 `codex-3d1-ray-roundtrip` at `0b184879`, reviewed in #5339, landed under
 #5442), both projection directions use the same camera axes. Per-axis
 roundoff accounts for cancellation in a rotated view. The extra depth
-allowance is limited by depth and clip span.
-The screen edges keep their original relative limit. Before the fix,
-the upper left corner disappeared at the far endpoint with the default
-tilt and a 179° lens, and at the near endpoint with roll and a 4093:1
-raster. A 2048 m orthographic view now preserves a depth of
+allowance is limited by depth and clip span. The screen edges keep their
+original relative limit. Before the fix, the upper left corner
+disappeared at the far endpoint with the default tilt and a 179° lens,
+and at the near endpoint with roll and a 4093:1 raster. A 2048 m orthographic view now preserves a depth of
 `2^-10 + 2^-33` m beside a lateral offset of 3,143,424 m. The test
 also rejects points `2^-33` m outside each plane.
 
@@ -11685,7 +11688,7 @@ orthographic view with a 4093:1 raster and rotation `[0, 0.6, 0, 0.8]`
 when the near distance is 1 mm or the clip planes are 1 mm apart.
 
 Run `cargo test --locked -p engine_scene --lib viewport::geometry3d`
-and repeat with `--target wasm32-wasip1` under Wasmtime. All 37 geometry
+and repeat with `--target wasm32-wasip1` under Wasmtime. All 48 geometry
 cases passed on both targets, as did 13 `--test viewport` and 16
 `--test rotation` cases. The `game_projection` suite passed seven cases
 on native and five on WASI. In a separate native run of the two signed
@@ -11696,8 +11699,8 @@ For later comparisons, use clean `caa5f7e9` as the default 2D
 `sprites.wasm` reference (#5255). The ray branch matched all 19 sections
 and all 6,407,034 bytes (SHA-256
 `777970a92257464cc9a84c1c8b096a0d489fd3f5d907fd2ffb87e750e8ffe9a5`).
-On 21 December main at `e88d89fe` still built those bytes, with and
-without the ray change.
+On 21 December main at `e88d89fe` still built those bytes, and so did the
+tree with both the ray and pick changes.
 Preserve the explicit coordinate diagnostics and inline camera
 constructors. The original geometry slice matched `7fef8bec` exactly,
 as did `636054c4`. At `37df2381`, 56 numeric function-name suffixes
