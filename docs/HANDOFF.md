@@ -24,8 +24,8 @@ driver and restores identical bytes on every adapter. Strict workspace
 Rustdoc now passes with the public links repaired. The downstream game
 check and physical GPU coverage remain separate and unverified here.
 
-**Next.** Main has no 3D project format or Studio and MCP authoring
-loop yet. Review the shared scene and prefab upgrades separately. Since C1.4a the
+**Next.** Main has no Studio and MCP authoring loop for 3D yet. The scene and
+prefab formats that will hold it are the entry below. Since C1.4a the
 registry enforces the scene's creation-only space and the unit-quaternion
 check, and since C1.4b creation-only component fields and components (on main
 at `d0d39012`, item 430). Branch `claude-c1-spaces` (merged in `862301ba`) adds which spaces a component or
@@ -35,6 +35,14 @@ use the same commands for selection, editing, validation, dry-run and
 undo. Completion requires editing one scene through both clients, playing
 and exporting it on desktop and web, comparing fixed-tick state, and
 reviewing images and frame budgets. Weather and the showcase wait.
+
+**Scene version 4 and prefab version 3 (#5463), on branch `claude-scene-v4`.** The format half of 3D-1, ported from Codex's S2 slice 4 (`1db49379`): the space reader, the reserved names, the duplicate-key check, the two adjacent steps and most of `tests/upgrade_space.rs` are Codex's work.
+- **The formats.** A map's `properties.space` and a prefab's root `space` say `2d` or `3d`; absent means `2d` and stays absent. The steps change only the version and block on the names reserved for 3D (`legacy_space_conflict`). A changed space on save gives the same `FieldInvalid` refusal as an edit of it.
+- **Hosts are 2D only for now.** Every host resolves components as 2D, so `SceneDocument::require_2d` and `check_map_opens` refuse a 3D map wherever one is opened, recovered, created, instantiated or exported, and `PrefabDocument::require_2d` does the same for prefabs. The library itself still reads, saves and upgrades 3D documents. `new_3d` has no Studio or MCP door.
+- **Replay pins.** `document::fingerprint_content` digests a 2D v4 map as v3 and a 2D v3 prefab as v2, for Studio's pins and the MCP debugger alike, so pins recorded earlier still verify. Any later version that changes 2D gameplay must not be folded in.
+- **Moved to the 3D component slice.** Listing `space` in `metadata::FIELDS`, creating a 3D scene from Studio and MCP, the 3D transform fields and the `engine.camera3d`, `mesh3d`, `light3d` and `linear_motion3d` components. That slice replaces the `require_2d` calls with real 3D resolution.
+- **Measured.** Feature-off `sprites.wasm` keeps its size, code and data; only 70 compiler-generated name suffixes change. The duplicate-key check adds a parse to each save: 0.5 ms in all for Firefly Crossing and 52 ms for a 14 MB map (release, Homebase).
+- **Not in CI.** `tools/export_verify/pre_v4_goldens.py` (the played lines) and `tools/storage_verify/run.py` run by hand when a scene version changes.
 
 **MCP from a sample with no project, on main since `b6722a51` (#5341).** Matthew pressed MCP while playing the Meadowbrook sample and got Open project with no reason given.
 - **Why a project is needed.** An agent finds Studio by its project folder, and sharing takes that folder's writer lock. A map held only in memory has neither, so sharing does not attach to it directly.

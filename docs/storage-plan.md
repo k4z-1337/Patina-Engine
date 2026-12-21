@@ -169,8 +169,8 @@ the baseline. Refresh them against the merge base before each slice.
 | Owner and input | Proposed next step | Required fixture |
 | --- | --- | --- |
 | [Project manifest][scene-upgrade] v1 | 1 → 2 declares the authoring profile and stable document identities | Legacy manifest, missing manifest, Preview 2 template |
-| [Map and prefab][scene-upgrade] v3 and v2 | Map 3 → 4 and prefab 2 → 3 convert references, definitions and overrides together | Numeric IDs above 2⁵³, both projection modes, inherited filter target |
-| Map v4 with inline tiles | 4 → 5 adds layer storage descriptors and v1 sidecars | Exactly 4,096 cells, the first larger grid and negative seams |
+| [Map and prefab][scene-upgrade] v4 and v3 | Map 4 → 5 and prefab 3 → 4 convert references, definitions and overrides together | Numeric IDs above 2⁵³, both projection modes, inherited filter target |
+| Map v5 with inline tiles | 5 → 6 adds layer storage descriptors and v1 sidecars | Exactly 4,096 cells, the first larger grid and negative seams |
 | [Sprite recipe and import settings][sprite-upgrade], lighting, material and audio metadata, all v1 | Each owner registers 1 → 2 when adopting the new text profile | Per-kind legacy version key, missing key behavior, opaque extensions |
 | Existing preferences | A settings owner registers the unversioned layout as 0 → 1 | Real desktop values and a browser origin snapshot, including unknown keys |
 | New binary objects | Start sidecars, pack, catalog and each payload schema at 1 | A frozen first-version example of each before a second version ships |

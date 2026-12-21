@@ -4,6 +4,21 @@ All notable changes to the engine repository are documented in this file.
 
 ## [Unreleased]
 
+- Maps are now version 4 and prefabs version 3. Both can record the space they were
+  made in, `2d` or `3d`, ahead of 3D scenes. The [upgrade](docs/project-upgrades.md)
+  changes only the version, so 2D projects look and play the same. Older files open
+  without a write and keep their version on an ordinary save. Preview 2 cannot open
+  the new versions.
+  - Extra data that used a name now reserved for 3D (such as a `space` property) blocks
+    opening with `legacy_space_conflict` and the key to rename. A JSON object with the
+    same key twice is refused instead of losing one value.
+  - 3D maps and prefabs cannot be edited, played or exported yet. Studio, MCP and
+    exported games refuse them with `scene_space_unsupported` or
+    `prefab_space_unsupported` and leave the file alone.
+  - Replay pins recorded on a 2D map before this change still verify.
+  - **Rust API compatibility.** `SceneSdkError` has a new `Space` variant, so an
+    exhaustive match needs an arm for it. `SceneDocument::instantiate` refuses a 3D
+    scene. Rebuild a player you set with `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER`.
 - Studio's **MCP** menu explains itself when no project is open. Agents join through
   a project folder, so a sample offers **Save and share…**, which saves it, with
   your edits and undo history, into a folder you choose and then shares it. Play

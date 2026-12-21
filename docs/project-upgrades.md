@@ -9,8 +9,8 @@ For an installed build that supports project upgrades, check its **Project upgra
 | Format | Files | Version key | Current | Upgrades from |
 | --- | --- | --- | --- | --- |
 | Project manifest (`patina.project`) | `patina.project.json` | `format_version` (missing = 0) | 1 | 0, including no manifest at all |
-| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 3 | 0, 1, 2 |
-| Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 2 | 0, 1 |
+| Map (`patina.scene`) | `*.scene.json` | `schema_version` (missing = 1) | 4 | 0, 1, 2, 3 |
+| Prefab (`patina.prefab`) | `prefabs/**/*.prefab.json` (any case) | `schema_version` (required) | 3 | 0, 1, 2 |
 | Sprite recipe (`patina.sprite_recipe`) | `*.sprite.json` | `version` (required) | 1 | (first version) |
 | Sprite import settings (`patina.sprite_import_settings`) | `*.ase.import.json`, `*.aseprite.import.json` | `schema_version` (missing = 1) | 1 | (first version) |
 | Lighting sidecar (`patina.lighting_sidecar`) | `*.lighting.json`, `*.proxy.json` | `version` (required) | 1 | (first version) |
@@ -23,7 +23,7 @@ Materials and audio loop sidecars recorded no version before main. Their version
 
 ### Maps and prefabs
 
-New maps use schema 3. Prefabs stay at schema 2. Opening an older file reads it in memory. Ordinary Save keeps the destination's schema. If an edit needs a newer schema, Save leaves the file untouched and keeps the edit in memory. MCP returns `upgrade_required` with the field path and required version.
+New maps use schema 4 and new prefabs schema 3. Opening an older file reads it in memory. Ordinary Save keeps the destination's schema. If an edit needs a newer schema, Save leaves the file untouched and keeps the edit in memory. MCP returns `upgrade_required` with the field path and required version.
 
 **Tile filters (1 → 2).** This step records `"target": "entity"` on each existing `engine.tile_surface_filter`, including prefab overrides. A filter inherited without an override stays in the prefab. The upgrade reports each changed filter and keeps extension keys. A conflicting hand-written target blocks the step. Version 0 goes through version 1 first. The [constructed map and prefab](../testdata/upgrade/constructed/tile-filter-v1/README.md) cover this change.
 
@@ -32,6 +32,18 @@ Saving a painted target or a new tile selection override that inherits its targe
 **Game projection (2 → 3).** This map-only step keeps top-down play and all authored coordinates. The [version 2 Meadowbrook map](../testdata/upgrade/constructed/game-projection-v2/README.md) illustrates the default. An absent `properties.game_projection` means `orthogonal` and stays absent. An existing `orthogonal` value survives. Any other value in an older map, including `null` or `isometric_2_to_1`, blocks opening and upgrading. Preserve the original file and move the conflicting custom property to a different key before retrying.
 
 To play in diamond projection, upgrade the map first. Then set **Game projection** to `isometric_2_to_1` and save. The editor's temporary view is independent. Adding the field to an older map requires schema 3 even if you explicitly select `orthogonal`. If Save reports `upgrade_required`, undo the projection edit, save any other changes, review and apply the upgrade, then repeat the edit. Over MCP, use `scene.property.set` in `transaction_apply` with `field: "game_projection"`. Removing the field restores the top-down default.
+
+**Space (map 3 → 4, prefab 2 → 3).** This step records which coordinate space a document was made in, ahead of 3D scenes. It changes only the version. An absent `properties.space` in a map, or root `space` key in a prefab, means `2d` and stays absent, so a 2D project looks and plays the same. The space is chosen when a document is created. No edit or save changes it.
+
+The step reserves some names that older versions treated as ordinary extra data. In a map or prefab from before this step, these block opening and upgrading with `legacy_space_conflict` and the path of the key:
+
+- a `space` property on a map, or a root `space` key in a prefab, with any value except `2d`
+- `rotation_xyzw` or `scale_z` on `engine.transform`
+- the components `engine.camera3d`, `engine.light3d`, `engine.mesh3d`, `engine.linear_motion3d` and `engine.overlay2d`
+
+Patina never wrote any of these, so they come from a hand edit or a tool. Keep a copy of the file, rename the key in a text editor and open it again. A JSON object that names the same key twice is also refused, because reading it would silently drop one of the values. Remove the one you do not want.
+
+Studio, MCP, Play and export work with 2D documents. They refuse a 3D map with `scene_space_unsupported` and a 3D prefab with `prefab_space_unsupported`, and leave the file as it is. An LDtk level cannot import as a 3D map. The [constructed version 2 prefab](../testdata/upgrade/constructed/space-v2/README.md) and the Preview 2 projects cover this step.
 
 Older project readers refuse maps above their supported schema. Restore the upgrade backup to return to the original bytes. Upgrading a project leaves existing exports alone. When exporting again, use the matching player from this build. If you set `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER` yourself, rebuild that player too. An older player can ignore the diamond setting.
 
@@ -47,7 +59,7 @@ The test map is [constructed](../testdata/upgrade/constructed/README.md) from Pr
 
 ### Project manifests
 
-For a Preview 1 project without `patina.project.json`, upgrading creates the manifest and brings each map through versions 2 and 3.
+For a Preview 1 project without `patina.project.json`, upgrading creates the manifest and brings each map through versions 2, 3 and 4.
 
 - `default_scene` names the map Patina opened first, usually `scenes/meadowbrook.scene.json`. Otherwise it names the first map directly inside a top-level `maps` or `scenes` folder.
 - `include_sample_assets: true` keeps the sample catalog older projects show.

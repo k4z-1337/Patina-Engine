@@ -13,8 +13,8 @@ writers in the plan have separate acceptance tests.
 Preserve the [Preview 1 projects](../testdata/upgrade/preview1/README.md)
 and [Preview 2 downloads](../testdata/upgrade/preview2/README.md) without
 regeneration. Use copies for edits. Preview 1 includes Meadowbrook without
-a manifest. Both Preview 2 projects have v1 manifests, v3 maps and no
-pending upgrades. Firefly Crossing here is the walking map from the
+a manifest. Both Preview 2 projects have v1 manifests and v3 maps, with
+only the map's space step (3 → 4) pending. Firefly Crossing here is the walking map from the
 release. The later quest is a separate authoring recipe.
 
 | Preview 2 map | Source bytes | Exported scene bytes | Ground, Decor, Collision chunks | Occupied cells in that order |
@@ -37,7 +37,8 @@ release. The later quest is a separate authoring recipe.
   source hashes are a separate input to `play_content_digest`. A journey
   also binds the scene path, project manifest and authored document.
 - [Studio replay](../crates/engine_editor/src/replay.rs) checks the initial
-  save and a recorded tick digest. Its special v3 → v2 projection rule
+  save and a recorded tick digest. A 2D v4 map and v3 prefab digest as v3
+  and v2, in the MCP debugger too. The special v3 → v2 projection rule
   applies only to a map with no explicit projection. Meadowbrook's checkpoint
   at tick 60 remains
   `55539ec44c1d595bff1d055c856275f8cdae173f069f876db6f4c74ab5a38df8`.

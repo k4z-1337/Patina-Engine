@@ -100,7 +100,7 @@ To preview the same map from above, use the scene and view revisions from `viewp
 
 ## Save and export
 
-New scenes use schema 3. Missing `properties.game_projection` means `orthogonal`. Remove the field with `{"op":"scene.property.remove","field":"game_projection"}` in a transaction to restore the default.
+New scenes use schema 4. Missing `properties.game_projection` means `orthogonal`. Remove the field with `{"op":"scene.property.remove","field":"game_projection"}` in a transaction to restore the default.
 
 Older maps default to top down and keep their schema on ordinary saves. Before adding the field to a version 1 or 2 map, review [Project upgrades](project-upgrades.md). Call `project_upgrade` with `{"operation":"dry_run"}`, check the report and apply with `{"operation":"apply","plan_id":"…"}` using the returned `plan.plan_id`. Applying backs up the originals. If Save reports `upgrade_required`, the edit is still in memory. Undo it, save other work, upgrade and repeat the edit.
 
