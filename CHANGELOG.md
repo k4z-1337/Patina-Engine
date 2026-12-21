@@ -14,11 +14,13 @@ All notable changes to the engine repository are documented in this file.
     same key twice is refused instead of losing one value.
   - 3D maps and prefabs cannot be edited, played or exported yet. Studio, MCP and
     exported games refuse them with `scene_space_unsupported` or
-    `prefab_space_unsupported` and leave the file alone.
+    `prefab_space_unsupported` and leave the file alone. Renaming or moving a script
+    that a 3D map or prefab uses is refused too, because its reference cannot be updated.
   - Replay pins recorded on a 2D map before this change still verify.
   - **Rust API compatibility.** `SceneSdkError` has a new `Space` variant, so an
     exhaustive match needs an arm for it. `SceneDocument::instantiate` refuses a 3D
-    scene. Rebuild a player you set with `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER`.
+    scene. `PrefabDraftError::field` is now a `Cow<'static, str>` and `actual` a boxed
+    `str`. Rebuild a player you set with `PATINA_WEB_PLAYER` or `PATINA_NATIVE_PLAYER`.
 - Studio's **MCP** menu explains itself when no project is open. Agents join through
   a project folder, so a sample offers **Save and share…**, which saves it, with
   your edits and undo history, into a folder you choose and then shares it. Play

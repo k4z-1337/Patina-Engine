@@ -33,7 +33,7 @@ Saving a painted target or a new tile selection override that inherits its targe
 
 To play in diamond projection, upgrade the map first. Then set **Game projection** to `isometric_2_to_1` and save. The editor's temporary view is independent. Adding the field to an older map requires schema 3 even if you explicitly select `orthogonal`. If Save reports `upgrade_required`, undo the projection edit, save any other changes, review and apply the upgrade, then repeat the edit. Over MCP, use `scene.property.set` in `transaction_apply` with `field: "game_projection"`. Removing the field restores the top-down default.
 
-**Space (map 3 → 4, prefab 2 → 3).** This step records which coordinate space a document was made in, ahead of 3D scenes. It changes only the version. An absent `properties.space` in a map, or root `space` key in a prefab, means `2d` and stays absent, so a 2D project looks and plays the same. The space is chosen when a document is created. No edit or save changes it.
+**Space (map 3 → 4, prefab 2 → 3).** This step records which coordinate space a document was made in, ahead of 3D scenes. It changes only the version. An absent `properties.space` in a map, or root `space` key in a prefab, means `2d` and stays absent, so a 2D project looks and plays the same. The space is chosen when a document is created. No edit or save changes it. This Patina cannot edit, play or export 3D documents yet, so it refuses them and leaves the file alone. It also refuses to rename or move a script that one of them uses.
 
 The step reserves some names that older versions treated as ordinary extra data. In a map or prefab from before this step, these block opening and upgrading with `legacy_space_conflict` and the path of the key:
 
